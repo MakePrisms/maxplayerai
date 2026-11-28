@@ -46,8 +46,15 @@ pub fn call(
     method: &str,
     params: Value,
 ) -> Result<Response, ClientError> {
-    let stream = UnixStream::connect(sock_path.as_ref())
-        .map_err(|error| ClientError::NotRunning(error.to_string()))?;
+    call_on(connect(sock_path)?, method, params)
+}
+
+fn connect(sock_path: impl AsRef<Path>) -> Result<UnixStream, ClientError> {
+    UnixStream::connect(sock_path.as_ref()).map_err(|error| ClientError::NotRunning(error.to_string()))
+}
+
+/// [`call`] on an open connection.
+fn call_on(stream: UnixStream, method: &str, params: Value) -> Result<Response, ClientError> {
     let request = Request {
         method: method.to_owned(),
         params,
@@ -78,4 +85,15 @@ pub fn call(
 /// Convenience: call `status` and return the raw response.
 pub fn status(sock_path: impl AsRef<Path>) -> Result<Response, ClientError> {
     call(sock_path, "status", json!({}))
+}
+
+/// [`status`] that gives up after `timeout` on each read and write, for a caller that must not hang
+/// on a wedged daemon (`maxplayer doctor`).
+pub fn status_within(sock_path: impl AsRef<Path>, timeout: std::time::Duration) -> Result<Response, ClientError> {
+    let stream = connect(sock_path)?;
+    stream
+        .set_read_timeout(Some(timeout))
+        .and_then(|()| stream.set_write_timeout(Some(timeout)))
+        .map_err(|error| ClientError::Io(error.to_string()))?;
+    call_on(stream, "status", json!({}))
 }

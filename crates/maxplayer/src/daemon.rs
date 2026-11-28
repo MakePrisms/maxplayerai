@@ -76,7 +76,7 @@ pub fn ensure(home: &MaxplayerHome) -> Result<PathBuf, String> {
 /// - Neither check proves the lock holder speaks the protocol or is responsive. The status probe did
 ///   not prove that either: a JSON error reply counted as serving, and a wedged daemon hangs the
 ///   real call exactly as it hung the probe. A lock-holding process is never replaced here, as before.
-fn serving(sock: &Path, lock: &Path) -> bool {
+pub(crate) fn serving(sock: &Path, lock: &Path) -> bool {
     if UnixStream::connect(sock).is_err() {
         return false;
     }

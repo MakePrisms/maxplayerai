@@ -336,17 +336,18 @@ daemon instead of starting another.
 
 ### Upgrading
 
-`npm install -g maxplayer@<version>` replaces the files, but every running process (`buyer serve`,
-`maxplayer mcp`) keeps executing the old binary until it is restarted. On Linux,
-`ls -l /proc/<pid>/exe` ending in `(deleted)` means the process still runs the old binary.
+`npm install -g maxplayer@<version>` replaces the files, but a running `buyer serve` keeps executing
+the old binary until it is restarted; `maxplayer doctor` names it in its `running daemons` row.
+`maxplayer mcp` 0.8.2 or later moves to the new binary by itself at its next request; an older one
+keeps the old binary until it is restarted (on Linux, `ls -l /proc/<pid>/exe` ending in `(deleted)`).
 
 1. Check that nothing is in flight: `maxplayer buyer status` shows `pending_award_attempts: []`.
 2. Note the wallet balance, stop the daemon by its `pid` (above; with an npm install the npm launcher
    process exits with it, so check `pgrep -af 'buyer serve'` shows nothing left), and back up
    `$MAXPLAYER_HOME`: it
    holds the key, the wallet and the job store, and there is no other copy.
-3. Install the new version, then restart the daemon (or let the next MCP money tool start it) and
-   restart `maxplayer mcp`.
+3. Install the new version, then restart the daemon (or let the next MCP money tool start it).
+   Restart `maxplayer mcp` only if it is older than 0.8.2.
 4. Check `maxplayer --version`, `maxplayer buyer status` (its `version` and the same balance) and
    `maxplayer doctor`.
 
