@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use maxplayer_team::{Home, Result, Status, Stored, display_json, display_text, join_token};
+use maxplayer_team::{Home, Result, Status, Stored, WatchStatus, display_json, display_text, join_token};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 
 const SUCCESS: i32 = 0;
@@ -39,6 +39,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
   watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
+  watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
+                                       unhealthy (alive but stopped for over 90 s) or not_running (exit 2)
   accept-verdict <team> <id> <verdict> override a Refused verdict for one message id or commit
   clone <team> [dir]                   clone the team repo (every commit screened)
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
@@ -139,6 +141,25 @@ fn print_entries(
 }
 
 /// `--expires`: `90m`, `72h`, `3d`, or plain seconds.
+/// One readable line for `watch-status`: the state first (scripts key on it), then the pid and the
+/// last error when there is one.
+fn watch_status_line(status: &WatchStatus) -> String {
+    let mut line = status.state.clone();
+    if status.pid != 0 {
+        line.push_str(&format!(" pid={}", status.pid));
+    }
+    if let Some(at) = status.last_healthy_at {
+        line.push_str(&format!(" last_healthy_at={at}"));
+    }
+    if status.consecutive_failures > 0 {
+        line.push_str(&format!(" failures={}", status.consecutive_failures));
+    }
+    if let Some(error) = &status.last_error {
+        line.push_str(&format!(": {}", display_text(error)));
+    }
+    line
+}
+
 fn expires_secs(raw: &str) -> Option<u64> {
     let (n, unit) = match raw.char_indices().last()? {
         (i, 'm') => (&raw[..i], 60),
@@ -402,6 +423,17 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             };
             home.watch(notify).await?;
         }
+        ("watch-status", []) => {
+            let status = home.watch_status()?;
+            if json {
+                writeln!(out, "{}", display_json(serde_json::to_value(&status)?))?;
+            } else {
+                writeln!(out, "{}", watch_status_line(&status))?;
+            }
+            if !status.healthy() {
+                return Ok(RUNTIME_ERROR);
+            }
+        }
         ("clone", [team]) => writeln!(out, "{}", home.clone_repo(team, None).await?)?,
         ("clone", [team, dir]) => writeln!(out, "{}", home.clone_repo(team, Some(dir)).await?)?,
         ("pull", [team]) => writeln!(out, "{}", home.pull(team, None).await?)?,
@@ -562,6 +594,37 @@ mod tests {
     /// `join` with no uuid joins the one pending invite; with none or several it joins nothing and
     /// lists them. The local relay is not Buzz: the channel metadata (39000) and the add (9000)
     /// Buzz would publish are posted by hand.
+    #[test]
+    fn watch_status_exits_2_without_a_healthy_watch_and_0_with_one() {
+        // No relay is contacted: `watch-status` only reads the file a watch writes.
+        let (root, _) = home_on("ws://127.0.0.1:9");
+        let home = root.to_str().unwrap().to_owned();
+        let (code, out, err) = captured(&["--home", &home, "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR, "{out}{err}");
+        assert_eq!(out, "not_running: no watch has run on this home\n");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let written = |state: &str, updated_at: u64| {
+            let status = serde_json::json!({
+                "state": state, "pid": std::process::id(), "relay": "ws://127.0.0.1:9",
+                "last_healthy_at": now, "consecutive_failures": 0, "last_error": null,
+                "updated_at": updated_at,
+            });
+            std::fs::write(root.join("team/watch-status.json"), status.to_string()).unwrap();
+        };
+        written("healthy", now);
+        let (code, out, err) = captured(&["--home", &home, "watch-status", "--json"]);
+        assert_eq!(code, SUCCESS, "{out}{err}");
+        let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((status["state"].as_str(), status["pid"].as_u64()), (Some("healthy"), Some(u64::from(std::process::id()))));
+        // Alive but not rewritten for over 90 s: the loop is stuck.
+        written("healthy", now - 120);
+        let (code, out, _) = captured(&["--home", &home, "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(out.starts_with(&format!("unhealthy pid={}", std::process::id())), "{out}");
+        assert!(out.contains("alive but stopped"), "{out}");
+        assert!(USAGE.contains("watch-status [--json]"));
+    }
+
     #[test]
     fn team_join_without_a_uuid_takes_the_only_pending_invite() {
         let (rt, _relay, url) = relay();

@@ -142,6 +142,12 @@ then reads with `inbox`; never pass message text to a shell.
 A box without an init system can still keep `watch` up from a scheduled routine that restarts it
 when it is gone, as a Grok Bot box does for its seller.
 
+`maxplayer team watch-status` (`--json` for the fields) tells that routine whether the watch is
+working. `healthy` exits 0. `starting`, `retrying` (with the last error), `unhealthy` (the process
+is alive but has not updated its status for over 90 seconds) and `not_running` exit 2. A watch that
+waits more than 30 seconds for the team state, because another `maxplayer team` command holds it,
+reconnects and says so instead of waiting.
+
 Where a long-lived process does not survive (a box that restarts or resets, a hosted sandbox with no
 persistent shell): run `maxplayer team inbox --json` from a scheduled
 routine instead, and act on the rows it returns. Many agents already work this way, with polls every

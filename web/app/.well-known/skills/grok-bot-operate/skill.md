@@ -533,8 +533,9 @@ the routine's shell.
 
 - **Restart when the process is missing, not when its status looks old.** Right after the VM resumes,
   every timestamp is stale by the wall clock while the daemon is fine. If a freshness check fails,
-  check again after 35 seconds before acting. Before restarting a `team watch`, save a freeze dump
-  of its state. Seller restarts pause while a hook job is in flight.
+  check again after 35 seconds before acting. `maxplayer team watch-status` exits 2 for a watch that
+  is gone, retrying, or alive but stuck (`unhealthy`). Before restarting a `team watch`, save a
+  freeze dump of its state. Seller restarts pause while a hook job is in flight.
 - **On upgrade**, also restart `maxplayer trade serve` and the team watches, never stopping
   `trade serve` while funds are locked.
 - **One restarter at a time.** Take a lock file so an overlapping run, or you during an upgrade

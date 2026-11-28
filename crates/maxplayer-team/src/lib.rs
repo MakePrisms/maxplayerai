@@ -89,6 +89,15 @@ pub const CLOCK_SKEW: u64 = 900;
 /// `watch` waits this long for one verdict while it holds the state lock; a later verdict is
 /// picked up by the retry (30 s).
 pub const WATCH_REVIEW_WAIT: Duration = Duration::from_secs(5);
+/// `watch` gives up on the state lock after this long and reconnects, instead of blocking its
+/// thread for as long as another `maxplayer team` process holds the lock (one stuck while holding
+/// it stopped the watch for good). The failure is logged and recorded in the watch status.
+pub const WATCH_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// `watch` rewrites `team/watch-status.json` at least this often while it runs.
+pub const WATCH_STATUS_REFRESH: Duration = Duration::from_secs(15);
+/// A watch status not rewritten for longer than this reads as `unhealthy`: the process is alive
+/// but its loop has stopped (six missed refreshes).
+pub const WATCH_STATUS_STALE_SECS: u64 = 90;
 /// Default follow on the default relay (spec §6): Team Maxplayer, posted by maxie-agent for now.
 /// The channel must exist on the relay before a release ships this.
 pub const TEAM_MAXPLAYER: (&str, &str) = (
@@ -288,6 +297,69 @@ pub fn parse_marker(about: &str) -> Option<String> {
 }
 
 struct Lock(#[allow(dead_code)] File);
+
+/// What `maxplayer team watch` last wrote to `team/watch-status.json`, and how
+/// [`Home::watch_status`] reads it back. Same fields as the chat watch's status.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WatchStatus {
+    /// `healthy` | `starting` | `retrying` as written; `unhealthy` | `not_running` as judged.
+    pub state: String,
+    pub pid: u32,
+    pub relay: String,
+    /// When the watch last finished signing in, catching up and subscribing (it reconnects every
+    /// five minutes, so a healthy watch moves this at least that often).
+    pub last_healthy_at: Option<u64>,
+    pub consecutive_failures: u32,
+    pub last_error: Option<String>,
+    /// When the watch last wrote the file ([`WATCH_STATUS_REFRESH`]).
+    pub updated_at: u64,
+}
+
+impl WatchStatus {
+    /// Healthy enough that a keep-alive routine should leave the watch alone.
+    pub fn healthy(&self) -> bool {
+        self.state == "healthy"
+    }
+}
+
+/// Judge a written watch status at `now`: none, or one whose writer is gone, is `not_running`; one
+/// older than [`WATCH_STATUS_STALE_SECS`] is `unhealthy` (alive but its loop stopped, e.g. stuck on a
+/// call); otherwise the state as written.
+pub fn judge_watch_status(written: Option<WatchStatus>, now: u64, alive: impl Fn(u32) -> bool) -> WatchStatus {
+    let Some(mut status) = written else {
+        return WatchStatus {
+            state: "not_running".into(),
+            pid: 0,
+            relay: String::new(),
+            last_healthy_at: None,
+            consecutive_failures: 0,
+            last_error: Some("no watch has run on this home".into()),
+            updated_at: 0,
+        };
+    };
+    if !alive(status.pid) {
+        status.state = "not_running".into();
+        status.last_error = Some(format!("watch process {} is gone", status.pid));
+    } else if now.saturating_sub(status.updated_at) > WATCH_STATUS_STALE_SECS {
+        status.state = "unhealthy".into();
+        status.last_error = Some(format!(
+            "status not updated for {}s (over {WATCH_STATUS_STALE_SECS}s): the watch process is alive but stopped",
+            now.saturating_sub(status.updated_at)
+        ));
+    }
+    status
+}
+
+/// Whether `pid` names a live process. EPERM (another user's process) counts as alive; a value that
+/// does not fit `pid_t` (it would name a process group) does not.
+fn pid_alive(pid: u32) -> bool {
+    libc::pid_t::try_from(pid).is_ok_and(|pid| {
+        // SAFETY: signal 0 only checks that the pid exists.
+        pid > 0
+            && (unsafe { libc::kill(pid, 0) } == 0
+                || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM))
+    })
+}
 fn private_file(path: &Path) -> std::io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -382,6 +454,9 @@ pub struct Home {
     /// Longest wait for one verdict (`watch`: [`WATCH_REVIEW_WAIT`]); a review still waiting
     /// counts as unavailable and is retried.
     pub review_wait: Option<Duration>,
+    /// Longest wait for the state lock when there is no [`Home::sync_deadline`] (`watch`:
+    /// [`WATCH_LOCK_WAIT`]). `None` (the CLI) waits for as long as the lock is held.
+    pub lock_wait: Option<Duration>,
     /// The team invite key: [`INVITE_PUBKEY`], or a test deployment's [`INVITE_PUBKEY_ENV`],
     /// resolved once by [`Home::open`].
     pub invite_key: String,
@@ -408,7 +483,16 @@ impl Home {
         http_base(relay)?;
         let var = std::env::var_os(INVITE_PUBKEY_ENV).map(|v| v.to_string_lossy().into_owned());
         let invite_key = resolve_invite_key(var, relay, &config.registration_url)?;
-        Ok(Self { root, keys, relay: relay.to_owned(), config, sync_deadline: None, review_wait: None, invite_key })
+        Ok(Self {
+            root,
+            keys,
+            relay: relay.to_owned(),
+            config,
+            sync_deadline: None,
+            review_wait: None,
+            lock_wait: None,
+            invite_key,
+        })
     }
     /// One relay read: 10 s, or what is left before [`Home::sync_deadline`] (at least 100 ms).
     fn read_wait(&self) -> Duration {
@@ -470,10 +554,14 @@ impl Home {
     }
     /// The state lock. With a [`Home::sync_deadline`] it is polled, and given up
     /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
-    /// holds it through a slow review.
+    /// holds it through a slow review. Without one, [`Home::lock_wait`] bounds the wait the same
+    /// way (`watch`), so another process holding the lock cannot stop the watch for good.
     fn lock(&self) -> Result<Lock> {
         let file = private_file(&self.path("state.lock"))?;
-        let give_up = self.sync_deadline.map(|d| d + LOCK_GRACE);
+        let give_up = self
+            .sync_deadline
+            .map(|d| d + LOCK_GRACE)
+            .or_else(|| self.lock_wait.map(|w| std::time::Instant::now() + w));
         loop {
             let flags = if give_up.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
             // SAFETY: valid owned descriptor; flock changes only its advisory lock.
@@ -1178,26 +1266,76 @@ impl Home {
     }
 
     /// Stay connected; reconnect fresh every five minutes. Never returns except on a fatal error.
+    /// Its health is kept in `team/watch-status.json` ([`Home::watch_status`]).
     pub async fn watch(mut self, notify: Vec<String>) -> Result<()> {
         self.review_wait = Some(WATCH_REVIEW_WAIT);
+        self.lock_wait = Some(WATCH_LOCK_WAIT);
+        self.watch_with(notify).await
+    }
+    /// [`Home::watch`] with this home's waits as they are set (tests shorten them).
+    async fn watch_with(self, notify: Vec<String>) -> Result<()> {
         let mut notifier = Notifier::new(notify);
+        let mut status = WatchStatus {
+            state: "starting".into(),
+            pid: std::process::id(),
+            relay: self.relay.clone(),
+            last_healthy_at: None,
+            consecutive_failures: 0,
+            last_error: None,
+            updated_at: 0,
+        };
+        self.save_watch_status(&mut status)?;
         let mut failures = 0u32;
         loop {
-            match self.watch_once(&mut notifier).await {
+            match self.watch_once(&mut notifier, &mut status).await {
                 Ok(()) => failures = 0,
                 Err(e) => {
                     failures += 1;
-                    eprintln!("maxplayer team watch: {}", display_text(&e.to_string()));
+                    let error = display_text(&e.to_string());
+                    eprintln!("maxplayer team watch: {error}");
+                    status.state = "retrying".into();
+                    status.consecutive_failures = failures;
+                    status.last_error = Some(error);
+                    let _ = self.save_watch_status(&mut status);
                     let until = tokio::time::Instant::now() + Duration::from_secs((2u64 << failures.min(5)).min(60));
+                    let mut status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
                     while tokio::time::Instant::now() < until {
                         notifier.tick();
+                        if tokio::time::Instant::now() >= status_due {
+                            status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
+                            let _ = self.save_watch_status(&mut status);
+                        }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
                 }
             }
         }
     }
-    async fn watch_once(&self, notifier: &mut Notifier) -> Result<()> {
+    fn save_watch_status(&self, status: &mut WatchStatus) -> Result<()> {
+        status.updated_at = now();
+        let tmp = self.path("watch-status.json.tmp");
+        let _ = fs::remove_file(&tmp);
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(serde_json::to_string(status)?.as_bytes())?;
+        fs::rename(tmp, self.path("watch-status.json"))?;
+        Ok(())
+    }
+    /// The last status a `watch` on this home wrote, judged now ([`judge_watch_status`]). Reads no
+    /// key and touches no relay.
+    pub fn watch_status(&self) -> Result<WatchStatus> {
+        let written = match fs::read_to_string(self.path("watch-status.json")) {
+            Ok(s) => Some(serde_json::from_str::<WatchStatus>(&s)?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        Ok(judge_watch_status(written, now(), pid_alive))
+    }
+    async fn watch_once(&self, notifier: &mut Notifier, status: &mut WatchStatus) -> Result<()> {
         let client = self.connect().await?;
         let start = Timestamp::from(now().saturating_sub(CLOCK_SKEW));
         let sources = {
@@ -1218,12 +1356,28 @@ impl Home {
             client.subscribe(f, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
+        // The pool reads nothing, without an error, from a relay it could not reach: not healthy.
+        if !client.relay(&self.relay).await?.is_connected() {
+            client.shutdown().await;
+            return Err("could not reach the relay".into());
+        }
+        // Signed in, caught up and subscribed.
+        status.state = "healthy".into();
+        status.consecutive_failures = 0;
+        status.last_error = None;
+        status.last_healthy_at = Some(now());
+        let _ = self.save_watch_status(status);
+        let mut status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
         let refresh = tokio::time::Instant::now() + Duration::from_secs(300);
         let mut retry_tick = tokio::time::Instant::now() + Duration::from_secs(30);
         let result = loop {
             notifier.tick();
             if tokio::time::Instant::now() > refresh {
                 break Ok(());
+            }
+            if tokio::time::Instant::now() >= status_due {
+                status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
+                let _ = self.save_watch_status(status);
             }
             if tokio::time::Instant::now() > retry_tick {
                 retry_tick = tokio::time::Instant::now() + Duration::from_secs(30);
