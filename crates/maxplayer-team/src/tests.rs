@@ -834,27 +834,70 @@ fn written(state: &str, pid: u32, updated_at: u64) -> WatchStatus {
     }
 }
 #[test]
-fn a_watch_status_is_judged_by_its_writer_and_its_age() {
+fn a_watch_status_is_judged_by_the_watch_lock_its_writer_and_its_age() {
     let now = 10_000;
     let alive = |pid: u32| pid == 7;
-    let none = judge_watch_status(None, now, alive);
-    assert_eq!(none.state, "not_running");
-    assert!(!none.healthy());
-    let gone = judge_watch_status(Some(written("healthy", 8, now)), now, alive);
-    assert_eq!(gone.state, "not_running", "{gone:?}");
-    assert_eq!(gone.last_error.as_deref(), Some("watch process 8 is gone"));
-    let fresh = judge_watch_status(Some(written("healthy", 7, now - WATCH_STATUS_STALE_SECS)), now, alive);
-    assert!(fresh.healthy(), "{fresh:?}");
+    // No watch holds the lock: not running, whatever the file says (a crash, a reused pid).
+    let crashed = judge_watch_status(Some(written("healthy", 7, now)), now, false, alive);
+    assert_eq!(crashed.state, "not_running", "{crashed:?}");
+    assert!(!crashed.healthy());
+    assert_eq!(judge_watch_status(None, now, false, alive).state, "not_running");
+    // The lock held by a watch that has not written yet.
+    assert_eq!(judge_watch_status(None, now, true, alive).state, "starting");
+    let previous = judge_watch_status(Some(written("healthy", 8, now)), now, true, alive);
+    assert_eq!(previous.state, "starting", "{previous:?}");
+    let fresh = judge_watch_status(Some(written("healthy", 7, now - WATCH_STATUS_STALE_SECS)), now, true, alive);
     assert_eq!(fresh, written("healthy", 7, now - WATCH_STATUS_STALE_SECS), "a fresh status reads as written");
-    let stale = judge_watch_status(Some(written("healthy", 7, now - WATCH_STATUS_STALE_SECS - 1)), now, alive);
+    assert!(fresh.healthy());
+    let stale = judge_watch_status(Some(written("healthy", 7, now - WATCH_STATUS_STALE_SECS - 1)), now, true, alive);
     assert_eq!(stale.state, "unhealthy", "{stale:?}");
     assert!(stale.last_error.unwrap().contains("alive but stopped"));
-    let retrying = judge_watch_status(Some(written("retrying", 7, now)), now, alive);
+    // A clock that stepped back reads as fresh, not as an error.
+    assert!(judge_watch_status(Some(written("healthy", 7, now + 600)), now, true, alive).healthy());
+    let retrying = judge_watch_status(Some(written("retrying", 7, now)), now, true, alive);
     assert_eq!(retrying.state, "retrying");
     assert!(!retrying.healthy());
     assert!(pid_alive(std::process::id()));
     assert!(!pid_alive(0));
     assert!(!pid_alive(u32::MAX), "a pid that wraps negative names a process group");
+}
+#[test]
+fn the_watch_status_reader_follows_no_symlink_and_creates_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("no-such-home");
+    assert_eq!(read_watch_status(&missing).unwrap().state, "not_running");
+    assert!(!missing.exists());
+    let h = home(dir.path(), "ws://127.0.0.1:9");
+    let target = dir.path().join("elsewhere.json");
+    std::fs::write(&target, serde_json::to_string(&written("healthy", std::process::id(), now())).unwrap()).unwrap();
+    std::os::unix::fs::symlink(&target, h.path(WATCH_STATUS_FILE)).unwrap();
+    assert!(h.watch_status().is_err(), "a symlinked status file is refused, not followed");
+}
+/// Many status writes from two writers at once: the file always parses (each writer has its own
+/// temp file), and no write fails.
+#[test]
+fn concurrent_status_writers_never_publish_a_partial_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = home(dir.path(), "ws://127.0.0.1:9");
+    let b = home(dir.path(), "ws://127.0.0.1:9");
+    let writer = |h: Home| {
+        std::thread::spawn(move || {
+            for _ in 0..200 {
+                h.save_watch_status(&mut written("healthy", 1, 0)).unwrap();
+            }
+        })
+    };
+    let (ta, tb) = (writer(a), writer(b));
+    let reader = home(dir.path(), "ws://127.0.0.1:9");
+    while !ta.is_finished() || !tb.is_finished() {
+        if let Ok(s) = std::fs::read_to_string(reader.path(WATCH_STATUS_FILE)) {
+            serde_json::from_str::<WatchStatus>(&s).unwrap();
+        }
+    }
+    ta.join().unwrap();
+    tb.join().unwrap();
+    let left: Vec<_> = std::fs::read_dir(dir.path().join("team")).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".watch-status")).collect();
+    assert!(left.is_empty(), "temp files left behind");
 }
 /// Wait up to `secs` for the home's judged watch status to reach `state`.
 fn status_reaches(h: &Home, state: &str, secs: u64) -> WatchStatus {
@@ -867,64 +910,105 @@ fn status_reaches(h: &Home, state: &str, secs: u64) -> WatchStatus {
         std::thread::sleep(Duration::from_millis(50));
     }
 }
-/// Another process holding the state lock used to block `watch` on `flock` for as long as it held
-/// it, with nothing recorded. Now the watch gives the lock up after its `lock_wait`, says why in
-/// its status, and is healthy again once the lock is free.
-#[test]
-fn a_watch_gives_up_a_held_state_lock_reports_it_and_recovers() {
-    // The relay runs on a thread of its own, driven for the whole test (a current-thread runtime
-    // only serves its tasks inside `block_on`).
-    let (tx, rx) = std::sync::mpsc::channel();
+/// A fixture relay on a thread of its own, driven for the whole test (a current-thread runtime only
+/// serves its tasks inside `block_on`); returns its URL and a client to post with.
+fn relay_thread() -> (String, std::sync::mpsc::Sender<Event>) {
+    let (url_tx, url_rx) = std::sync::mpsc::channel();
+    let (event_tx, event_rx) = std::sync::mpsc::channel::<Event>();
     std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let (_relay, url, _client) = local_relay().await;
-            tx.send(url).unwrap();
-            std::future::pending::<()>().await
+            let (_relay, url, client) = local_relay().await;
+            url_tx.send(url).unwrap();
+            loop {
+                while let Ok(event) = event_rx.try_recv() {
+                    client.send_event(&event).await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         })
     });
-    let url = rx.recv().unwrap();
+    (url_rx.recv().unwrap(), event_tx)
+}
+/// Start a watch on its own thread with short waits; set the flag and join to stop it.
+fn start_watch(
+    mut w: Home,
+) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Result<()>>) {
+    w.review_wait = Some(Duration::from_millis(200));
+    w.lock_wait = Some(Duration::from_millis(300));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(w.watch_with(vec![], Some(flag)))
+    });
+    (stop, thread)
+}
+fn stop_watch((stop, thread): (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Result<()>>)) {
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    thread.join().unwrap().unwrap();
+}
+/// Another process holding the state lock used to block `watch` on `flock` for as long as it held
+/// it, with nothing recorded. Now the watch gives the lock up after its `lock_wait`, says why in
+/// its status, and is healthy again once the lock is free; a message posted meanwhile is
+/// delivered by the catch-up after it.
+#[test]
+fn a_watch_gives_up_a_held_state_lock_reports_it_and_recovers() {
+    let (url, post) = relay_thread();
     let dir = tempfile::tempdir().unwrap();
-    let h = home(dir.path(), &url);
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
     join_crew(&h);
     let held = h.lock().unwrap();
     let mut w = home(dir.path(), &url);
-    w.review_wait = Some(Duration::from_millis(200));
-    w.lock_wait = Some(Duration::from_millis(300));
-    // The watch runs on its own thread: a watch blocked on the lock must not block this check.
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let _ = rt.block_on(w.watch_with(vec![]));
-    });
+    w.config.review.team_message = false;
+    let watch = start_watch(w);
     // This relay sends no AUTH, so each connect first waits out the 10 s sign-in wait.
     let status = status_reaches(&h, "retrying", 25);
     assert_eq!(status.state, "retrying", "{status:?}");
     assert_eq!(status.pid, std::process::id());
     assert!(status.last_error.as_deref().unwrap_or("").contains("team state is busy"), "{status:?}");
     assert!(status.consecutive_failures >= 1);
+    post.send(msg_at(&Keys::generate(), "while locked", now())).unwrap();
     drop(held);
     // The retry comes after 4 s of back-off and another sign-in wait.
     let status = status_reaches(&h, "healthy", 40);
     assert_eq!(status.state, "healthy", "{status:?}");
     assert_eq!((status.consecutive_failures, status.last_error.as_deref()), (0, None));
     assert!(status.last_healthy_at.is_some());
+    assert_eq!(delivered(&h), 1, "the message posted while the lock was held");
+    // A second watch on the same home is refused while the first runs.
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let second = rt.block_on(home(dir.path(), &url).watch_with(vec![], None)).unwrap_err();
+    assert!(second.to_string().contains("already running"), "{second}");
+    stop_watch(watch);
+    assert_eq!(h.watch_status().unwrap().state, "not_running", "a stopped watch releases its lock");
 }
-/// A relay the watch cannot reach reads as `retrying`, never `healthy`: the pool returns no events
-/// and no error for it, so the catch-up alone proves nothing.
+/// `Home::watch` itself bounds the lock wait (not only a test that sets it).
+#[test]
+fn watch_sets_its_lock_wait() {
+    assert_eq!(WATCH_LOCK_WAIT, Duration::from_secs(30));
+    let src = include_str!("lib.rs");
+    let body = &src[src.find("pub async fn watch(mut self").unwrap()..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    assert!(body.contains("self.lock_wait = Some(WATCH_LOCK_WAIT);"), "{body}");
+}
+/// A relay the watch cannot reach reads as `retrying`, never `healthy`, and the attempt fails
+/// before the state lock is taken: the pool returns no events and no error for such a relay.
 #[test]
 fn a_watch_that_cannot_reach_its_relay_is_retrying_not_healthy() {
     let dir = tempfile::tempdir().unwrap();
     let h = home(dir.path(), "ws://127.0.0.1:9");
-    let mut w = home(dir.path(), "ws://127.0.0.1:9");
-    w.review_wait = Some(Duration::from_millis(200));
-    w.lock_wait = Some(Duration::from_millis(300));
-    std::thread::spawn(move || {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let _ = rt.block_on(w.watch_with(vec![]));
-    });
+    join_crew(&h);
+    // Held throughout: a watch that took the state lock before checking the relay would report
+    // the lock, not the relay.
+    let held = h.lock().unwrap();
+    let watch = start_watch(home(dir.path(), "ws://127.0.0.1:9"));
     let status = status_reaches(&h, "retrying", 25);
     assert_eq!(status.state, "retrying", "{status:?}");
     assert_eq!(status.last_error.as_deref(), Some("could not reach the relay"), "{status:?}");
+    stop_watch(watch);
+    drop(held);
 }
 // END watch health tests
 

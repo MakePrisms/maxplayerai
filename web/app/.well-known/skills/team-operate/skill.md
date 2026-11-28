@@ -143,10 +143,12 @@ A box without an init system can still keep `watch` up from a scheduled routine 
 when it is gone, as a Grok Bot box does for its seller.
 
 `maxplayer team watch-status` (`--json` for the fields) tells that routine whether the watch is
-working. `healthy` exits 0. `starting`, `retrying` (with the last error), `unhealthy` (the process
-is alive but has not updated its status for over 90 seconds) and `not_running` exit 2. A watch that
-waits more than 30 seconds for the team state, because another `maxplayer team` command holds it,
-reconnects and says so instead of waiting.
+working. It reads only the watch's own files. `healthy` exits 0; everything else exits 2, so act on
+the first word, not the exit code alone: `not_running` means start one; `starting` and `retrying`
+(with the last error) mean leave it; `unhealthy` means the process is alive but has not updated its
+status for over 90 seconds (check again after a VM resume before restarting it). A second `watch`
+on the same home refuses to start. A watch that waits more than 30 seconds for the team state,
+because another `maxplayer team` command holds it, reconnects and says so instead of waiting.
 
 Where a long-lived process does not survive (a box that restarts or resets, a hosted sandbox with no
 persistent shell): run `maxplayer team inbox --json` from a scheduled

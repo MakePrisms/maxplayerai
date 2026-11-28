@@ -140,11 +140,10 @@ fn print_entries(
     Ok(())
 }
 
-/// `--expires`: `90m`, `72h`, `3d`, or plain seconds.
 /// One readable line for `watch-status`: the state first (scripts key on it), then the pid and the
 /// last error when there is one.
 fn watch_status_line(status: &WatchStatus) -> String {
-    let mut line = status.state.clone();
+    let mut line = display_text(&status.state);
     if status.pid != 0 {
         line.push_str(&format!(" pid={}", status.pid));
     }
@@ -160,6 +159,7 @@ fn watch_status_line(status: &WatchStatus) -> String {
     line
 }
 
+/// `--expires`: `90m`, `72h`, `3d`, or plain seconds.
 fn expires_secs(raw: &str) -> Option<u64> {
     let (n, unit) = match raw.char_indices().last()? {
         (i, 'm') => (&raw[..i], 60),
@@ -273,6 +273,21 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         Some(r) => r,
         None => maxplayer_core::home::default_home_dir().map_err(|e| e.to_string())?,
     };
+    // Before the home is opened: it reads the watch's files only (no key, nothing created).
+    if args[0] == "watch-status" {
+        let json = match &args[1..] {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return usage_error(err, "usage: watch-status [--json]"),
+        };
+        let status = maxplayer_team::read_watch_status(&root)?;
+        if json {
+            writeln!(out, "{}", display_json(serde_json::to_value(&status)?))?;
+        } else {
+            writeln!(out, "{}", watch_status_line(&status))?;
+        }
+        return Ok(if status.healthy() { SUCCESS } else { RUNTIME_ERROR });
+    }
     let relay = match relay {
         Some(r) => r,
         None => {
@@ -422,17 +437,6 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 _ => return usage_error(err, "usage: watch [--notify <cmd> [args…]]"),
             };
             home.watch(notify).await?;
-        }
-        ("watch-status", []) => {
-            let status = home.watch_status()?;
-            if json {
-                writeln!(out, "{}", display_json(serde_json::to_value(&status)?))?;
-            } else {
-                writeln!(out, "{}", watch_status_line(&status))?;
-            }
-            if !status.healthy() {
-                return Ok(RUNTIME_ERROR);
-            }
         }
         ("clone", [team]) => writeln!(out, "{}", home.clone_repo(team, None).await?)?,
         ("clone", [team, dir]) => writeln!(out, "{}", home.clone_repo(team, Some(dir)).await?)?,
@@ -591,17 +595,19 @@ mod tests {
         (root, keys)
     }
 
-    /// `join` with no uuid joins the one pending invite; with none or several it joins nothing and
-    /// lists them. The local relay is not Buzz: the channel metadata (39000) and the add (9000)
-    /// Buzz would publish are posted by hand.
     #[test]
-    fn watch_status_exits_2_without_a_healthy_watch_and_0_with_one() {
-        // No relay is contacted: `watch-status` only reads the file a watch writes.
-        let (root, _) = home_on("ws://127.0.0.1:9");
-        let home = root.to_str().unwrap().to_owned();
-        let (code, out, err) = captured(&["--home", &home, "watch-status"]);
+    fn watch_status_reads_only_the_watch_files_and_exits_0_only_when_healthy() {
+        // A mistyped home: `not_running`, and nothing is created there (no key, no config).
+        let missing = std::env::temp_dir().join(format!("maxplayer-team-cli-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let (code, out, err) = captured(&["--home", missing.to_str().unwrap(), "watch-status"]);
         assert_eq!(code, RUNTIME_ERROR, "{out}{err}");
-        assert_eq!(out, "not_running: no watch has run on this home\n");
+        assert_eq!(out, "not_running: no watch is running on this home (its lock is not held)\n");
+        assert!(!missing.exists(), "watch-status created the home");
+
+        let (root, _) = home_on("ws://127.0.0.1:9");
+        std::fs::create_dir_all(root.join("team")).unwrap();
+        let home = root.to_str().unwrap().to_owned();
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
         let written = |state: &str, updated_at: u64| {
             let status = serde_json::json!({
@@ -611,7 +617,14 @@ mod tests {
             });
             std::fs::write(root.join("team/watch-status.json"), status.to_string()).unwrap();
         };
+        // A fresh healthy status but no watch holding the lock (a crashed watch): not running.
         written("healthy", now);
+        let (code, out, _) = captured(&["--home", &home, "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(out.starts_with("not_running"), "{out}");
+        // The lock held (by this process, standing in for the watch): read as written.
+        let lock = std::fs::File::create(root.join("team/watch.lock")).unwrap();
+        lock.lock().unwrap();
         let (code, out, err) = captured(&["--home", &home, "watch-status", "--json"]);
         assert_eq!(code, SUCCESS, "{out}{err}");
         let status: serde_json::Value = serde_json::from_str(&out).unwrap();
@@ -622,9 +635,15 @@ mod tests {
         assert_eq!(code, RUNTIME_ERROR);
         assert!(out.starts_with(&format!("unhealthy pid={}", std::process::id())), "{out}");
         assert!(out.contains("alive but stopped"), "{out}");
+        assert_eq!(captured(&["--home", &home, "watch-status", "extra"]).0, USAGE_ERROR);
         assert!(USAGE.contains("watch-status [--json]"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// `join` with no uuid joins the one pending invite; with none or several it joins nothing and
+    /// lists them. The local relay is not Buzz: the channel metadata (39000) and the add (9000)
+    /// Buzz would publish are posted by hand.
     #[test]
     fn team_join_without_a_uuid_takes_the_only_pending_invite() {
         let (rt, _relay, url) = relay();
