@@ -521,7 +521,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "job_id": { "type": "string", "description": "Offer event id (hex)" },
-                    "out": { "type": "string", "description": "Inline answers only: optional folder NAME (no path separators) under <home>/results. Refused for a git delivery, which stays in the buyer store (use extract_delivery with to)." },
+                    "out": { "type": "string", "description": "Inline answers only: optional folder NAME (no path separators) under <home>/results. Refused for a git delivery, which stays in the buyer store (read it with read_delivery, or copy it out with extract_delivery)." },
                     "accept_review_verdict": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Explicit buyer decision: I have seen this exact signed verdict and accept this delivery anyway. Pass the verdict event id from the refusal. Recorded only for this exact result; a different verdict or re-delivery fails closed. Never rewrites config or affects other jobs; an operator decision, not a retry." }
                 },
                 "required": ["job_id"],
@@ -1549,10 +1549,6 @@ mod tests {
         assert_eq!(response["result"]["serverInfo"]["name"], "maxplayer");
     }
 
-    // #98: get_result materializes a PAID delivery's files to <home>/results/<job_id> and returns
-    // {path, commit, files}. Builds a delivered-job fixture — a buyer store bare repo holding the
-    // commit under its retention ref + an accept-bind pinning that commit — then proves get_result
-    // writes the exact tree to the exact on-disk location.
     #[test]
     fn response_uses_newline_delimited_json_rpc() {
         let mut output = Vec::new();

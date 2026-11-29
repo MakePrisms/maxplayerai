@@ -788,7 +788,7 @@ pub(super) type TurnPayFuture<'a> = std::pin::Pin<
 
 /// The pay step of a turn settle, behind a seam so the ordering, lock and review-hold guards can be
 /// driven without a mint. Production is [`SealedTurnPay`]: the sealed `collect_turn_async` (accept,
-/// verify, budget gate, wallet send, materialize), and nothing else.
+/// verify, budget gate, wallet send, settle), and nothing else.
 pub(super) trait TurnPay: Send + Sync {
     fn pay<'a>(
         &'a self,

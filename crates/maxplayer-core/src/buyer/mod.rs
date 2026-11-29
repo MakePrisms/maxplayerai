@@ -1365,7 +1365,7 @@ fn with_close_deprecation(mut body: Value) -> Value {
 }
 
 /// Collect a delivered job: run the sealed pay path ([`collect::collect_async`] — accept-if-needed,
-/// verify integrity, budget-append + wallet melt, materialize) and, ONLY after it succeeds, flip
+/// verify integrity, budget-append + wallet melt, settle) and, ONLY after it succeeds, flip
 /// the reservation `reserved → spent` via [`lifecycle::settle_after_pay`]. The flip is never
 /// reached on a pay refusal, so a failed pay never over-states `available`.
 /// Failure of [`settle_job`].

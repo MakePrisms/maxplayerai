@@ -597,6 +597,12 @@ to `results/<job_id>` as today (`core/collect.rs:458 @e0262420`); turn n to `res
 Verification additionally checks the commit's single parent is the previous git turn's accepted commit.
 Closing is not part of collect: `reply close: true` (§10) is the one way to close a session.
 
+*Superseded since 0.8.2-rc2 (#1311, `docs/specs/settle-without-unpacking.md`):* a git turn is no
+longer written to `results/<job_id>` or `results/<job_id>-t<n>`; it stays in the buyer store and is
+read with `maxplayer delivery show <job_id> --turn <n> [<path>]` (MCP `read_delivery` with `turn`).
+Only an inline answer is still written: turn 1 to `results/<job_id>/answer.txt`, turn n to
+`results/<job_id>-t<n>/answer.txt`. `collect`'s `out` is refused for a git delivery and for turns 2 and later.
+
 *Found while implementing:* "previous git turn" skips inline turns (an inline turn keeps the base,
 §7.2), down to turn 1. When every earlier turn was inline, the seller's base is its own provisioning
 commit, which the buyer never saw, so the parent check is skipped and only the tip-match and

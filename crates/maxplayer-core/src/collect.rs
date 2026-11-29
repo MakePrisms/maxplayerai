@@ -1,10 +1,10 @@
-//! Buyer single-call collect: accept-if-needed, verify delivery integrity, auto-pay, materialize.
+//! Buyer single-call collect: accept-if-needed, verify delivery integrity, auto-pay, settle.
 //!
 //! The buyer's post-award receive flow is one atomic call. A buyer with just an awarded job and a
 //! delivered result calls `collect(job_id)` ONCE — no separate accept_claim step. `collect_async`
 //! composes the sealed [`authorize_pay`](crate::authorize_pay) money path — spend gate, budget,
 //! single-redeem, and mint-compat refusal all live there and are inherited here by construction —
-//! with a read-only checkout of the paid delivery's tree from the buyer store. It adds NO new money
+//! with settling the paid delivery in the buyer store (an inline answer is written as a file). It adds NO new money
 //! authority:
 //!
 //!   1. accept-if-needed: if no accept-bind exists yet, run the accept step ITSELF

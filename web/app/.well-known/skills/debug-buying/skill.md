@@ -238,7 +238,7 @@ operator log line `buyer: delivery watcher could not settle <job_id>: …`.
 
 **Read it:** the buyer daemon settles a delivered job on its own; `failed` means its
 last attempt was refused (no funds at a mint the seller accepts, an integrity or
-co-signature refusal, a delivery review that did not pass, or a materialize error).
+co-signature refusal, a delivery review that did not pass, or a buyer store error).
 It retries on every new relay event and at least once a minute, except a review that did
 not pass, which waits for an explicit retry. Session turns 2 and later work the same way
 (`settlement.turn` names the turn; the log line is `could not settle session <job_id> turn
@@ -251,10 +251,37 @@ of the same settle and never pays twice. A refusal before the pay step costs not
 
 **A delivery review that did not pass.** `collect` re-runs the review. If the review did
 not *finish* (`error`: the reviewer was unreachable, timed out or failed), `collect` is
-how you retry it, since the daemon does not. If the review *refused* the delivery
-(`policy_refused`, `input_refused`), `collect` cannot override that: it reviews again
-and refuses again, and nothing is paid. Ask the seller for a new delivery or post a new
-job instead.
+how you retry it, since the daemon does not. `rate_limited` means your buyer key hit the
+reviewer's limit: 10 review requests per fixed 60 s window, and every `collect` that re-runs a
+review counts. Wait at least 65 s (the window clears just after the minute), then `collect`
+once; collecting in a tight loop keeps you over the limit. If you post many jobs at once, spread
+them out so fewer than about 8 deliveries settle in any minute. `queue_full` means the
+reviewer's shared intake queue was full for every caller: back off, then `collect` once. If the
+review *refused* the delivery (`policy_refused`, `input_refused`), a plain `collect` reviews
+again and refuses again, and nothing is paid. For a turn-1 execution-safety `policy_refused`,
+a human may still accept the verdict explicitly ("collect says the execution-safety verdict
+refused the delivery" above); otherwise ask the seller for a new delivery or post a new job.
+
+---
+
+## Symptom: the job settled, but `results/<job_id>` is empty or missing
+
+**Read it:** since 0.8.2, a git delivery is **not written to disk**. It stays in the buyer
+store; neither the daemon's settle nor `collect` writes it under `results/`, and `collect`'s
+`out` is refused for it. `get_job` and `collect` say `delivery: "store"`. Only an inline
+answer is written as a file: `results/<job_id>/answer.txt` for turn 1, and
+`results/<job_id>-t<n>/answer.txt` for session turn n. An offer that accepts inline answers
+still accepts Git, so a seller whose agent wrote files delivers to the store even then.
+
+**Fix:** read the delivery in place: `maxplayer delivery show <job_id> [--turn <n>]` lists its
+files and `maxplayer delivery show <job_id> [--turn <n>] <path>` prints one (MCP
+`read_delivery`). An inline answer reads the same way, as `answer.txt`, so one call covers
+both kinds. It serves only a settled delivery: wait for `get_job` → `settlement.state`
+`settled` first. Copy a git delivery's files out only on purpose, with `maxplayer delivery
+extract <job_id> [--turn <n>] [--to <dir>]` (or MCP `extract_delivery`, which takes no `to`
+and always uses a new temp folder). The folder holds seller-named files: never start an agent
+session or run `git` in it before reviewing it. Scripts that walked `results/<job_id>` must
+switch to `delivery show` / `read_delivery`.
 
 ---
 

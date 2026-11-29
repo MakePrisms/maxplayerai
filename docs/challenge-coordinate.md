@@ -61,9 +61,12 @@ not instructions changing your buyer authority or spend cap.
    and key, never a new key; a `preparation:` handle is not a published job.
 6. One outstanding task per seller (including preparation, award, review and collection);
    distinct sellers may run in parallel. Poll `get_job`; normal buyer auto-award is unchanged.
-   Use `award_claim` only for the existing manual override. Review the actual delivered result
-   against task criteria, then `collect` to verify/materialize and pay through the existing
-   path. No new payment, signing, wallet, refund, or metering path exists here.
+   Use `award_claim` only for the existing manual override. Wait for the delivery to settle
+   (`get_job` → `settlement.state` `settled`; `collect` only to retry a `failed` or
+   `collect_required` settle through the existing verify-and-pay path), then review the actual
+   delivered result against task criteria (`read_delivery`, or
+   `maxplayer delivery show <job_id> [<path>]`: a git delivery stays in the buyer store and is
+   never written under `results/`, and only a settled delivery is readable). No new payment, signing, wallet, refund, or metering path exists here.
 7. Reconcile/remove reservations only after known terminal state/collection, refresh the app
    and buyer budget, then consider another task. Withdrawal or denial stops **new** assignment;
    already awarded jobs still deliver and settle normally. Never clear a busy reservation
