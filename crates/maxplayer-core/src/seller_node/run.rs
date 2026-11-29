@@ -23588,12 +23588,30 @@ esac"#,
         String,
         String,
     ) {
+        run_reviewed_hook_turn_tweaked(label, script, deadline_in, drain, |_| {}).await
+    }
+
+    /// [`run_reviewed_hook_turn`], with `tweak` applied to the seller's home before boot.
+    async fn run_reviewed_hook_turn_tweaked(
+        label: &str,
+        script: Vec<Result<Option<String>, String>>,
+        deadline_in: u64,
+        drain: bool,
+        tweak: impl FnOnce(&mut crate::home::MaxplayerHome),
+    ) -> (
+        nostr_relay_builder::prelude::LocalRelay,
+        String,
+        SellerNodeRunner,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         let relay = LocalRelay::new(RelayBuilder::default());
         relay.run().await.expect("relay run");
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
-            boot_hook_session_seller_with(label, &relay_url, "done", 0, true, true).await;
+            boot_hook_session_seller_tweaked(label, &relay_url, "done", 0, true, true, tweak).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
         let job_id = "d".repeat(64);
         seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
@@ -23726,6 +23744,37 @@ esac"#,
         let status = crate::review::state::read(&runner.node.home().root, &fid).unwrap();
         assert_eq!(status.state, "input_refused");
         assert!(status.retry.contains("does not apply to follow-ups"), "{status:?}");
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1467: a follow-up withheld before any review attempt (here the review config is invalid, so
+    /// `enabled` errors) is still written to the review status, and the buyer is told it could not
+    /// be reviewed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_withheld_before_review_is_written_to_the_review_status() {
+        let (relay, url, runner, root, job, fid) = run_reviewed_hook_turn_tweaked(
+            "hook-session-review-config-invalid",
+            vec![],
+            3_600,
+            false,
+            |home| home.config.review.timeout_seconds = 0,
+        )
+        .await;
+        assert!(hook_events(&root).is_empty(), "the hook never saw the follow-up");
+        assert_eq!(
+            runner.node.store().turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused)
+        );
+        let status = crate::review::state::read(&runner.node.home().root, &fid)
+            .expect("the withheld review is in the review status");
+        assert_ne!(status.state, "passed", "{status:?}");
+        let contents = turn_feedback_contents(&url, &job).await;
+        assert!(
+            contents.iter().any(|c| c.starts_with(super::session_run::REVIEW_UNAVAILABLE_FEEDBACK)),
+            "the buyer reads that it could not be reviewed: {contents:?}"
+        );
         runner.client.disconnect().await;
         relay.shutdown();
         let _ = std::fs::remove_dir_all(&root);

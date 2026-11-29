@@ -381,6 +381,9 @@ where
             Err(error) => error,
         };
         match pre_run_review_next(&error, at, deadline, attempt) {
+            // A drain that raced this error ends the review here, without logging a retry that
+            // will never happen.
+            PreRunReview::RetryIn(_) if drain.is_requested() => return FollowupReview::Drained,
             PreRunReview::RetryIn(wait) => {
                 opline!(
                     "seller node session job_id={job_id}: follow-up {fid} review blocked: {error}; retrying in {}s (attempt {})",
@@ -2950,8 +2953,6 @@ mod tests {
         })
     }
 
-    /// Instinct's rc5 report: the relay was "not connected" for a few seconds after the host woke,
-    /// and the one review attempt withheld turn 2 for good. Now it is asked again with backoff.
     /// A drain requested while a passing attempt resolves (inside one drain poll) still wins: no
     /// turn starts while the seller drains (advisor-2, #1465 round 2, N1).
     #[tokio::test(start_paused = true)]
@@ -3002,6 +3003,8 @@ mod tests {
         );
     }
 
+    /// Instinct's rc5 report: the relay was "not connected" for a few seconds after the host woke,
+    /// and the one review attempt withheld turn 2 for good. Now it is asked again with backoff.
     #[tokio::test(start_paused = true)]
     async fn followup_review_retries_a_relay_that_is_not_connected_yet() {
         let drain = shutdown::DrainSignal::new();
