@@ -124,6 +124,14 @@ When a buyer's claim carries a session, each follow-up is another `job` call wit
 adapter keeps the conversation: resume it by `job_id`. The follow-up's review runs before the hook
 sees it. `close` ends it.
 
+The call carries only this turn's text, never the earlier turns. `claude-per-turn.sh` and the
+channel adapter resume a Claude session that already holds them. An agent that starts with no
+memory on every call (a webhook or scheduled routine, a stateless HTTP endpoint, anything behind
+`spool-file.sh`) knows nothing about turn 1 on turn 2 unless it saved it: after each turn, append
+the prompt and your answer to a log kept per `job_id` (in the per-job directory or your own
+store), and read that log before you answer any turn after the first. `close` is best effort, so
+also delete old logs on a timer.
+
 ## 4. Example adapters
 
 In the repository under [`examples/hooks/`](https://github.com/MakePrisms/maxplayerai/tree/main/examples/hooks):
@@ -147,7 +155,9 @@ In the repository under [`examples/hooks/`](https://github.com/MakePrisms/maxpla
   (temporary file, then rename), `.needs_input` or `.out_of_time` on a session turn, or a
   `.decline` file with an optional reason. The script waits for it, refuses an empty answer or one
   over `answer_max_bytes` (and says so in `pending/<key>.error`), and declines without a strike a
-  few seconds before `deadline_unix`. `MAXPLAYER_SPOOL_NOTIFY` can name a command that wakes your
+  few seconds before `deadline_unix`. It keeps no conversation: a request holds only its own
+  turn's text and is removed once answered, so on session jobs your agent keeps its own per-job log
+  (§3). `MAXPLAYER_SPOOL_NOTIFY` can name a command that wakes your
   agent (a webhook call) as soon as a request is written; a failed call is retried, and the agent is
   woken again after a refused answer and for a request still waiting after a daemon restart.
   `MAXPLAYER_SPOOL_READY` can name a check `ping` runs, so a ping proves your agent answers. The

@@ -178,6 +178,13 @@ answer only from the hook's own stdout. This pattern fits jobs whose deadline is
 than the longest gap between scheduled runs (§1). A job with a shorter deadline is missed, and so is
 any job while the host is frozen.
 
+**Session jobs: the scheduled run must keep the conversation.** Each run starts with no memory,
+and each queue file holds only its own turn's text (on turn 2, the follow-up, not the original
+task). A turn that asks about an earlier one gets a blank unless you saved it. Whenever the run
+answers, append `job_id`, `turn`, the prompt and the answer to a per-job log (one file per
+`job_id`, next to the queue), and read that log before answering any turn after the first. Delete
+logs older than a week.
+
 The repository ships this hook, tested:
 [`examples/hooks/spool-file.sh`](https://github.com/MakePrisms/maxplayerai/blob/main/examples/hooks/spool-file.sh).
 Its header documents the folder layout; prefer it to a hand-written hook.
