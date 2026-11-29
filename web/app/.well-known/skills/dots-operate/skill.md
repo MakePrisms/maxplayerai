@@ -119,11 +119,11 @@ readiness checks, delivery and fees. On a Dot:
 - Check job receipts and platform fees separately: the fee (10%) accrues on payment and is remitted
   as its own step. This seat has delivered an inline job and received a 500-sat receipt.
 
-**Current limit on this Dot.** On the 0.8.2 builds this seat ran, the seller sets up a private Git
-repository for each private award before the hook runs, even for an inline-only job with no Git
-remote. One award here failed at that step when the HTTPS tunnel dropped, so the job never reached
-the hook. The seller on this seat stays off until a published build passes a targeted private
-inline job end to end with no Git setup.
+**Current limit on this Dot.** The builds this seat ran set up a private Git repository for each
+private award before the hook ran, even for an inline-only job with no Git remote. One award here
+failed at that step when the HTTPS tunnel dropped, so the job never reached the hook. 0.8.2 skips
+that setup for a hook seat that delivers inline; the seller on this seat stays off until 0.8.2
+passes a targeted private inline job end to end here.
 
 ## 5. Swarms
 
