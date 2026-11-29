@@ -502,8 +502,28 @@ mod checks {
         pub(super) version: Option<String>,
         /// The file it was started from, against this binary ([`exe_of`]).
         pub(super) exe: Exe,
-        /// Why it could not be checked (no `status` answer, or its process not visible from here).
-        pub(super) problem: Option<String>,
+        /// What could not be checked, reported whatever the version says.
+        pub(super) problem: Option<Problem>,
+    }
+
+    /// What `doctor` could not check about a running daemon; each kind has its own advice.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum Problem {
+        /// The buyer did not answer `status` in time (it may only be busy).
+        NoAnswer(String),
+        /// It answered, or its lock was read, but not usably (an RPC error, no version, a bad reply).
+        BadAnswer(String),
+        /// Its process is not visible from here: another user, another pid namespace, or (a seller
+        /// that records no pid, without `/proc/locks`) older than drain or still starting.
+        NotVisible(String),
+    }
+
+    impl Problem {
+        fn text(&self) -> &str {
+            match self {
+                Self::NoAnswer(text) | Self::BadAnswer(text) | Self::NotVisible(text) => text,
+            }
+        }
     }
 
     /// The file a process was started from, against this binary.
@@ -555,7 +575,7 @@ mod checks {
     /// the old code until it is restarted, and nothing said so.
     pub(super) fn check_running_daemons(root: &Path) -> Check {
         let mut found = Vec::new();
-        found.extend(buyer_daemon(root));
+        found.extend(buyer_daemon(root, STATUS_WAIT));
         found.extend(seller_daemon(root));
         check_running_daemons_from(maxplayer_core::version(), &found)
     }
@@ -563,39 +583,41 @@ mod checks {
     /// The buyer daemon serving this home, if any, as its `status` describes it. Its pid is used
     /// only once confirmed to hold `buyer.lock` from here (a daemon in another pid namespace reports
     /// a pid that names some other process here).
-    fn buyer_daemon(root: &Path) -> Option<RunningDaemon> {
+    pub(super) fn buyer_daemon(root: &Path, wait: Duration) -> Option<RunningDaemon> {
         use maxplayer_core::buyer::client::{ClientError, status_within};
         let sock = root.join(maxplayer_core::buyer::SOCKET_FILE);
         let lock = root.join(maxplayer_core::buyer::LOCK_FILE);
         if !crate::daemon::serving(&sock, &lock) {
             return None;
         }
-        let daemon = |pid, version, exe, problem: Option<String>| RunningDaemon { role: "buyer", pid, version, exe, problem };
-        let asked = std::time::Instant::now();
-        let result = match status_within(&sock, STATUS_WAIT) {
+        let unanswered = |problem| Some(RunningDaemon { role: "buyer", pid: None, version: None, exe: Exe::Unknown, problem: Some(problem) });
+        let result = match status_within(&sock, wait) {
             Ok(response) => match (response.result, response.error) {
                 (Some(result), _) => result,
                 (None, error) => {
                     let why = error.map_or_else(|| "no result".to_owned(), |e| e.message);
-                    return Some(daemon(None, None, Exe::Unknown, Some(format!("answered `status` with an error: {why}"))));
+                    return unanswered(Problem::BadAnswer(format!("answered `status` with an error: {why}")));
                 }
             },
             // Stopped between the probe and the call: nothing is running.
             Err(ClientError::NotRunning(_)) => return None,
-            Err(ClientError::Io(_)) if asked.elapsed() >= STATUS_WAIT => {
-                return Some(daemon(None, None, Exe::Unknown, Some(format!("did not answer `status` within {} s", STATUS_WAIT.as_secs()))));
+            Err(ClientError::Timeout(_)) => {
+                return unanswered(Problem::NoAnswer(format!("did not answer `status` within {} s", wait.as_secs_f32())));
             }
-            Err(error) => return Some(daemon(None, None, Exe::Unknown, Some(format!("`status` failed: {error}")))),
+            Err(error) => return unanswered(Problem::BadAnswer(format!("`status` failed: {error}"))),
         };
         let version = result["version"].as_str().map(str::to_owned);
         let reported = result["pid"].as_u64().and_then(|pid| u32::try_from(pid).ok());
         let pid = reported.filter(|pid| maxplayer_core::seller_node::lock::still_holding(*pid, &lock));
         let problem = match (reported, pid, &version) {
-            (_, _, None) => Some("answered `status` without a version".to_owned()),
-            (Some(reported), None, _) => Some(format!("reports pid {reported}, which does not hold its lock from here")),
+            (_, _, None) => Some(Problem::BadAnswer("answered `status` without a version".to_owned())),
+            (None, _, _) => Some(Problem::BadAnswer("answered `status` without a pid".to_owned())),
+            (Some(reported), None, _) => Some(Problem::NotVisible(format!(
+                "reports pid {reported}, which does not hold its lock from here (another user or pid namespace)"
+            ))),
             _ => None,
         };
-        Some(daemon(pid, version, pid.map_or(Exe::Unknown, exe_of), problem))
+        Some(RunningDaemon { role: "buyer", pid, version, exe: pid.map_or(Exe::Unknown, exe_of), problem })
     }
 
     /// The seller node holding this home's seller lock, if any. Its pid is the one it recorded, or
@@ -605,67 +627,71 @@ mod checks {
         use maxplayer_core::seller_node::lock::{self, LockHolder};
         let path = root.join(maxplayer_core::seller_node::LOCK_FILE);
         let daemon = |pid, exe, problem| RunningDaemon { role: "seller", pid, version: None, exe, problem };
+        let hidden = |why: &str| {
+            daemon(None, Exe::Unknown, Some(Problem::NotVisible(format!("holds the seller lock, but its process is not visible from here ({why})"))))
+        };
         match lock::holder(&path) {
             Ok(LockHolder::Free) => None,
-            Ok(LockHolder::Pid(_) | LockHolder::Unrecorded) => Some(match lock::identify(&path) {
+            Ok(holder) => Some(match lock::identify(&path) {
                 Some(pid) => daemon(Some(pid), exe_of(pid), None),
-                None => daemon(
-                    None,
-                    Exe::Unknown,
-                    Some("holds the seller lock, but its process is not visible from here (another user or container, or still starting)".to_owned()),
-                ),
+                None if holder == LockHolder::Unrecorded => {
+                    hidden("it recorded no pid: older than `seller drain`, or still starting; or another user or container")
+                }
+                None => hidden("another user or container"),
             }),
-            Err(error) => Some(daemon(None, Exe::Unknown, Some(format!("its seller lock could not be read: {error}")))),
+            Err(error) => Some(daemon(None, Exe::Unknown, Some(Problem::BadAnswer(format!("holds a seller lock that could not be read: {error}"))))),
         }
     }
 
     pub(super) fn check_running_daemons_from(this: &str, found: &[RunningDaemon]) -> Check {
+        use std::cmp::Ordering;
         if found.is_empty() {
             return Check::pass(RUNNING_DAEMONS_CHECK, "no buyer or seller daemon is running on this home");
         }
         let (mut old, mut issues, mut fine) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut old_roles, mut issue_roles) = (Vec::new(), Vec::new());
+        let mut old_roles = Vec::new();
+        let mut problems: Vec<(&'static str, &Problem)> = Vec::new();
         for daemon in found {
             let name = match daemon.pid {
                 Some(pid) => format!("{} daemon pid {pid}", daemon.role),
                 None => format!("{} daemon", daemon.role),
             };
-            let stale = |text: String, old: &mut Vec<String>, roles: &mut Vec<&'static str>| {
-                old.push(text);
-                roles.push(daemon.role);
-            };
-            match (&daemon.version, &daemon.exe) {
+            // (stale, text) from what its version and executable say.
+            let verdict = match (&daemon.version, &daemon.exe) {
                 (Some(version), exe) => match compare_versions(version, this) {
-                    std::cmp::Ordering::Less => stale(format!("{name} runs {version}"), &mut old, &mut old_roles),
-                    std::cmp::Ordering::Greater => fine.push(format!("{name} runs {version}, newer than this binary")),
-                    std::cmp::Ordering::Equal if *exe == Exe::Replaced => stale(
-                        format!("{name} runs {version} from a binary that has since been replaced"),
-                        &mut old,
-                        &mut old_roles,
-                    ),
-                    std::cmp::Ordering::Equal => fine.push(format!("{name} ({version})")),
-                },
-                (None, Exe::Replaced) => {
-                    stale(format!("{name} runs a binary that has since been replaced"), &mut old, &mut old_roles)
-                }
-                (None, Exe::Other(path)) => {
-                    stale(format!("{name} was started from {path}, not from this binary's file"), &mut old, &mut old_roles)
-                }
-                (None, Exe::This) => fine.push(format!("{name} (started from this binary's file)")),
-                (None, Exe::Unknown) => match &daemon.problem {
-                    Some(problem) => {
-                        issues.push(format!("{name} {problem}"));
-                        issue_roles.push(daemon.role);
+                    Ordering::Less => Some((true, format!("{name} runs {version}"))),
+                    Ordering::Greater => Some((false, format!("{name} runs {version}, newer than this binary"))),
+                    Ordering::Equal if *exe == Exe::Replaced => {
+                        Some((true, format!("{name} runs {version} from a binary that has since been replaced")))
                     }
-                    None => fine.push(format!("{name} (version not readable from here)")),
+                    Ordering::Equal => Some((false, format!("{name} ({version})"))),
                 },
+                (None, Exe::Replaced) => Some((true, format!("{name} runs a binary that has since been replaced"))),
+                (None, Exe::Other(path)) => Some((true, format!("{name} was started from {path}, not from this binary's file"))),
+                // Without a version, its file alone is no clean bill of health when something
+                // else about it could not be checked.
+                (None, _) if daemon.problem.is_some() => None,
+                (None, Exe::This) => Some((false, format!("{name} (started from this binary's file)"))),
+                (None, Exe::Unknown) => Some((false, format!("{name} (version not readable from here)"))),
+            };
+            match verdict {
+                Some((true, text)) => {
+                    old.push(text);
+                    old_roles.push(daemon.role);
+                }
+                Some((false, text)) => fine.push(text),
+                None => {}
+            }
+            if let Some(problem) = &daemon.problem {
+                issues.push(format!("{name} {}", problem.text()));
+                problems.push((daemon.role, problem));
             }
         }
         if old.is_empty() && issues.is_empty() {
             return Check::pass(RUNNING_DAEMONS_CHECK, fine.join("; "));
         }
         let mut detail = old.clone();
-        detail.extend(issues.iter().cloned());
+        detail.extend(issues);
         detail.extend(fine);
         let mut hint = Vec::new();
         if old_roles.contains(&"seller") {
@@ -677,11 +703,18 @@ mod checks {
         if !old.is_empty() {
             hint.push("`maxplayer mcp` 0.8.2 and later moves to a new binary on its own; restart an older one.");
         }
-        if issue_roles.contains(&"buyer") {
-            hint.push("a busy buyer daemon can take over 3 s to answer (`status` reads the wallet); if it stays unresponsive, stop it by its pid and the next money tool starts a new one.");
+        let has = |role: &str, kind: fn(&Problem) -> bool| problems.iter().any(|(r, p)| *r == role && kind(p));
+        if has("buyer", |p| matches!(p, Problem::NoAnswer(_))) {
+            hint.push("a busy buyer daemon can take over 3 s to answer (`status` reads the wallet); if it stays unresponsive, stop it (`pgrep -af 'buyer serve'`) and the next money tool starts a new one.");
         }
-        if issue_roles.contains(&"seller") {
-            hint.push("check the seller's version where it runs (`maxplayer --version` in its container or as its user).");
+        if has("buyer", |p| matches!(p, Problem::BadAnswer(_))) {
+            hint.push("run `maxplayer buyer status` on this home to see the buyer daemon's full answer.");
+        }
+        if problems.iter().any(|(_, p)| matches!(p, Problem::NotVisible(_))) {
+            hint.push("check the version where it runs (`maxplayer --version` as its user or in its container) and restart it there.");
+        }
+        if has("seller", |p| matches!(p, Problem::BadAnswer(_))) {
+            hint.push("check that this user can read the home's `seller.lock`.");
         }
         let summary = if old.is_empty() { detail.join("; ") } else { format!("{}; this binary is maxplayer {this}", detail.join("; ")) };
         Check::warn(RUNNING_DAEMONS_CHECK, summary, hint.join(" "))
@@ -7211,6 +7244,8 @@ mod tests {
         // ...and the two version rows: maxplayer itself (on every home) and the installed mint.
         assert!(buyer.contains("maxplayer version"), "doctor report: {buyer}");
         assert!(buyer.contains("maxplayer-mint version"), "doctor report: {buyer}");
+        // ...and whether a daemon on this home runs an older binary.
+        assert!(buyer.contains("running daemons"), "doctor report: {buyer}");
 
         maxplayer_core::home::save_config(&mut home, |config| {
             config.seller = Some(seller_for_agents(vec!["claude".into()], vec!["claude-agent-acp".into()]));
@@ -7325,7 +7360,7 @@ mod tests {
     #[cfg(feature = "wallet")]
     #[test]
     fn running_daemons_are_compared_with_this_binary() {
-        use checks::{Exe, RunningDaemon, check_running_daemons_from};
+        use checks::{Exe, Problem, RunningDaemon, check_running_daemons_from};
         let this = maxplayer_core::version();
         let daemon = |role, pid, version: Option<&str>, exe| RunningDaemon {
             role,
@@ -7373,24 +7408,43 @@ mod tests {
         assert!(unknown.render().contains("version not readable"), "{}", unknown.render());
 
         // A buyer that did not answer does not hide a stale seller after it.
-        let silent = RunningDaemon { problem: Some("did not answer `status` within 3 s".into()), ..daemon("buyer", None, None, Exe::Unknown) };
+        let silent = RunningDaemon { problem: Some(Problem::NoAnswer("did not answer `status` within 3 s".into())), ..daemon("buyer", None, None, Exe::Unknown) };
         let both = check_running_daemons_from(this, &[silent, daemon("seller", Some(11), None, Exe::Replaced)]);
         assert_eq!(both.status, Status::Warn, "{}", both.render());
         let text = both.render();
         assert!(text.contains("buyer daemon did not answer `status` within 3 s"), "{text}");
         assert!(text.contains("seller daemon pid 11 runs a binary that has since been replaced"), "{text}");
         assert!(text.contains("busy buyer daemon"), "{text}");
-        let hidden = RunningDaemon { problem: Some("holds the seller lock, but its process is not visible from here".into()), ..daemon("seller", None, None, Exe::Unknown) };
+        let hidden = RunningDaemon { problem: Some(Problem::NotVisible("holds the seller lock, but its process is not visible from here".into())), ..daemon("seller", None, None, Exe::Unknown) };
         let hidden = check_running_daemons_from(this, &[hidden]);
         assert_eq!(hidden.status, Status::Warn, "{}", hidden.render());
         assert!(hidden.render().contains("not visible from here"), "{}", hidden.render());
+        assert!(!hidden.render().contains("busy buyer"), "{}", hidden.render());
+        // A problem is reported whatever the version or file says: a current version from a pid not
+        // visible here, and a reply without a version from a process started from this binary.
+        let unconfirmed = RunningDaemon {
+            problem: Some(Problem::NotVisible("reports pid 1, which does not hold its lock from here".into())),
+            ..daemon("buyer", None, Some(this), Exe::Unknown)
+        };
+        let unconfirmed = check_running_daemons_from(this, &[unconfirmed]);
+        assert_eq!(unconfirmed.status, Status::Warn, "{}", unconfirmed.render());
+        assert!(unconfirmed.render().contains("reports pid 1, which does not hold its lock"), "{}", unconfirmed.render());
+        assert!(!unconfirmed.render().contains("busy buyer"), "only a timeout reads as busy: {}", unconfirmed.render());
+        let versionless = RunningDaemon {
+            problem: Some(Problem::BadAnswer("answered `status` without a version".into())),
+            ..daemon("buyer", Some(10), None, Exe::This)
+        };
+        let versionless = check_running_daemons_from(this, &[versionless]);
+        assert_eq!(versionless.status, Status::Warn, "{}", versionless.render());
+        assert!(!versionless.render().contains("started from this binary"), "{}", versionless.render());
+        assert!(versionless.render().contains("maxplayer buyer status"), "{}", versionless.render());
         assert_eq!(exit_code(&[older, replaced, both, hidden]), SUCCESS, "advisory only");
     }
 
     /// A child process killed and reaped when dropped, so a failed assertion leaves nothing running.
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "wallet", target_os = "linux"))]
     struct Reaped(std::process::Child);
-    #[cfg(target_os = "linux")]
+    #[cfg(all(feature = "wallet", target_os = "linux"))]
     impl Drop for Reaped {
         fn drop(&mut self) {
             let _ = self.0.kill();
@@ -7480,6 +7534,66 @@ mod tests {
         assert_eq!(old.status, Status::Warn, "{}", old.render());
         assert!(old.render().contains(&format!("buyer daemon pid {me} runs 0.0.1")), "{}", old.render());
         drop((seller, lock));
+    }
+
+    /// The buyer daemon's answers, through the real socket: a current daemon, an RPC error, a reply
+    /// without a version, a pid that does not hold its lock here, and no answer at all are each
+    /// reported as such.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn doctor_reports_what_a_buyer_daemon_answers() {
+        use checks::{Problem, buyer_daemon};
+        use std::io::{BufRead, BufReader, Write};
+        let me = std::process::id();
+        let this = maxplayer_core::version();
+        let ask = |reply: Option<serde_json::Value>| {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let lock = std::fs::File::create(root.join(maxplayer_core::buyer::LOCK_FILE)).unwrap();
+            lock.lock().unwrap();
+            let listener = std::os::unix::net::UnixListener::bind(root.join(maxplayer_core::buyer::SOCKET_FILE)).unwrap();
+            // `serving` connects once without a request; the next connection is the `status` call.
+            let server = std::thread::spawn(move || {
+                for _ in 0..2 {
+                    let (stream, _) = listener.accept().unwrap();
+                    let mut line = String::new();
+                    BufReader::new(&stream).read_line(&mut line).unwrap();
+                    if line.is_empty() {
+                        continue;
+                    }
+                    match reply {
+                        Some(reply) => (&stream).write_all(format!("{reply}\n").as_bytes()).unwrap(),
+                        // Silent: hold the connection until the client gives up and closes it.
+                        None => {
+                            let _ = BufReader::new(&stream).read_line(&mut String::new());
+                        }
+                    }
+                    return;
+                }
+                panic!("no status request");
+            });
+            let found = buyer_daemon(&root, std::time::Duration::from_millis(300));
+            server.join().unwrap();
+            drop((lock, dir));
+            found.expect("a buyer daemon holds the home")
+        };
+        let current = ask(Some(serde_json::json!({"id": 1, "result": {"pid": me, "version": this}})));
+        assert_eq!((current.pid, current.version.as_deref(), current.problem), (Some(me), Some(this), None));
+
+        let error = ask(Some(serde_json::json!({"id": 1, "error": {"code": -32000, "message": "store locked"}})));
+        assert_eq!(error.problem, Some(Problem::BadAnswer("answered `status` with an error: store locked".into())));
+
+        let versionless = ask(Some(serde_json::json!({"id": 1, "result": {"pid": me}})));
+        assert_eq!(versionless.pid, Some(me));
+        assert_eq!(versionless.problem, Some(Problem::BadAnswer("answered `status` without a version".into())));
+
+        // Pid 1 never holds this temp home's lock (and is not ours to inspect).
+        let elsewhere = ask(Some(serde_json::json!({"id": 1, "result": {"pid": 1, "version": this}})));
+        assert_eq!(elsewhere.pid, None, "an unconfirmed pid is not inspected");
+        assert!(matches!(&elsewhere.problem, Some(Problem::NotVisible(text)) if text.contains("reports pid 1")), "{:?}", elsewhere.problem);
+
+        let silent = ask(None);
+        assert!(matches!(&silent.problem, Some(Problem::NoAnswer(text)) if text.contains("did not answer")), "{:?}", silent.problem);
     }
 
     // #745's ruled-out bypass, pinned: the refusal for an environment failure must NOT advertise

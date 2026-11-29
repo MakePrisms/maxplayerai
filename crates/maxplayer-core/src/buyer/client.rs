@@ -21,6 +21,8 @@ pub enum ClientError {
     NotRunning(String),
     /// Transport / framing failure.
     Io(String),
+    /// No reply within the timeout a caller set ([`status_within`]).
+    Timeout(String),
     /// The response could not be decoded.
     Decode(String),
 }
@@ -33,6 +35,7 @@ impl std::fmt::Display for ClientError {
                 "no maxplayer buyer is listening ({message}); start it with `maxplayer buyer serve`"
             ),
             Self::Io(message) => write!(formatter, "buyer client io error: {message}"),
+            Self::Timeout(message) => write!(formatter, "buyer daemon did not answer in time: {message}"),
             Self::Decode(message) => write!(formatter, "buyer client decode error: {message}"),
         }
     }
@@ -64,22 +67,24 @@ fn call_on(stream: UnixStream, method: &str, params: Value) -> Result<Response, 
     line.push('\n');
 
     let mut writer = &stream;
-    writer
-        .write_all(line.as_bytes())
-        .map_err(|error| ClientError::Io(error.to_string()))?;
-    writer
-        .flush()
-        .map_err(|error| ClientError::Io(error.to_string()))?;
+    writer.write_all(line.as_bytes()).map_err(io_error)?;
+    writer.flush().map_err(io_error)?;
 
     let mut reader = BufReader::new(&stream);
     let mut response_line = String::new();
-    reader
-        .read_line(&mut response_line)
-        .map_err(|error| ClientError::Io(error.to_string()))?;
+    reader.read_line(&mut response_line).map_err(io_error)?;
     if response_line.trim().is_empty() {
         return Err(ClientError::Io("empty response from buyer".into()));
     }
     serde_json::from_str(response_line.trim()).map_err(|error| ClientError::Decode(error.to_string()))
+}
+
+/// A stream error; a read or write timeout set on the stream is [`ClientError::Timeout`].
+fn io_error(error: std::io::Error) -> ClientError {
+    match error.kind() {
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => ClientError::Timeout(error.to_string()),
+        _ => ClientError::Io(error.to_string()),
+    }
 }
 
 /// Convenience: call `status` and return the raw response.
@@ -111,7 +116,7 @@ mod tests {
         let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
         let started = std::time::Instant::now();
         let result = status_within(&sock, std::time::Duration::from_millis(200));
-        assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
+        assert!(matches!(result, Err(ClientError::Timeout(_))), "{result:?}");
         assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
         drop(listener);
     }
