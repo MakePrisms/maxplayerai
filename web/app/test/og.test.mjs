@@ -84,11 +84,15 @@ test("every page has canonical, og:* and twitter:* tags with its own title and d
     assert.equal(one(head, "property", "og:url", page), url, `${page}: og:url`);
     assert.equal(one(head, "property", "og:type", page), "website");
     assert.equal(one(head, "property", "og:site_name", page), "Maxplayer");
-    assert.equal(one(head, "property", "og:title", page), title, `${page}: og:title matches <title>`);
+    // The home page's tab says "Maxplayer - Team" (Bob, 2026-11-21), but its share card says just
+    // "Maxplayer": Apple's link previews (iMessage, Slack on macOS) drop a leading "<og:site_name> - "
+    // from og:title, so "Maxplayer - Team" previewed as "Team" (Bob, 2026-11-29).
+    const cardTitle = page === "index.html" ? "Maxplayer" : title;
+    assert.equal(one(head, "property", "og:title", page), cardTitle, `${page}: og:title matches <title>`);
     assert.equal(one(head, "property", "og:description", page), description, `${page}: og:description matches description`);
     assert.equal(one(head, "name", "twitter:card", page), "summary_large_image");
     assert.equal(one(head, "name", "twitter:site", page), "@maxplayerai");
-    assert.equal(one(head, "name", "twitter:title", page), title, `${page}: twitter:title`);
+    assert.equal(one(head, "name", "twitter:title", page), cardTitle, `${page}: twitter:title`);
     assert.equal(one(head, "name", "twitter:description", page), description, `${page}: twitter:description`);
 
     const image = one(head, "property", "og:image", page);
