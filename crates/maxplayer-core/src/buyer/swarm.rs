@@ -55,10 +55,37 @@ pub(crate) enum Progress {
         context_reset: bool,
     },
     /// Over without a delivery to pay. `released`: no funds are held for it any more.
+    /// `session_open`: a session turn the seller refused while keeping its session parked (it did
+    /// not deliver; the buyer may send that turn again), so the next turn still rides the session.
+    /// False for a job (turn 1), a turn with no response, and a session the seller ended.
     Failed {
         reason: String,
         released: bool,
+        session_open: bool,
     },
+}
+
+/// How a task that would have ridden a session, but found it ended, says it went out as a new job.
+const NEW_JOB_NOTE: &str = "new job: ";
+
+/// The new-job note an outcome carries ([`NEW_JOB_NOTE`] to its end, without the wrapping paren).
+fn new_job_note(outcome: Option<&str>) -> Option<&str> {
+    let outcome = outcome?;
+    let at = outcome.find(NEW_JOB_NOTE)?;
+    let note = &outcome[at..];
+    Some(if at > 0 {
+        note.strip_suffix(')').unwrap_or(note)
+    } else {
+        note
+    })
+}
+
+/// `outcome`, keeping the new-job note `previous` carried.
+fn with_new_job_note(outcome: &str, previous: Option<&str>) -> String {
+    match new_job_note(previous) {
+        Some(note) if !outcome.contains(note) => format!("{outcome} ({note})"),
+        _ => outcome.to_owned(),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,8 +511,9 @@ impl Engine {
         now: u64,
     ) -> Result<(), String> {
         let answer = answer.map(|a| a.chars().take(ANSWER_MAX_CHARS).collect::<String>());
+        let outcome = with_new_job_note(outcome, t.outcome.as_deref());
         self.store
-            .finish_swarm_task(t.id, state, outcome, answer.as_deref(), released, now)
+            .finish_swarm_task(t.id, state, &outcome, answer.as_deref(), released, now)
             .map_err(es)
     }
 
@@ -591,8 +619,19 @@ impl Engine {
                         .put_swarm_session(&t.job, seller, &job_id, n, state, now)
                         .map_err(es)
                 }
-                Progress::Failed { reason, released } => {
+                Progress::Failed {
+                    reason,
+                    released,
+                    session_open,
+                } => {
                     self.finish(t, "failed", &reason, None, released, now)?;
+                    // The seller keeps its session parked after a turn it did not deliver (the
+                    // buyer may send that turn again): the session stays open at its last settled
+                    // turn and the next task rides it. Only a session the seller ended
+                    // (`session_expired`) or a turn with no response ends it here.
+                    if session_open {
+                        return Ok(());
+                    }
                     self.session_dead(t, now)
                 }
                 Progress::Pending if now > deadline + EXPIRED_GRACE_SECS => {
@@ -619,7 +658,8 @@ impl Engine {
             }
             let params: Value =
                 serde_json::from_str(t.params_json.as_deref().unwrap_or("null")).map_err(es)?;
-            return self.post(io, t.id, params, now).await;
+            let note = new_job_note(t.outcome.as_deref()).map(str::to_owned);
+            return self.post(io, t.id, params, note.as_deref(), now).await;
         };
         let view = io.task(job_id).await?;
         if let (Some(at), None) = (view.awarded_at, t.awarded_at_unix) {
@@ -649,9 +689,9 @@ impl Engine {
                 }
                 Ok(())
             }
-            Progress::Failed { reason, released } => {
-                self.finish(t, "failed", &reason, None, released, now)
-            }
+            Progress::Failed {
+                reason, released, ..
+            } => self.finish(t, "failed", &reason, None, released, now),
             Progress::Pending if now > deadline + EXPIRED_GRACE_SECS => {
                 let outcome = format!(
                     "expired: no delivery {EXPIRED_GRACE_SECS}s after its deadline; seller freed"
@@ -663,22 +703,40 @@ impl Engine {
         }
     }
 
+    /// `note`: the task went out as a new job because its session had ended; every outcome it
+    /// gets from here on keeps saying so.
     async fn post<I: SwarmIo + ?Sized>(
         &self,
         io: &I,
         id: i64,
         params: Value,
+        note: Option<&str>,
         now: u64,
     ) -> Result<(), String> {
+        let noted = |outcome: &str| match note {
+            Some(note) if !outcome.is_empty() => format!("{outcome} ({note})"),
+            Some(note) => note.to_owned(),
+            None => outcome.to_owned(),
+        };
         match io.post(params).await {
-            Ok(Some(job_id)) => self.store.set_swarm_task_job(id, &job_id, now).map_err(es),
+            Ok(Some(job_id)) => {
+                self.store
+                    .set_swarm_task_job(id, &job_id, now)
+                    .map_err(es)?;
+                if note.is_some() {
+                    self.store
+                        .set_swarm_task_outcome(id, &noted(""), false, now)
+                        .map_err(es)?;
+                }
+                Ok(())
+            }
             Ok(None) => self
                 .store
-                .set_swarm_task_outcome(id, "preparing", false, now)
+                .set_swarm_task_outcome(id, &noted("preparing"), false, now)
                 .map_err(es),
             Err(e) => {
                 self.store
-                    .set_swarm_task_outcome(id, &format!("post failed: {e}"), false, now)
+                    .set_swarm_task_outcome(id, &noted(&format!("post failed: {e}")), false, now)
                     .map_err(es)?;
                 Err(format!("post failed: {e}"))
             }
@@ -1117,6 +1175,16 @@ impl Engine {
         } else {
             None
         };
+        // A task that would have ridden this seller's session, which has ended: it goes out as a
+        // new job (turn 1, a fresh agent conversation), and its outcome says so.
+        let ended = if session.is_none() && self.sessions && rides_session(task, secs) {
+            self.store
+                .swarm_session(&job.d, seller)
+                .map_err(es)?
+                .filter(|s| matches!(s.state.as_str(), "dead" | "closed"))
+        } else {
+            None
+        };
         if let Some(s) = session {
             let next = s.last_turn + 1;
             if !self
@@ -1158,7 +1226,19 @@ impl Engine {
         {
             return Ok(false);
         }
-        self.post(io, task.id, params, now).await?;
+        let note = ended.map(|s| {
+            let how = if s.state == "closed" {
+                "was closed"
+            } else {
+                "had ended, its last turn failed or expired"
+            };
+            format!(
+                "{NEW_JOB_NOTE}the session with this seller (job {}, turn {}) {how}; this task is \
+                 turn 1 of a new job with no earlier context",
+                s.job_id, s.last_turn
+            )
+        });
+        self.post(io, task.id, params, note.as_deref(), now).await?;
         Ok(true)
     }
 }
@@ -1371,6 +1451,7 @@ impl SwarmIo for DaemonIo {
                 progress: Progress::Failed {
                     reason,
                     released: true,
+                    session_open: false,
                 },
             });
         }
@@ -1384,6 +1465,7 @@ impl SwarmIo for DaemonIo {
                 progress: Progress::Failed {
                     reason: format!("not awarded: {}", reason.unwrap_or_default()),
                     released: reservation != Some(ReservationState::Reserved),
+                    session_open: false,
                 },
             });
         }
@@ -1451,6 +1533,13 @@ impl SwarmIo for DaemonIo {
                     _ => format!("turn {}: {}", row.turn, row.state),
                 },
                 released: true,
+                // A refused turn leaves the seller's session parked unless the seller ended it
+                // (`session_expired` marks the buyer's session row expired) or the buyer closed it.
+                session_open: row.state == "refused"
+                    && c.store
+                        .session_row(job_id)
+                        .map_err(es)?
+                        .is_none_or(|(_, state)| state == "open"),
             },
             _ => Progress::Pending,
         };

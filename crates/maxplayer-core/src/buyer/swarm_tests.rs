@@ -67,6 +67,20 @@ impl Stub {
             context_reset: false,
         };
     }
+    /// The seller refuses `followup` (no delivery, released). `session_open`: its session stays
+    /// parked, as a seller does for every refusal but `session_expired`.
+    fn refuse_turn(&self, followup: &str, session_open: bool) {
+        self.turns
+            .lock()
+            .unwrap()
+            .get_mut(followup)
+            .unwrap()
+            .progress = Progress::Failed {
+            reason: "turn 2: refused — delivery_failed: answer over the inline cap".into(),
+            released: true,
+            session_open,
+        };
+    }
     fn posts(&self) -> Vec<Value> {
         self.posts.lock().unwrap().clone()
     }
@@ -132,13 +146,22 @@ impl SwarmIo for Stub {
         if self.refuse_reply.load(Ordering::SeqCst) {
             return Err("seller does not support sessions; post a new job".into());
         }
-        let turn = 2 + self
-            .replies
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.0 == job_id)
-            .count() as u32;
+        // A refused turn does not count: the buyer sends that turn number again.
+        let turn = 2 + {
+            let turns = self.turns.lock().unwrap();
+            self.replies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r.0 == job_id
+                        && !matches!(
+                            turns.get(&r.1).map(|t| &t.progress),
+                            Some(Progress::Failed { .. })
+                        )
+                })
+                .count() as u32
+        };
         let fid = self.id();
         self.turns.lock().unwrap().insert(
             fid.clone(),
@@ -1474,4 +1497,120 @@ fn check_task_accepts_an_omitted_duration_and_refuses_a_short_one() {
         ..t
     };
     assert!(check_task(&short).unwrap_err().contains("omitted"));
+}
+
+/// 0.8.2 failure-path soak: a refused turn 2 (an answer over the inline cap) made the engine mark
+/// the session dead, so the next same-job task silently became a new job and lost the session,
+/// while the seller kept it parked for a retry. A refused turn now leaves the session open at its
+/// last settled turn and the next task is the same turn of the same job.
+/// Red-on-revert: call `session_dead` for every failed turn and `c` is posted as a new job.
+#[tokio::test]
+async fn a_refused_turn_keeps_the_session_and_the_next_task_rides_it() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(
+        (tb.state.as_str(), tb.turn, tb.session_job_id.as_deref()),
+        ("posted", Some(2), Some(job_a.as_str()))
+    );
+    fx.stub
+        .refuse_turn(tb.followup_id.as_deref().unwrap(), true);
+    let c = fx.queue(&e, "math-1", "c", false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(tb.state, "failed");
+    assert_eq!(
+        tb.outcome.as_deref(),
+        Some("turn 2: refused — delivery_failed: answer over the inline cap")
+    );
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.state.as_str(), s.last_turn),
+        ("open", 1),
+        "still open at turn 1"
+    );
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.turn, tc.session_job_id.as_deref()),
+        ("posted", Some(2), Some(job_a.as_str())),
+        "the same job, turn 2 again"
+    );
+    assert_eq!(fx.stub.posts().len(), 1, "no new job");
+    let replies = fx.stub.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 2);
+    assert!(
+        replies.iter().all(|r| r.0 == job_a && r.2 == 2),
+        "{replies:?}"
+    );
+    // It settles in the same session, which then moves on to turn 2.
+    fx.stub.deliver_turn(tc.followup_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, c).state, "collected");
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.state.as_str(), s.last_turn, s.job_id.as_str()),
+        ("open", 2, job_a.as_str())
+    );
+}
+
+/// A turn whose session the seller ended (`session_expired`) still ends it, and the next task that
+/// would have ridden it goes out as a new job whose outcome says so, before and after it settles.
+#[tokio::test]
+async fn a_session_the_seller_ended_sends_the_next_task_as_a_noted_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    let c = fx.queue(&e, "math-1", "c", false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.state, "dead");
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.turn),
+        ("posted", None),
+        "a new job, turn 1"
+    );
+    assert_eq!(fx.stub.posts().len(), 2);
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(tc.outcome.as_deref(), Some(note.as_str()));
+    let job_c = tc.job_id.clone().unwrap();
+    fx.stub.deliver(&job_c);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, c).outcome.as_deref(),
+        Some(format!("collected ({note})").as_str()),
+        "the note survives the settle"
+    );
+    assert_eq!(
+        new_job_note(Some(&format!("collected ({note})"))),
+        Some(note.as_str())
+    );
 }

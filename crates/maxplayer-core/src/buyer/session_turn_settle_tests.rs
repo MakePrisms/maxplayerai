@@ -1737,7 +1737,9 @@ async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
         .expect("turn view")
         .progress
     {
-        swarm::Progress::Failed { reason, released } => {
+        swarm::Progress::Failed {
+            reason, released, ..
+        } => {
             assert!(released);
             assert_eq!(
                 reason,
@@ -2117,7 +2119,9 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
 
     let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
     match io.task(&job_id).await.expect("task view").progress {
-        swarm::Progress::Failed { reason, released } => {
+        swarm::Progress::Failed {
+            reason, released, ..
+        } => {
             assert!(released);
             assert_eq!(
                 reason,
