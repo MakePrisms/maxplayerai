@@ -684,9 +684,22 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
     let latest = facts.turns.iter().max_by_key(|t| (t.turn, t.deadline_unix));
     let current = current_turn(&facts);
     let progress = progress(&facts);
+    // The seller's failure of the CURRENT turn, as recorded from its feedback: turn ≥ 2 by its
+    // follow-up id; turn 1 by the job id, and only while turn 1 has no delivery (the job's
+    // reservation was released on it, so the session never started).
+    let failure_key = match latest {
+        Some(t) if t.state == "refused" => Some(t.followup_id.as_str()),
+        None if !facts.turn1_delivered => Some(job_id),
+        _ => None,
+    };
+    let failure = failure_key.and_then(|key| {
+        super::seller_failure::json(context, key, latest.map(|t| t.followup_id.as_str()))
+    });
+    let turn_one_failed = latest.is_none() && failure.is_some();
     let status = match row.as_ref().map(|(_, s)| s.as_str()) {
         Some("closed") => "closed",
         Some("expired") => "expired",
+        _ if turn_one_failed => "failed",
         _ if progress.in_flight => "running",
         _ if latest.is_some_and(|t| t.state == "no_response") => "no_response",
         _ => "parked",
@@ -702,10 +715,14 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
         }
     });
     let turn = current.turn;
-    let turn_status = turn_status_for(
-        current.followup_state.as_deref(),
-        result.map(|r| &r.session),
-    );
+    let turn_status = if turn_one_failed {
+        "refused".to_owned()
+    } else {
+        turn_status_for(
+            current.followup_state.as_deref(),
+            result.map(|r| &r.session),
+        )
+    };
     // The lifetime hint counts from the newest delivery of the session, whichever turn it was.
     let last_delivery = view
         .results
@@ -722,6 +739,8 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
         "turn_status": turn_status,
         "question": question,
         "context_reset": result.is_some_and(|r| r.session.context_reset),
+        // Why the seller failed the current turn ({reason_code, reason}); null otherwise.
+        "refusal": failure,
         "uncollected_turn": progress.uncollected,
         // The SELLER's lifetime decides; this is the default counted from the last delivery.
         "expires_hint": last_delivery.map(|r| r.created_at + crate::home::DEFAULT_SESSION_LIFETIME_SECS),
@@ -1163,7 +1182,7 @@ pub(super) async fn on_turn_feedback(context: &BuyerContext, event: &nostr_sdk::
     {
         return true;
     }
-    let _guard = context.money_lock.lock().await;
+    let guard = context.money_lock.lock().await;
     let now = now_unix();
     let _ = context
         .store
@@ -1174,11 +1193,15 @@ pub(super) async fn on_turn_feedback(context: &BuyerContext, event: &nostr_sdk::
     if expired {
         let _ = context.store.expire_session(&turn.job_id, now);
     }
+    drop(guard);
+    // Why, as the seller said it: kept for `get_job`, the swarm engine and this line.
+    let failure = super::seller_failure::record(context, &followup, &turn.job_id, event).await;
     crate::opline!(
-        "buyer: session {} turn {} refused by the seller{}; reservation released",
+        "buyer: session {} turn {} refused by the seller{} ({}); reservation released",
         turn.job_id,
         turn.turn,
-        if expired { " (session expired)" } else { "" }
+        if expired { " (session expired)" } else { "" },
+        super::seller_failure::describe(&failure, Some(&followup))
     );
     true
 }

@@ -58,6 +58,8 @@ pub(super) struct Turn {
     pub review_hold: Option<(String, String)>,
     /// When the watcher retries a throttled turn hold on its own ([`throttle_retry_at`]).
     pub review_retry_at: Option<u64>,
+    /// Why the seller refused or failed this turn (`code: text`), from its feedback.
+    pub seller_failure: Option<String>,
 }
 
 fn body(
@@ -638,9 +640,13 @@ fn turn_hint(turn: &Turn) -> Value {
             None,
             None,
             format!(
-                "Turn {n} ended without a payable result ({}); its reservation was released and \
+                "Turn {n} ended without a payable result ({}{}); its reservation was released and \
                  there is nothing to collect for it.",
-                turn.state
+                turn.state,
+                turn.seller_failure
+                    .as_deref()
+                    .map(|why| format!(": the seller said {why}"))
+                    .unwrap_or_default()
             ),
         ),
         _ => body(
@@ -840,6 +846,11 @@ pub(super) fn facts(
                 Turn {
                     turn: t.turn,
                     failure: last_refusal(context, &t.followup_id),
+                    seller_failure: (t.state == "refused")
+                        .then(|| {
+                            super::seller_failure::stored(context, &t.followup_id, Some(&t.followup_id))
+                        })
+                        .flatten(),
                     results_path: existing_dir(
                         &context.home,
                         &crate::session::collect_dir_name(job_id, t.turn),

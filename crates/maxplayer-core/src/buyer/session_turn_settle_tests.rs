@@ -1643,3 +1643,217 @@ async fn the_settlement_hint_reports_the_live_retry_of_a_turn_not_its_failed_att
     assert_eq!(latest(), (3, "refused".to_owned()));
 }
 
+
+
+// 0.8.2 failure-path soak: three hook sellers refused an oversized turn 2 and each had a specific
+// reason (`answer is 5950 bytes, over the 4076-byte inline cap`), but the buyer kept only the
+// `status`/`reason_code` tags, so get_job, the swarm outcome and the log all said a bare
+// `refused`. The watcher now keeps the code and the seller's text on the turn and every reader
+// shows it. Red-on-revert: drop the `seller_failure::record` call from `on_turn_feedback` and the
+// stored failure, `session.refusal` and the swarm reason are all gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
+    use crate::gateway::{ReasonCode, TagSpec};
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 100).await;
+    let fid = session.followup_id.clone();
+    let buyer_hex = daemon.buyer().public_key().to_hex();
+    let seller_hex = session.seller.public_key().to_hex();
+    let said = "seller's agent replied, but the reply is over the inline answer limit, so it was not \
+                delivered; the session stays open: ask for a shorter reply";
+    let hook = "hook said: answer is 5950 bytes, over the 4076-byte inline cap";
+    let mut draft = crate::gateway::error_draft(
+        &session.job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::DeliveryFailed,
+        format!("{said}\n{hook} (follow-up {fid})"),
+    );
+    draft
+        .tags
+        .push(TagSpec::new(["e", fid.as_str(), "", "reply"]));
+    let feedback = daemon.publish(&session.seller, &draft).await;
+
+    // The watcher's own entry point for a seller feedback.
+    release_on_failure_feedback(context, &feedback).await;
+    assert_eq!(context.store.turn(&fid).unwrap().unwrap().state, "refused");
+    assert_eq!(
+        reservation_state(context, &fid),
+        Some(reservations::ReservationState::Released)
+    );
+    let stored = context
+        .store
+        .seller_failure(&fid)
+        .unwrap()
+        .expect("the turn's failure is kept");
+    assert_eq!(stored.reason_code, "delivery_failed");
+    assert_eq!(stored.feedback_id, feedback.id.to_hex());
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some(format!("{said} {hook} (follow-up {fid})").as_str()),
+        "kept on one line"
+    );
+
+    // get_job: the current turn's refusal, its own words, without the follow-up id.
+    let read = get_job(context, json!(1), json!({ "job_id": session.job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(read["session"]["turn"], json!(2), "{read}");
+    assert_eq!(read["session"]["turn_status"], json!("refused"), "{read}");
+    assert_eq!(
+        read["session"]["refusal"],
+        json!({"reason_code": "delivery_failed", "reason": format!("{said} {hook}")}),
+        "{read}"
+    );
+    assert!(
+        read["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("5950 bytes"))),
+        "the error claim carries the seller's text: {read}"
+    );
+    assert!(
+        read["settlement"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "(refused: the seller said delivery_failed: {said} {hook})"
+            )),
+        "{}",
+        read["settlement"]
+    );
+
+    // swarm_job_status reads the task outcome the engine writes from this reason.
+    let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
+    match io
+        .turn(&session.job_id, &fid)
+        .await
+        .expect("turn view")
+        .progress
+    {
+        swarm::Progress::Failed { reason, released } => {
+            assert!(released);
+            assert_eq!(
+                reason,
+                format!("turn 2: refused — delivery_failed: {said} {hook}")
+            );
+        }
+        other => panic!("turn 2 must read failed, got {other:?}"),
+    }
+}
+
+// The instinct-swarm case of the same soak: an oversized TURN 1, the seller's failure feedback
+// released the job's reservation with no reason anywhere, and get_job kept reading the session as
+// running/pending. Now the job keeps the seller's reason (`seller_failure`), the session reads
+// `failed`/`refused`, and the swarm outcome names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, ReasonCode, TagSpec};
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 1_000;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new(
+        "an oversized answer",
+        "text/plain",
+        amount,
+        deadline,
+        &seller_hex,
+    )
+    .accepting_delivery(["inline"])
+    .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let mut claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    claim.tags.push(TagSpec::new(["session", "1"]));
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job_id, amount, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+
+    let failure = gateway::error_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::DeliveryFailed,
+        "seller's hook could not deliver: answer is 6695 bytes, over the 4076-byte inline cap",
+    );
+    let failure = daemon.publish(&seller, &failure).await;
+    release_on_failure_feedback(context, &failure).await;
+    assert_eq!(
+        reservation_state(context, &job_id),
+        Some(reservations::ReservationState::Released)
+    );
+    let why =
+        "seller's hook could not deliver: answer is 6695 bytes, over the 4076-byte inline cap";
+    let stored = context
+        .store
+        .seller_failure(&job_id)
+        .unwrap()
+        .expect("kept");
+    assert_eq!(
+        (stored.reason_code.as_str(), stored.reason.as_deref()),
+        ("delivery_failed", Some(why))
+    );
+
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        read["seller_failure"],
+        json!({"reason_code": "delivery_failed", "reason": why}),
+        "{read}"
+    );
+    assert_eq!(
+        (&read["session"]["status"], &read["session"]["turn_status"]),
+        (&json!("failed"), &json!("refused")),
+        "no longer running/pending: {read}"
+    );
+    assert_eq!(read["session"]["refusal"]["reason"], json!(why), "{read}");
+
+    let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
+    match io.task(&job_id).await.expect("task view").progress {
+        swarm::Progress::Failed { reason, released } => {
+            assert!(released);
+            assert_eq!(
+                reason,
+                format!("released: the seller reported a failure — delivery_failed: {why}")
+            );
+        }
+        other => panic!("the job must read failed, got {other:?}"),
+    }
+}

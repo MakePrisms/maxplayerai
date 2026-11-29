@@ -32,6 +32,7 @@ mod preparations;
 mod auto_award_retry;
 /// Session jobs (docs/specs/session-jobs.md §8, §10): `reply`, `get_job.session`, turn collect.
 mod session_reply;
+mod seller_failure;
 /// `get_job.settlement`: whether the daemon settles a delivery on its own, and where it stands.
 mod settlement;
 /// The swarm engine (docs/specs/swarm.md §7, §8): inert unless `[swarm] enabled = true`.
@@ -968,6 +969,15 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // Session jobs (§10): absent unless `[sessions] enabled` (one-shot bytes unchanged).
             if let Some(session) = session {
                 response["session"] = session;
+            }
+            // The awarded seller reported a post-award failure of this job: its reason
+            // ({reason_code, reason}). Absent otherwise.
+            if let Some(failure) = seller_failure::json(
+                context,
+                response["job_id"].as_str().unwrap_or_default(),
+                None,
+            ) {
+                response["seller_failure"] = failure;
             }
             Response::ok(id, response)
         }
@@ -3377,12 +3387,19 @@ async fn release_on_failure_feedback(context: &BuyerContext, event: &nostr_sdk::
     // collect's melt→flip window and transiently free ecash that has already left the wallet. The
     // store re-reads state under this lock, so a job that settled while we waited is a no-op here,
     // never a wrong release.
-    let _guard = context.money_lock.lock().await;
-    match release_reservation_on_failure_feedback(&context.store, event, now_unix()) {
-        Ok(Some((job_id, amount))) => crate::opline!(
-            "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
-             (freed {amount} sat; budget NOT spent)"
-        ),
+    let guard = context.money_lock.lock().await;
+    let released = release_reservation_on_failure_feedback(&context.store, event, now_unix());
+    drop(guard);
+    match released {
+        Ok(Some((job_id, amount))) => {
+            // Why, as the seller said it: kept for `get_job`, the swarm engine and this line.
+            let failure = seller_failure::record(context, &job_id, &job_id, event).await;
+            crate::opline!(
+                "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
+                 ({}; freed {amount} sat; budget NOT spent)",
+                seller_failure::describe(&failure, None)
+            )
+        }
         // No awarded-unsettled job of ours, a non-awarded author (anti-griefing), or an
         // already-terminal reservation (settled/released — idempotent): a deliberate silent no-op.
         Ok(None) => {}
@@ -7326,6 +7343,7 @@ mod tests {
         fn claim_with(status: &str, seller_pubkey: String) -> job_lifecycle::ClaimView {
             job_lifecycle::ClaimView {
                 session: false,
+                reason: None,
                 payment_mode: crate::gateway::PaymentMode::Sat,
                 // The UNSTATED capability — a seat advertising nothing. Set explicitly because `ClaimView`
                 // has no `Default` derive and must not gain one: a default `SandboxConfig` is a meaningful

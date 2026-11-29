@@ -50,7 +50,21 @@ use super::reservations::{
 ///   Additive tables; both stay empty while `[sessions] enabled = false`.
 /// - v10 — the swarm engine (docs/specs/swarm.md §7.1): `swarms`, `swarm_jobs`, `swarm_tasks`,
 ///   `swarm_sessions`. Additive tables; all stay empty while `[swarm] enabled = false`.
-pub const SCHEMA_VERSION: i64 = 10;
+/// - v11 — seller-reported failures: `seller_failures`, the reason code and (cleaned, capped)
+///   reason text of the seller FEEDBACK that failed turn 1 of a job or one of its later turns, so
+///   `get_job`, the swarm engine and the log can say why. Additive table; created on open.
+pub const SCHEMA_VERSION: i64 = 11;
+
+/// Why the awarded seller failed a turn: its feedback's `reason_code` tag and its reason text
+/// (seller-authored, untrusted, cleaned by [`crate::job_lifecycle::clean_seller_reason`]; `None`
+/// until it is read, and for a private job whose encrypted content never arrived).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SellerFailure {
+    pub reason_code: String,
+    pub reason: Option<String>,
+    /// The FEEDBACK event the failure was read from.
+    pub feedback_id: String,
+}
 
 pub(crate) mod preparations;
 pub(crate) mod swarm;
@@ -280,6 +294,15 @@ impl BuyerStore {
                      ('pending','sent','delivered','collected','refused','no_response')),
                  created_at_unix INTEGER NOT NULL,
                  updated_at_unix INTEGER NOT NULL
+             );
+             -- v11: keyed by the job id (turn 1) or the follow-up id (turn >= 2).
+             CREATE TABLE IF NOT EXISTS seller_failures (
+                 key             TEXT PRIMARY KEY,
+                 job_id          TEXT NOT NULL,
+                 reason_code     TEXT NOT NULL,
+                 reason          TEXT,
+                 feedback_id     TEXT NOT NULL,
+                 created_at_unix INTEGER NOT NULL
              );",
         )?;
         conn.execute_batch(swarm::SCHEMA)?;
@@ -486,6 +509,62 @@ impl BuyerStore {
             params![job_id, now_unix],
         )?;
         Ok(())
+    }
+
+    /// Record the seller's failure of turn `key` (the job id for turn 1, else the follow-up id). A
+    /// newer feedback for the same turn replaces an older one (and its text); a redelivery of the
+    /// same feedback keeps the text already read.
+    pub fn record_seller_failure(
+        &self,
+        key: &str,
+        job_id: &str,
+        reason_code: &str,
+        feedback_id: &str,
+        now_unix: i64,
+    ) -> Result<(), StoreError> {
+        self.lock()?.execute(
+            "INSERT INTO seller_failures (key, job_id, reason_code, reason, feedback_id, created_at_unix)
+             VALUES (?1, ?2, ?3, NULL, ?4, ?5)
+             ON CONFLICT(key) DO UPDATE SET reason_code = excluded.reason_code,
+                 reason = NULL, feedback_id = excluded.feedback_id,
+                 created_at_unix = excluded.created_at_unix
+             WHERE seller_failures.feedback_id != excluded.feedback_id",
+            params![key, job_id, reason_code, feedback_id, now_unix],
+        )?;
+        Ok(())
+    }
+
+    /// The reason text of the failure recorded for `key`, only while it is still the one read from
+    /// `feedback_id` (a newer feedback's code never gets an older text).
+    pub fn set_seller_failure_reason(
+        &self,
+        key: &str,
+        feedback_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
+        self.lock()?.execute(
+            "UPDATE seller_failures SET reason = ?3 WHERE key = ?1 AND feedback_id = ?2",
+            params![key, feedback_id, reason],
+        )?;
+        Ok(())
+    }
+
+    /// The seller's failure of turn `key` (job id for turn 1, else follow-up id), if one came.
+    pub fn seller_failure(&self, key: &str) -> Result<Option<SellerFailure>, StoreError> {
+        let conn = self.lock()?;
+        Ok(conn
+            .query_row(
+                "SELECT reason_code, reason, feedback_id FROM seller_failures WHERE key = ?1",
+                [key],
+                |r| {
+                    Ok(SellerFailure {
+                        reason_code: r.get(0)?,
+                        reason: r.get(1)?,
+                        feedback_id: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Every turn of a session, oldest first.

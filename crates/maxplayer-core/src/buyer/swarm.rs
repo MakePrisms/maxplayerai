@@ -1360,11 +1360,16 @@ impl SwarmIo for DaemonIo {
             });
         }
         if reservation == Some(ReservationState::Released) {
+            // The seller's own reason when it reported the failure (`seller_failures`).
+            let reason = match super::seller_failure::stored(c, job_id, None) {
+                Some(why) => format!("released: the seller reported a failure — {why}"),
+                None => "released: the job ended with nothing to pay".into(),
+            };
             return Ok(TaskView {
                 awarded_at,
                 session: false,
                 progress: Progress::Failed {
-                    reason: "released: the job ended with nothing to pay".into(),
+                    reason,
                     released: true,
                 },
             });
@@ -1438,7 +1443,13 @@ impl SwarmIo for DaemonIo {
                 }
             }
             "refused" | "no_response" => Progress::Failed {
-                reason: format!("turn {}: {}", row.turn, row.state),
+                // `turn 2: refused — turn_too_large: …` when the seller said why.
+                reason: match super::seller_failure::stored(c, followup_id, Some(followup_id)) {
+                    Some(why) if row.state == "refused" => {
+                        format!("turn {}: {} — {why}", row.turn, row.state)
+                    }
+                    _ => format!("turn {}: {}", row.turn, row.state),
+                },
                 released: true,
             },
             _ => Progress::Pending,
