@@ -93,6 +93,8 @@ pub const WATCH_REVIEW_WAIT: Duration = Duration::from_secs(5);
 /// thread for as long as another `maxplayer team` process holds the lock (one stuck while holding
 /// it stopped the watch for good). The failure is logged and recorded in the watch status.
 pub const WATCH_LOCK_WAIT: Duration = Duration::from_secs(30);
+/// A relay client's shutdown is bounded: a half-open socket must not keep a watch from retrying.
+const CLIENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
 const LOCK_BUSY: &str =
     "team state is busy (another `maxplayer team` command, such as `watch`, holds it); retry shortly";
 /// `watch` rewrites `team/watch-status.json` at least this often while it runs.
@@ -335,7 +337,9 @@ const WATCH_STATUS_FILE: &str = "watch-status.json";
 pub fn read_watch_status(root: &Path) -> Result<WatchStatus> {
     let dir = root.join("team");
     for path in [root, dir.as_path()] {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        // Strip trailing separators / `.` lexically: `lstat` follows a symlink named `link/`.
+        let path: PathBuf = path.components().collect();
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("home directories must not be symlinks".into());
         }
     }
@@ -357,12 +361,13 @@ pub fn read_watch_status(root: &Path) -> Result<WatchStatus> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e.into()),
     };
-    // Running = some process holds the watch lock now. A brief probe: a watch starting in this
+    // Running = some process holds the watch lock now. A brief shared probe: it conflicts only with
+    // a watch's exclusive lock, never with another `watch-status`, and a watch starting in this
     // instant retries its own acquire.
     let running = match open(WATCH_LOCK_FILE) {
         Ok(file) => {
             // SAFETY: valid owned descriptor; a lock taken here is released when `file` drops.
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
                 false
             } else {
                 let e = std::io::Error::last_os_error();
@@ -378,9 +383,9 @@ pub fn read_watch_status(root: &Path) -> Result<WatchStatus> {
     Ok(judge_watch_status(written, now(), running, pid_alive))
 }
 
-/// Judge a written watch status at `now`. No watch holding the watch lock (`running` false), or no
-/// status at all: `not_running`. The lock held but the status written by another, gone process: the
-/// new watch has not written yet, `starting`. Older than [`WATCH_STATUS_STALE_SECS`]: `unhealthy`
+/// Judge a written watch status at `now`. No watch holding the watch lock (`running` false):
+/// `not_running`. The lock held with no status yet, or a status written by another, gone process:
+/// the new watch has not written yet, `starting`. Older than [`WATCH_STATUS_STALE_SECS`]: `unhealthy`
 /// (alive but its loop stopped, e.g. stuck on a call). Otherwise the state as written.
 pub fn judge_watch_status(
     written: Option<WatchStatus>,
@@ -822,7 +827,7 @@ impl Home {
         .await;
         match signed_in {
             Ok(Err(e)) => {
-                client.shutdown().await;
+                let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
                 Err(e.into())
             }
             _ => Ok(client),
@@ -833,7 +838,7 @@ impl Home {
     async fn connected(&self) -> Result<Client> {
         let client = self.connect().await?;
         if !client.relay(&self.relay).await?.is_connected() {
-            client.shutdown().await;
+            let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
             return Err("could not reach the relay".into());
         }
         Ok(client)
@@ -1465,7 +1470,7 @@ impl Home {
         let client = self.while_refreshing(status, self.connected()).await?;
         let result = self.watch_session(&client, notifier, status, stopped).await;
         // On every exit, bounded: a dropped Client leaves its pool tasks and socket running.
-        let _ = tokio::time::timeout(Duration::from_secs(2), client.shutdown()).await;
+        let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
         result
     }
     /// Run `work` while rewriting the watch status every [`WATCH_STATUS_REFRESH`], so a slow

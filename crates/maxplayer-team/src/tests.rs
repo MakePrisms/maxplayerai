@@ -873,6 +873,32 @@ fn the_watch_status_reader_follows_no_symlink_and_creates_nothing() {
     std::os::unix::fs::symlink(&target, h.path(WATCH_STATUS_FILE)).unwrap();
     assert!(h.watch_status().is_err(), "a symlinked status file is refused, not followed");
 }
+/// A symlinked home is refused also when named with a trailing separator: `lstat` of `link/`
+/// follows the link.
+#[test]
+fn a_symlinked_home_named_with_a_trailing_slash_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(&dir.path().join("real"), "ws://127.0.0.1:9");
+    h.save_watch_status(&mut written("healthy", std::process::id(), now())).unwrap();
+    let link = dir.path().join("linked-home");
+    std::os::unix::fs::symlink(&h.root, &link).unwrap();
+    assert!(read_watch_status(&h.root).is_ok(), "the real home reads");
+    assert!(read_watch_status(&link).is_err(), "a symlinked home is refused");
+    let slashed = PathBuf::from(format!("{}/", link.display()));
+    assert!(read_watch_status(&slashed).is_err(), "a symlinked home named with a trailing slash is refused");
+}
+/// Another `watch-status` probing the watch lock at the same instant is not a running watch.
+#[test]
+fn a_concurrent_watch_status_probe_is_not_a_running_watch() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), "ws://127.0.0.1:9");
+    std::fs::create_dir_all(h.root.join("team")).unwrap();
+    let lock = std::fs::File::create(h.path(WATCH_LOCK_FILE)).unwrap();
+    // SAFETY: valid owned descriptor; released when `lock` drops.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+    assert_eq!(read_watch_status(&h.root).unwrap().state, "not_running");
+    drop(lock);
+}
 /// Many status writes from two writers at once: the file always parses (each writer has its own
 /// temp file), and no write fails.
 #[test]
@@ -921,11 +947,17 @@ fn relay_thread() -> (String, std::sync::mpsc::Sender<Event>) {
             let (_relay, url, client) = local_relay().await;
             url_tx.send(url).unwrap();
             loop {
-                while let Ok(event) = event_rx.try_recv() {
-                    client.send_event(&event).await.unwrap();
+                match event_rx.try_recv() {
+                    Ok(event) => {
+                        client.send_event(&event).await.unwrap();
+                        continue;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 }
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
+            client.shutdown().await;
         })
     });
     (url_rx.recv().unwrap(), event_tx)
