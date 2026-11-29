@@ -387,6 +387,17 @@ fn reviewer_error(code: &str) -> String {
         format!("review: reviewer error ({code}); next step blocked; explicit retry available")
     }
 }
+/// Reviewer codes that refuse a request for load or age before any provider call: the requester's
+/// rate window is used up, the queue is full, or the request is older than its window. Asking again
+/// later (a new request) is the remedy and costs no provider call, so the buyer's delivery watcher
+/// retries these on its own with a backoff (`buyer::settlement::ThrottleRetries`).
+pub const THROTTLE_CODES: [&str; 3] = ["rate_limited", "queue_full", "stale_request"];
+/// True when `error` carries a [`THROTTLE_CODES`] reviewer error as `reviewer_error` builds it.
+pub fn throttled(error: &str) -> bool {
+    THROTTLE_CODES
+        .iter()
+        .any(|code| error.contains(&reviewer_error(code)))
+}
 /// #1228: a review request the relay did not accept because it refused this key's sign-in names
 /// that refusal (and the link hint). Other review errors (an unavailable offer, a reviewer
 /// timeout) are not about the write and are left as they are.

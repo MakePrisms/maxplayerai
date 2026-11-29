@@ -1030,7 +1030,8 @@ async fn settle_job_turns(
         }
         // A failed or timed-out turn review is not retried from this background sweep (no unbounded
         // paid reviewer calls); `collect turn=<n>` retries it explicitly. A newer result from the
-        // awarded seller for this follow-up replaces the held one, exactly as on turn 1.
+        // awarded seller for this follow-up replaces the held one, exactly as on turn 1. A reviewer
+        // throttle is retried here with a backoff, exactly as on turn 1.
         match settlement::turn_review_hold(context, job_id, &next.followup_id) {
             Ok(Some(status)) => {
                 let replacement = wake.is_some_and(|event| {
@@ -1049,7 +1050,14 @@ async fn settle_job_turns(
                             })
                 });
                 if !replacement {
-                    return;
+                    let Some(attempt) = settlement::take_throttle_retry(context, &status) else {
+                        return;
+                    };
+                    crate::opline!(
+                        "buyer: delivery watcher retrying the delivery review of {job_id} turn {} after a reviewer throttle (try {attempt} of {})",
+                        next.turn,
+                        settlement::THROTTLE_RETRY_DELAYS_SECS.len()
+                    );
                 }
             }
             Err(error) => {

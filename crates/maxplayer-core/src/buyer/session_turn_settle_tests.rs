@@ -1087,3 +1087,166 @@ async fn an_unverifiable_turn_failure_does_not_release_the_turn() {
     );
     assert_eq!(context.store.turn(&victim).unwrap().unwrap().state, "refused");
 }
+
+// ★ REVIEWER THROTTLE (rate_limited, queue_full, stale_request). The reviewer refuses these before
+// any provider call, so the watcher retries them itself once the backoff from the status's
+// `updated_unix` has passed, unlike a timeout or provider error, which stays held for an explicit
+// collect. While it waits, get_job reads `settling`, not `failed`.
+const THROTTLED: &str =
+    "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+
+fn write_hold(context: &BuyerContext, job: &str, event: &str, state: &str, detail: &str) {
+    crate::review::state::write(
+        &context.home.root,
+        &crate::review::Subject {
+            offer: job.to_owned(),
+            event: event.to_owned(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        },
+        state,
+        detail,
+    )
+    .expect("review status");
+}
+
+/// Move the job's held review status `secs` into the past, as if it had been written then.
+fn age_hold(context: &BuyerContext, job: &str, secs: u64) {
+    let path = context
+        .home
+        .root
+        .join("review-job-status")
+        .join(format!("{job}.json"));
+    let mut status: crate::review::state::Status =
+        serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
+    status.updated_unix -= secs;
+    std::fs::write(&path, serde_json::to_vec(&status).expect("json")).expect("write hold");
+}
+
+fn throttle_tries(context: &BuyerContext, event: &str) -> u32 {
+    context.throttle_retries.lock().unwrap().tries(event)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_turn_review_is_retried_by_the_watcher_after_its_backoff() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x302);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a2),
+            &hex(0xa3a3),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    let two = seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    let pay = FakePay::default();
+
+    // A timeout, however old, stays held: explicit collect only.
+    write_hold(context, &job, &result, "error", "review timed out");
+    age_hold(context, &job, 10_000);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert!(
+        pay.calls().is_empty(),
+        "a timeout is not retried in the background"
+    );
+
+    // A fresh throttle waits out its backoff, and get_job says the daemon is on it.
+    write_hold(context, &job, &result, "error", THROTTLED);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert!(pay.calls().is_empty(), "not before the first backoff");
+    let hint = settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+    assert_eq!(
+        (&hint["state"], &hint["turn"], &hint["error"]),
+        (&json!("settling"), &json!(2), &json!(THROTTLED)),
+        "{hint}"
+    );
+
+    // Once due, the watcher retries the turn's settle (review included) by itself.
+    age_hold(context, &job, 70);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert_eq!(pay.calls(), vec![2], "retried once its backoff passed");
+    assert_eq!(throttle_tries(context, &result), 1);
+    assert_eq!(
+        context.store.turn(&two).unwrap().unwrap().state,
+        "collected"
+    );
+}
+
+// Turn 1 goes through the same gate in `settle_awarded`: a due throttle passes the hold (one try
+// counted, then the real settle path runs), a fresh one or a timeout does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_turn_one_review_passes_the_watcher_hold_after_its_backoff() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x304);
+    let result = result_of(&job, 1);
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job, 100, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a4),
+            &hex(0xa3a4),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    assert_eq!(
+        context.store.awarded_unsettled_job_ids().expect("work set"),
+        vec![job.clone()],
+        "the job is in the watcher's work set, so a held review is what stops it"
+    );
+
+    write_hold(context, &job, &result, "error", "review timed out");
+    age_hold(context, &job, 10_000);
+    settle_awarded(context, None).await;
+    assert_eq!(throttle_tries(context, &result), 0, "a timeout stays held");
+
+    write_hold(context, &job, &result, "error", THROTTLED);
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        0,
+        "not before the first backoff"
+    );
+    let hint = settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+    assert_eq!(
+        (&hint["state"], &hint["turn"]),
+        (&json!("settling"), &json!(1)),
+        "{hint}"
+    );
+
+    age_hold(context, &job, 70);
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        1,
+        "the due retry passed the hold"
+    );
+    // Nothing new was written (no delivery on the relay), so the next try waits for the second
+    // backoff instead of firing on every pass.
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        1,
+        "the second try waits for its own backoff"
+    );
+}

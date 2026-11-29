@@ -195,6 +195,10 @@ struct BuyerContext {
     /// on purpose: after a restart the watcher's boot sweep re-runs every unsettled job within
     /// seconds and records any refusal again, and nothing reads this for a money decision.
     settle_failures: std::sync::Mutex<BTreeMap<String, String>>,
+    /// The delivery watcher's own retries of delivery reviews the reviewer throttled
+    /// ([`settlement::ThrottleRetries`]). In memory: a restart starts the count again, which is
+    /// still bounded by the backoff and the per-minute budget.
+    throttle_retries: std::sync::Mutex<settlement::ThrottleRetries>,
 }
 
 fn now_unix() -> i64 {
@@ -296,6 +300,7 @@ async fn bootstrap(home: MaxplayerHome) -> Result<(HomeLock, Arc<BuyerContext>, 
         money_lock: Mutex::new(()),
         last_reconcile: Mutex::new(None),
         settle_failures: std::sync::Mutex::new(BTreeMap::new()),
+        throttle_retries: std::sync::Mutex::new(settlement::ThrottleRetries::default()),
     });
     Ok((lock, context, socket_path))
 }
@@ -3207,7 +3212,9 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
         // A review timeout needs an explicit retry, not an unbounded sequence of paid
         // provider calls from this background sweep. Never hold an accepted obligation.
         // (`settlement::auto_settle_review_hold` is shared with `get_job.settlement`, so the hint
-        // reports exactly the hold this sweep skips on.)
+        // reports exactly the hold this sweep skips on.) The one exception is a reviewer
+        // throttle (`rate_limited`, `queue_full`, `stale_request`): refused before any provider
+        // call, so the sweep retries it itself, with a backoff and a bounded number of tries.
         match settlement::auto_settle_review_hold(context, &job_id) {
             Ok(Some(status)) => {
                 let replacement = wake.is_some_and(|event| {
@@ -3225,7 +3232,13 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
                             })
                 });
                 if !replacement {
-                    continue;
+                    let Some(attempt) = settlement::take_throttle_retry(context, &status) else {
+                        continue;
+                    };
+                    crate::opline!(
+                        "buyer: delivery watcher retrying the delivery review of {job_id} after a reviewer throttle (try {attempt} of {})",
+                        settlement::THROTTLE_RETRY_DELAYS_SECS.len()
+                    );
                 }
             }
             Err(error) => {
