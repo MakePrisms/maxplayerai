@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use maxplayer_team::{Home, Result, Status, Stored, display_json, display_text, join_token};
+use maxplayer_team::{Home, Result, Status, Stored, WatchStatus, display_json, display_text, join_token};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 
 const SUCCESS: i32 = 0;
@@ -39,6 +39,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
   watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
+  watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
+                                       unhealthy (alive but stopped for over 90 s) or not_running (exit 2)
   accept-verdict <team> <id> <verdict> override a Refused verdict for one message id or commit
   clone <team> [dir]                   clone the team repo (every commit screened)
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
@@ -136,6 +138,25 @@ fn print_entries(
         }
     }
     Ok(())
+}
+
+/// One readable line for `watch-status`: the state first (scripts key on it), then the pid and the
+/// last error when there is one.
+fn watch_status_line(status: &WatchStatus) -> String {
+    let mut line = display_text(&status.state);
+    if status.pid != 0 {
+        line.push_str(&format!(" pid={}", status.pid));
+    }
+    if let Some(at) = status.last_healthy_at {
+        line.push_str(&format!(" last_healthy_at={at}"));
+    }
+    if status.consecutive_failures > 0 {
+        line.push_str(&format!(" failures={}", status.consecutive_failures));
+    }
+    if let Some(error) = &status.last_error {
+        line.push_str(&format!(": {}", display_text(error)));
+    }
+    line
 }
 
 /// `--expires`: `90m`, `72h`, `3d`, or plain seconds.
@@ -252,6 +273,21 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         Some(r) => r,
         None => maxplayer_core::home::default_home_dir().map_err(|e| e.to_string())?,
     };
+    // Before the home is opened: it reads the watch's files only (no key, nothing created).
+    if args[0] == "watch-status" {
+        let json = match &args[1..] {
+            [] => false,
+            [flag] if flag == "--json" => true,
+            _ => return usage_error(err, "usage: watch-status [--json]"),
+        };
+        let status = maxplayer_team::read_watch_status(&root)?;
+        if json {
+            writeln!(out, "{}", display_json(serde_json::to_value(&status)?))?;
+        } else {
+            writeln!(out, "{}", watch_status_line(&status))?;
+        }
+        return Ok(if status.healthy() { SUCCESS } else { RUNTIME_ERROR });
+    }
     let relay = match relay {
         Some(r) => r,
         None => {
@@ -557,6 +593,52 @@ mod tests {
         let home = maxplayer_core::home::bootstrap(&root).unwrap();
         let keys = Keys::parse(&maxplayer_core::home::read_secret_key_hex(&home).unwrap()).unwrap();
         (root, keys)
+    }
+
+    #[test]
+    fn watch_status_reads_only_the_watch_files_and_exits_0_only_when_healthy() {
+        // A mistyped home: `not_running`, and nothing is created there (no key, no config).
+        let missing = std::env::temp_dir().join(format!("maxplayer-team-cli-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&missing);
+        let (code, out, err) = captured(&["--home", missing.to_str().unwrap(), "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR, "{out}{err}");
+        assert_eq!(out, "not_running: no watch is running on this home (its lock is not held)\n");
+        assert!(!missing.exists(), "watch-status created the home");
+
+        let (root, _) = home_on("ws://127.0.0.1:9");
+        std::fs::create_dir_all(root.join("team")).unwrap();
+        let home = root.to_str().unwrap().to_owned();
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+        let written = |state: &str, updated_at: u64| {
+            let status = serde_json::json!({
+                "state": state, "pid": std::process::id(), "relay": "ws://127.0.0.1:9",
+                "last_healthy_at": now, "consecutive_failures": 0, "last_error": null,
+                "updated_at": updated_at,
+            });
+            std::fs::write(root.join("team/watch-status.json"), status.to_string()).unwrap();
+        };
+        // A fresh healthy status but no watch holding the lock (a crashed watch): not running.
+        written("healthy", now);
+        let (code, out, _) = captured(&["--home", &home, "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(out.starts_with("not_running"), "{out}");
+        // The lock held (by this process, standing in for the watch): read as written.
+        let lock = std::fs::File::create(root.join("team/watch.lock")).unwrap();
+        lock.lock().unwrap();
+        let (code, out, err) = captured(&["--home", &home, "watch-status", "--json"]);
+        assert_eq!(code, SUCCESS, "{out}{err}");
+        let status: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!((status["state"].as_str(), status["pid"].as_u64()), (Some("healthy"), Some(u64::from(std::process::id()))));
+        // Alive but not rewritten for over 90 s: the loop is stuck.
+        written("healthy", now - 120);
+        let (code, out, _) = captured(&["--home", &home, "watch-status"]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(out.starts_with(&format!("unhealthy pid={}", std::process::id())), "{out}");
+        assert!(out.contains("alive but stopped"), "{out}");
+        assert_eq!(captured(&["--home", &home, "watch-status", "extra"]).0, USAGE_ERROR);
+        assert!(USAGE.contains("watch-status [--json]"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `join` with no uuid joins the one pending invite; with none or several it joins nothing and

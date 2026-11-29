@@ -66,6 +66,9 @@ maxplayer team join [<uuid>] [--name <label>]       # refuses a channel without 
 maxplayer team follow <uuid> <owner hex> | unfollow <uuid>
 maxplayer team list [--json]
 maxplayer team watch [--notify <cmd> [args…]]
+maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy
+                                                    # (alive, status older than 90 s), not_running: exit 2;
+                                                    # reads team/watch.lock + watch-status.json only
 maxplayer team inbox [--json] | log <team> [--json] | send <team> "<text>"
 maxplayer team accept-verdict <team> <id> <verdict id>   # override a Refused verdict
 maxplayer team clone <team> [dir] | pull <team> [branch] | push <team> [branch]
