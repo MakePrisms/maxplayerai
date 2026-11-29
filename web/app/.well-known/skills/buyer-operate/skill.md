@@ -251,7 +251,8 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    - `settling` — delivered, and the daemon is settling it now. `wait_for: "result"` returns the
      moment the result lands, a few seconds before the settle does, so this is what you usually see
      first, alongside `awarded_delivery_pending: true` and `reservation_state: "reserved"`. Re-check
-     shortly; do not call `collect`.
+     shortly; do not call `collect`. With an `error`, a daemon newer than 0.8.2 is waiting to retry
+     a reviewer throttle itself.
    - `settled` — paid (or free). The object carries `delivery` (`store` or `inline`, see below),
      `commit_oid`, `files`, `file_count`, `pay` (`state`, `amount_sats`, `attempt_id`) and
      `agent_used`/`model_used`, everything `collect` would return, and `results_path` only when

@@ -288,6 +288,19 @@ impl ThrottleRetries {
         self.recent.clear();
     }
 
+    /// Whether [`Self::take`] would take a try now (due, and room in the minute's budget), without
+    /// taking it.
+    fn would_take(&self, event: &str, updated_unix: u64, now: u64) -> bool {
+        self.due_at(event, updated_unix)
+            .is_some_and(|due| now >= due)
+            && self
+                .recent
+                .iter()
+                .filter(|&&started| started <= now && now - started < 60)
+                .count()
+                < THROTTLE_RETRIES_PER_MINUTE as usize
+    }
+
     /// Take one try now if it is due and fewer than [`THROTTLE_RETRIES_PER_MINUTE`] retries
     /// started in the last 60 s; returns the try's number (1-based). Counts it, so a failed try
     /// backs off further.
@@ -315,6 +328,7 @@ impl ThrottleRetries {
 pub(super) struct HoldSeen {
     event: String,
     state: String,
+    detail: String,
     updated_unix: u64,
 }
 
@@ -323,6 +337,7 @@ impl HoldSeen {
         Self {
             event: status.subject.event.clone(),
             state: status.state.clone(),
+            detail: status.detail.clone(),
             updated_unix: status.updated_unix,
         }
     }
@@ -360,6 +375,66 @@ pub(super) fn throttle_retry_at(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .due_at(&status.subject.event, status.updated_unix)
+}
+
+/// Whether the watcher's next throttle try for this hold is due now and fits the minute's budget,
+/// without taking it ([`take_throttle_retry`] takes it under the money lock).
+pub(super) fn throttle_retry_due(
+    context: &BuyerContext,
+    status: &crate::review::state::Status,
+) -> bool {
+    throttled_hold(status)
+        && context
+            .throttle_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .would_take(
+                &status.subject.event,
+                status.updated_unix,
+                now_unix().max(0) as u64,
+            )
+}
+
+/// The watcher's pending retry of a throttled review on this job, as `(held result event, unix time
+/// the next try is due)`: turn 1 while its price is reserved, or the newest delivered session turn
+/// while its price is held. `get_job` reuses that throttle until then instead of re-requesting it.
+/// `None` when the watcher will not retry it (no reservation, a settled job, every try used).
+pub(super) fn watcher_throttle_retry(
+    context: &BuyerContext,
+    job_id: &str,
+) -> Option<(String, u64)> {
+    let pending = |status: crate::review::state::Status| {
+        throttle_retry_at(context, &status).map(|due| (status.subject.event, due))
+    };
+    let reserved = matches!(
+        context.store.reservation(job_id),
+        Ok(Some((ReservationState::Reserved, _)))
+    );
+    if reserved {
+        if let Some(retry) = auto_settle_review_hold(context, job_id)
+            .ok()
+            .flatten()
+            .and_then(pending)
+        {
+            return Some(retry);
+        }
+    }
+    if !context.home.config.sessions.enabled() {
+        return None;
+    }
+    let turn = context
+        .store
+        .session_turns(job_id)
+        .ok()?
+        .into_iter()
+        .max_by_key(|t| (t.turn, t.deadline_unix))?;
+    if turn.state != "delivered" || !session_reply::turn_funds_held(context, &turn) {
+        return None;
+    }
+    turn_review_hold(context, job_id, &turn.followup_id)
+        .ok()
+        .flatten()
+        .and_then(pending)
 }
 
 /// The watcher's gate past a review hold: `Some(try)` when the hold is a reviewer throttle whose
@@ -1216,15 +1291,6 @@ mod tests {
         assert_eq!(retries.take("late", 0, 9_000), Some(1));
     }
 
-    // The read path's reuse of a throttle lasts as long as the watcher's longest wait.
-    #[test]
-    fn get_job_reuses_a_throttle_for_the_longest_backoff() {
-        assert_eq!(
-            Some(&crate::review::VIEW_THROTTLED_REVIEW_REUSE_SECS),
-            THROTTLE_RETRY_DELAYS_SECS.iter().max()
-        );
-    }
-
     // advisor r1 #5: under the money lock the watcher settles only past the hold it read.
     #[test]
     fn the_watcher_settles_only_past_the_hold_it_read() {
@@ -1236,7 +1302,7 @@ mod tests {
                 commit: None,
             },
             state: state.into(),
-            detail: String::new(),
+            detail: "rate_limited".into(),
             retry: String::new(),
             updated_unix,
         };
@@ -1260,6 +1326,12 @@ mod tests {
             "a hold appeared"
         );
         assert!(!hold_unchanged(Err("unreadable".into()), Some(&seen)));
+        let mut timeout = status("error", 100);
+        timeout.detail = "review: timeout".into();
+        assert!(
+            !hold_unchanged(Ok(Some(timeout)), Some(&seen)),
+            "the same second, another error"
+        );
     }
 
     // ★ advisor r1 #3: a try that fails before it reaches the reviewer leaves the status file's
@@ -1268,6 +1340,9 @@ mod tests {
     fn a_try_that_never_reached_the_reviewer_still_backs_off() {
         let t0 = 1_700_000_000;
         let mut retries = ThrottleRetries::default();
+        assert!(!retries.would_take("a", t0, t0 + 64));
+        assert!(retries.would_take("a", t0, t0 + 65));
+        assert_eq!(retries.tries("a"), 0, "looking takes nothing");
         // Deferred by the minute budget: try 1 starts at t0 + 125, not t0 + 65.
         assert_eq!(retries.take("a", t0, t0 + 125), Some(1));
         assert_eq!(retries.due_at("a", t0), Some(t0 + 125 + 120));

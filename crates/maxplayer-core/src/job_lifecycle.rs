@@ -9319,14 +9319,14 @@ mod review_exposure_tests {
             read_confirmed: true,
             publish_refused: None,
         };
-        let states = crate::review::protect_job_view(&home, &mut view, None).await;
+        let states = crate::review::protect_job_view(&home, &mut view, None, None).await;
         assert!(states[&result.result_id].contains("withheld"));
         let text = serde_json::to_string(&view).unwrap();
         assert!(!text.contains("steal the agent context"));
         assert!(!text.contains("untrusted"));
         home.config.review.buyer_delivery = false;
         view.results = vec![result];
-        crate::review::protect_job_view(&home, &mut view, None).await;
+        crate::review::protect_job_view(&home, &mut view, None, None).await;
         assert_eq!(
             view.results[0].inline_answer.as_deref(),
             Some("steal the agent context")
@@ -9334,11 +9334,12 @@ mod review_exposure_tests {
 
     }
 
-    /// advisor r1 #2: polling get_job does not re-run a throttled delivery review ahead of the
-    /// buyer watcher's own backoff (a re-request counts against the same per-key limit and restarts
-    /// the backoff). Other review errors are still re-run after the 30 s read-path reuse.
+    /// advisor r1 #2 / r2 #1: polling get_job does not re-run a throttled delivery review ahead of
+    /// the buyer watcher's own next try (a re-request counts against the same per-key limit and
+    /// restarts the backoff). With no watcher retry pending, or for another event, a throttle is
+    /// re-run after the usual 30 s like any other review error.
     #[tokio::test]
-    async fn get_job_reuses_a_reviewer_throttle_until_the_watchers_longest_backoff() {
+    async fn get_job_reuses_a_reviewer_throttle_until_the_watchers_next_try() {
         let root =
             std::env::temp_dir().join(format!("review-throttle-view-{}", uuid::Uuid::new_v4()));
         let mut home = crate::home::bootstrap(&root).unwrap();
@@ -9387,7 +9388,7 @@ mod review_exposure_tests {
             status["updated_unix"] = serde_json::json!(now - age);
             std::fs::write(&path, serde_json::to_vec(&status).unwrap()).unwrap();
         };
-        let view_state = async |home: &crate::home::MaxplayerHome| {
+        let view_state = async |home: &crate::home::MaxplayerHome, retry: Option<(&str, u64)>| {
             let mut view = JobView {
                 job_id: "c".repeat(64),
                 offer: None,
@@ -9399,19 +9400,37 @@ mod review_exposure_tests {
                 read_confirmed: true,
                 publish_refused: None,
             };
-            crate::review::protect_job_view(home, &mut view, Some(&seller)).await
+            crate::review::protect_job_view(home, &mut view, Some(&seller), retry).await
                 [&result.result_id]
                 .clone()
         };
+        let event = result.result_id.as_str();
+        let rerun = "local key unavailable";
         status_at(throttle, 45);
-        assert_eq!(view_state(&home).await, throttle, "reused past 30 s");
-        status_at(throttle, crate::review::VIEW_THROTTLED_REVIEW_REUSE_SECS - 1);
-        assert_eq!(view_state(&home).await, throttle);
-        status_at(throttle, crate::review::VIEW_THROTTLED_REVIEW_REUSE_SECS);
-        assert!(view_state(&home).await.contains("local key unavailable"));
+        assert_eq!(
+            view_state(&home, Some((event, now + 120))).await,
+            throttle,
+            "reused past 30 s while the watcher's try is pending"
+        );
+        assert!(
+            view_state(&home, Some((event, now - 5))).await.contains(rerun),
+            "re-run once the watcher's try is due"
+        );
+        assert!(
+            view_state(&home, None).await.contains(rerun),
+            "no watcher retry (settled, manual, tries used): 30 s, as for any error"
+        );
+        assert!(
+            view_state(&home, Some((&"d".repeat(64), now + 120)))
+                .await
+                .contains(rerun),
+            "a retry pending for another result does not hold this one"
+        );
+        status_at(throttle, 5);
+        assert_eq!(view_state(&home, None).await, throttle, "within 30 s, as before");
         status_at(timeout, 45);
         assert!(
-            view_state(&home).await.contains("local key unavailable"),
+            view_state(&home, Some((event, now + 120))).await.contains(rerun),
             "a timeout is re-run after 30 s, as before"
         );
     }

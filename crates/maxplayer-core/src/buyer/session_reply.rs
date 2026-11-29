@@ -1049,17 +1049,11 @@ async fn settle_job_turns(
                                     .is_some_and(|author| author == award.seller_pubkey)
                             })
                 });
-                if !replacement {
-                    let Some(attempt) = settlement::take_throttle_retry(context, &status) else {
-                        return;
-                    };
-                    crate::opline!(
-                        "buyer: delivery watcher retrying the delivery review of {job_id} turn {} after a reviewer throttle (try {attempt} of {})",
-                        next.turn,
-                        settlement::THROTTLE_RETRY_DELAYS_SECS.len()
-                    );
+                // Only look here; the try is taken under the money lock (as on turn 1).
+                if !replacement && !settlement::throttle_retry_due(context, &status) {
+                    return;
                 }
-                Some(settlement::HoldSeen::of(&status))
+                Some((settlement::HoldSeen::of(&status), (!replacement).then_some(status)))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id} turn {}: {error}", next.turn);
@@ -1073,7 +1067,7 @@ async fn settle_job_turns(
         let guard = context.money_lock.lock().await;
         if !settlement::hold_unchanged(
             settlement::turn_review_hold(context, job_id, &next.followup_id),
-            held.as_ref(),
+            held.as_ref().map(|(seen, _)| seen),
         ) {
             return;
         }
@@ -1087,6 +1081,16 @@ async fn settle_job_turns(
         }
         if current.state != "delivered" || !turn_funds_held(context, &current) {
             return;
+        }
+        if let Some((_, Some(status))) = &held {
+            let Some(attempt) = settlement::take_throttle_retry(context, status) else {
+                return;
+            };
+            crate::opline!(
+                "buyer: delivery watcher retrying the delivery review of {job_id} turn {} after a reviewer throttle (try {attempt} of {})",
+                current.turn,
+                settlement::THROTTLE_RETRY_DELAYS_SECS.len()
+            );
         }
         let settled = settle_turn_locked(context, &current, &guard, pay).await;
         drop(guard);

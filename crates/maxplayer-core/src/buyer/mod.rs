@@ -930,7 +930,16 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
                         hint
                     })
                     .unwrap_or(Value::Null);
-            let review_status = crate::review::protect_job_view(&context.home, &mut view, awarded.as_ref().map(|a| a.seller_pubkey.as_str())).await;
+            let watcher_retry = awarded
+                .as_ref()
+                .and_then(|_| settlement::watcher_throttle_retry(context, &view.job_id));
+            let review_status = crate::review::protect_job_view(
+                &context.home,
+                &mut view,
+                awarded.as_ref().map(|a| a.seller_pubkey.as_str()),
+                watcher_retry.as_ref().map(|(event, due)| (event.as_str(), *due)),
+            )
+            .await;
             // Read-only planner hints. Parsing stays with the existing Cashu parser;
             // these self-reported prices never authorize an award or payment.
             let claim_prices: Vec<_> = view.claims.iter().map(|claim| {
@@ -3243,16 +3252,12 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
                                     .is_some_and(|author| author == award.seller_pubkey)
                             })
                 });
-                if !replacement {
-                    let Some(attempt) = settlement::take_throttle_retry(context, &status) else {
-                        continue;
-                    };
-                    crate::opline!(
-                        "buyer: delivery watcher retrying the delivery review of {job_id} after a reviewer throttle (try {attempt} of {})",
-                        settlement::THROTTLE_RETRY_DELAYS_SECS.len()
-                    );
+                // Only look here; the try is taken under the money lock, once the hold is known
+                // to be unchanged, so a skipped pass costs no try and no budget.
+                if !replacement && !settlement::throttle_retry_due(context, &status) {
+                    continue;
                 }
-                Some(settlement::HoldSeen::of(&status))
+                Some((settlement::HoldSeen::of(&status), (!replacement).then_some(status)))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id}: {error}");
@@ -3266,9 +3271,18 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
         let guard = context.money_lock.lock().await;
         if !settlement::hold_unchanged(
             settlement::auto_settle_review_hold(context, &job_id),
-            held.as_ref(),
+            held.as_ref().map(|(seen, _)| seen),
         ) {
             continue;
+        }
+        if let Some((_, Some(status))) = &held {
+            let Some(attempt) = settlement::take_throttle_retry(context, status) else {
+                continue;
+            };
+            crate::opline!(
+                "buyer: delivery watcher retrying the delivery review of {job_id} after a reviewer throttle (try {attempt} of {})",
+                settlement::THROTTLE_RETRY_DELAYS_SECS.len()
+            );
         }
         // Never an acceptance from this background sweep: a refused verdict settles only on an
         // explicit `collect accept_review_verdict` (or one already recorded for this exact subject).
@@ -8946,7 +8960,7 @@ mod review_throttle_settle_tests {
     use super::*;
     use crate::home::bootstrap as bootstrap_home;
     use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-    use nostr_sdk::prelude::{Client, Keys};
+    use nostr_sdk::prelude::{Client, Filter, Keys, Kind};
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_watcher_re_requests_a_throttled_turn_one_review_and_settles_on_a_pass() {
@@ -8983,16 +8997,30 @@ mod review_throttle_settle_tests {
                 event.id.to_hex()
             }
         };
-        // The reviewer answers only after the watcher's request is out, as a live one does.
-        let answer_later = |review: crate::review::Review| {
+        // The reviewer answers once the watcher's request (the `nth` one) is on the relay, as a
+        // live one does; an answer published before the request would be ignored as stale.
+        let answer_on_request = |nth: usize, review: crate::review::Review| {
             let event = sign(
                 &reviewer,
                 &crate::review::review_draft(&review).expect("review draft"),
             );
             let net = net.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(1_500)).await;
-                net.send_event(&event).await.expect("publish review");
+                let requests =
+                    Filter::new().kind(Kind::Custom(crate::kinds::REVIEW_REQUEST_KIND));
+                for _ in 0..200 {
+                    let seen = net
+                        .fetch_events(requests.clone(), Duration::from_secs(1))
+                        .await
+                        .map(|events| events.len())
+                        .unwrap_or(0);
+                    if seen >= nth {
+                        net.send_event(&event).await.expect("publish review");
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                panic!("no review request {nth} reached the relay");
             })
         };
 
@@ -9042,7 +9070,7 @@ mod review_throttle_settle_tests {
             .expect("record award");
 
         // The watcher's own first settle is throttled by the reviewer.
-        let throttle = answer_later(crate::review::Review {
+        let throttle = answer_on_request(1, crate::review::Review {
             schema: 1,
             subject: subject.clone(),
             input_sha256: crate::review::input_digest(b"fixture"),
@@ -9081,7 +9109,7 @@ mod review_throttle_settle_tests {
             serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
         held.updated_unix -= 70;
         std::fs::write(&path, serde_json::to_vec(&held).expect("json")).expect("age hold");
-        let pass = answer_later(crate::review::Review {
+        let pass = answer_on_request(2, crate::review::Review {
             schema: 1,
             subject: subject.clone(),
             input_sha256: crate::review::input_digest(b"fixture"),

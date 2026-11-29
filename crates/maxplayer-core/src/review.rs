@@ -400,11 +400,6 @@ pub fn throttled(error: &str) -> bool {
         .iter()
         .any(|code| error == reviewer_error(code))
 }
-/// How long `protect_job_view` reuses a recorded reviewer throttle instead of re-running the
-/// review: the buyer watcher's longest backoff step (`buyer::settlement::THROTTLE_RETRY_DELAYS_SECS`),
-/// so polling `get_job` never re-requests a throttled review ahead of the watcher's own next try
-/// (each re-request counts against the same per-key limit and would restart the backoff).
-pub const VIEW_THROTTLED_REVIEW_REUSE_SECS: u64 = 600;
 /// #1228: a review request the relay did not accept because it refused this key's sign-in names
 /// that refusal (and the link hint). Other review errors (an unavailable offer, a reviewer
 /// timeout) are not about the write and are left as they are.
@@ -1724,11 +1719,18 @@ const VIEW_REVIEW_THROTTLE_SECS: u64 = 30;
 /// Agent-facing read boundary. Failed/unreviewed delivery payloads never enter an MCP
 /// agent context. Review only the newest result from the awarded seller per read; other
 /// results remain metadata-only. Acceptance still independently verifies the signed result.
+///
+/// `watcher_retry` is the buyer delivery watcher's pending retry of a throttled review (the held
+/// result event, and the unix time its next try is due). Until then a recorded throttle for that
+/// event is reused rather than re-requested: a re-request counts against the same per-key limit
+/// and would restart the watcher's backoff. Without one (no watcher, a settled job, a manual
+/// award, every try used) a throttle is reused for the usual 30 s like any other failure.
 #[cfg(feature = "wallet")]
 pub async fn protect_job_view(
     home: &crate::home::MaxplayerHome,
     view: &mut crate::job_lifecycle::JobView,
     awarded_seller: Option<&str>,
+    watcher_retry: Option<(&str, u64)>,
 ) -> BTreeMap<String, String> {
     let mut states = BTreeMap::new();
     let keys = crate::home::read_secret_key_hex(home)
@@ -1757,20 +1759,21 @@ pub async fn protect_job_view(
             // reviewer's 10/minute budget and hung every read for the full wait. A
             // recorded "passed" is never reused here — content exposure always
             // re-verifies the signed review (collect and accept are unthrottled).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let recent_failure = state::read(&home.root, &subject.event).ok().filter(|s| {
-                let age = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0)
-                    .saturating_sub(s.updated_unix);
                 s.subject == subject
                     && (s.state == "input_refused"
                         || (matches!(s.state.as_str(), "pending" | "error" | "policy_refused")
-                            && age < VIEW_REVIEW_THROTTLE_SECS)
-                        // A reviewer throttle waits for the watcher's own retry (or collect).
+                            && now.saturating_sub(s.updated_unix) < VIEW_REVIEW_THROTTLE_SECS)
+                        // A reviewer throttle the watcher will retry waits for that try.
                         || (s.state == "error"
                             && throttled(&s.detail)
-                            && age < VIEW_THROTTLED_REVIEW_REUSE_SECS))
+                            && watcher_retry.is_some_and(|(event, due)| {
+                                event == subject.event && now < due
+                            })))
             });
             if let Some(status) = recent_failure {
                 Err(if status.state == "pending" {

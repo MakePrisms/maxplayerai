@@ -1391,3 +1391,52 @@ async fn reply_waits_on_a_live_throttle() {
     assert_nothing_started(context, &session);
 }
 
+
+// ★ advisor r2 #2/#5: the watcher looks at a due throttle, then waits for the money lock held by a
+// concurrent collect, which re-runs the review into a timeout. Under the lock the watcher sees the
+// hold changed and settles nothing, and the skipped pass costs no try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_changed_while_waiting_for_the_money_lock_is_not_retried() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x308);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a8),
+            &hex(0xa3a8),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+
+    let pay = Arc::new(FakePay::default());
+    let guard = context.money_lock.lock().await;
+    let watcher = {
+        let context = daemon.context.clone();
+        let pay = pay.clone();
+        tokio::spawn(async move {
+            session_reply::settle_delivered_turns(&context, None, &*pay).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!watcher.is_finished(), "the watcher waits for the money lock");
+    write_hold(context, &job, &result, "error", "review timed out");
+    drop(guard);
+    watcher.await.expect("watcher pass");
+    assert!(pay.calls().is_empty(), "no settle past a hold written meanwhile");
+    assert_eq!(throttle_tries(context, &result), 0, "a skipped pass costs no try");
+}
+
