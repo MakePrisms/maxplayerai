@@ -214,6 +214,12 @@ fn identify_holder(path: &Path) -> Option<u32> {
     identify_holder_with(path, table.as_deref())
 }
 
+/// The live process holding the seller lock at `path`, confirmed as [`identify_holder`] does, for a
+/// caller that inspects it (`maxplayer doctor`). Read-only; `None` when no holder is visible from here.
+pub fn identify(path: impl AsRef<Path>) -> Option<u32> {
+    identify_holder(path.as_ref())
+}
+
 /// [`identify_holder`] with the kernel lock table passed in (`None`: not readable, or not Linux), so
 /// tests can prove the recorded-pid branch on its own.
 fn identify_holder_with(path: &Path, proc_locks: Option<&str>) -> Option<u32> {
