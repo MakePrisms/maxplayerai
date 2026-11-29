@@ -4099,18 +4099,20 @@ impl SellerStore {
 
     /// The delivered turns of a hook session before turn `before`, oldest first (spec §5.1
     /// `history`): turn `n`, the buyer's text (`None` for turn 1, whose text is the offer's task),
-    /// and the staged status and answer. A turn counts only once delivered: turn 1's outcome (keyed
-    /// by the job id) exists only for a delivered session turn 1, and a later turn's follow-up must
-    /// read `delivered` or `paid`, so a refused or failed turn and an outcome whose publication
-    /// never happened are left out.
+    /// and the staged status and answer. A turn counts only once delivered: turn 1 (its outcome is
+    /// keyed by the job id) needs the job's `deliveries` row, and a later turn's follow-up must read
+    /// `delivered` or `paid`, so a refused or failed turn and an outcome whose publication never
+    /// happened are left out.
     pub fn hook_history(&self, job_id: &str, before: u32) -> Result<Vec<HookHistoryRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT o.turn, t.text, o.status, o.answer FROM hook_outcomes o
-             LEFT JOIN session_turns t ON t.followup_id = o.invocation AND t.job_id = o.job_id
+             LEFT JOIN session_turns t
+               ON t.followup_id = o.invocation AND t.job_id = o.job_id AND t.turn = o.turn
              WHERE o.job_id = ?1 AND o.turn < ?2
                AND o.status IN ('done', 'needs_input', 'out_of_time')
-               AND ((o.turn = 1 AND o.invocation = o.job_id)
+               AND ((o.turn = 1 AND o.invocation = o.job_id
+                     AND EXISTS (SELECT 1 FROM deliveries d WHERE d.job_id = o.job_id))
                     OR (o.turn > 1 AND t.text IS NOT NULL AND t.state IN ('delivered', 'paid')))
              ORDER BY o.turn",
         )?;
@@ -4603,10 +4605,8 @@ mod tests {
         }
     }
 
-    /// hook-agents §8.1: turn 1's delivery, its result draft and the hook session row commit in ONE
-    /// transaction. A session insert that fails takes the delivery and the result with it (nothing
-    /// can be published for a session that does not exist); a successful one reads back as a hook
-    /// session, and a replay writes nothing twice.
+    /// hook-agents §5.1 `history`: only delivered turns before the current one, turn 1 included
+    /// only once the job has a delivery, a retried turn by the follow-up that was delivered.
     #[test]
     fn hook_history_lists_only_delivered_turns_before_the_current_one() {
         use crate::session::TurnState;
@@ -4631,6 +4631,19 @@ mod tests {
             store.set_turn_text(fid, text).expect("text");
         };
         outcome("job-h", "job-h", 1, "done", "a1");
+        assert!(
+            store.hook_history("job-h", 2).expect("history").is_empty(),
+            "a staged turn-1 outcome whose delivery never happened is not history"
+        );
+        store
+            .lock()
+            .expect("lock")
+            .execute(
+                "INSERT INTO deliveries (job_id, result_ref, delivered_at_unix, payment)
+                 VALUES ('job-h', 'r', 1, 'none')",
+                [],
+            )
+            .expect("delivery");
         turn("f2", 2, TurnState::Delivered, "q2");
         outcome("f2", "job-h", 2, "done", "a2");
         turn("f3", 3, TurnState::Refused, "q3");
@@ -4641,6 +4654,12 @@ mod tests {
         outcome("f5", "job-h", 5, "cannot_deliver", "");
         turn("f6", 6, TurnState::Paid, "q6");
         outcome("f6", "job-h", 6, "out_of_time", "a6");
+        // Turn 7 is retried: the refused first follow-up (its outcome was staged) is evicted by the
+        // second, which is delivered. Only the delivered one counts.
+        turn("f7a", 7, TurnState::Refused, "q7, first try");
+        outcome("f7a", "job-h", 7, "done", "a7 (refused)");
+        turn("f7b", 7, TurnState::Delivered, "q7, retried");
+        outcome("f7b", "job-h", 7, "done", "a7");
         outcome("job-o", "job-o", 1, "done", "another job");
 
         let row = |turn: u32, text: Option<&str>, status: &str, answer: &str| HookHistoryRow {
@@ -4658,15 +4677,25 @@ mod tests {
             ]
         );
         assert_eq!(
+            store.hook_history("job-h", 8).expect("history").last(),
+            Some(&row(7, Some("q7, retried"), "done", "a7")),
+            "the retried turn counts once, by the follow-up that was delivered"
+        );
+        assert_eq!(store.hook_history("job-h", 8).expect("history").len(), 4);
+        assert_eq!(
             store.hook_history("job-h", 6).expect("history"),
             vec![row(1, None, "done", "a1"), row(2, Some("q2"), "done", "a2")],
             "only turns before the current one"
         );
         assert!(store.hook_history("job-x", 9).expect("history").is_empty());
         store.clear_hook_outcomes("job-h").expect("clear");
-        assert!(store.hook_history("job-h", 7).expect("history").is_empty(), "gone with the session");
+        assert!(store.hook_history("job-h", 8).expect("history").is_empty(), "gone with the session");
     }
 
+    /// hook-agents §8.1: turn 1's delivery, its result draft and the hook session row commit in ONE
+    /// transaction. A session insert that fails takes the delivery and the result with it (nothing
+    /// can be published for a session that does not exist); a successful one reads back as a hook
+    /// session, and a replay writes nothing twice.
     #[test]
     fn a_hook_turn_one_delivery_and_its_session_commit_together() {
         let (store, path) = fresh_store("hook-session-tx");

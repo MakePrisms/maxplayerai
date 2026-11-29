@@ -41,6 +41,10 @@
 # under 007), so an agent user in a group-shared spool folder can read them.
 #
 # The buyer's prompt is a stranger's text: your agent must treat it as data, not instructions.
+# On a session turn after the first, the request also carries the earlier turns as "history"
+# (prompts and answers, the same untrusted text): a request file in pending/ or expired/ then holds
+# the conversation so far until close or housekeeping. Keep the spool folder 0700 unless an agent
+# user must read it.
 #
 # Needs: bash, jq; with MAXPLAYER_SPOOL_NOTIFY or MAXPLAYER_SPOOL_READY set, also GNU coreutils
 # `timeout` (on macOS: `brew install coreutils`, which provides gtimeout). Optional settings (whole

@@ -2180,6 +2180,15 @@ impl SellerNodeRunner {
             );
             return Err(HookTurnEnd::Deferred);
         }
+        // §5.1 `history`: the earlier delivered turns, so an agent with no memory of its own
+        // (a webhook or scheduled routine) can answer a follow-up that refers back. Read before
+        // the attempt is journaled, so an unreadable history leaves no attempt row behind.
+        let history = hook_turn_history(store, job_id, n, &offer.task).map_err(|error| {
+            HookTurnEnd::refused(
+                ReasonCode::ExecutionFailed,
+                format!("session history unreadable ({error})"),
+            )
+        })?;
         let attempt = match store.begin_hook_attempt(fid, job_id, now_unix()) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => {
@@ -2202,14 +2211,6 @@ impl SellerNodeRunner {
             HookTurnEnd::refused(
                 ReasonCode::ExecutionFailed,
                 format!("inputs unavailable ({error})"),
-            )
-        })?;
-        // §5.1 `history`: the earlier delivered turns, so an agent with no memory of its own
-        // (a webhook or scheduled routine) can answer a follow-up that refers back.
-        let history = hook_turn_history(store, job_id, n, &offer.task).map_err(|error| {
-            HookTurnEnd::refused(
-                ReasonCode::ExecutionFailed,
-                format!("session history unreadable ({error})"),
             )
         })?;
         let event = hook::job_event(
@@ -2453,17 +2454,6 @@ enum TurnDelivery {
     },
 }
 
-/// The two prompts of a session turn n ≥ 2 (§7.2): the follow-up sent into a resumed conversation,
-/// and the context-reset prompt sent when the conversation could not be reloaded.
-///
-/// BOTH restate the delivery rules. The turn-1 prompt states the ANSWER JOBS rule only once, and a
-/// follow-up must not rely on the agent still remembering it: a context reset (and, field case
-/// 2026-11-04, a runsc seat whose resume read back `messages=0`) starts a NEW conversation that
-/// never saw turn 1, so the agent answered without `MAXPLAYER-ANSWER-V1`, left no files, and the
-/// strict marker gate refused the turn `no_sentinel`. The rule is stated under the SAME condition
-/// the turn's delivery gate uses (`inline_allowed`), from the same source as turn 1
-/// ([`crate::seller_exec::inline_answer_rule`]), so prompt and gate cannot disagree and the wording
-/// cannot drift. The gate itself is untouched.
 /// The `history` of hook turn `n` (§5.1): every delivered turn before it, oldest first, turn 1's
 /// prompt being the offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
 pub(super) fn hook_turn_history(
@@ -2488,6 +2478,18 @@ pub(super) fn hook_turn_history(
     Ok(crate::hook::History::trimmed(turns))
 }
 
+
+/// The two prompts of a session turn n ≥ 2 (§7.2): the follow-up sent into a resumed conversation,
+/// and the context-reset prompt sent when the conversation could not be reloaded.
+///
+/// BOTH restate the delivery rules. The turn-1 prompt states the ANSWER JOBS rule only once, and a
+/// follow-up must not rely on the agent still remembering it: a context reset (and, field case
+/// 2026-11-04, a runsc seat whose resume read back `messages=0`) starts a NEW conversation that
+/// never saw turn 1, so the agent answered without `MAXPLAYER-ANSWER-V1`, left no files, and the
+/// strict marker gate refused the turn `no_sentinel`. The rule is stated under the SAME condition
+/// the turn's delivery gate uses (`inline_allowed`), from the same source as turn 1
+/// ([`crate::seller_exec::inline_answer_rule`]), so prompt and gate cannot disagree and the wording
+/// cannot drift. The gate itself is untouched.
 fn turn_prompts(text: &str, reset_history: &str, inline_allowed: bool) -> (String, String) {
     let session_section = session::prompt_session_section();
     let rules = if inline_allowed {

@@ -144,7 +144,7 @@ pub struct RunReport {
     pub wall: Duration,
 }
 
-/// Bound on the `history` of one `job` event, in bytes of its JSON entries: the same 64 KiB as a
+/// Hard bound on the `history` array of one `job` event, in serialized bytes: the same 64 KiB as a
 /// container turn's context-reset history (`session::RESET_HISTORY_MAX_BYTES`, session-jobs §6.3).
 pub const HISTORY_MAX_BYTES: usize = 64 * 1024;
 
@@ -166,18 +166,32 @@ pub struct History {
 }
 
 impl History {
-    /// Trim delivered turns (oldest first) to [`HISTORY_MAX_BYTES`]: the oldest turns after turn 1
-    /// go first. Turn 1 (the original task) and the newest earlier turn are always kept, so a
-    /// history over the bound with only those two is kept whole.
-    pub fn trimmed(mut turns: Vec<HistoryTurn>) -> Self {
-        let size = |turn: &HistoryTurn| serde_json::to_vec(turn).map_or(0, |bytes| bytes.len() + 1);
-        let mut total: usize = turns.iter().map(size).sum();
+    /// Trim delivered turns (oldest first) so the serialized `history` array is at most
+    /// [`HISTORY_MAX_BYTES`], a hard bound: the oldest turns after turn 1 go first, then the newest
+    /// earlier turn, then turn 1 (the original task) itself. Every dropped turn is counted in
+    /// `omitted`. Buyer prompts are not otherwise size-capped (a public one is bounded only by the
+    /// relay's frame), so without the hard bound two large prompts could carry a hook event past
+    /// what an adapter reads (the shipped bash adapters read 2 MB).
+    pub fn trimmed(turns: Vec<HistoryTurn>) -> Self {
+        let mut sized: Vec<(usize, HistoryTurn)> = turns
+            .into_iter()
+            .map(|turn| (serde_json::to_vec(&turn).map_or(usize::MAX / 4, |bytes| bytes.len()), turn))
+            .collect();
+        // `[a,b,c]`: the entries, a comma between each two, and the brackets.
+        let array_bytes = |sized: &[(usize, HistoryTurn)]| -> usize {
+            sized.iter().map(|(bytes, _)| bytes + 1).sum::<usize>() + 1
+        };
         let mut omitted = 0;
-        while total > HISTORY_MAX_BYTES && turns.len() > 2 {
-            total -= size(&turns.remove(1));
+        while !sized.is_empty() && array_bytes(&sized) > HISTORY_MAX_BYTES {
+            // Index 1 is the oldest turn after turn 1 while more than two remain, then the newest
+            // earlier turn; turn 1 (index 0) goes last.
+            sized.remove(if sized.len() > 1 { 1 } else { 0 });
             omitted += 1;
         }
-        Self { turns, omitted }
+        Self {
+            turns: sized.into_iter().map(|(_, turn)| turn).collect(),
+            omitted,
+        }
     }
 }
 
@@ -1739,11 +1753,7 @@ mod tests {
     }
 
     fn history_bytes(history: &History) -> usize {
-        history
-            .turns
-            .iter()
-            .map(|turn| serde_json::to_vec(turn).expect("serializes").len() + 1)
-            .sum()
+        serde_json::to_vec(&history.turns).expect("serializes").len()
     }
 
     #[test]
@@ -1765,10 +1775,22 @@ mod tests {
             "no more than needed is dropped"
         );
 
-        // Turn 1 and the newest earlier turn are kept even when they alone are over the bound.
-        let big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10), history_turn(3, 70_000)]);
-        let kept: Vec<u32> = big.turns.iter().map(|turn| turn.turn).collect();
-        assert_eq!((kept, big.omitted), (vec![1, 3], 1));
+        // The bound is hard: after the middle turns, the newest earlier turn goes, then turn 1.
+        let kept = |history: &History| history.turns.iter().map(|turn| turn.turn).collect::<Vec<u32>>();
+        let newest_big = History::trimmed(vec![history_turn(1, 10), history_turn(2, 10), history_turn(3, 70_000)]);
+        assert_eq!((kept(&newest_big), newest_big.omitted), (vec![1], 2));
+        let both_big = History::trimmed(vec![history_turn(1, 40_000), history_turn(2, 10), history_turn(3, 40_000)]);
+        assert_eq!((kept(&both_big), both_big.omitted), (vec![1], 2));
+        let task_big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10)]);
+        assert_eq!((kept(&task_big), task_big.omitted), (vec![], 2), "even turn 1 goes when it alone is over");
+        // A prompt of control characters escapes to 6 bytes each; the bound counts the escaped size.
+        let mut escaped = history_turn(1, 0);
+        escaped.prompt = "\u{1}".repeat(12_000);
+        let escaped = History::trimmed(vec![escaped]);
+        assert_eq!((escaped.turns.len(), escaped.omitted), (0, 1), "72 KB once escaped");
+        for history in [&newest_big, &both_big, &task_big] {
+            assert!(history_bytes(history) <= HISTORY_MAX_BYTES);
+        }
     }
 
     #[test]
