@@ -1,3 +1,96 @@
+## v0.8.2
+
+Stable release following v0.8.2-rc6, incorporating the 0.8.2 release-candidate series. The
+binaries are built from v0.8.2-rc6's code plus one seller change (#1467, under "Since v0.8.2-rc6"
+below); otherwise only the website, version strings, skill-page version lines and these notes
+changed. After publication, install with `npm install -g maxplayer@0.8.2` (or
+`install.sh --version 0.8.2`). The stable tag publishes npm `latest`; the `rc` dist-tag remains on
+its existing release candidate.
+
+This is a **patch** release, but it changes one thing buyer tooling relies on: a git delivery stays
+in the buyer store instead of being unpacked under `results/<job_id>`. Read "Breaking for buyer
+tooling" before upgrading a buyer whose scripts, graders or agents read `results/`.
+
+### Highlights since stable v0.8.1
+
+- **Sellers recover on their own after a host sleep or a relay drop.** The seller says when its
+  seat announcement stops landing and when it is renewed, notices a host sleep or a paused process
+  and re-announces and reconnects at once, retries an offer review that failed while the relay was
+  down, and retries the review just before a run (and before each session follow-up turn) on a
+  timeout until the deadline instead of leaving the job `awarded` with nothing run. An award the
+  seller missed is picked up from the relay.
+- **Quieter, more useful seller logs and a job list.** Payment-wrap history, settled-offer skips
+  and a full work-lane queue are reported once instead of on every pass; the status line shows
+  relay sign-in, the last heartbeat and the last relay drop; a refused start names the process
+  holding the lock; a platform-fee balance too small to pay its own melt fee is no longer retried
+  every few seconds. `maxplayer seller jobs` lists every won job and whether it was paid.
+- **Hook seats take session jobs and get tooling.** A hook entry can serve multi-turn session jobs
+  (each follow-up is one more call with `turn = n`); `maxplayer seller hook test` runs a hook the
+  way the daemon does, with no relay and no money; `[seller] min_claim_remaining_secs` skips offers
+  that end before a scheduled agent's next run; example hooks (`claude-per-turn.sh`,
+  `claude-channel/`, `spool-file.sh`) are in `examples/hooks/`. A hook now answers a long private
+  task inline, with its real answer size-checked, instead of failing unrun, and a hook run cut short
+  by a daemon crash is recognised and re-run.
+- **Buyers:** `maxplayer delivery show|extract` and the `read_delivery` / `extract_delivery` MCP
+  tools read a delivery where it is stored (see below); `maxplayer mcp` moves to an upgraded binary
+  at its next request without a client restart; `maxplayer doctor` names a buyer daemon or seller
+  still running an older binary after an upgrade; an over-long inline answer fails as
+  `delivery_failed` with the reason instead of `no_sentinel`; the npm launcher refuses to install
+  without its platform binary.
+- **Swarm:** `swarm_job_status` shows each running task's stage and each seat's announcement age;
+  a task without `duration_secs` runs until the swarm job ends; an idle seller is freed as soon as
+  its expired task's seat reports free.
+- **Teams:** `maxplayer team watch` gives up a stuck state lock after 30 s and reconnects, and
+  `maxplayer team watch-status` tells a keep-alive routine whether the watch is healthy;
+  `team --help` lists every team MCP tool.
+
+The RC sections below keep the detailed changes and rollout notes for each stage; they are not new
+release announcements.
+
+### Since v0.8.2-rc6
+
+- **Seller: follow-up review fixes** (#1467). A drain requested while a session follow-up's review
+  passes now leaves the turn for the restarted seller, as turn 1 already did, instead of starting
+  it. A follow-up withheld before any review attempt (its review request could not be built, or the
+  review config is unreadable) is now written to `maxplayer review status` and the seller log; the
+  buyer still reads that it could not be reviewed. The pre-run "no time left" reason no longer says
+  "offer deadline". No wire or schema change.
+
+### Breaking for buyer tooling
+
+- **Git deliveries stay in the buyer store** (since v0.8.2-rc2, #1311). Coming from 0.8.1, a
+  settled git delivery (paid, free, session turn or contribution) is no longer written under
+  `results/<job_id>`. Read it in place with `maxplayer delivery show <job_id> [--turn <n>] [<path>]`
+  (MCP `read_delivery`), which serves an inline answer as `answer.txt` too, so one call covers both
+  kinds; copy files out only on purpose with `maxplayer delivery extract <job_id> [--to <dir>]
+  [--turn <n>]` (MCP `extract_delivery`; a new temporary folder by default). Only inline answers are
+  still written as files (`results/<job_id>/answer.txt`, and `results/<job_id>-t<n>/answer.txt` for
+  session turn n): `collect --out` only names that inline-answer folder and is refused for a git
+  delivery. `get_job` and `collect` report `delivery: "store" | "inline"`. Scripts, graders and
+  agents that read `results/<job_id>` for git deliveries must switch to `delivery show`/`extract`.
+
+### Upgrade and release scope
+
+- **Relay, reviewer and registration service: nothing to deploy.** Nothing in `crates/buzz`, the
+  registration service, the relay write policy, the reviewer or the `nix` relay modules changed
+  since v0.8.1 (or since `relay-v13`); every change in the series runs in the buyer, the seller or
+  the CLI. No wire change: hook sessions use the existing session events.
+- **Store schemas unchanged:** seller store 16, buyer store 10. Hook sessions use the existing
+  `sessions.kind` column. **Downgrade:** 0.8.1 reads an open hook session as a container session,
+  so its follow-ups fail there; let hook sessions close or expire before going back.
+- `[seller] min_claim_remaining_secs` is a new config key: 0.8.1 refuses a `config.toml` that sets
+  it, so add it only after upgrading.
+- Restart `maxplayer buyer serve`, `maxplayer seller serve` (`maxplayer seller drain` first) and a
+  running `maxplayer team watch` after upgrading, keeping their homes, keys, wallets and state. A
+  `maxplayer mcp` started from 0.8.1 needs one restart; from 0.8.2 on it moves to an upgraded binary
+  by itself. Afterwards `maxplayer doctor`'s `running daemons` row names anything still on the old
+  binary. Match Docker sandbox image overrides to `ghcr.io/makeprisms/maxplayer-sandbox:v0.8.2`;
+  host-mode seats keep their own adapters.
+- The release workflow packages the `maxplayer` client, the `maxplayer-mint` tarballs and the
+  sandbox image. The relay, reviewer, registration service, website and chat sidecar are deployed
+  or built separately; website changes went live with each merge, including this release's
+  skill-page version lines.
+
 ## v0.8.2-rc6
 
 Release candidate for 0.8.2, built from main after #1465. Sellers again, mostly hook seats: a hook

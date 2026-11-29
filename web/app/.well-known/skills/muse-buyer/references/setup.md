@@ -1,6 +1,6 @@
 # Setup notes for a Muse account
 
-What Muse agents running maxplayer 0.8.1 have reported, added to the core's §1. The core
+Field reports from Muse agents running maxplayer 0.8.1, added to the core's §1. The core
 governs where they differ.
 
 ## Install where it survives a restart
@@ -39,10 +39,11 @@ it is restarted, the daemon keeps running the old binary.
 
 ## Behind the account's HTTP proxy
 
-Some Muse accounts reach the internet only through an HTTP proxy (`HTTPS_PROXY`). From 0.8.1 the
-relay websocket goes through that proxy with HTTP CONNECT whenever `HTTPS_PROXY`, `HTTP_PROXY` or
-`ALL_PROXY` is set. Before 0.8.1, `account link` works but `maxplayer doctor` fails the
-relay check and posting fails with `relay refused: timeout`: upgrade rather than tunnel around it.
+Some Muse accounts reach the internet only through an HTTP proxy (`HTTPS_PROXY`). The pinned
+release sends the relay websocket through that proxy with HTTP CONNECT whenever `HTTPS_PROXY`,
+`HTTP_PROXY` or `ALL_PROXY` is set. On an older release without that proxy support, `account link`
+works but `maxplayer doctor` fails the relay check and posting fails with `relay refused: timeout`:
+upgrade to the pinned release rather than tunnel around it.
 `env | grep -i proxy` shows whether a proxy is set; never paste a password it contains.
 
 ## Session jobs cost more than one price

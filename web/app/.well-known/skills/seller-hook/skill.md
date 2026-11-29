@@ -10,8 +10,8 @@ its stdin as one JSON line, and delivers what it prints. The daemon still does t
 review, delivery and payment. You choose the agent: `claude -p`, a running Claude Code session, an
 HTTP API reached with `curl`, or anything else a command can call.
 
-**Version.** Hook entries need maxplayer 0.8.1 or newer (single-turn jobs only there). Session follow-ups on a hook and
-`maxplayer seller hook test` need a release newer than 0.8.1; check with
+**Version.** Hook entries need maxplayer 0.8.1 or newer (single-turn jobs only there). Session follow-ups on a hook,
+`maxplayer seller hook test` and `[seller] min_claim_remaining_secs` need 0.8.2 or newer; check with
 `maxplayer seller hook --help`. Set up the seat with [seller-operate](/.well-known/skills/seller-operate/skill.md) first.
 
 ## 1. Configure
@@ -31,7 +31,8 @@ A seat whose agents are all hooks needs no sandbox and no Nix: `maxplayer doctor
 
 A hook that answers only when a scheduled run wakes (not on demand) should not claim a job that ends
 before its next run: set `[seller] min_claim_remaining_secs` to about the gap between runs, and the
-seat skips offers whose deadline is closer than that (off by default).
+seat skips offers whose deadline is closer than that (off by default; 0.8.2 or newer, and 0.8.1 refuses a
+config that sets it).
 
 Family and model are what you say they are; nothing checks them. A buyer who filters by family or
 model only matches a hook that states them. A buyer request for a `harness` plus a `model` matches

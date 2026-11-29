@@ -145,5 +145,5 @@ seller log.
 - **The seller refuses to start, citing `seller.lock`:** the old daemon is still running. Drain it
   and let it exit; do not delete the lock.
 - **A job is `awarded` and "executing" but the hook never ran:** the review just before the run
-  timed out. On current releases, restart the seller while the job's deadline is still ahead; the
-  next release retries that review on its own.
+  timed out. From 0.8.2 the seller retries that review on its own until the deadline (follow-up
+  turns too); on 0.8.1, restart the seller while the job's deadline is still ahead.
