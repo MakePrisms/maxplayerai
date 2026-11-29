@@ -7470,7 +7470,17 @@ mod tests {
         crate::test_exec::write_executable(&copy, std::fs::read(&sleep).unwrap());
         let child = Reaped(std::process::Command::new(&copy).arg("30").spawn().unwrap());
         let pid = child.0.id();
-        match exe_of(pid) {
+        // `spawn` returns once the child's exec has let go of this process's memory, which the
+        // kernel does just BEFORE it switches the child to the new program: for that moment
+        // `/proc/<pid>/exe` still names this binary. Wait for the switch (exec's own next step;
+        // bounded, so a copy that really reads as this binary still fails below).
+        let switched_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut exe = exe_of(pid);
+        while exe == Exe::This && std::time::Instant::now() < switched_by {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            exe = exe_of(pid);
+        }
+        match exe {
             Exe::Other(path) => assert!(path.ends_with("/sleep"), "{path}"),
             other => panic!("a copy reads as another file, got {other:?}"),
         }
