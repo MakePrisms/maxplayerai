@@ -1720,17 +1720,18 @@ const VIEW_REVIEW_THROTTLE_SECS: u64 = 30;
 /// agent context. Review only the newest result from the awarded seller per read; other
 /// results remain metadata-only. Acceptance still independently verifies the signed result.
 ///
-/// `watcher_retry` is the buyer delivery watcher's pending retry of a throttled review (the held
-/// result event, and the unix time its next try is due). Until then a recorded throttle for that
-/// event is reused rather than re-requested: a re-request counts against the same per-key limit
-/// and would restart the watcher's backoff. Without one (no watcher, a settled job, a manual
-/// award, every try used) a throttle is reused for the usual 30 s like any other failure.
+/// `watcher_retry` is the result event whose throttled review the buyer delivery watcher still has
+/// tries for. While it does, a recorded throttle for that event is reused rather than re-requested,
+/// whenever the watcher's next try is due: the watcher owns the retry (its backoff and per-minute
+/// budget), and a re-request from a read counts against the same per-key limit and restarts that
+/// backoff. Without one (a settled job, a manual award, every try used) a throttle is reused for the
+/// usual 30 s like any other failure.
 #[cfg(feature = "wallet")]
 pub async fn protect_job_view(
     home: &crate::home::MaxplayerHome,
     view: &mut crate::job_lifecycle::JobView,
     awarded_seller: Option<&str>,
-    watcher_retry: Option<(&str, u64)>,
+    watcher_retry: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut states = BTreeMap::new();
     let keys = crate::home::read_secret_key_hex(home)
@@ -1768,12 +1769,10 @@ pub async fn protect_job_view(
                     && (s.state == "input_refused"
                         || (matches!(s.state.as_str(), "pending" | "error" | "policy_refused")
                             && now.saturating_sub(s.updated_unix) < VIEW_REVIEW_THROTTLE_SECS)
-                        // A reviewer throttle the watcher will retry waits for that try.
+                        // A reviewer throttle the watcher will retry waits for the watcher.
                         || (s.state == "error"
                             && throttled(&s.detail)
-                            && watcher_retry.is_some_and(|(event, due)| {
-                                event == subject.event && now < due
-                            })))
+                            && watcher_retry == Some(subject.event.as_str())))
             });
             if let Some(status) = recent_failure {
                 Err(if status.state == "pending" {

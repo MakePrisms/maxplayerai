@@ -1440,3 +1440,150 @@ async fn a_hold_changed_while_waiting_for_the_money_lock_is_not_retried() {
     assert_eq!(throttle_tries(context, &result), 0, "a skipped pass costs no try");
 }
 
+
+/// The job's turn-1 hold as the watcher reads it.
+fn job_hold(context: &BuyerContext, job: &str) -> crate::review::state::Status {
+    settlement::auto_settle_review_hold(context, job)
+        .expect("hold read")
+        .expect("a hold")
+}
+
+/// Use up every throttle try for the hold the watcher currently reads on `job` (turn 1 or a turn).
+fn exhaust_tries(context: &BuyerContext, job: &str, status: impl Fn() -> crate::review::state::Status) {
+    for _ in 0..settlement::THROTTLE_RETRY_DELAYS_SECS.len() {
+        rewind(context, job, 10_000);
+        assert!(settlement::take_throttle_retry(context, &status()).is_some());
+    }
+}
+
+// ★ advisor r3 #3/#4: get_job leaves a throttle to the watcher exactly when the watcher owns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_job_knows_which_throttle_the_watcher_owns() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let now = now_unix();
+    let award = |job: &str, n: u64| {
+        context
+            .store
+            .record_award(
+                job,
+                &hex(0xc100 + n),
+                &hex(0xa300 + n),
+                &seller.public_key().to_hex(),
+                100,
+                now,
+            )
+            .expect("award");
+    };
+
+    // Turn 1, reserved: owned while it is a throttle with tries left.
+    let one = hex(0x30a);
+    let result = result_of(&one, 1);
+    context.store.reserve(&one, 100, 1_000_000, now).expect("reserve");
+    award(&one, 0xa);
+    write_hold(context, &one, &result, "error", THROTTLED);
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), Some(result.clone()));
+    write_hold(context, &one, &result, "error", "review timed out");
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "not a throttle");
+    write_hold(context, &one, &result, "error", THROTTLED);
+    exhaust_tries(context, &one, || job_hold(context, &one));
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "every try used");
+
+    // Turn 1 without a reservation (a manual award, or settled): not the watcher's.
+    let manual = hex(0x30c);
+    award(&manual, 0xc);
+    write_hold(context, &manual, &result_of(&manual, 1), "error", THROTTLED);
+    assert_eq!(settlement::watcher_throttle_retry(context, &manual), None);
+
+    // Turn 2: owned only once turn 1 is settled, while turn 2 is delivered and its price held.
+    // (Turn 1 not reserved here: a reserved, unsettled turn 1 is the turn-1 case above.)
+    let two_job = hex(0x30e);
+    award(&two_job, 0xe);
+    let two = seed_turn(context, &two_job, 2, "delivered");
+    let two_result = result_of(&two_job, 2);
+    write_hold(context, &two_job, &two_result, "error", THROTTLED);
+    assert_eq!(
+        settlement::watcher_throttle_retry(context, &two_job),
+        None,
+        "turn 1 is not settled yet, so the watcher's turn pass does not run"
+    );
+    context.store.reserve(&two_job, 100, 1_000_000, now).expect("reserve");
+    context.store.convert_to_spent(&two_job, 100, now).expect("turn 1 spent");
+    assert_eq!(
+        settlement::watcher_throttle_retry(context, &two_job),
+        Some(two_result.clone())
+    );
+    context
+        .store
+        .set_turn_state(&two, "collected", Some(&two_result), now)
+        .expect("collected");
+    assert_eq!(settlement::watcher_throttle_retry(context, &two_job), None, "settled");
+}
+
+// ★ advisor r3 #2/#5: turn 1. While the watcher waits for the money lock, a collect either clears
+// the hold (the review passed) or settles the job. Neither costs the watcher a try, and a settled
+// job is not settled again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_one_hold_cleared_or_settled_while_waiting_for_the_money_lock_costs_no_try() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x310);
+    let result = result_of(&job, 1);
+    let now = now_unix();
+    context.store.reserve(&job, 100, 1_000_000, now).expect("reserve");
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc110),
+            &hex(0xa310),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    let hold_path = context
+        .home
+        .root
+        .join("review-job-status")
+        .join(format!("{job}.json"));
+    let race = |meanwhile: Box<dyn FnOnce() + Send>| {
+        let context = daemon.context.clone();
+        async move {
+            let guard = context.money_lock.lock().await;
+            let watcher = {
+                let context = context.clone();
+                tokio::spawn(async move { settle_awarded(&context, None).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!watcher.is_finished(), "the watcher waits for the money lock");
+            meanwhile();
+            drop(guard);
+            watcher.await.expect("watcher pass");
+        }
+    };
+
+    // The hold is cleared (a collect's review passed).
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+    let path = hold_path.clone();
+    race(Box::new(move || std::fs::remove_file(path).expect("clear hold"))).await;
+    assert_eq!(throttle_tries(context, &result), 0, "no hold left to retry");
+
+    // The job is settled (a collect paid it).
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+    let store_context = daemon.context.clone();
+    let settled_job = job.clone();
+    race(Box::new(move || {
+        store_context
+            .store
+            .convert_to_spent(&settled_job, 100, now_unix())
+            .expect("settled meanwhile");
+    }))
+    .await;
+    assert_eq!(throttle_tries(context, &result), 0, "a settled job is left alone");
+}
+

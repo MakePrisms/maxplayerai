@@ -395,16 +395,14 @@ pub(super) fn throttle_retry_due(
             )
 }
 
-/// The watcher's pending retry of a throttled review on this job, as `(held result event, unix time
-/// the next try is due)`: turn 1 while its price is reserved, or the newest delivered session turn
-/// while its price is held. `get_job` reuses that throttle until then instead of re-requesting it.
-/// `None` when the watcher will not retry it (no reservation, a settled job, every try used).
-pub(super) fn watcher_throttle_retry(
-    context: &BuyerContext,
-    job_id: &str,
-) -> Option<(String, u64)> {
+/// The result event whose throttled review the watcher will still retry on this job: turn 1 while its
+/// price is reserved, or (once turn 1 is settled) the turn the watcher settles next, while it is
+/// delivered and its price held, chosen exactly as the watcher's turn pass chooses it. `get_job`
+/// leaves that throttle to the watcher instead of re-requesting it. `None` when the watcher will not
+/// retry it (no reservation, a settled job, a different hold, every try used).
+pub(super) fn watcher_throttle_retry(context: &BuyerContext, job_id: &str) -> Option<String> {
     let pending = |status: crate::review::state::Status| {
-        throttle_retry_at(context, &status).map(|due| (status.subject.event, due))
+        throttle_retry_at(context, &status).map(|_| status.subject.event)
     };
     let reserved = matches!(
         context.store.reservation(job_id),
@@ -419,16 +417,13 @@ pub(super) fn watcher_throttle_retry(
             return Some(retry);
         }
     }
-    if !context.home.config.sessions.enabled() {
+    if !context.home.config.sessions.enabled() || !session_reply::turn_one_settled(context, job_id)
+    {
         return None;
     }
-    let turn = context
-        .store
-        .session_turns(job_id)
-        .ok()?
-        .into_iter()
-        .max_by_key(|t| (t.turn, t.deadline_unix))?;
-    if turn.state != "delivered" || !session_reply::turn_funds_held(context, &turn) {
+    let turns = context.store.session_turns(job_id).ok()?;
+    let turn = session_reply::next_unsettled_turn(&turns)?;
+    if turn.state != "delivered" || !session_reply::turn_funds_held(context, turn) {
         return None;
     }
     turn_review_hold(context, job_id, &turn.followup_id)

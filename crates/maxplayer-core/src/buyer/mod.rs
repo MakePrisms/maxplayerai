@@ -937,7 +937,7 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
                 &context.home,
                 &mut view,
                 awarded.as_ref().map(|a| a.seller_pubkey.as_str()),
-                watcher_retry.as_ref().map(|(event, due)| (event.as_str(), *due)),
+                watcher_retry.as_deref(),
             )
             .await;
             // Read-only planner hints. Parsing stays with the existing Cashu parser;
@@ -3269,13 +3269,21 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
         // sweep read it may have re-run the review into a new hold (a provider timeout, say), and
         // this sweep must not review again past it.
         let guard = context.money_lock.lock().await;
-        if !settlement::hold_unchanged(
-            settlement::auto_settle_review_hold(context, &job_id),
-            held.as_ref().map(|(seen, _)| seen),
+        let hold_now = settlement::auto_settle_review_hold(context, &job_id);
+        let still_held = matches!(hold_now, Ok(Some(_)));
+        if !settlement::hold_unchanged(hold_now, held.as_ref().map(|(seen, _)| seen)) {
+            continue;
+        }
+        // A `collect` that settled the job while this sweep waited for the lock leaves nothing.
+        if !matches!(
+            context.store.reservation(&job_id),
+            Ok(Some((reservations::ReservationState::Reserved, _)))
         ) {
             continue;
         }
-        if let Some((_, Some(status))) = &held {
+        // A try is spent only on a hold that is still there: a `collect` that cleared it (the
+        // review passed) leaves nothing to retry.
+        if let (true, Some((_, Some(status)))) = (still_held, &held) {
             let Some(attempt) = settlement::take_throttle_retry(context, status) else {
                 continue;
             };
@@ -9099,16 +9107,39 @@ mod review_throttle_settle_tests {
         settle_awarded(&context, None).await;
         assert_eq!(context.throttle_retries.lock().unwrap().tries(&result_id), 0);
 
+        // Both status files (the result's, read by get_job, and the job's, read by the watcher)
+        // moved `secs` into the past.
+        let age = |secs: u64| {
+            for path in [
+                context.home.root.join("review-status").join(format!("{result_id}.json")),
+                context.home.root.join("review-job-status").join(format!("{job_id}.json")),
+            ] {
+                let mut held: crate::review::state::Status =
+                    serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
+                held.updated_unix -= secs;
+                std::fs::write(&path, serde_json::to_vec(&held).expect("json")).expect("age");
+            }
+        };
+        let requests = || async {
+            net.fetch_events(
+                Filter::new().kind(Kind::Custom(crate::kinds::REVIEW_REQUEST_KIND)),
+                Duration::from_secs(2),
+            )
+            .await
+            .expect("requests")
+            .len()
+        };
+        // Past get_job's own 30 s reuse, and past the watcher's due time: a polling read still
+        // leaves the throttle to the watcher and sends no review request of its own.
+        age(70);
+        let read = get_job(&context, json!(3), json!({ "job_id": job_id }))
+            .await
+            .result
+            .expect("get_job view");
+        assert_eq!(read["settlement"]["state"], json!("settling"), "{read}");
+        assert_eq!(requests().await, 1, "get_job sent no review request");
+
         // Due: the watcher re-requests the review itself; this time it passes and the job settles.
-        let path = context
-            .home
-            .root
-            .join("review-job-status")
-            .join(format!("{job_id}.json"));
-        let mut held: crate::review::state::Status =
-            serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
-        held.updated_unix -= 70;
-        std::fs::write(&path, serde_json::to_vec(&held).expect("json")).expect("age hold");
         let pass = answer_on_request(2, crate::review::Review {
             schema: 1,
             subject: subject.clone(),

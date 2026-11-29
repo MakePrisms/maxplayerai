@@ -9334,12 +9334,12 @@ mod review_exposure_tests {
 
     }
 
-    /// advisor r1 #2 / r2 #1: polling get_job does not re-run a throttled delivery review ahead of
-    /// the buyer watcher's own next try (a re-request counts against the same per-key limit and
-    /// restarts the backoff). With no watcher retry pending, or for another event, a throttle is
-    /// re-run after the usual 30 s like any other review error.
+    /// advisor r1 #2, r2 #1, r3 #1: polling get_job never re-runs a throttled delivery review the
+    /// buyer watcher still owns (a re-request counts against the same per-key limit and restarts the
+    /// watcher's backoff), however old the record. With no watcher retry, or for another result, a
+    /// throttle is re-run after the usual 30 s like any other review error.
     #[tokio::test]
-    async fn get_job_reuses_a_reviewer_throttle_until_the_watchers_next_try() {
+    async fn get_job_leaves_a_reviewer_throttle_to_the_watcher_that_owns_it() {
         let root =
             std::env::temp_dir().join(format!("review-throttle-view-{}", uuid::Uuid::new_v4()));
         let mut home = crate::home::bootstrap(&root).unwrap();
@@ -9388,7 +9388,7 @@ mod review_exposure_tests {
             status["updated_unix"] = serde_json::json!(now - age);
             std::fs::write(&path, serde_json::to_vec(&status).unwrap()).unwrap();
         };
-        let view_state = async |home: &crate::home::MaxplayerHome, retry: Option<(&str, u64)>| {
+        let view_state = async |home: &crate::home::MaxplayerHome, retry: Option<&str>| {
             let mut view = JobView {
                 job_id: "c".repeat(64),
                 offer: None,
@@ -9408,29 +9408,29 @@ mod review_exposure_tests {
         let rerun = "local key unavailable";
         status_at(throttle, 45);
         assert_eq!(
-            view_state(&home, Some((event, now + 120))).await,
+            view_state(&home, Some(event)).await,
             throttle,
-            "reused past 30 s while the watcher's try is pending"
+            "reused past 30 s while the watcher owns the retry"
         );
-        assert!(
-            view_state(&home, Some((event, now - 5))).await.contains(rerun),
-            "re-run once the watcher's try is due"
+        status_at(throttle, 10_000);
+        assert_eq!(
+            view_state(&home, Some(event)).await,
+            throttle,
+            "even once its try is due: the watcher's sweep takes it, not a read"
         );
         assert!(
             view_state(&home, None).await.contains(rerun),
             "no watcher retry (settled, manual, tries used): 30 s, as for any error"
         );
         assert!(
-            view_state(&home, Some((&"d".repeat(64), now + 120)))
-                .await
-                .contains(rerun),
-            "a retry pending for another result does not hold this one"
+            view_state(&home, Some(&"d".repeat(64))).await.contains(rerun),
+            "a retry owned for another result does not hold this one"
         );
         status_at(throttle, 5);
         assert_eq!(view_state(&home, None).await, throttle, "within 30 s, as before");
         status_at(timeout, 45);
         assert!(
-            view_state(&home, Some((event, now + 120))).await.contains(rerun),
+            view_state(&home, Some(event)).await.contains(rerun),
             "a timeout is re-run after 30 s, as before"
         );
     }
