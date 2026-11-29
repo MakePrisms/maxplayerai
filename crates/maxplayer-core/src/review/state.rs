@@ -304,8 +304,12 @@ mod tests {
             let error = reviewer_error(code);
             assert!(throttled(&error), "{error}");
             assert_eq!(failure_state(&error), "error", "{error}");
-            // A wrapped error (a context prefix) still reads as the same throttle.
-            assert!(throttled(&format!("accept: {error}")), "{error}");
+            // Exact only: a wrapped one, or a relay refusal quoting one, is not a throttle.
+            assert!(!throttled(&format!("accept: {error}")), "{error}");
+            assert!(
+                !throttled(&format!("review: relay refused the review request: {error}")),
+                "{error}"
+            );
         }
         for code in [
             "provider_unavailable",

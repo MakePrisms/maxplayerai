@@ -1032,7 +1032,7 @@ async fn settle_job_turns(
         // paid reviewer calls); `collect turn=<n>` retries it explicitly. A newer result from the
         // awarded seller for this follow-up replaces the held one, exactly as on turn 1. A reviewer
         // throttle is retried here with a backoff, exactly as on turn 1.
-        match settlement::turn_review_hold(context, job_id, &next.followup_id) {
+        let held = match settlement::turn_review_hold(context, job_id, &next.followup_id) {
             Ok(Some(status)) => {
                 let replacement = wake.is_some_and(|event| {
                     event.kind == nostr_sdk::Kind::Custom(crate::kinds::JOB_RESULT_KIND)
@@ -1059,16 +1059,24 @@ async fn settle_job_turns(
                         settlement::THROTTLE_RETRY_DELAYS_SECS.len()
                     );
                 }
+                Some(settlement::HoldSeen::of(&status))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id} turn {}: {error}", next.turn);
                 return;
             }
-            Ok(None) => {}
-        }
+            Ok(None) => None,
+        };
         // Serialize with `collect`, `reply`, award and reconcile, then re-read: a `collect` that
-        // won the lock may already have settled this turn, and it must not be paid again.
+        // won the lock may already have settled this turn, and it must not be paid again; or it
+        // re-ran the review into a new hold, which this sweep must not review again past.
         let guard = context.money_lock.lock().await;
+        if !settlement::hold_unchanged(
+            settlement::turn_review_hold(context, job_id, &next.followup_id),
+            held.as_ref(),
+        ) {
+            return;
+        }
         let current = match context.store.turn(&next.followup_id) {
             Ok(Some(current)) => current,
             _ => return,

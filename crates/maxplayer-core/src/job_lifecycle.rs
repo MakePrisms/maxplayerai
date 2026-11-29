@@ -9333,6 +9333,88 @@ mod review_exposure_tests {
         );
 
     }
+
+    /// advisor r1 #2: polling get_job does not re-run a throttled delivery review ahead of the
+    /// buyer watcher's own backoff (a re-request counts against the same per-key limit and restarts
+    /// the backoff). Other review errors are still re-run after the 30 s read-path reuse.
+    #[tokio::test]
+    async fn get_job_reuses_a_reviewer_throttle_until_the_watchers_longest_backoff() {
+        let root =
+            std::env::temp_dir().join(format!("review-throttle-view-{}", uuid::Uuid::new_v4()));
+        let mut home = crate::home::bootstrap(&root).unwrap();
+        // No key: a review that is actually re-run fails at once and says so.
+        home.key_path = root.join("no-such.key");
+        let seller = "b".repeat(64);
+        let result = ResultView {
+            session: Default::default(),
+            private_evidence: None,
+            result_id: "a".repeat(64),
+            created_at: 1,
+            seller_pubkey: seller.clone(),
+            display_name: None,
+            job_hash: None,
+            repo: None,
+            branch: None,
+            commit_oid: None,
+            inline_answer: Some("answer".into()),
+            amount_sats: Some(0),
+            seller_signature: None,
+            harness: None,
+            model: None,
+            contribution: None,
+        };
+        let subject = crate::review::Subject {
+            offer: "c".repeat(64),
+            event: result.result_id.clone(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        };
+        let throttle =
+            "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+        let timeout = "review: timeout; next step blocked; retry available";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status_at = |detail: &str, age: u64| {
+            crate::review::state::write(&home.root, &subject, "error", detail).unwrap();
+            let path = home
+                .root
+                .join("review-status")
+                .join(format!("{}.json", subject.event));
+            let mut status: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            status["updated_unix"] = serde_json::json!(now - age);
+            std::fs::write(&path, serde_json::to_vec(&status).unwrap()).unwrap();
+        };
+        let view_state = async |home: &crate::home::MaxplayerHome| {
+            let mut view = JobView {
+                job_id: "c".repeat(64),
+                offer: None,
+                claims: vec![],
+                results: vec![result.clone()],
+                live_claim_id: None,
+                accepted: None,
+                pending: false,
+                read_confirmed: true,
+                publish_refused: None,
+            };
+            crate::review::protect_job_view(home, &mut view, Some(&seller)).await
+                [&result.result_id]
+                .clone()
+        };
+        status_at(throttle, 45);
+        assert_eq!(view_state(&home).await, throttle, "reused past 30 s");
+        status_at(throttle, crate::review::VIEW_THROTTLED_REVIEW_REUSE_SECS - 1);
+        assert_eq!(view_state(&home).await, throttle);
+        status_at(throttle, crate::review::VIEW_THROTTLED_REVIEW_REUSE_SECS);
+        assert!(view_state(&home).await.contains("local key unavailable"));
+        status_at(timeout, 45);
+        assert!(
+            view_state(&home).await.contains("local key unavailable"),
+            "a timeout is re-run after 30 s, as before"
+        );
+    }
 }
 
 #[cfg(test)]

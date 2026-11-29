@@ -1250,3 +1250,144 @@ async fn a_throttled_turn_one_review_passes_the_watcher_hold_after_its_backoff()
         "the second try waits for its own backoff"
     );
 }
+
+
+/// Like a live reviewer throttle: every call records the throttle as the turn's review hold and
+/// refuses with it, so the watcher also records a settle refusal, as in production.
+#[derive(Default)]
+struct ThrottledPay {
+    calls: std::sync::Mutex<Vec<u32>>,
+}
+
+impl TurnPay for ThrottledPay {
+    fn pay<'a>(
+        &'a self,
+        home: &'a MaxplayerHome,
+        _gate: Option<&'a mut BudgetGate>,
+        row: &'a BuyerTurn,
+        _earlier: &'a [String],
+    ) -> TurnPayFuture<'a> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(row.turn);
+            crate::review::state::write(
+                &home.root,
+                &crate::review::Subject {
+                    offer: row.job_id.clone(),
+                    event: result_of(&row.job_id, row.turn),
+                    kind: crate::kinds::JOB_RESULT_KIND,
+                    commit: None,
+                },
+                "error",
+                THROTTLED,
+            )
+            .expect("review status");
+            Err(collect::CollectError::Integrity(format!("accept: {THROTTLED}")))
+        })
+    }
+}
+
+/// Let `secs` pass for the watcher's throttle retries: the held status and every try's start.
+fn rewind(context: &BuyerContext, job: &str, secs: u64) {
+    age_hold(context, job, secs);
+    context.throttle_retries.lock().unwrap().rewind(secs);
+}
+
+// ★ advisor r1 #1/#7: a LIVE throttle (the watcher's own settle hit it, so a settle refusal is
+// recorded too) reads `settling` while tries remain; each due try re-runs the settle; after the
+// last one the 7th is not taken and get_job says collect; a replacement result still settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_throttle_reads_settling_until_its_tries_run_out() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x306);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a6),
+            &hex(0xa3a6),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    let two = seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    let throttled = ThrottledPay::default();
+    let calls = || throttled.calls.lock().unwrap().len();
+    let hint = || settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+
+    session_reply::settle_delivered_turns(context, None, &throttled).await;
+    assert_eq!(calls(), 1, "the first settle hit the throttle");
+    let settling = hint();
+    assert_eq!(
+        (&settling["state"], &settling["turn"], &settling["error"]),
+        (&json!("settling"), &json!(2), &json!(THROTTLED)),
+        "a recorded settle refusal does not hide the retry: {settling}"
+    );
+
+    for (n, delay) in settlement::THROTTLE_RETRY_DELAYS_SECS.iter().enumerate() {
+        session_reply::settle_delivered_turns(context, None, &throttled).await;
+        assert_eq!(calls(), n + 1, "try {} waits for its backoff", n + 1);
+        rewind(context, &job, *delay);
+        session_reply::settle_delivered_turns(context, None, &throttled).await;
+        assert_eq!(calls(), n + 2, "try {} re-ran the settle", n + 1);
+        assert_eq!(throttle_tries(context, &result), n as u32 + 1);
+    }
+    rewind(context, &job, 10_000);
+    session_reply::settle_delivered_turns(context, None, &throttled).await;
+    assert_eq!(calls(), 7, "no 7th try");
+    let failed = hint();
+    assert_eq!((&failed["state"], &failed["turn"]), (&json!("failed"), &json!(2)), "{failed}");
+    assert!(
+        failed["note"].as_str().unwrap().contains("does not retry that on its own"),
+        "{failed}"
+    );
+
+    let pay = FakePay::default();
+    session_reply::settle_delivered_turns(
+        context,
+        Some(&turn_result_event(&seller, &job, &two)),
+        &pay,
+    )
+    .await;
+    assert_eq!(pay.calls(), vec![2], "a replacement result is settled after the tries ran out");
+    assert_eq!(context.store.turn(&two).unwrap().unwrap().state, "collected");
+}
+
+// ★ advisor r1 #7: `reply` on a turn the watcher will retry after a live throttle (hold AND
+// settle refusal) waits instead of pointing at collect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_waits_on_a_live_throttle() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 2).await;
+    let result = deliver_turn_two(&daemon, &session, "turn two answer", None).await;
+    crate::review::state::write(
+        &context.home.root,
+        &crate::review::Subject {
+            offer: session.job_id.clone(),
+            event: result.id.to_hex(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        },
+        "error",
+        THROTTLED,
+    )
+    .expect("review status");
+    settlement::note_refusal(
+        context,
+        &session.followup_id,
+        Some(format!("accept: {THROTTLED}")),
+    );
+    let refused = reply_to(context, &session.job_id).await.unwrap_err();
+    assert!(refused.starts_with("turn 2 is still settling"), "{refused}");
+    assert_nothing_started(context, &session);
+}
+

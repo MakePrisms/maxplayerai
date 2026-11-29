@@ -1420,7 +1420,19 @@ async fn settle_job(
         },
     )?;
     // Serialize with award + other collects: at most one wallet-melting op in flight daemon-wide.
-    let _guard = context.money_lock.lock().await;
+    let guard = context.money_lock.lock().await;
+    settle_job_locked(context, job_id, out, accept_review_verdict, &guard).await
+}
+
+/// [`settle_job`] past the money lock, for the delivery watcher, which takes the lock itself to
+/// re-check the review hold under it. Same single path to the spend gate.
+async fn settle_job_locked(
+    context: &BuyerContext,
+    job_id: &str,
+    out: Option<String>,
+    accept_review_verdict: Option<String>,
+    _money_lock: &tokio::sync::MutexGuard<'_, ()>,
+) -> Result<collect::CollectOutcome, SettleJobError> {
 
     // #967 ground B — LEARN THE MODE BEFORE OPENING THE MONEY SUBSYSTEM. `BudgetGate::from_home`
     // is a genuine durable read (it folds `spent.jsonl` and the legacy total), so constructing it
@@ -3215,7 +3227,7 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
         // reports exactly the hold this sweep skips on.) The one exception is a reviewer
         // throttle (`rate_limited`, `queue_full`, `stale_request`): refused before any provider
         // call, so the sweep retries it itself, with a backoff and a bounded number of tries.
-        match settlement::auto_settle_review_hold(context, &job_id) {
+        let held = match settlement::auto_settle_review_hold(context, &job_id) {
             Ok(Some(status)) => {
                 let replacement = wake.is_some_and(|event| {
                     event.kind == nostr_sdk::Kind::Custom(crate::kinds::JOB_RESULT_KIND)
@@ -3240,16 +3252,28 @@ async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Ev
                         settlement::THROTTLE_RETRY_DELAYS_SECS.len()
                     );
                 }
+                Some(settlement::HoldSeen::of(&status))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id}: {error}");
                 continue;
             }
-            Ok(None) => {}
+            Ok(None) => None,
+        };
+        // Serialize with `collect`, then re-read the hold: a `collect` that held the lock while this
+        // sweep read it may have re-run the review into a new hold (a provider timeout, say), and
+        // this sweep must not review again past it.
+        let guard = context.money_lock.lock().await;
+        if !settlement::hold_unchanged(
+            settlement::auto_settle_review_hold(context, &job_id),
+            held.as_ref(),
+        ) {
+            continue;
         }
         // Never an acceptance from this background sweep: a refused verdict settles only on an
         // explicit `collect accept_review_verdict` (or one already recorded for this exact subject).
-        let settled = settle_job(context, &job_id, None, None).await;
+        let settled = settle_job_locked(context, &job_id, None, None, &guard).await;
+        drop(guard);
         // `get_job.settlement` reads this: a refusal shows as `failed`, a success clears it. "Not
         // delivered yet" is neither, so it leaves any earlier record standing.
         match &settled {
@@ -8912,3 +8936,182 @@ mod review_verdict_settle_tests {
         relay.shutdown();
     }
 }
+
+/// advisor r1 #7: turn 1 end to end on a real in-process relay and the daemon's own code. A live
+/// reviewer `rate_limited` (signed, in answer to the watcher's own request) leaves a hold AND a settle
+/// refusal; get_job still reads `settling`. Once due, the watcher's next pass re-requests the
+/// review itself, and a passing verdict then settles the job with no collect call.
+#[cfg(test)]
+mod review_throttle_settle_tests {
+    use super::*;
+    use crate::home::bootstrap as bootstrap_home;
+    use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+    use nostr_sdk::prelude::{Client, Keys};
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_watcher_re_requests_a_throttled_turn_one_review_and_settles_on_a_pass() {
+        use crate::gateway::{self, ClaimPayment, OfferDraft, PaymentMode};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let root = tempfile::tempdir().expect("tempdir");
+        let reviewer = Keys::generate();
+        let mut home = bootstrap_home(root.path()).expect("bootstrap home");
+        home.config.relay_url = relay_url.clone();
+        home.config.review.buyer_delivery = true;
+        home.config.review.timeout_seconds = 10;
+        home.config
+            .review
+            .reviewers
+            .insert(relay_url.clone(), reviewer.public_key().to_hex());
+        let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
+        let net = Client::new(Keys::generate());
+        net.add_relay(&relay_url).await.expect("add relay");
+        net.connect().await;
+        net.wait_for_connection(Duration::from_secs(5)).await;
+        let sign = |keys: &Keys, draft: &gateway::EventDraft| {
+            gateway::nostr::event_builder(draft)
+                .expect("event builder")
+                .sign_with_keys(keys)
+                .expect("sign")
+        };
+        let publish = |keys: &Keys, draft: &gateway::EventDraft| {
+            let event = sign(keys, draft);
+            let net = net.clone();
+            async move {
+                net.send_event(&event).await.expect("publish");
+                event.id.to_hex()
+            }
+        };
+        // The reviewer answers only after the watcher's request is out, as a live one does.
+        let answer_later = |review: crate::review::Review| {
+            let event = sign(
+                &reviewer,
+                &crate::review::review_draft(&review).expect("review draft"),
+            );
+            let net = net.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(1_500)).await;
+                net.send_event(&event).await.expect("publish review");
+            })
+        };
+
+        let buyer = buyer_keys(&context.home).expect("buyer keys");
+        let (buyer_hex, seller) = (buyer.public_key().to_hex(), Keys::generate());
+        let seller_hex = seller.public_key().to_hex();
+        let (task, output) = ("say hello", "text/plain");
+        let offer = OfferDraft::new(task, output, 0, now_unix() as u64 + 3_600, &seller_hex)
+            .with_payment_mode(PaymentMode::None)
+            .accepting_delivery(["inline"])
+            .to_event_draft();
+        let job_id = publish(&buyer, &offer).await;
+        let claim = gateway::claim_draft(
+            &job_id,
+            &buyer_hex,
+            &seller_hex,
+            ClaimPayment::None,
+            &[],
+            &Default::default(),
+        );
+        let claim_id = publish(&seller, &claim).await;
+        let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+        let award_id = publish(&buyer, &award).await;
+        let job_hash = job_lifecycle::job_hash_for_offer(&job_id, task, 0);
+        let result = gateway::inline_result_draft(
+            &job_id,
+            &buyer_hex,
+            output,
+            0,
+            &job_hash,
+            &"ab".repeat(32),
+            "hello",
+            &[],
+        );
+        let result_id = publish(&seller, &result).await;
+        let subject = crate::review::Subject {
+            offer: job_id.clone(),
+            event: result_id.clone(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        };
+        let now = now_unix();
+        context.store.reserve(&job_id, 0, 0, now).expect("reserve");
+        context
+            .store
+            .record_award(&job_id, &claim_id, &award_id, &seller_hex, 0, now)
+            .expect("record award");
+
+        // The watcher's own first settle is throttled by the reviewer.
+        let throttle = answer_later(crate::review::Review {
+            schema: 1,
+            subject: subject.clone(),
+            input_sha256: crate::review::input_digest(b"fixture"),
+            status: "error".into(),
+            results: vec![],
+            error_code: Some("rate_limited".into()),
+        });
+        settle_awarded(&context, None).await;
+        throttle.await.expect("reviewer task");
+        let status = crate::review::state::read(&context.home.root, &result_id).expect("status");
+        assert_eq!(status.state, "error", "{status:?}");
+        assert!(crate::review::throttled(&status.detail), "{status:?}");
+        assert!(
+            context.settle_failures.lock().unwrap().contains_key(&job_id),
+            "the throttled settle is recorded as a refusal too"
+        );
+        let read = get_job(&context, json!(1), json!({ "job_id": job_id }))
+            .await
+            .result
+            .expect("get_job view");
+        assert_eq!(read["settlement"]["state"], json!("settling"), "{read}");
+        assert_eq!(read["settlement"]["error"], json!(status.detail), "{read}");
+        assert!(job_lifecycle::load_accepted_bind(&context.home, &job_id).unwrap().is_none());
+
+        // Not yet due: the next pass leaves it alone.
+        settle_awarded(&context, None).await;
+        assert_eq!(context.throttle_retries.lock().unwrap().tries(&result_id), 0);
+
+        // Due: the watcher re-requests the review itself; this time it passes and the job settles.
+        let path = context
+            .home
+            .root
+            .join("review-job-status")
+            .join(format!("{job_id}.json"));
+        let mut held: crate::review::state::Status =
+            serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
+        held.updated_unix -= 70;
+        std::fs::write(&path, serde_json::to_vec(&held).expect("json")).expect("age hold");
+        let pass = answer_later(crate::review::Review {
+            schema: 1,
+            subject: subject.clone(),
+            input_sha256: crate::review::input_digest(b"fixture"),
+            status: "ok".into(),
+            results: vec![crate::review::Classification {
+                classifier: crate::review::CLASSIFIER.into(),
+                version: crate::review::CLASSIFIER_VERSION.into(),
+                label: "safe".into(),
+                probabilities: BTreeMap::from([("safe".into(), 0.9), ("unsafe".into(), 0.1)]),
+            }],
+            error_code: None,
+        });
+        settle_awarded(&context, None).await;
+        pass.await.expect("reviewer task");
+        assert_eq!(context.throttle_retries.lock().unwrap().tries(&result_id), 1);
+        let status = crate::review::state::read(&context.home.root, &result_id).expect("status");
+        assert_eq!(status.state, "passed", "the retry re-ran the review: {status:?}");
+        assert!(
+            job_lifecycle::load_accepted_bind(&context.home, &job_id)
+                .unwrap()
+                .is_some(),
+            "the retry ran the real settle"
+        );
+        let read = get_job(&context, json!(2), json!({ "job_id": job_id }))
+            .await
+            .result
+            .expect("get_job view");
+        assert_eq!(read["settlement"]["state"], json!("settled"), "{read}");
+        net.disconnect().await;
+        relay.shutdown();
+    }
+}
+
