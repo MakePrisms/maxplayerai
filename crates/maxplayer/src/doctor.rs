@@ -7472,15 +7472,16 @@ mod tests {
         let pid = child.0.id();
         // `spawn` returns once the child's exec has let go of this process's memory, which the
         // kernel does just BEFORE it switches the child to the new program: for that moment
-        // `/proc/<pid>/exe` still names this binary. Wait for the switch (exec's own next step;
-        // bounded, so a copy that really reads as this binary still fails below).
+        // `/proc/<pid>/exe` still names this binary. Wait until the link itself names something
+        // else (exec's own next step; bounded), so both reads inside `exe_of` see the new program
+        // and a copy that really reads as this binary still fails below at once.
+        let this_binary = std::fs::read_link("/proc/self/exe").unwrap();
+        let child_exe = format!("/proc/{pid}/exe");
         let switched_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut exe = exe_of(pid);
-        while exe == Exe::This && std::time::Instant::now() < switched_by {
+        while std::fs::read_link(&child_exe).ok().as_ref() == Some(&this_binary) && std::time::Instant::now() < switched_by {
             std::thread::sleep(std::time::Duration::from_millis(1));
-            exe = exe_of(pid);
         }
-        match exe {
+        match exe_of(pid) {
             Exe::Other(path) => assert!(path.ends_with("/sleep"), "{path}"),
             other => panic!("a copy reads as another file, got {other:?}"),
         }

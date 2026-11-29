@@ -45,6 +45,9 @@ use maxplayer_core::seller_git::{SellerGitError, neutralize_then_push_in_child_o
 
 #[path = "../../maxplayer-core/tests/git_http_fixture/mod.rs"]
 mod git_http_fixture;
+#[allow(dead_code)]
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use git_http_fixture::{FixtureOptions, GitHttpAuthServer, RequestGate};
 
@@ -266,7 +269,9 @@ async fn a_delivery_whose_child_does_not_run_delivers_nothing() {
     // Runs, exits 0, says nothing. Not a missing file — a missing file would fail at spawn and prove
     // only that spawning is required.
     let mute = root.join("mute-child.sh");
-    std::fs::write(&mute, "#!/bin/sh\nexit 0\n").expect("write mute child");
+    // Written from a child process: an ETXTBSY spawn failure would pass the error assertion below
+    // for the wrong reason.
+    test_exec::write_from_child(&mute, "#!/bin/sh\nexit 0\n");
     std::fs::set_permissions(&mute, std::os::unix::fs::PermissionsExt::from_mode(0o755))
         .expect("chmod");
 

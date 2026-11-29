@@ -1126,11 +1126,13 @@ fn proc_state(pid: u32) -> ProcState {
 /// A process that is being released (exited AND reaped, in the kernel's `release_task`) can still be
 /// read: the read took the task before its pid was unhashed, but its signal state is already gone, so
 /// the kernel prints its defaults for what it reads under that lock: ppid 0, pgrp -1, session -1 (the
-/// state letter was sampled earlier: mostly `X`, sometimes `Z` or even `R`). No live process
-/// prints that triple. That process has finished and holds nothing (a read a moment later finds no
-/// such pid), so it is [`ProcState::Absent`], never a live member and never an anchor. Anything else
-/// that does not parse, a negative group without that triple included, stays unreadable: nothing may
-/// be assumed about it.
+/// state letter was sampled earlier: mostly `X`, sometimes `Z` or even `R`). Only a task whose
+/// signal state is gone prints that triple: a released process, or the old leader a multi-threaded
+/// `execve` releases while another thread takes over its pid (`de_thread`). Either way that task holds
+/// nothing, so it is [`ProcState::Absent`], never a live member and never an anchor; a pid that lives
+/// on is still seen by the next sweep, and [`reap_with`] ends only once `kill(-pgid, 0)` finds no
+/// process in the group. Anything else that does not parse (a cut-short line, a negative group
+/// without that triple) stays unreadable: nothing may be assumed about it.
 #[cfg(target_os = "linux")]
 fn parse_stat(stat: &str) -> ProcState {
     // `comm` (field 2) is parenthesised and may contain spaces: count from the LAST ')'.
@@ -1141,7 +1143,7 @@ fn parse_stat(stat: &str) -> ProcState {
     // After `comm`: [0] state (field 3), [1] ppid, [2] pgrp, [3] session, [19] starttime (field 22).
     let number = |i: usize| fields.get(i).and_then(|field| field.parse::<i64>().ok());
     match (fields.first().copied(), (number(1), number(2), number(3)), fields.get(19)) {
-        (Some(_), (Some(0), Some(-1), Some(-1)), _) => ProcState::Absent,
+        (Some(_), (Some(0), Some(-1), Some(-1)), Some(_)) => ProcState::Absent,
         (Some(state), (_, Some(pgrp), _), Some(start)) => match u32::try_from(pgrp) {
             Ok(pgrp) => ProcState::Present { start: (*start).to_owned(), pgrp, zombie: matches!(state, "Z" | "X" | "x") },
             Err(_) => ProcState::Unreadable("malformed stat".into()),
@@ -1814,6 +1816,7 @@ mod tests {
             "4242 (sh) X 0 -2 -1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n", // another group
             "4242 (sh) S 0 -1 7 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n",  // has a session
             "4242 (sh) S 1 4242 4242",                                                     // cut short
+            "4242 (sh) X 0 -1 -1",                                                         // the triple, cut short
             "4242 sh S 1 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n", // no comm
             "",
         ] {

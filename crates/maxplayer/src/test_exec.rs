@@ -9,42 +9,56 @@
 //! random under load. Closing, `fsync`, unique names or a retry cannot rule that out from inside
 //! this process. So a short-lived child writes the file instead and is waited for: this process
 //! only ever holds the pipe into it, so nothing forked from here can inherit a writer on the file.
+//!
+//! Integration tests include this file with `#[path = "../src/test_exec.rs"]`.
 
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// [`write_from_child`], then mode 0755.
-pub(crate) fn write_executable(path: &Path, contents: impl AsRef<[u8]>) {
+pub(crate) fn write_executable(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
     use std::os::unix::fs::PermissionsExt;
-    write_from_child(path, contents.as_ref());
+    let path = path.as_ref();
+    write_from_child(path, contents);
     // A mode change needs no descriptor open for writing.
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod 0755");
 }
 
 /// Write `contents` to `path` as `std::fs::write` does (created, or truncated in place, keeping the
 /// same file), but from a child process that has exited when this returns.
-pub(crate) fn write_from_child(path: &Path, contents: &[u8]) {
+pub(crate) fn write_from_child(path: impl AsRef<Path>, contents: impl AsRef<[u8]>) {
+    let path = path.as_ref();
+    // `>|`: overwrite even under `noclobber`.
     let mut child = Command::new("/bin/sh")
-        .args(["-c", r#"exec cat > "$1""#, "write-from-child"])
+        .args(["-c", r#"exec cat >| "$1""#, "write-from-child"])
         .arg(path)
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .expect("spawn /bin/sh to write the file");
     let mut stdin = child.stdin.take().expect("piped stdin");
-    stdin.write_all(contents).expect("pipe the contents");
+    // A writer that failed early closes the pipe: still reap it and report its own error below.
+    let piped = stdin.write_all(contents.as_ref());
     drop(stdin);
-    let status = child.wait().expect("wait for the writer");
+    let output = child.wait_with_output().expect("wait for the writer");
     assert!(
-        status.success(),
-        "writing {} failed: {status}",
-        path.display()
+        output.status.success(),
+        "writing {} failed ({}): {}",
+        path.display(),
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
     );
+    if let Err(error) = piped {
+        panic!("piping the contents of {} failed: {error}", path.display());
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    /// The file is written whole (binary-safe), in place when it exists, and is executable.
+    /// The file is written whole (binary-safe), in place when it exists, and is executable; a
+    /// writer that cannot open the file is reported with its own error, not a broken pipe.
     #[test]
     fn writes_the_bytes_in_place_and_marks_them_executable() {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -66,5 +80,14 @@ mod tests {
         );
         let out = std::process::Command::new(&path).output().unwrap();
         assert_eq!(out.stdout, b"ran\n");
+
+        let missing = dir.path().join("no-such-dir").join("tool");
+        let failed = std::panic::catch_unwind(|| super::write_from_child(&missing, &bytes))
+            .expect_err("a missing directory fails");
+        let message = failed.downcast_ref::<String>().cloned().unwrap_or_default();
+        assert!(
+            message.contains("writing") && message.contains("no-such-dir"),
+            "{message}"
+        );
     }
 }

@@ -15,7 +15,7 @@ mod delivery_cli;
 #[cfg(feature = "wallet")]
 mod daemon;
 mod doctor;
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod test_exec;
 mod exec;
 mod mcp;
