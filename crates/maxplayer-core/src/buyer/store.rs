@@ -1835,6 +1835,58 @@ fn read_meta_i64(conn: &Connection, key: &str) -> Result<Option<i64>, StoreError
 #[cfg(test)]
 mod tests {
 
+    /// v11: a store from an older binary gains `seller_failures` on open.
+    #[test]
+    fn a_v10_store_gains_seller_failures_and_keeps_the_newest_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buyer.sqlite");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE buyer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO buyer_meta VALUES ('schema_version', '10');",
+            )
+            .unwrap();
+        let store = BuyerStore::open(&path).unwrap();
+        assert_eq!(store.health().unwrap().schema_version, 11);
+        let failure = |code: &str, reason: Option<&str>, feedback: &str| SellerFailure {
+            reason_code: code.into(),
+            reason: reason.map(str::to_owned),
+            feedback_id: feedback.into(),
+        };
+        assert_eq!(store.seller_failure("f").unwrap(), None);
+        store
+            .record_seller_failure("f", "j", "delivery_failed", "e1", 1)
+            .unwrap();
+        store
+            .set_seller_failure_reason("f", "e1", "too long")
+            .unwrap();
+        // Another feedback's text never lands on this one's code.
+        store
+            .set_seller_failure_reason("f", "other", "not this")
+            .unwrap();
+        assert_eq!(
+            store.seller_failure("f").unwrap(),
+            Some(failure("delivery_failed", Some("too long"), "e1"))
+        );
+        // A redelivery of the same feedback keeps the text already read.
+        store
+            .record_seller_failure("f", "j", "delivery_failed", "e1", 2)
+            .unwrap();
+        assert_eq!(
+            store.seller_failure("f").unwrap(),
+            Some(failure("delivery_failed", Some("too long"), "e1"))
+        );
+        // A newer feedback for the same turn replaces code and text.
+        store
+            .record_seller_failure("f", "j", "session_expired", "e2", 3)
+            .unwrap();
+        assert_eq!(
+            store.seller_failure("f").unwrap(),
+            Some(failure("session_expired", None, "e2"))
+        );
+    }
+
     /// Session jobs §8.1 (buyer store v9): the session cap is fixed once, a live turn number is
     /// write-once (a retry gets the stored signed bytes), a refused turn frees its number, and the
     /// committed sum covers turn 1 plus every follow-up's own reservation key.

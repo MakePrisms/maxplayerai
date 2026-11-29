@@ -1167,7 +1167,10 @@ fn store_v9_upgrades_to_v10_additively() {
         )
         .unwrap();
     let store = BuyerStore::open(&path).unwrap();
-    assert_eq!(store.health().unwrap().schema_version, 10);
+    assert_eq!(
+        store.health().unwrap().schema_version,
+        crate::buyer::store::SCHEMA_VERSION
+    );
     assert!(store.swarm_jobs(None, false).unwrap().is_empty());
     let id = store
         .queue_swarm_task(
