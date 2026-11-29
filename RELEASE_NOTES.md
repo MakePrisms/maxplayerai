@@ -1,3 +1,22 @@
+## Unreleased
+
+### Changes
+
+- **Buyer: the delivery watcher retries a reviewer throttle on its own.** A delivery review the
+  reviewer refused with `rate_limited`, `queue_full` or `stale_request` (refused before any provider
+  call, for example when one buyer key sends more than 10 reviews in a minute) left the job or
+  session turn unsettled until someone ran `collect`. The watcher now retries it itself: first 65 s
+  after the throttle, then 2, 4, 8, 10 and 10 minutes, at most 6 tries per delivery and at most 5
+  such retries in any 60 s. Polling `get_job` no longer re-runs a throttled review before the
+  watcher's next try is due. Timeouts and provider errors still wait for an explicit `collect`.
+  `get_job` `settlement` reads `settling` with the error while a retry is pending, so `reply` waits
+  instead of pointing at `collect`. No wire or store change.
+
+### Website and docs (live on merge, not part of the binary)
+
+- buyer-operate, debug-buying and muse-buyer's settlement reference say a buyer daemon newer than
+  0.8.2 retries a reviewer throttle itself.
+
 ## v0.8.2
 
 Stable release following v0.8.2-rc6, incorporating the 0.8.2 release-candidate series. The

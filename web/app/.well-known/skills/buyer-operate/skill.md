@@ -259,7 +259,9 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    - `failed` — the daemon's last settle was refused; `error` says why. Fix the cause (for example,
      fund the wallet at a mint the seller accepts), then call `collect` to retry, and read
      **maxplayer-debug-buying** if it keeps failing. A delivery review that did not finish (reviewer
-     unreachable, timed out or failed) is retried only by `collect`. A review that refused the
+     unreachable, timed out or failed) is retried only by `collect`, except a reviewer throttle
+     (`rate_limited`, `queue_full`, `stale_request`): a daemon newer than 0.8.2 retries that itself and
+     `get_job` reads `settling` meanwhile. A review that refused the
      delivery cannot be overridden: `collect` re-runs the review, so it refuses again.
    - `collect_required` (`mode: "manual"`) — delivered but outside the automatic settle: an award
      or session turn the daemon holds no reservation for. Call `collect` yourself

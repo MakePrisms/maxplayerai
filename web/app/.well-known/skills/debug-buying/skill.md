@@ -240,7 +240,10 @@ operator log line `buyer: delivery watcher could not settle <job_id>: …`.
 last attempt was refused (no funds at a mint the seller accepts, an integrity or
 co-signature refusal, a delivery review that did not pass, or a buyer store error).
 It retries on every new relay event and at least once a minute, except a review that did
-not pass, which waits for an explicit retry. Session turns 2 and later work the same way
+not pass, which waits for an explicit retry. On a buyer daemon newer than 0.8.2 a reviewer
+throttle (`rate_limited`, `queue_full`, `stale_request`) is the exception: the daemon retries
+it itself after about a minute, backing off for up to 6 tries, and `get_job` reads `settling`
+(with the error) meanwhile. Session turns 2 and later work the same way
 (`settlement.turn` names the turn; the log line is `could not settle session <job_id> turn
 <n>: …`), and turn n is never settled before turn n − 1. `settling` for more than a minute or two
 with no `error` usually means the daemon is not running: check `maxplayer buyer status`.
@@ -253,11 +256,12 @@ of the same settle and never pays twice. A refusal before the pay step costs not
 not *finish* (`error`: the reviewer was unreachable, timed out or failed), `collect` is
 how you retry it, since the daemon does not. `rate_limited` means your buyer key hit the
 reviewer's limit: 10 review requests per fixed 60 s window, and every `collect` that re-runs a
-review counts. Wait at least 65 s (the window clears at 61 s), then `collect` once; a retry
-before it clears fails again, and a tight loop across jobs uses up the next window at once.
+review counts. A daemon newer than 0.8.2 retries it itself (see above); with 0.8.2 or older,
+wait at least 65 s (the window clears at 61 s), then `collect` once. A retry before it clears
+fails again, and a tight loop across jobs uses up the next window at once.
 If you post many jobs at once, spread them out so fewer than about 8 deliveries settle in any
 minute. `queue_full` means the reviewer's shared intake queue was full for every caller: back
-off, then `collect` once. If the review *refused* the delivery (`policy_refused`,
+off, then `collect` once (a newer daemon retries this too). If the review *refused* the delivery (`policy_refused`,
 `input_refused`), a plain `collect` returns the same refusal (it re-reads the signed verdict, or
 re-submits refused input), and nothing is paid. For a turn-1 execution-safety
 `policy_refused`, a human may still accept the verdict explicitly ("collect says the
