@@ -779,10 +779,19 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
     }
 
     /// Whether `pid` is a live process (not a zombie) whose command line contains `expect`.
-    /// `ps` answers the same on Linux and macOS, and prints nothing for a pid that is gone.
+    /// `ps` answers the same on Linux and macOS, and prints nothing for a pid that is gone;
+    /// `-ww`: the whole command line, whatever `COLUMNS` or the terminal width says.
     fn alive_as(pid: u32, expect: &str) -> bool {
         let out = std::process::Command::new("ps")
-            .args(["-o", "stat=", "-o", "command=", "-p", &pid.to_string()])
+            .args([
+                "-ww",
+                "-o",
+                "stat=",
+                "-o",
+                "command=",
+                "-p",
+                &pid.to_string(),
+            ])
             .output()
             .expect("run ps");
         let out = String::from_utf8_lossy(&out.stdout);
@@ -1024,20 +1033,20 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
         let log_call = "{ printf '%s\\0' \"$@\"; echo; } >> \"$SPOOL_TEST_TIMEOUT_LOG\"\n";
         let timeout_log = tmp.join("timeout.log");
         let search = std::env::var_os("PATH").unwrap_or_default();
-        let real_timeout = ["timeout", "gtimeout"]
-            .iter()
-            .find_map(|name| {
-                std::env::split_paths(&search)
-                    .map(|dir| dir.join(name))
-                    .find(|candidate| {
-                        std::fs::metadata(candidate).is_ok_and(|meta| {
-                            meta.is_file() && meta.permissions().mode() & 0o111 != 0
-                        })
-                    })
-            })
+        // What `command -v` would find: the first executable file of that name on PATH.
+        let on_path = |name: &str| {
+            std::env::split_paths(&search)
+                .map(|dir| dir.join(name))
+                .find(|candidate| {
+                    std::fs::metadata(candidate)
+                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                })
+        };
+        let real_timeout = on_path("timeout")
+            .or_else(|| on_path("gtimeout"))
             .expect("timeout or gtimeout on PATH");
         // The script's group kill needs `setsid` (stock macOS has none).
-        let group_kill = std::env::split_paths(&search).any(|dir| dir.join("setsid").is_file());
+        let group_kill = on_path("setsid").is_some();
         let mut path = std::env::split_paths(&search).collect::<Vec<_>>();
         path.insert(0, bin.clone());
         let path = std::env::join_paths(path)
