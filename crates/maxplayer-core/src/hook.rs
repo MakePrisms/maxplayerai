@@ -1125,11 +1125,12 @@ fn proc_state(pid: u32) -> ProcState {
 ///
 /// A process that is being released (exited AND reaped, in the kernel's `release_task`) can still be
 /// read: the read took the task before its pid was unhashed, but its signal state is already gone, so
-/// the kernel prints its defaults for what it reads under that lock: state `X` (dead), ppid 0, pgrp
-/// -1, session -1. That process has finished and holds nothing (a read a moment later finds no such
-/// pid), so it is [`ProcState::Absent`], never a live member and never an anchor. Anything else that
-/// does not parse, a negative group in any other state included, stays unreadable: nothing may be
-/// assumed about it.
+/// the kernel prints its defaults for what it reads under that lock: ppid 0, pgrp -1, session -1 (the
+/// state letter was sampled earlier: mostly `X`, sometimes `Z` or even `R`). No live process
+/// prints that triple. That process has finished and holds nothing (a read a moment later finds no
+/// such pid), so it is [`ProcState::Absent`], never a live member and never an anchor. Anything else
+/// that does not parse, a negative group without that triple included, stays unreadable: nothing may
+/// be assumed about it.
 #[cfg(target_os = "linux")]
 fn parse_stat(stat: &str) -> ProcState {
     // `comm` (field 2) is parenthesised and may contain spaces: count from the LAST ')'.
@@ -1137,11 +1138,11 @@ fn parse_stat(stat: &str) -> ProcState {
         return ProcState::Unreadable("malformed stat".into());
     };
     let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
-    // After `comm`: [0] state (field 3), [2] pgrp (field 5), [19] starttime (field 22).
-    let pgrp = fields.get(2).and_then(|pgrp| pgrp.parse::<i64>().ok());
-    match (fields.first().copied(), pgrp, fields.get(19)) {
-        (Some("X" | "x"), Some(-1), _) => ProcState::Absent,
-        (Some(state), Some(pgrp), Some(start)) => match u32::try_from(pgrp) {
+    // After `comm`: [0] state (field 3), [1] ppid, [2] pgrp, [3] session, [19] starttime (field 22).
+    let number = |i: usize| fields.get(i).and_then(|field| field.parse::<i64>().ok());
+    match (fields.first().copied(), (number(1), number(2), number(3)), fields.get(19)) {
+        (Some(_), (Some(0), Some(-1), Some(-1)), _) => ProcState::Absent,
+        (Some(state), (_, Some(pgrp), _), Some(start)) => match u32::try_from(pgrp) {
             Ok(pgrp) => ProcState::Present { start: (*start).to_owned(), pgrp, zombie: matches!(state, "Z" | "X" | "x") },
             Err(_) => ProcState::Unreadable("malformed stat".into()),
         },
@@ -1785,7 +1786,7 @@ mod tests {
         !live_group_members(pgid).expect("scan").is_empty()
     }
 
-    /// A process read while the kernel releases it (exited and reaped) prints state X with pgrp and
+    /// A process read while the kernel releases it (exited and reaped) prints ppid 0, pgrp -1 and
     /// session -1: it is gone, not an unreadable stat that aborts a group reap. Seen in CI as
     /// "process <pid>: malformed stat" when a stale-group sweep listed /proc while another process
     /// was being reaped. Anything else that does not parse stays unreadable.
@@ -1793,26 +1794,27 @@ mod tests {
     #[test]
     fn a_stat_read_while_the_process_is_released_is_absent_not_malformed() {
         // Captured from /proc/<pid>/stat while the process's parent reaped it.
-        let released = "3213644 (sh) X 0 -1 -1 0 -1 4228108 73 107 0 0 0 0 0 0 20 0 0 0 625378181 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 9
-";
+        let released = "3213644 (sh) X 0 -1 -1 0 -1 4228108 73 107 0 0 0 0 0 0 20 0 0 0 625378181 0 0 0 0 0 0 0 0 0 0 0 0 1 0 0 17 1 0 0 0 0 0 0 0 0 0 0 0 0 9\n";
         assert_eq!(parse_stat(released), ProcState::Absent);
-        let live = "4242 (a) b) S 1 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0 0 0
-";
+        // The state letter is sampled before the release: seen as Z and R as well.
+        for state in ["Z", "R"] {
+            let released = released.replace(") X 0 ", &format!(") {state} 0 "));
+            assert_eq!(parse_stat(&released), ProcState::Absent, "{released}");
+        }
+        let live = "4242 (a) b) S 1 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0 0 0\n";
         assert_eq!(parse_stat(live), ProcState::Present { start: "625378181".into(), pgrp: 4242, zombie: false });
         let zombie = live.replace(") S 1 ", ") Z 1 ");
         assert_eq!(parse_stat(&zombie), ProcState::Present { start: "625378181".into(), pgrp: 4242, zombie: true });
-        // Dead but still in its group (not yet detached): a zombie that keeps the group reserved, as before.
+        // Dead but not yet released (it still has its parent and group): a zombie as before.
         let dead = live.replace(") S 1 ", ") X 1 ");
         assert_eq!(parse_stat(&dead), ProcState::Present { start: "625378181".into(), pgrp: 4242, zombie: true });
-        // Fail safe: only the released shape is read as gone.
+        // Fail safe: only the kernel's released defaults (ppid 0, pgrp -1, session -1) read as gone.
         for unreadable in [
-            "4242 (sh) S 1 -1 -1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0
-", // -1 group, but not dead
-            "4242 (sh) X 0 -2 -1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0
-", // not the kernel's default
-            "4242 (sh) S 1 4242 4242",                                                   // cut short
-            "4242 sh S 1 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0
-", // no comm
+            "4242 (sh) X 1 -1 -1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n", // has a parent
+            "4242 (sh) X 0 -2 -1 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n", // another group
+            "4242 (sh) S 0 -1 7 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n",  // has a session
+            "4242 (sh) S 1 4242 4242",                                                     // cut short
+            "4242 sh S 1 4242 4242 0 -1 4194304 1 0 0 0 0 0 0 0 20 0 1 0 625378181 0\n", // no comm
             "",
         ] {
             assert!(matches!(parse_stat(unreadable), ProcState::Unreadable(_)), "{unreadable:?}: {:?}", parse_stat(unreadable));
