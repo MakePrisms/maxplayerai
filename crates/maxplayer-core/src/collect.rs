@@ -1054,7 +1054,7 @@ pub fn validate_tree_paths(repo: &git2::Repository, tree: &git2::Tree<'_>) -> Re
 }
 
 /// [`validate_tree_paths`] for the delivery `commit_oid` retained in the buyer store: the pre-pay
-/// form, so a delivery collect would refuse to materialize is never paid for.
+/// form, so a delivery whose tree `delivery extract` would refuse to write is never paid for.
 pub(crate) fn validate_delivery_tree_in_store(
     store: &Path,
     store_ref: &str,
