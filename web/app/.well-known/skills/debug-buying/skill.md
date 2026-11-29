@@ -253,12 +253,13 @@ of the same settle and never pays twice. A refusal before the pay step costs not
 not *finish* (`error`: the reviewer was unreachable, timed out or failed), `collect` is
 how you retry it, since the daemon does not. `rate_limited` means your buyer key hit the
 reviewer's limit: 10 review requests per fixed 60 s window, and every `collect` that re-runs a
-review counts. Wait at least 65 s (the window clears just after the minute), then `collect`
-once; collecting in a tight loop keeps you over the limit. If you post many jobs at once, spread
+review counts. Wait at least 65 s (the window clears at 61 s), then `collect` once; a retry
+before it clears fails again, and a tight loop across jobs uses up the next window at once. If you post many jobs at once, spread
 them out so fewer than about 8 deliveries settle in any minute. `queue_full` means the
 reviewer's shared intake queue was full for every caller: back off, then `collect` once. If the
-review *refused* the delivery (`policy_refused`, `input_refused`), a plain `collect` reviews
-again and refuses again, and nothing is paid. For a turn-1 execution-safety `policy_refused`,
+review *refused* the delivery (`policy_refused`, `input_refused`), a plain `collect` returns
+the same refusal (it re-reads the signed verdict, or re-submits refused input), and nothing is
+paid. For a turn-1 execution-safety `policy_refused`,
 a human may still accept the verdict explicitly ("collect says the execution-safety verdict
 refused the delivery" above); otherwise ask the seller for a new delivery or post a new job.
 

@@ -101,7 +101,7 @@ fails outright.
    `## Unreleased` section at the top of `RELEASE_NOTES.md` into the new `## v<version>` section and
    remove its heading: line 1 must read `## v<version>`. Only the `release` job checks line 1, and it
    runs after `publish-images`, so a leftover `## Unreleased` fails the release with the sandbox
-   image already pushed.
+   images already pushed.
 2. **Open a PR from the bump branch to `main` and squash-merge it.** `main` rejects direct pushes, so
    the bump reaches `main` through a PR, and pr-feedback gates the merge:
 
