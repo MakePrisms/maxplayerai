@@ -1,3 +1,69 @@
+## v0.8.2-rc6
+
+Release candidate for 0.8.2, built from main after #1465. Sellers again, mostly hook seats: a hook
+on a long private task that only accepts inline delivery now runs and has its actual answer
+measured, instead of the job failing before the hook is asked; and a session follow-up turn whose
+review fails on an availability error (relay not reconnected after the host slept) is retried
+until its deadline, like turn 1 since rc5. `maxplayer doctor` names a buyer daemon or seller still
+running an older binary after an upgrade, and `maxplayer team watch` gives up a held state lock
+after 30 s and reports its health in `maxplayer team watch-status`. After publication, install with
+`npm install -g maxplayer@0.8.2-rc6` (or `install.sh --version 0.8.2-rc6`). Publish as a GitHub
+prerelease on npm `rc`; leave stable `latest` (0.8.1) unchanged.
+
+**Relay, reviewer and registration service: nothing to deploy for this RC.** Nothing in
+`crates/buzz`, the registration service, the relay write policy, the reviewer or the `nix` relay
+modules changed since v0.8.2-rc5; the inline answer check (#1441) and the follow-up review retry
+(#1465) run in the seller, `team watch` (#1463) and `doctor` (#1464) in the CLI. No wire change and
+no store schema change: the seller store stays at 16 and the buyer store at 10. The sandbox image
+is rebuilt and tagged `maxplayer-sandbox:v0.8.2-rc6`. Website pages keep naming the latest stable
+release (0.8.1). Restart seller daemons to pick up #1441 and #1465, and restart a running
+`maxplayer team watch` for #1463; `maxplayer doctor` (#1464) needs no restart.
+
+### Changes
+
+- **Seller: a hook answers a long private task inline instead of failing unrun** (#1441). Before
+  any agent runs, the seller reserves room in the delivery review request for the largest inline
+  answer the protocol admits; from a private task of about 8,000 bytes that reservation no longer
+  fits, and a hook (which has no Git route) failed with `offer does not (or no longer) accept inline
+  delivery` without being asked. A hook job now keeps the offer as declared, runs, and its actual
+  answer is measured against the same review request before delivery: one that fits is delivered,
+  one that does not fails with `delivery_failed` and a specific feedback line, and a transient probe
+  error retries the staged answer on the next re-drive. Session follow-up replies (turn 2 and later)
+  are size-checked with their session tags before anything is signed, for container and hook seats
+  alike. Git-capable agents keep the reservation and the Git fallback; their log now says why inline
+  was dropped.
+- **Seller: a follow-up turn's review is retried on availability errors, like turn 1** (#1465).
+  Turns 2 and later made one review attempt, so a relay not yet reconnected after the host woke
+  withheld the turn for good. The follow-up review now follows #1448's rule: a refusal ends it at
+  once; a timeout, relay not connected or reviewer unreachable is retried (5 s backoff doubling to
+  60 s) while the turn's usable deadline (container wrap-up, or the hook deadline less the publish
+  margin) leaves 30 s, each attempt cut off at that margin. A drain leaves the turn for session
+  recovery. The buyer now reads a specific reason ("the seller's review refused this follow-up" or
+  "could not get this follow-up reviewed before its deadline") instead of the generic execution
+  failure, and `maxplayer review status <follow-up id>` shows a review that is retrying. No wire
+  change.
+- **`maxplayer doctor` names daemons still running an older binary** (#1464). A new report-only
+  `running daemons` row asks a running buyer daemon for its version (3 s timeout) and finds the
+  seller holding `seller.lock`, and on Linux compares each process's executable with this binary
+  (same file, replaced on disk, or another install). It warns per daemon with a restart hint
+  (`maxplayer seller drain` for the seller; stop the buyer by pid once `buyer status` shows nothing
+  pending). Advisory only: it never changes `doctor`'s exit code or the seller boot gate.
+- **`maxplayer team watch` gives up a held state lock after 30 s; new `team watch-status`**
+  (#1463). The watch waited on the team state lock with no limit, so another stuck `maxplayer team`
+  process could stop it silently. It now waits at most 30 s without blocking its relay connection,
+  then logs the error and reconnects. It writes `team/watch-status.json` (`starting` / `healthy` /
+  `retrying`, last error, failures) every 15 s and holds `team/watch.lock`, so a second watch on
+  the same home is refused. `maxplayer team watch-status [--json]` reads only those files and prints
+  `healthy` (exit 0) or `starting`, `retrying`, `unhealthy` (no update for 90 s) or `not_running`
+  (exit 2) for keep-alive routines.
+
+### Website and docs (live on merge, not part of the binary)
+
+- team-operate and grok-bot-operate describe `team watch-status` (#1463); buyer-operate,
+  seller-operate, grok-bot-operate and `llms.txt` point at the new `doctor` row and say only a
+  `maxplayer mcp` older than 0.8.2 needs a restart after an upgrade (#1464).
+  `docs/specs/maxplayer-team.md` covers the watch status (#1463).
+
 ## v0.8.2-rc5
 
 Release candidate for 0.8.2, built from main after #1461. Most of it is for sellers again: an
