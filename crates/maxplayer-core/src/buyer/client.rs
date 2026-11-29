@@ -97,3 +97,22 @@ pub fn status_within(sock_path: impl AsRef<Path>, timeout: std::time::Duration) 
         .map_err(|error| ClientError::Io(error.to_string()))?;
     call_on(stream, "status", json!({}))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that accepts the connection and never answers: `status_within` gives up after its
+    /// timeout instead of hanging `maxplayer doctor`.
+    #[test]
+    fn status_within_gives_up_on_a_silent_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("buyer.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+        let started = std::time::Instant::now();
+        let result = status_within(&sock, std::time::Duration::from_millis(200));
+        assert!(matches!(result, Err(ClientError::Io(_))), "{result:?}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2), "{:?}", started.elapsed());
+        drop(listener);
+    }
+}

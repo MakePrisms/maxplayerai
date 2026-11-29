@@ -341,7 +341,9 @@ the old binary until it is restarted; `maxplayer doctor` names it in its `runnin
 `maxplayer mcp` 0.8.2 or later moves to the new binary by itself at its next request; an older one
 keeps the old binary until it is restarted (on Linux, `ls -l /proc/<pid>/exe` ending in `(deleted)`).
 
-1. Check that nothing is in flight: `maxplayer buyer status` shows `pending_award_attempts: []`.
+1. Check that nothing is in flight: `maxplayer buyer status` shows `pending_award_attempts: []` and
+   `unrecorded_confirmed_awards: []`. A job still awaiting delivery or settlement is picked up again
+   when the daemon starts, so restart it promptly (step 3) rather than leaving it stopped.
 2. Note the wallet balance, stop the daemon by its `pid` (above; with an npm install the npm launcher
    process exits with it, so check `pgrep -af 'buyer serve'` shows nothing left), and back up
    `$MAXPLAYER_HOME`: it

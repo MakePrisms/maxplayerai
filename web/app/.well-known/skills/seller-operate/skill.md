@@ -609,8 +609,10 @@ config has `hook =`.
 Install the new version the way you installed (`npm install -g maxplayer@<version>`). There is no
 self-update. Never copy a tarball binary over an npm install: the npm path is a symlink to a Node
 launcher. Moving from a tarball install to npm fails with `EEXIST` until the old binary is moved
-aside (buyer-operate §1). The running seller, `maxplayer mcp` and the buyer daemon keep the old
-binary until each one is restarted.
+aside (buyer-operate §1). The running seller and the buyer daemon keep the old binary until each one
+is restarted (drain the seller, below); `maxplayer mcp` 0.8.2 and later moves to the new binary at its
+next request, an older one keeps the old binary until restarted. `maxplayer doctor` names each daemon
+still on an older binary in its `running daemons` row.
 
 Keep it current. A seller pinned to an old build is the ordinary cause of *"I stopped getting jobs"*:
 the wire protocol is still pre-1.0 and moving, and a stale seller simply stops matching without any
