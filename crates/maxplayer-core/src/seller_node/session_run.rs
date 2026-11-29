@@ -169,7 +169,7 @@ const TURN_REPLY_TOO_LARGE_TO_REVIEW_FEEDBACK: &str = "seller's agent replied, b
 /// `detail` afterwards: a detail can hold container-written text (an outcome's `detail`), and no
 /// such string may pick what the buyer reads (#1426 review r2 M1).
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct TurnFailure {
+pub(super) struct TurnFailure {
     code: ReasonCode,
     detail: String,
     feedback: &'static str,
@@ -374,6 +374,9 @@ where
         };
         record(&result);
         let error = match result {
+            // A drain requested within the last poll interval has not woken `drained` yet; it
+            // still wins over a pass, as in turn 1, so no turn starts while the seller drains.
+            Ok(_) if drain.is_requested() => return FollowupReview::Drained,
             Ok(_) => return FollowupReview::Passed,
             Err(error) => error,
         };
@@ -404,6 +407,24 @@ async fn drained(drain: &shutdown::DrainSignal) {
     while !drain.is_requested() {
         tokio::time::sleep(PRE_RUN_REVIEW_DRAIN_POLL).await;
     }
+}
+
+/// A follow-up withheld before any review attempt (its request cannot be built, or the review
+/// config is unreadable): written to the review status like a failed attempt, so
+/// `maxplayer review status <fid>` agrees with the operator log.
+fn withheld_without_review(
+    job_id: &str,
+    fid: &str,
+    record: impl FnOnce(&Result<Option<String>, String>),
+    reason: String,
+) -> FollowupReview {
+    opline!(
+        "seller node session job_id={job_id}: follow-up {fid} review blocked: {reason}; withholding the turn"
+    );
+    let result = Err(reason);
+    record(&result);
+    let Err(reason) = result else { unreachable!() };
+    FollowupReview::Failed(reason)
 }
 
 /// Sleep `wait`, waking every [`PRE_RUN_REVIEW_DRAIN_POLL`] for a drain. `false` = drain requested.
@@ -1242,10 +1263,16 @@ impl SellerNodeRunner {
                             )
                             .await
                         }
-                        Some(Err(error)) => FollowupReview::Failed(format!(
-                            "private follow-up review request unavailable ({error}); withheld"
-                        )),
-                        None => FollowupReview::Failed(
+                        Some(Err(error)) => withheld_without_review(
+                            &job,
+                            &followup,
+                            record,
+                            format!("private follow-up review request unavailable ({error}); withheld"),
+                        ),
+                        None => withheld_without_review(
+                            &job,
+                            &followup,
+                            record,
                             "private follow-up review unavailable; withheld".into(),
                         ),
                     },
@@ -1274,7 +1301,7 @@ impl SellerNodeRunner {
                         )
                         .await
                     }
-                    Err(error) => FollowupReview::Failed(error),
+                    Err(error) => withheld_without_review(&job, &followup, record, error),
                 }
             };
             let verdict = tokio::select! {
@@ -2925,6 +2952,56 @@ mod tests {
 
     /// Instinct's rc5 report: the relay was "not connected" for a few seconds after the host woke,
     /// and the one review attempt withheld turn 2 for good. Now it is asked again with backoff.
+    /// A drain requested while a passing attempt resolves (inside one drain poll) still wins: no
+    /// turn starts while the seller drains (advisor-2, #1465 round 2, N1).
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_pass_racing_a_drain_is_drained() {
+        let drain = shutdown::DrainSignal::new();
+        let (base, now) = test_clock(Default::default());
+        let signal = drain.clone();
+        let records = std::cell::Cell::new(0u32);
+        let verdict = followup_review_with_retry(
+            "job",
+            "fid",
+            base + 600,
+            &drain,
+            now,
+            |_| records.set(records.get() + 1),
+            || {
+                signal.request("test");
+                async { Ok(Some("verdict".to_owned())) }
+            },
+        )
+        .await;
+        assert_eq!(verdict, FollowupReview::Drained);
+        assert_eq!(records.get(), 1, "the finished attempt is still written");
+    }
+
+    /// A follow-up withheld before any attempt is written to the review status too (advisor-2,
+    /// #1465 round 2, L2), and the buyer is told it could not be reviewed.
+    #[test]
+    fn a_follow_up_withheld_before_review_is_recorded() {
+        let written = std::cell::RefCell::new(Vec::new());
+        let verdict = withheld_without_review(
+            "job",
+            "fid",
+            |result| written.borrow_mut().push(result.clone()),
+            "private follow-up review unavailable; withheld".into(),
+        );
+        assert_eq!(
+            verdict,
+            FollowupReview::Failed("private follow-up review unavailable; withheld".into())
+        );
+        assert_eq!(
+            written.into_inner(),
+            vec![Err("private follow-up review unavailable; withheld".to_owned())]
+        );
+        assert_eq!(
+            followup_review_failure("private follow-up review unavailable; withheld").feedback,
+            REVIEW_UNAVAILABLE_FEEDBACK
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn followup_review_retries_a_relay_that_is_not_connected_yet() {
         let drain = shutdown::DrainSignal::new();

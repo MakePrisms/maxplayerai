@@ -142,7 +142,7 @@ fn pre_run_review_next(
                 .saturating_add(PRE_RUN_REVIEW_DEADLINE_MARGIN_SECS)
                 >= deadline
             {
-                return PreRunReview::Fail("no time left before the offer deadline to retry");
+                return PreRunReview::Fail("no time left before the deadline to retry");
             }
         }
         None => {
