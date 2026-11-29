@@ -7464,7 +7464,10 @@ mod tests {
             .unwrap_or_else(|| "/bin/sleep".into());
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("sleep");
-        std::fs::copy(&sleep, &copy).unwrap();
+        // Written by a child process, never through a descriptor of this one: a test thread that
+        // forks meanwhile would carry that writer into its child and make the exec below fail
+        // with ETXTBSY (see `test_exec`).
+        crate::test_exec::write_executable(&copy, std::fs::read(&sleep).unwrap());
         let child = Reaped(std::process::Command::new(&copy).arg("30").spawn().unwrap());
         let pid = child.0.id();
         match exe_of(pid) {

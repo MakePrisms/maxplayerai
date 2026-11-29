@@ -377,10 +377,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("maxplayer");
         let write = |body: &str| {
-            use std::os::unix::fs::PermissionsExt;
+            // Written from a child process: no ETXTBSY when the watcher probes it (see
+            // `crate::test_exec`).
             let tmp = dir.join("next");
-            std::fs::write(&tmp, body).unwrap();
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&tmp, body);
             std::fs::rename(&tmp, &exe).unwrap();
         };
         write("#!/bin/sh\necho 'maxplayer 0.0.1 (old)'\n");
@@ -431,10 +431,10 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("maxplayer");
         let write = |body: &str| {
-            use std::os::unix::fs::PermissionsExt;
+            // Written from a child process: no ETXTBSY when the watcher probes it (see
+            // `crate::test_exec`).
             let tmp = dir.join("next");
-            std::fs::write(&tmp, body).unwrap();
-            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_exec::write_executable(&tmp, body);
             std::fs::rename(&tmp, &exe).unwrap();
         };
         write(&current_build("maxplayer 9.9.9 (new)"));
@@ -468,14 +468,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("maxplayer");
-        std::fs::write(&exe, current_build("maxplayer 0.0.1 (old)")).unwrap();
+        crate::test_exec::write_from_child(&exe, current_build("maxplayer 0.0.1 (old)").as_bytes());
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut watch = ExeWatch {
             path: exe.clone(),
             seen: stamp(&exe).unwrap(),
         };
         // Written in place, not yet executable.
-        std::fs::write(&exe, current_build("maxplayer 9.9.9 (new)")).unwrap();
+        crate::test_exec::write_from_child(&exe, current_build("maxplayer 9.9.9 (new)").as_bytes());
         std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o644)).unwrap();
         let mut err = Vec::new();
         assert!(watch.check(&mut err).is_none(), "not executable yet");
@@ -488,7 +488,10 @@ mod tests {
             watch.check(&mut err).is_none(),
             "the same file is not retried"
         );
-        std::fs::write(&exe, current_build("maxplayer 9.9.10 (newer)")).unwrap();
+        crate::test_exec::write_from_child(
+            &exe,
+            current_build("maxplayer 9.9.10 (newer)").as_bytes(),
+        );
         assert_eq!(
             watch
                 .check(&mut err)

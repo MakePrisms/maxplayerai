@@ -15,6 +15,8 @@ mod delivery_cli;
 #[cfg(feature = "wallet")]
 mod daemon;
 mod doctor;
+#[cfg(all(test, unix))]
+mod test_exec;
 mod exec;
 mod mcp;
 // `maxplayer mint` (info) and `maxplayer mint install` (the released `maxplayer-mint` + <home>/mint/).

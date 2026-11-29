@@ -623,20 +623,14 @@ esac"#;
     fn the_spool_file_adapter_keeps_the_contract() {
         let tmp = scratch("spool");
         let notify = tmp.join("answer-now");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &notify,
             r#"#!/bin/sh
 f="$1"; d=$(dirname "$(dirname "$f")"); k=$(basename "$f" .json)
 jq -r '"spool answer turn " + (.turn|tostring)' "$f" > "$d/answers/.$k.tmp"
 mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &notify,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let spool = tmp.join("spool");
         let script = examples_dir().join("spool-file.sh").canonicalize().unwrap();
         let root = home_with_argv(
@@ -691,13 +685,10 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
         )
     }
 
+    /// A script these tests run at once: written from a child process (no ETXTBSY, see
+    /// [`crate::test_exec`]).
     fn executable(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(
-            path,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     /// A notify command that fails is retried until it succeeds; a retried turn whose request is
@@ -1199,7 +1190,7 @@ exit $rc
         let tmp = scratch("per-turn");
         let fake = tmp.join("fake-claude");
         let counter = tmp.join("calls");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 r#"#!/bin/sh
@@ -1220,13 +1211,7 @@ jq -nc --arg r "turn answer (resumed: $resume)" --arg s "sess-$n" '{{type:"resul
 "#,
                 counter = counter.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &fake,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let state = tmp.join("state");
         let script = examples_dir()
             .join("claude-per-turn.sh")
@@ -1271,20 +1256,14 @@ jq -nc --arg r "turn answer (resumed: $resume)" --arg s "sess-$n" '{{type:"resul
     fn the_claude_per_turn_adapter_refuses_an_unexpected_result_envelope() {
         let tmp = scratch("per-turn-bad");
         let fake = tmp.join("fake-claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "0.0.0 (fake)"; exit 0; fi
 cat >/dev/null
 jq -nc '{type:"result",is_error:false,result:{leaked:"object"},session_id:"sess-x"}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &fake,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let state = tmp.join("state");
         let script = examples_dir()
             .join("claude-per-turn.sh")
