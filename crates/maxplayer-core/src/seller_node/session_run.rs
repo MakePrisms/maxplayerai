@@ -20,6 +20,13 @@ const AT_CAPACITY_TURN_FEEDBACK: &str = "seller is at capacity and could not sta
      and the session stays parked — send the turn again";
 const REVIEW_REFUSED_FEEDBACK: &str =
     "the seller's review refused this follow-up; nothing was run or charged";
+/// The follow-up review never answered (relay down, reviewer unreachable, timeout) and no retry fit
+/// before the turn's deadline. Not a refusal: the buyer may send the turn again.
+const REVIEW_UNAVAILABLE_FEEDBACK: &str =
+    "the seller could not get this follow-up reviewed before its deadline; nothing was run or charged";
+/// The error recorded when a follow-up review attempt is cut off at the turn's deadline margin.
+const FOLLOWUP_REVIEW_DEADLINE_TIMEOUT: &str =
+    "review: timeout (no answer before the follow-up deadline)";
 /// #1349: sizes follow in parentheses; never buyer text.
 const TURN_TOO_LARGE_FEEDBACK: &str = "this follow-up is too large for the seller's private review even without earlier \
      history; nothing was run or charged — send a shorter turn, or close the session and post a new job";
@@ -258,6 +265,88 @@ fn buyer_sizes(code: ReasonCode, detail: &str) -> Option<&str> {
         .strip_prefix("needs ")?
         .split_once(" sealed bytes; limit ")?;
     (digits(needed) && digits(limit)).then_some(detail)
+}
+
+/// What the buyer reads when a follow-up's review did not pass: a refusal says so; an availability
+/// failure (relay down, reviewer unreachable, timeout) that no retry could fix before the deadline
+/// does not claim a refusal that never happened.
+fn followup_review_feedback(reason: &str) -> String {
+    if crate::review::state::terminal(reason) {
+        format!("{REVIEW_REFUSED_FEEDBACK}: {reason}")
+    } else {
+        format!("{REVIEW_UNAVAILABLE_FEEDBACK}: {reason}")
+    }
+}
+
+/// A follow-up's pre-run review, retried on availability errors by the same rule as turn 1's
+/// (`pre_run_review_next`, #1448): a refusal ends it at once; a timeout, a relay that is not
+/// connected yet (a host that just woke) or an unreachable reviewer is asked again with backoff
+/// while the turn's deadline leaves the margin; each attempt is cut off at that margin. A drain
+/// stops the retry. Before this, one failed attempt withheld the turn for good.
+async fn followup_review_with_retry<F, Fut>(
+    job_id: &str,
+    fid: &str,
+    deadline_unix: u64,
+    drain: &shutdown::DrainSignal,
+    mut attempt_once: F,
+) -> Result<Option<String>, String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Option<String>, String>>,
+{
+    let deadline = i64::try_from(deadline_unix).ok();
+    let mut attempt: u32 = 0;
+    loop {
+        let result = match pre_run_review_budget(now_unix(), deadline) {
+            Ok(None) => attempt_once().await,
+            Ok(Some(budget)) => match tokio::time::timeout(budget, attempt_once()).await {
+                Ok(result) => result,
+                Err(_) => Err(FOLLOWUP_REVIEW_DEADLINE_TIMEOUT.to_owned()),
+            },
+            Err(()) => Err(FOLLOWUP_REVIEW_DEADLINE_TIMEOUT.to_owned()),
+        };
+        let error = match result {
+            Ok(verdict) => return Ok(verdict),
+            Err(error) => error,
+        };
+        match pre_run_review_next(&error, now_unix(), deadline, attempt) {
+            PreRunReview::RetryIn(wait) => {
+                opline!(
+                    "seller node session job_id={job_id}: follow-up {fid} review blocked: {error}; retrying in {}s (attempt {})",
+                    wait.as_secs(),
+                    attempt.saturating_add(1)
+                );
+                if !wait_unless_drained(drain, wait).await {
+                    opline!(
+                        "seller node session job_id={job_id}: follow-up {fid} review retry stopped: draining"
+                    );
+                    return Err(error);
+                }
+                attempt = attempt.saturating_add(1);
+            }
+            PreRunReview::Fail(why) => {
+                opline!(
+                    "seller node session job_id={job_id}: follow-up {fid} review blocked: {error}; withholding the turn ({why})"
+                );
+                return Err(error);
+            }
+        }
+    }
+}
+
+/// Sleep `wait`, waking every [`PRE_RUN_REVIEW_DRAIN_POLL`] for a drain. `false` = drain requested.
+async fn wait_unless_drained(drain: &shutdown::DrainSignal, wait: Duration) -> bool {
+    let until = tokio::time::Instant::now() + wait;
+    loop {
+        if drain.is_requested() {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= until {
+            return true;
+        }
+        tokio::time::sleep((until - now).min(PRE_RUN_REVIEW_DRAIN_POLL)).await;
+    }
 }
 
 /// Whether a hook turn can still start (hook-agents §8.3): its answer must be due no earlier than
@@ -1007,6 +1096,7 @@ impl SellerNodeRunner {
         job_id: &str,
         fid: &str,
         buyer: &str,
+        deadline_unix: u64,
         review: crate::review::ReviewConfig,
         private: bool,
         private_request: Option<Result<crate::review::private::Request, String>>,
@@ -1026,6 +1116,8 @@ impl SellerNodeRunner {
             };
             let review_home = home.clone();
             let review_signer = self.node.signer().clone();
+            let drain = self.drain.clone();
+            let (job, followup) = (job_id.to_owned(), fid.to_owned());
             tokio::task::spawn_local(async move {
                 let verdict = match review.enabled(subject.kind, &buyer) {
                     Ok(false) => Ok(None),
@@ -1033,13 +1125,15 @@ impl SellerNodeRunner {
                     // built withholds the follow-up (nothing runs, nothing is charged).
                     Ok(true) if private => match private_request {
                         Some(Ok(request)) => {
-                            crate::review::private::check(
-                                &review_home,
-                                &client,
-                                crate::review::private::Identity::Seller(&review_signer),
-                                &request,
-                                &buyer,
-                            )
+                            followup_review_with_retry(&job, &followup, deadline_unix, &drain, || {
+                                crate::review::private::check(
+                                    &review_home,
+                                    &client,
+                                    crate::review::private::Identity::Seller(&review_signer),
+                                    &request,
+                                    &buyer,
+                                )
+                            })
                             .await
                         }
                         Some(Err(error)) => Err(format!(
@@ -1052,13 +1146,24 @@ impl SellerNodeRunner {
                             client: &client,
                             relay: &relay,
                         };
-                        crate::review::wire::check(
-                            &transport, &review, &relay, &subject, &buyer, false,
-                        )
+                        followup_review_with_retry(&job, &followup, deadline_unix, &drain, || {
+                            crate::review::wire::check(
+                                &transport, &review, &relay, &subject, &buyer, false,
+                            )
+                        })
                         .await
                     }
                     Err(error) => Err(error),
                 };
+                // Same status file as turn 1's pre-run review, keyed by the follow-up id, so
+                // `maxplayer review status` agrees with the log.
+                if let Err(error) =
+                    crate::review::state::completed(&review_home.root, &subject, &verdict)
+                {
+                    opline!(
+                        "seller node session job_id={job}: follow-up {followup} review status write failed ({error})"
+                    );
+                }
                 let _ = tx.send(match verdict {
                     Ok(_) => pass,
                     Err(reason) => fail(reason),
@@ -1254,6 +1359,7 @@ impl SellerNodeRunner {
             job_id,
             fid,
             &buyer,
+            deadline,
             review,
             private,
             private_request,
@@ -1348,7 +1454,7 @@ impl SellerNodeRunner {
         if let Some(Release::Abort(reason)) = &gate.verdict {
             return Err(TurnFailure::from((
                 ReasonCode::ExecutionFailed,
-                format!("{REVIEW_REFUSED_FEEDBACK}: {reason}"),
+                followup_review_feedback(&reason),
             )));
         }
         let status = turn_session
@@ -1763,6 +1869,7 @@ impl SellerNodeRunner {
                 job_id,
                 fid,
                 &buyer,
+                turn.deadline_unix,
                 home.config.review.clone(),
                 private,
                 private_request,
@@ -1774,7 +1881,7 @@ impl SellerNodeRunner {
         if let Err(reason) = verdict {
             return HookTurnEnd::refused(
                 ReasonCode::ExecutionFailed,
-                format!("{REVIEW_REFUSED_FEEDBACK}: {reason}"),
+                followup_review_feedback(&reason),
             );
         }
         let _ = store.set_turn_state(fid, TurnState::Running, None, None, now_secs());
@@ -2624,5 +2731,97 @@ mod tests {
         assert!(dir.join(orch::SESSION_ABORT_FILE).exists());
         assert!(!dir.join(orch::SESSION_PROMPT_FILE).exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+    // ---- #followup-review-retry: a follow-up review retries availability errors like turn 1 ----
+
+    /// A scripted review: each call pops the next answer and counts the calls.
+    fn scripted(
+        answers: Vec<Result<Option<String>, String>>,
+    ) -> (
+        std::rc::Rc<std::cell::Cell<u32>>,
+        impl FnMut() -> std::future::Ready<Result<Option<String>, String>>,
+    ) {
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let seen = calls.clone();
+        let mut answers = std::collections::VecDeque::from(answers);
+        (calls, move || {
+            seen.set(seen.get() + 1);
+            std::future::ready(answers.pop_front().expect("no scripted answer left"))
+        })
+    }
+
+    fn deadline_in(secs: i64) -> u64 {
+        u64::try_from(now_unix() + secs).unwrap()
+    }
+
+    /// Instinct's rc5 report: the relay was "not connected" for a few seconds after the host woke,
+    /// and the one review attempt withheld turn 2 for good. Now the review is asked again and the
+    /// turn runs once it passes.
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_retries_a_relay_that_is_not_connected_yet() {
+        let drain = shutdown::DrainSignal::new();
+        let (calls, review) = scripted(vec![
+            Err("review: relay refused the review request: relay not connected".into()),
+            Err("review: timeout".into()),
+            Ok(Some("verdict".into())),
+        ]);
+        let verdict =
+            followup_review_with_retry("job", "fid", deadline_in(600), &drain, review).await;
+        assert_eq!(verdict, Ok(Some("verdict".into())));
+        assert_eq!(calls.get(), 3, "two availability errors, then the pass");
+    }
+
+    /// A refusal cannot change by waiting: one attempt, no retry, and the buyer is told it was refused.
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_refusal_is_not_retried() {
+        let drain = shutdown::DrainSignal::new();
+        let refusal = "review: permanent input error (invalid_subject); retrying unchanged input cannot help";
+        let (calls, review) = scripted(vec![Err(refusal.into())]);
+        let verdict =
+            followup_review_with_retry("job", "fid", deadline_in(600), &drain, review).await;
+        assert_eq!(verdict, Err(refusal.to_owned()));
+        assert_eq!(calls.get(), 1);
+        assert!(followup_review_feedback(refusal).starts_with(REVIEW_REFUSED_FEEDBACK));
+    }
+
+    /// No retry fits before the deadline margin: the turn is withheld after one attempt, and the
+    /// buyer is NOT told the review refused it.
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_unavailable_near_the_deadline_fails_without_claiming_a_refusal() {
+        let drain = shutdown::DrainSignal::new();
+        let error = "review: relay refused the review request: relay not connected";
+        let (calls, review) = scripted(vec![Err(error.into())]);
+        // 32 s left: the 5 s backoff plus the 30 s margin does not fit.
+        let verdict =
+            followup_review_with_retry("job", "fid", deadline_in(32), &drain, review).await;
+        assert_eq!(verdict, Err(error.to_owned()));
+        assert_eq!(calls.get(), 1);
+        let feedback = followup_review_feedback(error);
+        assert!(feedback.starts_with(REVIEW_UNAVAILABLE_FEEDBACK), "{feedback}");
+        assert!(!feedback.contains("refused this follow-up"), "{feedback}");
+    }
+
+    /// A drain stops the retry instead of holding the turn through the backoff.
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_retry_stops_on_drain() {
+        let drain = shutdown::DrainSignal::new();
+        drain.request("test");
+        let error = "review: timeout";
+        let (calls, review) = scripted(vec![Err(error.into()), Ok(Some("late".into()))]);
+        let verdict =
+            followup_review_with_retry("job", "fid", deadline_in(600), &drain, review).await;
+        assert_eq!(verdict, Err(error.to_owned()));
+        assert_eq!(calls.get(), 1);
+    }
+
+    /// An attempt that hangs is cut off at the deadline margin, recorded as a timeout.
+    #[tokio::test(start_paused = true)]
+    async fn followup_review_attempt_is_cut_off_at_the_deadline_margin() {
+        let drain = shutdown::DrainSignal::new();
+        let verdict = followup_review_with_retry("job", "fid", deadline_in(40), &drain, || {
+            std::future::pending::<Result<Option<String>, String>>()
+        })
+        .await;
+        assert_eq!(verdict, Err(FOLLOWUP_REVIEW_DEADLINE_TIMEOUT.to_owned()));
     }
 }
