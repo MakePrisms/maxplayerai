@@ -144,7 +144,46 @@ pub struct RunReport {
     pub wall: Duration,
 }
 
+/// Bound on the `history` of one `job` event, in bytes of its JSON entries: the same 64 KiB as a
+/// container turn's context-reset history (`session::RESET_HISTORY_MAX_BYTES`, session-jobs §6.3).
+pub const HISTORY_MAX_BYTES: usize = 64 * 1024;
+
+/// One earlier turn of a hook session, as a later `job` event carries it (§5.1 `history`): the
+/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HistoryTurn {
+    pub turn: u32,
+    pub prompt: String,
+    pub status: String,
+    pub answer: String,
+}
+
+/// The earlier turns a `job` event carries, oldest first, and how many were left out for size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    pub turns: Vec<HistoryTurn>,
+    pub omitted: usize,
+}
+
+impl History {
+    /// Trim delivered turns (oldest first) to [`HISTORY_MAX_BYTES`]: the oldest turns after turn 1
+    /// go first. Turn 1 (the original task) and the newest earlier turn are always kept, so a
+    /// history over the bound with only those two is kept whole.
+    pub fn trimmed(mut turns: Vec<HistoryTurn>) -> Self {
+        let size = |turn: &HistoryTurn| serde_json::to_vec(turn).map_or(0, |bytes| bytes.len() + 1);
+        let mut total: usize = turns.iter().map(size).sum();
+        let mut omitted = 0;
+        while total > HISTORY_MAX_BYTES && turns.len() > 2 {
+            total -= size(&turns.remove(1));
+            omitted += 1;
+        }
+        Self { turns, omitted }
+    }
+}
+
 /// The JSON line for a `job` event (§5.1). `inputs_dir`/`output` are `null` when absent.
+/// `history` is given on session turns ≥ 2 only: the event then carries `history` (the earlier
+/// delivered turns, oldest first) and `history_omitted`; a turn-1 event has neither field.
 /// `deadline_unix` is what the hook sees: the offer's (or follow-up's) deadline with
 /// [`PUBLISH_MARGIN_SECS`] already taken off, the same instant [`job_cutoff`] computes from the
 /// raw deadline.
@@ -160,8 +199,9 @@ pub fn job_event(
     output: Option<&str>,
     inputs_dir: Option<&Path>,
     deadline_unix: u64,
+    history: Option<&History>,
 ) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&serde_json::json!({
+    let mut event = serde_json::json!({
         "v": HOOK_CONTRACT_VERSION,
         "event": "job",
         "invocation": invocation,
@@ -175,8 +215,12 @@ pub fn job_event(
         "answer_max_bytes": answer_max_bytes,
         "files_delivered": false,
         "deadline_unix": deadline_unix,
-    }))
-    .expect("a JSON value always serializes");
+    });
+    if let (Some(history), Some(object)) = (history, event.as_object_mut()) {
+        object.insert("history".into(), serde_json::json!(history.turns));
+        object.insert("history_omitted".into(), serde_json::json!(history.omitted));
+    }
+    let mut line = serde_json::to_vec(&event).expect("a JSON value always serializes");
     line.push(b'\n');
     line
 }
@@ -1671,7 +1715,7 @@ mod tests {
             .collect();
         env.push(("MAXPLAYER_SECRETISH_TEST".into(), "leak".into()));
         env.push(("MAXPLAYER_HOME".into(), "/home/seller/.maxplayer".into()));
-        let event = job_event("inv1", 1, 4076, "job1", 2, true, "the task, verbatim \"quoted\"", None, None, 99);
+        let event = job_event("inv1", 1, 4076, "job1", 2, true, "the task, verbatim \"quoted\"", None, None, 99, None);
         let dir = tempfile::tempdir().expect("tmp");
         let report = run_with_env(&sh(
             r#"in=$(cat); env | grep '^MAXPLAYER_' | sort > /dev/stderr; printf '%s' "$in" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"status":"done","answer":d["prompt"]+"|"+d["invocation"]+"|"+str(d["turn"])+"|"+str(d["output"])+"|"+str(d["inputs_dir"])}))'"#,
@@ -1683,6 +1727,73 @@ mod tests {
             }
             other => panic!("{other:?} stderr={}", report.stderr_tail),
         }
+    }
+
+    fn history_turn(turn: u32, answer_bytes: usize) -> HistoryTurn {
+        HistoryTurn {
+            turn,
+            prompt: format!("question {turn}"),
+            status: "done".into(),
+            answer: "x".repeat(answer_bytes),
+        }
+    }
+
+    fn history_bytes(history: &History) -> usize {
+        history
+            .turns
+            .iter()
+            .map(|turn| serde_json::to_vec(turn).expect("serializes").len() + 1)
+            .sum()
+    }
+
+    #[test]
+    fn a_history_over_the_bound_drops_the_oldest_turns_after_turn_one() {
+        let small = History::trimmed(vec![history_turn(1, 10), history_turn(2, 10)]);
+        assert_eq!((small.turns.len(), small.omitted), (2, 0), "under the bound: kept whole");
+
+        // 30 turns with answers near the inline cap are ~120 KiB: turn 1 stays, then the newest.
+        let history = History::trimmed((1..=30).map(|n| history_turn(n, 4_000)).collect());
+        let kept: Vec<u32> = history.turns.iter().map(|turn| turn.turn).collect();
+        assert_eq!(kept[0], 1, "turn 1 (the task) is always kept");
+        let newest: Vec<u32> = ((31 - (kept.len() as u32 - 1))..=30).collect();
+        assert_eq!(kept[1..], newest[..], "the oldest turns after turn 1 go first");
+        assert_eq!(history.omitted, 30 - kept.len(), "every dropped turn is counted");
+        assert!(history_bytes(&history) <= HISTORY_MAX_BYTES);
+        assert!(
+            history_bytes(&history) + history_bytes(&History::trimmed(vec![history_turn(2, 4_000)]))
+                > HISTORY_MAX_BYTES,
+            "no more than needed is dropped"
+        );
+
+        // Turn 1 and the newest earlier turn are kept even when they alone are over the bound.
+        let big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10), history_turn(3, 70_000)]);
+        let kept: Vec<u32> = big.turns.iter().map(|turn| turn.turn).collect();
+        assert_eq!((kept, big.omitted), (vec![1, 3], 1));
+    }
+
+    #[test]
+    fn only_a_later_turn_event_carries_history() {
+        let parse = |line: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&line).expect("json");
+        let turn1 = parse(job_event("inv1", 1, 4076, "job1", 1, true, "task", None, None, 99, None));
+        assert!(turn1.get("history").is_none(), "{turn1}");
+        assert!(turn1.get("history_omitted").is_none(), "{turn1}");
+
+        let history = History {
+            turns: vec![HistoryTurn {
+                turn: 1,
+                prompt: "the code word is heron".into(),
+                status: "needs_input".into(),
+                answer: "noted".into(),
+            }],
+            omitted: 2,
+        };
+        let turn4 = parse(job_event("inv4", 1, 4076, "job1", 4, true, "what was it?", None, None, 99, Some(&history)));
+        assert_eq!(
+            turn4["history"],
+            serde_json::json!([{"turn": 1, "prompt": "the code word is heron", "status": "needs_input", "answer": "noted"}])
+        );
+        assert_eq!(turn4["history_omitted"], serde_json::json!(2));
+        assert_eq!(turn4["prompt"], serde_json::json!("what was it?"), "the turn's own text is unchanged");
     }
 
     #[test]

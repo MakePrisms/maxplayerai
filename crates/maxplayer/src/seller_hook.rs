@@ -201,15 +201,27 @@ fn run_all_steps(argv: &[String], home_root: &Path, out: &mut dyn Write) -> (boo
         }
     };
     // 2. job, turn 1 of a session, with an input file. 3. job, turn 2 of the same job, a new
-    // invocation.
+    // invocation, carrying turn 1 as its `history` (as the daemon sends it once turn 1 delivered).
     let inputs = dir.join("inputs");
-    for (turn, invocation, prompt) in [
-        (1u32, job_id.clone(), TURN1_PROMPT),
-        (2, random_hex(), TURN2_PROMPT),
-    ] {
-        let label = format!("job turn {turn}");
-        passed &= job_step(out, argv, &dir, &job_id, &invocation, turn, prompt, true, Some(&inputs), &label);
-    }
+    let (turn1_passed, turn1) = job_step(
+        out, argv, &dir, &job_id, &job_id, 1, TURN1_PROMPT, true, Some(&inputs), None, "job turn 1",
+    );
+    passed &= turn1_passed;
+    let history = hook::History::trimmed(
+        turn1
+            .map(|answer| hook::HistoryTurn {
+                turn: 1,
+                prompt: TURN1_PROMPT.to_owned(),
+                status: answer.status.as_str().to_owned(),
+                answer: answer.answer,
+            })
+            .into_iter()
+            .collect(),
+    );
+    passed &= job_step(
+        out, argv, &dir, &job_id, &random_hex(), 2, TURN2_PROMPT, true, Some(&inputs), Some(&history), "job turn 2",
+    )
+    .0;
     let _ = std::fs::remove_dir_all(&dir);
     // 4. a single-turn job (no session, no inputs): only `done` is delivered there.
     let single_id = random_hex();
@@ -225,8 +237,10 @@ fn run_all_steps(argv: &[String], home_root: &Path, out: &mut dyn Write) -> (boo
                 SINGLE_TURN_PROMPT,
                 false,
                 None,
+                None,
                 "job single-turn",
-            );
+            )
+            .0;
             let _ = std::fs::remove_dir_all(&single_dir);
         }
         Err(error) => {
@@ -289,8 +303,9 @@ fn job_step(
     prompt: &str,
     session: bool,
     inputs: Option<&Path>,
+    history: Option<&hook::History>,
     label: &str,
-) -> bool {
+) -> (bool, Option<hook::HookAnswer>) {
     let cap = maxplayer_core::seller_node::run::INLINE_ANSWER_MAX_BYTES;
     let now = now_unix();
     let deadline = now + TEST_JOB_SECS;
@@ -305,6 +320,7 @@ fn job_step(
         Some("text/plain"),
         inputs,
         deadline.saturating_sub(hook::PUBLISH_MARGIN_SECS),
+        history,
     );
     let started = Instant::now();
     let report = hook::run(argv, &event, dir, hook::job_cutoff(deadline, now, started));
@@ -316,7 +332,12 @@ fn job_step(
         );
     }
     let (failure, verdict) = verdict(&report, cap, session);
-    step(out, label, started, failure.as_deref(), &verdict)
+    let passed = step(out, label, started, failure.as_deref(), &verdict);
+    let answer = match hook::classify_job(&report, cap) {
+        JobOutcome::Answer(answer) if passed => Some(answer),
+        _ => None,
+    };
+    (passed, answer)
 }
 
 /// The daemon's verdict on a `job` call (§5.1 "Outcomes"): `(None, what it would do)` when it would

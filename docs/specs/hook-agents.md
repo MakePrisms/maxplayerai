@@ -47,7 +47,8 @@ From the design discussion of 20–23 Nov 2026:
    failures counted through the existing harness strikes. Whether a ping calls the model is the
    adapter's choice.
 10. **Sessions work out of the box** (PR 2). Each turn is another blocking call with the same `job_id` and
-    a higher `turn`. The adapter keeps the conversation. A best-effort `close` event ends it.
+    a higher `turn`. The adapter keeps the conversation; since the release after 0.8.2 each later turn
+    also carries the earlier delivered turns as `history` (§5.1). A best-effort `close` event ends it.
 11. **Shipped with it** (PR 3): a published `seller-hook` skill page that documents the contract (HTTP
     agents are mentioned, with no example), a per-turn `claude -p` adapter, a Claude Code channel
     adapter, and `maxplayer seller hook test`.
@@ -301,6 +302,18 @@ limited to offers that are explicitly answer-shaped. The default above keeps the
 - `prompt` is the buyer's own text, verbatim. None of the container prompt (git remote, markers,
   sentinel instructions) applies.
 - `session` is true when the claim advertised sessions (more turns may follow).
+- `history` and `history_omitted` are present on session turns ≥ 2 only (added after 0.8.2, within
+  contract v1: a hook ignores unknown fields). `history` lists the turns of this session that were
+  delivered before this one, oldest first, as `{"turn","prompt","status","answer"}`: turn 1's prompt
+  is the offer's task, a later turn's is its follow-up text (`session_turns.text`), and the answer
+  and status are the staged outcome (§7.1). A turn counts only once delivered (turn 1, or a follow-up
+  in state `delivered`/`paid`); refused and failed turns are left out. Over 64 KiB of JSON entries
+  (the bound of a container's context-reset history, session-jobs §6.3), the oldest turns after
+  turn 1 are dropped and counted in `history_omitted`; turn 1 and the newest earlier turn are always
+  kept. Nothing new is stored: the texts and staged outcomes already live in the seller store for
+  the session and are cleared when it ends (§8.3). This lets an agent with no memory of its own (a
+  webhook or scheduled routine behind `spool-file.sh`, which writes the whole event to its request
+  file) answer a follow-up that refers back.
 - `output` is the offer's requested output type, or `null` when the offer stated none.
 - `inputs_dir` is an absolute path, or `null` when the job has no input files (§6).
 - cwd is the per-job directory (§6).

@@ -1032,6 +1032,16 @@ pub struct HookOutcomeRow {
     pub wall_time_ms: u64,
 }
 
+/// One delivered turn of a hook session ([`SellerStore::hook_history`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookHistoryRow {
+    pub turn: u32,
+    /// The buyer's follow-up text; `None` for turn 1 (its text is the offer's task).
+    pub text: Option<String>,
+    pub status: String,
+    pub answer: String,
+}
+
 /// Outcome of parking a claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Claimed {
@@ -4087,6 +4097,34 @@ impl SellerStore {
             .optional()?)
     }
 
+    /// The delivered turns of a hook session before turn `before`, oldest first (spec §5.1
+    /// `history`): turn `n`, the buyer's text (`None` for turn 1, whose text is the offer's task),
+    /// and the staged status and answer. A turn counts only once delivered: turn 1's outcome (keyed
+    /// by the job id) exists only for a delivered session turn 1, and a later turn's follow-up must
+    /// read `delivered` or `paid`, so a refused or failed turn and an outcome whose publication
+    /// never happened are left out.
+    pub fn hook_history(&self, job_id: &str, before: u32) -> Result<Vec<HookHistoryRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT o.turn, t.text, o.status, o.answer FROM hook_outcomes o
+             LEFT JOIN session_turns t ON t.followup_id = o.invocation AND t.job_id = o.job_id
+             WHERE o.job_id = ?1 AND o.turn < ?2
+               AND o.status IN ('done', 'needs_input', 'out_of_time')
+               AND ((o.turn = 1 AND o.invocation = o.job_id)
+                    OR (o.turn > 1 AND t.text IS NOT NULL AND t.state IN ('delivered', 'paid')))
+             ORDER BY o.turn",
+        )?;
+        let rows = stmt.query_map(params![job_id, before], |row| {
+            Ok(HookHistoryRow {
+                turn: row.get(0)?,
+                text: row.get(1)?,
+                status: row.get(2)?,
+                answer: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Drop every staged outcome and run record of a job (job or session ended).
     pub fn clear_hook_outcomes(&self, job_id: &str) -> Result<(), StoreError> {
         let conn = self.lock()?;
@@ -4569,6 +4607,66 @@ mod tests {
     /// transaction. A session insert that fails takes the delivery and the result with it (nothing
     /// can be published for a session that does not exist); a successful one reads back as a hook
     /// session, and a replay writes nothing twice.
+    #[test]
+    fn hook_history_lists_only_delivered_turns_before_the_current_one() {
+        use crate::session::TurnState;
+        let store = SellerStore::open(temp_db("hook-history")).expect("open");
+        let outcome = |invocation: &str, job_id: &str, turn: u32, status: &str, answer: &str| {
+            store
+                .stage_hook_outcome(
+                    &HookOutcomeRow {
+                        invocation: invocation.into(),
+                        job_id: job_id.into(),
+                        turn,
+                        status: status.into(),
+                        answer: answer.into(),
+                        wall_time_ms: 1,
+                    },
+                    100,
+                )
+                .expect("stage");
+        };
+        let turn = |fid: &str, n: u32, state: TurnState, text: &str| {
+            store.record_turn(fid, "job-h", n, 9_999, state, 100).expect("turn");
+            store.set_turn_text(fid, text).expect("text");
+        };
+        outcome("job-h", "job-h", 1, "done", "a1");
+        turn("f2", 2, TurnState::Delivered, "q2");
+        outcome("f2", "job-h", 2, "done", "a2");
+        turn("f3", 3, TurnState::Refused, "q3");
+        outcome("f3", "job-h", 3, "done", "a3 (never published)");
+        turn("f4", 4, TurnState::Running, "q4");
+        outcome("f4", "job-h", 4, "needs_input", "a4 (staged, not yet delivered)");
+        turn("f5", 5, TurnState::Paid, "q5");
+        outcome("f5", "job-h", 5, "cannot_deliver", "");
+        turn("f6", 6, TurnState::Paid, "q6");
+        outcome("f6", "job-h", 6, "out_of_time", "a6");
+        outcome("job-o", "job-o", 1, "done", "another job");
+
+        let row = |turn: u32, text: Option<&str>, status: &str, answer: &str| HookHistoryRow {
+            turn,
+            text: text.map(str::to_owned),
+            status: status.into(),
+            answer: answer.into(),
+        };
+        assert_eq!(
+            store.hook_history("job-h", 7).expect("history"),
+            vec![
+                row(1, None, "done", "a1"),
+                row(2, Some("q2"), "done", "a2"),
+                row(6, Some("q6"), "out_of_time", "a6"),
+            ]
+        );
+        assert_eq!(
+            store.hook_history("job-h", 6).expect("history"),
+            vec![row(1, None, "done", "a1"), row(2, Some("q2"), "done", "a2")],
+            "only turns before the current one"
+        );
+        assert!(store.hook_history("job-x", 9).expect("history").is_empty());
+        store.clear_hook_outcomes("job-h").expect("clear");
+        assert!(store.hook_history("job-h", 7).expect("history").is_empty(), "gone with the session");
+    }
+
     #[test]
     fn a_hook_turn_one_delivery_and_its_session_commit_together() {
         let (store, path) = fresh_store("hook-session-tx");
