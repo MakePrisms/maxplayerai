@@ -20,7 +20,9 @@ pub fn write(root: &Path, subject: &Subject, state: &str, detail: &str) -> Resul
         subject: subject.clone(),
         state: state.into(),
         detail: detail.into(),
-        retry: if state == "input_refused" {
+        retry: if subject.kind == SESSION_FOLLOWUP_KIND {
+            followup_retry(state).into()
+        } else if state == "input_refused" {
             "Retrying unchanged input cannot help. Correct the input or update the reviewer, then explicitly retry.".into()
         } else if subject.kind == JOB_OFFER_KIND && state == "policy_refused" {
             SELLER_POLICY_REFUSAL_NEXT.into()
@@ -124,6 +126,20 @@ pub fn completed(
             "explicit local configuration or counterparty public-key skip",
         ),
         Err(e) => write(root, subject, failure_state(e), e),
+    }
+}
+/// What the seller and the buyer can do about a follow-up turn's review (session-jobs §6.1). The
+/// seller retries availability errors itself until the turn's usable deadline; `review retry` is
+/// for offers only, and a follow-up's buyer resends rather than retries.
+fn followup_retry(state: &str) -> &'static str {
+    match state {
+        "passed" | "disabled" => "Nothing to retry: the follow-up was released to the agent.",
+        "error" => {
+            "The seller retries this follow-up's review until the turn's deadline allows no more; if none passes, the turn is withheld unpaid and the buyer may send it again. `review retry` does not apply to follow-ups."
+        }
+        _ => {
+            "The follow-up was withheld unpaid and nothing ran; the buyer may send a different turn. `review retry` does not apply to follow-ups."
+        }
     }
 }
 /// What a seller does about an offer whose review was refused by policy. `retry` refuses

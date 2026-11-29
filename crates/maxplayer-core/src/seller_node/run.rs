@@ -5725,6 +5725,11 @@ pub struct SellerNodeRunner {
     /// Test seam: seconds added to the pre-run review loop's clock ([`Self::pre_run_review_now`]).
     #[cfg(test)]
     pre_run_review_clock_skew_for_test: std::sync::atomic::AtomicI64,
+    /// Test seam: scripted follow-up review answers, one per attempt, consumed in order before any
+    /// relay request (`spawn_followup_review`). Shared with the spawned review task.
+    #[cfg(test)]
+    followup_reviews_for_test:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Result<Option<String>, String>>>>,
     /// Pre-claim private input staging, off the event loop (#1096 review B2): a large base
     /// can take minutes for the relay to pack. Finished offers are re-driven on the drain tick.
     private_preflight: super::preflight::PreflightGate<nostr_sdk::Event>,
@@ -6289,6 +6294,8 @@ impl SellerNodeRunner {
             pre_run_reviews_for_test: std::sync::Mutex::new(std::collections::VecDeque::new()),
             #[cfg(test)]
             pre_run_review_clock_skew_for_test: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            followup_reviews_for_test: Default::default(),
             private_preflight: super::preflight::PreflightGate::new(),
             delivery_push_lock: std::sync::Arc::new(tokio::sync::Mutex::new(())),
             session_rt: session_run::SessionRuntime::default(),
@@ -22477,13 +22484,24 @@ esac"#,
         turn: u32,
         text: &str,
     ) {
+        record_hook_followup_due(runner, fid, job_id, turn, text, now_secs_for_test() + 3_600);
+    }
+
+    fn record_hook_followup_due(
+        runner: &SellerNodeRunner,
+        fid: &str,
+        job_id: &str,
+        turn: u32,
+        text: &str,
+        deadline_unix: u64,
+    ) {
         let store = runner.node.store();
         store
             .record_turn(
                 fid,
                 job_id,
                 turn,
-                now_secs_for_test() + 3_600,
+                deadline_unix,
                 crate::session::TurnState::Received,
                 now_secs_for_test(),
             )
@@ -23509,7 +23527,16 @@ esac"#,
             )
             .expect("seed turn 1");
         let fid = "e".repeat(64);
-        record_hook_followup(&runner, &fid, &job_id, 2, "please run this");
+        // 65 s out: the hook's usable deadline (less its 30 s publish margin) leaves no room for a
+        // retry of the unconfigured-reviewer error after the first attempt (#1465).
+        record_hook_followup_due(
+            &runner,
+            &fid,
+            &job_id,
+            2,
+            "please run this",
+            now_secs_for_test() + 65,
+        );
 
         tokio::task::LocalSet::new()
             .run_until(runner.run_turn(&fid))
@@ -23518,6 +23545,14 @@ esac"#,
         assert!(
             hook_events(&root).is_empty(),
             "the hook never saw the follow-up"
+        );
+        // #1465 H1: not a refusal (the reviewer was never reached), and the buyer is told so.
+        let contents = turn_feedback_contents(&relay_url, &job_id).await;
+        assert!(
+            contents
+                .iter()
+                .any(|c| c.starts_with(super::session_run::REVIEW_UNAVAILABLE_FEEDBACK)),
+            "the buyer reads that the review could not be had: {contents:?}"
         );
         assert_eq!(
             store.turn(&fid).expect("read").map(|t| t.state),
@@ -23531,6 +23566,200 @@ esac"#,
                 .map(|s| (s.state, s.turn)),
             Some((crate::session::SessionState::Parked, 1)),
             "the session stays parked for the buyer to try again"
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// One hook follow-up through `run_turn` with the given scripted follow-up review answers (the
+    /// fixture relay has no reviewer), turn deadline `deadline_in` seconds out. Returns the root,
+    /// the relay URL, the job id, the follow-up id and the runner, for the caller's asserts.
+    async fn run_reviewed_hook_turn(
+        label: &str,
+        script: Vec<Result<Option<String>, String>>,
+        deadline_in: u64,
+        drain: bool,
+    ) -> (
+        nostr_relay_builder::prelude::LocalRelay,
+        String,
+        SellerNodeRunner,
+        std::path::PathBuf,
+        String,
+        String,
+    ) {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let (runner, root) =
+            boot_hook_session_seller_with(label, &relay_url, "done", 0, true, true).await;
+        let buyer_hex = Keys::generate().public_key().to_hex();
+        let job_id = "d".repeat(64);
+        seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
+        seed_hook_turn_one(&runner, &job_id, &buyer_hex);
+        let fid = "e".repeat(64);
+        record_hook_followup_due(
+            &runner,
+            &fid,
+            &job_id,
+            2,
+            "please run this",
+            now_secs_for_test() + deadline_in,
+        );
+        runner.followup_reviews_for_test.lock().unwrap().extend(script);
+        if drain {
+            runner.drain.request("test");
+        }
+        tokio::task::LocalSet::new()
+            .run_until(runner.run_turn(&fid))
+            .await;
+        (relay, relay_url, runner, root, job_id, fid)
+    }
+
+    /// Seed turn 1 of a hook session job as delivered, the session parked at turn 1.
+    fn seed_hook_turn_one(runner: &SellerNodeRunner, job_id: &str, buyer_hex: &str) {
+        let session = crate::seller_node::store::SessionRecord {
+            job_id: job_id.to_owned(),
+            buyer_pubkey: buyer_hex.to_owned(),
+            container: String::new(),
+            holder: None,
+            holder_started_at: None,
+            image_id: String::new(),
+            orchestrator_version: String::new(),
+            acp_session_id: None,
+            harness: "my-hook".into(),
+            model: None,
+            turn: 1,
+            last_turn_at: now_secs_for_test(),
+            disk_bytes: 0,
+            state: crate::session::SessionState::Parked,
+            proxy_host: None,
+            base_oid: None,
+            holder_egress_dev: None,
+            holder_classifier: None,
+            holder_proxy_ports: None,
+            kind: crate::session::SessionKind::Hook,
+        };
+        let draft = gateway::inline_result_draft(
+            job_id,
+            buyer_hex,
+            "text/plain",
+            0,
+            &"h".repeat(64),
+            &"s".repeat(128),
+            "first",
+            &[],
+        );
+        runner
+            .node
+            .store()
+            .deliver_and_enqueue_with_session(
+                job_id,
+                "ref",
+                crate::gateway::PaymentMode::None,
+                &draft,
+                1,
+                2,
+                now_unix(),
+                Some(&session),
+            )
+            .expect("seed turn 1");
+    }
+
+    /// The buyer-facing turn feedback published for `job_id`, by content.
+    async fn turn_feedback_contents(relay_url: &str, job_id: &str) -> Vec<String> {
+        pre_run_feedback(relay_url, job_id)
+            .await
+            .into_iter()
+            .map(|event| event.content)
+            .collect()
+    }
+
+    /// #1465: an availability error is retried; the pass that follows releases the turn to the hook.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_whose_review_is_unavailable_once_retries_and_runs() {
+        let (relay, _url, runner, root, _job, fid) = run_reviewed_hook_turn(
+            "hook-session-review-retry",
+            vec![
+                Err("review: relay refused the review request: relay not connected".into()),
+                Ok(Some("verdict".into())),
+            ],
+            3_600,
+            false,
+        )
+        .await;
+        assert!(!hook_events(&root).is_empty(), "the hook ran after the retry passed");
+        assert_ne!(
+            runner.node.store().turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused)
+        );
+        let status = crate::review::state::read(&runner.node.home().root, &fid).unwrap();
+        assert_eq!(status.state, "passed", "the final status is the pass: {status:?}");
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1465 H1: a refusal reaches the buyer as the refusal text, not the generic execution failure.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_whose_review_refuses_tells_the_buyer_it_was_refused() {
+        let refusal = "review: permanent input error (invalid_subject); retrying unchanged input cannot help";
+        let (relay, url, runner, root, job, fid) = run_reviewed_hook_turn(
+            "hook-session-review-refused",
+            vec![Err(refusal.into())],
+            3_600,
+            false,
+        )
+        .await;
+        assert!(hook_events(&root).is_empty(), "the hook never saw the follow-up");
+        assert_eq!(
+            runner.node.store().turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused)
+        );
+        let contents = turn_feedback_contents(&url, &job).await;
+        assert!(
+            contents.iter().any(|c| c.starts_with(super::session_run::REVIEW_REFUSED_FEEDBACK)),
+            "the buyer reads the refusal: {contents:?}"
+        );
+        assert!(!contents.iter().any(|c| c.contains("invalid_subject")), "no raw error: {contents:?}");
+        let status = crate::review::state::read(&runner.node.home().root, &fid).unwrap();
+        assert_eq!(status.state, "input_refused");
+        assert!(status.retry.contains("does not apply to follow-ups"), "{status:?}");
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1465 H2: a drain leaves the turn for the restarted seller: not refused, nothing published.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_whose_review_is_drained_is_left_for_the_restart() {
+        let (relay, url, runner, root, job, fid) = run_reviewed_hook_turn(
+            "hook-session-review-drained",
+            vec![Err("review: timeout".into())],
+            3_600,
+            true,
+        )
+        .await;
+        assert!(hook_events(&root).is_empty(), "the hook never ran");
+        assert_eq!(
+            runner.node.store().turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Reviewing),
+            "left for recover_sessions, not refused"
+        );
+        let contents = turn_feedback_contents(&url, &job).await;
+        assert!(
+            !contents.iter().any(|c| c.contains("follow-up")),
+            "no turn feedback while draining: {contents:?}"
+        );
+        assert_eq!(
+            runner
+                .node
+                .store()
+                .session(&job)
+                .expect("read")
+                .map(|s| s.state),
+            Some(crate::session::SessionState::Parked)
         );
         runner.client.disconnect().await;
         relay.shutdown();
