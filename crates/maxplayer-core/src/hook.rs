@@ -94,7 +94,8 @@ pub enum JobOutcome {
     /// Exit 0, a valid answer, but over the inline cap. Never truncated. `delivery_failed`, no strike.
     TooLarge { bytes: usize, cap: usize },
     /// Exit 0, `{"status":"cannot_deliver","reason":…}`: the hook's honest refusal (spec §5.0).
-    /// `delivery_failed`, no strike. The reason is for the seller log only.
+    /// `delivery_failed`, no strike. The reason goes to the seller log whole, and to the buyer
+    /// cleaned and capped by [`buyer_reason`], quoted as the hook's own words.
     CannotDeliver(String),
     /// The hook broke the contract (bad stdout, non-zero exit, signal). `execution_failed` + strike.
     Broken(String),
@@ -282,6 +283,39 @@ impl WireAnswer {
             reason: field("reason")?,
         })
     }
+}
+
+/// The most of a hook's `cannot_deliver` reason the buyer is sent, in bytes.
+pub const BUYER_REASON_MAX_BYTES: usize = 200;
+
+/// A hook's `cannot_deliver` reason as the buyer reads it: control characters (newlines included)
+/// become spaces, whitespace runs collapse, and the text is capped at [`BUYER_REASON_MAX_BYTES`] on
+/// a character boundary (`…` marks a cut), so the size details a hook puts first are kept. `None`
+/// when nothing printable is left. It travels inside the job's feedback content, which a private
+/// job encrypts to the buyer.
+pub fn buyer_reason(reason: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for word in reason
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|w| !w.is_empty())
+    {
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(word);
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() > BUYER_REASON_MAX_BYTES {
+        let mut end = BUYER_REASON_MAX_BYTES - '…'.len_utf8();
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        cleaned.push('…');
+    }
+    Some(cleaned)
 }
 
 /// Interpret a finished run as a `job` outcome (§5.1). `cap` is the inline answer cap in bytes.
@@ -1514,6 +1548,30 @@ mod tests {
             assert!(matches!(outcome, JobOutcome::Broken(_)), "{script}: {outcome:?}");
             assert!(outcome.strikes(), "{script}");
         }
+    }
+
+    #[test]
+    fn a_cannot_deliver_reason_reaches_the_buyer_on_one_line_and_capped() {
+        assert_eq!(buyer_reason(""), None);
+        assert_eq!(buyer_reason(" \n\u{0}\u{1b} "), None);
+        // The 0.8.2 soak's reason, as a hook wrote it.
+        assert_eq!(
+            buyer_reason("answer is 5950 bytes,\nover the 4076-byte inline cap\r\n"),
+            Some("answer is 5950 bytes, over the 4076-byte inline cap".into())
+        );
+        let long = format!(
+            "answer is 5950 bytes; {}",
+            "ü".repeat(BUYER_REASON_MAX_BYTES)
+        );
+        let kept = buyer_reason(&long).unwrap();
+        assert!(kept.len() <= BUYER_REASON_MAX_BYTES, "{}", kept.len());
+        assert!(
+            kept.starts_with("answer is 5950 bytes; "),
+            "the sizes first are kept: {kept}"
+        );
+        assert!(kept.ends_with('…'), "{kept}");
+        let exact = "a".repeat(BUYER_REASON_MAX_BYTES);
+        assert_eq!(buyer_reason(&exact), Some(exact.clone()));
     }
 
     #[test]

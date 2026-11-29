@@ -7,8 +7,19 @@ use crate::hook::{self, JobOutcome};
 /// The answer cap a hook is told and held to: the same constant `deliver_inline` enforces.
 pub(super) const HOOK_ANSWER_MAX_BYTES: usize = INLINE_ANSWER_MAX_BYTES;
 
-const HOOK_DELIVERY_REFUSED_FEEDBACK: &str =
+pub(super) const HOOK_DELIVERY_REFUSED_FEEDBACK: &str =
     "seller's agent could not deliver an inline answer for this job; nothing was delivered";
+
+/// The buyer's text for a turn-1 `cannot_deliver`: [`HOOK_DELIVERY_REFUSED_FEEDBACK`], then the
+/// hook's own reason cleaned and capped by [`crate::hook::buyer_reason`] (none: the static text).
+pub(super) fn hook_declined_feedback(reason: &str) -> String {
+    match crate::hook::buyer_reason(reason) {
+        Some(reason) => {
+            format!("{HOOK_DELIVERY_REFUSED_FEEDBACK}; the seller's hook said: {reason}")
+        }
+        None => HOOK_DELIVERY_REFUSED_FEEDBACK.to_owned(),
+    }
+}
 
 /// The hook answered, but its answer and this offer's task together exceed one delivery review.
 const HOOK_ANSWER_TOO_LARGE_TO_REVIEW_FEEDBACK: &str = "seller's agent answered, but the answer and \
@@ -170,13 +181,21 @@ impl SellerNodeRunner {
                         );
                         // The buyer reads the limit, as on every other seat (#1426 review M1): a
                         // generic refusal reads as a broken seller and the same job is reposted.
-                        self.hook_refused_with(job_id, &buyer, &workdir, INLINE_ANSWER_TOO_LONG_FEEDBACK)
+                        // And the size: by how much is what the buyer needs to ask again.
+                        let feedback = format!(
+                            "{INLINE_ANSWER_TOO_LONG_FEEDBACK} (the answer was {bytes} bytes)"
+                        );
+                        self.hook_refused_with(job_id, &buyer, &workdir, &feedback)
                             .await;
                         return;
                     }
                     JobOutcome::CannotDeliver(reason) => {
                         opline!("seller node hook job_id={job_id}: hook declined to deliver ({reason})");
-                        self.hook_refused(job_id, &buyer, &workdir).await;
+                        // The buyer reads the hook's own reason after the static text (cleaned,
+                        // capped), as on a follow-up: without it a refusal reads as a broken seller.
+                        let feedback = hook_declined_feedback(&reason);
+                        self.hook_refused_with(job_id, &buyer, &workdir, &feedback)
+                            .await;
                         return;
                     }
                     // §5.1: daemon shutdown stopped it. No verdict, no strike, not failed: the group is
@@ -446,13 +465,14 @@ impl SellerNodeRunner {
             .await;
     }
 
-    /// [`Self::hook_refused`] with a specific static reason (an over-long answer names the limit).
+    /// [`Self::hook_refused`] with a specific reason (an over-long answer names the limit and its
+    /// size; a declined one quotes the hook, [`hook_declined_feedback`]).
     async fn hook_refused_with(
         &self,
         job_id: &str,
         buyer: &str,
         workdir: &std::path::Path,
-        feedback: &'static str,
+        feedback: &str,
     ) {
         self.fail_job_with_feedback(job_id, buyer, ReasonCode::DeliveryFailed, feedback, None)
             .await;

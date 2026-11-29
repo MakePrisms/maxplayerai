@@ -22224,6 +22224,23 @@ mod tests {
     /// Boot a 1-slot hook-only seller. The hook appends a line to <root>/runs per call and answers
     /// [HOOK_ANSWER].
     async fn boot_hook_seller(label: &str, relay_url: &str) -> (SellerNodeRunner, Keys, std::path::PathBuf) {
+        boot_hook_seller_script(label, relay_url, None).await
+    }
+
+    /// [`boot_hook_seller`] whose hook prints `output` for every job.
+    async fn boot_hook_seller_printing(
+        label: &str,
+        relay_url: &str,
+        output: &str,
+    ) -> (SellerNodeRunner, Keys, std::path::PathBuf) {
+        boot_hook_seller_script(label, relay_url, Some(output)).await
+    }
+
+    async fn boot_hook_seller_script(
+        label: &str,
+        relay_url: &str,
+        output: Option<&str>,
+    ) -> (SellerNodeRunner, Keys, std::path::PathBuf) {
         let root = temp_dir(label);
         let _ = std::fs::remove_dir_all(&root);
         let mut home = crate::home::bootstrap(&root).expect("bootstrap home");
@@ -22236,10 +22253,17 @@ mod tests {
         // No reviewer on the fixture relay: the seller's own offer review is switched off.
         home.config.review.seller_offer = false;
         let runs = root.join("runs");
-        let script = format!(
-            r#"cat >/dev/null; echo run >> '{}'; printf '%s' '{{"status":"done","answer":"héllo\nbuyer — exact bytes"}}'"#,
-            runs.display()
-        );
+        let script = match output {
+            Some(output) => format!(
+                "cat >/dev/null; echo run >> '{}'; printf '%s' '{}'",
+                runs.display(),
+                output.replace('\'', "'\\''")
+            ),
+            None => format!(
+                r#"cat >/dev/null; echo run >> '{}'; printf '%s' '{{"status":"done","answer":"héllo\nbuyer — exact bytes"}}'"#,
+                runs.display()
+            ),
+        };
         let mut preset = crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]);
         preset.family = Some("claude-code".into());
         preset.model = Some("my-model".into());
@@ -23747,6 +23771,133 @@ esac"#,
         runner.client.disconnect().await;
         relay.shutdown();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 0.8.2 failure-path soak: a hook seat's hook declined an oversized turn 2 with a specific
+    /// reason (`cannot_deliver`), which reached only the seller log while the buyer read a fixed
+    /// text. The buyer's feedback now carries the hook's reason after the static text, on one line
+    /// and capped; the turn is refused and the session stays parked for a retry.
+    /// Red-on-revert: map `CannotDeliver` back to `HookTurnEnd::refused` and the hook's words are gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_it_declined_tells_the_buyer_the_hooks_reason() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let long_tail = "x".repeat(400);
+        let (runner, root) = boot_hook_session_seller_tweaked(
+            "hook-session-declined",
+            &relay_url,
+            "done",
+            0,
+            true,
+            false,
+            |home| {
+                let script = format!(
+                    r#"line=$(cat)
+case "$line" in
+  *'"event":"ping"'*|*'"event":"close"'*) exit 0;;
+  *) printf '%s' '{{"status":"cannot_deliver","reason":"answer is 5950 bytes,\nover the 4076-byte inline cap {long_tail}"}}';;
+esac"#
+                );
+                home.config
+                    .agents
+                    .insert("my-hook".to_owned(), crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]));
+            },
+        )
+        .await;
+        let buyer_hex = Keys::generate().public_key().to_hex();
+        let job_id = "d".repeat(64);
+        seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
+        seed_hook_turn_one(&runner, &job_id, &buyer_hex);
+        let fid = "e".repeat(64);
+        record_hook_followup_due(
+            &runner,
+            &fid,
+            &job_id,
+            2,
+            "the long one, please",
+            now_secs_for_test() + 3_600,
+        );
+        tokio::task::LocalSet::new()
+            .run_until(runner.run_turn(&fid))
+            .await;
+
+        let store = runner.node.store();
+        assert_eq!(
+            store.turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused)
+        );
+        assert_eq!(
+            store.session(&job_id).expect("read").map(|s| s.state),
+            Some(crate::session::SessionState::Parked),
+            "the session stays open for a retry"
+        );
+        let feedback = pre_run_feedback(&relay_url, &job_id).await;
+        let turn = feedback
+            .iter()
+            .find(|e| e.content.contains(&format!("follow-up {fid}")))
+            .unwrap_or_else(|| panic!("the turn's feedback: {feedback:?}"));
+        assert_eq!(
+            tag_value(turn, "reason_code", 1).as_deref(),
+            Some("delivery_failed")
+        );
+        let said =
+            "; the seller's hook said: answer is 5950 bytes, over the 4076-byte inline cap x";
+        assert!(
+            turn.content.starts_with(DELIVERY_FAILURE_FEEDBACK) && turn.content.contains(said),
+            "static text, then the hook's words: {}",
+            turn.content
+        );
+        assert!(!turn.content.contains('\n'), "one line: {}", turn.content);
+        assert!(turn.content.contains("…"), "capped: {}", turn.content);
+        assert!(
+            !turn.content.contains(&long_tail),
+            "capped: {}",
+            turn.content
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The instinct-swarm case of the same soak, on turn 1: a hook that declines a single-turn job
+    /// now tells the buyer why, and an over-long answer names its size as well as the limit.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_job_it_declined_or_overran_tells_the_buyer_why() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let over = "y".repeat(INLINE_ANSWER_MAX_BYTES + 10);
+        for (label, output, expect) in [
+            (
+                "hook-declined-turn-one",
+                r#"{"status":"cannot_deliver","reason":"needs\nfiles, which this seat cannot deliver"}"#.to_owned(),
+                format!(
+                    "{}; the seller's hook said: needs files, which this seat cannot deliver",
+                    super::hook_run::HOOK_DELIVERY_REFUSED_FEEDBACK
+                ),
+            ),
+            (
+                "hook-overran-turn-one",
+                format!(r#"{{"status":"done","answer":"{over}"}}"#),
+                format!("{INLINE_ANSWER_TOO_LONG_FEEDBACK} (the answer was {} bytes)", over.len()),
+            ),
+        ] {
+            let (runner, _keys, root) = boot_hook_seller_printing(label, &relay_url, &output).await;
+            let buyer_hex = Keys::generate().public_key().to_hex();
+            let job_id = if label.contains("declined") { "8" } else { "9" }.repeat(64);
+            let pin = hook_pin(&runner);
+            seed_awarded_inline_job(&runner, &job_id, &buyer_hex, Some(&pin));
+            runner.execute_job(&job_id, None, false).await;
+            let contents: Vec<String> =
+                pre_run_feedback(&relay_url, &job_id).await.into_iter().map(|e| e.content).collect();
+            assert!(contents.contains(&expect), "{label}: {contents:?}");
+            runner.client.disconnect().await;
+            let _ = std::fs::remove_dir_all(&root);
+        }
+        relay.shutdown();
     }
 
     /// #1467: a follow-up withheld before any review attempt (here the review config is invalid, so

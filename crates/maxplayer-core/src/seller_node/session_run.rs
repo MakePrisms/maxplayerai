@@ -173,6 +173,10 @@ pub(super) struct TurnFailure {
     code: ReasonCode,
     detail: String,
     feedback: &'static str,
+    /// Words passed on to the buyer after `feedback`, never in place of it: a hook's own
+    /// `cannot_deliver` reason (cleaned and capped by [`crate::hook::buyer_reason`], quoted as the hook's)
+    /// or the size of an over-long hook answer.
+    said: Option<String>,
 }
 
 impl From<(ReasonCode, String)> for TurnFailure {
@@ -182,6 +186,7 @@ impl From<(ReasonCode, String)> for TurnFailure {
             code,
             detail,
             feedback: feedback_text(code),
+            said: None,
         }
     }
 }
@@ -202,6 +207,19 @@ fn reply_too_long() -> TurnFailure {
         code: ReasonCode::DeliveryFailed,
         detail: format!("reply over the {INLINE_ANSWER_MAX_BYTES}-byte inline limit"),
         feedback: TURN_REPLY_TOO_LONG_FEEDBACK,
+        said: None,
+    }
+}
+
+/// A hook follow-up the hook declined (`cannot_deliver`): the buyer reads the static text and,
+/// after it, the hook's own reason, cleaned and capped.
+fn hook_declined(reason: &str) -> TurnFailure {
+    TurnFailure {
+        said: crate::hook::buyer_reason(reason).map(|r| format!("the seller's hook said: {r}")),
+        ..TurnFailure::from((
+            ReasonCode::DeliveryFailed,
+            format!("hook declined to deliver ({reason})"),
+        ))
     }
 }
 
@@ -306,6 +324,20 @@ fn followup_review_failure(reason: &str) -> TurnFailure {
         code: ReasonCode::ExecutionFailed,
         detail: format!("follow-up review did not pass: {reason}"),
         feedback,
+        said: None,
+    }
+}
+
+/// The text of a turn's buyer feedback: the static `text`, then what the seller passes on
+/// (`said`), then the sizes of a `turn_too_large` and the follow-up id.
+fn turn_feedback_reason(text: &str, said: Option<&str>, sizes: Option<&str>, fid: &str) -> String {
+    let text = match said {
+        Some(said) => format!("{text}; {said}"),
+        None => text.to_owned(),
+    };
+    match sizes {
+        Some(sizes) => format!("{text} ({sizes}; follow-up {fid})"),
+        None => format!("{text} (follow-up {fid})"),
     }
 }
 
@@ -786,12 +818,14 @@ impl SellerNodeRunner {
 
     /// Whether it went out (see [`SellerNodeRunner::publish_buyer_feedback`]).
     async fn turn_feedback(&self, job_id: &str, buyer: &str, fid: &str, code: ReasonCode) -> bool {
-        self.turn_feedback_with(job_id, buyer, fid, code, feedback_text(code), None)
+        self.turn_feedback_with(job_id, buyer, fid, code, feedback_text(code), None, None)
             .await
     }
 
-    /// `text`: a static buyer-facing reason (`feedback_text` / `TurnFailure::feedback`). `sizes`: a
-    /// seller-computed, buyer-text-free detail appended for `turn_too_large` (#1349).
+    /// `text`: a static buyer-facing reason (`feedback_text` / `TurnFailure::feedback`). `said`:
+    /// `TurnFailure::said`, appended after it. `sizes`: a seller-computed, buyer-text-free detail
+    /// appended for `turn_too_large` (#1349).
+    #[allow(clippy::too_many_arguments)]
     async fn turn_feedback_with(
         &self,
         job_id: &str,
@@ -799,13 +833,11 @@ impl SellerNodeRunner {
         fid: &str,
         code: ReasonCode,
         text: &'static str,
+        said: Option<&str>,
         sizes: Option<&str>,
     ) -> bool {
         // The follow-up id makes each turn's encrypted feedback a distinct content intent.
-        let reason = match sizes {
-            Some(sizes) => format!("{text} ({sizes}; follow-up {fid})"),
-            None => format!("{text} (follow-up {fid})"),
-        };
+        let reason = turn_feedback_reason(text, said, sizes, fid);
         let status = refusal_status(code);
         self.publish_buyer_feedback_tagged(
             job_id,
@@ -933,7 +965,12 @@ impl SellerNodeRunner {
             let end = self.run_hook_turn(&turn, &offer, &record).await;
             let _ = store.set_session_state(&job_id, SessionState::Parked, now_secs());
             if let HookTurnEnd::Refused(failure) = end {
-                let TurnFailure { code, detail, feedback } = failure;
+                let TurnFailure {
+                    code,
+                    detail,
+                    feedback,
+                    said,
+                } = failure;
                 opline!(
                     "seller node session job_id={job_id}: turn {} not delivered ({}: {detail})",
                     turn.turn,
@@ -941,7 +978,7 @@ impl SellerNodeRunner {
                 );
                 let _ = store.set_turn_state(fid, TurnState::Refused, None, None, now_secs());
                 let sizes = buyer_sizes(code, &detail);
-                self.turn_feedback_with(&job_id, &buyer, fid, code, feedback, sizes)
+                self.turn_feedback_with(&job_id, &buyer, fid, code, feedback, said.as_deref(), sizes)
                     .await;
             }
             if store.session_close_requested(&job_id).unwrap_or(false)
@@ -1060,7 +1097,12 @@ impl SellerNodeRunner {
                 }
             }
             Err(failure) => {
-                let TurnFailure { code, detail, feedback } = failure;
+                let TurnFailure {
+                    code,
+                    detail,
+                    feedback,
+                    said,
+                } = failure;
                 opline!(
                     "seller node session job_id={job_id}: turn {} not delivered ({}: {detail})",
                     turn.turn,
@@ -1068,7 +1110,7 @@ impl SellerNodeRunner {
                 );
                 let _ = store.set_turn_state(fid, TurnState::Refused, None, None, now_secs());
                 let sizes = buyer_sizes(code, &detail);
-                self.turn_feedback_with(&job_id, &buyer, fid, code, feedback, sizes)
+                self.turn_feedback_with(&job_id, &buyer, fid, code, feedback, said.as_deref(), sizes)
                     .await;
             }
         }
@@ -1758,6 +1800,7 @@ impl SellerNodeRunner {
                             code: ReasonCode::DeliveryFailed,
                             detail: "reply and task too large for one delivery review".into(),
                             feedback: TURN_REPLY_TOO_LARGE_TO_REVIEW_FEEDBACK,
+                            said: None,
                         });
                     }
                     Err(error) => {
@@ -2254,12 +2297,13 @@ impl SellerNodeRunner {
                 opline!(
                     "seller node session job_id={job_id}: turn {n} answer is {bytes} bytes, over the {cap}-byte limit"
                 );
-                Err(HookTurnEnd::Refused(reply_too_long().on_hook_seat()))
+                // The buyer reads the size too (the limit is in the text).
+                Err(HookTurnEnd::Refused(TurnFailure {
+                    said: Some(format!("the answer was {bytes} bytes")),
+                    ..reply_too_long().on_hook_seat()
+                }))
             }
-            JobOutcome::CannotDeliver(reason) => Err(HookTurnEnd::refused(
-                ReasonCode::DeliveryFailed,
-                format!("hook declined to deliver ({reason})"),
-            )),
+            JobOutcome::CannotDeliver(reason) => Err(HookTurnEnd::Refused(hook_declined(&reason))),
             JobOutcome::Interrupted => {
                 opline!(
                     "seller node session job_id={job_id}: turn {n} interrupted by daemon shutdown; re-driven at the next start"
@@ -2568,6 +2612,35 @@ mod tests {
         assert_eq!(
             turn_failure(turn_no_sentinel(None, true, true, true), TurnStatus::Done, true).code,
             ReasonCode::NoSentinel
+        );
+    }
+
+    /// 0.8.2 soak: a hook's `cannot_deliver` reason reaches the buyer after the static text.
+    #[test]
+    fn a_declined_hook_turn_passes_the_hooks_reason_after_the_static_text() {
+        let fid = "f".repeat(64);
+        let failure = hook_declined("answer is 5950 bytes,\nover the 4076-byte inline cap");
+        assert_eq!(failure.code, ReasonCode::DeliveryFailed);
+        assert_eq!(
+            failure.feedback, DELIVERY_FAILURE_FEEDBACK,
+            "the static text still leads"
+        );
+        assert_eq!(
+            turn_feedback_reason(failure.feedback, failure.said.as_deref(), None, &fid),
+            format!(
+                "{DELIVERY_FAILURE_FEEDBACK}; the seller's hook said: answer is 5950 bytes, over the \
+                 4076-byte inline cap (follow-up {fid})"
+            )
+        );
+        // A blank reason adds nothing; the sizes of a turn_too_large keep their place.
+        assert_eq!(hook_declined(" \n ").said, None);
+        assert_eq!(
+            turn_feedback_reason("t", Some("s"), Some("needs 9 sealed bytes; limit 4"), &fid),
+            format!("t; s (needs 9 sealed bytes; limit 4; follow-up {fid})")
+        );
+        assert_eq!(
+            turn_feedback_reason("t", None, None, &fid),
+            format!("t (follow-up {fid})")
         );
     }
 
