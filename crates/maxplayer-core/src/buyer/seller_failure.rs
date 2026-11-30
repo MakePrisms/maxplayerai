@@ -103,6 +103,27 @@ pub(super) async fn read(
     }
 }
 
+/// Fill in the text of `view`'s job's kept failures that have none (a private job whose relay read
+/// missed it), from the decrypted text `view` already carries for that feedback. Store errors only
+/// cost the display.
+pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) {
+    let Ok(missing) = context.store.seller_failures_without_reason(&view.job_id) else {
+        return;
+    };
+    for (key, feedback_id) in missing {
+        let text = view
+            .claims
+            .iter()
+            .find(|c| c.claim_id == feedback_id)
+            .and_then(|c| c.reason.as_deref());
+        if let Some(text) = text {
+            let _ = context
+                .store
+                .fill_seller_failure_reason(&key, &feedback_id, text);
+        }
+    }
+}
+
 /// The failure as far as `event` says it without the relay: its code, and a public job's text (a
 /// private job's text needs the relay read [`read`] does). For a release whose read was missed.
 pub(super) fn read_local(event: &nostr_sdk::Event) -> SellerFailure {
@@ -118,8 +139,14 @@ pub(super) fn read_local(event: &nostr_sdk::Event) -> SellerFailure {
 /// Keep `failure` for turn `key` (the job id for turn 1, else the follow-up id). Call under the
 /// money lock, in the same critical section as the release. Store errors only cost the display,
 /// never the release.
-pub(super) fn save(store: &store::BuyerStore, key: &str, job_id: &str, failure: &SellerFailure) {
-    let _ = store.record_seller_failure(key, job_id, failure, now_unix());
+pub(super) fn save(
+    store: &store::BuyerStore,
+    key: &str,
+    job_id: &str,
+    failure: &SellerFailure,
+    now_unix: i64,
+) {
+    let _ = store.record_seller_failure(key, job_id, failure, now_unix);
 }
 
 /// `code: text` (or just `code`) for a log line or an outcome. A turn's feedback ends with
@@ -204,6 +231,30 @@ mod tests {
             Some(exact.clone()),
             "at the cap: kept whole"
         );
+    }
+
+    /// Without the relay, a public feedback's text is kept; a private carrier's content (ciphertext
+    /// or a placeholder) never is.
+    #[test]
+    fn read_local_keeps_only_a_public_text() {
+        use crate::gateway::{EventDraft, TagSpec, nostr::event_builder};
+        let keys = nostr_sdk::Keys::generate();
+        let event = |tags: Vec<TagSpec>| {
+            let draft = EventDraft::new(7000, tags, "answer\nover the cap");
+            event_builder(&draft).unwrap().sign_with_keys(&keys).unwrap()
+        };
+        let code = TagSpec::new(["reason_code", "delivery_failed"]);
+        let public = read_local(&event(vec![code.clone()]));
+        assert_eq!(public.reason_code, "delivery_failed");
+        assert_eq!(public.reason.as_deref(), Some("answer over the cap"));
+        let private = read_local(&event(vec![
+            code.clone(),
+            TagSpec::new(["visibility", "private"]),
+        ]));
+        assert_eq!(private.reason_code, "delivery_failed");
+        assert_eq!(private.reason, None);
+        let forged = read_local(&event(vec![TagSpec::new(["reason_code", "a b"])]));
+        assert_eq!(forged.reason_code, "unknown");
     }
 
     #[test]

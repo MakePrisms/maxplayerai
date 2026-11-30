@@ -521,22 +521,70 @@ impl BuyerStore {
         failure: &SellerFailure,
         now_unix: i64,
     ) -> Result<(), StoreError> {
+        upsert_seller_failure(&*self.lock()?, key, job_id, failure, now_unix)
+    }
+
+    /// `(key, feedback_id)` of each of `job_id`'s failures whose text is not read yet (a private
+    /// job's, when the relay read missed it).
+    pub fn seller_failures_without_reason(
+        &self,
+        job_id: &str,
+    ) -> Result<Vec<(String, String)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT key, feedback_id FROM seller_failures WHERE job_id = ?1 AND reason IS NULL",
+        )?;
+        let rows = stmt.query_map([job_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Fill in the text of the failure kept for `key`, only while it is still the one read from
+    /// `feedback_id` and has none.
+    pub fn fill_seller_failure_reason(
+        &self,
+        key: &str,
+        feedback_id: &str,
+        reason: &str,
+    ) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "INSERT INTO seller_failures (key, job_id, reason_code, reason, feedback_id, created_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(key) DO UPDATE SET reason_code = excluded.reason_code,
-                 reason = excluded.reason, feedback_id = excluded.feedback_id,
-                 created_at_unix = excluded.created_at_unix",
-            params![
-                key,
-                job_id,
-                failure.reason_code,
-                failure.reason,
-                failure.feedback_id,
-                now_unix
-            ],
+            "UPDATE seller_failures SET reason = ?3
+             WHERE key = ?1 AND feedback_id = ?2 AND reason IS NULL",
+            params![key, feedback_id, reason],
         )?;
         Ok(())
+    }
+
+    /// [`Self::release`] of turn 1 together with the seller's failure that caused it, in one
+    /// transaction: the failure row is written only when the reservation is freed, and no reader
+    /// sees one without the other.
+    pub fn release_with_seller_failure(
+        &self,
+        job_id: &str,
+        failure: &SellerFailure,
+        now_unix: i64,
+    ) -> Result<Released, StoreError> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let outcome = match read_state(&tx, job_id)? {
+            None => Released::NoReservation,
+            Some((ReservationState::Released, _)) => Released::AlreadyReleased,
+            Some((ReservationState::Spent, _)) => Released::WasSpent,
+            Some((ReservationState::Reserved, amount)) => {
+                upsert_seller_failure(&tx, job_id, job_id, failure, now_unix)?;
+                tx.execute(
+                    "UPDATE reservations SET state = 'released', updated_at_unix = ?2
+                     WHERE job_id = ?1 AND state = 'reserved'",
+                    params![job_id, now_unix],
+                )?;
+                Released::Freed { amount }
+            }
+        };
+        tx.commit()?;
+        Ok(outcome)
     }
 
     /// The seller's failure of turn `key` (job id for turn 1, else follow-up id), if one came.
@@ -1642,6 +1690,32 @@ fn row_to_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<AwardAttempt> {
 }
 
 /// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
+/// Code and text of a seller's failure of turn `key`, in one row write; a later write replaces both.
+fn upsert_seller_failure(
+    conn: &Connection,
+    key: &str,
+    job_id: &str,
+    failure: &SellerFailure,
+    now_unix: i64,
+) -> Result<(), StoreError> {
+    conn.execute(
+        "INSERT INTO seller_failures (key, job_id, reason_code, reason, feedback_id, created_at_unix)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT(key) DO UPDATE SET reason_code = excluded.reason_code,
+             reason = excluded.reason, feedback_id = excluded.feedback_id,
+             created_at_unix = excluded.created_at_unix",
+        params![
+            key,
+            job_id,
+            failure.reason_code,
+            failure.reason,
+            failure.feedback_id,
+            now_unix
+        ],
+    )?;
+    Ok(())
+}
+
 fn read_state(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,
@@ -1824,6 +1898,46 @@ fn read_meta_i64(conn: &Connection, key: &str) -> Result<Option<i64>, StoreError
 
 #[cfg(test)]
 mod tests {
+
+    /// #1472 review (advisor-2 r3) L1: a turn-1 release and its seller failure are one write: the
+    /// failure is kept only when the reservation is freed, never for a paid or released job.
+    #[test]
+    fn release_with_seller_failure_writes_both_or_neither() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BuyerStore::open(dir.path().join("buyer.sqlite")).unwrap();
+        let failure = SellerFailure {
+            reason_code: "delivery_failed".into(),
+            reason: Some("too long".into()),
+            feedback_id: "e1".into(),
+        };
+        assert_eq!(
+            store.release_with_seller_failure("none", &failure, 1).unwrap(),
+            Released::NoReservation
+        );
+        assert_eq!(store.seller_failure("none").unwrap(), None);
+        store.reserve("j", 10, 1_000, 1).unwrap();
+        assert_eq!(
+            store.release_with_seller_failure("j", &failure, 2).unwrap(),
+            Released::Freed { amount: 10 }
+        );
+        assert_eq!(store.seller_failure("j").unwrap(), Some(failure.clone()));
+        let other = SellerFailure {
+            feedback_id: "e2".into(),
+            ..failure.clone()
+        };
+        assert_eq!(
+            store.release_with_seller_failure("j", &other, 3).unwrap(),
+            Released::AlreadyReleased
+        );
+        assert_eq!(store.seller_failure("j").unwrap(), Some(failure.clone()));
+        store.reserve("paid", 10, 1_000, 1).unwrap();
+        store.convert_to_spent("paid", 10, 2).unwrap();
+        assert_eq!(
+            store.release_with_seller_failure("paid", &failure, 3).unwrap(),
+            Released::WasSpent
+        );
+        assert_eq!(store.seller_failure("paid").unwrap(), None);
+    }
 
     /// v11: a store from an older binary gains `seller_failures` on open.
     #[test]

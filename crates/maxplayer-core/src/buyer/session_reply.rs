@@ -1201,7 +1201,7 @@ pub(super) async fn on_turn_feedback(context: &BuyerContext, event: &nostr_sdk::
     if expired {
         let _ = context.store.expire_session(&turn.job_id, now);
     }
-    super::seller_failure::save(&context.store, &followup, &turn.job_id, &failure);
+    super::seller_failure::save(&context.store, &followup, &turn.job_id, &failure, now);
     let _ = context
         .store
         .set_turn_state(&followup, "refused", None, now);

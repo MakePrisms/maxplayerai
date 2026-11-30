@@ -1819,9 +1819,10 @@ async fn a_turn_failure_keeps_only_a_safe_code_and_never_refuses_a_paid_turn() {
     assert_eq!(stored.reason.as_deref(), Some("too long"));
 }
 
-// #1472 review (advisor-2 r2) M1/M2: a turn-1 failure whose reason was not read before the money
-// lock (the award landed while the feedback waited for it) is still kept, from what the event says
-// without the relay, and it is written before the release. Red-on-revert: skip the save when the
+// #1472 review (advisor-2 r2) M2: a turn-1 failure whose reason was not read before the money lock
+// (the award landed while the feedback waited for it) is still kept, from what the event says
+// without the relay, with the release (one store transaction, pinned by
+// `release_with_seller_failure_writes_both_or_neither`). Red-on-revert: skip the save when the
 // pre-lock read is missing and the released job has no `seller_failure`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
@@ -1905,11 +1906,71 @@ async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
         ("delivery_failed", Some(why))
     );
     assert_eq!(stored.feedback_id, event.id.to_hex());
-    // A second copy changes nothing: the reservation is no longer reserved.
+    // A second copy, or another failure feedback, changes nothing: the job is no longer reserved,
+    // so neither the release nor the kept failure moves.
     assert!(
         release_with_seller_failure(&context.store, &event, None, now)
             .unwrap()
             .is_none()
+    );
+    let later = daemon
+        .publish(
+            &seller,
+            &gateway::error_draft(
+                &job_id,
+                &buyer_hex,
+                &seller_hex,
+                ReasonCode::ExecutionFailed,
+                "a later story",
+            ),
+        )
+        .await;
+    assert!(
+        release_with_seller_failure(&context.store, &later, None, now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        context.store.seller_failure(&job_id).unwrap().unwrap().feedback_id,
+        event.id.to_hex()
+    );
+
+    // r1 M1/M2: a failure kept without its text (a private read that missed) is filled in from the
+    // job view get_job reads; the released job's settlement note names it; the top-level
+    // `seller_failure` shows only for a released job.
+    context
+        .store
+        .record_seller_failure(
+            &job_id,
+            &job_id,
+            &store::SellerFailure {
+                reason: None,
+                ..stored.clone()
+            },
+            now,
+        )
+        .unwrap();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        read["seller_failure"],
+        json!({"reason_code": "delivery_failed", "reason": why}),
+        "{read}"
+    );
+    assert_eq!(
+        context.store.seller_failure(&job_id).unwrap().unwrap().reason.as_deref(),
+        Some(why),
+        "backfilled"
+    );
+    assert!(
+        read["settlement"]["note"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("The seller reported a failure: delivery_failed: {why}.")),
+        "{}",
+        read["settlement"]
     );
 }
 

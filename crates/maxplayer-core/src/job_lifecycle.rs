@@ -4054,11 +4054,14 @@ pub(crate) async fn fetch_job_view_async(
         let status = first_tag_value(&draft.tags, "status")
             .unwrap_or("")
             .to_owned();
-        if status != "processing" && status != "error" {
+        // A seller's `refusal` (`session_expired`, `turn_too_large`) reads like an `error`, as the
+        // private view reads it.
+        let failed = matches!(status.as_str(), "error" | "refusal");
+        if status != "processing" && !failed {
             // accepts are buyer-authored; skip for claim list
             continue;
         }
-        let failed = status == "error";
+        let status = if failed { "error".to_owned() } else { status };
         let mut view = claim_view_from_tags(
             event.id.to_hex(),
             event.created_at.as_secs(),
