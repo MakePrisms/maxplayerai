@@ -1362,6 +1362,39 @@ async fn members_reads_the_relay_key_from_nip11_and_stops_at_the_deadline() {
     assert!(started.elapsed() < Duration::from_secs(1), "nothing was read");
 }
 
+/// From the newest part of the history only, a time is given only when those events prove it: a
+/// removal after the oldest second read and an add in or after it. A key added long ago and given a
+/// later 9000 (a role change) has no time rather than the later one, and so has a key whose
+/// removal falls in the oldest second (an add before it there may be unread).
+#[test]
+fn a_partly_read_history_gives_only_the_times_it_proves() {
+    let a = Keys::generate();
+    let (old, back, edge, same) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32), "dd".repeat(32));
+    let add = |k: &str, at| signed(&a, 9000, vec![vec!["h", CH], vec!["p", k]], at);
+    let remove = |k: &str, at| signed(&a, 9001, vec![vec!["h", CH], vec!["p", k]], at);
+    let events = vec![
+        add(&old, 500),
+        remove(&back, 300),
+        add(&back, 400),
+        add(&back, 600),
+        remove(&edge, 100),
+        add(&edge, 200),
+        add(&same, 100),
+        remove(&same, 250),
+        add(&same, 250),
+    ];
+    let times = join_times_since(&events, CH, 100);
+    let want: BTreeMap<String, u64> = [(back.clone(), 400), (same.clone(), 250)].into();
+    assert_eq!(times, want);
+    // What members reads: a partial read is dated from its own oldest second and incomplete.
+    assert_eq!(add_times(Some((events.clone(), false)), CH), (want, true));
+    assert_eq!(add_times(Some((events.clone(), true)), CH), (join_times(&events, CH), false));
+    assert_eq!(add_times(None, CH), (BTreeMap::new(), true));
+    // The whole history read: every key is dated.
+    assert_eq!(join_times(&events, CH).get(&old), Some(&500));
+    assert_eq!(join_times(&events, CH).get(&edge), Some(&200));
+}
+
 /// A page of the add history that cannot be read (deadline or failure) after the first keeps the
 /// pages already read, marked partial, as the page cap does; with none read it is the failure.
 #[test]

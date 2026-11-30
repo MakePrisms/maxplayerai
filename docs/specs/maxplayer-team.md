@@ -206,7 +206,9 @@ inline; the reviewer fetches nothing for it.
   spaces, '.', '_', '-'), else no name. `team_members` and `team_join` results carry a fixed
   `untrusted` field saying names are unscreened labels. Add times come from the channel's
   9000/9007/9001/9022 events read as Buzz reads them (first UUID `h`, first hex `p`), paged past
-  Buzz's 1,000-event cap; they are the signers' clocks, so up to 15 minutes off. Withheld = `(id, author, state,
+  Buzz's 1,000-event cap; they are the signers' clocks, so up to 15 minutes off. From a partly read
+  history (page cap, deadline, failed page) a time is given only when the pages read prove it (a
+  removal after the oldest second read, then an add); others are null, never a later add's time. Withheld = `(id, author, state,
   unsafe_ppm, threshold_ppm, verdict_event_id)`. `accept-verdict` overrides `Refused` only; errors are
   final, as today. `--notify` passes the team id only.
 

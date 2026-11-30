@@ -539,7 +539,8 @@ const PROFILE_AUTHORS_PER_READ: usize = 500;
 pub struct Roster {
     pub members: Vec<Member>,
     /// Add times or names were not all read (the time budget ran out, a read failed, or the add
-    /// history is longer than [`MEMBER_EVENT_PAGES`] pages): the missing ones are unset.
+    /// history is longer than [`MEMBER_EVENT_PAGES`] pages): the missing ones are unset, and from a
+    /// partly read history only the times it proves are set ([`join_times_since`]).
     pub incomplete: bool,
 }
 
@@ -685,6 +686,33 @@ fn pages_read(seen: BTreeMap<EventId, Event>, why: String) -> Result<(Vec<Event>
 /// remover's. Times are the signers' own `created_at`: Buzz accepts events up to 15 minutes from
 /// its clock, so a member can make its own add read up to 15 minutes early.
 pub fn join_times(events: &[Event], channel: &str) -> BTreeMap<String, u64> {
+    times_from(events, channel, None)
+}
+
+/// [`join_times`] for the newest part of the history only: `events` hold every event signed
+/// after `oldest` (the oldest second read; that second itself may be cut), and nothing older. Only
+/// times those events prove are given: a key whose latest removal is after `oldest` and that was
+/// added in or after that removal's second. Any other key may have an unread earlier add (a
+/// duplicate or role-change 9000 read alone would date it too late) or an unread removal, so it
+/// gets none.
+pub fn join_times_since(events: &[Event], channel: &str, oldest: u64) -> BTreeMap<String, u64> {
+    times_from(events, channel, Some(oldest))
+}
+
+/// Add times from what [`Home::member_events`] read (`None`: nothing), and whether they are
+/// incomplete: the whole history gives [`join_times`], a partial one only the times it proves.
+fn add_times(read: Option<(Vec<Event>, bool)>, channel: &str) -> (BTreeMap<String, u64>, bool) {
+    match read {
+        Some((events, true)) => (join_times(&events, channel), false),
+        Some((events, false)) => {
+            let oldest = events.iter().map(|e| e.created_at.as_secs()).min().unwrap_or(u64::MAX);
+            (join_times_since(&events, channel, oldest), true)
+        }
+        None => (BTreeMap::new(), true),
+    }
+}
+
+fn times_from(events: &[Event], channel: &str, oldest: Option<u64>) -> BTreeMap<String, u64> {
     let Ok(want) = channel.parse::<uuid::Uuid>() else {
         return BTreeMap::new();
     };
@@ -709,9 +737,12 @@ pub fn join_times(events: &[Event], channel: &str) -> BTreeMap<String, u64> {
     }
     adds.into_iter()
         .filter_map(|(key, ats)| {
-            let at = match removed.get(&key).copied() {
-                None => ats.iter().min().copied(),
-                Some(r) => ats
+            let at = match (removed.get(&key).copied(), oldest) {
+                (None, Some(_)) => None,
+                (Some(r), Some(oldest)) if r <= oldest => None,
+                (Some(r), Some(_)) => ats.iter().filter(|a| **a > r).min().or_else(|| ats.iter().find(|a| **a == r)).copied(),
+                (None, None) => ats.iter().min().copied(),
+                (Some(r), None) => ats
                     .iter()
                     .filter(|a| **a > r)
                     .min()
@@ -1342,17 +1373,7 @@ impl Home {
             .ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
         // Add times and names are best effort: a read that fails or runs out of time leaves them
         // unset and marks the roster incomplete.
-        let mut incomplete = false;
-        let joined = match self.member_events(client, channel).await {
-            Ok((events, whole)) => {
-                incomplete |= !whole;
-                join_times(&events, channel)
-            }
-            Err(_) => {
-                incomplete = true;
-                BTreeMap::new()
-            }
-        };
+        let (joined, mut incomplete) = add_times(self.member_events(client, channel).await.ok(), channel);
         let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
         let mut names = BTreeMap::new();
         for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
