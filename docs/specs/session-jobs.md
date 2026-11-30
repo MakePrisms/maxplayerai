@@ -686,6 +686,13 @@ routing `:422 @e0262420`; `AGENTS.md:41` says "exactly the four-tool buyer trade
   no result reports `pending`, `refused` (seller feedback refused or failed it) or `no_response`,
   never `done` (rc2). `no_response`: the follow-up's deadline passed with no result; the reservation is released
   (as feedback-driven releases do today, `core/buyer/mod.rs:2934 @e0262420`) and `reply` may retry.
+  *Added in 0.8.3:* `refusal: {reason_code, reason}` says why the seller refused or failed the
+  current turn: the feedback's `reason_code` tag and its text (the public content, or the decrypted
+  content of a private job), control characters removed and capped at 600 bytes. The buyer store keeps
+  it (`seller_failures`, schema v11). The text is the seller's own words: it is only displayed, never
+  acted on. When the seller reports a failure of turn 1 and the job's reservation is released, `status`
+  reads `failed` and `turn_status` `refused` (no longer `running`/`pending`), and `get_job` also
+  carries a top-level `seller_failure` (one-shot jobs too).
 - **`collect`** gains `turn?`. *Changed 9 Nov 2026 (Petar):* it also gained `close_session?`
   (collect, then send close); that is now a deprecated daemon alias kept for one release. The MCP
   schema no longer lists it, and `reply close: true` is the one documented way to close.
