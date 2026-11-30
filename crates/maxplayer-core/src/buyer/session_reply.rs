@@ -174,18 +174,42 @@ pub(super) fn sweep_no_response(
     now: i64,
     _money_lock: &tokio::sync::MutexGuard<'_, ()>,
 ) {
+    sweep_no_response_seen_at(store, facts, now, now, _money_lock)
+}
+
+/// [`sweep_no_response`] for facts built from a relay read taken at `seen_at`: a turn is released
+/// only when that read was at or after its deadline, so a delivery that reached the relay after the
+/// read but before the deadline is never released by it. `now` stamps the rows.
+pub(super) fn sweep_no_response_seen_at(
+    store: &BuyerStore,
+    facts: &Facts,
+    seen_at: i64,
+    now: i64,
+    _money_lock: &tokio::sync::MutexGuard<'_, ()>,
+) {
     for turn in &facts.turns {
         if matches!(turn.state.as_str(), "pending" | "sent")
-            && now >= turn.deadline_unix as i64
+            && seen_at >= turn.deadline_unix as i64
             && !facts.delivered.contains_key(&turn.followup_id)
         {
-            let _ = store.set_turn_state(&turn.followup_id, "no_response", None, now);
-            let _ = store.release(&turn.followup_id, now);
-            crate::opline!(
-                "buyer: session {} turn {} got no result by its deadline; reservation released",
-                turn.job_id,
-                turn.turn
-            );
+            // Guarded: a delivery recorded since `facts` was read (outside the money lock) keeps
+            // the turn, and only a turn this marked releases its reservation, in the same write.
+            let (job, n) = (&turn.job_id, turn.turn);
+            match store.mark_turn_no_response_and_release(&turn.followup_id, now) {
+                Ok(None) => {}
+                Ok(Some(reservations::Released::Freed { .. } | reservations::Released::AlreadyReleased)) => crate::opline!(
+                    "buyer: session {job} turn {n} got no result by its deadline; reservation released"
+                ),
+                Ok(Some(reservations::Released::NoReservation)) => crate::opline!(
+                    "buyer: session {job} turn {n} got no result by its deadline (it held no reservation)"
+                ),
+                Ok(Some(reservations::Released::WasSpent)) => crate::opline!(
+                    "buyer: session {job} turn {n} is past its deadline, but it is already paid for; the turn is left as it was for its collect to finish"
+                ),
+                Err(error) => crate::opline!(
+                    "buyer: session {job} turn {n} is past its deadline, but marking it no_response failed ({error}); the next sweep retries"
+                ),
+            }
         }
     }
 }
@@ -233,9 +257,20 @@ pub(super) fn facts(
         if turn.state == "sent"
             && let Some(result) = delivered.get(&turn.followup_id)
         {
-            let _ = store.set_turn_state(&turn.followup_id, "delivered", Some(result), now);
-            turn.state = "delivered".into();
-            turn.result_id = Some(result.clone());
+            // Guarded: this may run outside the money lock, so a turn settled, refused or released
+            // since it was read keeps that state (re-read here) and is never set back to delivered.
+            if store
+                .mark_turn_delivered(&turn.followup_id, result, now)
+                .map_err(|e| e.to_string())?
+            {
+                turn.state = "delivered".into();
+                turn.result_id = Some(result.clone());
+            } else {
+                *turn = store
+                    .turn(&turn.followup_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("session turn {} vanished", turn.followup_id))?;
+            }
         }
     }
     Ok(Facts {
@@ -656,30 +691,67 @@ pub(super) fn turn_status_for(
     .into()
 }
 
+/// Release the job's turns whose deadline passed with no result ([`sweep_no_response_seen_at`],
+/// under the money lock, on facts re-read under it). `get_job` runs this ONCE, before it builds
+/// `settlement` and before `protect_job_view` may withhold result fields, so `settlement` and
+/// `session` read the same turn state: with the sweep inside [`view`], the first read after a
+/// turn's deadline returned `session.turn_status: no_response` beside a `settlement` note saying
+/// that turn was still in flight. `seen_at`: when `view` was read from the relay (taken before the
+/// read), the only clock a missing delivery is judged against.
+pub(super) async fn sweep_overdue_turns(
+    context: &BuyerContext,
+    view: &job_lifecycle::JobView,
+    seen_at: i64,
+) {
+    // An unanswered or offer-less read lists no results because it read none: releasing on it would
+    // drop an on-time delivery already on the relay for good (`mark_turn_delivered` needs `sent`).
+    // With the offer read, a session job's results come from the v2 history read, which fails the
+    // whole view rather than return a partial list. Every job `post_job` makes is v2; a legacy v1
+    // offer's result read can still time out as an empty list (see `JobView::read_confirmed`).
+    if !context.home.config.sessions.enabled() || !view.read_confirmed || view.offer.is_none() {
+        return;
+    }
+    let job_id = view.job_id.as_str();
+    // A one-off job has no turns: skip the facts read (and its accept-bind load).
+    if !matches!(context.store.session_turns(job_id), Ok(turns) if !turns.is_empty()) {
+        return;
+    }
+    let Ok(Some(award)) = context.store.award_record(job_id) else {
+        return;
+    };
+    let overdue = |facts: &Facts| {
+        facts.turns.iter().any(|t| {
+            matches!(t.state.as_str(), "pending" | "sent")
+                && seen_at >= t.deadline_unix as i64
+                && !facts.delivered.contains_key(&t.followup_id)
+        })
+    };
+    match facts(context, job_id, &award, view) {
+        Ok(facts) if overdue(&facts) => {}
+        _ => return,
+    }
+    let guard = context.money_lock.lock().await;
+    let Ok(facts) = facts(context, job_id, &award, view) else {
+        return;
+    };
+    sweep_no_response_seen_at(&context.store, &facts, seen_at, now_unix(), &guard);
+}
+
 /// `get_job.session` (§10). `None` unless sessions are enabled and the job is a session job.
-pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
+pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
     if !context.home.config.sessions.enabled() {
         return None;
     }
     let job_id = view.job_id.as_str();
     let award = context.store.award_record(job_id).ok().flatten()?;
     let row = context.store.session_row(job_id).ok().flatten();
-    let mut facts = facts(context, job_id, &award, view).ok()?;
+    // `get_job` released overdue turns already (`sweep_overdue_turns`), before `settlement`.
+    let facts = facts(context, job_id, &award, view).ok()?;
     // A row opened only by `post_job max_session_sats` (open, no turn yet) is not evidence of a
     // session: the claim decides, as before.
     let post_only = row.as_ref().is_some_and(|(_, s)| s == "open") && facts.turns.is_empty();
     if !facts.claim_session && (row.is_none() || post_only) {
         return Some(json!({"supported": false}));
-    }
-    let now = now_unix();
-    if facts
-        .turns
-        .iter()
-        .any(|t| matches!(t.state.as_str(), "pending" | "sent") && now >= t.deadline_unix as i64)
-    {
-        let guard = context.money_lock.lock().await;
-        sweep_no_response(&context.store, &facts, now, &guard);
-        facts = self::facts(context, job_id, &award, view).ok()?;
     }
     let latest = facts.turns.iter().max_by_key(|t| (t.turn, t.deadline_unix));
     let current = current_turn(&facts);
@@ -1526,5 +1598,39 @@ mod tests {
             store.reservation("done").unwrap(),
             Some((reservations::ReservationState::Reserved, _))
         ));
+    }
+
+    /// A turn is released only when the relay read the facts came from began at or after its
+    /// deadline (`seen_at`), whatever the clock says now; and never once the store moved it on
+    /// since those facts were read (a delivery recorded outside the money lock).
+    #[test]
+    fn a_turn_is_released_only_by_a_read_after_its_deadline_and_only_while_still_waiting() {
+        let (_dir, store) = store();
+        let reserved = |id: &str| {
+            matches!(store.reservation(id).unwrap(), Some((reservations::ReservationState::Reserved, _)))
+        };
+        for (id, n) in [("t", 2), ("raced", 3)] {
+            store.put_turn(id, "job", n, "{}", 10, 100, 1).unwrap();
+            store.set_turn_state(id, "sent", None, 1).unwrap();
+            store
+                .reserve_at(id, 10, &reservations::MintCeiling::pooled(100), 1)
+                .unwrap();
+        }
+        let mut facts = ready();
+        facts.turns = store.session_turns("job").unwrap();
+        let lock = tokio::sync::Mutex::new(());
+        let guard = lock.try_lock().unwrap();
+        // Read before the deadline, judged after it: kept.
+        sweep_no_response_seen_at(&store, &facts, 99, 110, &guard);
+        assert_eq!(store.turn("t").unwrap().unwrap().state, "sent");
+        assert!(reserved("t"));
+        // A delivery recorded since the facts were read: the stale "sent" in facts must not win.
+        assert!(store.mark_turn_delivered("raced", "r", 105).unwrap());
+        sweep_no_response_seen_at(&store, &facts, 100, 110, &guard);
+        assert_eq!(store.turn("t").unwrap().unwrap().state, "no_response");
+        assert!(!reserved("t"), "released");
+        let raced = store.turn("raced").unwrap().unwrap();
+        assert_eq!((raced.state.as_str(), raced.result_id.as_deref()), ("delivered", Some("r")));
+        assert!(reserved("raced"), "a delivered turn keeps its reservation");
     }
 }

@@ -5,6 +5,7 @@
 //! priced turn whose forged payment request is refused before anything is spent). The others swap
 //! the pay step for [`FakePay`] so the watcher's own guards (turn order, the money lock, the review
 //! hold) can be driven without a mint; everything around the pay step is the production code.
+use super::reservations::{Released, ReservationState};
 use super::*;
 use crate::home::bootstrap as bootstrap_home;
 use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
@@ -132,6 +133,11 @@ struct Session {
 }
 
 async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
+    session_on_relay_due(daemon, amount, None).await
+}
+
+/// [`session_on_relay`] with turn 2 due at `turn_deadline` (default: the offer's deadline).
+async fn session_on_relay_due(daemon: &Daemon, amount: u64, turn_deadline: Option<u64>) -> Session {
     use crate::gateway::{self, ClaimPayment, OfferDraft, PaymentMode, TagSpec};
     let context = &daemon.context;
     let buyer = daemon.buyer();
@@ -224,7 +230,7 @@ async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
         status: crate::session::FollowUpStatus::Turn,
         prev_result_id: Some(turn_one_id),
         turn: Some(2),
-        deadline_unix: Some(deadline),
+        deadline_unix: Some(turn_deadline.unwrap_or(deadline)),
         text: Some("and another thing".into()),
     })
     .expect("follow-up draft");
@@ -240,7 +246,7 @@ async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
                 2,
                 &followup.as_json(),
                 amount,
-                deadline,
+                turn_deadline.unwrap_or(deadline),
                 now,
             )
             .expect("put turn");
@@ -291,6 +297,243 @@ async fn deliver_turn_two(
         creq,
     );
     daemon.publish(&session.seller, &draft).await
+}
+
+// A priced turn 2 whose deadline passed with no result: the FIRST get_job after the deadline
+// releases it, and its `settlement` and `session` both say so. The release used to run only inside
+// the `session` view, after `settlement` was built, so that read returned `turn_status: no_response`
+// beside a note saying turn 2 was still in flight (`awaiting_delivery`). Red-on-revert: drop the
+// `sweep_overdue_turns` call in get_job and the first read's settlement says `awaiting_delivery`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_get_job_after_a_turn_deadline_reports_the_release_in_settlement_and_session() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let due = now_unix() as u64 - 5;
+    let session = session_on_relay_due(&daemon, 10, Some(due)).await;
+    let followup = session.followup_id.as_str();
+    assert_eq!(
+        context.store.turn(followup).unwrap().unwrap().state,
+        "sent",
+        "harness check: nothing released turn 2 before the read"
+    );
+
+    let read = get_job(context, json!(1), json!({ "job_id": session.job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    let (settlement, view) = (&read["settlement"], &read["session"]);
+    assert_eq!(view["turn_status"], "no_response", "{view}");
+    assert_eq!(view["status"], "no_response", "{view}");
+    assert_eq!(settlement["turn"], 2, "{settlement}");
+    assert_eq!(settlement["state"], "none", "{settlement}");
+    let note = settlement["note"].as_str().unwrap_or_default();
+    assert!(note.contains("no_response") && !note.contains("in flight"), "{note}");
+    assert_eq!(context.store.turn(followup).unwrap().unwrap().state, "no_response");
+    assert_eq!(
+        context.store.reservation(followup).unwrap().map(|(state, _)| state),
+        Some(reservations::ReservationState::Released),
+        "the turn's reservation is released"
+    );
+}
+
+// A relay-seen delivery is recorded only on a turn that is still `sent`: facts read outside the money
+// lock must never set a settled, refused or released turn back to `delivered` (that turned a paid
+// turn into `collect_required` and status back into `turn_sent`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seen_delivery_never_reopens_a_settled_refused_or_released_turn() {
+    let daemon = Daemon::start(false).await;
+    let store = &daemon.context.store;
+    let now = now_unix();
+    for (n, state) in [(2u32, "collected"), (3, "refused"), (4, "no_response")] {
+        let followup = hex(0xf000 + u64::from(n));
+        store.put_turn(&followup, &hex(0xb0b), n, "{}", 10, now as u64 + 600, now).unwrap();
+        store.set_turn_state(&followup, state, None, now).unwrap();
+        assert!(!store.mark_turn_delivered(&followup, &hex(0xe1), now).unwrap(), "{state}");
+        assert_eq!(store.turn(&followup).unwrap().unwrap().state, state);
+    }
+    // Not yet sent, or already delivered (with its own result): left alone too.
+    let pending = hex(0xf006);
+    store.put_turn(&pending, &hex(0xb0b), 6, "{}", 10, now as u64 + 600, now).unwrap();
+    assert!(!store.mark_turn_delivered(&pending, &hex(0xe1), now).unwrap());
+    assert_eq!(store.turn(&pending).unwrap().unwrap().state, "pending");
+    let sent = hex(0xf005);
+    store.put_turn(&sent, &hex(0xb0b), 5, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&sent, "sent", None, now).unwrap();
+    assert!(store.mark_turn_delivered(&sent, &hex(0xe1), now).unwrap());
+    let row = store.turn(&sent).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.result_id.as_deref()), ("delivered", Some(hex(0xe1).as_str())));
+    assert!(!store.mark_turn_delivered(&sent, &hex(0xe2), now).unwrap());
+    assert_eq!(store.turn(&sent).unwrap().unwrap().result_id, Some(hex(0xe1)));
+    // The no_response mark is guarded the same way: only a pending or sent turn.
+    assert_eq!(store.mark_turn_no_response_and_release(&sent, now).unwrap(), None, "delivered stays delivered");
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&pending, now).unwrap(),
+        Some(Released::NoReservation)
+    );
+}
+
+// #1480 review r4 L3: marking a turn `no_response` and freeing its reservation is one write, and a
+// turn already moved on frees nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_marked_no_response_frees_its_reservation_in_the_same_write() {
+    let daemon = Daemon::start(false).await;
+    let store = &daemon.context.store;
+    let now = now_unix();
+    let turn = hex(0xf101);
+    store.put_turn(&turn, &hex(0xb0b), 2, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&turn, "sent", None, now).unwrap();
+    store.reserve(&turn, 10, 1_000, now).unwrap();
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&turn, now).unwrap(),
+        Some(Released::Freed { amount: 10 })
+    );
+    assert_eq!(store.turn(&turn).unwrap().unwrap().state, "no_response");
+    assert_eq!(store.reservation(&turn).unwrap().map(|r| r.0), Some(ReservationState::Released));
+    assert_eq!(store.mark_turn_no_response_and_release(&turn, now).unwrap(), None, "once");
+    // #1480 review r5 L1: a turn already paid for (its collect stopped before marking it
+    // collected) is left exactly as it was: still live, so it is not sent and paid again.
+    // Red-on-revert: commit on `WasSpent` and `paid` reads `no_response`.
+    let paid = hex(0xf102);
+    store.put_turn(&paid, &hex(0xb0b), 3, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&paid, "sent", None, now).unwrap();
+    store.reserve(&paid, 10, 1_000, now).unwrap();
+    store.convert_to_spent(&paid, 10, now).unwrap();
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&paid, now).unwrap(),
+        Some(Released::WasSpent)
+    );
+    assert_eq!(store.turn(&paid).unwrap().unwrap().state, "sent");
+    assert_eq!(store.reservation(&paid).unwrap().map(|r| r.0), Some(ReservationState::Spent));
+}
+
+// The `session` view itself never releases a turn: only get_job's single sweep before `settlement`
+// does. A second sweep inside the view could split the two fields within one response, or release
+// a delivered turn whose inline answer the delivery review withheld from the view. Red-on-revert:
+// put the sweep back in `session_reply::view` and the turn reads `no_response` after the first call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_view_never_releases_a_turn_itself() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let due = now_unix() as u64 - 5;
+    let session = session_on_relay_due(&daemon, 10, Some(due)).await;
+    let keys = buyer_keys(&context.home).expect("buyer keys");
+    let view = job_lifecycle::fetch_job_view_async(
+        &context.home,
+        &keys,
+        &session.job_id,
+        RELAY_TIMEOUT,
+        now_unix() as u64,
+    )
+    .await
+    .expect("job view");
+    let _ = session_reply::view(context, &view);
+    assert_eq!(
+        context.store.turn(&session.followup_id).unwrap().unwrap().state,
+        "sent",
+        "the view reads, it does not release"
+    );
+    // #1480 review r3 H1: a stalled read (unconfirmed, no offer, no results) certifies nothing,
+    // even when it began past the deadline. Red-on-revert: drop the `read_confirmed` guard in
+    // `sweep_overdue_turns` and the turn reads `no_response` here.
+    let stalled = job_lifecycle::JobView {
+        read_confirmed: false,
+        offer: None,
+        results: Vec::new(),
+        ..view.clone()
+    };
+    session_reply::sweep_overdue_turns(context, &stalled, now_unix()).await;
+    let still_sent = |why: &str| {
+        assert_eq!(context.store.turn(&session.followup_id).unwrap().unwrap().state, "sent", "{why}");
+    };
+    still_sent("a stalled read releases nothing");
+    let unconfirmed_offer = job_lifecycle::JobView { read_confirmed: false, ..view.clone() };
+    session_reply::sweep_overdue_turns(context, &unconfirmed_offer, now_unix()).await;
+    still_sent("an unconfirmed read releases nothing");
+    // #1480 review r4 L2: a confirmed read that found no offer read its results the legacy way.
+    // Red-on-revert: drop `|| view.offer.is_none()` and the turn reads `no_response` here.
+    let offerless = job_lifecycle::JobView {
+        read_confirmed: true,
+        offer: None,
+        results: Vec::new(),
+        ..view.clone()
+    };
+    session_reply::sweep_overdue_turns(context, &offerless, now_unix()).await;
+    still_sent("a confirmed read without the offer releases nothing");
+    session_reply::sweep_overdue_turns(context, &view, now_unix()).await;
+    assert_eq!(
+        context.store.turn(&session.followup_id).unwrap().unwrap().state,
+        "no_response"
+    );
+}
+
+// swarm_job_status, end to end through `job_status`: three running one-off tasks whose task rows
+// still say `posted` read `settled` (paid: award + spent reservation), `settled` (free: award +
+// the real free-collect record file) and `released` (released reservation), with no stage_secs.
+// Red-on-revert: pass `Ledger::Open` at the `job_status` call site and the paid and free tasks
+// read `awarded`, the released one `awaiting_claim`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_status_reads_paid_free_and_released_tasks_off_the_ledger() {
+    use super::store::swarm::{NewTask, SwarmJobRow};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let store = &context.store;
+    let now = now_unix();
+    let job = SwarmJobRow {
+        d: "status-1".into(),
+        swarm: "math".into(),
+        title: "t".into(),
+        goal: "g".into(),
+        starts: now as u64 - 60,
+        ends: now as u64 + 3_600,
+        budget_sats: 10_000,
+        status: "in_progress".into(),
+        result: None,
+        steering: Vec::new(),
+        idle_reason: None,
+        members_json: "[]".into(),
+        published_status: None,
+        published_update: None,
+        last_update_unix: 0,
+    };
+    store.insert_swarm_job(&job, now).expect("swarm job");
+    let posted = |n: u64| {
+        let t = NewTask { text: format!("task {n}"), duration_secs: 600, max_sats: 10, ..NewTask::default() };
+        let id = store.queue_swarm_task("status-1", &t, "agent", now).expect("queue");
+        let seller = "5".repeat(64);
+        assert!(store.claim_swarm_task(id, &seller, 10, now as u64 + 600, now as u64, None, None, None).unwrap());
+        let job_id = hex(0x5000 + n);
+        store.set_swarm_task_job(id, &job_id, now as u64).unwrap();
+        (id, job_id, seller)
+    };
+    let (paid, paid_job, seller) = posted(1);
+    store.reserve(&paid_job, 10, 1_000_000, now).unwrap();
+    store.record_award(&paid_job, &hex(0xc1), &hex(0xa1), &seller, 10, now).unwrap();
+    store.convert_to_spent(&paid_job, 10, now).unwrap();
+    let (free, free_job, seller) = posted(2);
+    store.record_award(&free_job, &hex(0xc2), &hex(0xa2), &seller, 0, now).unwrap();
+    let record = collect::free_collect_record_path(&context.home, &free_job);
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}").unwrap();
+    let (gone, gone_job, _) = posted(3);
+    store.reserve(&gone_job, 10, 1_000_000, now).unwrap();
+    store.release(&gone_job, now).unwrap();
+    let (open, _, _) = posted(4);
+
+    let status = super::swarm::job_status(context, "me", "status-1", 0).expect("status");
+    let stage = |id: i64| {
+        let row = status["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("task {id} in running: {status}"))
+            .clone();
+        (row["stage"].as_str().unwrap_or_default().to_owned(), row["stage_secs"].clone())
+    };
+    assert_eq!(stage(paid), ("settled".into(), Value::Null), "{status}");
+    assert_eq!(stage(free), ("settled".into(), Value::Null), "{status}");
+    assert_eq!(stage(gone), ("released".into(), Value::Null), "{status}");
+    assert_eq!(stage(open).0, "awaiting_claim", "nothing in the ledger yet: {status}");
 }
 
 async fn settlement_of(context: &BuyerContext, job_id: &str) -> Value {

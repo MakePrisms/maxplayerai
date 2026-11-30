@@ -491,6 +491,55 @@ impl BuyerStore {
         Ok(())
     }
 
+    /// Mark a `sent` turn `delivered` with its result: `false` when the turn is no longer `sent`
+    /// (a settle, a refusal or a release got there first), which this never overwrites. Facts read
+    /// outside the money lock record relay-seen deliveries through this, never [`Self::set_turn_state`].
+    pub fn mark_turn_delivered(
+        &self,
+        followup_id: &str,
+        result_id: &str,
+        now_unix: i64,
+    ) -> Result<bool, StoreError> {
+        let n = self.lock()?.execute(
+            "UPDATE session_turns SET state = 'delivered', result_id = ?2, updated_at_unix = ?3
+             WHERE followup_id = ?1 AND state = 'sent'",
+            params![followup_id, result_id, now_unix],
+        )?;
+        Ok(n == 1)
+    }
+
+    /// Mark a `pending` or `sent` turn `no_response` and release its reservation, in one
+    /// transaction. `Ok(None)`: the turn is no longer `pending` or `sent` (a delivery seen on the
+    /// relay, a settle or a refusal got there first), and nothing is written.
+    /// `Ok(Some(Released::WasSpent))`: the turn was already paid for (a collect that stopped between
+    /// paying and marking the turn collected), and nothing is written either: the turn stays live,
+    /// so it is neither re-sent nor reported as unpaid, and its collect can still finish.
+    pub fn mark_turn_no_response_and_release(
+        &self,
+        followup_id: &str,
+        now_unix: i64,
+    ) -> Result<Option<Released>, StoreError> {
+        // One transaction: a failure leaves the turn `sent` with its reservation, so the next sweep
+        // retries both; never a `no_response` turn still holding its sats until reconciliation.
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let n = tx.execute(
+            "UPDATE session_turns SET state = 'no_response', updated_at_unix = ?2
+             WHERE followup_id = ?1 AND state IN ('pending', 'sent')",
+            params![followup_id, now_unix],
+        )?;
+        if n != 1 {
+            return Ok(None);
+        }
+        let released = release_in(&tx, followup_id, now_unix)?;
+        if released == Released::WasSpent {
+            // Dropping `tx` rolls the turn's mark back.
+            return Ok(Some(released));
+        }
+        tx.commit()?;
+        Ok(Some(released))
+    }
+
     /// One turn by its follow-up id (also how a reservation key is recognised as a turn's).
     pub fn turn(&self, followup_id: &str) -> Result<Option<BuyerTurn>, StoreError> {
         let conn = self.lock()?;
@@ -824,19 +873,7 @@ impl BuyerStore {
     pub fn release(&self, job_id: &str, now_unix: i64) -> Result<Released, StoreError> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let outcome = match read_state(&tx, job_id)? {
-            None => Released::NoReservation,
-            Some((ReservationState::Released, _)) => Released::AlreadyReleased,
-            Some((ReservationState::Spent, _)) => Released::WasSpent,
-            Some((ReservationState::Reserved, amount)) => {
-                tx.execute(
-                    "UPDATE reservations SET state = 'released', updated_at_unix = ?2
-                     WHERE job_id = ?1 AND state = 'reserved'",
-                    params![job_id, now_unix],
-                )?;
-                Released::Freed { amount }
-            }
-        };
+        let outcome = release_in(&tx, job_id, now_unix)?;
         tx.commit()?;
         Ok(outcome)
     }
@@ -1725,6 +1762,27 @@ fn upsert_seller_failure(
         ],
     )?;
     Ok(())
+}
+
+/// [`BuyerStore::release`] inside a caller's transaction.
+fn release_in(
+    tx: &rusqlite::Transaction<'_>,
+    job_id: &str,
+    now_unix: i64,
+) -> Result<Released, StoreError> {
+    Ok(match read_state(tx, job_id)? {
+        None => Released::NoReservation,
+        Some((ReservationState::Released, _)) => Released::AlreadyReleased,
+        Some((ReservationState::Spent, _)) => Released::WasSpent,
+        Some((ReservationState::Reserved, amount)) => {
+            tx.execute(
+                "UPDATE reservations SET state = 'released', updated_at_unix = ?2
+                 WHERE job_id = ?1 AND state = 'reserved'",
+                params![job_id, now_unix],
+            )?;
+            Released::Freed { amount }
+        }
+    })
 }
 
 /// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
