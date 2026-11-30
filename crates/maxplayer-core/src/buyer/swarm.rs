@@ -32,6 +32,12 @@ pub(crate) const TICK: Duration = Duration::from_secs(5);
 pub(crate) const UPDATE_EVERY_SECS: u64 = 180;
 /// Shortest task the engine posts (§7.3).
 pub(crate) const MIN_TASK_SECS: u64 = 300;
+/// A member whose newest announcement is older than this is offline, and nothing is posted to it:
+/// three missed beats at the default 5-minute interval, the seller's own stall threshold
+/// (`[seller_heartbeat] stall_missed_intervals`). Announcements up to [`HEARTBEAT_FRESH_SECS`] old
+/// are still read, so status shows how old an offline seat's last one is. In the 0.8.2 soak a seat
+/// last heard from 17–24 minutes earlier was sent a task that waited out its whole offer window.
+pub(crate) const SEAT_OFFLINE_SECS: u64 = 900;
 /// Shortest task sent as a session turn (§7.6); shorter ones go out as one-off jobs. The buyer cannot
 /// see the seller's `wrap_up_secs`, and a seller on the default needs 720 s left to start a turn.
 pub(crate) const MIN_SESSION_TURN_SECS: u64 = 900;
@@ -67,6 +73,12 @@ pub(crate) enum Progress {
 
 /// How a task that would have ridden a session, but found it ended, says it went out as a new job.
 const NEW_JOB_NOTE: &str = "new job: ";
+/// `idle_reason` when a running job's swarm is closed or missing from the relay. Its members
+/// snapshot is not rewritten, so status reads this instead of the rows left from before.
+const SWARM_GONE: &str = "its swarm is closed or not on the relay; nothing is posted";
+/// `idle_reason` when a job has no eligible members: its snapshot is `[]`, like an unticked job's.
+const NO_ELIGIBLE_MEMBERS: &str =
+    "no eligible members: sellers must join the swarm before the job starts and be accepted";
 
 /// A session turn is attempted at most this many times in all in the same session (the first send
 /// and its retries): once that many tasks failed at the same turn of the same session, the session
@@ -367,6 +379,7 @@ struct Why {
     minutes: usize,
     price: usize,
     budget: usize,
+    offline: usize,
 }
 
 impl Engine {
@@ -1023,7 +1036,7 @@ impl Engine {
                 self.store
                     .set_swarm_job_tick(
                         &j.d,
-                        Some("its swarm is closed or not on the relay; nothing is posted"),
+                        Some(SWARM_GONE),
                         None,
                         now as i64,
                     )
@@ -1042,6 +1055,9 @@ impl Engine {
             let used = world.used_secs.get(&j.swarm);
             let mut why = Why::default();
             let mut rows = Vec::new();
+            // Members that could take a task this tick, with what judging one needs. Their pinned
+            // tasks are judged once more after every send, against the final `reserved`.
+            let mut open_seats: Vec<(String, u64, u64)> = Vec::new();
             for m in &members {
                 let busy = in_swarm.contains(&(j.swarm.clone(), m.seller.clone()))
                     || match seats.get(&m.seller) {
@@ -1056,45 +1072,65 @@ impl Engine {
                     "minutes_offered": m.minutes,
                     "minutes_used_today": used_secs as f64 / 60.0,
                     "minutes_left": left / 60,
+                    "secs_left": left,
                     "busy": busy,
                     "seats_left": seats.get(&m.seller),
                     // `observed_at_unix`: when this snapshot read the announcement. The snapshot is
                     // rewritten only on a tick that read the relay for a running job, so status ages
                     // the announcement as of THIS instant, never against a later clock.
-                    "heartbeat": hb.map(|h| json!({"accepting": h.accepting, "rate_sats": h.rate_sats, "takes_no_payment": h.takes_no_payment, "slots": h.slots.map(|s| s.total), "free_slots": h.slots.map(|s| s.free), "announced_at_unix": world.beat_at.get(&m.seller), "observed_at_unix": now})),
+                    "heartbeat": hb.map(|h| json!({"accepting": h.accepting, "serving": h.serving_state != ServingState::NotServing, "rate_sats": h.rate_sats, "takes_no_payment": h.takes_no_payment, "slots": h.slots.map(|s| s.total), "free_slots": h.slots.map(|s| s.free), "announced_at_unix": world.beat_at.get(&m.seller), "observed_at_unix": now})),
+                    // Why this seat takes nothing (offline, not accepting or serving): holds every
+                    // task pinned to it, including one added or re-pinned after this tick.
+                    "seat_held": Value::Null,
+                    // When `held` was judged (set with it below): a task edited since then has no
+                    // hold yet.
+                    "judged_at_unix": now,
                 }));
-                if busy {
-                    why.busy += 1;
+                // Offline first: a stale beat's `accepting` says nothing about the seat now. Holds are
+                // recorded for a busy member too, so a held task stays explained while the seller
+                // runs another one.
+                let beat_age = now.saturating_sub(world.beat_at.get(&m.seller).copied().unwrap_or(0));
+                if hb.is_some() && beat_age > SEAT_OFFLINE_SECS {
+                    if busy {
+                        why.busy += 1;
+                    } else {
+                        why.offline += 1;
+                    }
+                    let reason = format!("held: seller offline, heartbeat {} min old", beat_age / 60);
+                    rows.last_mut().expect("pushed above")["seat_held"] = json!(reason);
                     continue;
                 }
                 let Some(hb) = hb.filter(|h| ready(h)) else {
-                    why.no_heartbeat += 1;
+                    if busy {
+                        why.busy += 1;
+                    } else {
+                        why.no_heartbeat += 1;
+                    }
+                    let reason = match hb {
+                        None => format!(
+                            "held: seller offline, no heartbeat in the last {} min",
+                            HEARTBEAT_FRESH_SECS / 60
+                        ),
+                        Some(h) if !h.accepting => "held: seller is not accepting work".to_owned(),
+                        Some(_) => "held: seller is not serving".to_owned(),
+                    };
+                    rows.last_mut().expect("pushed above")["seat_held"] = json!(reason);
                     continue;
                 };
                 let rate = seller_price(hb);
                 // A session turn is priced like the session's job (session-jobs §8.1).
                 let session_price = self.session_price(&j, &m.seller)?;
-                // Only a task that `send` will really post as a turn takes the session's price; a
-                // shorter one goes out as a new job, so it is priced at the member's current rate.
-                let price_of = |t: &TaskRow, secs: u64| match session_price {
-                    Some(p) if rides_session(t, secs) => p,
-                    _ => rate,
-                };
+                open_seats.push((m.seller.clone(), left, rate));
+                let judge =
+                    |t: &TaskRow| judge_task(t, &m.seller, &j, left, now, rate, session_price, reserved);
+                if busy {
+                    // A pinned task that fits waits its turn behind the running one: not held.
+                    why.busy += 1;
+                    continue;
+                }
                 let mut first_miss = None;
                 let pick = queued.iter().position(|t| {
-                    let secs = task_secs(t, j.ends, left, now);
-                    let price = price_of(t, secs);
-                    let miss = if t.seller_pin.as_deref().is_some_and(|p| p != m.seller) {
-                        Some(0)
-                    } else if secs < MIN_TASK_SECS || secs > left || now + secs > j.ends {
-                        Some(1)
-                    } else if price > t.max_sats {
-                        Some(2)
-                    } else if reserved + price > j.budget_sats {
-                        Some(3)
-                    } else {
-                        None
-                    };
+                    let miss = judge(t).map(|(kind, _)| kind);
                     first_miss = first_miss.or(miss);
                     miss.is_none()
                 });
@@ -1110,7 +1146,7 @@ impl Engine {
                 };
                 let task = queued.remove(i);
                 let secs = task_secs(&task, j.ends, left, now);
-                let price = price_of(&task, secs);
+                let price = task_price(&task, secs, rate, session_price);
                 match self.send(io, &j, swarm, &task, &m.seller, price, secs, now).await {
                     Ok(true) => {
                         in_swarm.insert((j.swarm.clone(), m.seller.clone()));
@@ -1126,14 +1162,62 @@ impl Engine {
                     Err(e) => errors.push(format!("task {}: {e}", task.id)),
                 }
             }
+            // Why a task pinned to an open seat was not posted to it, judged after every send on the
+            // queue and budget as the store now has them (as status reads them): a post that failed
+            // after its claim still holds its price, a refused turn went back to the queue and its
+            // session ended. Every member sees the same `reserved`. A pinned task that fits waits
+            // its turn behind a running one: not held.
+            let after = self.store.swarm_tasks(&j.d).map_err(es)?;
+            let reserved: u64 = after
+                .iter()
+                .filter(|t| holds_budget(t))
+                .map(|t| t.price_sats.unwrap_or(0))
+                .sum();
+            let still_queued: Vec<&TaskRow> = after.iter().filter(|t| t.state == "queued").collect();
+            // Every revision judged here is at or before this stamp, even one written after `now`.
+            let judged_at = still_queued
+                .iter()
+                .map(|t| t.updated_at_unix)
+                .max()
+                .unwrap_or(0)
+                .max(now);
+            let mut holds: BTreeMap<String, BTreeMap<i64, String>> = BTreeMap::new();
+            for (seller, left, rate) in &open_seats {
+                // Re-read: a turn refused this tick ended the session it was priced by.
+                let session_price = self.session_price(&j, seller)?;
+                for t in still_queued
+                    .iter()
+                    .filter(|t| t.seller_pin.as_deref() == Some(seller.as_str()))
+                {
+                    let judged = judge_task(t, seller, &j, *left, now, *rate, session_price, reserved);
+                    if let Some((_, Some(reason))) = judged {
+                        holds.entry(seller.clone()).or_default().insert(t.id, reason);
+                    }
+                }
+            }
+            // Each member's row carries its holds (task id → reason); status reads them back. A
+            // non-member has no row: status finds its pinned tasks by the pin alone.
+            for row in rows.iter_mut() {
+                let seller = row["seller"].as_str().unwrap_or_default().to_owned();
+                let held: BTreeMap<String, String> = holds
+                    .remove(&seller)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|(id, r)| (id.to_string(), r))
+                    .collect();
+                row["held"] = json!(held);
+                row["judged_at_unix"] = json!(judged_at);
+            }
             let idle = if members.is_empty() {
-                Some("no eligible members: sellers must join the swarm before the job starts and be accepted".to_owned())
+                Some(NO_ELIGIBLE_MEMBERS.to_owned())
             } else if !queued.is_empty() {
                 Some(format!(
-                    "{} queued task(s) fit no free eligible member: {} busy, {} without a fresh accepting heartbeat, {} pinned elsewhere, {} without the minutes left (or under {MIN_TASK_SECS}s, or past the job's end), {} rated above max_sats, {} would exceed the budget",
+                    "{} queued task(s) fit no free eligible member: {} busy, {} without a fresh accepting heartbeat, {} offline (newest heartbeat over {} min old), {} pinned elsewhere, {} without the minutes left (or under {MIN_TASK_SECS}s, or past the job's end), {} rated above max_sats, {} would exceed the budget",
                     queued.len(),
                     why.busy,
                     why.no_heartbeat,
+                    why.offline,
+                    SEAT_OFFLINE_SECS / 60,
                     why.pin,
                     why.minutes,
                     why.price,
@@ -1900,7 +1984,8 @@ async fn rpc_inner(
                 .filter(|t| t.state == "queued")
                 .collect();
             Ok(
-                json!({"swarm_job": d, "added": added, "refused": refused, "queue": queue.iter().map(queued_view).collect::<Vec<_>>()}),
+                json!({"swarm_job": d, "added": added, "refused": refused,
+                    "queue": queue_view(&queue, &members_view(&job.members_json, now), members_snapshot(&job))}),
             )
         }
         "swarm_job_steer" => {
@@ -1948,10 +2033,148 @@ async fn rpc_inner(
     }
 }
 
-fn queued_view(t: &TaskRow) -> Value {
+/// What `seller` charges for `t`: only a task that `send` will really post as a session turn takes
+/// the session's price; a shorter one goes out as a new job at the member's current rate.
+fn task_price(t: &TaskRow, secs: u64, rate: u64, session_price: Option<u64>) -> u64 {
+    match session_price {
+        Some(p) if rides_session(t, secs) => p,
+        _ => rate,
+    }
+}
+
+/// Why `t` cannot go to `seller` (an open seat with `left` seconds today) now: 0 pinned elsewhere,
+/// 1 time (the job's end or the member's minutes), 2 price above max_sats, 3 over budget given
+/// `reserved`; with the reason shown on a task pinned to this member. `None` when it can go.
+#[allow(clippy::too_many_arguments)]
+fn judge_task(
+    t: &TaskRow,
+    seller: &str,
+    j: &SwarmJobRow,
+    left: u64,
+    now: u64,
+    rate: u64,
+    session_price: Option<u64>,
+    reserved: u64,
+) -> Option<(u8, Option<String>)> {
+    let secs = task_secs(t, j.ends, left, now);
+    let price = task_price(t, secs, rate, session_price);
+    let to_end = j.ends.saturating_sub(now);
+    if t.seller_pin.as_deref().is_some_and(|p| p != seller) {
+        Some((0, None))
+    } else if secs < MIN_TASK_SECS || secs > left || now.saturating_add(secs) > j.ends {
+        // The job's end, when that is what cuts the task short; else the minutes.
+        let past_end = if t.duration_secs == 0 {
+            to_end < MIN_TASK_SECS
+        } else {
+            secs <= left && t.duration_secs > to_end
+        };
+        Some((1, Some(if past_end {
+            "held: this task would run past the swarm job's end".to_owned()
+        } else {
+            format!(
+                "held: seller has {} min left today; this task needs {} min",
+                left / 60,
+                secs.max(t.duration_secs).max(MIN_TASK_SECS).div_ceil(60)
+            )
+        })))
+    } else if price > t.max_sats {
+        Some((2, Some(format!(
+            "held: seller's price {price} sats is above this task's max_sats {}",
+            t.max_sats
+        ))))
+    } else if reserved.saturating_add(price) > j.budget_sats {
+        Some((3, Some(format!(
+            "held: its price {price} sats would exceed the job's remaining budget ({} sats)",
+            j.budget_sats.saturating_sub(reserved)
+        ))))
+    } else {
+        None
+    }
+}
+
+fn queued_view(t: &TaskRow, held: Option<String>) -> Value {
     json!({"id": t.id, "text": t.text, "duration_secs": t.duration_secs, "max_sats": t.max_sats,
         "seller": t.seller_pin, "fresh": t.fresh, "workstream": t.workstream, "created_by": t.created_by,
-        "note": t.outcome})
+        "note": t.outcome, "held": held})
+}
+
+/// The queue as status and `swarm_job_tasks` show it. A task pinned to one seller carries `held`:
+/// why the engine did not post it to that seller on its last tick, exactly as `Engine::dispatch`
+/// recorded it on the seller's members row (offline, not accepting or serving, the minutes, the
+/// job's end, price, budget), or that the seller is not an eligible member. Unheld, it may carry a
+/// `warning:` when the seller's earlier unheld pinned tasks (a session's planned turns) leave too
+/// few of its minutes for it today. `null` for an unpinned task, a pinned one waiting behind its
+/// seller's running task, and before the job's first members snapshot ([`Snapshot::None`]).
+fn queue_view(queue: &[TaskRow], members: &Value, snapshot: Snapshot) -> Vec<Value> {
+    let rows = members.as_array().map(Vec::as_slice).unwrap_or_default();
+    // Seconds the seller's earlier unheld pinned tasks need first, and whether any of them runs
+    // until the job's end (then only its 5-minute floor is known).
+    let mut planned: BTreeMap<&str, (u64, bool)> = BTreeMap::new();
+    queue
+        .iter()
+        .map(|t| {
+            let held = t.seller_pin.as_deref().filter(|_| snapshot != Snapshot::None).and_then(|seller| {
+                if snapshot == Snapshot::SwarmGone {
+                    return Some(format!("held: {SWARM_GONE}"));
+                }
+                let Some(m) = rows.iter().find(|m| m["seller"].as_str() == Some(seller)) else {
+                    return Some("held: the pinned seller is not an eligible member of this swarm job".into());
+                };
+                if let Some(why) = m["seat_held"].as_str() {
+                    return Some(why.to_owned());
+                }
+                // A task edited after the tick that judged it waits for the next tick (one edited in
+                // that tick's own second can read its old hold for one tick, 5 s).
+                let judged_at = m["judged_at_unix"].as_u64().unwrap_or(u64::MAX);
+                if t.updated_at_unix <= judged_at
+                    && let Some(why) = m["held"][t.id.to_string()].as_str()
+                {
+                    return Some(why.to_owned());
+                }
+                let left = m["secs_left"]
+                    .as_u64()
+                    .unwrap_or_else(|| m["minutes_left"].as_u64().unwrap_or(0).saturating_mul(60));
+                let (earlier, open) = planned.entry(seller).or_insert((0, false));
+                let need = earlier.saturating_add(t.duration_secs.max(MIN_TASK_SECS));
+                let open_ended = *open || t.duration_secs == 0;
+                let warn = *earlier > 0 && need > left;
+                *earlier = need;
+                *open = open_ended;
+                warn.then(|| {
+                    format!(
+                        "warning: seller has {} min left today; with its earlier queued tasks this one needs {}{} min, so it may not run today",
+                        left / 60,
+                        if open_ended { "at least " } else { "" },
+                        need.div_ceil(60)
+                    )
+                })
+            });
+            queued_view(t, held)
+        })
+        .collect()
+}
+
+/// What the engine's last tick left for status to explain a queue by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Snapshot {
+    /// No tick has judged this job yet: nothing is held.
+    None,
+    /// The members rows (`[]` for a job with no eligible members).
+    Members,
+    /// The swarm is closed or missing: every pinned task is held for that, whatever rows remain.
+    SwarmGone,
+}
+
+/// Which [`Snapshot`] `j` has. A job with no eligible members writes `[]`, the same bytes as
+/// before its first tick, but also [`NO_ELIGIBLE_MEMBERS`]; a job whose swarm is gone keeps the
+/// rows from before and says [`SWARM_GONE`].
+fn members_snapshot(j: &SwarmJobRow) -> Snapshot {
+    match j.idle_reason.as_deref() {
+        Some(SWARM_GONE) => Snapshot::SwarmGone,
+        Some(NO_ELIGIBLE_MEMBERS) => Snapshot::Members,
+        _ if j.members_json.trim() != "[]" => Snapshot::Members,
+        _ => Snapshot::None,
+    }
 }
 
 /// What the buyer's own award tables say about a one-off task, read when the engine has not copied
@@ -2097,12 +2320,9 @@ pub(super) fn job_status(
         .filter(|t| holds_budget(t) && t.state != "collected")
         .map(|t| t.price_sats.unwrap_or(0))
         .sum();
-    let queue: Vec<Value> = tasks
-        .iter()
-        .filter(|t| t.state == "queued")
-        .map(queued_view)
-        .collect();
     let now = now_unix().max(0) as u64;
+    let queued: Vec<TaskRow> = tasks.iter().filter(|t| t.state == "queued").cloned().collect();
+    let queue = queue_view(&queued, &members_view(&j.members_json, now), members_snapshot(&j));
     let running: Vec<Value> = tasks
         .iter()
         .filter(|t| t.state == "posted")

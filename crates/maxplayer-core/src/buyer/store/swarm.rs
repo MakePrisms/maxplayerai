@@ -166,6 +166,8 @@ pub struct TaskRow {
     pub released: bool,
     /// Why this task went out as a new job instead of riding its seller's session (it had ended).
     pub new_job_note: Option<String>,
+    /// Last write to the row (an edit of a queued task among them).
+    pub updated_at_unix: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -182,7 +184,7 @@ const JOB_COLUMNS: &str = "d, swarm_d, title, goal, starts, ends, budget_sats, s
 const TASK_COLUMNS: &str = "id, swarm_job_d, workstream, text, duration_secs, max_sats, seller_pin, \
      state, seller, price_sats, job_id, deadline_unix, posted_at_unix, collected_at_unix, outcome, \
      answer, created_by, fresh, session_job_id, turn, followup_id, params_json, released, \
-     awarded_at_unix, new_job_note";
+     awarded_at_unix, new_job_note, updated_at_unix";
 
 fn u(v: Option<i64>) -> Option<u64> {
     v.map(|v| v.max(0) as u64)
@@ -236,6 +238,7 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         released: r.get::<_, i64>(22)? != 0,
         awarded_at_unix: u(r.get(23)?),
         new_job_note: r.get(24)?,
+        updated_at_unix: r.get::<_, i64>(25)?.max(0) as u64,
     })
 }
 

@@ -1341,7 +1341,9 @@ pub struct SellerHeartbeatConfig {
     /// Publish heartbeats while the daemon runs. Default **true**.
     #[serde(default = "default_heartbeat_enabled")]
     pub enabled: bool,
-    /// Cadence in seconds. Default **300** (~5 min).
+    /// Cadence in seconds. Default **300** (~5 min). A swarm seat keeps it at 300 or below: a swarm
+    /// buyer treats a seat whose newest beat is over 15 minutes old as offline and sends it nothing
+    /// (the beat does not state its cadence).
     #[serde(default = "default_heartbeat_interval_secs")]
     pub interval_secs: u64,
     /// Relay-stall watchdog threshold, in **missed heartbeat intervals**. Default **3**. When no
