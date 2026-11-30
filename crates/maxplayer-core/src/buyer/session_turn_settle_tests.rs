@@ -132,6 +132,11 @@ struct Session {
 }
 
 async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
+    session_on_relay_due(daemon, amount, None).await
+}
+
+/// [`session_on_relay`] with turn 2 due at `turn_deadline` (default: the offer's deadline).
+async fn session_on_relay_due(daemon: &Daemon, amount: u64, turn_deadline: Option<u64>) -> Session {
     use crate::gateway::{self, ClaimPayment, OfferDraft, PaymentMode, TagSpec};
     let context = &daemon.context;
     let buyer = daemon.buyer();
@@ -224,7 +229,7 @@ async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
         status: crate::session::FollowUpStatus::Turn,
         prev_result_id: Some(turn_one_id),
         turn: Some(2),
-        deadline_unix: Some(deadline),
+        deadline_unix: Some(turn_deadline.unwrap_or(deadline)),
         text: Some("and another thing".into()),
     })
     .expect("follow-up draft");
@@ -240,7 +245,7 @@ async fn session_on_relay(daemon: &Daemon, amount: u64) -> Session {
                 2,
                 &followup.as_json(),
                 amount,
-                deadline,
+                turn_deadline.unwrap_or(deadline),
                 now,
             )
             .expect("put turn");
@@ -291,6 +296,43 @@ async fn deliver_turn_two(
         creq,
     );
     daemon.publish(&session.seller, &draft).await
+}
+
+// A priced turn 2 whose deadline passed with no result: the FIRST get_job after the deadline
+// releases it, and its `settlement` and `session` both say so. The release used to run only inside
+// the `session` view, after `settlement` was built, so that read returned `turn_status: no_response`
+// beside a note saying turn 2 was still in flight (`awaiting_delivery`). Red-on-revert: drop the
+// `sweep_overdue_turns` call in get_job and the first read's settlement says `awaiting_delivery`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_first_get_job_after_a_turn_deadline_reports_the_release_in_settlement_and_session() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let due = now_unix() as u64 - 5;
+    let session = session_on_relay_due(&daemon, 10, Some(due)).await;
+    let followup = session.followup_id.as_str();
+    assert_eq!(
+        context.store.turn(followup).unwrap().unwrap().state,
+        "sent",
+        "harness check: nothing released turn 2 before the read"
+    );
+
+    let read = get_job(context, json!(1), json!({ "job_id": session.job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    let (settlement, view) = (&read["settlement"], &read["session"]);
+    assert_eq!(view["turn_status"], "no_response", "{view}");
+    assert_eq!(view["status"], "no_response", "{view}");
+    assert_eq!(settlement["turn"], 2, "{settlement}");
+    assert_eq!(settlement["state"], "none", "{settlement}");
+    let note = settlement["note"].as_str().unwrap_or_default();
+    assert!(note.contains("no_response") && !note.contains("in flight"), "{note}");
+    assert_eq!(context.store.turn(followup).unwrap().unwrap().state, "no_response");
+    assert_eq!(
+        context.store.reservation(followup).unwrap().map(|(state, _)| state),
+        Some(reservations::ReservationState::Released),
+        "the turn's reservation is released"
+    );
 }
 
 async fn settlement_of(context: &BuyerContext, job_id: &str) -> Value {

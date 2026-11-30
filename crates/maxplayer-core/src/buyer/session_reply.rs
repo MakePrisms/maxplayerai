@@ -656,6 +656,40 @@ pub(super) fn turn_status_for(
     .into()
 }
 
+/// Release the job's turns whose deadline passed with no result ([`sweep_no_response`], under the
+/// money lock, on facts re-read under it). `get_job` runs this before it builds `settlement` and
+/// `session`, so both read the same turn state: with the sweep only inside [`view`], the first read
+/// after a turn's deadline returned `session.turn_status: no_response` beside a `settlement` note
+/// saying that turn was still in flight. `true` when a turn was overdue.
+pub(super) async fn sweep_overdue_turns(
+    context: &BuyerContext,
+    view: &job_lifecycle::JobView,
+) -> bool {
+    if !context.home.config.sessions.enabled() {
+        return false;
+    }
+    let job_id = view.job_id.as_str();
+    let Ok(Some(award)) = context.store.award_record(job_id) else {
+        return false;
+    };
+    let overdue = |facts: &Facts, now: i64| {
+        facts
+            .turns
+            .iter()
+            .any(|t| matches!(t.state.as_str(), "pending" | "sent") && now >= t.deadline_unix as i64)
+    };
+    match facts(context, job_id, &award, view) {
+        Ok(facts) if overdue(&facts, now_unix()) => {}
+        _ => return false,
+    }
+    let guard = context.money_lock.lock().await;
+    let Ok(facts) = facts(context, job_id, &award, view) else {
+        return false;
+    };
+    sweep_no_response(&context.store, &facts, now_unix(), &guard);
+    true
+}
+
 /// `get_job.session` (§10). `None` unless sessions are enabled and the job is a session job.
 pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
     if !context.home.config.sessions.enabled() {
@@ -671,14 +705,7 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
     if !facts.claim_session && (row.is_none() || post_only) {
         return Some(json!({"supported": false}));
     }
-    let now = now_unix();
-    if facts
-        .turns
-        .iter()
-        .any(|t| matches!(t.state.as_str(), "pending" | "sent") && now >= t.deadline_unix as i64)
-    {
-        let guard = context.money_lock.lock().await;
-        sweep_no_response(&context.store, &facts, now, &guard);
+    if sweep_overdue_turns(context, view).await {
         facts = self::facts(context, job_id, &award, view).ok()?;
     }
     let latest = facts.turns.iter().max_by_key(|t| (t.turn, t.deadline_unix));

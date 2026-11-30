@@ -1266,7 +1266,7 @@ async fn status_shows_each_running_task_stage_and_each_seller_announcement_age()
         "harness check: the award is read on the next tick"
     );
     assert_eq!(local_award(&e.store, &posted), LocalAward::default());
-    let view = running_view(&posted, LocalAward::default(), T0 + 40);
+    let view = running_view(&posted, LocalAward::default(), Ledger::Open, T0 + 40);
     assert_eq!(view["stage"], "awaiting_claim", "{view}");
     assert_eq!(view["stage_secs"], 40, "{view}");
 
@@ -1298,14 +1298,14 @@ async fn status_shows_each_running_task_stage_and_each_seller_announcement_age()
     e.store.begin_award_attempt(&attempt, (T0 + 10) as i64).unwrap();
     let local = local_award(&e.store, &posted);
     assert_eq!(local, LocalAward { awarded_at: None, awarding: true });
-    let view = running_view(&posted, local, T0 + 40);
+    let view = running_view(&posted, local, Ledger::Open, T0 + 40);
     assert_eq!(view["stage"], "awarding", "{view}");
     e.store
         .record_award(&job_id, &attempt.claim_id, &attempt.award_event_id, &attempt.seller_pubkey, 10, (T0 + 20) as i64)
         .unwrap();
     let local = local_award(&e.store, &posted);
     assert_eq!(local.awarded_at, Some(T0 + 20));
-    let view = running_view(&posted, local, T0 + 90);
+    let view = running_view(&posted, local, Ledger::Open, T0 + 90);
     assert_eq!(view["stage"], "awarded", "{view}");
     assert_eq!(view["stage_secs"], 70, "from the award row's time: {view}");
     assert_eq!(view["awarded_at_unix"], T0 + 20, "{view}");
@@ -1315,7 +1315,7 @@ async fn status_shows_each_running_task_stage_and_each_seller_announcement_age()
     e.store.set_swarm_task_awarded(id, T0 + 30).unwrap();
     let awarded = task(&e, id);
     assert_eq!(local_award(&e.store, &awarded), LocalAward::default(), "no store read once synced");
-    let view = running_view(&awarded, LocalAward::default(), T0 + 90);
+    let view = running_view(&awarded, LocalAward::default(), Ledger::Open, T0 + 90);
     assert_eq!(view["stage"], "awarded", "{view}");
     assert_eq!(view["stage_secs"], 60, "{view}");
 }
@@ -1330,7 +1330,7 @@ async fn running_view_names_every_stage_from_the_right_timestamp() {
     e.tick(&fx.stub).await.unwrap();
     let base = TaskRow { awarded_at_unix: None, posted_at_unix: Some(T0), ..task(&e, id) };
     let none = LocalAward::default();
-    let at = |t: &TaskRow, now: u64| running_view(t, none, now);
+    let at = |t: &TaskRow, now: u64| running_view(t, none, Ledger::Open, now);
 
     let posting = TaskRow { job_id: None, ..base.clone() };
     assert_eq!(at(&posting, T0 + 7)["stage"], "posting");
@@ -1358,6 +1358,91 @@ async fn running_view_names_every_stage_from_the_right_timestamp() {
     let unstamped = TaskRow { posted_at_unix: None, ..base.clone() };
     assert!(at(&unstamped, T0 + 5)["stage_secs"].is_null());
     assert_eq!(at(&base, T0 - 30)["stage_secs"], 0);
+}
+
+/// A running task the buyer's ledger already settled or released reads `settled` or `released` in
+/// status before the engine copies that onto the task row. The 0.8.2 soak showed `turn_sent` after
+/// get_job said the turn was settled and paid, and a released job as still running. Turn ≥ 2 is read
+/// off its turn row; turn 1 off its award plus its reservation or free-collect record, as the engine's
+/// settle pass reads them.
+#[tokio::test]
+async fn status_reads_settled_and_released_tasks_off_the_ledger_before_the_engine_copies_them() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let id = fx.queue(&e, "math-1", "t1", false);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    let posted = task(&e, id);
+    let job_id = posted.job_id.clone().expect("harness check: posted with a job id");
+    let no_free = |_: &str| false;
+    let stage = |t: &TaskRow, ledger: Ledger| {
+        running_view(t, LocalAward::default(), ledger, T0 + 40)
+    };
+    assert_eq!(ledger(&e.store, &posted, no_free), Ledger::Open);
+
+    // Turn 1, paid: the award row and a spent reservation. The task row still says `posted`.
+    let now = (T0 + 20) as i64;
+    e.store.reserve(&job_id, 10, 1_000_000, now).unwrap();
+    e.store
+        .record_award(&job_id, &"c".repeat(64), &"a".repeat(64), &"s".repeat(64), 10, now)
+        .unwrap();
+    assert_eq!(ledger(&e.store, &posted, no_free), Ledger::Open, "awarded and reserved: in flight");
+    e.store.convert_to_spent(&job_id, 10, now + 10).unwrap();
+    assert_eq!(task(&e, id).state, "posted", "harness check: the engine has not copied it yet");
+    let paid = ledger(&e.store, &posted, no_free);
+    assert_eq!(paid, Ledger::Settled);
+    let view = stage(&posted, paid);
+    assert_eq!(view["stage"], "settled", "{view}");
+    assert!(view["stage_secs"].is_null(), "the ledger keeps no time for it: {view}");
+
+    // Turn 1, released (the seller failed it after the claim): `released`, award or not.
+    let failed = TaskRow { job_id: Some("b".repeat(64)), ..posted.clone() };
+    e.store.reserve(&"b".repeat(64), 10, 1_000_000, now).unwrap();
+    assert_eq!(ledger(&e.store, &failed, no_free), Ledger::Open);
+    e.store.release(&"b".repeat(64), now + 5).unwrap();
+    let released = ledger(&e.store, &failed, no_free);
+    assert_eq!(released, Ledger::Released);
+    assert_eq!(stage(&failed, released)["stage"], "released");
+
+    // A free job has no reservation: its free-collect record settles it, once awarded.
+    let free_id = "d".repeat(64);
+    let free = TaskRow { job_id: Some(free_id.clone()), ..posted.clone() };
+    let is_free = |j: &str| j == free_id;
+    assert_eq!(ledger(&e.store, &free, is_free), Ledger::Open, "no award: not the engine's settle");
+    e.store
+        .record_award(&free_id, &"c".repeat(64), &"e".repeat(64), &"s".repeat(64), 0, now)
+        .unwrap();
+    assert_eq!(ledger(&e.store, &free, is_free), Ledger::Settled);
+
+    // Session turns, by their turn row. A sent turn stays `turn_sent`. One live row per turn
+    // number: each case gets its own turn.
+    let turn = |fid: &str, n: u32, state: &str| {
+        e.store.put_turn(fid, &job_id, n, "{}", 10, T0 + 600, now).unwrap();
+        e.store.set_turn_state(fid, state, None, now).unwrap();
+        TaskRow {
+            turn: Some(n),
+            session_job_id: Some(job_id.clone()),
+            followup_id: Some(fid.to_owned()),
+            job_id: None,
+            ..posted.clone()
+        }
+    };
+    let sent = turn(&"1".repeat(64), 2, "sent");
+    assert_eq!(ledger(&e.store, &sent, no_free), Ledger::Open);
+    assert_eq!(stage(&sent, Ledger::Open)["stage"], "turn_sent");
+    e.store.set_turn_state(&"1".repeat(64), "collected", None, now).unwrap();
+    let settled = ledger(&e.store, &sent, no_free);
+    assert_eq!(settled, Ledger::Settled);
+    assert_eq!(stage(&sent, settled)["stage"], "settled");
+    for (n, state) in [(3, "no_response"), (4, "refused")] {
+        let t = turn(&format!("{n:064x}"), n, state);
+        let l = ledger(&e.store, &t, no_free);
+        assert_eq!(l, Ledger::Released, "{state}");
+        assert_eq!(stage(&t, l)["stage"], "released", "{state}");
+    }
+    // A turn not sent yet has no row to read.
+    let unsent = TaskRow { followup_id: None, ..sent.clone() };
+    assert_eq!(ledger(&e.store, &unsent, no_free), Ledger::Open);
 }
 
 /// The members snapshot is aged as of when it was taken, so a snapshot that stopped updating (job

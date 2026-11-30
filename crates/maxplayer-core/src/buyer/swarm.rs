@@ -1862,15 +1862,68 @@ fn local_award(store: &BuyerStore, t: &TaskRow) -> LocalAward {
     LocalAward { awarded_at: None, awarding }
 }
 
+/// Where the buyer's ledger stands on a running task. The engine copies a settled or released task
+/// onto its row only on a later tick, after a relay read that can fail or wait (a private result's
+/// content), so a check-in read the row alone and showed a turn as `turn_sent` after `get_job`
+/// already said it was settled and paid, or a released job as still running.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum Ledger {
+    /// Nothing settled or released yet: the task's stage comes from its row.
+    #[default]
+    Open,
+    /// Accepted, verified and paid (a free job pays nothing).
+    Settled,
+    /// Ended without a payable result; its reservation was released.
+    Released,
+}
+
+/// [`Ledger`] from the rows `get_job.settlement` reports and the engine's settle pass reads
+/// (`DaemonIo::task`, `DaemonIo::turn`): a follow-up's turn row (`collected`, or `refused` /
+/// `no_response`), else the job's award plus its spent reservation or free-collect record, or its
+/// released reservation. `free_collected` says whether a job's free-collect record exists.
+fn ledger(store: &BuyerStore, t: &TaskRow, free_collected: impl Fn(&str) -> bool) -> Ledger {
+    use super::reservations::ReservationState;
+    // The same test `settle_one` and [`running_view`] use for a session turn.
+    if t.turn.is_some_and(|n| n >= 2) && t.session_job_id.is_some() {
+        let Some(followup_id) = t.followup_id.as_deref() else {
+            return Ledger::Open;
+        };
+        return match store.turn(followup_id) {
+            Ok(Some(row)) => match row.state.as_str() {
+                "collected" => Ledger::Settled,
+                "refused" | "no_response" => Ledger::Released,
+                _ => Ledger::Open,
+            },
+            _ => Ledger::Open,
+        };
+    }
+    let Some(job_id) = t.job_id.as_deref() else {
+        return Ledger::Open;
+    };
+    let reservation = store.reservation(job_id).ok().flatten().map(|(state, _)| state);
+    let awarded = matches!(store.award_record(job_id), Ok(Some(_)));
+    if awarded && (reservation == Some(ReservationState::Spent) || free_collected(job_id)) {
+        Ledger::Settled
+    } else if reservation == Some(ReservationState::Released) {
+        Ledger::Released
+    } else {
+        Ledger::Open
+    }
+}
+
 /// Where a running task stands, so a check-in can tell a task no seller has claimed yet from one
 /// that was awarded and is being worked on or settled (an award parked for lack of funds ends the
 /// task as failed, with the reason). A one-off task's award comes from the task row, or from the
-/// buyer store (`local`) before the engine has copied it over; a session turn needs no award.
-fn running_view(t: &TaskRow, local: LocalAward, now: u64) -> Value {
+/// buyer store (`local`) before the engine has copied it over; a session turn needs no award. A task
+/// the ledger already settled or released reads `settled` or `released` until the engine moves it
+/// to the results (no `stage_secs`: the ledger keeps no time for it).
+fn running_view(t: &TaskRow, local: LocalAward, ledger: Ledger, now: u64) -> Value {
     // The same test `settle_one` uses, so view and settlement never disagree on a malformed row.
     let session_turn = t.turn.is_some_and(|n| n >= 2) && t.session_job_id.is_some();
     let awarded_at = t.awarded_at_unix.or(local.awarded_at);
     let (stage, since) = match (session_turn, awarded_at) {
+        _ if ledger == Ledger::Settled => ("settled", None),
+        _ if ledger == Ledger::Released => ("released", None),
         (true, _) if t.followup_id.is_none() => ("turn_pending", t.posted_at_unix),
         (true, _) => ("turn_sent", t.posted_at_unix),
         (false, Some(at)) => ("awarded", Some(at)),
@@ -1930,7 +1983,11 @@ fn job_status(context: &BuyerContext, me: &str, d: &str, page: usize) -> Result<
     let running: Vec<Value> = tasks
         .iter()
         .filter(|t| t.state == "posted")
-        .map(|t| running_view(t, local_award(store, t), now))
+        .map(|t| {
+            let free_collected =
+                |job_id: &str| collect::free_collect_record_path(&context.home, job_id).is_file();
+            running_view(t, local_award(store, t), ledger(store, t, free_collected), now)
+        })
         .collect();
     let mut done: Vec<&TaskRow> = tasks
         .iter()

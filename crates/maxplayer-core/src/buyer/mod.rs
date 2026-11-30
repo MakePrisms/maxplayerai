@@ -923,6 +923,9 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // Read before `protect_job_view` may withhold result fields: delivery is a ledger fact
             // here, never content. An accept-bind already present also counts as delivered.
             let delivered = awarded_delivery_pending || view.accepted.is_some();
+            // Release overdue session turns BEFORE `settlement` is built, so it and `session` below
+            // read the same turn state.
+            session_reply::sweep_overdue_turns(context, &view).await;
             let settlement_hint =
                 settlement::facts(context, &view.job_id, awarded.is_some(), delivered)
                     .map(|facts| {
