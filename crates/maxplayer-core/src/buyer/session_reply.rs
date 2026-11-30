@@ -204,7 +204,7 @@ pub(super) fn sweep_no_response_seen_at(
                     "buyer: session {job} turn {n} got no result by its deadline (it held no reservation)"
                 ),
                 Ok(Some(reservations::Released::WasSpent)) => crate::opline!(
-                    "buyer: session {job} turn {n} got no result by its deadline, but its reservation is already spent; left as is"
+                    "buyer: session {job} turn {n} is past its deadline, but it is already paid for; the turn is left as it was for its collect to finish"
                 ),
                 Err(error) => crate::opline!(
                     "buyer: session {job} turn {n} is past its deadline, but marking it no_response failed ({error}); the next sweep retries"

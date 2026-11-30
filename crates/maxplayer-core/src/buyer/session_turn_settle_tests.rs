@@ -390,6 +390,20 @@ async fn a_turn_marked_no_response_frees_its_reservation_in_the_same_write() {
     assert_eq!(store.turn(&turn).unwrap().unwrap().state, "no_response");
     assert_eq!(store.reservation(&turn).unwrap().map(|r| r.0), Some(ReservationState::Released));
     assert_eq!(store.mark_turn_no_response_and_release(&turn, now).unwrap(), None, "once");
+    // #1480 review r5 L1: a turn already paid for (its collect stopped before marking it
+    // collected) is left exactly as it was: still live, so it is not sent and paid again.
+    // Red-on-revert: commit on `WasSpent` and `paid` reads `no_response`.
+    let paid = hex(0xf102);
+    store.put_turn(&paid, &hex(0xb0b), 3, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&paid, "sent", None, now).unwrap();
+    store.reserve(&paid, 10, 1_000, now).unwrap();
+    store.convert_to_spent(&paid, 10, now).unwrap();
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&paid, now).unwrap(),
+        Some(Released::WasSpent)
+    );
+    assert_eq!(store.turn(&paid).unwrap().unwrap().state, "sent");
+    assert_eq!(store.reservation(&paid).unwrap().map(|r| r.0), Some(ReservationState::Spent));
 }
 
 // The `session` view itself never releases a turn: only get_job's single sweep before `settlement`

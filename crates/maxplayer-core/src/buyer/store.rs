@@ -508,9 +508,12 @@ impl BuyerStore {
         Ok(n == 1)
     }
 
-    /// Mark a `pending` or `sent` turn `no_response`: `false` when it is no longer either (a
-    /// delivery seen on the relay, a settle or a refusal got there first), which this never
-    /// overwrites. Only a `true` here may release the turn's reservation.
+    /// Mark a `pending` or `sent` turn `no_response` and release its reservation, in one
+    /// transaction. `Ok(None)`: the turn is no longer `pending` or `sent` (a delivery seen on the
+    /// relay, a settle or a refusal got there first), and nothing is written.
+    /// `Ok(Some(Released::WasSpent))`: the turn was already paid for (a collect that stopped between
+    /// paying and marking the turn collected), and nothing is written either: the turn stays live,
+    /// so it is neither re-sent nor reported as unpaid, and its collect can still finish.
     pub fn mark_turn_no_response_and_release(
         &self,
         followup_id: &str,
@@ -529,6 +532,10 @@ impl BuyerStore {
             return Ok(None);
         }
         let released = release_in(&tx, followup_id, now_unix)?;
+        if released == Released::WasSpent {
+            // Dropping `tx` rolls the turn's mark back.
+            return Ok(Some(released));
+        }
         tx.commit()?;
         Ok(Some(released))
     }
@@ -1757,7 +1764,6 @@ fn upsert_seller_failure(
     Ok(())
 }
 
-/// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
 /// [`BuyerStore::release`] inside a caller's transaction.
 fn release_in(
     tx: &rusqlite::Transaction<'_>,
@@ -1779,6 +1785,7 @@ fn release_in(
     })
 }
 
+/// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
 fn read_state(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,
