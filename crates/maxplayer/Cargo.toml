@@ -128,6 +128,8 @@ required-features = ["acp"]
 
 [dev-dependencies]
 nostr-relay-builder = "0.44.1"
+# The team tests' NIP-11 front for the local relay (maxplayer_team::test_support), test builds only.
+maxplayer-team = { path = "../maxplayer-team", features = ["test-support"] }
 cashu = "=0.17.2"
 cdk = { version = "=0.17.2", default-features = false, features = ["wallet"] }
 cdk-sqlite = "=0.17.2"

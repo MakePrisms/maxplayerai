@@ -1357,5 +1357,20 @@ async fn members_reads_the_relay_key_from_nip11_and_stops_at_the_deadline() {
     let started = std::time::Instant::now();
     let err = h.members("crew").await.unwrap_err().to_string();
     assert!(err.contains("ran out of time"), "{err}");
+    let err = h.members_signed_by(CH, &relay_key.public_key().to_hex()).await.unwrap_err().to_string();
+    assert!(err.contains("ran out of time"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(1), "nothing was read");
+}
+
+/// A page of the add history that cannot be read (deadline or failure) after the first keeps the
+/// pages already read, marked partial, as the page cap does; with none read it is the failure.
+#[test]
+fn an_unread_add_page_keeps_the_pages_already_read() {
+    let k = Keys::generate();
+    let add = signed(&k, 9000, vec![vec!["h", CH], vec!["p", &"ab".repeat(32)]], 100);
+    let seen = BTreeMap::from([(add.id, add.clone())]);
+    let (events, whole) = pages_read(seen, "ran out of time".into()).unwrap();
+    assert_eq!((events, whole), (vec![add], false));
+    let err = pages_read(BTreeMap::new(), "ran out of time".into()).unwrap_err().to_string();
+    assert!(err.contains("ran out of time"), "{err}");
 }

@@ -18,8 +18,15 @@ pub fn nip11_front(upstream: &str, relay_self: &str) -> String {
             let Ok(mut conn) = conn else { continue };
             let (up, doc) = (up.clone(), doc.clone());
             std::thread::spawn(move || {
+                // The request head, to its blank line (16 KiB at most).
                 let mut head = vec![0u8; 16 * 1024];
-                let n = conn.read(&mut head).unwrap_or(0);
+                let mut n = 0;
+                while n < head.len() && !head[..n].windows(4).any(|w| w == b"\r\n\r\n") {
+                    match conn.read(&mut head[n..]) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => n += k,
+                    }
+                }
                 let text = String::from_utf8_lossy(&head[..n]).to_ascii_lowercase();
                 if !text.contains("upgrade: websocket") {
                     let _ = write!(

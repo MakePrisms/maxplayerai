@@ -667,6 +667,15 @@ fn named_key(e: &Event) -> Option<String> {
     })
 }
 
+/// The add history read so far when a page could not be read (`why`): the pages already read,
+/// marked partial, or the failure when there are none.
+fn pages_read(seen: BTreeMap<EventId, Event>, why: String) -> Result<(Vec<Event>, bool)> {
+    if seen.is_empty() {
+        return Err(why.into());
+    }
+    Ok((seen.into_values().collect(), false))
+}
+
 /// When each key's current membership began, from the channel's add/remove events
 /// ([`MEMBER_EVENT_KINDS`]; the channel is read as Buzz reads it, see [`event_channel`]):
 /// adds are a 9000 naming the key ([`named_key`]) and the creator's 9007; removals are a 9001
@@ -1314,6 +1323,9 @@ impl Home {
     }
     /// [`Home::members`] for a relay whose key is already known.
     pub async fn members_signed_by(&self, channel: &str, relay_key: &str) -> Result<Roster> {
+        if self.past_deadline() {
+            return Err("ran out of time; the member list was not read".into());
+        }
         let client = self.connected().await?;
         let roster = self.members_on(&client, channel, relay_key).await;
         close(client).await;
@@ -1373,13 +1385,14 @@ impl Home {
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
     /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
-    /// [`MEMBER_EVENT_PAGES`] pages. Returns the events and whether the whole history was read.
+    /// [`MEMBER_EVENT_PAGES`] pages. Returns the events and whether the whole history was read: a
+    /// deadline or failed read after the first page keeps the pages already read, as the page cap does.
     async fn member_events(&self, client: &Client, channel: &str) -> Result<(Vec<Event>, bool)> {
         let mut seen: BTreeMap<EventId, Event> = BTreeMap::new();
         let mut until: Option<Timestamp> = None;
         for _ in 0..MEMBER_EVENT_PAGES {
             if self.past_deadline() {
-                return Err("ran out of time reading the team's adds".into());
+                return pages_read(seen, "ran out of time reading the team's adds".into());
             }
             let mut filter = Filter::new()
                 .kinds(MEMBER_EVENT_KINDS.map(Kind::Custom))
@@ -1388,7 +1401,10 @@ impl Home {
             if let Some(until) = until {
                 filter = filter.until(until);
             }
-            let page: Vec<Event> = client.fetch_events(filter, self.read_wait()).await?.into_iter().collect();
+            let page: Vec<Event> = match client.fetch_events(filter, self.read_wait()).await {
+                Ok(page) => page.into_iter().collect(),
+                Err(e) => return pages_read(seen, e.to_string()),
+            };
             let full = page.len() >= MEMBER_EVENTS_PAGE;
             until = page.iter().map(|e| e.created_at).min();
             let fresh = page.into_iter().filter(|e| seen.insert(e.id, e.clone()).is_none()).count();
@@ -2267,6 +2283,7 @@ pub fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub mod test_support;
 
