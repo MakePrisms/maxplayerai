@@ -542,18 +542,19 @@ impl BuyerStore {
         Ok(out)
     }
 
-    /// Fill in the text of the failure kept for `key`, only while it is still the one read from
-    /// `feedback_id` and has none.
+    /// Fill in the text of the failure kept for `key` of `job_id`, only while it is still the one
+    /// read from `feedback_id` and has none.
     pub fn fill_seller_failure_reason(
         &self,
+        job_id: &str,
         key: &str,
         feedback_id: &str,
         reason: &str,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
             "UPDATE seller_failures SET reason = ?3
-             WHERE key = ?1 AND feedback_id = ?2 AND reason IS NULL",
-            params![key, feedback_id, reason],
+             WHERE key = ?1 AND feedback_id = ?2 AND reason IS NULL AND job_id = ?4",
+            params![key, feedback_id, reason, job_id],
         )?;
         Ok(())
     }
@@ -1689,7 +1690,6 @@ fn row_to_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<AwardAttempt> {
     })
 }
 
-/// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
 /// Code and text of a seller's failure of turn `key`, in one row write; a later write replaces both.
 fn upsert_seller_failure(
     conn: &Connection,
@@ -1716,6 +1716,7 @@ fn upsert_seller_failure(
     Ok(())
 }
 
+/// Read a job's `(state, amount)` from a live transaction. `None` when no row exists.
 fn read_state(
     tx: &rusqlite::Transaction<'_>,
     job_id: &str,

@@ -961,7 +961,9 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             response["award_read_confirmed"] = json!(award_read_confirmed);
             // Only the existing buyer reconciliation decides that held funds are released.
             // An unreadable ledger is unknown, never an empty reservation.
-            response["reservation_state"] = json!(context.store.reservation(response["job_id"].as_str().unwrap_or_default())
+            // Read once: `reservation_state` and `seller_failure` below never disagree.
+            let reservation = context.store.reservation(response["job_id"].as_str().unwrap_or_default());
+            response["reservation_state"] = json!(reservation.as_ref()
                 .ok().map(|row| row.map(|(state, _)| state.as_str()).unwrap_or("none")));
             response["auto_award_state"] = json!(context.store.pending_award_state(response["job_id"].as_str().unwrap_or_default())
                 .ok().flatten().map(|(state, _)| state));
@@ -973,11 +975,11 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
                 response["session"] = session;
             }
             // The awarded seller reported a post-award failure of this job and its reservation was
-            // released on it: the reason ({reason_code, reason}). Absent otherwise (a job delivered
-            // or paid after all shows no failure).
+            // released on it: the reason ({reason_code, reason}). Absent otherwise (a job paid or
+            // reserved again after all shows no failure).
             let job_id = response["job_id"].as_str().unwrap_or_default().to_owned();
             let released = matches!(
-                context.store.reservation(&job_id),
+                reservation,
                 Ok(Some((reservations::ReservationState::Released, _)))
             );
             if let Some(failure) = released

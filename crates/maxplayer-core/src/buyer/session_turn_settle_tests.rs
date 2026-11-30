@@ -1950,6 +1950,21 @@ async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
             now,
         )
         .unwrap();
+    // r4 L2: a seller's `refusal` feedback (`turn_too_large`, `session_expired`) on a public job
+    // is listed as an `error` claim with its text, as the private view lists it.
+    let mut refusal = gateway::error_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::TurnTooLarge,
+        "needs 9000 sealed bytes; limit 4076",
+    );
+    for tag in &mut refusal.tags {
+        if tag.0.first().map(String::as_str) == Some("status") {
+            tag.0[1] = "refusal".into();
+        }
+    }
+    let refusal_id = daemon.publish(&seller, &refusal).await.id.to_hex();
     let read = get_job(context, json!(1), json!({ "job_id": job_id }))
         .await
         .result
@@ -1964,11 +1979,40 @@ async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
         Some(why),
         "backfilled"
     );
+    let listed = read["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["claim_id"] == json!(refusal_id))
+        .unwrap_or_else(|| panic!("the refusal is listed: {read}"));
+    assert_eq!(
+        (&listed["status"], &listed["reason"]),
+        (&json!("error"), &json!("needs 9000 sealed bytes; limit 4076")),
+        "{read}"
+    );
     assert!(
         read["settlement"]["note"]
             .as_str()
             .unwrap()
             .ends_with(&format!("The seller reported a failure: delivery_failed: {why}.")),
+        "{}",
+        read["settlement"]
+    );
+    // r4 L1: paid after all (a late delivery settled): the job no longer shows the failure.
+    context
+        .store
+        .convert_to_spent(&job_id, amount, now)
+        .unwrap();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert!(read["seller_failure"].is_null(), "{read}");
+    assert!(
+        !read["settlement"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("The seller reported"),
         "{}",
         read["settlement"]
     );
@@ -2082,4 +2126,15 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
         }
         other => panic!("the job must read failed, got {other:?}"),
     }
+    // r4 L3: paid after all, the session no longer reads the turn-1 failure either.
+    context
+        .store
+        .convert_to_spent(&job_id, amount, now_unix())
+        .unwrap();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert!(read["seller_failure"].is_null(), "{read}");
+    assert!(read["session"]["refusal"].is_null(), "{read}");
 }

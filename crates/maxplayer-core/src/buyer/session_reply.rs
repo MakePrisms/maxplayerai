@@ -685,11 +685,20 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
     let current = current_turn(&facts);
     let progress = progress(&facts);
     // The seller's failure of the CURRENT turn, as recorded from its feedback: turn ≥ 2 by its
-    // follow-up id; turn 1 by the job id, and only while turn 1 has no delivery (the job's
-    // reservation was released on it, so the session never started) and was never collected.
+    // follow-up id; turn 1 by the job id, and only while turn 1 has no delivery, was never
+    // collected and the job's reservation is still the released one (the session never started;
+    // a job paid or reserved again shows no failure, as get_job's `seller_failure`).
     let failure_key = match latest {
         Some(t) if t.state == "refused" => Some(t.followup_id.as_str()),
-        None if !facts.turn1_delivered && !facts.turn1_collected => Some(job_id),
+        None if !facts.turn1_delivered
+            && !facts.turn1_collected
+            && matches!(
+                context.store.reservation(job_id),
+                Ok(Some((super::reservations::ReservationState::Released, _)))
+            ) =>
+        {
+            Some(job_id)
+        }
         _ => None,
     };
     let failure = failure_key.and_then(|key| {

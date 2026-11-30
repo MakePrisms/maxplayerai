@@ -104,8 +104,8 @@ pub(super) async fn read(
 }
 
 /// Fill in the text of `view`'s job's kept failures that have none (a private job whose relay read
-/// missed it), from the decrypted text `view` already carries for that feedback. Store errors only
-/// cost the display.
+/// missed it), from the decrypted text `view` already carries for that feedback, cleaned again here
+/// so the store never depends on how a view was built. Store errors only cost the display.
 pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) {
     let Ok(missing) = context.store.seller_failures_without_reason(&view.job_id) else {
         return;
@@ -115,11 +115,15 @@ pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) {
             .claims
             .iter()
             .find(|c| c.claim_id == feedback_id)
-            .and_then(|c| c.reason.as_deref());
+            .and_then(|c| c.reason.as_deref())
+            .and_then(job_lifecycle::clean_seller_reason);
         if let Some(text) = text {
-            let _ = context
-                .store
-                .fill_seller_failure_reason(&key, &feedback_id, text);
+            let _ = context.store.fill_seller_failure_reason(
+                &view.job_id,
+                &key,
+                &feedback_id,
+                &text,
+            );
         }
     }
 }
