@@ -7,10 +7,12 @@
   call, for example when one buyer key sends more than 10 reviews in a minute) left the job or
   session turn unsettled until someone ran `collect`. The watcher now retries it itself: first 65 s
   after the throttle, then 2, 4, 8, 10 and 10 minutes, at most 6 tries per delivery and at most 5
-  such retries in any 60 s. Polling `get_job` no longer re-runs a throttled review before the
-  watcher's next try is due. Timeouts and provider errors still wait for an explicit `collect`.
-  `get_job` `settlement` reads `settling` with the error while a retry is pending, so `reply` waits
-  instead of pointing at `collect`. No wire or store change.
+  such retries in any 60 s. Polling `get_job` leaves a throttled review to the watcher while it
+  still has tries left instead of re-running it (unless the watcher has made no pass for 15
+  minutes). Timeouts and provider errors still wait for an explicit `collect`. `get_job`
+  `settlement` reads `settling` with the error while a retry is pending, so `reply` waits instead
+  of pointing at `collect`, and for a retried session turn it reports the live retry, not the
+  failed attempt. No wire or store change.
 
 ### Website and docs (live on merge, not part of the binary)
 

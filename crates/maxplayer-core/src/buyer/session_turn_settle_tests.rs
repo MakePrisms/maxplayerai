@@ -1484,6 +1484,15 @@ async fn get_job_knows_which_throttle_the_watcher_owns() {
     award(&one, 0xa);
     write_hold(context, &one, &result, "error", THROTTLED);
     assert_eq!(settlement::watcher_throttle_retry(context, &one), Some(result.clone()));
+    // ★ advisor r4 #1: a watcher that has made no settle pass for WATCHER_STALL_SECS (wedged or
+    // dead) no longer owns it; its next pass, even one that settles nothing, takes it back.
+    let stall = settlement::WATCHER_STALL_SECS + 1;
+    context
+        .watcher_pass_unix
+        .store(now_unix() - stall, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "stalled watcher");
+    settle_awarded(context, None).await;
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), Some(result.clone()));
     write_hold(context, &one, &result, "error", "review timed out");
     assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "not a throttle");
     write_hold(context, &one, &result, "error", THROTTLED);
@@ -1585,5 +1594,52 @@ async fn a_turn_one_hold_cleared_or_settled_while_waiting_for_the_money_lock_cos
     }))
     .await;
     assert_eq!(throttle_tries(context, &result), 0, "a settled job is left alone");
+}
+
+
+// ★ advisor r4 #2: get_job's settlement reports the turn the watcher settles: the live retry of a
+// turn, not its failed attempt (even one with a later deadline), and after the retry settles still
+// the retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_settlement_hint_reports_the_live_retry_of_a_turn_not_its_failed_attempt() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let job = hex(0x320);
+    let now = now_unix();
+    let failed = hex(0xf320);
+    context
+        .store
+        .put_turn(&failed, &job, 2, "{}", 100, now as u64 + 7_200, now)
+        .expect("failed attempt");
+    context
+        .store
+        .set_turn_state(&failed, "no_response", None, now)
+        .expect("no_response");
+    let latest = || {
+        let turn = settlement::facts(context, &job, true, true)
+            .expect("facts")
+            .latest_turn
+            .expect("a turn");
+        (turn.turn, turn.state)
+    };
+    assert_eq!(latest(), (2, "no_response".to_owned()), "only the failed attempt");
+    let retry = seed_turn(context, &job, 2, "delivered");
+    assert_eq!(latest(), (2, "delivered".to_owned()), "the live retry");
+    context
+        .store
+        .set_turn_state(&retry, "collected", Some(&result_of(&job, 2)), now)
+        .expect("collected");
+    assert_eq!(latest(), (2, "collected".to_owned()), "the settled retry");
+    // A later failed turn still shows once nothing is left to settle.
+    let three = hex(0xf321);
+    context
+        .store
+        .put_turn(&three, &job, 3, "{}", 100, now as u64 + 3_600, now)
+        .expect("turn 3");
+    context
+        .store
+        .set_turn_state(&three, "refused", None, now)
+        .expect("refused");
+    assert_eq!(latest(), (3, "refused".to_owned()));
 }
 

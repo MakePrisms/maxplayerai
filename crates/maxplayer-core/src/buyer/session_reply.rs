@@ -7,7 +7,7 @@ use crate::session::{FollowUp, FollowUpStatus, ReplyPreflight, UncollectedTurn};
 use nostr_sdk::JsonUtil;
 
 /// A turn the seller may still answer or the buyer still owes a decision on.
-fn live(turn: &BuyerTurn) -> bool {
+pub(super) fn live(turn: &BuyerTurn) -> bool {
     !matches!(turn.state.as_str(), "refused" | "no_response")
 }
 

@@ -199,6 +199,11 @@ struct BuyerContext {
     /// ([`settlement::ThrottleRetries`]). In memory: a restart starts the count again, which is
     /// still bounded by the backoff and the per-minute budget.
     throttle_retries: std::sync::Mutex<settlement::ThrottleRetries>,
+    /// Unix time the delivery watcher last started or finished a settle pass (set at startup too).
+    /// `get_job` leaves a throttle to the watcher only while this is recent
+    /// ([`settlement::WATCHER_STALL_SECS`]): a watcher that wedged or died must not withhold a
+    /// delivery forever.
+    watcher_pass_unix: std::sync::atomic::AtomicI64,
 }
 
 fn now_unix() -> i64 {
@@ -301,6 +306,7 @@ async fn bootstrap(home: MaxplayerHome) -> Result<(HomeLock, Arc<BuyerContext>, 
         last_reconcile: Mutex::new(None),
         settle_failures: std::sync::Mutex::new(BTreeMap::new()),
         throttle_retries: std::sync::Mutex::new(settlement::ThrottleRetries::default()),
+        watcher_pass_unix: std::sync::atomic::AtomicI64::new(now_unix()),
     });
     Ok((lock, context, socket_path))
 }
@@ -3217,6 +3223,19 @@ async fn resolve_award_attempts(context: &BuyerContext) {
 /// `wake` narrows the sweep to the jobs a just-arrived result references (the fast path); `None`
 /// sweeps the whole set (boot, the backstop tick, and after a `Lagged` gap).
 async fn settle_awarded(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Event>) {
+    // The heartbeat `get_job` reads: stamped on both sides so a long pass is not mistaken for a
+    // stall, and a pass that never returns is.
+    let beat = || {
+        context
+            .watcher_pass_unix
+            .store(now_unix(), std::sync::atomic::Ordering::Relaxed)
+    };
+    beat();
+    settle_awarded_pass(context, wake).await;
+    beat();
+}
+
+async fn settle_awarded_pass(context: &Arc<BuyerContext>, wake: Option<&nostr_sdk::Event>) {
     let jobs = match context.store.awarded_unsettled_job_ids() {
         Ok(jobs) => jobs,
         Err(error) => {

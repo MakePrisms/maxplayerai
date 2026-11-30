@@ -395,12 +395,25 @@ pub(super) fn throttle_retry_due(
             )
 }
 
+/// How long the delivery watcher may go without starting or finishing a settle pass before
+/// `get_job` stops leaving a throttle to it. Generous: a sweep runs every 60 s, one pass can wait out
+/// several review timeouts, and the per-minute retry budget can defer a due try by minutes.
+pub(super) const WATCHER_STALL_SECS: i64 = 15 * 60;
+
 /// The result event whose throttled review the watcher will still retry on this job: turn 1 while its
 /// price is reserved, or (once turn 1 is settled) the turn the watcher settles next, while it is
 /// delivered and its price held, chosen exactly as the watcher's turn pass chooses it. `get_job`
 /// leaves that throttle to the watcher instead of re-requesting it. `None` when the watcher will not
-/// retry it (no reservation, a settled job, a different hold, every try used).
+/// retry it (no reservation, a settled job, a different hold, every try used), and also `None` while
+/// the watcher has not started or finished a settle pass for [`WATCHER_STALL_SECS`]: a watcher that
+/// wedged or died then no longer keeps `get_job` from re-running the review.
 pub(super) fn watcher_throttle_retry(context: &BuyerContext, job_id: &str) -> Option<String> {
+    let last_pass = context
+        .watcher_pass_unix
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if super::now_unix().saturating_sub(last_pass) > WATCHER_STALL_SECS {
+        return None;
+    }
     let pending = |status: crate::review::state::Status| {
         throttle_retry_at(context, &status).map(|_| status.subject.event)
     };
@@ -796,12 +809,20 @@ pub(super) fn facts(
         (None, None)
     };
     let latest_turn = if context.home.config.sessions.enabled() {
-        context
+        let turns = context
             .store
             .session_turns(job_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .max_by_key(|t| (t.turn, t.deadline_unix))
+            .map_err(|e| e.to_string())?;
+        // The turn the watcher settles next (as in `watcher_throttle_retry`), so a dead row of a
+        // retried turn is never reported over the live retry; once none is left, the latest turn,
+        // its live row first, so a settled or failed last turn still shows.
+        session_reply::next_unsettled_turn(&turns)
+            .or_else(|| {
+                turns
+                    .iter()
+                    .max_by_key(|t| (t.turn, session_reply::live(t), t.deadline_unix))
+            })
+            .cloned()
             .map(|t| {
                 let (review_hold, review_retry_at) = if t.state == "delivered" {
                     match turn_review_hold(context, job_id, &t.followup_id) {
