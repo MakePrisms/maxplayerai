@@ -3391,23 +3391,18 @@ async fn release_on_failure_feedback(context: &BuyerContext, event: &nostr_sdk::
     // money lock (a private job's text is a relay read), only for a feedback that names one of our
     // awarded jobs from its awarded seller, and saved with the release under the lock, so no reader
     // sees the job released without its reason.
-    let failure = match failure_feedback_job(&context.store, event) {
-        Ok(Some(job_id)) => Some(seller_failure::read(context, &job_id, event).await),
+    let read = match failure_feedback_job(&context.store, event) {
+        Ok(Some(job_id)) => {
+            let failure = seller_failure::read(context, &job_id, event).await;
+            Some((job_id, failure))
+        }
         _ => None,
     };
     let guard = context.money_lock.lock().await;
-    let released = release_reservation_on_failure_feedback(&context.store, event, now_unix());
-    if let (Ok(Some((job_id, _))), Some(failure)) = (&released, &failure) {
-        seller_failure::save(&context.store, job_id, job_id, failure);
-    }
+    let released = release_with_seller_failure(&context.store, event, read, now_unix());
     drop(guard);
     match released {
-        Ok(Some((job_id, amount))) => {
-            let failure = failure.unwrap_or_else(|| store::SellerFailure {
-                reason_code: seller_failure::reason_code(event),
-                reason: None,
-                feedback_id: event.id.to_hex(),
-            });
+        Ok(Some((job_id, amount, failure))) => {
             crate::opline!(
                 "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
                  ({}; freed {amount} sat; budget NOT spent)",
@@ -3508,6 +3503,34 @@ fn release_reservation_on_failure_feedback(
     Ok(match store.release(&job_id, now_unix)? {
         reservations::Released::Freed { amount } => Some((job_id, amount)),
         // Already spent (delivered) or already released (duplicate feedback): never re-release.
+        _ => None,
+    })
+}
+
+/// [`release_reservation_on_failure_feedback`], keeping the seller's failure: call under the money
+/// lock. The failure row is written BEFORE the release (readers of either do not take the lock, so
+/// one that sees the job released also sees why). `read`: the failure as read before the lock, for
+/// the job it was read for; when it is missing or for another job (the award landed while the
+/// feedback waited for the lock), the failure is what the event says without the relay (a public
+/// job's text; a private job's code only), never nothing.
+fn release_with_seller_failure(
+    store: &store::BuyerStore,
+    event: &nostr_sdk::Event,
+    read: Option<(String, store::SellerFailure)>,
+    now_unix: i64,
+) -> Result<Option<(String, u64, store::SellerFailure)>, store::StoreError> {
+    let Some(job_id) = failure_feedback_job(store, event)? else {
+        return Ok(None);
+    };
+    let failure = match read {
+        Some((read_for, failure)) if read_for == job_id => failure,
+        _ => seller_failure::read_local(event),
+    };
+    // `failure_feedback_job` saw the reservation `reserved`, and under the money lock nothing else
+    // moves it: the release below frees it.
+    seller_failure::save(store, &job_id, &job_id, &failure);
+    Ok(match store.release(&job_id, now_unix)? {
+        reservations::Released::Freed { amount } => Some((job_id, amount, failure)),
         _ => None,
     })
 }

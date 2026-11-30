@@ -63,10 +63,11 @@ async fn read_reason(
         return job_lifecycle::clean_seller_reason(&event.content);
     }
     // A private carrier with no text has no `content-id`: nothing to read, so no relay read.
-    let has_content = event
-        .tags
-        .iter()
-        .any(|t| t.as_slice().first().map(String::as_str) == Some("content-id"));
+    let has_content = event.tags.iter().any(|t| {
+        let p = t.as_slice();
+        p.first().map(String::as_str) == Some("content-id")
+            && p.get(1).is_some_and(|id| !id.is_empty())
+    });
     if !has_content {
         return None;
     }
@@ -98,6 +99,18 @@ pub(super) async fn read(
     SellerFailure {
         reason_code: reason_code(event),
         reason: read_reason(context, job_id, event).await,
+        feedback_id: event.id.to_hex(),
+    }
+}
+
+/// The failure as far as `event` says it without the relay: its code, and a public job's text (a
+/// private job's text needs the relay read [`read`] does). For a release whose read was missed.
+pub(super) fn read_local(event: &nostr_sdk::Event) -> SellerFailure {
+    SellerFailure {
+        reason_code: reason_code(event),
+        reason: (!private_carrier(event))
+            .then(|| job_lifecycle::clean_seller_reason(&event.content))
+            .flatten(),
         feedback_id: event.id.to_hex(),
     }
 }

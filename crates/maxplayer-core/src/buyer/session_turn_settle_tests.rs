@@ -1649,7 +1649,7 @@ async fn the_settlement_hint_reports_the_live_retry_of_a_turn_not_its_failed_att
 // reason (`answer is 5950 bytes, over the 4076-byte inline cap`), but the buyer kept only the
 // `status`/`reason_code` tags, so get_job, the swarm outcome and the log all said a bare
 // `refused`. The watcher now keeps the code and the seller's text on the turn and every reader
-// shows it. Red-on-revert: drop the `seller_failure::record` call from `on_turn_feedback` and the
+// shows it. Red-on-revert: drop the `seller_failure::save` call from `on_turn_feedback` and the
 // stored failure, `session.refusal` and the swarm reason are all gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
@@ -1817,6 +1817,100 @@ async fn a_turn_failure_keeps_only_a_safe_code_and_never_refuses_a_paid_turn() {
         .expect("the turn's failure is kept");
     assert_eq!(stored.reason_code, "unknown");
     assert_eq!(stored.reason.as_deref(), Some("too long"));
+}
+
+// #1472 review (advisor-2 r2) M1/M2: a turn-1 failure whose reason was not read before the money
+// lock (the award landed while the feedback waited for it) is still kept, from what the event says
+// without the relay, and it is written before the release. Red-on-revert: skip the save when the
+// pre-lock read is missing and the released job has no `seller_failure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, ReasonCode};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 1_000;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new("a job", "text/plain", amount, deadline, &seller_hex)
+        .accepting_delivery(["inline"])
+        .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job_id, amount, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+    let why = "no harness for this capability";
+    let event = daemon
+        .publish(
+            &seller,
+            &gateway::error_draft(
+                &job_id,
+                &buyer_hex,
+                &seller_hex,
+                ReasonCode::DeliveryFailed,
+                why,
+            ),
+        )
+        .await;
+
+    // Read for another job (or not at all) before the lock: the event's own text is kept.
+    let stale = store::SellerFailure {
+        reason_code: "x".into(),
+        reason: Some("not this job".into()),
+        feedback_id: "f".into(),
+    };
+    let released =
+        release_with_seller_failure(&context.store, &event, Some(("other".into(), stale)), now)
+            .expect("release")
+            .expect("freed");
+    assert_eq!((released.0.as_str(), released.1), (job_id.as_str(), amount));
+    assert_eq!(
+        reservation_state(context, &job_id),
+        Some(reservations::ReservationState::Released)
+    );
+    let stored = context
+        .store
+        .seller_failure(&job_id)
+        .unwrap()
+        .expect("kept with the release");
+    assert_eq!(
+        (stored.reason_code.as_str(), stored.reason.as_deref()),
+        ("delivery_failed", Some(why))
+    );
+    assert_eq!(stored.feedback_id, event.id.to_hex());
+    // A second copy changes nothing: the reservation is no longer reserved.
+    assert!(
+        release_with_seller_failure(&context.store, &event, None, now)
+            .unwrap()
+            .is_none()
+    );
 }
 
 // The instinct-swarm case of the same soak: an oversized TURN 1, the seller's failure feedback

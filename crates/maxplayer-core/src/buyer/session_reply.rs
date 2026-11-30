@@ -1179,6 +1179,7 @@ pub(super) async fn on_turn_feedback(context: &BuyerContext, event: &nostr_sdk::
         || !failure
         || !job_lifecycle::event_references_job(event, &turn.job_id)
         || !live(&turn)
+        || turn.state == "collected"
     {
         return true;
     }
