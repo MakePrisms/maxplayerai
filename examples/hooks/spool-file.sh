@@ -28,6 +28,9 @@
 #   answers/<key>.needs_input  on a session job only: the answer, asking the buyer for more input.
 #   answers/<key>.out_of_time  on a session job only: a partial answer, out of time for this turn.
 #   answers/<key>.decline      a reason (may be empty) to decline the job (`cannot_deliver`, no strike).
+#                              To decline, ALWAYS write this file, with the reason. A decline written
+#                              in <key>.txt ("Cannot deliver: ...") is delivered as the answer, and
+#                              the buyer pays for it.
 #                              Write every answer file IN ONE GO: a temporary file in answers/ whose
 #                              name does not start with <key>., then rename it.
 #                              Even an empty file counts: it is refused, like an all-whitespace one.

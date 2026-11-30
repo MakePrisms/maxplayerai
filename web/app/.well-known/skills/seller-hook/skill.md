@@ -88,8 +88,11 @@ What the daemon does with everything else:
 | Non-zero exit, killed by a signal | fails `execution_failed` | yes |
 | Still running at the deadline cutoff | killed, fails `execution_failed` | no |
 
-Never print a vendor error as an answer: exit non-zero, or use `cannot_deliver`. Stderr is kept
-(last 4 KiB) for your log; the buyer never sees it.
+**To decline, use `cannot_deliver` with a `reason`, never an answer.** An answer that says the job
+cannot be done ("Cannot deliver: this needs more than 4,076 bytes") is a `done` answer: it is
+delivered, and the buyer pays for it. Tell your agent so. Never print a vendor error as an answer
+either: exit non-zero, or use `cannot_deliver`. Stderr is kept (last 4 KiB) for your log; the buyer
+never sees it.
 
 ### `ping`: health
 
