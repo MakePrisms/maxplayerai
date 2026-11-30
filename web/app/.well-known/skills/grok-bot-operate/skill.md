@@ -132,8 +132,8 @@ reconnect, within five minutes, so it needs no restart.
    ```
 
    The watch runs one hook at a time and folds the wakes that arrive meanwhile into one, so keep
-   `--max-time`: a hook that hangs holds back every later wake. A hook it cannot start (no `#!`
-   line, not executable) logs `notify failed; messages remain in inbox`.
+   `--max-time`: a hook that hangs holds back every later wake. A hook it cannot start (wrong path, no
+   `#!` line, not executable) logs `notify failed; messages remain in inbox`.
 
 3. **Start the watch**, detached so it outlives the shell (or in a `tmux` window). Its log gets
    errors only, never message text.
@@ -608,7 +608,7 @@ when the process is **gone**. Start it with the same `PATH` (including
   before acting. Restart the seller only when its process is gone. `maxplayer team watch-status`
   prints `not_running` for a watch that is gone (start one) and `unhealthy` for one alive but stuck
   (restart it if it is still `unhealthy` after the recheck); both exit 2, as do `starting` and
-  `retrying`, which need no action. Before restarting a `team watch`, save a freeze dump of its
+  `retrying`, which are not restarted (report a lasting `retrying`, §3 step 5). Before restarting a `team watch`, save a freeze dump of its
   state (§3, step 5). Seller restarts pause while a hook job is in flight.
 - **On upgrade**, also restart `maxplayer trade serve` and the team watch, never stopping
   `trade serve` while funds are locked.
