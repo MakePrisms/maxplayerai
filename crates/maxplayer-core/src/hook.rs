@@ -168,8 +168,9 @@ pub struct History {
 impl History {
     /// Trim delivered turns (oldest first) so the serialized `history` array is at most
     /// [`HISTORY_MAX_BYTES`], a hard bound: the oldest turns after turn 1 go first, then the newest
-    /// earlier turn, then turn 1 (the original task) itself. Every dropped turn is counted in
-    /// `omitted`. Buyer prompts are not otherwise size-capped (a public one is bounded only by the
+    /// earlier turn, then turn 1 (the original task) itself. A turn 1 that alone is over the bound
+    /// can never be sent, so it goes first, and the later turns then go oldest first: the newest
+    /// turns are kept. Every dropped turn is counted in `omitted`. Buyer prompts are not otherwise size-capped (a public one is bounded only by the
     /// relay's frame), so without the hard bound two large prompts could carry a hook event past
     /// what an adapter reads (the shipped bash adapters read 2 MB).
     pub fn trimmed(turns: Vec<HistoryTurn>) -> Self {
@@ -182,10 +183,20 @@ impl History {
             sized.iter().map(|(bytes, _)| bytes + 1).sum::<usize>() + 1
         };
         let mut omitted = 0;
+        // Keep turn 1 (the task) to the last, unless it alone is over the bound.
+        let keep_task = match sized.first() {
+            Some((bytes, _)) if bytes + 2 > HISTORY_MAX_BYTES => {
+                sized.remove(0);
+                omitted += 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
         while !sized.is_empty() && array_bytes(&sized) > HISTORY_MAX_BYTES {
-            // Index 1 is the oldest turn after turn 1 while more than two remain, then the newest
-            // earlier turn; turn 1 (index 0) goes last.
-            sized.remove(if sized.len() > 1 { 1 } else { 0 });
+            // With the task kept, index 1 is the oldest turn after it while more than two remain,
+            // then the newest earlier turn; the task (index 0) goes last. Without it, oldest first.
+            sized.remove(if keep_task && sized.len() > 1 { 1 } else { 0 });
             omitted += 1;
         }
         Self {
@@ -1781,14 +1792,18 @@ mod tests {
         assert_eq!((kept(&newest_big), newest_big.omitted), (vec![1], 2));
         let both_big = History::trimmed(vec![history_turn(1, 40_000), history_turn(2, 10), history_turn(3, 40_000)]);
         assert_eq!((kept(&both_big), both_big.omitted), (vec![1], 2));
-        let task_big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10)]);
-        assert_eq!((kept(&task_big), task_big.omitted), (vec![], 2), "even turn 1 goes when it alone is over");
+        // A turn 1 that alone is over goes first, and the later turns then go oldest first.
+        let task_big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10), history_turn(3, 10)]);
+        assert_eq!((kept(&task_big), task_big.omitted), (vec![2, 3], 1), "a turn 1 over the bound alone");
+        let task_and_two_big =
+            History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 40_000), history_turn(3, 40_000)]);
+        assert_eq!((kept(&task_and_two_big), task_and_two_big.omitted), (vec![3], 2));
         // A prompt of control characters escapes to 6 bytes each; the bound counts the escaped size.
         let mut escaped = history_turn(1, 0);
         escaped.prompt = "\u{1}".repeat(12_000);
         let escaped = History::trimmed(vec![escaped]);
         assert_eq!((escaped.turns.len(), escaped.omitted), (0, 1), "72 KB once escaped");
-        for history in [&newest_big, &both_big, &task_big] {
+        for history in [&newest_big, &both_big, &task_big, &task_and_two_big] {
             assert!(history_bytes(history) <= HISTORY_MAX_BYTES);
         }
     }

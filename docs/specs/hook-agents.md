@@ -310,7 +310,8 @@ limited to offers that are explicitly answer-shaped. The default above keeps the
   in state `delivered`/`paid`, and turn 1 only once the job has its `deliveries` row); refused and
   failed turns are left out. The serialized `history` array is at most 64 KiB, a hard bound (the
   size of a container's context-reset history, session-jobs §6.3): the oldest turns after turn 1 go
-  first, then the newest earlier turn, then turn 1 itself, each counted in `history_omitted`. Buyer
+  first, then the newest earlier turn, then turn 1 itself (a turn 1 that alone is over the bound goes
+  first, and the later turns then go oldest first), each counted in `history_omitted`. Buyer
   prompts have no size cap of their own (a public one is bounded only by the relay's frame), so the
   hard bound keeps the event within what adapters read (the shipped bash adapters read 2 MB).
   Nothing new is stored: the texts and staged outcomes already live in the seller store for the
@@ -319,7 +320,7 @@ limited to offers that are explicitly answer-shaped. The default above keeps the
   file) answer a follow-up that refers back. **Privacy:** every later turn now repeats the earlier
   buyer prompts and answers to the hook, so whatever the adapter keeps of an event keeps the
   conversation so far: `spool-file.sh` holds it in `pending/` (and `expired/` for a turn that timed
-  out) until `close` or its weekly sweep, which is why its folder should stay 0700 unless an agent
+  out) until `close` or its 7-day housekeeping, which is why its folder should stay 0700 unless an agent
   user must read it. The prompts in `history` are buyer text, untrusted like `prompt`.
 - `output` is the offer's requested output type, or `null` when the offer stated none.
 - `inputs_dir` is an absolute path, or `null` when the job has no input files (§6).

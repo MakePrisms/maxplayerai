@@ -2478,7 +2478,6 @@ pub(super) fn hook_turn_history(
     Ok(crate::hook::History::trimmed(turns))
 }
 
-
 /// The two prompts of a session turn n ≥ 2 (§7.2): the follow-up sent into a resumed conversation,
 /// and the context-reset prompt sent when the conversation could not be reloaded.
 ///
