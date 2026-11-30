@@ -1044,3 +1044,136 @@ fn a_watch_that_cannot_reach_its_relay_is_retrying_not_healthy() {
 }
 // END watch health tests
 
+
+
+// ---- members -----------------------------------------------------------------------------
+
+fn signed(keys: &Keys, kind: u16, tags: Vec<Vec<&str>>, at: u64) -> Event {
+    let tags: Vec<Tag> = tags.into_iter().map(|t| Tag::parse(t).unwrap()).collect();
+    EventBuilder::new(Kind::Custom(kind), "")
+        .tags(tags)
+        .allow_self_tagging()
+        .custom_created_at(Timestamp::from(at))
+        .sign_with_keys(keys)
+        .unwrap()
+}
+
+/// Only the relay's own list counts, and only its newest one for this channel: a list another
+/// key signed (any member could publish one) and a list of another channel are ignored. Each key
+/// is listed once; a role that is missing or not plain lowercase reads as "member".
+#[test]
+fn the_member_list_is_the_newest_one_the_relay_signed_for_this_channel() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let (a, b, c, evil) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32), "ee".repeat(32));
+    let relay_hex = relay.public_key().to_hex();
+    let old = signed(&relay, 39002, vec![vec!["d", CH], vec!["p", &a, "", "owner"]], 100);
+    let new = signed(
+        &relay,
+        39002,
+        vec![
+            vec!["d", CH],
+            vec!["p", &a, "", "owner"],
+            vec!["p", &b, "", "admin"],
+            vec!["p", &b, "", "owner"],
+            vec!["p", "not-a-key", "", "owner"],
+            vec!["p", &c, "", "Owner\u{202e}"],
+        ],
+        200,
+    );
+    let forged = signed(&forger, 39002, vec![vec!["d", CH], vec!["p", &evil, "", "owner"]], 300);
+    let other = signed(&relay, 39002, vec![vec!["d", OTHER], vec!["p", &evil, "", "owner"]], 400);
+    let events = vec![old, new, forged, other];
+    assert_eq!(
+        member_list(&events, &relay_hex, CH).unwrap(),
+        vec![(a.clone(), "owner".to_owned()), (b, "admin".to_owned()), (c, "member".to_owned())]
+    );
+    assert!(member_list(&events, &relay_hex, "2b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f").is_none());
+    assert!(member_list(&events[2..3], &relay_hex, CH).is_none(), "a forged list alone is no list");
+}
+
+/// A member's join time is its first add after its latest removal: a repeated add does not move
+/// it, a re-add after a removal does, and a key removed for good has none. The creator's 9007
+/// dates the creator; events of another channel are ignored.
+#[test]
+fn join_times_are_the_first_add_after_the_latest_removal() {
+    let (owner, x) = (Keys::generate(), Keys::generate());
+    let (b, c, d) = ("bb".repeat(32), "cc".repeat(32), "dd".repeat(32));
+    let events = vec![
+        signed(&owner, 9007, vec![vec!["h", CH], vec!["name", "crew"]], 100),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &b]], 200),
+        signed(&x, 9000, vec![vec!["h", CH], vec!["p", &b]], 250),
+        signed(&owner, 9001, vec![vec!["h", CH], vec!["p", &b]], 300),
+        signed(&x, 9000, vec![vec!["h", CH], vec!["p", &b]], 400),
+        signed(&x, 9000, vec![vec!["h", CH], vec!["p", &b]], 450),
+        signed(&owner, 9000, vec![vec!["h", OTHER], vec!["p", &c]], 500),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &d]], 600),
+        signed(&owner, 9001, vec![vec!["h", CH], vec!["p", &d]], 700),
+    ];
+    let times = join_times(&events, CH);
+    assert_eq!(times.get(&owner.public_key().to_hex()), Some(&100));
+    assert_eq!(times.get(&b), Some(&400));
+    assert_eq!(times.get(&c), None, "another channel's add");
+    assert_eq!(times.get(&d), None, "removed for good");
+}
+
+/// End to end on a local relay: the list the relay key signed, earliest add first, with each
+/// member's add time, this home's key marked "you" and the invite key marked as such. A newer list
+/// signed by another key changes nothing; a member with no add read is listed last.
+#[tokio::test]
+async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    let (relay_key, friend, forger) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (me, friend_hex) = (h.me(), friend.public_key().to_hex());
+    let invite = h.invite_key.clone();
+    let late = "ab".repeat(32);
+    let now = Timestamp::now().as_secs();
+    for event in [
+        signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &late, "", "member"], vec!["p", &me, "", "owner"], vec!["p", &friend_hex, "", "member"], vec!["p", &invite, "", "member"]], now),
+        signed(&forger, 39002, vec![vec!["d", CH], vec!["p", &forger.public_key().to_hex(), "", "owner"]], now + 5),
+        signed(&h.keys, 9007, vec![vec!["h", CH], vec!["name", "crew"]], now - 300),
+        signed(&h.keys, 9000, vec![vec!["h", CH], vec!["p", &invite]], now - 200),
+        signed(&Keys::parse(&"01".repeat(32)).unwrap(), 9000, vec![vec!["h", CH], vec!["p", &friend_hex]], now - 100),
+    ] {
+        client.send_event(&event).await.unwrap();
+    }
+    let members = h.members_signed_by(CH, &relay_key.public_key().to_hex()).await.unwrap();
+    let rows: Vec<(&str, &str, Option<u64>, bool, bool)> =
+        members.iter().map(|m| (m.pubkey.as_str(), m.role.as_str(), m.joined_at, m.you, m.invite_key)).collect();
+    assert_eq!(
+        rows,
+        vec![
+            (me.as_str(), "owner", Some(now - 300), true, false),
+            (invite.as_str(), "member", Some(now - 200), false, true),
+            (friend_hex.as_str(), "member", Some(now - 100), false, false),
+            (late.as_str(), "member", None, false, false),
+        ]
+    );
+    let team = h.load().unwrap().resolve("crew").unwrap().clone();
+    let json = h.members_json(&team, &members).unwrap();
+    assert_eq!(json["team"], CH);
+    assert_eq!(json["label"], "crew");
+    assert_eq!(json["members"][2]["npub"], friend.public_key().to_bech32().unwrap());
+    assert_eq!(json["members"][2]["joined_at"], now - 100);
+    assert_eq!(json["members"][3]["joined_at"], serde_json::Value::Null);
+    // A relay that has no list for the channel (e.g. after a removal) is an error, not an empty team.
+    let err = h.members_signed_by(OTHER, &relay_key.public_key().to_hex()).await.unwrap_err();
+    assert!(err.to_string().contains("no member list"), "{err}");
+}
+
+#[tokio::test]
+async fn members_refuses_an_open_channel_and_an_unknown_team_before_the_relay() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), "ws://127.0.0.1:9");
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(CH.into(), Team { name: "feed".into(), channel: CH.into(), creator: h.me(), open: true });
+        h.save(&s).unwrap();
+    }
+    let open = h.members("feed").await.unwrap_err().to_string();
+    assert!(open.contains("open channel has no member list"), "{open}");
+    assert!(h.members("nope").await.is_err());
+}
+

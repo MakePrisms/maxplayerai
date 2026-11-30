@@ -516,6 +516,102 @@ impl Notifier {
     }
 }
 
+/// The relay's member list of a channel (NIP-29 kind 39002), signed by the relay itself.
+pub const MEMBER_LIST_KIND: u16 = 39002;
+/// Most add/remove events (kinds 9000, 9001, 9007) read to date the members' joins.
+pub const MEMBER_EVENTS_LIMIT: usize = 2000;
+
+/// One member of a team (`members`, `team_members`), as the relay lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Member {
+    /// Hex public key.
+    pub pubkey: String,
+    /// The relay's role for the key: `owner`, `admin` or `member` (another role the relay
+    /// may name is shown as given when it is plain lowercase).
+    pub role: String,
+    /// When the add that let this key in was signed (kind 9000, or the creator's 9007), Unix
+    /// seconds; `None` when the relay returned no such event.
+    pub joined_at: Option<u64>,
+    /// This home's key.
+    pub you: bool,
+    /// The service's invite key ([`INVITE_PUBKEY`]): in the team while join links are live; not
+    /// a person.
+    pub invite_key: bool,
+}
+
+/// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
+fn plain_role(role: &str) -> bool {
+    !role.is_empty() && role.len() <= 16 && role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// The newest member list of `channel` signed by `relay_pubkey` (hex): `(pubkey, role)` in the
+/// relay's order (join order), one row per key. `None` when there is none. A `p` tag is
+/// `["p", <hex>, <relay url>, <role>]`; a role that is missing or not plain reads as `member`.
+pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Vec<(String, String)>> {
+    let newest = events
+        .iter()
+        .filter(|e| {
+            e.kind.as_u16() == MEMBER_LIST_KIND && e.pubkey.to_hex() == relay_pubkey && e.tags.identifier() == Some(channel)
+        })
+        .max_by_key(|e| e.created_at)?;
+    let mut seen = BTreeSet::new();
+    Some(
+        newest
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                let key = s.get(1).filter(|k| s[0] == "p" && is_hex(k, 32))?;
+                if !seen.insert(key.clone()) {
+                    return None;
+                }
+                let role = s.get(3).filter(|r| plain_role(r)).cloned().unwrap_or_else(|| "member".into());
+                Some((key.clone(), role))
+            })
+            .collect(),
+    )
+}
+
+/// When each key's current membership began: the earliest add naming it (kind 9000 `p`, or the
+/// creator's 9007) that is not older than its latest removal (kind 9001 `p`). Only events whose
+/// `h` tag is `channel` count; the relay accepted each of them.
+pub fn join_times(events: &[Event], channel: &str) -> BTreeMap<String, u64> {
+    let named = |e: &Event| -> Vec<String> {
+        e.tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                s.get(1).filter(|k| s[0] == "p" && is_hex(k, 32)).cloned()
+            })
+            .collect()
+    };
+    let mut adds = vec![];
+    let mut removed: BTreeMap<String, u64> = BTreeMap::new();
+    for e in events.iter().filter(|e| tag_value(e, "h").as_deref() == Some(channel)) {
+        let at = e.created_at.as_secs();
+        match e.kind.as_u16() {
+            9000 => adds.extend(named(e).into_iter().map(|k| (k, at))),
+            9007 => adds.push((e.pubkey.to_hex(), at)),
+            9001 => {
+                for k in named(e) {
+                    let r = removed.entry(k).or_insert(at);
+                    *r = (*r).max(at);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for (key, at) in adds {
+        if removed.get(&key).is_some_and(|r| at < *r) {
+            continue;
+        }
+        let first = out.entry(key).or_insert(at);
+        *first = (*first).min(at);
+    }
+    out
+}
+
 pub struct Home {
     pub root: PathBuf,
     pub keys: Keys,
@@ -598,6 +694,19 @@ impl Home {
             v["repo"] = self.repo_url(team)?.into();
         }
         Ok(v)
+    }
+    /// `members --json` (and `team_members`): `{team, label, members: [{pubkey, npub, role,
+    /// joined_at, you, invite_key}]}`. Keys, roles and times only; no names from the relay.
+    pub fn members_json(&self, team: &Team, members: &[Member]) -> Result<serde_json::Value> {
+        let rows = members
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m)?;
+                v["npub"] = PublicKey::from_hex(&m.pubkey)?.to_bech32()?.into();
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(serde_json::json!({"team": team.channel, "label": team.name, "members": rows}))
     }
     /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key
     /// and the text of a message that passed review; never channel names, about text or tags.
@@ -1066,6 +1175,64 @@ impl Home {
         }
         client.shutdown().await;
         Ok(out)
+    }
+    /// `members <team>`: who is in a joined private team now, from the relay's own member list
+    /// (kind 39002, signed by the key the relay names as `self` in its NIP-11 document), with each key's
+    /// role and when it was added. Returns the team and its members, earliest add first (a key
+    /// with no known add time last, in the relay's order).
+    pub async fn members(&self, team: &str) -> Result<(Team, Vec<Member>)> {
+        let t = self.load()?.resolve(team)?.clone();
+        if t.open {
+            return Err("an open channel has no member list".into());
+        }
+        let relay_key = maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait())
+            .await
+            .map_err(|e| format!("could not read the relay's key: {e}"))?;
+        let members = self.members_signed_by(&t.channel, &relay_key).await?;
+        Ok((t, members))
+    }
+    /// [`Home::members`] once the relay's key is known.
+    pub async fn members_signed_by(&self, channel: &str, relay_key: &str) -> Result<Vec<Member>> {
+        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+        let client = self.connected().await?;
+        let lists = client
+            .fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait())
+            .await;
+        let changes = match lists {
+            Ok(_) => Some(
+                client
+                    .fetch_events(
+                        Filter::new()
+                            .kinds([9000, 9001, 9007].map(Kind::Custom))
+                            .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel)
+                            .limit(MEMBER_EVENTS_LIMIT),
+                        self.read_wait(),
+                    )
+                    .await,
+            ),
+            Err(_) => None,
+        };
+        client.shutdown().await;
+        let lists: Vec<Event> = lists?.into_iter().collect();
+        let changes: Vec<Event> = changes.ok_or("could not read the team's adds")??.into_iter().collect();
+        let list = member_list(&lists, relay_key, channel)
+            .ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
+        let joined = join_times(&changes, channel);
+        let me = self.me();
+        let mut members: Vec<Member> = list
+            .into_iter()
+            .map(|(pubkey, role)| Member {
+                joined_at: joined.get(&pubkey).copied(),
+                you: pubkey == me,
+                invite_key: pubkey == self.invite_key,
+                pubkey,
+                role,
+            })
+            .collect();
+        // The relay orders by its own join record, which a re-add does not move; sorted by the add
+        // time shown, the list reads in order. Stable, so equal times keep the relay's order.
+        members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
+        Ok(members)
     }
     /// Join a private team channel. Refuses an open channel, one without the team marker, and a
     /// followed channel. Names are local labels.
