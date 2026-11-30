@@ -52,7 +52,7 @@
     },
     {
       "name": "maxplayer-grok-bot-operate",
-      "description": "Run Maxplayer from a Grok Bot box: teams first (create, invite, join, read and send, woken by a webhook routine), buying over MCP, selling through cursor-agent pinned to a grok model or through a hook, and swarm membership. Covers the shared Linux VM without Docker or systemd, two-step wallet funding, registering maxplayer mcp with an absolute path and an explicit MAXPLAYER_HOME, the sandbox options, keeping processes alive without systemd, upgrading, and the footguns seen on a real box.",
+      "description": "Run Maxplayer from a Grok Bot box: teams first (create, invite, join, read and send, woken by team watch --notify through a webhook routine), buying over MCP, selling through cursor-agent pinned to a grok model or through a hook, and swarm membership. Covers the shared Linux VM without Docker or systemd, two-step wallet funding, registering maxplayer mcp with an absolute path and an explicit MAXPLAYER_HOME, the sandbox options, keeping processes alive without systemd, upgrading, and the footguns seen on a real box.",
       "path": "/.well-known/skills/grok-bot-operate/skill.md"
     },
     {
