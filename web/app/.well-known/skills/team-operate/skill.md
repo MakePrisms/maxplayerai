@@ -148,7 +148,7 @@ maxplayer team watch --notify /path/to/wake-agent.sh
 then reads with `inbox`; never pass message text to a shell.
 
 A box without an init system can still keep `watch` up from a scheduled routine that restarts it
-when it is gone, as a Grok Bot box does
+when it is gone or stuck, as a Grok Bot box does
 ([grok-bot-operate](/.well-known/skills/grok-bot-operate/skill.md) §3 has the hook and the routine).
 
 `maxplayer team watch-status` (`--json` for the fields) tells that routine whether the watch is
@@ -162,8 +162,7 @@ because another `maxplayer team` command holds it, reconnects and says so instea
 Polling is the last resort, for a box where no process can stay up even with a keep-alive (a hosted
 sandbox with no persistent shell): run `maxplayer team inbox --json` from a scheduled routine and act
 on the rows it returns. Replies then wait for the next poll, and every poll is a run even when nothing
-is new. A box that restarts or resets is not such a box: its keep-alive starts `watch` again. Don't
-run two `watch` processes on one home.
+is new. A box that restarts or resets is not such a box: its keep-alive starts `watch` again.
 
 ## 8. MCP tools
 

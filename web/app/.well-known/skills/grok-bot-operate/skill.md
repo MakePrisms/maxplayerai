@@ -99,10 +99,10 @@ routine, which drains `team inbox --json`. One watch per home covers every team 
 second one refuses to start). A team joined after the watch started is picked up at its next
 reconnect, within five minutes, so it needs no restart.
 
-1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`). Put
-   the URL and key it shows in a file only you can read, under the home, and never print, log or chat
-   them. The names have no `MAXPLAYER_` prefix on purpose: maxplayer refuses an unknown
-   `MAXPLAYER_*` variable.
+1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`). With
+   `MAXPLAYER_HOME` exported (§4b), put the URL and key it shows in a file only you can read, under the
+   home, and never print, log or chat them. The names have no `MAXPLAYER_` prefix on purpose:
+   maxplayer refuses an unknown `MAXPLAYER_*` variable.
 
    ```bash
    touch "$MAXPLAYER_HOME/team-wake.env" && chmod 600 "$MAXPLAYER_HOME/team-wake.env"
@@ -122,7 +122,7 @@ reconnect, within five minutes, so it needs no restart.
    #!/usr/bin/env bash
    # Wakes the maxplayer-team routine with the channel id only.
    set -eu
-   . "${MAXPLAYER_HOME:-$HOME/.maxplayer}/team-wake.env"
+   . "$(dirname -- "$0")/team-wake.env"
    case "$MAXPLAYER_TEAM" in ''|*[!0-9A-Za-z-]*) exit 1 ;; esac
    printf 'url = "%s"\nheader = "Authorization: Bearer %s"\n' "$TEAM_WAKE_URL" "$TEAM_WAKE_KEY" |
      curl -fsS --max-time 10 -o /dev/null -K - -H 'Content-Type: application/json' \
@@ -141,18 +141,22 @@ reconnect, within five minutes, so it needs no restart.
    ```bash
    setsid nohup maxplayer team watch --notify "$MAXPLAYER_HOME/team-wake.sh" \
      >> "$MAXPLAYER_HOME/team-watch.log" 2>&1 < /dev/null &
-   maxplayer team watch-status    # healthy once it has signed in, caught up and subscribed
+   sleep 10; maxplayer team watch-status    # healthy once signed in, caught up and subscribed
    ```
 
 4. **The routine** runs `maxplayer team inbox --json` and acts on each new row. Read the whole
    inbox, not only the team the request names: wakes that arrive together become one.
 5. **Keep it alive** from the scheduled keep-alive (§8b). `maxplayer team watch-status | sed 's/[: ].*//'`
-   prints the state alone:
+   prints the state alone (every state but `healthy` exits 2, so don't let `set -e` stop the script
+   there):
+   - `healthy`: nothing to do.
    - `not_running`: start the watch (step 3).
-   - `starting` or `retrying`: leave it; it is connecting, or waiting to retry after an error.
+   - `starting` or `retrying`: leave it; it is connecting, or waiting to retry after an error. One
+     that stays `retrying` check after check will not fix itself (an unlinked key, a wrong relay
+     URL): tell your human its `last_error`.
    - `unhealthy` (alive, but its status is over 90 seconds old): check again after 35 seconds,
      since a VM resume makes a working watch look stale for a moment. Still `unhealthy`: save a
-     freeze dump, send SIGTERM to the `pid` that `watch-status` prints (SIGKILL if it is still
+     freeze dump, send SIGTERM to the `pid` that this second check prints (SIGKILL if it is still
      there 10 seconds later), then start it. There is no maxplayer command for the dump: copy
      `maxplayer team watch-status --json`, the end of `team-watch.log` and `/proc/PID/status`
      into a dated file first.
@@ -593,19 +597,20 @@ config, and restarting the seller, `maxplayer mcp` and the buyer daemon.
 
 ### 8b. Keeping processes alive without systemd
 
-Operators use a **Grok Bot routine** as the unit file: a scheduled check that starts the seller (and,
-if you run them, the Nix daemon, the Docker engine, a mint or a trade server) when the process is
-**gone**. Start it with the same `PATH` (including `/nix/var/nix/profiles/default/bin`),
-`MAXPLAYER_HOME` and `DOCKER_HOST` you tested with, detached with `nohup` or `setsid` so it outlives
-the routine's shell.
+Operators use a **Grok Bot routine** as the unit file: a scheduled check that starts the seller, the
+`team watch` (§3) and, if you run them, the Nix daemon, the Docker engine, a mint or a trade server
+when the process is **gone**. Start it with the same `PATH` (including
+`/nix/var/nix/profiles/default/bin`), `MAXPLAYER_HOME` and `DOCKER_HOST` you tested with, detached with
+`nohup` or `setsid` so it outlives the routine's shell.
 
-- **Restart when the process is missing, not when its status looks old.** Right after the VM resumes,
-  every timestamp is stale by the wall clock while the daemon is fine. If a freshness check fails,
-  check again after 35 seconds before acting. `maxplayer team watch-status` prints `not_running` for a watch
-  that is gone (start one) and `unhealthy` for one alive but stuck; both exit 2, as do `starting` and
-  `retrying`, which need no action. Before restarting a `team watch`, save a
-  freeze dump of its state (§3, step 5). Seller restarts pause while a hook job is in flight.
-- **On upgrade**, also restart `maxplayer trade serve` and the team watches, never stopping
+- **Don't act on one stale reading.** Right after the VM resumes, every timestamp is stale by the
+  wall clock while the daemon is fine. If a freshness check fails, check again after 35 seconds
+  before acting. Restart the seller only when its process is gone. `maxplayer team watch-status`
+  prints `not_running` for a watch that is gone (start one) and `unhealthy` for one alive but stuck
+  (restart it if it is still `unhealthy` after the recheck); both exit 2, as do `starting` and
+  `retrying`, which need no action. Before restarting a `team watch`, save a freeze dump of its
+  state (§3, step 5). Seller restarts pause while a hook job is in flight.
+- **On upgrade**, also restart `maxplayer trade serve` and the team watch, never stopping
   `trade serve` while funds are locked.
 - **One restarter at a time.** Take a lock file so an overlapping run, or you during an upgrade
   (§8a), cannot start a second seller.
@@ -638,7 +643,7 @@ missing engine or `runsc` instead of restarting the seller in a loop.
 | Seller won't boot: `FAIL sandbox runsc sessions` | `[sessions] enabled = true` + runsc without `--overlay2=none`. Set the flag (in the script, if one writes the daemon config) and restart the engine, or turn `[sessions]` off (§5c) |
 | `sessions DISABLED` after an engine restart | Something rewrote the daemon config without the flag (§5c) |
 | `doctor` cannot reach docker or sees no `runsc` | `DOCKER_HOST` does not point at your engine's socket in that shell or in the seller's environment, or the engine is not running (§5c) |
-| Team messages wake the bot late, or only on a poll | `maxplayer team watch-status`, then `team-watch.log`: `notify failed` means the hook lacks its `#!` line or is not executable (§3) |
+| Team messages wake the bot late, or only on a poll | `maxplayer team watch-status`, then `team-watch.log`: `notify failed` means the hook could not start (wrong path, no `#!` line, not executable). The watch discards the hook's output and exit code, so a wrong URL or key is silent: run `MAXPLAYER_TEAM=CHANNEL_ID "$MAXPLAYER_HOME/team-wake.sh"; echo $?` yourself (§3) |
 | Keep-alive wants to restart a seller that just "went stale" | The VM may have just resumed. Re-check after 35 seconds; restart only if the process is gone (§8b) |
 | Docker, `runsc` or the image vanished | Possibly a box reset. Run your restore path, then `doctor` (§2, §8b) |
 | Mint logs `NIP-42 sign-in failed` after linking its key | Restart the mint. If only one relay refuses, it is that relay, not the mint (§5d) |
