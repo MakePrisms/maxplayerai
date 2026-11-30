@@ -68,10 +68,10 @@ pub(crate) enum Progress {
 /// How a task that would have ridden a session, but found it ended, says it went out as a new job.
 const NEW_JOB_NOTE: &str = "new job: ";
 
-/// A refused session turn is sent again in the same session at most this many times in all: once
-/// that many tasks failed at the same turn of the same session, the session is ended and the next
-/// task goes out as a new job (a seller whose parked session keeps failing must not fail the rest
-/// of the queue).
+/// A session turn is attempted at most this many times in all in the same session (the first send
+/// and its retries): once that many tasks failed at the same turn of the same session, the session
+/// is ended and the next task goes out as a new job (a seller whose parked session keeps failing
+/// must not fail the rest of the queue).
 const SESSION_TURN_MAX_FAILURES: u32 = 2;
 
 /// `outcome` with the task's new-job note (`swarm_tasks.new_job_note`, written by the engine when
@@ -542,7 +542,8 @@ impl Engine {
             x.id != t.id
                 && x.state == "posted"
                 && x.session_job_id.as_deref() == Some(job_id.as_str())
-                && x.turn > t.turn
+                // `>=`: a refused turn is retried under the same number by another task.
+                && x.turn >= t.turn
         });
         if later_running {
             return Ok(());
@@ -704,7 +705,7 @@ impl Engine {
                     .store
                     .swarm_session(&t.job, seller)
                     .map_err(es)?
-                    .is_some_and(|s| s.state != "dead");
+                    .is_some_and(|s| matches!(s.state.as_str(), "open" | "context_reset"));
                 if view.session && self.sessions && !live {
                     self.store
                         .put_swarm_session(&t.job, seller, job_id, 1, "open", now)
@@ -1186,23 +1187,16 @@ impl Engine {
         let deadline = now + secs;
         // Private swarms use session turns too: `reply` encrypts a private job's follow-up like its
         // offer (session-jobs §2.1), proven live on free and paid private jobs (§7.6 last bullet).
-        let session = if self.sessions && rides_session(task, secs) {
-            self.store
-                .swarm_session(&job.d, seller)
-                .map_err(es)?
-                .filter(|s| matches!(s.state.as_str(), "open" | "context_reset"))
+        // A task that would have ridden this seller's session, which has ended (`ended`): it goes
+        // out as a new job (turn 1, a fresh agent conversation), and its outcome says so.
+        let (session, ended) = if self.sessions && rides_session(task, secs) {
+            match self.store.swarm_session(&job.d, seller).map_err(es)? {
+                Some(s) if matches!(s.state.as_str(), "open" | "context_reset") => (Some(s), None),
+                Some(s) if matches!(s.state.as_str(), "dead" | "closed") => (None, Some(s)),
+                _ => (None, None),
+            }
         } else {
-            None
-        };
-        // A task that would have ridden this seller's session, which has ended: it goes out as a
-        // new job (turn 1, a fresh agent conversation), and its outcome says so.
-        let ended = if session.is_none() && self.sessions && rides_session(task, secs) {
-            self.store
-                .swarm_session(&job.d, seller)
-                .map_err(es)?
-                .filter(|s| matches!(s.state.as_str(), "dead" | "closed"))
-        } else {
-            None
+            (None, None)
         };
         if let Some(s) = session {
             let next = s.last_turn + 1;

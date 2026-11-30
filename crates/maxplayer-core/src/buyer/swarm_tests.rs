@@ -664,6 +664,13 @@ async fn a_failed_turn_does_not_kill_another_or_a_newer_session() {
     e.session_dead(&earlier, T0 + 200).unwrap();
     assert_eq!(state(), "open", "a later turn is running");
     set_last(1);
+    // #1475 review r1 L7: a retry of turn 2 (another task, same turn number) is running.
+    let retried = TaskRow {
+        id: tb.id + 1002,
+        ..tb.clone()
+    };
+    e.session_dead(&retried, T0 + 200).unwrap();
+    assert_eq!(state(), "open", "a retry of the same turn is running");
     // Turn 2 itself failing does kill it.
     e.session_dead(&tb, T0 + 200).unwrap();
     assert_eq!(state(), "dead");
@@ -947,6 +954,30 @@ async fn private_swarm_hides_tasks_and_tally_matches_the_store() {
 }
 
 /// Seller 0 of `math-1` collected task A at T0+120 with a session-capable claim.
+/// #1475 review r1 L6: a `closed` session row has ended, as `send` reads it: the session of a new
+/// job that settles replaces it.
+#[tokio::test]
+async fn a_settled_new_job_replaces_a_closed_session() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (a, job_a) = session_open(&fx, &e).await;
+    e.store
+        .put_swarm_session("math-1", &fx.seller(0), &"cd".repeat(32), 3, "closed", T0 + 100)
+        .unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, a).state, "collected");
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.job_id.as_str(), s.last_turn, s.state.as_str()),
+        (job_a.as_str(), 1, "open")
+    );
+}
+
 async fn session_open(fx: &Fx, e: &Engine) -> (i64, String) {
     let a = fx.queue(e, "math-1", "a", false);
     e.tick(&fx.stub).await.unwrap();

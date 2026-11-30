@@ -2207,4 +2207,13 @@ async fn a_refused_turn_keeps_its_session_only_while_the_session_row_is_open() {
     let (job_e, fid_e) = refused('e', 'f');
     context.store.close_session(&job_e, now).unwrap();
     assert!(!open(&job_e, &fid_e).await, "closed: ended");
+
+    // A turn with no response ends the session even while its row is open.
+    let (job_g, fid_g) = refused('1', '2');
+    context
+        .store
+        .set_turn_state(&fid_g, "no_response", None, now)
+        .unwrap();
+    context.store.open_session(&job_g, 100, now).unwrap();
+    assert!(!open(&job_g, &fid_g).await, "no_response: ended");
 }

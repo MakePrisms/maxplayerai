@@ -1967,11 +1967,23 @@ mod tests {
             conn.execute_batch(&swarm::SCHEMA.replace("new_job_note      TEXT,", ""))
                 .unwrap();
             assert!(!BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
+            conn.execute_batch(
+                "INSERT INTO swarm_tasks (swarm_job_d, text, duration_secs, max_sats, state,
+                     outcome, created_by, created_at_unix, updated_at_unix)
+                 VALUES ('job', 'a task', 900, 100, 'queued', 'kept', 'agent', 1, 1);",
+            )
+            .unwrap();
         }
         let store = BuyerStore::open(&path).unwrap();
         assert_eq!(store.health().unwrap().schema_version, SCHEMA_VERSION);
         let conn = rusqlite::Connection::open(&path).unwrap();
         assert!(BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
+        // The task it already had reads back whole, with no note.
+        let task = store.swarm_tasks("job").unwrap().pop().expect("the v11 task");
+        assert_eq!(
+            (task.text.as_str(), task.outcome.as_deref(), task.new_job_note),
+            ("a task", Some("kept"), None)
+        );
         // Opening again is a no-op.
         drop(store);
         BuyerStore::open(&path).unwrap();
