@@ -1,8 +1,38 @@
-## Unreleased
+## v0.8.3-rc1
+
+Release candidate for 0.8.3, the first after stable v0.8.2, built from main after #1481. Buyers: the
+delivery watcher retries a reviewer throttle on its own, a seller's reason for a refused or failed
+turn is kept and shown, and swarm jobs keep a session after a refused turn, skip offline seats and
+say why a pinned task waits. Sellers: Nix is optional, a hook's session turns carry the earlier
+turns as `history`, and a hook's `cannot_deliver` reason reaches the buyer. Teams: `maxplayer team
+members` lists who is in a team. After publication, install with `npm install -g maxplayer@0.8.3-rc1`
+(or `install.sh --version 0.8.3-rc1`). Publish as a GitHub prerelease on npm `rc`; leave stable
+`latest` (0.8.2) unchanged.
+
+**Relay, reviewer and registration service: nothing to deploy for this RC.** Nothing in
+`crates/buzz`, the registration service, the relay write policy, the reviewer or the `nix` relay
+modules changed since v0.8.2. The throttle retry (#1470) runs in the buyer and only re-sends
+reviews the reviewer refused before any provider call, at most 5 a minute per buyer. `team members`
+(#1478) reads the relay-signed member list and takes the relay key from the NIP-11 `self` field,
+which relay.maxplayer.ai already serves. No wire change. The buyer store moves from schema 10 to 12,
+additively (a `seller_failures` table, #1472; `swarm_tasks.new_job_note`, #1475); the seller store
+stays at 16. The sandbox image is rebuilt and tagged `maxplayer-sandbox:v0.8.3-rc1`. Website pages
+keep naming the latest stable release (0.8.2). Restart seller daemons and buyer daemons to pick up
+the changes below.
+
+**Upgrade notes.**
+
+- **Hook adapters:** a session turn 2 or later now carries `history` in its `job` event (#1477).
+  Parse the event as JSON: an adapter that greps the raw line for `"turn":1` now also matches a later
+  turn whose history holds turn 1. A spool request file now holds the conversation so far until
+  `close` or the weekly sweep, so keep the spool folder private.
+- **Swarm seats:** a swarm buyer on this release sends nothing to a seat whose newest heartbeat is
+  over 15 minutes old (#1481). Keep `[seller_heartbeat] interval_secs` at 300 (the default) or below.
+- **`--skip-doctor`** again skips every seller start check, the nix check included (#1446).
 
 ### Changes
 
-- **Buyer: the delivery watcher retries a reviewer throttle on its own.** A delivery review the
+- **Buyer: the delivery watcher retries a reviewer throttle on its own** (#1470). A delivery review the
   reviewer refused with `rate_limited`, `queue_full` or `stale_request` (refused before any provider
   call, for example when one buyer key sends more than 10 reviews in a minute) left the job or
   session turn unsettled until someone ran `collect`. The watcher now retries it itself: first 65 s
@@ -13,8 +43,37 @@
   `settlement` reads `settling` with the error while a retry is pending, so `reply` waits instead
   of pointing at `collect`, and for a retried session turn it reports the live retry, not the
   failed attempt. No wire or store change.
-
-- **Seller: Nix is optional; `maxplayer seller serve` starts without it** (reverses #745's boot
+- **Buyer: keep and show the seller's reason for a refused or failed turn** (#1472). The buyer read
+  only the feedback's `status` and `reason_code`, so `get_job`, the swarm task outcome and the daemon
+  log said a bare `refused` even when the seller sent a specific reason. The reason text (decrypted
+  for a private job, cleaned of control and invisible characters, at most 600 bytes) is now stored in
+  a new `seller_failures` table (buyer store v11) together with the release, and shown as `reason` on
+  error claims, as `seller_failure` while a job's reservation is released, and in the swarm outcome.
+  The text is display only; every decision still reads the `reason_code` tag.
+- **Seller: a hook's `cannot_deliver` reason reaches the buyer** (#1473). The reason went only to the
+  seller log. It is now appended, cleaned and capped at 200 bytes, after the fixed feedback text for
+  turn 1 and for follow-ups (`…; the seller's hook said: <reason>`), and an over-long hook answer
+  names its size. The `reason_code` stays `delivery_failed`, the turn is still refused and unpaid, and
+  a private job's feedback is encrypted to the buyer. A buyer needs #1472 to keep and show it.
+- **Swarm: a refused session turn keeps the session** (#1475). The seller keeps a session parked after
+  a turn it did not deliver, but the swarm engine ended the session on any failed turn and the next
+  same-job task silently went out as a new job with no earlier context. A refused turn with the
+  session still open now keeps the swarm session and re-sends that turn in the same job, up to 2
+  failures of that turn. A task that falls back to a new job says so in its outcome (`new job: the
+  session with this seller … had ended …`), kept in `swarm_tasks.new_job_note` (buyer store v12).
+- **Swarm: `swarm_job_status` and `get_job` read the same settled state** (#1480). Status read a
+  running task's stage only from the task row, which the engine updates a tick later, so a turn could
+  show `turn_sent` after `get_job` reported it settled and paid. Status now checks the buyer ledger
+  first and shows the new stages `settled` and `released`. `get_job` releases overdue turns before
+  building `settlement`, so the first read after a missed deadline no longer reports the turn both
+  `no_response` and in flight.
+- **Swarm: hold tasks for offline seats; say why a pinned task waits** (#1481). Dispatch treated a
+  heartbeat up to 30 minutes old as live. A seat whose newest announcement is over 15 minutes old
+  (three missed beats at the default interval) now gets no task, and `idle_reason` counts it offline.
+  Queued tasks pinned to a seller carry `held` in `swarm_job_status` and `swarm_job_tasks` (seller
+  offline, not an eligible member, not accepting work, or too few minutes left today), or a
+  `warning` when the seller's earlier queued tasks leave too few minutes for this one.
+- **Seller: Nix is optional; `maxplayer seller serve` starts without it** (#1446, reverses #745's boot
   gate). The gate measured the host nix because buyer-declared checks environments
   (`.maxplayer/checks.toml`) were once provisioned with `nix develop` on the seller host; since
   v0.7.3-rc3 production never provisions one (host delivery refuses it, as `execution_failed` /
@@ -26,11 +85,38 @@
   jobs run (the host, for a seat with no `[sandbox]`), the job prompt still tells agents to get
   toolchains through it, as before. The `install.sh` and `maxplayer mcp` notes for a missing nix
   say it is optional.
+- **Seller: a hook's session turns carry the earlier delivered turns as `history`** (#1477). A hook's
+  `job` call carried only its own turn's text, so an agent with no memory (a webhook or scheduled
+  routine behind `spool-file.sh`, a stateless endpoint) could not answer a follow-up about an earlier
+  turn. Turns 2 and later now carry `history` (each earlier delivered turn's prompt, status and
+  answer, oldest first) and `history_omitted`. Only delivered turns count; refused, unpublished and
+  `cannot_deliver` turns are left out. The array is bounded at 64 KiB (the oldest turns after turn 1
+  go first). Nothing new is stored: it is read from the session rows the seller already keeps.
+  `maxplayer seller hook test` sends turn 1 as turn 2's history.
+- **Teams: `maxplayer team members` and the `team_members` MCP tool** (#1478). Lists who is in a
+  joined private team (role, name, npub, when the key was added, `(you)`), from the relay-signed
+  NIP-29 member list. `team join` / `team_join` print the list after joining; if it cannot be read
+  yet the join still stands (a note on stderr, or `members_error`). Names are unscreened labels chosen
+  by each member.
+- **MCP and help text:** `collect`'s `out` description and the collect docs say a git delivery stays in the
+  buyer store and is read with `delivery show` / `read_delivery` (#1469).
 
 ### Website and docs (live on merge, not part of the binary)
 
 - buyer-operate, debug-buying and muse-buyer's settlement reference say a buyer daemon newer than
-  0.8.2 retries a reviewer throttle itself.
+  0.8.2 retries a reviewer throttle itself (#1470). debug-buying gets a symptom for a settled job
+  with an empty `results/<job_id>` and the reviewer's `rate_limited` / `queue_full` errors; docs no
+  longer say `collect` writes a git delivery to disk (#1469).
+- seller-hook, instinct-operate, grok-bot-operate and `spool-file.sh`: a hook agent with no memory
+  keeps session turns itself on older daemons and answers from `history` on newer ones (#1474, #1477);
+  decline with `cannot_deliver` and a reason, never in the answer, which is delivered and paid
+  (#1479). buyer-operate and swarm-buyer state the 4,076-byte inline answer limit (#1479).
+- grok-bot-operate shows how to set up `team watch --notify` with a webhook routine as the default
+  team wake; team-operate calls polling a last resort (#1482). team-operate documents
+  `team members` (#1478).
+- swarm-buyer, swarm-join and `docs/specs/swarm.md` cover the `settled`/`released` stages and
+  `held` tasks (#1480, #1481). Seller pages and quickstarts say Nix is optional (#1446).
+- The home page's link preview says Maxplayer instead of Team (#1476).
 
 ## v0.8.2
 
