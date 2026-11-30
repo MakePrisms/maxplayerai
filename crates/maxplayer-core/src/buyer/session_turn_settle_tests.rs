@@ -394,6 +394,23 @@ async fn the_session_view_never_releases_a_turn_itself() {
         "sent",
         "the view reads, it does not release"
     );
+    // #1480 review r3 H1: a stalled read (unconfirmed, no offer, no results) certifies nothing,
+    // even when it began past the deadline. Red-on-revert: drop the `read_confirmed` guard in
+    // `sweep_overdue_turns` and the turn reads `no_response` here.
+    let stalled = job_lifecycle::JobView {
+        read_confirmed: false,
+        offer: None,
+        results: Vec::new(),
+        ..view.clone()
+    };
+    session_reply::sweep_overdue_turns(context, &stalled, now_unix()).await;
+    let unconfirmed_offer = job_lifecycle::JobView { read_confirmed: false, ..view.clone() };
+    session_reply::sweep_overdue_turns(context, &unconfirmed_offer, now_unix()).await;
+    assert_eq!(
+        context.store.turn(&session.followup_id).unwrap().unwrap().state,
+        "sent",
+        "an unconfirmed read releases nothing"
+    );
     session_reply::sweep_overdue_turns(context, &view, now_unix()).await;
     assert_eq!(
         context.store.turn(&session.followup_id).unwrap().unwrap().state,

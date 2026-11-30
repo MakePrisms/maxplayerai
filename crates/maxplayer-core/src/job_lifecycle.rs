@@ -1405,8 +1405,9 @@ pub async fn get_job_awaiting_events_async(
 }
 
 /// [`get_job_awaiting_events_async`], plus when the relay read the returned view comes from began
-/// (unix seconds, taken just before that read; with `wait_for`, the LAST read of the wait). Nothing
-/// in the view can be newer, so a caller judging a deadline by what the view lacks uses this clock.
+/// (unix seconds, taken just before that read; with `wait_for`, the LAST read of the wait). The
+/// read started no earlier than this, so a CONFIRMED view (`read_confirmed`) lacking a result
+/// proves it was absent at this time; an unconfirmed view proves nothing.
 pub async fn get_job_awaiting_events_read_at_async(
     home: &MaxplayerHome,
     request: GetJobRequest,

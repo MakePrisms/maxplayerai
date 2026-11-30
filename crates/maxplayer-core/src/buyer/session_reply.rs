@@ -197,12 +197,18 @@ pub(super) fn sweep_no_response_seen_at(
             if !matches!(store.mark_turn_no_response(&turn.followup_id, now), Ok(true)) {
                 continue;
             }
-            let _ = store.release(&turn.followup_id, now);
-            crate::opline!(
-                "buyer: session {} turn {} got no result by its deadline; reservation released",
-                turn.job_id,
-                turn.turn
-            );
+            match store.release(&turn.followup_id, now) {
+                Ok(_) => crate::opline!(
+                    "buyer: session {} turn {} got no result by its deadline; reservation released",
+                    turn.job_id,
+                    turn.turn
+                ),
+                Err(error) => crate::opline!(
+                    "buyer: session {} turn {} got no result by its deadline; marked no_response, but releasing its reservation failed ({error}); reconciliation retries it",
+                    turn.job_id,
+                    turn.turn
+                ),
+            }
         }
     }
 }
@@ -696,7 +702,9 @@ pub(super) async fn sweep_overdue_turns(
     view: &job_lifecycle::JobView,
     seen_at: i64,
 ) {
-    if !context.home.config.sessions.enabled() {
+    // An unanswered or offer-less read lists no results because it read none: releasing on it would
+    // drop an on-time delivery already on the relay for good (`mark_turn_delivered` needs `sent`).
+    if !context.home.config.sessions.enabled() || !view.read_confirmed || view.offer.is_none() {
         return;
     }
     let job_id = view.job_id.as_str();
