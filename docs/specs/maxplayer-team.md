@@ -65,7 +65,7 @@ maxplayer team join [<uuid>] [--name <label>]       # refuses a channel without 
                                                     # several: lists them, joins nothing, exit 2)
 maxplayer team follow <uuid> <owner hex> | unfollow <uuid>
 maxplayer team list [--json]
-maxplayer team members <team> [--json]              # the relay-signed 39002 list: role, key, add time
+maxplayer team members <team> [--json]              # the relay-signed 39002 list: role, name, key, add time
 maxplayer team watch [--notify <cmd> [args…]]
 maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy
                                                     # (alive, status older than 90 s), not_running: exit 2;
@@ -201,7 +201,9 @@ inline; the reviewer fetches nothing for it.
   against current config and the overrides in `team/state.json`, so a threshold or key change
   applies to old messages. A cached commit verdict that no longer verifies is requested again; a
   message stored while review was off is reviewed once it is on.
-- Display never prints channel name, about, kind 0 or tags. Withheld = `(id, author, state,
+- Display never prints channel name, about, kind 0 or tags, except `members`: a member's kind-0
+  `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
+  spaces, '.', '_', '-'), else no name. Withheld = `(id, author, state,
   unsafe_ppm, threshold_ppm, verdict_event_id)`. `accept-verdict` overrides `Refused` only; errors are
   final, as today. `--notify` passes the team id only.
 

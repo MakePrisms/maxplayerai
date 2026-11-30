@@ -526,6 +526,10 @@ pub const MEMBER_EVENTS_LIMIT: usize = 2000;
 pub struct Member {
     /// Hex public key.
     pub pubkey: String,
+    /// The member's own profile name (kind 0 `name`; a linked key publishes its account label
+    /// there), only when it passes the account-label rule ([`profile_names`]). Chosen by the
+    /// member: a label, not proof of who it is.
+    pub name: Option<String>,
     /// The relay's role for the key: `owner`, `admin` or `member` (another role the relay
     /// may name is shown as given when it is plain lowercase).
     pub role: String,
@@ -537,6 +541,37 @@ pub struct Member {
     /// The service's invite key ([`INVITE_PUBKEY`]): in the team while join links are live; not
     /// a person.
     pub invite_key: bool,
+}
+
+/// Most bytes of a kind-0 content read for its name; a larger one is not parsed.
+const PROFILE_MAX_BYTES: usize = 64 * 1024;
+
+/// Each key's profile name from its newest kind 0 among `events`: the `name` field, else
+/// `display_name`, shown only when it passes the account-label rule (1-64 ASCII letters, digits,
+/// spaces, '.', '_' or '-'; `maxplayer_core::registration::normalize_label`). Names are not
+/// screened like messages, so anything else (other scripts, punctuation, long text) is dropped
+/// rather than shown.
+pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
+    let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.kind == Kind::Metadata) {
+        let slot = newest.entry(e.pubkey.to_hex()).or_insert(e);
+        if e.created_at > slot.created_at {
+            *slot = e;
+        }
+    }
+    newest
+        .into_iter()
+        .filter_map(|(key, e)| {
+            if e.content.len() > PROFILE_MAX_BYTES {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&e.content).ok()?;
+            let name = ["name", "display_name"]
+                .iter()
+                .find_map(|f| v.get(*f).and_then(serde_json::Value::as_str).and_then(maxplayer_core::registration::normalize_label))?;
+            Some((key, name))
+        })
+        .collect()
 }
 
 /// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
@@ -695,8 +730,8 @@ impl Home {
         }
         Ok(v)
     }
-    /// `members --json` (and `team_members`): `{team, label, members: [{pubkey, npub, role,
-    /// joined_at, you, invite_key}]}`. Keys, roles and times only; no names from the relay.
+    /// `members --json` (and `team_members`): `{team, label, members: [{name, pubkey, npub, role,
+    /// joined_at, you, invite_key}]}`; `name` is null when the member has no usable profile name.
     pub fn members_json(&self, team: &Team, members: &[Member]) -> Result<serde_json::Value> {
         let rows = members
             .iter()
@@ -1197,7 +1232,8 @@ impl Home {
         let client = self.connected().await?;
         let lists = client
             .fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait())
-            .await;
+            .await
+            .map(|l| l.into_iter().collect::<Vec<Event>>());
         let changes = match lists {
             Ok(_) => Some(
                 client
@@ -1212,16 +1248,26 @@ impl Home {
             ),
             Err(_) => None,
         };
+        // Names are a nicety: a profile read that fails leaves them unset, it fails nothing.
+        let list = lists.as_ref().ok().and_then(|l| member_list(l, relay_key, channel));
+        let mut names = BTreeMap::new();
+        if let Some(list) = &list {
+            let authors = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok());
+            let filter = Filter::new().kind(Kind::Metadata).authors(authors);
+            if let Ok(profiles) = client.fetch_events(filter, self.read_wait()).await {
+                names = profile_names(&profiles.into_iter().collect::<Vec<_>>());
+            }
+        }
         client.shutdown().await;
-        let lists: Vec<Event> = lists?.into_iter().collect();
+        lists?;
         let changes: Vec<Event> = changes.ok_or("could not read the team's adds")??.into_iter().collect();
-        let list = member_list(&lists, relay_key, channel)
-            .ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
+        let list = list.ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
         let joined = join_times(&changes, channel);
         let me = self.me();
         let mut members: Vec<Member> = list
             .into_iter()
             .map(|(pubkey, role)| Member {
+                name: names.get(&pubkey).cloned(),
                 joined_at: joined.get(&pubkey).copied(),
                 you: pubkey == me,
                 invite_key: pubkey == self.invite_key,

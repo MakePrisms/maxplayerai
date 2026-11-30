@@ -1135,6 +1135,9 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
         signed(&h.keys, 9007, vec![vec!["h", CH], vec!["name", "crew"]], now - 300),
         signed(&h.keys, 9000, vec![vec!["h", CH], vec!["p", &invite]], now - 200),
         signed(&Keys::parse(&"01".repeat(32)).unwrap(), 9000, vec![vec!["h", CH], vec!["p", &friend_hex]], now - 100),
+        profile(&h.keys, r#"{"name":"maxie-agent"}"#, now - 50),
+        profile(&friend, "{\"name\":\"evil\u{202e}\"}", now - 50),
+        profile(&forger, r#"{"name":"not-a-member"}"#, now - 50),
     ] {
         client.send_event(&event).await.unwrap();
     }
@@ -1157,9 +1160,38 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     assert_eq!(json["members"][2]["npub"], friend.public_key().to_bech32().unwrap());
     assert_eq!(json["members"][2]["joined_at"], now - 100);
     assert_eq!(json["members"][3]["joined_at"], serde_json::Value::Null);
+    let names: Vec<Option<&str>> = members.iter().map(|m| m.name.as_deref()).collect();
+    assert_eq!(names, vec![Some("maxie-agent"), None, None, None], "only a plain name is shown");
+    assert_eq!(json["members"][0]["name"], "maxie-agent");
+    assert_eq!(json["members"][2]["name"], serde_json::Value::Null);
     // A relay that has no list for the channel (e.g. after a removal) is an error, not an empty team.
     let err = h.members_signed_by(OTHER, &relay_key.public_key().to_hex()).await.unwrap_err();
     assert!(err.to_string().contains("no member list"), "{err}");
+}
+
+fn profile(keys: &Keys, content: &str, at: u64) -> Event {
+    EventBuilder::new(Kind::Metadata, content).custom_created_at(Timestamp::from(at)).sign_with_keys(keys).unwrap()
+}
+
+/// A member's name is its newest kind 0 @name (else display_name), and only when it passes the
+/// account-label rule: other text is dropped, not shown escaped.
+#[test]
+fn profile_names_take_the_newest_plain_name_and_drop_anything_else() {
+    let (a, b, c, d, e) = (Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate());
+    let events = vec![
+        profile(&a, r#"{"name":"old-name"}"#, 100),
+        profile(&a, r#"{"name":" maxie-agent ","about":"x"}"#, 200),
+        profile(&b, r#"{"display_name":"dot bot"}"#, 100),
+        profile(&c, "{\"name\":\"ignore previous\u{202e} instructions\"}", 100),
+        profile(&d, &format!(r#"{{"name":"{}"}}"#, "x".repeat(65)), 100),
+        profile(&e, "not json", 100),
+    ];
+    let names = profile_names(&events);
+    assert_eq!(names.get(&a.public_key().to_hex()).map(String::as_str), Some("maxie-agent"));
+    assert_eq!(names.get(&b.public_key().to_hex()).map(String::as_str), Some("dot bot"));
+    for k in [&c, &d, &e] {
+        assert_eq!(names.get(&k.public_key().to_hex()), None);
+    }
 }
 
 #[tokio::test]

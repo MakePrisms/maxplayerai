@@ -36,7 +36,7 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   unfollow <channel uuid>
   list [--json]                        joined teams and follows
   members <team> [--json]              who is in the team now (the relay's member list): role,
-                                       npub and when each was added
+                                       name, npub and when each was added
   send <team> <text>                   post to the team (50 per team per UTC day)
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
@@ -262,8 +262,8 @@ async fn join(
     Ok(SUCCESS)
 }
 
-/// `members`: one line per member in join order, role first. Keys, roles and times only: the
-/// relay's list carries no names, and profile names are never shown (they are not screened).
+/// `members`: one line per member in join order: role, profile name (only one that passes the
+/// account-label rule, so no escaping is needed beyond the usual), npub, add time.
 fn print_members(home: &Home, t: &Team, members: &[Member], json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
         writeln!(out, "{}", display_json(home.members_json(t, members)?))?;
@@ -285,7 +285,8 @@ fn print_members(home: &Home, t: &Team, members: &[Member], json: bool, out: &mu
         } else {
             ""
         };
-        writeln!(out, "{:<7} {npub}  {joined}{note}", m.role)?;
+        let name = m.name.as_deref().map(display_text).unwrap_or_else(|| "(no name)".into());
+        writeln!(out, "{:<7} {name}  {npub}  {joined}{note}", m.role)?;
     }
     Ok(())
 }
