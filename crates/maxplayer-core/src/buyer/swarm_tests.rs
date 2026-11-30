@@ -1897,3 +1897,122 @@ async fn a_noted_new_job_keeps_its_note_through_a_failed_post_and_its_deadline()
         "the note once"
     );
 }
+
+
+/// A member whose newest announcement is older than [`SEAT_OFFLINE_SECS`] gets nothing, and
+/// `idle_reason` counts it offline. In the 0.8.2 soak a seat last heard from ~17 minutes earlier
+/// (inside the 30-minute read window) was sent a task that waited out its whole offer window. A task
+/// pinned to it reads `held` with the announcement's age. Red-on-revert: drop the offline check in
+/// `dispatch` and the first tick posts the task.
+#[tokio::test]
+async fn an_offline_seat_gets_no_task_and_status_says_why() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let pinned = NewTask {
+        text: "t1".into(),
+        duration_secs: 1_200,
+        max_sats: 100,
+        seller: Some(fx.seller(0)),
+        ..NewTask::default()
+    };
+    let id = e.store.queue_swarm_task("math-1", &pinned, "agent", T0 as i64).unwrap();
+    // The seat's newest beat is 1,057 s old at T0: read (under 30 min) but offline (over 15 min).
+    *fx.stub.beat_at.lock().unwrap() = Some(T0 - 1_057);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, id).state, "queued", "nothing is posted to an offline seat");
+    assert!(fx.stub.posts().is_empty());
+    let job = e.store.swarm_job("math-1").unwrap().unwrap();
+    let why = job.idle_reason.clone().unwrap();
+    assert!(why.contains("1 offline (newest heartbeat over 15 min old)"), "{why}");
+    let queue = queue_view(&[task(&e, id)], &members_view(&job.members_json, T0 + 5), job.ends, T0 + 5);
+    assert_eq!(queue[0]["held"], "held: seller offline, heartbeat 17 min old", "{queue:?}");
+
+    // A fresh beat: the task goes out, and nothing holds it any more.
+    *fx.stub.beat_at.lock().unwrap() = None;
+    fx.at(T0 + 60);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, id).state, "posted");
+    let job = e.store.swarm_job("math-1").unwrap().unwrap();
+    assert!(job.idle_reason.is_none(), "{:?}", job.idle_reason);
+}
+
+/// `held` on a pinned queued task, from the members snapshot: offline (stale or no announcement),
+/// not a member, not accepting, not the minutes for this task, and a warning once the seller's
+/// earlier pinned tasks (a session's planned turns) leave too few minutes for it. bob-grok-bot ran
+/// out after 2 of 5 turns in the 0.8.2 soak. Unpinned tasks, and a queue with no snapshot yet, show
+/// nothing.
+#[tokio::test]
+async fn a_pinned_task_says_why_it_is_held_or_may_not_run_today() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let now = T0 + 600;
+    let ends = T0 + 6 * 3_600;
+    let queue = |seller: &str, n: usize| -> Vec<TaskRow> {
+        (0..n)
+            .map(|i| {
+                let t = NewTask {
+                    text: format!("turn {i}"),
+                    duration_secs: 1_200,
+                    max_sats: 100,
+                    seller: (!seller.is_empty()).then(|| seller.to_owned()),
+                    ..NewTask::default()
+                };
+                task(&e, e.store.queue_swarm_task("math-1", &t, "agent", T0 as i64).unwrap())
+            })
+            .collect()
+    };
+    let row = |seller: &str, left: u64, hb: Value| {
+        json!({"seller": seller, "minutes_offered": 120, "minutes_left": left, "busy": false, "heartbeat": hb})
+    };
+    let beat = |age: u64, accepting: bool| {
+        json!({"accepting": accepting, "announced_at_unix": now - age, "observed_at_unix": now})
+    };
+    let held = |members: Value, tasks: &[TaskRow]| -> Vec<Value> {
+        let snapshot = members.to_string();
+        queue_view(tasks, &members_view(&snapshot, now), ends, now)
+            .into_iter()
+            .map(|v| v["held"].clone())
+            .collect()
+    };
+
+    let one = queue("aa", 1);
+    assert_eq!(
+        held(json!([row("aa", 90, beat(1_467, true))]), &one),
+        [json!("held: seller offline, heartbeat 24 min old")]
+    );
+    assert_eq!(
+        held(json!([row("aa", 90, Value::Null)]), &one),
+        [json!("held: seller offline, no heartbeat in the last 30 min")]
+    );
+    assert_eq!(
+        held(json!([row("bb", 90, beat(30, true))]), &one),
+        [json!("held: the pinned seller is not an eligible member of this swarm job")]
+    );
+    assert_eq!(
+        held(json!([row("aa", 90, beat(30, false))]), &one),
+        [json!("held: seller is not accepting work")]
+    );
+    assert_eq!(
+        held(json!([row("aa", 19, beat(30, true))]), &one),
+        [json!("held: seller has 19 min left today; this task needs 20 min")]
+    );
+    assert_eq!(held(json!([row("aa", 90, beat(30, true))]), &one), [Value::Null]);
+
+    // Five planned 20-minute turns on a seat with 50 minutes left: two fit, the rest are warned.
+    let five = queue("cc", 5);
+    let got = held(json!([row("cc", 50, beat(30, true))]), &five);
+    assert_eq!(got[..2], [Value::Null, Value::Null], "{got:?}");
+    for (i, h) in got[2..].iter().enumerate() {
+        let need = 60 + 20 * i;
+        assert_eq!(
+            h.as_str().unwrap(),
+            format!("warning: seller has 50 min left today; with its earlier queued tasks this one needs {need} min, so it may not run today")
+        );
+    }
+
+    // Unpinned, and no snapshot yet (the job has not started): nothing.
+    let free = queue("", 1);
+    assert_eq!(held(json!([row("aa", 0, Value::Null)]), &free), [Value::Null]);
+    assert_eq!(held(json!([]), &five)[4], Value::Null);
+}

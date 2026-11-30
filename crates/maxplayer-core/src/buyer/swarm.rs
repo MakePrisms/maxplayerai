@@ -32,6 +32,12 @@ pub(crate) const TICK: Duration = Duration::from_secs(5);
 pub(crate) const UPDATE_EVERY_SECS: u64 = 180;
 /// Shortest task the engine posts (§7.3).
 pub(crate) const MIN_TASK_SECS: u64 = 300;
+/// A member whose newest announcement is older than this is offline, and nothing is posted to it:
+/// three missed beats at the default 5-minute interval, the seller's own stall threshold
+/// (`[seller_heartbeat] stall_missed_intervals`). Announcements up to [`HEARTBEAT_FRESH_SECS`] old
+/// are still read, so status shows how old an offline seat's last one is. In the 0.8.2 soak a seat
+/// last heard from 17–24 minutes earlier was sent a task that waited out its whole offer window.
+pub(crate) const SEAT_OFFLINE_SECS: u64 = 900;
 /// Shortest task sent as a session turn (§7.6); shorter ones go out as one-off jobs. The buyer cannot
 /// see the seller's `wrap_up_secs`, and a seller on the default needs 720 s left to start a turn.
 pub(crate) const MIN_SESSION_TURN_SECS: u64 = 900;
@@ -367,6 +373,7 @@ struct Why {
     minutes: usize,
     price: usize,
     budget: usize,
+    offline: usize,
 }
 
 impl Engine {
@@ -1071,6 +1078,11 @@ impl Engine {
                     why.no_heartbeat += 1;
                     continue;
                 };
+                let beat_age = now.saturating_sub(world.beat_at.get(&m.seller).copied().unwrap_or(0));
+                if beat_age > SEAT_OFFLINE_SECS {
+                    why.offline += 1;
+                    continue;
+                }
                 let rate = seller_price(hb);
                 // A session turn is priced like the session's job (session-jobs §8.1).
                 let session_price = self.session_price(&j, &m.seller)?;
@@ -1130,10 +1142,12 @@ impl Engine {
                 Some("no eligible members: sellers must join the swarm before the job starts and be accepted".to_owned())
             } else if !queued.is_empty() {
                 Some(format!(
-                    "{} queued task(s) fit no free eligible member: {} busy, {} without a fresh accepting heartbeat, {} pinned elsewhere, {} without the minutes left (or under {MIN_TASK_SECS}s, or past the job's end), {} rated above max_sats, {} would exceed the budget",
+                    "{} queued task(s) fit no free eligible member: {} busy, {} without a fresh accepting heartbeat, {} offline (newest heartbeat over {} min old), {} pinned elsewhere, {} without the minutes left (or under {MIN_TASK_SECS}s, or past the job's end), {} rated above max_sats, {} would exceed the budget",
                     queued.len(),
                     why.busy,
                     why.no_heartbeat,
+                    why.offline,
+                    SEAT_OFFLINE_SECS / 60,
                     why.pin,
                     why.minutes,
                     why.price,
@@ -1900,7 +1914,8 @@ async fn rpc_inner(
                 .filter(|t| t.state == "queued")
                 .collect();
             Ok(
-                json!({"swarm_job": d, "added": added, "refused": refused, "queue": queue.iter().map(queued_view).collect::<Vec<_>>()}),
+                json!({"swarm_job": d, "added": added, "refused": refused,
+                    "queue": queue_view(&queue, &members_view(&job.members_json, now), job.ends, now)}),
             )
         }
         "swarm_job_steer" => {
@@ -1948,10 +1963,80 @@ async fn rpc_inner(
     }
 }
 
-fn queued_view(t: &TaskRow) -> Value {
+fn queued_view(t: &TaskRow, held: Option<String>) -> Value {
     json!({"id": t.id, "text": t.text, "duration_secs": t.duration_secs, "max_sats": t.max_sats,
         "seller": t.seller_pin, "fresh": t.fresh, "workstream": t.workstream, "created_by": t.created_by,
-        "note": t.outcome})
+        "note": t.outcome, "held": held})
+}
+
+/// The queue as status and `swarm_job_tasks` show it. A task pinned to one seller carries `held`:
+/// why the engine will not post it to that seller now, read off the members snapshot (`members`,
+/// as [`members_view`] returns it) by the rules [`Engine::dispatch`] applies. `null` when nothing
+/// holds it, for an unpinned task, and before the job's first members snapshot.
+fn queue_view(queue: &[TaskRow], members: &Value, ends: u64, now: u64) -> Vec<Value> {
+    let rows = members.as_array().map(Vec::as_slice).unwrap_or_default();
+    // Minutes the seller's earlier pinned tasks will take: the session's planned turns run one
+    // after another on the same seat, so a seat that covers the next turn may still run out
+    // before the last (bob-grok-bot ran out after 2 of 5 turns in the 0.8.2 soak).
+    let mut planned: BTreeMap<&str, u64> = BTreeMap::new();
+    queue
+        .iter()
+        .map(|t| {
+            let held = t.seller_pin.as_deref().and_then(|seller| {
+                if rows.is_empty() {
+                    return None;
+                }
+                let earlier = planned.entry(seller).or_insert(0);
+                let held = pin_hold(t, rows, *earlier, ends, now);
+                *earlier += t.duration_secs.max(MIN_TASK_SECS);
+                held
+            });
+            queued_view(t, held)
+        })
+        .collect()
+}
+
+/// Why a task pinned to one seller cannot go to it now, from that seller's row in the members
+/// snapshot. `earlier_secs`: the minutes the seller's earlier pinned tasks in the queue need first.
+fn pin_hold(t: &TaskRow, rows: &[Value], earlier_secs: u64, ends: u64, now: u64) -> Option<String> {
+    let seller = t.seller_pin.as_deref()?;
+    let Some(m) = rows.iter().find(|m| m["seller"].as_str() == Some(seller)) else {
+        return Some("held: the pinned seller is not an eligible member of this swarm job".into());
+    };
+    let hb = &m["heartbeat"];
+    if hb.is_null() {
+        return Some(format!(
+            "held: seller offline, no heartbeat in the last {} min",
+            HEARTBEAT_FRESH_SECS / 60
+        ));
+    }
+    let age = hb["announced_secs_ago"].as_u64().unwrap_or(0);
+    if age > SEAT_OFFLINE_SECS {
+        return Some(format!("held: seller offline, heartbeat {} min old", age / 60));
+    }
+    if hb["accepting"].as_bool() == Some(false) {
+        return Some("held: seller is not accepting work".into());
+    }
+    let left = m["minutes_left"].as_u64().unwrap_or(0) * 60;
+    let secs = task_secs(t, ends, left, now);
+    if secs < MIN_TASK_SECS || secs > left {
+        return Some(format!(
+            "held: seller has {} min left today; this task needs {} min",
+            left / 60,
+            secs.max(MIN_TASK_SECS) / 60
+        ));
+    }
+    if now + secs > ends {
+        return Some("held: this task would run past the swarm job's end".into());
+    }
+    let need = earlier_secs + t.duration_secs.max(MIN_TASK_SECS);
+    (earlier_secs > 0 && need > left).then(|| {
+        format!(
+            "warning: seller has {} min left today; with its earlier queued tasks this one needs {} min, so it may not run today",
+            left / 60,
+            need.div_ceil(60)
+        )
+    })
 }
 
 /// What the buyer's own award tables say about a one-off task, read when the engine has not copied
@@ -2097,12 +2182,9 @@ pub(super) fn job_status(
         .filter(|t| holds_budget(t) && t.state != "collected")
         .map(|t| t.price_sats.unwrap_or(0))
         .sum();
-    let queue: Vec<Value> = tasks
-        .iter()
-        .filter(|t| t.state == "queued")
-        .map(queued_view)
-        .collect();
     let now = now_unix().max(0) as u64;
+    let queued: Vec<TaskRow> = tasks.iter().filter(|t| t.state == "queued").cloned().collect();
+    let queue = queue_view(&queued, &members_view(&j.members_json, now), j.ends, now);
     let running: Vec<Value> = tasks
         .iter()
         .filter(|t| t.state == "posted")

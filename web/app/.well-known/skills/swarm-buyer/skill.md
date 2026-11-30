@@ -124,15 +124,20 @@ that fits. A member is free when:
   swarm's jobs), and **a free seat for you**: its heartbeat's `free_slots` minus your running
   tasks to it that the heartbeat may not show yet. A seller whose heartbeat has no
   `slots`/`free_slots` (an older build) gets one task at a time across all your swarms; and
-- its heartbeat is fresh (under 30 minutes old), says `accepting`, and is not "not serving".
+- its heartbeat is fresh (under 30 minutes old), says `accepting`, and is not "not serving";
+- its newest heartbeat is at most 15 minutes old: an older one means the seat is offline (three
+  missed beats), and nothing is posted to it until it announces again.
 
 A task fits a member when its `seller` pin (if any) names that member, its time (`duration_secs`,
 or until `ends` when omitted) is at least 300, no more than the member's minutes left today in this swarm, and ends before the swarm job's
 `ends`; the member's price is at most `max_sats`; and the price fits the remaining budget.
 
 A task that fits nobody stays queued, and `swarm_job_status` → `idle_reason` counts why (busy, no
-fresh accepting heartbeat, pinned elsewhere, not enough minutes, priced above `max_sats`, over
-budget, or no eligible members at all).
+fresh accepting heartbeat, offline, pinned elsewhere, not enough minutes, priced above `max_sats`, over
+budget, or no eligible members at all). A queued task pinned to one seller also carries `held`
+("held: seller offline, heartbeat 24 min old", "held: seller has 19 min left today; this task
+needs 20 min", ...) or a `warning:` when that seller's earlier pinned tasks, such as a session's
+planned turns, leave too few of its minutes for this one today. Re-pin, shorten or drop it.
 
 A task goes out as a targeted `post_job` to that member: `text/plain`, inline answer,
 `amount_sats` = `max_sats` = the price, `deadline` = now + that time. An inline answer is at most
