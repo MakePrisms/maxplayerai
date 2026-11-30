@@ -1705,3 +1705,79 @@ async fn the_new_job_note_is_the_tasks_own_and_survives_a_failed_post() {
         "refused — x (new job: forged)"
     );
 }
+
+/// #1475 review (advisor-2 r2) M1: a noted new job keeps its note, once, through the engine: a
+/// failed post, the retry and the settle; and a noted task that never got posted fails at its
+/// deadline with the note once, not nested. Red-on-revert: retry the post without
+/// `t.new_job_note`, or drop `unnoted` on the deadline path.
+#[tokio::test]
+async fn a_noted_new_job_keeps_its_note_through_a_failed_post_and_its_deadline() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let c = fx.queue(&e, "math-1", "c", false);
+    let _ = e.tick(&fx.stub).await;
+    let tc = task(&e, c);
+    assert_eq!(tc.job_id, None);
+    assert_eq!(
+        tc.outcome.as_deref(),
+        Some(format!("post failed: relay down ({note})").as_str())
+    );
+    fx.stub.fail_post.store(false, Ordering::SeqCst);
+    let _ = e.tick(&fx.stub).await;
+    let tc = task(&e, c);
+    assert_eq!(
+        tc.outcome.as_deref(),
+        Some(note.as_str()),
+        "the retry keeps it"
+    );
+    fx.stub.deliver(tc.job_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, c).outcome.as_deref(),
+        Some(format!("collected ({note})").as_str())
+    );
+
+    // A noted task whose post keeps failing until its deadline (a fresh swarm, the same story).
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let d = fx.queue(&e, "math-1", "d", false);
+    let _ = e.tick(&fx.stub).await;
+    let td = task(&e, d);
+    assert_eq!(td.new_job_note.as_deref(), Some(note.as_str()), "{td:?}");
+    fx.at(td.deadline_unix.unwrap() + 1);
+    let _ = e.tick(&fx.stub).await;
+    let td = task(&e, d);
+    assert_eq!(td.state, "failed");
+    assert_eq!(
+        td.outcome.as_deref(),
+        Some(format!("not posted before its deadline (post failed: relay down) ({note})").as_str()),
+        "the note once"
+    );
+}

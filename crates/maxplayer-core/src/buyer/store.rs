@@ -1969,7 +1969,7 @@ mod tests {
             assert!(!BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
         }
         let store = BuyerStore::open(&path).unwrap();
-        assert_eq!(store.health().unwrap().schema_version, 12);
+        assert_eq!(store.health().unwrap().schema_version, SCHEMA_VERSION);
         let conn = rusqlite::Connection::open(&path).unwrap();
         assert!(BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
         // Opening again is a no-op.

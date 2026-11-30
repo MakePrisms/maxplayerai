@@ -570,7 +570,7 @@ impl BuyerStore {
             "UPDATE swarm_tasks SET state = 'queued', seller = NULL, price_sats = NULL,
                  deadline_unix = NULL, posted_at_unix = NULL, params_json = NULL,
                  session_job_id = NULL, turn = NULL, followup_id = NULL, job_id = NULL,
-                 updated_at_unix = ?2
+                 new_job_note = NULL, updated_at_unix = ?2
              WHERE id = ?1 AND state = 'posted'",
             params![id, now_unix as i64],
         )?;
