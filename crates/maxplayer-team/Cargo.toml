@@ -16,6 +16,11 @@ base64.workspace = true
 libc = "0.2"
 uuid = "1.23.5"
 
+[features]
+# `test_support` (a NIP-11 front for a local relay) for this crate's and the `maxplayer` crate's
+# tests; never in a shipped build.
+test-support = []
+
 [dev-dependencies]
 tempfile = "3"
 nostr-relay-builder = "0.44.1"

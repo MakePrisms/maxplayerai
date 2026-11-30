@@ -118,6 +118,22 @@ pub fn nip11_origin(url: &str) -> Result<String, String> {
     Ok(format!("{scheme}://{authority}/"))
 }
 
+/// The URL of a relay's own NIP-11 document: the relay URL itself with `ws`/`wss` mapped to
+/// `http`/`https`, path kept (a relay mounted at `wss://host/relay` serves it at
+/// `https://host/relay`), query and fragment dropped. Credentials are refused as in
+/// [`nip11_origin`].
+pub fn nip11_url(relay_url: &str) -> Result<String, String> {
+    let origin = nip11_origin(relay_url)?;
+    let rest = relay_url
+        .trim()
+        .split_once("://")
+        .map(|(_, r)| r)
+        .unwrap_or("");
+    let path = rest.split(['?', '#']).next().unwrap_or("");
+    let path = path.find('/').map(|i| &path[i + 1..]).unwrap_or("");
+    Ok(format!("{origin}{path}"))
+}
+
 /// The origin to ask about a seat's push tokens: the relay-git REMOTE when the seat pushes there,
 /// else the configured relay url.
 ///
@@ -293,19 +309,64 @@ pub async fn fetch_scoped_token_support(
     origin: &str,
     timeout: std::time::Duration,
 ) -> ScopedTokenSupport {
+    // Mirrors the push leg's own switch (`git_transport`): a self-signed test relay whose push this
+    // seat already trusts must not be refused only on the NIP-11 read.
+    let insecure = std::env::var_os("GIT_SSL_NO_VERIFY").is_some();
+    match fetch_document(origin, timeout, insecure).await {
+        Ok(text) => parse_scoped_token_cap(&text),
+        Err(reason) => ScopedTokenSupport::Unknown(reason),
+    }
+}
+
+/// The relay's own public key, from the `self` field of its NIP-11 document (`pubkey` is the
+/// operator's contact key, not the relay's): the key that signs
+/// what the relay publishes itself, such as a team's member list (kind 39002). Read like
+/// [`fetch_scoped_token_support`]: one request to the relay's own URL ([`nip11_url`]), no redirects,
+/// bounded, and always with certificate checks (`GIT_SSL_NO_VERIFY` is for git remotes, not for
+/// learning whose signature to trust).
+#[cfg(feature = "git-delivery")]
+pub async fn fetch_relay_pubkey(
+    relay_url: &str,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    let url = nip11_url(relay_url)?;
+    parse_relay_pubkey(&fetch_document(&url, timeout, false).await?)
+}
+
+/// The NIP-11 `self` field (the relay's own key) as 64 lowercase hex characters; anything else,
+/// including a document with only the operator's `pubkey`, is an error.
+pub fn parse_relay_pubkey(document: &str) -> Result<String, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(document).map_err(|error| format!("not JSON ({error})"))?;
+    let key = value
+        .get("self")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("the relay's NIP-11 document does not name its own key (self)")?
+        .to_ascii_lowercase();
+    if key.len() != 64 || !key.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the relay's NIP-11 self key is not 64 hex characters".to_owned());
+    }
+    Ok(key)
+}
+
+/// The NIP-11 document at `origin`: one request, no redirects, at most [`NIP11_MAX_BYTES`].
+#[cfg(feature = "git-delivery")]
+async fn fetch_document(
+    origin: &str,
+    timeout: std::time::Duration,
+    accept_invalid_certs: bool,
+) -> Result<String, String> {
     let client = match reqwest::Client::builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         // No redirects: see the note above. reqwest's DEFAULT follows up to 10, which would let
         // another host answer for this one, so this is not a default worth inheriting.
         .redirect(reqwest::redirect::Policy::none())
-        // Mirrors the push leg's own switch (`git_transport`): a self-signed test relay whose push
-        // this seat already trusts must not be refused only on the NIP-11 read.
-        .danger_accept_invalid_certs(std::env::var_os("GIT_SSL_NO_VERIFY").is_some())
+        .danger_accept_invalid_certs(accept_invalid_certs)
         .build()
     {
         Ok(client) => client,
-        Err(error) => return ScopedTokenSupport::Unknown(format!("http client: {error}")),
+        Err(error) => return Err(format!("http client: {error}")),
     };
     let response = match client
         .get(origin)
@@ -314,23 +375,20 @@ pub async fn fetch_scoped_token_support(
         .await
     {
         Ok(response) => response,
-        Err(error) => return ScopedTokenSupport::Unknown(format!("GET {origin} failed: {error}")),
+        Err(error) => return Err(format!("GET {origin} failed: {error}")),
     };
     let status = response.status();
     // A redirect reaches here as a 3xx, because the client follows none. Name it, so an operator
     // reading the doctor row learns the relay redirected rather than that it "answered HTTP 302".
     if status.is_redirection() {
-        return ScopedTokenSupport::Unknown(format!(
+        return Err(format!(
             "GET {origin} answered HTTP {} with a redirect; the NIP-11 answer must come from the \
-             same origin as the push, so it is not followed",
+             URL that was asked, so it is not followed",
             status.as_u16()
         ));
     }
     if !status.is_success() {
-        return ScopedTokenSupport::Unknown(format!(
-            "GET {origin} answered HTTP {}",
-            status.as_u16()
-        ));
+        return Err(format!("GET {origin} answered HTTP {}", status.as_u16()));
     }
     // Declared length first, then the stream itself, and BOTH are checked. A declared over-cap
     // length is refused before a byte is read; a relay that declares nothing (or lies) is stopped by
@@ -339,7 +397,7 @@ pub async fn fetch_scoped_token_support(
         .content_length()
         .is_some_and(|len| len > NIP11_MAX_BYTES as u64)
     {
-        return ScopedTokenSupport::Unknown(format!(
+        return Err(format!(
             "GET {origin} declared {} bytes, more than the {NIP11_MAX_BYTES}-byte NIP-11 limit",
             response.content_length().unwrap_or_default()
         ));
@@ -350,7 +408,7 @@ pub async fn fetch_scoped_token_support(
         match response.chunk().await {
             Ok(Some(chunk)) => {
                 if body.len() + chunk.len() > NIP11_MAX_BYTES {
-                    return ScopedTokenSupport::Unknown(format!(
+                    return Err(format!(
                         "GET {origin} answered more than the {NIP11_MAX_BYTES}-byte NIP-11 limit"
                     ));
                 }
@@ -358,16 +416,11 @@ pub async fn fetch_scoped_token_support(
             }
             Ok(None) => break,
             Err(error) => {
-                return ScopedTokenSupport::Unknown(format!("GET {origin} body: {error}"));
+                return Err(format!("GET {origin} body: {error}"));
             }
         }
     }
-    match std::str::from_utf8(&body) {
-        Ok(text) => parse_scoped_token_cap(text),
-        Err(error) => {
-            ScopedTokenSupport::Unknown(format!("GET {origin} body is not UTF-8: {error}"))
-        }
-    }
+    String::from_utf8(body).map_err(|error| format!("GET {origin} body is not UTF-8: {error}"))
 }
 
 #[cfg(test)]
@@ -637,6 +690,92 @@ mod tests {
         let _ = direct_thread.join();
         // The redirect was never followed, so nothing connected to `elsewhere`; its accept() is
         // still blocked. Connect once so the thread can finish rather than leak.
+        let _ = std::net::TcpStream::connect(elsewhere.trim_start_matches("http://"));
+        let _ = elsewhere_thread.join();
+    }
+
+    #[test]
+    fn the_nip11_url_keeps_the_relay_path() {
+        assert_eq!(
+            nip11_url("wss://relay.example").unwrap(),
+            "https://relay.example/"
+        );
+        assert_eq!(
+            nip11_url("wss://relay.example/").unwrap(),
+            "https://relay.example/"
+        );
+        assert_eq!(
+            nip11_url("wss://relay.example/nostr/relay?x=1#f").unwrap(),
+            "https://relay.example/nostr/relay"
+        );
+        assert_eq!(
+            nip11_url("ws://127.0.0.1:7777").unwrap(),
+            "http://127.0.0.1:7777/"
+        );
+        assert!(nip11_url("wss://user:pw@relay.example/r").is_err());
+        assert!(nip11_url("ftp://relay.example").is_err());
+    }
+
+    #[test]
+    fn the_relay_pubkey_is_64_hex_characters_or_an_error() {
+        let key = "ab".repeat(32);
+        let upper = key.to_ascii_uppercase();
+        // Buzz serves the operator contact as `pubkey` (often null) and its own key as `self`.
+        let served = format!(r#"{{"pubkey":null,"self":"{key}"}}"#);
+        assert_eq!(parse_relay_pubkey(&served), Ok(key.clone()));
+        assert_eq!(
+            parse_relay_pubkey(&format!(r#"{{"self":"{upper}"}}"#)),
+            Ok(key.clone())
+        );
+        for document in [
+            "{}".to_owned(),
+            format!(r#"{{"pubkey":"{key}"}}"#),
+            r#"{"self":null}"#.to_owned(),
+            r#"{"self":42}"#.to_owned(),
+            format!(r#"{{"self":"{}"}}"#, "ab".repeat(31)),
+            format!(r#"{{"self":"{}zz"}}"#, "ab".repeat(31)),
+            "not json".to_owned(),
+        ] {
+            assert!(parse_relay_pubkey(&document).is_err(), "{document}");
+        }
+    }
+
+    /// The pubkey is read from the relay's own origin (ws maps to http), and a redirect is refused
+    /// like every other NIP-11 read here.
+    #[cfg(feature = "git-delivery")]
+    #[test]
+    fn the_relay_pubkey_is_read_from_the_relays_own_origin_without_redirects() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let timeout = std::time::Duration::from_secs(5);
+        let key = "cd".repeat(32);
+        let body = format!(r#"{{"name":"t","pubkey":null,"self":"{key}"}}"#);
+        let ok = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/nostr+json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let (origin, thread) = one_shot_http(ok.clone());
+        let relay = origin.replacen("http://", "ws://", 1);
+        assert_eq!(
+            runtime.block_on(fetch_relay_pubkey(&relay, timeout)),
+            Ok(key)
+        );
+        let _ = thread.join();
+
+        let (elsewhere, elsewhere_thread) = one_shot_http(ok);
+        let (redirector, redirector_thread) = one_shot_http(format!(
+            "HTTP/1.1 302 Found\r\nLocation: {elsewhere}/\r\nContent-Length: 0\r\n\r\n"
+        ));
+        let relay = redirector.replacen("http://", "ws://", 1);
+        let refused = runtime.block_on(fetch_relay_pubkey(&relay, timeout));
+        assert!(
+            refused.as_ref().is_err_and(|e| e.contains("redirect")),
+            "{refused:?}"
+        );
+        let _ = redirector_thread.join();
         let _ = std::net::TcpStream::connect(elsewhere.trim_start_matches("http://"));
         let _ = elsewhere_thread.join();
     }

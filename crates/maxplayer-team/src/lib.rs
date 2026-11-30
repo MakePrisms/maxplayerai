@@ -464,6 +464,12 @@ pub fn nip98(keys: &Keys, url: &str, method: HttpMethod) -> Result<String> {
     Ok(format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(event.as_json())))
 }
 
+/// A client shutdown bounded by [`CLIENT_SHUTDOWN_WAIT`]: a half-open socket must not hold a
+/// caller (an MCP tool under its deadline) past it.
+async fn close(client: Client) {
+    let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
+}
+
 fn tag_value(event: &Event, name: &str) -> Option<String> {
     event
         .tags
@@ -514,6 +520,239 @@ impl Notifier {
             }
         }
     }
+}
+
+/// The relay's member list of a channel (NIP-29 kind 39002), signed by the relay itself.
+pub const MEMBER_LIST_KIND: u16 = 39002;
+/// The add/remove kinds read to date the members' joins: put user, remove user, create group (the
+/// creator's add) and leave (a self-removal Buzz handles like a self-9001).
+pub const MEMBER_EVENT_KINDS: [u16; 4] = [9000, 9001, 9007, 9022];
+/// One page of add/remove events: Buzz serves at most 1,000 events per request, newest first.
+pub const MEMBER_EVENTS_PAGE: usize = 1000;
+/// Most pages of add/remove events read (older events are not dated).
+pub const MEMBER_EVENT_PAGES: usize = 10;
+/// Most authors per kind-0 request (one profile each).
+const PROFILE_AUTHORS_PER_READ: usize = 500;
+
+/// A team's member list as `members` reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Roster {
+    pub members: Vec<Member>,
+    /// Add times or names were not all read (the time budget ran out, a read failed, or the add
+    /// history is longer than [`MEMBER_EVENT_PAGES`] pages): the missing ones are unset, and from a
+    /// partly read history only the times it proves are set ([`join_times_since`]).
+    pub incomplete: bool,
+}
+
+/// One member of a team (`members`, `team_members`), as the relay lists it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Member {
+    /// Hex public key.
+    pub pubkey: String,
+    /// The member's own profile name (kind 0 `name`; a linked key publishes its account label
+    /// there), only when it passes the account-label rule ([`profile_names`]). Chosen by the
+    /// member: a label, not proof of who it is.
+    pub name: Option<String>,
+    /// The relay's role for the key: `owner`, `admin` or `member` (another role the relay
+    /// may name is shown as given when it is plain lowercase).
+    pub role: String,
+    /// When the add that let this key in was signed (kind 9000, or the creator's 9007), Unix
+    /// seconds; `None` when the relay returned no such event.
+    pub joined_at: Option<u64>,
+    /// This home's key.
+    pub you: bool,
+    /// The service's invite key ([`INVITE_PUBKEY`]): in the team while join links are live; not
+    /// a person.
+    pub invite_key: bool,
+}
+
+/// Most bytes of a kind-0 content read for its name; a larger one is not parsed.
+const PROFILE_MAX_BYTES: usize = 64 * 1024;
+
+/// True when `a` replaces `b` as the newer version of a replaceable event: later
+/// `created_at`, and on a tie the lower event id (NIP-01).
+fn newer(a: &Event, b: &Event) -> bool {
+    (a.created_at, std::cmp::Reverse(a.id.to_hex())) > (b.created_at, std::cmp::Reverse(b.id.to_hex()))
+}
+
+/// Each key's profile name from its newest kind 0 among `events`: the `name` field, else
+/// `display_name`, shown only when it passes the account-label rule (1-64 ASCII letters, digits,
+/// spaces, '.', '_' or '-'; `maxplayer_core::registration::normalize_label`). Names are not
+/// screened like messages, so anything else (other scripts, punctuation, long text) is dropped
+/// rather than shown. A newest profile with no usable name clears an older one.
+pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
+    let mut newest: BTreeMap<String, &Event> = BTreeMap::new();
+    for e in events.iter().filter(|e| e.kind == Kind::Metadata) {
+        let slot = newest.entry(e.pubkey.to_hex()).or_insert(e);
+        if newer(e, slot) {
+            *slot = e;
+        }
+    }
+    newest
+        .into_iter()
+        .filter_map(|(key, e)| {
+            if e.content.len() > PROFILE_MAX_BYTES {
+                return None;
+            }
+            let v: serde_json::Value = serde_json::from_str(&e.content).ok()?;
+            let name = ["name", "display_name"]
+                .iter()
+                .find_map(|f| v.get(*f).and_then(serde_json::Value::as_str).and_then(maxplayer_core::registration::normalize_label))?;
+            Some((key, name))
+        })
+        .collect()
+}
+
+/// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
+fn plain_role(role: &str) -> bool {
+    !role.is_empty() && role.len() <= 16 && role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+}
+
+/// The newest member list of `channel` signed by `relay_pubkey` (hex): `(pubkey, role)` in the
+/// relay's order (join order), one row per key. `None` when there is none. A `p` tag is
+/// `["p", <hex>, <relay url>, <role>]`; a role that is missing or not plain reads as `member`.
+/// Each event's signature is checked here too, not only by the client that fetched it.
+pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Vec<(String, String)>> {
+    let newest = events
+        .iter()
+        .filter(|e| {
+            e.kind.as_u16() == MEMBER_LIST_KIND
+                && e.pubkey.to_hex() == relay_pubkey
+                && e.tags.identifier() == Some(channel)
+                && e.verify().is_ok()
+        })
+        .fold(None::<&Event>, |best, e| match best {
+            Some(b) if !newer(e, b) => Some(b),
+            _ => Some(e),
+        })?;
+    let mut seen = BTreeSet::new();
+    Some(
+        newest
+            .tags
+            .iter()
+            .filter_map(|t| {
+                let s = t.as_slice();
+                let key = s.get(1).filter(|k| s[0] == "p" && is_hex(k, 32))?;
+                if !seen.insert(key.clone()) {
+                    return None;
+                }
+                let role = s.get(3).filter(|r| plain_role(r)).cloned().unwrap_or_else(|| "member".into());
+                Some((key.clone(), role))
+            })
+            .collect(),
+    )
+}
+
+/// The channel of an add/remove event as Buzz reads it (`extract_h_tag_channel`): the first `h`
+/// tag whose value parses as a UUID.
+fn event_channel(e: &Event) -> Option<uuid::Uuid> {
+    e.tags.iter().find_map(|t| {
+        let s = t.as_slice();
+        if s.first().map(String::as_str) != Some("h") {
+            return None;
+        }
+        s.get(1)?.parse::<uuid::Uuid>().ok()
+    })
+}
+
+/// The key an add/remove names as Buzz reads it (`extract_p_tag`): the first `p` tag holding 32
+/// bytes of hex. Later `p` tags are ignored by the relay, so they are ignored here too: a member
+/// who leaves with extra `p` tags removes only itself.
+fn named_key(e: &Event) -> Option<String> {
+    e.tags.iter().find_map(|t| {
+        let s = t.as_slice();
+        if s.first().map(String::as_str) != Some("p") {
+            return None;
+        }
+        s.get(1).filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).map(|k| k.to_ascii_lowercase())
+    })
+}
+
+/// The add history read so far when a page could not be read (`why`): the pages already read,
+/// marked partial, or the failure when there are none.
+fn pages_read(seen: BTreeMap<EventId, Event>, why: String) -> Result<(Vec<Event>, bool)> {
+    if seen.is_empty() {
+        return Err(why.into());
+    }
+    Ok((seen.into_values().collect(), false))
+}
+
+/// When each key's current membership began, from the channel's add/remove events
+/// ([`MEMBER_EVENT_KINDS`]; the channel is read as Buzz reads it, see [`event_channel`]):
+/// adds are a 9000 naming the key ([`named_key`]) and the creator's 9007; removals are a 9001
+/// naming it and its own 9022 leave. The time is the earliest add after the key's latest removal;
+/// with none, an add in the removal's second; with none either, its latest add. Callers ask only
+/// for keys the relay lists now, so such a key was re-added by a signer whose clock runs behind the
+/// remover's. Times are the signers' own `created_at`: Buzz accepts events up to 15 minutes from
+/// its clock, so a member can make its own add read up to 15 minutes early.
+pub fn join_times(events: &[Event], channel: &str) -> BTreeMap<String, u64> {
+    times_from(events, channel, None)
+}
+
+/// [`join_times`] for the newest part of the history only: `events` hold every event signed
+/// after `oldest` (the oldest second read; that second itself may be cut), and nothing older. Only
+/// times those events prove are given: a key whose latest removal is after `oldest` and that was
+/// added in or after that removal's second. Any other key may have an unread earlier add (a
+/// duplicate or role-change 9000 read alone would date it too late) or an unread removal, so it
+/// gets none.
+pub fn join_times_since(events: &[Event], channel: &str, oldest: u64) -> BTreeMap<String, u64> {
+    times_from(events, channel, Some(oldest))
+}
+
+/// Add times from what [`Home::member_events`] read (`None`: nothing), and whether they are
+/// incomplete: the whole history gives [`join_times`], a partial one only the times it proves.
+fn add_times(read: Option<(Vec<Event>, bool)>, channel: &str) -> (BTreeMap<String, u64>, bool) {
+    match read {
+        Some((events, true)) => (join_times(&events, channel), false),
+        Some((events, false)) => {
+            let oldest = events.iter().map(|e| e.created_at.as_secs()).min().unwrap_or(u64::MAX);
+            (join_times_since(&events, channel, oldest), true)
+        }
+        None => (BTreeMap::new(), true),
+    }
+}
+
+fn times_from(events: &[Event], channel: &str, oldest: Option<u64>) -> BTreeMap<String, u64> {
+    let Ok(want) = channel.parse::<uuid::Uuid>() else {
+        return BTreeMap::new();
+    };
+    let mut adds: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut removed: BTreeMap<String, u64> = BTreeMap::new();
+    for e in events.iter().filter(|e| event_channel(e) == Some(want)) {
+        let at = e.created_at.as_secs();
+        let (key, add) = match e.kind.as_u16() {
+            9000 => (named_key(e), true),
+            9007 => (Some(e.pubkey.to_hex()), true),
+            9001 => (named_key(e), false),
+            9022 => (Some(e.pubkey.to_hex()), false),
+            _ => continue,
+        };
+        let Some(key) = key else { continue };
+        if add {
+            adds.entry(key).or_default().push(at);
+        } else {
+            let r = removed.entry(key).or_insert(at);
+            *r = (*r).max(at);
+        }
+    }
+    adds.into_iter()
+        .filter_map(|(key, ats)| {
+            let at = match (removed.get(&key).copied(), oldest) {
+                (None, Some(_)) => None,
+                (Some(r), Some(oldest)) if r <= oldest => None,
+                (Some(r), Some(_)) => ats.iter().filter(|a| **a > r).min().or_else(|| ats.iter().find(|a| **a == r)).copied(),
+                (None, None) => ats.iter().min().copied(),
+                (Some(r), None) => ats
+                    .iter()
+                    .filter(|a| **a > r)
+                    .min()
+                    .or_else(|| ats.iter().find(|a| **a == r))
+                    .or_else(|| ats.iter().max())
+                    .copied(),
+            };
+            at.map(|at| (key, at))
+        })
+        .collect()
 }
 
 pub struct Home {
@@ -596,6 +835,25 @@ impl Home {
         let mut v = serde_json::to_value(team)?;
         if !team.open {
             v["repo"] = self.repo_url(team)?.into();
+        }
+        Ok(v)
+    }
+    /// `members --json` (and `team_members`): `{team, label, members: [{name, pubkey, npub, role,
+    /// joined_at, you, invite_key}]}`; `name` is null when the member has no usable profile name,
+    /// and `incomplete: true` is added when add times or names were not all read.
+    pub fn members_json(&self, team: &Team, roster: &Roster) -> Result<serde_json::Value> {
+        let rows = roster
+            .members
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m)?;
+                v["npub"] = PublicKey::from_hex(&m.pubkey)?.to_bech32()?.into();
+                Ok(v)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut v = serde_json::json!({"team": team.channel, "label": team.name, "members": rows});
+        if roster.incomplete {
+            v["incomplete"] = true.into();
         }
         Ok(v)
     }
@@ -1067,6 +1325,120 @@ impl Home {
         client.shutdown().await;
         Ok(out)
     }
+    /// `members <team>`: who is in a joined private team now, from the relay's own member list
+    /// (kind 39002, signed by the key the relay names as `self` in its NIP-11 document), with each
+    /// key's role, profile name and when it was added. Members are sorted earliest add first (a key
+    /// with no known add time last, in the relay's order). Under a [`Home::sync_deadline`] the
+    /// optional reads (add times, names) are skipped once it passes and the result is marked
+    /// incomplete; the member list itself is required.
+    pub async fn members(&self, team: &str) -> Result<(Team, Roster)> {
+        let t = self.load()?.resolve(team)?.clone();
+        if t.open {
+            return Err("an open channel has no member list".into());
+        }
+        if self.past_deadline() {
+            return Err("ran out of time; the member list was not read".into());
+        }
+        // The relay's key and the signed-in connection are independent: both at once.
+        let (key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        let client = client?;
+        let roster = match key {
+            Ok(key) => self.members_on(&client, &t.channel, &key).await,
+            Err(e) => Err(format!("could not read the relay's key: {e}").into()),
+        };
+        close(client).await;
+        Ok((t, roster?))
+    }
+    /// [`Home::members`] for a relay whose key is already known.
+    pub async fn members_signed_by(&self, channel: &str, relay_key: &str) -> Result<Roster> {
+        if self.past_deadline() {
+            return Err("ran out of time; the member list was not read".into());
+        }
+        let client = self.connected().await?;
+        let roster = self.members_on(&client, channel, relay_key).await;
+        close(client).await;
+        roster
+    }
+    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<Roster> {
+        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+        let lists: Vec<Event> = client
+            .fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait())
+            .await?
+            .into_iter()
+            .collect();
+        let list = member_list(&lists, relay_key, channel)
+            .ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
+        // Add times and names are best effort: a read that fails or runs out of time leaves them
+        // unset and marks the roster incomplete.
+        let (joined, mut incomplete) = add_times(self.member_events(client, channel).await.ok(), channel);
+        let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
+        let mut names = BTreeMap::new();
+        for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
+            if self.past_deadline() {
+                incomplete = true;
+                break;
+            }
+            let filter = Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len());
+            match client.fetch_events(filter, self.read_wait()).await {
+                Ok(profiles) => names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>())),
+                Err(_) => incomplete = true,
+            }
+        }
+        let me = self.me();
+        let mut members: Vec<Member> = list
+            .into_iter()
+            .map(|(pubkey, role)| Member {
+                name: names.get(&pubkey).cloned(),
+                joined_at: joined.get(&pubkey).copied(),
+                you: pubkey == me,
+                invite_key: pubkey == self.invite_key,
+                pubkey,
+                role,
+            })
+            .collect();
+        // The relay orders by its own join record, which a re-add does not move; sorted by the add
+        // time shown, the list reads in order. Stable, so equal times keep the relay's order.
+        members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
+        Ok(Roster { members, incomplete })
+    }
+    /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
+    /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
+    /// [`MEMBER_EVENT_PAGES`] pages. Returns the events and whether the whole history was read: a
+    /// deadline or failed read after the first page keeps the pages already read, as the page cap does.
+    async fn member_events(&self, client: &Client, channel: &str) -> Result<(Vec<Event>, bool)> {
+        let mut seen: BTreeMap<EventId, Event> = BTreeMap::new();
+        let mut until: Option<Timestamp> = None;
+        for _ in 0..MEMBER_EVENT_PAGES {
+            if self.past_deadline() {
+                return pages_read(seen, "ran out of time reading the team's adds".into());
+            }
+            let mut filter = Filter::new()
+                .kinds(MEMBER_EVENT_KINDS.map(Kind::Custom))
+                .custom_tag(SingleLetterTag::lowercase(Alphabet::H), channel)
+                .limit(MEMBER_EVENTS_PAGE);
+            if let Some(until) = until {
+                filter = filter.until(until);
+            }
+            let page: Vec<Event> = match client.fetch_events(filter, self.read_wait()).await {
+                Ok(page) => page.into_iter().collect(),
+                Err(e) => return pages_read(seen, e.to_string()),
+            };
+            let full = page.len() >= MEMBER_EVENTS_PAGE;
+            until = page.iter().map(|e| e.created_at).min();
+            let fresh = page.into_iter().filter(|e| seen.insert(e.id, e.clone()).is_none()).count();
+            if !full {
+                return Ok((seen.into_values().collect(), true));
+            }
+            if fresh == 0 {
+                // A full page of one second already read: the rest of that second is out of reach.
+                break;
+            }
+        }
+        Ok((seen.into_values().collect(), false))
+    }
     /// Join a private team channel. Refuses an open channel, one without the team marker, and a
     /// followed channel. Names are local labels.
     pub async fn join(&self, channel: &str, name: Option<&str>) -> Result<Team> {
@@ -1077,7 +1449,7 @@ impl Home {
         }
         let client = self.connect().await?;
         let meta = self.metadata(&client, channel).await;
-        client.shutdown().await;
+        close(client).await;
         let creator = match meta? {
             (true, Some(creator)) => creator,
             (false, _) => return Err("not a private channel; use `follow` for an open channel".into()),
@@ -1931,6 +2303,10 @@ pub fn validate_name(name: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub mod test_support;
 
 #[cfg(test)]
 mod tests;

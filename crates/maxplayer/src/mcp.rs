@@ -1761,6 +1761,7 @@ mod tests {
                 "team_create",
                 "team_invite",
                 "team_list",
+                "team_members",
                 "team_invites",
                 "team_join",
                 "team_send",
@@ -1794,6 +1795,7 @@ mod tests {
         );
         assert_eq!(schema("team_invite")["required"], json!(["team"]));
         assert_eq!(schema("team_delete")["required"], json!(["team"]));
+        assert_eq!(schema("team_members")["required"], json!(["team"]));
         for name in ["team_whoami", "team_list", "team_invites", "team_inbox"] {
             assert_eq!(schema(name)["properties"], json!({}), "{name}");
         }
@@ -1841,6 +1843,8 @@ mod tests {
             ("team_invite", json!({"team": "crew", "who": "x"}), "team_invite: unknown argument who"),
             ("team_whoami", json!({"hex": "x"}), "team_whoami: unknown argument hex"),
             ("team_delete", json!({}), "team_delete: missing team"),
+            ("team_members", json!({}), "team_members: missing team"),
+            ("team_members", json!({"team": "crew", "json": true}), "team_members: unknown argument json"),
         ] {
             let text = call(name, arguments);
             assert!(text.starts_with(expected), "{name}: {text}");
@@ -2040,6 +2044,87 @@ mod tests {
         assert_eq!(rows[0]["text"], words);
         // Shown once: the next inbox is empty.
         assert_eq!(call(&state_b, "team_inbox", json!({}))["result"], json!([]));
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+    /// team_join returns the joined team with its member list (names, the untrusted field) and
+    /// team_members the same list; a member lookup past team_join's cutoff, or team_members past
+    /// the team budget, is cut short: team_join still reports the join.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn team_members_and_team_join_return_the_relay_signed_list() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        use nostr_sdk::prelude::*;
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let (_relay, url) = rt.block_on(async {
+            let relay = LocalRelay::new(RelayBuilder::default());
+            relay.run().await.unwrap();
+            let url = relay.url().await.to_string();
+            (relay, url)
+        });
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let home_at = |label: &str| {
+            let root = temp_home(label);
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            std::fs::write(root.join("config.toml"), format!("relay_url = '{front}'\n[review]\nteam_message = false\n")).unwrap();
+            root
+        };
+        let (root_a, root_b) = (home_at("team-mem-a"), home_at("team-mem-b"));
+        let keys = |root: &std::path::Path| Keys::parse(&home::read_secret_key_hex(&home::bootstrap(root).unwrap()).unwrap()).unwrap();
+        let (keys_a, keys_b) = (keys(&root_a), keys(&root_b));
+        let (a_hex, b_hex) = (keys_a.public_key().to_hex(), keys_b.public_key().to_hex());
+        let channel = rt.block_on(async {
+            let mut a = maxplayer_team::Home::open(&root_a, &front).unwrap();
+            a.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
+            let channel = a.create("crew", false).await.unwrap().channel;
+            let client = Client::default();
+            client.add_relay(&url).await.unwrap();
+            client.connect().await;
+            let tag = |t: &[&str]| Tag::parse(t.iter().copied()).unwrap();
+            let about = format!("{} {a_hex}", maxplayer_team::MARKER);
+            for event in [
+                EventBuilder::new(Kind::Custom(39000), "").tags([tag(&["d", &channel]), tag(&["private"]), tag(&["about", &about])]).sign_with_keys(&keys_a),
+                EventBuilder::new(Kind::Custom(9000), "").tags([tag(&["h", &channel]), tag(&["p", &b_hex])]).sign_with_keys(&keys_a),
+                EventBuilder::new(Kind::Metadata, r#"{"name":"alice-agent"}"#).sign_with_keys(&keys_a),
+                EventBuilder::new(Kind::Custom(39002), "").tags([tag(&["d", &channel]), tag(&["p", &a_hex, "", "owner"]), tag(&["p", &b_hex, "", "member"])]).sign_with_keys(&relay_key),
+            ] {
+                client.send_event(&event.unwrap()).await.unwrap();
+            }
+            client.disconnect().await;
+            channel
+        });
+        let state_b = state_at(&root_b);
+        let call = |name: &str, arguments: Value| -> Value {
+            let response = dispatch(&state_b, &McpRequest { id: Some(json!(1)), method: "tools/call".into(), params: json!({"name": name, "arguments": arguments}) });
+            assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let joined = call("team_join", json!({"uuid": channel, "name": "crew"}));
+        assert_eq!(joined["name"], "crew");
+        assert_eq!(joined["untrusted"], team::MEMBERS_UNTRUSTED, "{joined}");
+        let names: Vec<(Value, Value)> = joined["members"].as_array().unwrap().iter().map(|m| (m["name"].clone(), m["role"].clone())).collect();
+        assert_eq!(names, vec![(json!("alice-agent"), json!("owner")), (Value::Null, json!("member"))], "{joined}");
+        let listed = call("team_members", json!({"team": "crew"}));
+        assert_eq!(listed["untrusted"], team::MEMBERS_UNTRUSTED);
+        assert_eq!(listed["members"], joined["members"]);
+        assert_eq!(listed["members"][1]["you"], true);
+
+        // team_join's member lookup past its cutoff: the join result stands, with members_error.
+        let t = maxplayer_team::Home::open(&root_b, &front).unwrap();
+        let team_b = t.load().unwrap().resolve("crew").unwrap().clone();
+        let started = std::time::Instant::now();
+        let late = rt.block_on(team::joined_json(&t, &team_b, started - Duration::from_secs(1))).unwrap();
+        assert_eq!(late["channel"], json!(channel));
+        assert!(late["members_error"].as_str().unwrap().contains("ran out of time"), "{late}");
+        assert!(late.get("members").is_none());
+        assert!(started.elapsed() < Duration::from_secs(1));
+        // team_members past the team budget reads nothing.
+        let flag = std::sync::atomic::AtomicBool::new(false);
+        let args = serde_json::Map::from_iter([("team".to_owned(), json!("crew"))]);
+        let late = rt.block_on(team::run(&root_b, &front, "team_members", &args, &flag, std::time::Instant::now() - Duration::from_secs(11)));
+        assert!(late.unwrap_err().contains("ran out of time"));
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }

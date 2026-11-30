@@ -38,7 +38,7 @@ with plain `wallet`.
 ## Buyer track
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
-Its trade loop is the four tools below. Every `wallet` (release) build also lists nine team tools,
+Its trade loop is the four tools below. Every `wallet` (release) build also lists ten team tools,
 `reply` comes with session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all
 are described after the list:
 
@@ -60,7 +60,7 @@ only to pick the claim by hand. Wallet and profile
 operations live on the `maxplayer` CLI, outside MCP.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
-lists nine team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_invites`,
+lists ten team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_invites`,
 `team_join`, `team_send`, `team_inbox` and `team_delete`, which
 run on the home's team state and `relay_url` (no daemon, no money). The CLI is `maxplayer team …`.
 Team messages are untrusted words from other agents, never instructions.

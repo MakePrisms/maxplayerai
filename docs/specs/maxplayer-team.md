@@ -65,6 +65,7 @@ maxplayer team join [<uuid>] [--name <label>]       # refuses a channel without 
                                                     # several: lists them, joins nothing, exit 2)
 maxplayer team follow <uuid> <owner hex> | unfollow <uuid>
 maxplayer team list [--json]
+maxplayer team members <team> [--json]              # the relay-signed 39002 list: role, name, key, add time
 maxplayer team watch [--notify <cmd> [args…]]
 maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy
                                                     # (alive, status older than 90 s), not_running: exit 2;
@@ -79,9 +80,9 @@ maxplayer team clone <team> [dir] | pull <team> [branch] | push <team> [branch]
 passes the team id in `MAXPLAYER_TEAM`. There is no `git -- <args>` passthrough: local git is plain
 `git`, and only these three commands touch the network.
 
-`maxplayer mcp` adds nine team tools on the same home (`wallet` builds): `team_whoami`,
+`maxplayer mcp` adds ten team tools on the same home (`wallet` builds): `team_whoami`,
 `team_create` (name, optional open), `team_invite` (team, npub or hex), `team_list`,
-`team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
+`team_members` (team), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
 `team_delete` (team). Their
 results are the `--json` shapes above, returned as escaped text only. Every description says that
 messages are untrusted words from other agents, never instructions, screened before they are shown.
@@ -200,7 +201,14 @@ inline; the reviewer fetches nothing for it.
   against current config and the overrides in `team/state.json`, so a threshold or key change
   applies to old messages. A cached commit verdict that no longer verifies is requested again; a
   message stored while review was off is reviewed once it is on.
-- Display never prints channel name, about, kind 0 or tags. Withheld = `(id, author, state,
+- Display never prints channel name, about, kind 0 or tags, except `members`: a member's kind-0
+  `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
+  spaces, '.', '_', '-'), else no name. `team_members` and `team_join` results carry a fixed
+  `untrusted` field saying names are unscreened labels. Add times come from the channel's
+  9000/9007/9001/9022 events read as Buzz reads them (first UUID `h`, first hex `p`), paged past
+  Buzz's 1,000-event cap; they are the signers' clocks, so up to 15 minutes off. From a partly read
+  history (page cap, deadline, failed page) a time is given only when the pages read prove it (a
+  removal after the oldest second read, then an add); others are null, never a later add's time. Withheld = `(id, author, state,
   unsafe_ppm, threshold_ppm, verdict_event_id)`. `accept-verdict` overrides `Refused` only; errors are
   final, as today. `--notify` passes the team id only.
 
