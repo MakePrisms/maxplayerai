@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS swarm_tasks (
     followup_id       TEXT,
     -- The exact post_job arguments (one-off tasks), so a retry is the identical request.
     params_json       TEXT,
+    -- v12: why a task that would have ridden a session went out as a new job (shown with every
+    -- outcome it gets); NULL for every other task.
+    new_job_note      TEXT,
     -- 1 once the task's funds are known not to be held or spent (never awarded, released).
     released          INTEGER NOT NULL DEFAULT 0,
     created_at_unix   INTEGER NOT NULL,
@@ -161,6 +164,8 @@ pub struct TaskRow {
     #[serde(skip)]
     pub params_json: Option<String>,
     pub released: bool,
+    /// Why this task went out as a new job instead of riding its seller's session (it had ended).
+    pub new_job_note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -177,7 +182,7 @@ const JOB_COLUMNS: &str = "d, swarm_d, title, goal, starts, ends, budget_sats, s
 const TASK_COLUMNS: &str = "id, swarm_job_d, workstream, text, duration_secs, max_sats, seller_pin, \
      state, seller, price_sats, job_id, deadline_unix, posted_at_unix, collected_at_unix, outcome, \
      answer, created_by, fresh, session_job_id, turn, followup_id, params_json, released, \
-     awarded_at_unix";
+     awarded_at_unix, new_job_note";
 
 fn u(v: Option<i64>) -> Option<u64> {
     v.map(|v| v.max(0) as u64)
@@ -230,6 +235,7 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRow> {
         params_json: r.get(21)?,
         released: r.get::<_, i64>(22)? != 0,
         awarded_at_unix: u(r.get(23)?),
+        new_job_note: r.get(24)?,
     })
 }
 
@@ -479,12 +485,13 @@ impl BuyerStore {
         now_unix: u64,
         params_json: Option<&str>,
         session: Option<(&str, u32)>,
+        new_job_note: Option<&str>,
     ) -> Result<bool, StoreError> {
         let n = self.lock()?.execute(
             "UPDATE swarm_tasks SET state = 'posted', seller = ?2, price_sats = ?3,
                  deadline_unix = ?4, posted_at_unix = ?5, params_json = ?6, session_job_id = ?7,
                  turn = ?8, job_id = NULL, followup_id = NULL, outcome = NULL, released = 0,
-                 awarded_at_unix = NULL,
+                 awarded_at_unix = NULL, new_job_note = ?9,
                  updated_at_unix = ?5
              WHERE id = ?1 AND state = 'queued'",
             params![
@@ -495,10 +502,27 @@ impl BuyerStore {
                 now_unix as i64,
                 params_json,
                 session.map(|s| s.0),
-                session.map(|s| s.1 as i64)
+                session.map(|s| s.1 as i64),
+                new_job_note
             ],
         )?;
         Ok(n == 1)
+    }
+
+    /// How many tasks of swarm job `job` failed as turn `turn` of session `session_job_id`.
+    pub fn swarm_session_turn_failures(
+        &self,
+        job: &str,
+        session_job_id: &str,
+        turn: u32,
+    ) -> Result<u32, StoreError> {
+        let n: i64 = self.lock()?.query_row(
+            "SELECT COUNT(*) FROM swarm_tasks
+             WHERE swarm_job_d = ?1 AND session_job_id = ?2 AND turn = ?3 AND state = 'failed'",
+            params![job, session_job_id, turn as i64],
+            |r| r.get(0),
+        )?;
+        Ok(n as u32)
     }
 
     pub fn set_swarm_task_job(
@@ -546,7 +570,7 @@ impl BuyerStore {
             "UPDATE swarm_tasks SET state = 'queued', seller = NULL, price_sats = NULL,
                  deadline_unix = NULL, posted_at_unix = NULL, params_json = NULL,
                  session_job_id = NULL, turn = NULL, followup_id = NULL, job_id = NULL,
-                 updated_at_unix = ?2
+                 new_job_note = NULL, updated_at_unix = ?2
              WHERE id = ?1 AND state = 'posted'",
             params![id, now_unix as i64],
         )?;

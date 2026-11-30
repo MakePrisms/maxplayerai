@@ -39,6 +39,8 @@ struct Stub {
     session_claims: AtomicBool,
     refuse_reply: AtomicBool,
     fail_post: AtomicBool,
+    /// The error a failing post returns (empty: `relay down`).
+    post_error: StdMutex<String>,
     next: AtomicU64,
     /// `(slots, free_slots)` every seller's beat states; `None` states none (an older seller).
     seats: StdMutex<Option<(usize, usize)>>,
@@ -65,6 +67,20 @@ impl Stub {
             .progress = Progress::Settled {
             answer: Some(format!("turn answer {followup}")),
             context_reset: false,
+        };
+    }
+    /// The seller refuses `followup` (no delivery, released). `session_open`: its session stays
+    /// parked, as a seller does for every refusal but `session_expired`.
+    fn refuse_turn(&self, followup: &str, session_open: bool) {
+        self.turns
+            .lock()
+            .unwrap()
+            .get_mut(followup)
+            .unwrap()
+            .progress = Progress::Failed {
+            reason: "turn 2: refused — delivery_failed: answer over the inline cap".into(),
+            released: true,
+            session_open,
         };
     }
     fn posts(&self) -> Vec<Value> {
@@ -100,7 +116,12 @@ impl SwarmIo for Stub {
     async fn post(&self, params: Value) -> Result<Option<String>, String> {
         self.posts.lock().unwrap().push(params);
         if self.fail_post.load(Ordering::SeqCst) {
-            return Err("relay down".into());
+            let error = self.post_error.lock().unwrap().clone();
+            return Err(if error.is_empty() {
+                "relay down".into()
+            } else {
+                error
+            });
         }
         let id = self.id();
         self.jobs.lock().unwrap().insert(
@@ -132,13 +153,22 @@ impl SwarmIo for Stub {
         if self.refuse_reply.load(Ordering::SeqCst) {
             return Err("seller does not support sessions; post a new job".into());
         }
-        let turn = 2 + self
-            .replies
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|r| r.0 == job_id)
-            .count() as u32;
+        // A refused turn does not count: the buyer sends that turn number again.
+        let turn = 2 + {
+            let turns = self.turns.lock().unwrap();
+            self.replies
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| {
+                    r.0 == job_id
+                        && !matches!(
+                            turns.get(&r.1).map(|t| &t.progress),
+                            Some(Progress::Failed { .. })
+                        )
+                })
+                .count() as u32
+        };
         let fid = self.id();
         self.turns.lock().unwrap().insert(
             fid.clone(),
@@ -634,6 +664,13 @@ async fn a_failed_turn_does_not_kill_another_or_a_newer_session() {
     e.session_dead(&earlier, T0 + 200).unwrap();
     assert_eq!(state(), "open", "a later turn is running");
     set_last(1);
+    // #1475 review r1 L7: a retry of turn 2 (another task, same turn number) is running.
+    let retried = TaskRow {
+        id: tb.id + 1002,
+        ..tb.clone()
+    };
+    e.session_dead(&retried, T0 + 200).unwrap();
+    assert_eq!(state(), "open", "a retry of the same turn is running");
     // Turn 2 itself failing does kill it.
     e.session_dead(&tb, T0 + 200).unwrap();
     assert_eq!(state(), "dead");
@@ -914,6 +951,30 @@ async fn private_swarm_hides_tasks_and_tally_matches_the_store() {
         .0[1]
         .clone();
     assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), tally);
+}
+
+/// #1475 review r1 L6: a `closed` session row has ended, as `send` reads it: the session of a new
+/// job that settles replaces it.
+#[tokio::test]
+async fn a_settled_new_job_replaces_a_closed_session() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (a, job_a) = session_open(&fx, &e).await;
+    e.store
+        .put_swarm_session("math-1", &fx.seller(0), &"cd".repeat(32), 3, "closed", T0 + 100)
+        .unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, a).state, "collected");
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.job_id.as_str(), s.last_turn, s.state.as_str()),
+        (job_a.as_str(), 1, "open")
+    );
 }
 
 /// Seller 0 of `math-1` collected task A at T0+120 with a session-capable claim.
@@ -1474,4 +1535,280 @@ fn check_task_accepts_an_omitted_duration_and_refuses_a_short_one() {
         ..t
     };
     assert!(check_task(&short).unwrap_err().contains("omitted"));
+}
+
+/// 0.8.2 failure-path soak: a refused turn 2 (an answer over the inline cap) made the engine mark
+/// the session dead, so the next same-job task silently became a new job and lost the session,
+/// while the seller kept it parked for a retry. A refused turn now leaves the session open at its
+/// last settled turn and the next task is the same turn of the same job.
+/// Red-on-revert: call `session_dead` for every failed turn and `c` is posted as a new job.
+#[tokio::test]
+async fn a_refused_turn_keeps_the_session_and_the_next_task_rides_it() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(
+        (tb.state.as_str(), tb.turn, tb.session_job_id.as_deref()),
+        ("posted", Some(2), Some(job_a.as_str()))
+    );
+    fx.stub
+        .refuse_turn(tb.followup_id.as_deref().unwrap(), true);
+    let c = fx.queue(&e, "math-1", "c", false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(tb.state, "failed");
+    assert_eq!(
+        tb.outcome.as_deref(),
+        Some("turn 2: refused — delivery_failed: answer over the inline cap")
+    );
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.state.as_str(), s.last_turn),
+        ("open", 1),
+        "still open at turn 1"
+    );
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.turn, tc.session_job_id.as_deref()),
+        ("posted", Some(2), Some(job_a.as_str())),
+        "the same job, turn 2 again"
+    );
+    assert_eq!(fx.stub.posts().len(), 1, "no new job");
+    let replies = fx.stub.replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 2);
+    assert!(
+        replies.iter().all(|r| r.0 == job_a && r.2 == 2),
+        "{replies:?}"
+    );
+    // It settles in the same session, which then moves on to turn 2.
+    fx.stub.deliver_turn(tc.followup_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, c).state, "collected");
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (s.state.as_str(), s.last_turn, s.job_id.as_str()),
+        ("open", 2, job_a.as_str())
+    );
+}
+
+/// A turn whose session the seller ended (`session_expired`) still ends it, and the next task that
+/// would have ridden it goes out as a new job whose outcome says so, before and after it settles.
+#[tokio::test]
+async fn a_session_the_seller_ended_sends_the_next_task_as_a_noted_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    let c = fx.queue(&e, "math-1", "c", false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.state, "dead");
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.turn),
+        ("posted", None),
+        "a new job, turn 1"
+    );
+    assert_eq!(fx.stub.posts().len(), 2);
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(tc.outcome.as_deref(), Some(note.as_str()));
+    let job_c = tc.job_id.clone().unwrap();
+    fx.stub.deliver(&job_c);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, c).outcome.as_deref(),
+        Some(format!("collected ({note})").as_str()),
+        "the note survives the settle"
+    );
+    assert_eq!(task(&e, c).new_job_note.as_deref(), Some(note.as_str()));
+}
+
+/// #1475 review (advisor-2 r1) M4: a seller whose parked session keeps failing the same turn must
+/// not fail the rest of the queue. After [`SESSION_TURN_MAX_FAILURES`] failures of one turn the
+/// session is ended and the next task goes out as a noted new job.
+/// Red-on-revert: keep the session open on every refused turn and `d` is a third try of turn 2.
+#[tokio::test]
+async fn a_turn_refused_twice_ends_the_session_and_the_next_task_is_a_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let mut at = T0 + 200;
+    for text in ["b", "c"] {
+        let id = fx.queue(&e, "math-1", text, false);
+        e.tick(&fx.stub).await.unwrap();
+        let t = task(&e, id);
+        assert_eq!(
+            (t.turn, t.session_job_id.as_deref()),
+            (Some(2), Some(job_a.as_str())),
+            "{text}: turn 2 of the session"
+        );
+        fx.stub.refuse_turn(t.followup_id.as_deref().unwrap(), true);
+        fx.at(at);
+        at += 100;
+        e.tick(&fx.stub).await.unwrap();
+        assert_eq!(task(&e, id).state, "failed", "{text}");
+    }
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.state, "dead", "two failures of turn 2 end it");
+    let d = fx.queue(&e, "math-1", "d", false);
+    e.tick(&fx.stub).await.unwrap();
+    let td = task(&e, d);
+    assert_eq!((td.state.as_str(), td.turn), ("posted", None), "a new job");
+    assert!(
+        td.new_job_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(NEW_JOB_NOTE)),
+        "{td:?}"
+    );
+    assert_eq!(fx.stub.posts().len(), 2);
+}
+
+/// #1475 review (advisor-2 r1) M3/L8: the new-job note lives on the task, not in its outcome text.
+/// A task that never fell back gets no note even when an error says `new job: `, and a noted task
+/// keeps its note, once, through a failed post, the retry and the settle.
+#[tokio::test]
+async fn the_new_job_note_is_the_tasks_own_and_survives_a_failed_post() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    *fx.stub.post_error.lock().unwrap() = "cannot create new job: busy".into();
+    let a = fx.queue(&e, "math-1", "a", false);
+    let _ = e.tick(&fx.stub).await;
+    assert_eq!(
+        task(&e, a).outcome.as_deref(),
+        Some("post failed: cannot create new job: busy")
+    );
+    fx.stub.fail_post.store(false, Ordering::SeqCst);
+    let _ = e.tick(&fx.stub).await;
+    let ta = task(&e, a);
+    fx.stub.deliver(ta.job_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    let ta = task(&e, a);
+    assert_eq!(ta.outcome.as_deref(), Some("collected"), "no note: {ta:?}");
+    assert_eq!(ta.new_job_note, None);
+
+    // A noted task: the note is appended once, whatever stage it is in.
+    let note = "new job: the session with this seller had ended";
+    assert_eq!(
+        noted("post failed: relay down", Some(note)),
+        format!("post failed: relay down ({note})")
+    );
+    let twice = noted(&noted("preparing", Some(note)), Some(note));
+    assert_eq!(twice, format!("preparing ({note})"));
+    assert_eq!(unnoted(&twice, Some(note)), "preparing");
+    assert_eq!(unnoted(note, Some(note)), "");
+    assert_eq!(noted("", Some(note)), note);
+    // Text that only looks like a note is never taken for one.
+    assert_eq!(
+        unnoted("refused — x (new job: forged)", Some(note)),
+        "refused — x (new job: forged)"
+    );
+}
+
+/// #1475 review (advisor-2 r2) M1: a noted new job keeps its note, once, through the engine: a
+/// failed post, the retry and the settle; and a noted task that never got posted fails at its
+/// deadline with the note once, not nested. Red-on-revert: retry the post without
+/// `t.new_job_note`, or drop `unnoted` on the deadline path.
+#[tokio::test]
+async fn a_noted_new_job_keeps_its_note_through_a_failed_post_and_its_deadline() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let c = fx.queue(&e, "math-1", "c", false);
+    let _ = e.tick(&fx.stub).await;
+    let tc = task(&e, c);
+    assert_eq!(tc.job_id, None);
+    assert_eq!(
+        tc.outcome.as_deref(),
+        Some(format!("post failed: relay down ({note})").as_str())
+    );
+    fx.stub.fail_post.store(false, Ordering::SeqCst);
+    let _ = e.tick(&fx.stub).await;
+    let tc = task(&e, c);
+    assert_eq!(
+        tc.outcome.as_deref(),
+        Some(note.as_str()),
+        "the retry keeps it"
+    );
+    fx.stub.deliver(tc.job_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, c).outcome.as_deref(),
+        Some(format!("collected ({note})").as_str())
+    );
+
+    // A noted task whose post keeps failing until its deadline (a fresh swarm, the same story).
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: the session with this seller (job {job_a}, turn 1) had ended, its last turn \
+         failed or expired; this task is turn 1 of a new job with no earlier context"
+    );
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let d = fx.queue(&e, "math-1", "d", false);
+    let _ = e.tick(&fx.stub).await;
+    let td = task(&e, d);
+    assert_eq!(td.new_job_note.as_deref(), Some(note.as_str()), "{td:?}");
+    fx.at(td.deadline_unix.unwrap() + 1);
+    let _ = e.tick(&fx.stub).await;
+    let td = task(&e, d);
+    assert_eq!(td.state, "failed");
+    assert_eq!(
+        td.outcome.as_deref(),
+        Some(format!("not posted before its deadline (post failed: relay down) ({note})").as_str()),
+        "the note once"
+    );
 }
