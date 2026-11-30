@@ -2186,3 +2186,47 @@ async fn a_budget_hold_counts_the_task_sent_on_the_same_tick() {
         "held: its price 10 sats would exceed the job's remaining budget (0 sats)"
     );
 }
+
+/// #1481 review r3 L1: a post that fails after its task was claimed still holds the task's price,
+/// as `headroom_sats` counts it, so the next pinned task's budget hold shows on the same tick.
+/// Red-on-revert: judge with the in-memory `reserved` (only successful sends) and `second` reads null.
+#[tokio::test]
+async fn a_failed_post_still_counts_against_the_budget_in_holds() {
+    let fx = Fx::math(1, 10, 10, "public");
+    let e = fx.engine(false);
+    let me = fx.seller(0);
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let first = pinned(&e, &me, 1_200, 100);
+    let second = pinned(&e, &me, 1_200, 100);
+    fx.at(T0);
+    let _ = e.tick(&fx.stub).await;
+    let tf = task(&e, first);
+    assert!(holds_budget(&tf), "the claimed task holds its price: {tf:?}");
+    assert_eq!(
+        held_of(&queue_now(&e, T0), second),
+        "held: its price 10 sats would exceed the job's remaining budget (0 sats)"
+    );
+}
+
+/// #1481 review r3 L2: a task written after the tick's clock started but before dispatch read it
+/// is judged by that tick, and its hold shows. Red-on-revert: stamp `judged_at_unix` with the
+/// tick's `now` and the hold reads null for a tick.
+#[tokio::test]
+async fn a_task_written_during_the_tick_keeps_the_hold_that_tick_judged() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let t = NewTask {
+        text: "late".into(),
+        duration_secs: 1_200,
+        max_sats: 5,
+        seller: Some(fx.seller(0)),
+        ..NewTask::default()
+    };
+    let id = e.store.queue_swarm_task("math-1", &t, "agent", (T0 + 1) as i64).unwrap();
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        held_of(&queue_now(&e, T0 + 1), id),
+        "held: seller's price 10 sats is above this task's max_sats 5"
+    );
+}

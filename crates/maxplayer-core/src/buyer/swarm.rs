@@ -1057,7 +1057,7 @@ impl Engine {
             let mut rows = Vec::new();
             // Members that could take a task this tick, with what judging one needs. Their pinned
             // tasks are judged once more after every send, against the final `reserved`.
-            let mut open_seats: Vec<(String, u64, u64, Option<u64>)> = Vec::new();
+            let mut open_seats: Vec<(String, u64, u64)> = Vec::new();
             for m in &members {
                 let busy = in_swarm.contains(&(j.swarm.clone(), m.seller.clone()))
                     || match seats.get(&m.seller) {
@@ -1082,7 +1082,8 @@ impl Engine {
                     // Why this seat takes nothing (offline, not accepting or serving): holds every
                     // task pinned to it, including one added or re-pinned after this tick.
                     "seat_held": Value::Null,
-                    // When `held` below was judged: a task edited since then has no hold yet.
+                    // When `held` was judged (set with it below): a task edited since then has no
+                    // hold yet.
                     "judged_at_unix": now,
                 }));
                 // Offline first: a stale beat's `accepting` says nothing about the seat now. Holds are
@@ -1119,7 +1120,7 @@ impl Engine {
                 let rate = seller_price(hb);
                 // A session turn is priced like the session's job (session-jobs §8.1).
                 let session_price = self.session_price(&j, &m.seller)?;
-                open_seats.push((m.seller.clone(), left, rate, session_price));
+                open_seats.push((m.seller.clone(), left, rate));
                 let judge =
                     |t: &TaskRow| judge_task(t, &m.seller, &j, left, now, rate, session_price, reserved);
                 if busy {
@@ -1161,14 +1162,34 @@ impl Engine {
                     Err(e) => errors.push(format!("task {}: {e}", task.id)),
                 }
             }
-            // Why a task pinned to an open seat was not posted to it, judged after every send so the
-            // budget reads as `headroom_sats` does and every member sees the same `reserved`. A
-            // pinned task that fits waits its turn behind a running one: not held.
+            // Why a task pinned to an open seat was not posted to it, judged after every send on the
+            // queue and budget as the store now has them (as status reads them): a post that failed
+            // after its claim still holds its price, a refused turn went back to the queue and its
+            // session ended. Every member sees the same `reserved`. A pinned task that fits waits
+            // its turn behind a running one: not held.
+            let after = self.store.swarm_tasks(&j.d).map_err(es)?;
+            let reserved: u64 = after
+                .iter()
+                .filter(|t| holds_budget(t))
+                .map(|t| t.price_sats.unwrap_or(0))
+                .sum();
+            let still_queued: Vec<&TaskRow> = after.iter().filter(|t| t.state == "queued").collect();
+            // Every revision judged here is at or before this stamp, even one written after `now`.
+            let judged_at = still_queued
+                .iter()
+                .map(|t| t.updated_at_unix)
+                .max()
+                .unwrap_or(0)
+                .max(now);
             let mut holds: BTreeMap<String, BTreeMap<i64, String>> = BTreeMap::new();
-            for (seller, left, rate, session_price) in &open_seats {
-                for t in queued.iter().filter(|t| t.seller_pin.as_deref() == Some(seller.as_str())) {
-                    let judged =
-                        judge_task(t, seller, &j, *left, now, *rate, *session_price, reserved);
+            for (seller, left, rate) in &open_seats {
+                // Re-read: a turn refused this tick ended the session it was priced by.
+                let session_price = self.session_price(&j, seller)?;
+                for t in still_queued
+                    .iter()
+                    .filter(|t| t.seller_pin.as_deref() == Some(seller.as_str()))
+                {
+                    let judged = judge_task(t, seller, &j, *left, now, *rate, session_price, reserved);
                     if let Some((_, Some(reason))) = judged {
                         holds.entry(seller.clone()).or_default().insert(t.id, reason);
                     }
@@ -1185,6 +1206,7 @@ impl Engine {
                     .map(|(id, r)| (id.to_string(), r))
                     .collect();
                 row["held"] = json!(held);
+                row["judged_at_unix"] = json!(judged_at);
             }
             let idle = if members.is_empty() {
                 Some(NO_ELIGIBLE_MEMBERS.to_owned())
@@ -2082,7 +2104,7 @@ fn queued_view(t: &TaskRow, held: Option<String>) -> Value {
 /// job's end, price, budget), or that the seller is not an eligible member. Unheld, it may carry a
 /// `warning:` when the seller's earlier unheld pinned tasks (a session's planned turns) leave too
 /// few of its minutes for it today. `null` for an unpinned task, a pinned one waiting behind its
-/// seller's running task, and before the job's first members snapshot (`snapshot` false).
+/// seller's running task, and before the job's first members snapshot ([`Snapshot::None`]).
 fn queue_view(queue: &[TaskRow], members: &Value, snapshot: Snapshot) -> Vec<Value> {
     let rows = members.as_array().map(Vec::as_slice).unwrap_or_default();
     // Seconds the seller's earlier unheld pinned tasks need first, and whether any of them runs
