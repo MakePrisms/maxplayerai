@@ -23940,6 +23940,14 @@ esac"#
             "the limit, then the answer's size: {}",
             turn.content
         );
+        // The hook seat's text (a hook has no files to point at), not the container one.
+        assert!(
+            turn.content
+                .starts_with("seller's agent replied but the reply was longer")
+                && !turn.content.contains("file"),
+            "{}",
+            turn.content
+        );
         runner.client.disconnect().await;
         relay.shutdown();
         let _ = std::fs::remove_dir_all(&root);
@@ -23975,9 +23983,17 @@ esac"#
             let pin = hook_pin(&runner);
             seed_awarded_inline_job(&runner, &job_id, &buyer_hex, Some(&pin));
             runner.execute_job(&job_id, None, false).await;
-            let contents: Vec<String> =
-                pre_run_feedback(&relay_url, &job_id).await.into_iter().map(|e| e.content).collect();
-            assert!(contents.contains(&expect), "{label}: {contents:?}");
+            let feedback = pre_run_feedback(&relay_url, &job_id).await;
+            let contents: Vec<&String> = feedback.iter().map(|e| &e.content).collect();
+            let event = feedback
+                .iter()
+                .find(|e| e.content == expect)
+                .unwrap_or_else(|| panic!("{label}: {contents:?}"));
+            assert_eq!(
+                tag_value(event, "reason_code", 1).as_deref(),
+                Some("delivery_failed"),
+                "{label}"
+            );
             runner.client.disconnect().await;
             let _ = std::fs::remove_dir_all(&root);
         }

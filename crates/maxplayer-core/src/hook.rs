@@ -1566,6 +1566,11 @@ mod tests {
             buyer_reason("answer\u{202e} is\u{200b} 5950\u{2066} bytes\u{e0041}"),
             Some("answer is 5950 bytes".into())
         );
+        // Inside a word they join it; a token made only of them leaves no extra space.
+        assert_eq!(
+            buyer_reason("an\u{202e}swer \u{200b} 59\u{e0041}50"),
+            Some("answer 5950".into())
+        );
         // The 0.8.2 soak's reason, as a hook wrote it.
         assert_eq!(
             buyer_reason("answer is 5950 bytes,\nover the 4076-byte inline cap\r\n"),
