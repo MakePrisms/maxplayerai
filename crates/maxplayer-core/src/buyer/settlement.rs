@@ -36,6 +36,8 @@ pub(super) struct Facts {
     pub failure: Option<String>,
     /// The review hold the watcher skips on: `(state, detail)` from `review-job-status`.
     pub review_hold: Option<(String, String)>,
+    /// When the watcher retries a throttled hold on its own ([`throttle_retry_at`]).
+    pub review_retry_at: Option<u64>,
     /// The newest session turn row, when sessions are enabled and a follow-up exists.
     pub latest_turn: Option<Turn>,
 }
@@ -54,6 +56,8 @@ pub(super) struct Turn {
     pub funds_held: bool,
     /// The review hold the watcher's turn pass skips on ([`turn_review_hold`]).
     pub review_hold: Option<(String, String)>,
+    /// When the watcher retries a throttled turn hold on its own ([`throttle_retry_at`]).
+    pub review_retry_at: Option<u64>,
 }
 
 fn body(
@@ -131,6 +135,42 @@ pub(super) fn hint(f: &Facts) -> Value {
         // Returned above; kept total so a refactor can never panic the daemon here.
         Some(ReservationState::Spent) => settled_turn_one(f),
         Some(ReservationState::Reserved) => {
+            // The review hold first: it is the gate the watcher acts on. A throttled settle also
+            // leaves a refusal (its own error), which must not turn "settling" into "failed".
+            if let Some((state, detail)) = f.review_hold.as_ref() {
+                if state == "pending" {
+                    return body(
+                        MODE_AUTO,
+                        "settling",
+                        1,
+                        None,
+                        None,
+                        format!(
+                            "Delivered; the delivery review is in flight. The daemon settles it on \
+                             its own once the review passes (on its next pass, within {retry}s). \
+                             Re-check with get_job shortly. {NOT_A_HUMAN_DECISION}"
+                        ),
+                    );
+                }
+                if let Some(at) = f.review_retry_at {
+                    return body(
+                        MODE_AUTO,
+                        "settling",
+                        1,
+                        None,
+                        Some(detail),
+                        throttle_note(at, ""),
+                    );
+                }
+                return body(
+                    MODE_AUTO,
+                    "failed",
+                    1,
+                    None,
+                    Some(detail),
+                    review_note(state),
+                );
+            }
             if let Some(error) = f.failure.as_deref() {
                 // #1122: a signed verdict refusal is deterministic; "retry now" would mislead.
                 if error.contains(crate::review::VERDICT_REFUSED_PREFIX) {
@@ -155,30 +195,6 @@ pub(super) fn hint(f: &Facts) -> Value {
                          Call collect to retry now and read the full refusal; collect never pays \
                          twice. If it keeps failing, read the maxplayer-debug-buying skill."
                     ),
-                );
-            }
-            if let Some((state, detail)) = f.review_hold.as_ref() {
-                if state == "pending" {
-                    return body(
-                        MODE_AUTO,
-                        "settling",
-                        1,
-                        None,
-                        None,
-                        format!(
-                            "Delivered; the delivery review is in flight. The daemon settles it on \
-                             its own once the review passes (on its next pass, within {retry}s). \
-                             Re-check with get_job shortly. {NOT_A_HUMAN_DECISION}"
-                        ),
-                    );
-                }
-                return body(
-                    MODE_AUTO,
-                    "failed",
-                    1,
-                    None,
-                    Some(detail),
-                    review_note(state),
                 );
             }
             if f.delivered {
@@ -208,6 +224,245 @@ pub(super) fn hint(f: &Facts) -> Value {
             )
         }
     }
+}
+
+/// The note for a delivery (turn 1 or `collect_args` = " with turn=<n>") whose review the reviewer
+/// throttled and the watcher will retry on its own at or after `at`.
+fn throttle_note(at: u64, collect_args: &str) -> String {
+    format!(
+        "The reviewer throttled this delivery review (see error: this buyer key's review limit for \
+         the minute was used up, its queue was full, or the request went stale). Nothing was \
+         reviewed or paid. The daemon retries it on its own, not before unix time {at}, backing \
+         off for at most {} tries; nothing to do. A collect{collect_args} retries at once, but \
+         every review request counts against the same limit, so do not repeat it in a loop. \
+         {NOT_A_HUMAN_DECISION}",
+        THROTTLE_RETRY_DELAYS_SECS.len()
+    )
+}
+
+/// How long the delivery watcher waits after a throttled review (its status file's
+/// `updated_unix`) before its own next try, per try. The first wait outlasts the reviewer's fixed
+/// 60 s per-requester window; the sweep runs every [`DELIVERY_RECHECK_INTERVAL`], so a try lands on
+/// the first pass after it is due. After the last entry the watcher stops and `collect` is the
+/// way to retry, as for every other review error.
+pub(super) const THROTTLE_RETRY_DELAYS_SECS: [u64; 6] = [65, 120, 240, 480, 600, 600];
+/// At most this many of the watcher's throttle retries start in any 60 s, across every job and
+/// turn, so a batch of throttled deliveries (each one more request on the same buyer key) does not
+/// use up the reviewer's per-key window again all at once.
+pub(super) const THROTTLE_RETRIES_PER_MINUTE: u32 = 5;
+
+/// The watcher's throttle-retry bookkeeping: per held review (keyed by the result event the review
+/// is about, so a replacement delivery starts fresh) the tries taken and when the last one started,
+/// and the start times of the retries in the last 60 s (the per-minute budget, a sliding window).
+#[derive(Debug, Default)]
+pub(super) struct ThrottleRetries {
+    tries: BTreeMap<String, (u32, u64)>,
+    recent: std::collections::VecDeque<u64>,
+}
+
+impl ThrottleRetries {
+    /// When the next try of `event`'s throttled review is due, or `None` once every try is used.
+    /// The backoff runs from the later of the status file's `updated_unix` and the last try's
+    /// start: a try that fails before it reaches the reviewer leaves `updated_unix` unchanged, and
+    /// must still wait out its full delay.
+    fn due_at(&self, event: &str, updated_unix: u64) -> Option<u64> {
+        let (tries, last_taken) = self.tries.get(event).copied().unwrap_or((0, 0));
+        THROTTLE_RETRY_DELAYS_SECS
+            .get(tries as usize)
+            .map(|delay| updated_unix.max(last_taken).saturating_add(*delay))
+    }
+
+    /// Tries already taken for `event`.
+    #[cfg(test)]
+    pub(super) fn tries(&self, event: &str) -> u32 {
+        self.tries.get(event).map_or(0, |(tries, _)| *tries)
+    }
+
+    /// Move every try's start `secs` into the past and empty the minute's budget, as if that much
+    /// time had passed (tests age the status file the same way).
+    #[cfg(test)]
+    pub(super) fn rewind(&mut self, secs: u64) {
+        for (_, last_taken) in self.tries.values_mut() {
+            *last_taken = last_taken.saturating_sub(secs);
+        }
+        self.recent.clear();
+    }
+
+    /// Whether [`Self::take`] would take a try now (due, and room in the minute's budget), without
+    /// taking it.
+    fn would_take(&self, event: &str, updated_unix: u64, now: u64) -> bool {
+        self.due_at(event, updated_unix)
+            .is_some_and(|due| now >= due)
+            && self
+                .recent
+                .iter()
+                .filter(|&&started| started <= now && now - started < 60)
+                .count()
+                < THROTTLE_RETRIES_PER_MINUTE as usize
+    }
+
+    /// Take one try now if it is due and fewer than [`THROTTLE_RETRIES_PER_MINUTE`] retries
+    /// started in the last 60 s; returns the try's number (1-based). Counts it, so a failed try
+    /// backs off further.
+    fn take(&mut self, event: &str, updated_unix: u64, now: u64) -> Option<u32> {
+        if now < self.due_at(event, updated_unix)? {
+            return None;
+        }
+        // A start in the future (the clock stepped back) no longer counts either, so a backward
+        // step cannot block retries until the clock catches up.
+        self.recent
+            .retain(|&started| started <= now && now - started < 60);
+        if self.recent.len() >= THROTTLE_RETRIES_PER_MINUTE as usize {
+            return None;
+        }
+        self.recent.push_back(now);
+        let entry = self.tries.entry(event.to_owned()).or_default();
+        entry.0 += 1;
+        entry.1 = now;
+        Some(entry.0)
+    }
+}
+
+/// The review hold the watcher read before it waited for the money lock.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct HoldSeen {
+    event: String,
+    state: String,
+    detail: String,
+    updated_unix: u64,
+}
+
+impl HoldSeen {
+    pub(super) fn of(status: &crate::review::state::Status) -> Self {
+        Self {
+            event: status.subject.event.clone(),
+            state: status.state.clone(),
+            detail: status.detail.clone(),
+            updated_unix: status.updated_unix,
+        }
+    }
+}
+
+/// Re-read under the money lock: true when the watcher may settle, i.e. there is no hold now, or
+/// it is the very one the watcher read (and let through) before waiting for the lock. A hold
+/// written meanwhile (a concurrent `collect` re-ran the review) waits for the next pass.
+pub(super) fn hold_unchanged(
+    now: Result<Option<crate::review::state::Status>, String>,
+    seen: Option<&HoldSeen>,
+) -> bool {
+    match now {
+        Ok(None) => true,
+        Ok(Some(status)) => seen == Some(&HoldSeen::of(&status)),
+        Err(_) => false,
+    }
+}
+
+fn throttled_hold(status: &crate::review::state::Status) -> bool {
+    status.state == "error" && crate::review::throttled(&status.detail)
+}
+
+/// When the watcher will retry this held review on its own: `Some` only for a reviewer throttle
+/// with tries left. Shared by the hint and [`take_throttle_retry`].
+pub(super) fn throttle_retry_at(
+    context: &BuyerContext,
+    status: &crate::review::state::Status,
+) -> Option<u64> {
+    if !throttled_hold(status) {
+        return None;
+    }
+    context
+        .throttle_retries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .due_at(&status.subject.event, status.updated_unix)
+}
+
+/// Whether the watcher's next throttle try for this hold is due now and fits the minute's budget,
+/// without taking it ([`take_throttle_retry`] takes it under the money lock).
+pub(super) fn throttle_retry_due(
+    context: &BuyerContext,
+    status: &crate::review::state::Status,
+) -> bool {
+    throttled_hold(status)
+        && context
+            .throttle_retries
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .would_take(
+                &status.subject.event,
+                status.updated_unix,
+                now_unix().max(0) as u64,
+            )
+}
+
+/// How long the delivery watcher may go without starting or finishing a settle pass before
+/// `get_job` stops leaving a throttle to it. Generous: a sweep runs every 60 s, one pass can wait out
+/// several review timeouts, and the per-minute retry budget can defer a due try by minutes.
+pub(super) const WATCHER_STALL_SECS: i64 = 15 * 60;
+
+/// The result event whose throttled review the watcher will still retry on this job: turn 1 while its
+/// price is reserved, or (once turn 1 is settled) the turn the watcher settles next, while it is
+/// delivered and its price held, chosen exactly as the watcher's turn pass chooses it. `get_job`
+/// leaves that throttle to the watcher instead of re-requesting it. `None` when the watcher will not
+/// retry it (no reservation, a settled job, a different hold, every try used), and also `None` while
+/// the watcher has not started or finished a settle pass for [`WATCHER_STALL_SECS`]: a watcher that
+/// wedged or died then no longer keeps `get_job` from re-running the review.
+pub(super) fn watcher_throttle_retry(context: &BuyerContext, job_id: &str) -> Option<String> {
+    let last_pass = context
+        .watcher_pass_unix
+        .load(std::sync::atomic::Ordering::Relaxed);
+    if super::now_unix().saturating_sub(last_pass) > WATCHER_STALL_SECS {
+        return None;
+    }
+    let pending = |status: crate::review::state::Status| {
+        throttle_retry_at(context, &status).map(|_| status.subject.event)
+    };
+    let reserved = matches!(
+        context.store.reservation(job_id),
+        Ok(Some((ReservationState::Reserved, _)))
+    );
+    if reserved {
+        if let Some(retry) = auto_settle_review_hold(context, job_id)
+            .ok()
+            .flatten()
+            .and_then(pending)
+        {
+            return Some(retry);
+        }
+    }
+    if !context.home.config.sessions.enabled() || !session_reply::turn_one_settled(context, job_id)
+    {
+        return None;
+    }
+    let turns = context.store.session_turns(job_id).ok()?;
+    let turn = session_reply::next_unsettled_turn(&turns)?;
+    if turn.state != "delivered" || !session_reply::turn_funds_held(context, turn) {
+        return None;
+    }
+    turn_review_hold(context, job_id, &turn.followup_id)
+        .ok()
+        .flatten()
+        .and_then(pending)
+}
+
+/// The watcher's gate past a review hold: `Some(try)` when the hold is a reviewer throttle whose
+/// next try is due now and fits the per-minute budget. Every other hold stays held.
+pub(super) fn take_throttle_retry(
+    context: &BuyerContext,
+    status: &crate::review::state::Status,
+) -> Option<u32> {
+    if !throttled_hold(status) {
+        return None;
+    }
+    context
+        .throttle_retries
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .take(
+            &status.subject.event,
+            status.updated_unix,
+            now_unix().max(0) as u64,
+        )
 }
 
 /// The note for a turn-1 delivery whose review did not pass. `collect` re-runs the review (accept
@@ -308,21 +563,7 @@ fn turn_hint(turn: &Turn) -> Value {
             ),
         ),
         "delivered" => {
-            if let Some(error) = turn.failure.as_deref() {
-                return body(
-                    MODE_AUTO,
-                    "failed",
-                    n,
-                    None,
-                    Some(error),
-                    format!(
-                        "The daemon's last attempt to settle turn {n} was refused (see error). It \
-                         retries on each new relay event and at least every {retry}s. Call collect \
-                         with turn={n} to retry now and read the full refusal; collect never pays \
-                         twice. If it keeps failing, read the maxplayer-debug-buying skill."
-                    ),
-                );
-            }
+            // The review hold first, as on turn 1 (a throttled settle also leaves a refusal).
             if let Some((state, detail)) = turn.review_hold.as_ref() {
                 if state == "pending" {
                     return body(
@@ -338,6 +579,16 @@ fn turn_hint(turn: &Turn) -> Value {
                         ),
                     );
                 }
+                if let Some(at) = turn.review_retry_at {
+                    return body(
+                        MODE_AUTO,
+                        "settling",
+                        n,
+                        None,
+                        Some(detail),
+                        throttle_note(at, &format!(" with turn={n}")),
+                    );
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -348,6 +599,21 @@ fn turn_hint(turn: &Turn) -> Value {
                         "The delivery review of turn {n} did not pass ({state}; see error), and the \
                          daemon does not retry that on its own. Fix the cause, then call collect \
                          with turn={n} to retry explicitly; see the maxplayer-debug-buying skill."
+                    ),
+                );
+            }
+            if let Some(error) = turn.failure.as_deref() {
+                return body(
+                    MODE_AUTO,
+                    "failed",
+                    n,
+                    None,
+                    Some(error),
+                    format!(
+                        "The daemon's last attempt to settle turn {n} was refused (see error). It \
+                         retries on each new relay event and at least every {retry}s. Call collect \
+                         with turn={n} to retry now and read the full refusal; collect never pays \
+                         twice. If it keeps failing, read the maxplayer-debug-buying skill."
                     ),
                 );
             }
@@ -529,38 +795,60 @@ pub(super) fn facts(
         .reservation(job_id)
         .map_err(|e| e.to_string())?
         .map(|(state, _)| state);
-    let review_hold = if awarded {
+    let (review_hold, review_retry_at) = if awarded {
         match auto_settle_review_hold(context, job_id) {
-            Ok(status) => status.map(|s| (s.state, s.detail)),
+            Ok(Some(status)) => {
+                let at = throttle_retry_at(context, &status);
+                (Some((status.state, status.detail)), at)
+            }
+            Ok(None) => (None, None),
             // The watcher skips a job whose hold it cannot read, so the hint reports it as held.
-            Err(error) => Some(("error".to_owned(), error)),
+            Err(error) => (Some(("error".to_owned(), error)), None),
         }
     } else {
-        None
+        (None, None)
     };
     let latest_turn = if context.home.config.sessions.enabled() {
-        context
+        let turns = context
             .store
             .session_turns(job_id)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .max_by_key(|t| (t.turn, t.deadline_unix))
-            .map(|t| Turn {
-                turn: t.turn,
-                failure: last_refusal(context, &t.followup_id),
-                results_path: existing_dir(
-                    &context.home,
-                    &crate::session::collect_dir_name(job_id, t.turn),
-                ),
-                funds_held: session_reply::turn_funds_held(context, &t),
-                review_hold: (t.state == "delivered")
-                    .then(|| match turn_review_hold(context, job_id, &t.followup_id) {
-                        Ok(status) => status.map(|s| (s.state, s.detail)),
+            .map_err(|e| e.to_string())?;
+        // The turn the watcher settles next (as in `watcher_throttle_retry`), so a dead row of a
+        // retried turn is never reported over the live retry; once none is left, the latest turn,
+        // its live row first, so a settled or failed last turn still shows.
+        session_reply::next_unsettled_turn(&turns)
+            .or_else(|| {
+                turns
+                    .iter()
+                    .max_by_key(|t| (t.turn, session_reply::live(t), t.deadline_unix))
+            })
+            .cloned()
+            .map(|t| {
+                let (review_hold, review_retry_at) = if t.state == "delivered" {
+                    match turn_review_hold(context, job_id, &t.followup_id) {
+                        Ok(Some(status)) => {
+                            let at = throttle_retry_at(context, &status);
+                            (Some((status.state, status.detail)), at)
+                        }
+                        Ok(None) => (None, None),
                         // The watcher skips a turn whose hold it cannot read: report it as held.
-                        Err(error) => Some(("error".to_owned(), error)),
-                    })
-                    .flatten(),
-                state: t.state,
+                        Err(error) => (Some(("error".to_owned(), error)), None),
+                    }
+                } else {
+                    (None, None)
+                };
+                Turn {
+                    turn: t.turn,
+                    failure: last_refusal(context, &t.followup_id),
+                    results_path: existing_dir(
+                        &context.home,
+                        &crate::session::collect_dir_name(job_id, t.turn),
+                    ),
+                    funds_held: session_reply::turn_funds_held(context, &t),
+                    review_hold,
+                    review_retry_at,
+                    state: t.state,
+                }
             })
     } else {
         None
@@ -573,6 +861,7 @@ pub(super) fn facts(
         results_path: existing_dir(&context.home, job_id),
         failure: last_refusal(context, job_id),
         review_hold,
+        review_retry_at,
         latest_turn,
     })
 }
@@ -852,5 +1141,314 @@ mod tests {
         assert_eq!(state(&unheld), ("manual", "collect_required", 2));
         assert!(note(&unheld).contains("collect with turn=2"), "{unheld}");
         assert!(note(&unheld).contains("Do not ask the human"), "{unheld}");
+    }
+
+    // ★ The watcher's own throttle retries: the first wait outlasts the reviewer's 60 s window,
+    // each throttled try waits longer (from its own status time), the last entry ends them, and at
+    // most THROTTLE_RETRIES_PER_MINUTE start in any minute across all held reviews.
+    #[test]
+    fn throttle_retries_back_off_end_after_the_last_try_and_share_a_minute_budget() {
+        let t0 = 1_700_000_000;
+        let mut retries = ThrottleRetries::default();
+        assert_eq!(retries.due_at("a", t0), Some(t0 + 65));
+        assert_eq!(
+            retries.take("a", t0, t0 + 64),
+            None,
+            "not before the first wait"
+        );
+        assert_eq!(retries.take("a", t0, t0 + 65), Some(1));
+        let mut updated = t0 + 70;
+        for (n, delay) in THROTTLE_RETRY_DELAYS_SECS.iter().enumerate().skip(1) {
+            assert_eq!(retries.due_at("a", updated), Some(updated + delay));
+            assert_eq!(
+                retries.take("a", updated, updated + delay - 1),
+                None,
+                "try {n}"
+            );
+            assert_eq!(
+                retries.take("a", updated, updated + delay),
+                Some(n as u32 + 1)
+            );
+            updated += delay + 5;
+        }
+        assert_eq!(retries.due_at("a", updated), None, "every try used");
+        assert_eq!(retries.take("a", updated, updated + 100_000), None);
+        assert_eq!(
+            retries.due_at("b", updated),
+            Some(updated + 65),
+            "per held review"
+        );
+
+        let mut retries = ThrottleRetries::default();
+        let now = t0 + 1_000;
+        for n in 0..THROTTLE_RETRIES_PER_MINUTE {
+            assert_eq!(retries.take(&format!("job{n}"), t0, now), Some(1));
+        }
+        assert_eq!(
+            retries.take("late", t0, now + 59),
+            None,
+            "this minute's budget is used"
+        );
+        assert_eq!(
+            retries.due_at("late", t0),
+            Some(t0 + 65),
+            "a refused take is not a try"
+        );
+        assert_eq!(
+            retries.take("late", t0, now + 60),
+            Some(1),
+            "the next minute has room"
+        );
+    }
+
+    // ★ A throttled delivery review that the watcher will retry reads `settling` (so neither the
+    // agent nor `reply` is sent to collect), keeps the error, and warns that collect loops count
+    // against the same limit. Once the tries are used up it reads `failed` like any review error.
+    #[test]
+    fn a_throttled_review_hold_reads_settling_while_the_watcher_will_retry_it() {
+        let detail =
+            "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+        let hold = Some(("error".to_owned(), detail.to_owned()));
+        let retrying = hint(&Facts {
+            delivered: true,
+            review_hold: hold.clone(),
+            review_retry_at: Some(1_700_000_065),
+            ..reserved_award()
+        });
+        assert_eq!(state(&retrying), ("auto", "settling", 1));
+        assert_eq!(retrying["error"], json!(detail));
+        assert!(
+            note(&retrying).contains("retries it on its own, not before unix time 1700000065"),
+            "{retrying}"
+        );
+        assert!(
+            note(&retrying).contains("do not repeat it in a loop"),
+            "{retrying}"
+        );
+        assert!(
+            note(&retrying).contains("Do not ask the human"),
+            "{retrying}"
+        );
+        assert!(!note(&retrying).contains("does not retry"), "{retrying}");
+
+        let exhausted = hint(&Facts {
+            delivered: true,
+            review_hold: hold.clone(),
+            review_retry_at: None,
+            ..reserved_award()
+        });
+        assert_eq!(state(&exhausted), ("auto", "failed", 1));
+        assert!(
+            note(&exhausted).contains("Call collect to retry the review"),
+            "{exhausted}"
+        );
+
+        let turn = |review_retry_at| {
+            hint(&Facts {
+                awarded: true,
+                reservation: Some(ReservationState::Spent),
+                latest_turn: Some(Turn {
+                    turn: 2,
+                    state: "delivered".into(),
+                    funds_held: true,
+                    review_hold: hold.clone(),
+                    review_retry_at,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let retrying = turn(Some(1_700_000_065));
+        assert_eq!(state(&retrying), ("auto", "settling", 2));
+        assert_eq!(retrying["error"], json!(detail));
+        assert!(
+            note(&retrying).contains("A collect with turn=2 retries at once"),
+            "{retrying}"
+        );
+        assert_eq!(state(&turn(None)), ("auto", "failed", 2));
+    }
+
+    // ★ advisor r1 #4: the per-minute budget is a sliding window. One retry at t=100 and four at
+    // t=159 leave room for exactly one more at t=160 (the t=100 start has aged out), not five.
+    #[test]
+    fn the_throttle_retry_budget_is_a_sliding_minute() {
+        let mut retries = ThrottleRetries::default();
+        assert_eq!(retries.take("j0", 0, 100), Some(1));
+        for n in 1..THROTTLE_RETRIES_PER_MINUTE {
+            assert_eq!(retries.take(&format!("j{n}"), 0, 159), Some(1));
+        }
+        assert_eq!(
+            retries.take("k0", 0, 159),
+            None,
+            "five started in the last 60 s"
+        );
+        assert_eq!(
+            retries.take("k0", 0, 160),
+            Some(1),
+            "the t=100 start aged out"
+        );
+        assert_eq!(
+            retries.take("k1", 0, 160),
+            None,
+            "only one slot freed at the boundary"
+        );
+        assert_eq!(retries.take("k1", 0, 218), None);
+        assert_eq!(
+            retries.take("k1", 0, 219),
+            Some(1),
+            "the t=159 starts aged out"
+        );
+
+        // A clock stepped back does not leave the budget blocked until it catches up.
+        let mut retries = ThrottleRetries::default();
+        for n in 0..THROTTLE_RETRIES_PER_MINUTE {
+            assert_eq!(retries.take(&format!("j{n}"), 0, 10_000), Some(1));
+        }
+        assert_eq!(retries.take("late", 0, 9_000), Some(1));
+    }
+
+    // advisor r1 #5: under the money lock the watcher settles only past the hold it read.
+    #[test]
+    fn the_watcher_settles_only_past_the_hold_it_read() {
+        let status = |state: &str, updated_unix| crate::review::state::Status {
+            subject: crate::review::Subject {
+                offer: "c".repeat(64),
+                event: "a".repeat(64),
+                kind: crate::kinds::JOB_RESULT_KIND,
+                commit: None,
+            },
+            state: state.into(),
+            detail: "rate_limited".into(),
+            retry: String::new(),
+            updated_unix,
+        };
+        let seen = HoldSeen::of(&status("error", 100));
+        assert!(hold_unchanged(Ok(None), None));
+        assert!(
+            hold_unchanged(Ok(None), Some(&seen)),
+            "a collect passed the review"
+        );
+        assert!(hold_unchanged(Ok(Some(status("error", 100))), Some(&seen)));
+        assert!(
+            !hold_unchanged(Ok(Some(status("error", 101))), Some(&seen)),
+            "re-run meanwhile"
+        );
+        assert!(!hold_unchanged(
+            Ok(Some(status("pending", 100))),
+            Some(&seen)
+        ));
+        assert!(
+            !hold_unchanged(Ok(Some(status("error", 100))), None),
+            "a hold appeared"
+        );
+        assert!(!hold_unchanged(Err("unreadable".into()), Some(&seen)));
+        let mut timeout = status("error", 100);
+        timeout.detail = "review: timeout".into();
+        assert!(
+            !hold_unchanged(Ok(Some(timeout)), Some(&seen)),
+            "the same second, another error"
+        );
+    }
+
+    // ★ advisor r1 #3: a try that fails before it reaches the reviewer leaves the status file's
+    // updated_unix as it was; the next try still waits its full delay from the try's own start.
+    #[test]
+    fn a_try_that_never_reached_the_reviewer_still_backs_off() {
+        let t0 = 1_700_000_000;
+        let mut retries = ThrottleRetries::default();
+        assert!(!retries.would_take("a", t0, t0 + 64));
+        assert!(retries.would_take("a", t0, t0 + 65));
+        assert_eq!(retries.tries("a"), 0, "looking takes nothing");
+        // Deferred by the minute budget: try 1 starts at t0 + 125, not t0 + 65.
+        assert_eq!(retries.take("a", t0, t0 + 125), Some(1));
+        assert_eq!(retries.due_at("a", t0), Some(t0 + 125 + 120));
+        assert_eq!(retries.take("a", t0, t0 + 126), None, "no 0 s backoff");
+        assert_eq!(retries.take("a", t0, t0 + 244), None);
+        assert_eq!(retries.take("a", t0, t0 + 245), Some(2));
+        // A try that did reach the reviewer rewrote updated_unix later than its start.
+        assert_eq!(retries.due_at("a", t0 + 300), Some(t0 + 300 + 240));
+        // The last two delays are equal: try 6 still waits 600 s after try 5.
+        let mut retries = ThrottleRetries::default();
+        let mut now = t0;
+        for (n, delay) in THROTTLE_RETRY_DELAYS_SECS.iter().enumerate() {
+            now += delay;
+            assert_eq!(retries.take("b", t0, now - 1), None, "try {}", n + 1);
+            assert_eq!(retries.take("b", t0, now), Some(n as u32 + 1));
+        }
+        assert_eq!(retries.due_at("b", t0), None);
+    }
+
+    // ★ advisor r1 #1: a live throttle also leaves a settle refusal (the watcher's own settle
+    // attempt failed with the throttle). The review hold decides the state, so the job still reads
+    // `settling` while the watcher will retry, and the review-error note once it will not.
+    #[test]
+    fn a_review_hold_outranks_the_settle_refusal_it_caused() {
+        let detail =
+            "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+        let hold = Some(("error".to_owned(), detail.to_owned()));
+        let failure = Some(format!("accept: {detail}"));
+        let job = |review_retry_at| {
+            hint(&Facts {
+                delivered: true,
+                failure: failure.clone(),
+                review_hold: hold.clone(),
+                review_retry_at,
+                ..reserved_award()
+            })
+        };
+        let retrying = job(Some(1_700_000_065));
+        assert_eq!(state(&retrying), ("auto", "settling", 1));
+        assert_eq!(retrying["error"], json!(detail));
+        assert!(
+            note(&retrying).contains("not before unix time 1700000065"),
+            "{retrying}"
+        );
+        let exhausted = job(None);
+        assert_eq!(state(&exhausted), ("auto", "failed", 1));
+        assert!(
+            note(&exhausted).contains("does not retry that on its own"),
+            "{exhausted}"
+        );
+        assert!(!note(&exhausted).contains("at least every"), "{exhausted}");
+        // A refusal with no review hold (the review passed; the pay step refused) is unchanged.
+        let unpaid = hint(&Facts {
+            delivered: true,
+            failure: Some("no funds at an accepted mint".into()),
+            ..reserved_award()
+        });
+        assert_eq!(state(&unpaid), ("auto", "failed", 1));
+        assert!(note(&unpaid).contains("at least every"), "{unpaid}");
+
+        let turn = |review_hold: Option<(String, String)>, review_retry_at| {
+            hint(&Facts {
+                awarded: true,
+                reservation: Some(ReservationState::Spent),
+                latest_turn: Some(Turn {
+                    turn: 2,
+                    state: "delivered".into(),
+                    funds_held: true,
+                    failure: failure.clone(),
+                    review_hold,
+                    review_retry_at,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+        };
+        let retrying = turn(hold.clone(), Some(1_700_000_065));
+        assert_eq!(state(&retrying), ("auto", "settling", 2));
+        assert!(
+            note(&retrying).contains("A collect with turn=2 retries at once"),
+            "{retrying}"
+        );
+        let exhausted = turn(hold.clone(), None);
+        assert_eq!(state(&exhausted), ("auto", "failed", 2));
+        assert!(
+            note(&exhausted).contains("does not retry that on its own"),
+            "{exhausted}"
+        );
+        let unpaid = turn(None, None);
+        assert_eq!(state(&unpaid), ("auto", "failed", 2));
+        assert!(note(&unpaid).contains("at least every"), "{unpaid}");
     }
 }

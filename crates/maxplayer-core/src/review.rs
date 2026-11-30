@@ -387,6 +387,19 @@ fn reviewer_error(code: &str) -> String {
         format!("review: reviewer error ({code}); next step blocked; explicit retry available")
     }
 }
+/// Reviewer codes that refuse a request for load or age before any provider call: the requester's
+/// rate window is used up, the queue is full, or the request is older than its window. Asking again
+/// later (a new request) is the remedy and costs no provider call, so the buyer's delivery watcher
+/// retries these on its own with a backoff (`buyer::settlement::ThrottleRetries`).
+pub const THROTTLE_CODES: [&str; 3] = ["rate_limited", "queue_full", "stale_request"];
+/// True when `error` is exactly a [`THROTTLE_CODES`] reviewer error as `reviewer_error` builds it
+/// (a recorded review status stores it unwrapped). Exact, so a relay refusal whose free-text reason
+/// quotes one is not read as a throttle.
+pub fn throttled(error: &str) -> bool {
+    THROTTLE_CODES
+        .iter()
+        .any(|code| error == reviewer_error(code))
+}
 /// #1228: a review request the relay did not accept because it refused this key's sign-in names
 /// that refusal (and the link hint). Other review errors (an unavailable offer, a reviewer
 /// timeout) are not about the write and are left as they are.
@@ -1706,11 +1719,19 @@ const VIEW_REVIEW_THROTTLE_SECS: u64 = 30;
 /// Agent-facing read boundary. Failed/unreviewed delivery payloads never enter an MCP
 /// agent context. Review only the newest result from the awarded seller per read; other
 /// results remain metadata-only. Acceptance still independently verifies the signed result.
+///
+/// `watcher_retry` is the result event whose throttled review the buyer delivery watcher still has
+/// tries for. While it does, a recorded throttle for that event is reused rather than re-requested,
+/// whenever the watcher's next try is due: the watcher owns the retry (its backoff and per-minute
+/// budget), and a re-request from a read counts against the same per-key limit and restarts that
+/// backoff. Without one (a settled job, a manual award, every try used) a throttle is reused for the
+/// usual 30 s like any other failure.
 #[cfg(feature = "wallet")]
 pub async fn protect_job_view(
     home: &crate::home::MaxplayerHome,
     view: &mut crate::job_lifecycle::JobView,
     awarded_seller: Option<&str>,
+    watcher_retry: Option<&str>,
 ) -> BTreeMap<String, String> {
     let mut states = BTreeMap::new();
     let keys = crate::home::read_secret_key_hex(home)
@@ -1739,16 +1760,19 @@ pub async fn protect_job_view(
             // reviewer's 10/minute budget and hung every read for the full wait. A
             // recorded "passed" is never reused here — content exposure always
             // re-verifies the signed review (collect and accept are unthrottled).
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
             let recent_failure = state::read(&home.root, &subject.event).ok().filter(|s| {
                 s.subject == subject
                     && (s.state == "input_refused"
                         || (matches!(s.state.as_str(), "pending" | "error" | "policy_refused")
-                            && std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0)
-                                .saturating_sub(s.updated_unix)
-                                < VIEW_REVIEW_THROTTLE_SECS))
+                            && now.saturating_sub(s.updated_unix) < VIEW_REVIEW_THROTTLE_SECS)
+                        // A reviewer throttle the watcher will retry waits for the watcher.
+                        || (s.state == "error"
+                            && throttled(&s.detail)
+                            && watcher_retry == Some(subject.event.as_str())))
             });
             if let Some(status) = recent_failure {
                 Err(if status.state == "pending" {

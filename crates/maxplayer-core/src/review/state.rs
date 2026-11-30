@@ -295,6 +295,40 @@ mod tests {
         assert!(take_retry(root.path(), &s.event));
         assert!(queued_retries(root.path()).is_empty());
     }
+
+    /// The buyer's delivery watcher retries exactly the reviewer's load refusals on its own; every
+    /// other review error keeps the explicit-retry rule.
+    #[test]
+    fn only_reviewer_throttle_codes_read_as_throttled() {
+        for code in ["rate_limited", "queue_full", "stale_request"] {
+            let error = reviewer_error(code);
+            assert!(throttled(&error), "{error}");
+            assert_eq!(failure_state(&error), "error", "{error}");
+            // Exact only: a wrapped one, or a relay refusal quoting one, is not a throttle.
+            assert!(!throttled(&format!("accept: {error}")), "{error}");
+            assert!(
+                !throttled(&format!("review: relay refused the review request: {error}")),
+                "{error}"
+            );
+        }
+        for code in [
+            "provider_unavailable",
+            "provider_timeout",
+            "input_unavailable",
+            "private_transport_unavailable",
+            "invalid_subject",
+        ] {
+            assert!(!throttled(&reviewer_error(code)), "{code}");
+        }
+        for other in [
+            "review timed out",
+            CONFLICTING_RESULTS,
+            "rate_limited",
+            "review: reviewer error (rate_limited_soon); next step blocked",
+        ] {
+            assert!(!throttled(other), "{other}");
+        }
+    }
 }
 
 #[cfg(test)]

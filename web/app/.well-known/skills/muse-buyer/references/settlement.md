@@ -33,7 +33,8 @@ strictly in turn order (`settlement.turn` names the turn).
 `get_job` → `settlement.state` values:
 
 - `settling` — delivered; the daemon is verifying and paying it now. Re-check
-  shortly; do not call `collect`.
+  shortly; do not call `collect`. With an `error`, a newer daemon is waiting to retry
+  a reviewer throttle itself.
 - `settled` — done. The object carries `delivery`, `commit_oid`, `files`, `file_count` and
   `pay` (`state`, `amount_sats`, `attempt_id`). `delivery: "store"`: a git delivery kept in
   the buyer store, read with `read_delivery` (or extracted on purpose into a throwaway folder
@@ -43,7 +44,8 @@ strictly in turn order (`settlement.turn` names the turn).
 - `failed` — the daemon's settle was refused; `error` says why. Fix it (funds at a
   mint the seller accepts, for example), then `collect` to retry. A delivery review
   that did not finish (reviewer down, timed out, errored) is retried only by
-  `collect`; a review that refused the delivery cannot be overridden, because
+  `collect` (a newer daemon retries a reviewer throttle such as `rate_limited`
+  itself); a review that refused the delivery cannot be overridden, because
   `collect` re-runs the review.
 - `collect_required` — outside the automatic settle (an award or session turn with no
   reservation): call `collect` yourself.

@@ -251,7 +251,8 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    - `settling` — delivered, and the daemon is settling it now. `wait_for: "result"` returns the
      moment the result lands, a few seconds before the settle does, so this is what you usually see
      first, alongside `awarded_delivery_pending: true` and `reservation_state: "reserved"`. Re-check
-     shortly; do not call `collect`.
+     shortly; do not call `collect`. With an `error`, a daemon newer than 0.8.2 is waiting to retry
+     a reviewer throttle itself.
    - `settled` — paid (or free). The object carries `delivery` (`store` or `inline`, see below),
      `commit_oid`, `files`, `file_count`, `pay` (`state`, `amount_sats`, `attempt_id`) and
      `agent_used`/`model_used`, everything `collect` would return, and `results_path` only when
@@ -259,7 +260,9 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    - `failed` — the daemon's last settle was refused; `error` says why. Fix the cause (for example,
      fund the wallet at a mint the seller accepts), then call `collect` to retry, and read
      **maxplayer-debug-buying** if it keeps failing. A delivery review that did not finish (reviewer
-     unreachable, timed out or failed) is retried only by `collect`. A review that refused the
+     unreachable, timed out or failed) is retried only by `collect`, except a reviewer throttle
+     (`rate_limited`, `queue_full`, `stale_request`): a daemon newer than 0.8.2 retries that itself and
+     `get_job` reads `settling` meanwhile. A review that refused the
      delivery cannot be overridden: `collect` re-runs the review, so it refuses again.
    - `collect_required` (`mode: "manual"`) — delivered but outside the automatic settle: an award
      or session turn the daemon holds no reservation for. Call `collect` yourself

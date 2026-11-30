@@ -7,7 +7,7 @@ use crate::session::{FollowUp, FollowUpStatus, ReplyPreflight, UncollectedTurn};
 use nostr_sdk::JsonUtil;
 
 /// A turn the seller may still answer or the buyer still owes a decision on.
-fn live(turn: &BuyerTurn) -> bool {
+pub(super) fn live(turn: &BuyerTurn) -> bool {
     !matches!(turn.state.as_str(), "refused" | "no_response")
 }
 
@@ -888,7 +888,7 @@ async fn settle_turn_locked(
 
 /// Turn 1 of `job_id` is settled: its reservation is `spent`, or its free collect record exists
 /// (the same two facts [`facts`] reads as `turn1_collected`). No turn ≥ 2 settles before it.
-fn turn_one_settled(context: &BuyerContext, job_id: &str) -> bool {
+pub(super) fn turn_one_settled(context: &BuyerContext, job_id: &str) -> bool {
     matches!(
         context.store.reservation(job_id),
         Ok(Some((reservations::ReservationState::Spent, _)))
@@ -910,7 +910,7 @@ pub(super) fn turn_funds_held(context: &BuyerContext, turn: &BuyerTurn) -> bool 
 /// The lowest live turn that is not settled yet. Settling strictly in turn order is the rule
 /// (`settle_turn_locked` also refuses out of order): the watcher only ever looks at this one turn
 /// per job, so turn n is never paid while turn n − 1 is outstanding.
-fn next_unsettled_turn(turns: &[BuyerTurn]) -> Option<&BuyerTurn> {
+pub(super) fn next_unsettled_turn(turns: &[BuyerTurn]) -> Option<&BuyerTurn> {
     turns
         .iter()
         .filter(|t| live(t) && t.state != "collected")
@@ -1030,8 +1030,9 @@ async fn settle_job_turns(
         }
         // A failed or timed-out turn review is not retried from this background sweep (no unbounded
         // paid reviewer calls); `collect turn=<n>` retries it explicitly. A newer result from the
-        // awarded seller for this follow-up replaces the held one, exactly as on turn 1.
-        match settlement::turn_review_hold(context, job_id, &next.followup_id) {
+        // awarded seller for this follow-up replaces the held one, exactly as on turn 1. A reviewer
+        // throttle is retried here with a backoff, exactly as on turn 1.
+        let held = match settlement::turn_review_hold(context, job_id, &next.followup_id) {
             Ok(Some(status)) => {
                 let replacement = wake.is_some_and(|event| {
                     event.kind == nostr_sdk::Kind::Custom(crate::kinds::JOB_RESULT_KIND)
@@ -1048,19 +1049,27 @@ async fn settle_job_turns(
                                     .is_some_and(|author| author == award.seller_pubkey)
                             })
                 });
-                if !replacement {
+                // Only look here; the try is taken under the money lock (as on turn 1).
+                if !replacement && !settlement::throttle_retry_due(context, &status) {
                     return;
                 }
+                Some((settlement::HoldSeen::of(&status), (!replacement).then_some(status)))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id} turn {}: {error}", next.turn);
                 return;
             }
-            Ok(None) => {}
-        }
+            Ok(None) => None,
+        };
         // Serialize with `collect`, `reply`, award and reconcile, then re-read: a `collect` that
-        // won the lock may already have settled this turn, and it must not be paid again.
+        // won the lock may already have settled this turn, and it must not be paid again; or it
+        // re-ran the review into a new hold, which this sweep must not review again past.
         let guard = context.money_lock.lock().await;
+        let hold_now = settlement::turn_review_hold(context, job_id, &next.followup_id);
+        let still_held = matches!(hold_now, Ok(Some(_)));
+        if !settlement::hold_unchanged(hold_now, held.as_ref().map(|(seen, _)| seen)) {
+            return;
+        }
         let current = match context.store.turn(&next.followup_id) {
             Ok(Some(current)) => current,
             _ => return,
@@ -1071,6 +1080,18 @@ async fn settle_job_turns(
         }
         if current.state != "delivered" || !turn_funds_held(context, &current) {
             return;
+        }
+        // A try is spent only on a hold that is still there: a `collect` that cleared it (the
+        // review passed) leaves nothing to retry.
+        if let (true, Some((_, Some(status)))) = (still_held, &held) {
+            let Some(attempt) = settlement::take_throttle_retry(context, status) else {
+                return;
+            };
+            crate::opline!(
+                "buyer: delivery watcher retrying the delivery review of {job_id} turn {} after a reviewer throttle (try {attempt} of {})",
+                current.turn,
+                settlement::THROTTLE_RETRY_DELAYS_SECS.len()
+            );
         }
         let settled = settle_turn_locked(context, &current, &guard, pay).await;
         drop(guard);

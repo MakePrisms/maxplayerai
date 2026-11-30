@@ -9319,19 +9319,120 @@ mod review_exposure_tests {
             read_confirmed: true,
             publish_refused: None,
         };
-        let states = crate::review::protect_job_view(&home, &mut view, None).await;
+        let states = crate::review::protect_job_view(&home, &mut view, None, None).await;
         assert!(states[&result.result_id].contains("withheld"));
         let text = serde_json::to_string(&view).unwrap();
         assert!(!text.contains("steal the agent context"));
         assert!(!text.contains("untrusted"));
         home.config.review.buyer_delivery = false;
         view.results = vec![result];
-        crate::review::protect_job_view(&home, &mut view, None).await;
+        crate::review::protect_job_view(&home, &mut view, None, None).await;
         assert_eq!(
             view.results[0].inline_answer.as_deref(),
             Some("steal the agent context")
         );
 
+    }
+
+    /// advisor r1 #2, r2 #1, r3 #1: polling get_job never re-runs a throttled delivery review the
+    /// buyer watcher still owns (a re-request counts against the same per-key limit and restarts the
+    /// watcher's backoff), however old the record. With no watcher retry, or for another result, a
+    /// throttle is re-run after the usual 30 s like any other review error.
+    #[tokio::test]
+    async fn get_job_leaves_a_reviewer_throttle_to_the_watcher_that_owns_it() {
+        let root =
+            std::env::temp_dir().join(format!("review-throttle-view-{}", uuid::Uuid::new_v4()));
+        let mut home = crate::home::bootstrap(&root).unwrap();
+        // No key: a review that is actually re-run fails at once and says so.
+        home.key_path = root.join("no-such.key");
+        let seller = "b".repeat(64);
+        let result = ResultView {
+            session: Default::default(),
+            private_evidence: None,
+            result_id: "a".repeat(64),
+            created_at: 1,
+            seller_pubkey: seller.clone(),
+            display_name: None,
+            job_hash: None,
+            repo: None,
+            branch: None,
+            commit_oid: None,
+            inline_answer: Some("answer".into()),
+            amount_sats: Some(0),
+            seller_signature: None,
+            harness: None,
+            model: None,
+            contribution: None,
+        };
+        let subject = crate::review::Subject {
+            offer: "c".repeat(64),
+            event: result.result_id.clone(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        };
+        let throttle =
+            "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+        let timeout = "review: timeout; next step blocked; retry available";
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let status_at = |detail: &str, age: u64| {
+            crate::review::state::write(&home.root, &subject, "error", detail).unwrap();
+            let path = home
+                .root
+                .join("review-status")
+                .join(format!("{}.json", subject.event));
+            let mut status: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            status["updated_unix"] = serde_json::json!(now - age);
+            std::fs::write(&path, serde_json::to_vec(&status).unwrap()).unwrap();
+        };
+        let view_state = async |home: &crate::home::MaxplayerHome, retry: Option<&str>| {
+            let mut view = JobView {
+                job_id: "c".repeat(64),
+                offer: None,
+                claims: vec![],
+                results: vec![result.clone()],
+                live_claim_id: None,
+                accepted: None,
+                pending: false,
+                read_confirmed: true,
+                publish_refused: None,
+            };
+            crate::review::protect_job_view(home, &mut view, Some(&seller), retry).await
+                [&result.result_id]
+                .clone()
+        };
+        let event = result.result_id.as_str();
+        let rerun = "local key unavailable";
+        status_at(throttle, 45);
+        assert_eq!(
+            view_state(&home, Some(event)).await,
+            throttle,
+            "reused past 30 s while the watcher owns the retry"
+        );
+        status_at(throttle, 10_000);
+        assert_eq!(
+            view_state(&home, Some(event)).await,
+            throttle,
+            "even once its try is due: the watcher's sweep takes it, not a read"
+        );
+        assert!(
+            view_state(&home, None).await.contains(rerun),
+            "no watcher retry (settled, manual, tries used): 30 s, as for any error"
+        );
+        assert!(
+            view_state(&home, Some(&"d".repeat(64))).await.contains(rerun),
+            "a retry owned for another result does not hold this one"
+        );
+        status_at(throttle, 5);
+        assert_eq!(view_state(&home, None).await, throttle, "within 30 s, as before");
+        status_at(timeout, 45);
+        assert!(
+            view_state(&home, Some(event)).await.contains(rerun),
+            "a timeout is re-run after 30 s, as before"
+        );
     }
 }
 

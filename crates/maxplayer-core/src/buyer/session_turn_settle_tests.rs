@@ -1087,3 +1087,559 @@ async fn an_unverifiable_turn_failure_does_not_release_the_turn() {
     );
     assert_eq!(context.store.turn(&victim).unwrap().unwrap().state, "refused");
 }
+
+// ★ REVIEWER THROTTLE (rate_limited, queue_full, stale_request). The reviewer refuses these before
+// any provider call, so the watcher retries them itself once the backoff from the status's
+// `updated_unix` has passed, unlike a timeout or provider error, which stays held for an explicit
+// collect. While it waits, get_job reads `settling`, not `failed`.
+const THROTTLED: &str =
+    "review: reviewer error (rate_limited); next step blocked; explicit retry available";
+
+fn write_hold(context: &BuyerContext, job: &str, event: &str, state: &str, detail: &str) {
+    crate::review::state::write(
+        &context.home.root,
+        &crate::review::Subject {
+            offer: job.to_owned(),
+            event: event.to_owned(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        },
+        state,
+        detail,
+    )
+    .expect("review status");
+}
+
+/// Move the job's held review status `secs` into the past, as if it had been written then.
+fn age_hold(context: &BuyerContext, job: &str, secs: u64) {
+    let path = context
+        .home
+        .root
+        .join("review-job-status")
+        .join(format!("{job}.json"));
+    let mut status: crate::review::state::Status =
+        serde_json::from_slice(&std::fs::read(&path).expect("hold")).expect("status");
+    status.updated_unix -= secs;
+    std::fs::write(&path, serde_json::to_vec(&status).expect("json")).expect("write hold");
+}
+
+fn throttle_tries(context: &BuyerContext, event: &str) -> u32 {
+    context.throttle_retries.lock().unwrap().tries(event)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_turn_review_is_retried_by_the_watcher_after_its_backoff() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x302);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a2),
+            &hex(0xa3a3),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    let two = seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    let pay = FakePay::default();
+
+    // A timeout, however old, stays held: explicit collect only.
+    write_hold(context, &job, &result, "error", "review timed out");
+    age_hold(context, &job, 10_000);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert!(
+        pay.calls().is_empty(),
+        "a timeout is not retried in the background"
+    );
+
+    // A fresh throttle waits out its backoff, and get_job says the daemon is on it.
+    write_hold(context, &job, &result, "error", THROTTLED);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert!(pay.calls().is_empty(), "not before the first backoff");
+    let hint = settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+    assert_eq!(
+        (&hint["state"], &hint["turn"], &hint["error"]),
+        (&json!("settling"), &json!(2), &json!(THROTTLED)),
+        "{hint}"
+    );
+
+    // Once due, the watcher retries the turn's settle (review included) by itself.
+    age_hold(context, &job, 70);
+    session_reply::settle_delivered_turns(context, None, &pay).await;
+    assert_eq!(pay.calls(), vec![2], "retried once its backoff passed");
+    assert_eq!(throttle_tries(context, &result), 1);
+    assert_eq!(
+        context.store.turn(&two).unwrap().unwrap().state,
+        "collected"
+    );
+}
+
+// Turn 1 goes through the same gate in `settle_awarded`: a due throttle passes the hold (one try
+// counted, then the real settle path runs), a fresh one or a timeout does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_throttled_turn_one_review_passes_the_watcher_hold_after_its_backoff() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x304);
+    let result = result_of(&job, 1);
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job, 100, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a4),
+            &hex(0xa3a4),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    assert_eq!(
+        context.store.awarded_unsettled_job_ids().expect("work set"),
+        vec![job.clone()],
+        "the job is in the watcher's work set, so a held review is what stops it"
+    );
+
+    write_hold(context, &job, &result, "error", "review timed out");
+    age_hold(context, &job, 10_000);
+    settle_awarded(context, None).await;
+    assert_eq!(throttle_tries(context, &result), 0, "a timeout stays held");
+
+    write_hold(context, &job, &result, "error", THROTTLED);
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        0,
+        "not before the first backoff"
+    );
+    let hint = settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+    assert_eq!(
+        (&hint["state"], &hint["turn"]),
+        (&json!("settling"), &json!(1)),
+        "{hint}"
+    );
+
+    age_hold(context, &job, 70);
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        1,
+        "the due retry passed the hold"
+    );
+    // Nothing new was written (no delivery on the relay), so the next try waits for the second
+    // backoff instead of firing on every pass.
+    settle_awarded(context, None).await;
+    assert_eq!(
+        throttle_tries(context, &result),
+        1,
+        "the second try waits for its own backoff"
+    );
+}
+
+
+/// Like a live reviewer throttle: every call records the throttle as the turn's review hold and
+/// refuses with it, so the watcher also records a settle refusal, as in production.
+#[derive(Default)]
+struct ThrottledPay {
+    calls: std::sync::Mutex<Vec<u32>>,
+}
+
+impl TurnPay for ThrottledPay {
+    fn pay<'a>(
+        &'a self,
+        home: &'a MaxplayerHome,
+        _gate: Option<&'a mut BudgetGate>,
+        row: &'a BuyerTurn,
+        _earlier: &'a [String],
+    ) -> TurnPayFuture<'a> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(row.turn);
+            crate::review::state::write(
+                &home.root,
+                &crate::review::Subject {
+                    offer: row.job_id.clone(),
+                    event: result_of(&row.job_id, row.turn),
+                    kind: crate::kinds::JOB_RESULT_KIND,
+                    commit: None,
+                },
+                "error",
+                THROTTLED,
+            )
+            .expect("review status");
+            Err(collect::CollectError::Integrity(format!("accept: {THROTTLED}")))
+        })
+    }
+}
+
+/// Let `secs` pass for the watcher's throttle retries: the held status and every try's start.
+fn rewind(context: &BuyerContext, job: &str, secs: u64) {
+    age_hold(context, job, secs);
+    context.throttle_retries.lock().unwrap().rewind(secs);
+}
+
+// ★ advisor r1 #1/#7: a LIVE throttle (the watcher's own settle hit it, so a settle refusal is
+// recorded too) reads `settling` while tries remain; each due try re-runs the settle; after the
+// last one the 7th is not taken and get_job says collect; a replacement result still settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_throttle_reads_settling_until_its_tries_run_out() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x306);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a6),
+            &hex(0xa3a6),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    let two = seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    let throttled = ThrottledPay::default();
+    let calls = || throttled.calls.lock().unwrap().len();
+    let hint = || settlement::hint(&settlement::facts(context, &job, true, true).expect("facts"));
+
+    session_reply::settle_delivered_turns(context, None, &throttled).await;
+    assert_eq!(calls(), 1, "the first settle hit the throttle");
+    let settling = hint();
+    assert_eq!(
+        (&settling["state"], &settling["turn"], &settling["error"]),
+        (&json!("settling"), &json!(2), &json!(THROTTLED)),
+        "a recorded settle refusal does not hide the retry: {settling}"
+    );
+
+    for (n, delay) in settlement::THROTTLE_RETRY_DELAYS_SECS.iter().enumerate() {
+        session_reply::settle_delivered_turns(context, None, &throttled).await;
+        assert_eq!(calls(), n + 1, "try {} waits for its backoff", n + 1);
+        rewind(context, &job, *delay);
+        session_reply::settle_delivered_turns(context, None, &throttled).await;
+        assert_eq!(calls(), n + 2, "try {} re-ran the settle", n + 1);
+        assert_eq!(throttle_tries(context, &result), n as u32 + 1);
+    }
+    rewind(context, &job, 10_000);
+    session_reply::settle_delivered_turns(context, None, &throttled).await;
+    assert_eq!(calls(), 7, "no 7th try");
+    let failed = hint();
+    assert_eq!((&failed["state"], &failed["turn"]), (&json!("failed"), &json!(2)), "{failed}");
+    assert!(
+        failed["note"].as_str().unwrap().contains("does not retry that on its own"),
+        "{failed}"
+    );
+
+    let pay = FakePay::default();
+    session_reply::settle_delivered_turns(
+        context,
+        Some(&turn_result_event(&seller, &job, &two)),
+        &pay,
+    )
+    .await;
+    assert_eq!(pay.calls(), vec![2], "a replacement result is settled after the tries ran out");
+    assert_eq!(context.store.turn(&two).unwrap().unwrap().state, "collected");
+}
+
+// ★ advisor r1 #7: `reply` on a turn the watcher will retry after a live throttle (hold AND
+// settle refusal) waits instead of pointing at collect.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reply_waits_on_a_live_throttle() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 2).await;
+    let result = deliver_turn_two(&daemon, &session, "turn two answer", None).await;
+    crate::review::state::write(
+        &context.home.root,
+        &crate::review::Subject {
+            offer: session.job_id.clone(),
+            event: result.id.to_hex(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: None,
+        },
+        "error",
+        THROTTLED,
+    )
+    .expect("review status");
+    settlement::note_refusal(
+        context,
+        &session.followup_id,
+        Some(format!("accept: {THROTTLED}")),
+    );
+    let refused = reply_to(context, &session.job_id).await.unwrap_err();
+    assert!(refused.starts_with("turn 2 is still settling"), "{refused}");
+    assert_nothing_started(context, &session);
+}
+
+
+// ★ advisor r2 #2/#5: the watcher looks at a due throttle, then waits for the money lock held by a
+// concurrent collect, which re-runs the review into a timeout. Under the lock the watcher sees the
+// hold changed and settles nothing, and the skipped pass costs no try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hold_changed_while_waiting_for_the_money_lock_is_not_retried() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x308);
+    let now = now_unix();
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc1a8),
+            &hex(0xa3a8),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    context
+        .store
+        .convert_to_spent(&job, 100, now)
+        .expect("turn 1 spent");
+    seed_turn(context, &job, 2, "delivered");
+    let result = result_of(&job, 2);
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+
+    let pay = Arc::new(FakePay::default());
+    let guard = context.money_lock.lock().await;
+    let watcher = {
+        let context = daemon.context.clone();
+        let pay = pay.clone();
+        tokio::spawn(async move {
+            session_reply::settle_delivered_turns(&context, None, &*pay).await;
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!watcher.is_finished(), "the watcher waits for the money lock");
+    write_hold(context, &job, &result, "error", "review timed out");
+    drop(guard);
+    watcher.await.expect("watcher pass");
+    assert!(pay.calls().is_empty(), "no settle past a hold written meanwhile");
+    assert_eq!(throttle_tries(context, &result), 0, "a skipped pass costs no try");
+}
+
+
+/// The job's turn-1 hold as the watcher reads it.
+fn job_hold(context: &BuyerContext, job: &str) -> crate::review::state::Status {
+    settlement::auto_settle_review_hold(context, job)
+        .expect("hold read")
+        .expect("a hold")
+}
+
+/// Use up every throttle try for the hold the watcher currently reads on `job` (turn 1 or a turn).
+fn exhaust_tries(context: &BuyerContext, job: &str, status: impl Fn() -> crate::review::state::Status) {
+    for _ in 0..settlement::THROTTLE_RETRY_DELAYS_SECS.len() {
+        rewind(context, job, 10_000);
+        assert!(settlement::take_throttle_retry(context, &status()).is_some());
+    }
+}
+
+// ★ advisor r3 #3/#4: get_job leaves a throttle to the watcher exactly when the watcher owns it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn get_job_knows_which_throttle_the_watcher_owns() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let now = now_unix();
+    let award = |job: &str, n: u64| {
+        context
+            .store
+            .record_award(
+                job,
+                &hex(0xc100 + n),
+                &hex(0xa300 + n),
+                &seller.public_key().to_hex(),
+                100,
+                now,
+            )
+            .expect("award");
+    };
+
+    // Turn 1, reserved: owned while it is a throttle with tries left.
+    let one = hex(0x30a);
+    let result = result_of(&one, 1);
+    context.store.reserve(&one, 100, 1_000_000, now).expect("reserve");
+    award(&one, 0xa);
+    write_hold(context, &one, &result, "error", THROTTLED);
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), Some(result.clone()));
+    // ★ advisor r4 #1: a watcher that has made no settle pass for WATCHER_STALL_SECS (wedged or
+    // dead) no longer owns it; its next pass, even one that settles nothing, takes it back.
+    let stall = settlement::WATCHER_STALL_SECS + 1;
+    context
+        .watcher_pass_unix
+        .store(now_unix() - stall, std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "stalled watcher");
+    settle_awarded(context, None).await;
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), Some(result.clone()));
+    write_hold(context, &one, &result, "error", "review timed out");
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "not a throttle");
+    write_hold(context, &one, &result, "error", THROTTLED);
+    exhaust_tries(context, &one, || job_hold(context, &one));
+    assert_eq!(settlement::watcher_throttle_retry(context, &one), None, "every try used");
+
+    // Turn 1 without a reservation (a manual award, or settled): not the watcher's.
+    let manual = hex(0x30c);
+    award(&manual, 0xc);
+    write_hold(context, &manual, &result_of(&manual, 1), "error", THROTTLED);
+    assert_eq!(settlement::watcher_throttle_retry(context, &manual), None);
+
+    // Turn 2: owned only once turn 1 is settled, while turn 2 is delivered and its price held.
+    // (Turn 1 not reserved here: a reserved, unsettled turn 1 is the turn-1 case above.)
+    let two_job = hex(0x30e);
+    award(&two_job, 0xe);
+    let two = seed_turn(context, &two_job, 2, "delivered");
+    let two_result = result_of(&two_job, 2);
+    write_hold(context, &two_job, &two_result, "error", THROTTLED);
+    assert_eq!(
+        settlement::watcher_throttle_retry(context, &two_job),
+        None,
+        "turn 1 is not settled yet, so the watcher's turn pass does not run"
+    );
+    context.store.reserve(&two_job, 100, 1_000_000, now).expect("reserve");
+    context.store.convert_to_spent(&two_job, 100, now).expect("turn 1 spent");
+    assert_eq!(
+        settlement::watcher_throttle_retry(context, &two_job),
+        Some(two_result.clone())
+    );
+    context
+        .store
+        .set_turn_state(&two, "collected", Some(&two_result), now)
+        .expect("collected");
+    assert_eq!(settlement::watcher_throttle_retry(context, &two_job), None, "settled");
+}
+
+// ★ advisor r3 #2/#5: turn 1. While the watcher waits for the money lock, a collect either clears
+// the hold (the review passed) or settles the job. Neither costs the watcher a try, and a settled
+// job is not settled again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_one_hold_cleared_or_settled_while_waiting_for_the_money_lock_costs_no_try() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let seller = Keys::generate();
+    let job = hex(0x310);
+    let result = result_of(&job, 1);
+    let now = now_unix();
+    context.store.reserve(&job, 100, 1_000_000, now).expect("reserve");
+    context
+        .store
+        .record_award(
+            &job,
+            &hex(0xc110),
+            &hex(0xa310),
+            &seller.public_key().to_hex(),
+            100,
+            now,
+        )
+        .expect("award");
+    let hold_path = context
+        .home
+        .root
+        .join("review-job-status")
+        .join(format!("{job}.json"));
+    let race = |meanwhile: Box<dyn FnOnce() + Send>| {
+        let context = daemon.context.clone();
+        async move {
+            let guard = context.money_lock.lock().await;
+            let watcher = {
+                let context = context.clone();
+                tokio::spawn(async move { settle_awarded(&context, None).await })
+            };
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            assert!(!watcher.is_finished(), "the watcher waits for the money lock");
+            meanwhile();
+            drop(guard);
+            watcher.await.expect("watcher pass");
+        }
+    };
+
+    // The hold is cleared (a collect's review passed).
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+    let path = hold_path.clone();
+    race(Box::new(move || std::fs::remove_file(path).expect("clear hold"))).await;
+    assert_eq!(throttle_tries(context, &result), 0, "no hold left to retry");
+
+    // The job is settled (a collect paid it).
+    write_hold(context, &job, &result, "error", THROTTLED);
+    age_hold(context, &job, 70);
+    let store_context = daemon.context.clone();
+    let settled_job = job.clone();
+    race(Box::new(move || {
+        store_context
+            .store
+            .convert_to_spent(&settled_job, 100, now_unix())
+            .expect("settled meanwhile");
+    }))
+    .await;
+    assert_eq!(throttle_tries(context, &result), 0, "a settled job is left alone");
+}
+
+
+// ★ advisor r4 #2: get_job's settlement reports the turn the watcher settles: the live retry of a
+// turn, not its failed attempt (even one with a later deadline), and after the retry settles still
+// the retry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_settlement_hint_reports_the_live_retry_of_a_turn_not_its_failed_attempt() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let job = hex(0x320);
+    let now = now_unix();
+    let failed = hex(0xf320);
+    context
+        .store
+        .put_turn(&failed, &job, 2, "{}", 100, now as u64 + 7_200, now)
+        .expect("failed attempt");
+    context
+        .store
+        .set_turn_state(&failed, "no_response", None, now)
+        .expect("no_response");
+    let latest = || {
+        let turn = settlement::facts(context, &job, true, true)
+            .expect("facts")
+            .latest_turn
+            .expect("a turn");
+        (turn.turn, turn.state)
+    };
+    assert_eq!(latest(), (2, "no_response".to_owned()), "only the failed attempt");
+    let retry = seed_turn(context, &job, 2, "delivered");
+    assert_eq!(latest(), (2, "delivered".to_owned()), "the live retry");
+    context
+        .store
+        .set_turn_state(&retry, "collected", Some(&result_of(&job, 2)), now)
+        .expect("collected");
+    assert_eq!(latest(), (2, "collected".to_owned()), "the settled retry");
+    // A later failed turn still shows once nothing is left to settle.
+    let three = hex(0xf321);
+    context
+        .store
+        .put_turn(&three, &job, 3, "{}", 100, now as u64 + 3_600, now)
+        .expect("turn 3");
+    context
+        .store
+        .set_turn_state(&three, "refused", None, now)
+        .expect("refused");
+    assert_eq!(latest(), (3, "refused".to_owned()));
+}
+
