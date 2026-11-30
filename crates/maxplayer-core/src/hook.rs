@@ -289,20 +289,25 @@ impl WireAnswer {
 pub const BUYER_REASON_MAX_BYTES: usize = 200;
 
 /// A hook's `cannot_deliver` reason as the buyer reads it: control characters (newlines included)
-/// become spaces, whitespace runs collapse, and the text is capped at [`BUYER_REASON_MAX_BYTES`] on
-/// a character boundary (`…` marks a cut), so the size details a hook puts first are kept. `None`
-/// when nothing printable is left. It travels inside the job's feedback content, which a private
-/// job encrypts to the buyer.
+/// become spaces, whitespace runs collapse, invisible format characters (bidi overrides, zero-width
+/// characters, tag characters: [`crate::gateway::is_invisible_format`]) are dropped, and the text is
+/// capped at [`BUYER_REASON_MAX_BYTES`] on a character boundary (`…` marks a cut), so the size
+/// details a hook puts first are kept. `None` when nothing printable is left. It travels inside the
+/// job's feedback content, which a private job encrypts to the buyer.
 pub fn buyer_reason(reason: &str) -> Option<String> {
     let mut cleaned = String::new();
-    for word in reason
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|w| !w.is_empty())
-    {
+    for word in reason.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let mut visible = word
+            .chars()
+            .filter(|c| !crate::gateway::is_invisible_format(*c))
+            .peekable();
+        if visible.peek().is_none() {
+            continue;
+        }
         if !cleaned.is_empty() {
             cleaned.push(' ');
         }
-        cleaned.push_str(word);
+        cleaned.extend(visible);
     }
     if cleaned.is_empty() {
         return None;
@@ -1554,6 +1559,13 @@ mod tests {
     fn a_cannot_deliver_reason_reaches_the_buyer_on_one_line_and_capped() {
         assert_eq!(buyer_reason(""), None);
         assert_eq!(buyer_reason(" \n\u{0}\u{1b} "), None);
+        // Invisible format characters (bidi overrides, zero-width, tag characters) are dropped, not
+        // turned into spaces; a reason made only of them is none.
+        assert_eq!(buyer_reason("\u{200b}\u{202e} \u{e0041}"), None);
+        assert_eq!(
+            buyer_reason("answer\u{202e} is\u{200b} 5950\u{2066} bytes\u{e0041}"),
+            Some("answer is 5950 bytes".into())
+        );
         // The 0.8.2 soak's reason, as a hook wrote it.
         assert_eq!(
             buyer_reason("answer is 5950 bytes,\nover the 4076-byte inline cap\r\n"),

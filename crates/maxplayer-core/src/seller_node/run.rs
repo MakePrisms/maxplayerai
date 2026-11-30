@@ -23861,6 +23861,90 @@ esac"#
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #1473 review (advisor-2 r1) M2: a hook's over-long answer on a FOLLOW-UP names its size to the
+    /// buyer too (after the limit text, before the follow-up id); the turn is refused and the session
+    /// stays parked for a shorter reply. Red-on-revert: drop `said` from `call_hook_turn`'s
+    /// `TooLarge` arm and the size is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hook_turn_that_overran_tells_the_buyer_the_answers_size() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let over = "y".repeat(INLINE_ANSWER_MAX_BYTES + 10);
+        let (runner, root) = boot_hook_session_seller_tweaked(
+            "hook-session-overran",
+            &relay_url,
+            "done",
+            0,
+            true,
+            false,
+            |home| {
+                let script = format!(
+                    r#"line=$(cat)
+case "$line" in
+  *'"event":"ping"'*|*'"event":"close"'*) exit 0;;
+  *) printf '%s' '{{"status":"done","answer":"{over}"}}';;
+esac"#
+                );
+                home.config.agents.insert(
+                    "my-hook".to_owned(),
+                    crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]),
+                );
+            },
+        )
+        .await;
+        let buyer_hex = Keys::generate().public_key().to_hex();
+        let job_id = "c".repeat(64);
+        seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
+        seed_hook_turn_one(&runner, &job_id, &buyer_hex);
+        let fid = "f".repeat(64);
+        record_hook_followup_due(
+            &runner,
+            &fid,
+            &job_id,
+            2,
+            "the long one, please",
+            now_secs_for_test() + 3_600,
+        );
+        tokio::task::LocalSet::new()
+            .run_until(runner.run_turn(&fid))
+            .await;
+
+        let store = runner.node.store();
+        assert_eq!(
+            store.turn(&fid).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused)
+        );
+        assert_eq!(
+            store.session(&job_id).expect("read").map(|s| s.state),
+            Some(crate::session::SessionState::Parked),
+            "the session stays open for a shorter reply"
+        );
+        let feedback = pre_run_feedback(&relay_url, &job_id).await;
+        let turn = feedback
+            .iter()
+            .find(|e| e.content.contains(&format!("follow-up {fid}")))
+            .unwrap_or_else(|| panic!("the turn's feedback: {feedback:?}"));
+        assert_eq!(
+            tag_value(turn, "reason_code", 1).as_deref(),
+            Some("delivery_failed")
+        );
+        assert!(
+            turn.content
+                .contains(&format!("{INLINE_ANSWER_MAX_BYTES}-byte inline limit"))
+                && turn.content.ends_with(&format!(
+                    "; the answer was {} bytes (follow-up {fid})",
+                    over.len()
+                )),
+            "the limit, then the answer's size: {}",
+            turn.content
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// The instinct-swarm case of the same soak, on turn 1: a hook that declines a single-turn job
     /// now tells the buyer why, and an over-long answer names its size as well as the limit.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

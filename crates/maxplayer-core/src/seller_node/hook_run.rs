@@ -842,6 +842,22 @@ fn write_tree(repo: &git2::Repository, tree: &git2::Tree<'_>, dir: &std::path::P
 mod tests {
     use super::*;
 
+    /// A blank (or only-invisible) hook reason leaves the static text alone; a real one follows it.
+    #[test]
+    fn a_declined_turn_one_feedback_is_the_static_text_then_the_hooks_reason() {
+        for blank in ["", " \n\t", "\u{200b}\u{202e}"] {
+            assert_eq!(
+                hook_declined_feedback(blank),
+                HOOK_DELIVERY_REFUSED_FEEDBACK,
+                "{blank:?}"
+            );
+        }
+        assert_eq!(
+            hook_declined_feedback("needs\nfiles"),
+            format!("{HOOK_DELIVERY_REFUSED_FEEDBACK}; the seller's hook said: needs files")
+        );
+    }
+
     fn baseline(entries: &[(&str, &[u8], i32)]) -> (tempfile::TempDir, String) {
         let dir = tempfile::tempdir().expect("tmp");
         let repo = git2::Repository::init_bare(dir.path()).expect("bare");
