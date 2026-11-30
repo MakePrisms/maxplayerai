@@ -88,6 +88,8 @@ or failure (nothing was published unless the message says so).
    at or before the job's `starts` and `membership.since <= starts`. A membership published while
    one of the swarm's jobs is running counts from its next job, and `join` says "counts from the
    swarm's next job". Membership and acceptance persist across swarm jobs; minutes are per day.
+   Keep the seller daemon running with its heartbeat at the default 5-minute cadence (or faster):
+   the buyer sends nothing to a seat whose newest heartbeat is over 15 minutes old.
 
 4. Change daily minutes (or the note) with `join` again; it keeps `since`:
 

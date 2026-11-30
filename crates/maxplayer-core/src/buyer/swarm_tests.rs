@@ -1898,6 +1898,37 @@ async fn a_noted_new_job_keeps_its_note_through_a_failed_post_and_its_deadline()
     );
 }
 
+/// Status for a job: the queue with each pinned task's `held`, as `swarm_job_status` builds it.
+fn queue_now(e: &Engine, now: u64) -> Vec<Value> {
+    let job = e.store.swarm_job("math-1").unwrap().unwrap();
+    let queued: Vec<TaskRow> = e
+        .store
+        .swarm_tasks("math-1")
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.state == "queued")
+        .collect();
+    queue_view(&queued, &members_view(&job.members_json, now), has_members_snapshot(&job))
+}
+
+fn held_of(queue: &[Value], id: i64) -> Value {
+    queue
+        .iter()
+        .find(|q| q["id"] == id)
+        .map(|q| q["held"].clone())
+        .unwrap_or_else(|| panic!("task {id} queued: {queue:?}"))
+}
+
+fn pinned(e: &Engine, seller: &str, duration_secs: u64, max_sats: u64) -> i64 {
+    let t = NewTask {
+        text: format!("pinned {duration_secs}"),
+        duration_secs,
+        max_sats,
+        seller: Some(seller.to_owned()),
+        ..NewTask::default()
+    };
+    e.store.queue_swarm_task("math-1", &t, "agent", T0 as i64).unwrap()
+}
 
 /// A member whose newest announcement is older than [`SEAT_OFFLINE_SECS`] gets nothing, and
 /// `idle_reason` counts it offline. In the 0.8.2 soak a seat last heard from ~17 minutes earlier
@@ -1908,111 +1939,137 @@ async fn a_noted_new_job_keeps_its_note_through_a_failed_post_and_its_deadline()
 async fn an_offline_seat_gets_no_task_and_status_says_why() {
     let fx = Fx::math(1, 10, 10_000, "public");
     let e = fx.engine(false);
-    let pinned = NewTask {
-        text: "t1".into(),
-        duration_secs: 1_200,
-        max_sats: 100,
-        seller: Some(fx.seller(0)),
-        ..NewTask::default()
-    };
-    let id = e.store.queue_swarm_task("math-1", &pinned, "agent", T0 as i64).unwrap();
+    let id = pinned(&e, &fx.seller(0), 1_200, 100);
     // The seat's newest beat is 1,057 s old at T0: read (under 30 min) but offline (over 15 min).
     *fx.stub.beat_at.lock().unwrap() = Some(T0 - 1_057);
     fx.at(T0);
     e.tick(&fx.stub).await.unwrap();
     assert_eq!(task(&e, id).state, "queued", "nothing is posted to an offline seat");
     assert!(fx.stub.posts().is_empty());
-    let job = e.store.swarm_job("math-1").unwrap().unwrap();
-    let why = job.idle_reason.clone().unwrap();
+    let why = e.store.swarm_job("math-1").unwrap().unwrap().idle_reason.unwrap();
     assert!(why.contains("1 offline (newest heartbeat over 15 min old)"), "{why}");
-    let queue = queue_view(&[task(&e, id)], &members_view(&job.members_json, T0 + 5), job.ends, T0 + 5);
-    assert_eq!(queue[0]["held"], "held: seller offline, heartbeat 17 min old", "{queue:?}");
-
-    // A fresh beat: the task goes out, and nothing holds it any more.
-    *fx.stub.beat_at.lock().unwrap() = None;
+    assert_eq!(held_of(&queue_now(&e, T0 + 5), id), "held: seller offline, heartbeat 17 min old");
+    // The boundary: exactly 900 s old is still live.
+    *fx.stub.beat_at.lock().unwrap() = Some(T0 + 60 - SEAT_OFFLINE_SECS);
     fx.at(T0 + 60);
     e.tick(&fx.stub).await.unwrap();
     assert_eq!(task(&e, id).state, "posted");
-    let job = e.store.swarm_job("math-1").unwrap().unwrap();
-    assert!(job.idle_reason.is_none(), "{:?}", job.idle_reason);
+    assert!(e.store.swarm_job("math-1").unwrap().unwrap().idle_reason.is_none());
 }
 
-/// `held` on a pinned queued task, from the members snapshot: offline (stale or no announcement),
-/// not a member, not accepting, not the minutes for this task, and a warning once the seller's
-/// earlier pinned tasks (a session's planned turns) leave too few minutes for it. bob-grok-bot ran
-/// out after 2 of 5 turns in the 0.8.2 soak. Unpinned tasks, and a queue with no snapshot yet, show
-/// nothing.
+/// `held` is what dispatch decided on its last tick, never re-derived: each case below runs a real
+/// tick and checks the task stayed queued AND says why. A held task does not count against the
+/// seller's minutes for the tasks after it, and a runnable pinned task after a held one goes out.
 #[tokio::test]
-async fn a_pinned_task_says_why_it_is_held_or_may_not_run_today() {
+async fn a_pinned_task_says_exactly_why_dispatch_held_it() {
+    // Rate 10, budget 50, 120 minutes per member (the fixture's), job ends at T0 + 6 h.
+    let fx = Fx::math(1, 10, 50, "public");
+    let e = fx.engine(false);
+    let me = fx.seller(0);
+    let price = pinned(&e, &me, 1_200, 5);
+    let long = pinned(&e, &me, 3 * 3_600, 100);
+    let stranger = pinned(&e, &"f".repeat(64), 1_200, 100);
+    let runnable = pinned(&e, &me, 1_200, 100);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    let queue = queue_now(&e, T0);
+    assert_eq!(held_of(&queue, price), "held: seller's price 10 sats is above this task's max_sats 5");
+    assert_eq!(held_of(&queue, long), "held: seller has 120 min left today; this task needs 180 min");
+    assert_eq!(
+        held_of(&queue, stranger),
+        "held: the pinned seller is not an eligible member of this swarm job"
+    );
+    assert_eq!(task(&e, runnable).state, "posted", "a held task does not block the next one");
+
+    // Behind the running task: waiting, not held.
+    let behind = pinned(&e, &me, 1_200, 100);
+    fx.at(T0 + 10);
+    e.tick(&fx.stub).await.unwrap();
+    let queue = queue_now(&e, T0 + 10);
+    assert_eq!(held_of(&queue, behind), Value::Null);
+    // Still explained while the seller is busy (its minutes left tick down as the task runs).
+    let long_held = held_of(&queue, long);
+    let long_held = long_held.as_str().unwrap_or_default();
+    assert!(
+        long_held.starts_with("held: seller has 1") && long_held.ends_with("this task needs 180 min"),
+        "{long_held}"
+    );
+
+    // Budget: 50 sats, 10 committed; deliver it so the seller is free, then queue past the budget.
+    let job_id = fx.stub.job_ids()[0].clone();
+    fx.stub.deliver(&job_id);
+    fx.at(T0 + 300);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, behind).state, "posted");
+    let job_id = fx.stub.job_ids()[1].clone();
+    fx.stub.deliver(&job_id);
+    for _ in 0..3 {
+        let _ = pinned(&e, &me, 1_200, 100);
+    }
+    fx.at(T0 + 600);
+    e.tick(&fx.stub).await.unwrap();
+    let job_id = fx.stub.job_ids()[2].clone();
+    fx.stub.deliver(&job_id);
+    fx.at(T0 + 900);
+    e.tick(&fx.stub).await.unwrap();
+    let over = pinned(&e, &me, 1_200, 100);
+    let job_id = fx.stub.job_ids()[3].clone();
+    fx.stub.deliver(&job_id);
+    fx.at(T0 + 1_200);
+    e.tick(&fx.stub).await.unwrap();
+    let job_id = fx.stub.job_ids()[4].clone();
+    fx.stub.deliver(&job_id);
+    fx.at(T0 + 1_500);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(fx.stub.job_ids().len(), 5, "five paid tasks spent the 50-sat budget");
+    assert_eq!(
+        held_of(&queue_now(&e, T0 + 1_500), over),
+        "held: its price 10 sats would exceed the job's remaining budget (0 sats)"
+    );
+
+    // The job's end: a 20-minute task with 10 minutes of the job left.
+    let ends = T0 + 6 * 3_600;
+    let late = pinned(&e, &me, 1_200, 100);
+    fx.at(ends - 600);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        held_of(&queue_now(&e, ends - 600), late),
+        "held: this task would run past the swarm job's end"
+    );
+}
+
+/// The planned-turns warning (bob-grok-bot ran out after 2 of 5 turns in the 0.8.2 soak): pinned
+/// tasks waiting behind the seller's running task add up, and those the seller's minutes left today
+/// cannot cover after the earlier ones are warned. Held tasks are not counted; a task that runs
+/// until the job's end counts its 5-minute floor, and the warning then says "at least".
+#[test]
+fn planned_turns_past_the_sellers_minutes_are_warned() {
     let fx = Fx::math(1, 10, 10_000, "public");
     let e = fx.engine(false);
-    let now = T0 + 600;
-    let ends = T0 + 6 * 3_600;
-    let queue = |seller: &str, n: usize| -> Vec<TaskRow> {
-        (0..n)
-            .map(|i| {
-                let t = NewTask {
-                    text: format!("turn {i}"),
-                    duration_secs: 1_200,
-                    max_sats: 100,
-                    seller: (!seller.is_empty()).then(|| seller.to_owned()),
-                    ..NewTask::default()
-                };
-                task(&e, e.store.queue_swarm_task("math-1", &t, "agent", T0 as i64).unwrap())
-            })
-            .collect()
-    };
-    let row = |seller: &str, left: u64, hb: Value| {
-        json!({"seller": seller, "minutes_offered": 120, "minutes_left": left, "busy": false, "heartbeat": hb})
-    };
-    let beat = |age: u64, accepting: bool| {
-        json!({"accepting": accepting, "announced_at_unix": now - age, "observed_at_unix": now})
-    };
-    let held = |members: Value, tasks: &[TaskRow]| -> Vec<Value> {
-        let snapshot = members.to_string();
-        queue_view(tasks, &members_view(&snapshot, now), ends, now)
-            .into_iter()
-            .map(|v| v["held"].clone())
-            .collect()
-    };
-
-    let one = queue("aa", 1);
-    assert_eq!(
-        held(json!([row("aa", 90, beat(1_467, true))]), &one),
-        [json!("held: seller offline, heartbeat 24 min old")]
-    );
-    assert_eq!(
-        held(json!([row("aa", 90, Value::Null)]), &one),
-        [json!("held: seller offline, no heartbeat in the last 30 min")]
-    );
-    assert_eq!(
-        held(json!([row("bb", 90, beat(30, true))]), &one),
-        [json!("held: the pinned seller is not an eligible member of this swarm job")]
-    );
-    assert_eq!(
-        held(json!([row("aa", 90, beat(30, false))]), &one),
-        [json!("held: seller is not accepting work")]
-    );
-    assert_eq!(
-        held(json!([row("aa", 19, beat(30, true))]), &one),
-        [json!("held: seller has 19 min left today; this task needs 20 min")]
-    );
-    assert_eq!(held(json!([row("aa", 90, beat(30, true))]), &one), [Value::Null]);
-
-    // Five planned 20-minute turns on a seat with 50 minutes left: two fit, the rest are warned.
-    let five = queue("cc", 5);
-    let got = held(json!([row("cc", 50, beat(30, true))]), &five);
+    let row = |held: Value| json!([{"seller": "cc", "minutes_left": 50, "secs_left": 3_000, "held": held}]);
+    let t = |duration_secs: u64| task(&e, pinned(&e, "cc", duration_secs, 100));
+    let five: Vec<TaskRow> = (0..5).map(|_| t(1_200)).collect();
+    let got: Vec<Value> = queue_view(&five, &row(json!({})), true).iter().map(|q| q["held"].clone()).collect();
     assert_eq!(got[..2], [Value::Null, Value::Null], "{got:?}");
     for (i, h) in got[2..].iter().enumerate() {
-        let need = 60 + 20 * i;
         assert_eq!(
             h.as_str().unwrap(),
-            format!("warning: seller has 50 min left today; with its earlier queued tasks this one needs {need} min, so it may not run today")
+            format!("warning: seller has 50 min left today; with its earlier queued tasks this one needs {} min, so it may not run today", 60 + 20 * i)
         );
     }
-
-    // Unpinned, and no snapshot yet (the job has not started): nothing.
-    let free = queue("", 1);
-    assert_eq!(held(json!([row("aa", 0, Value::Null)]), &free), [Value::Null]);
-    assert_eq!(held(json!([]), &five)[4], Value::Null);
+    // A held task (the first) is skipped: the next two fit in 50 minutes.
+    let got = queue_view(&five[..3], &row(json!({five[0].id.to_string(): "held: x"})), true);
+    assert_eq!(got.iter().map(|q| q["held"].clone()).collect::<Vec<_>>(), [json!("held: x"), Value::Null, Value::Null]);
+    // Open-ended tasks: the floor is all that is known.
+    let open: Vec<TaskRow> = (0..11).map(|_| t(0)).collect();
+    let got = queue_view(&open, &row(json!({})), true);
+    assert_eq!(got[9]["held"], Value::Null, "ten 5-minute floors fit 50 minutes");
+    assert_eq!(
+        got[10]["held"],
+        "warning: seller has 50 min left today; with its earlier queued tasks this one needs at least 55 min, so it may not run today"
+    );
+    // No snapshot yet, or an unpinned task: nothing.
+    assert_eq!(queue_view(&five, &json!([]), false)[4]["held"], Value::Null);
+    let free = TaskRow { seller_pin: None, ..t(1_200) };
+    assert_eq!(queue_view(&[free], &row(json!({})), true)[0]["held"], Value::Null);
 }
