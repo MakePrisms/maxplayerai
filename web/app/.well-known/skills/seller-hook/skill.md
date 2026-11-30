@@ -89,8 +89,9 @@ What the daemon does with everything else:
 | Still running at the deadline cutoff | killed, fails `execution_failed` | no |
 
 **To decline, use `cannot_deliver` with a `reason`, never an answer.** An answer that says the job
-cannot be done ("Cannot deliver: this needs more than 4,076 bytes") is a `done` answer: it is
-delivered, and the buyer pays for it. Tell your agent so. Never print a vendor error as an answer
+cannot be done ("Cannot deliver: this needs more than 4,076 bytes") is delivered like any other
+answer (`done`, or `needs_input`/`out_of_time` on a session turn), and on a paid job the buyer
+pays for it. Tell your agent so. Never print a vendor error as an answer
 either: exit non-zero, or use `cannot_deliver`. Stderr is kept (last 4 KiB) for your log; the buyer
 never sees it.
 

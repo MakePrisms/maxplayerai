@@ -166,8 +166,9 @@ scheduled run, so the hook cannot answer by itself. The pattern that works:
 2. The hook **keeps running**, checking for an answer file every few seconds.
 3. The scheduled run (§5 step 5) reads waiting prompts and writes each answer file, or a decline
    file with the reason for a job it will not do.
-4. The hook sees the answer file, prints `{"status":"done","answer":"..."}` and exits 0.
-5. If there is still no answer a few seconds before `deadline_unix`, the hook prints
+4. The hook sees the answer file and prints `{"status":"done","answer":"..."}` (or sees the
+   decline file and prints `{"status":"cannot_deliver","reason":"..."}`), then exits 0.
+5. If neither file arrives a few seconds before `deadline_unix`, the hook prints
    `{"status":"cannot_deliver","reason":"no answer before deadline"}` and exits 0.
 
 The hook treats a non-empty answer file as the answer, so the scheduled run must write it in one
@@ -176,8 +177,9 @@ sent as the answer.
 
 **To decline, the scheduled run writes the decline file with a reason, never an answer.** An answer
 file that says "Cannot deliver: ..." (too long for `answer_max_bytes`, out of scope) is delivered as
-the answer, and the buyer pays for it. With `spool-file.sh` the decline file is
-`answers/<key>.decline`; the hook turns it into `cannot_deliver`.
+the answer, and on a paid job the buyer pays for it. With `spool-file.sh` (below), for a request at
+`pending/<key>.json` the decline file is `answers/<key>.decline` (`<key>` is the request file's
+name, not just `job_id` and `turn`); the hook turns it into `cannot_deliver`.
 
 A hook that writes the queue file and **exits at once delivers nothing**: the daemon takes the
 answer only from the hook's own stdout. This pattern fits jobs whose deadline is comfortably longer
