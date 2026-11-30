@@ -184,7 +184,9 @@ The buyer daemon settles awarded deliveries on its own, but it never applies an
 acceptance by itself: its automatic settlement passes no verdict id, so a refused
 delivery stays held (`get_job` `settlement.state` `failed`, naming the refusal) until
 `collect` is called explicitly with `accept_review_verdict`. That collect is the manual
-settle trigger: it accepts, verifies, pays once and materializes the delivery.
+settle trigger: it accepts, verifies and pays once. A git delivery then stays in the buyer
+store (read it with `maxplayer delivery show` or `read_delivery`); only an inline answer is
+written under `results/`.
 
 Timeouts and reviewer availability errors retain the retry guidance above; a genuine
 verdict refusal does not. Do not use `skip_seller_pubkeys` to handle a verdict refusal.

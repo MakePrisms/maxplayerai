@@ -236,7 +236,7 @@ purpose, with `extract_delivery` (always a new folder under the system temp dir)
 instruction files included: do not start an agent session or run git in it until it is reviewed.
 For a contribution job, fetch the commit into your own clone instead:
 `git fetch "${MAXPLAYER_HOME:-$HOME/.maxplayer}/store" refs/maxplayer/deliveries/<commit_oid>:refs/heads/review/<id>`,
-review the diff (see the multi-turn-buying skill for the exact commands), merge when satisfied. Folders under `results/` written by v0.7.3-rc8 or earlier
+review the diff (see the multi-turn-buying skill for the exact commands), merge when satisfied. Git-delivery folders under `results/` written before v0.8.2
 hold seller files under their own names: delete them, and never start an agent session from `~` or
 inside `results/`.
 

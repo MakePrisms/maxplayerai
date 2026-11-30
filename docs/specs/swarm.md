@@ -472,8 +472,9 @@ automatic merge without one; refuse changes to tests, checker config, agent inst
 `.github/`, submodules, out-of-repo symlinks and files over a size cap; only the lead merges, after
 the checker passes; off by default, enabled per swarm.
 
-The normal market already carries risks 1, 2, 4, 5 for contribution jobs: collect only
-materializes a read-only copy (`collect.rs:253`), and the default `ContentPolicy` refuses only empty
+The normal market already carries risks 1, 2, 4, 5 for contribution jobs: since #1311 collect
+keeps the delivery in the buyer store and never unpacks it (the buyer fetches it into its own
+clone and merges only after review), and the default `ContentPolicy` refuses only empty
 diffs (`contribution.rs:285`). A stricter default policy and an "untrusted code" warning in the buyer
 skill and collect output are separate from swarm work.
 - Restricting who may create swarms (addable later as a relay rule on 30344).

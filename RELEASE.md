@@ -97,7 +97,11 @@ fails outright.
    workspace, so it cannot inherit the root version; refresh `crates/maxplayer-mint/Cargo.lock` too). All of
    them must read the same string, and it must match the tag with the `v` dropped — the build
    asserts this and stops if anything disagrees. The website moves only on a **stable** bump: see
-   [Website version pins](#website-version-pins-stable-releases-only).
+   [Website version pins](#website-version-pins-stable-releases-only). In the same bump, fold an
+   `## Unreleased` section at the top of `RELEASE_NOTES.md` into the new `## v<version>` section and
+   remove its heading: line 1 must read `## v<version>`. Only the `release` job checks line 1, and it
+   runs after `publish-images`, so a leftover `## Unreleased` fails the release with the sandbox
+   images already pushed.
 2. **Open a PR from the bump branch to `main` and squash-merge it.** `main` rejects direct pushes, so
    the bump reaches `main` through a PR, and pr-feedback gates the merge:
 

@@ -1,10 +1,10 @@
-//! Buyer single-call collect: accept-if-needed, verify delivery integrity, auto-pay, materialize.
+//! Buyer single-call collect: accept-if-needed, verify delivery integrity, auto-pay, settle.
 //!
 //! The buyer's post-award receive flow is one atomic call. A buyer with just an awarded job and a
 //! delivered result calls `collect(job_id)` ONCE — no separate accept_claim step. `collect_async`
 //! composes the sealed [`authorize_pay`](crate::authorize_pay) money path — spend gate, budget,
 //! single-redeem, and mint-compat refusal all live there and are inherited here by construction —
-//! with a read-only checkout of the paid delivery's tree from the buyer store. It adds NO new money
+//! with settling the paid delivery in the buyer store (an inline answer is written as a file). It adds NO new money
 //! authority:
 //!
 //!   1. accept-if-needed: if no accept-bind exists yet, run the accept step ITSELF
@@ -16,8 +16,8 @@
 //!   2/3. verify integrity + pay: the buyer's tip-match commitment is the oid it accepted
 //!        (`bind.commit_oid`); the machine tip-match (fetch the delivered branch, compare its tip to
 //!        that oid) runs inside `authorize_pay` BEFORE any spend, so a delivered-oid ≠ bound-oid
-//!        mismatch — and the pre-pay seller co-signature check — refuse with ZERO spend and NO
-//!        materialize;
+//!        mismatch — and the pre-pay seller co-signature check — refuse with ZERO spend and
+//!        nothing settled;
 //!   4. settle: a git delivery STAYS in the buyer store (P1, v0.7.3-rc8 security review; spec
 //!      `docs/specs/settle-without-unpacking.md`). No seller-named file is written to disk, so no
 //!      agent harness or git can load one on its own. The outcome lists the delivered files; the
@@ -33,7 +33,7 @@
 //! Step 2/3 above is the ONE place `payment=none` (§1.1) diverges. `collect_async` branches on
 //! `bind.payment_mode` — the mode the buyer-signed offer and the seller-signed claim AGREED on,
 //! frozen at accept — and a free bind runs [`collect_free`] instead of the money path: the same
-//! tip-match and the same §19 execution-sentinel check, then materialize and record, with no
+//! tip-match and the same §19 execution-sentinel check, then settle and record, with no
 //! `authorize_pay`, no [`BudgetGate`] append, no wallet open and no mint contact. The paid path is
 //! untouched.
 //!
@@ -75,7 +75,7 @@ pub enum CollectPayment {
     Sat(AuthorizePayOutcome),
     /// `payment=none`: there was nothing to pay. No `authorize_pay`, no [`BudgetGate`] append, no
     /// wallet open, no mint contact — the delivery was still tip-matched + sentinel-checked before
-    /// its files were materialized.
+    /// it settled.
     Free,
 }
 
@@ -102,7 +102,8 @@ impl CollectPayment {
     }
 }
 
-/// Successful collect outcome: what settled plus the materialized delivery.
+/// Successful collect outcome: what settled, and the delivery's files (a git delivery stays in the
+/// buyer store; only an inline answer is written to disk).
 #[derive(Clone, Debug)]
 pub struct CollectOutcome {
     pub pay: CollectPayment,
@@ -156,11 +157,11 @@ impl std::fmt::Display for CollectError {
 
 impl std::error::Error for CollectError {}
 
-/// Single-call buyer collect: verify integrity + pay + materialize. See the module docs.
+/// Single-call buyer collect: verify integrity + pay + settle. See the module docs.
 ///
 /// On an integrity mismatch (the delivered branch does not tip at the accepted `commit_oid`), the
 /// composed [`authorize_pay`](crate::authorize_pay::authorize_pay_async) refuses BEFORE the budget
-/// gate — so this returns [`CollectError::Pay`] with ZERO spend and no files are materialized.
+/// gate — so this returns [`CollectError::Pay`] with ZERO spend and nothing settled.
 ///
 /// `gate` is OPTIONAL, and the `Option` is the free lane's contract stated in the type: a free
 /// collect runs no payment leg, so it needs no budget gate, so a caller must not be made to open
@@ -433,13 +434,13 @@ pub fn collect_blocking(
 ///     is a place a wallet-less buyer would have been refused.
 ///
 /// What it DOES do, both of them borrowed from the paid path so a free delivery is never
-/// materialized on weaker evidence than a paid one:
+/// settled on weaker evidence than a paid one:
 ///
 ///   1. **The tip-match** — the same fetch + compare `authorize_pay` runs through
 ///      [`crate::payment::verify_pay_path_delivery`]: the delivered branch must tip at the
 ///      `commit_oid` the buyer accepted. The comparison is against the BIND, never the seller's
 ///      echo. This is also what fetches the delivery into the buyer store, so it is what makes the
-///      materialize below possible at all.
+///      settle below possible at all.
 ///   2. **The §19 execution sentinel** (from-scratch jobs) — the delivered tree must carry THIS
 ///      job's sentinel, evidence the buyer reads itself rather than seller testimony. A refusal is
 ///      journalled through the same `sentinel-refusals` artifact the pay path writes, so §17
@@ -1053,7 +1054,7 @@ pub fn validate_tree_paths(repo: &git2::Repository, tree: &git2::Tree<'_>) -> Re
 }
 
 /// [`validate_tree_paths`] for the delivery `commit_oid` retained in the buyer store: the pre-pay
-/// form, so a delivery collect would refuse to materialize is never paid for.
+/// form, so a delivery whose tree `delivery extract` would refuse to write is never paid for.
 pub(crate) fn validate_delivery_tree_in_store(
     store: &Path,
     store_ref: &str,

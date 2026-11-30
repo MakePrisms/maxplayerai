@@ -25,6 +25,9 @@ const WORDING = [
   "web/app/.well-known/skills/swarm-buyer/skill.md",
   "AGENTS.md",
   "crates/maxplayer/src/mcp.rs",
+  "web/app/.well-known/skills/debug-buying/skill.md",
+  "docs/execution-reviews.md",
+  "docs/challenge-coordinate.md",
 ];
 
 test("buyer skills point at read_delivery and never at materialized results", () => {
