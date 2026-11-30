@@ -335,6 +335,98 @@ async fn the_first_get_job_after_a_turn_deadline_reports_the_release_in_settleme
     );
 }
 
+// A relay-seen delivery is recorded only on a turn that is still `sent`: facts read outside the money
+// lock must never set a settled, refused or released turn back to `delivered` (that turned a paid
+// turn into `collect_required` and status back into `turn_sent`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seen_delivery_never_reopens_a_settled_refused_or_released_turn() {
+    let daemon = Daemon::start(false).await;
+    let store = &daemon.context.store;
+    let now = now_unix();
+    for (n, state) in [(2u32, "collected"), (3, "refused"), (4, "no_response")] {
+        let followup = hex(0xf000 + u64::from(n));
+        store.put_turn(&followup, &hex(0xb0b), n, "{}", 10, now as u64 + 600, now).unwrap();
+        store.set_turn_state(&followup, state, None, now).unwrap();
+        assert!(!store.mark_turn_delivered(&followup, &hex(0xe1), now).unwrap(), "{state}");
+        assert_eq!(store.turn(&followup).unwrap().unwrap().state, state);
+    }
+    let sent = hex(0xf005);
+    store.put_turn(&sent, &hex(0xb0b), 5, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&sent, "sent", None, now).unwrap();
+    assert!(store.mark_turn_delivered(&sent, &hex(0xe1), now).unwrap());
+    let row = store.turn(&sent).unwrap().unwrap();
+    assert_eq!((row.state.as_str(), row.result_id.as_deref()), ("delivered", Some(hex(0xe1).as_str())));
+}
+
+// swarm_job_status, end to end through `job_status`: three running one-off tasks whose task rows
+// still say `posted` read `settled` (paid: award + spent reservation), `settled` (free: award +
+// the real free-collect record file) and `released` (released reservation), with no stage_secs.
+// Red-on-revert: pass `Ledger::Open` at the `job_status` call site and they read `awaiting_claim`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn swarm_status_reads_paid_free_and_released_tasks_off_the_ledger() {
+    use super::store::swarm::{NewTask, SwarmJobRow};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let store = &context.store;
+    let now = now_unix();
+    let job = SwarmJobRow {
+        d: "status-1".into(),
+        swarm: "math".into(),
+        title: "t".into(),
+        goal: "g".into(),
+        starts: now as u64 - 60,
+        ends: now as u64 + 3_600,
+        budget_sats: 10_000,
+        status: "in_progress".into(),
+        result: None,
+        steering: Vec::new(),
+        idle_reason: None,
+        members_json: "[]".into(),
+        published_status: None,
+        published_update: None,
+        last_update_unix: 0,
+    };
+    store.insert_swarm_job(&job, now).expect("swarm job");
+    let posted = |n: u64| {
+        let t = NewTask { text: format!("task {n}"), duration_secs: 600, max_sats: 10, ..NewTask::default() };
+        let id = store.queue_swarm_task("status-1", &t, "agent", now).expect("queue");
+        let seller = "5".repeat(64);
+        assert!(store.claim_swarm_task(id, &seller, 10, now as u64 + 600, now as u64, None, None).unwrap());
+        let job_id = hex(0x5000 + n);
+        store.set_swarm_task_job(id, &job_id, now as u64).unwrap();
+        (id, job_id, seller)
+    };
+    let (paid, paid_job, seller) = posted(1);
+    store.reserve(&paid_job, 10, 1_000_000, now).unwrap();
+    store.record_award(&paid_job, &hex(0xc1), &hex(0xa1), &seller, 10, now).unwrap();
+    store.convert_to_spent(&paid_job, 10, now).unwrap();
+    let (free, free_job, seller) = posted(2);
+    store.record_award(&free_job, &hex(0xc2), &hex(0xa2), &seller, 0, now).unwrap();
+    let record = collect::free_collect_record_path(&context.home, &free_job);
+    std::fs::create_dir_all(record.parent().unwrap()).unwrap();
+    std::fs::write(&record, "{}").unwrap();
+    let (gone, gone_job, _) = posted(3);
+    store.reserve(&gone_job, 10, 1_000_000, now).unwrap();
+    store.release(&gone_job, now).unwrap();
+    let (open, _, _) = posted(4);
+
+    let status = super::swarm::job_status(context, "me", "status-1", 0).expect("status");
+    let stage = |id: i64| {
+        let row = status["running"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == id)
+            .unwrap_or_else(|| panic!("task {id} in running: {status}"))
+            .clone();
+        (row["stage"].as_str().unwrap_or_default().to_owned(), row["stage_secs"].clone())
+    };
+    assert_eq!(stage(paid), ("settled".into(), Value::Null), "{status}");
+    assert_eq!(stage(free), ("settled".into(), Value::Null), "{status}");
+    assert_eq!(stage(gone), ("released".into(), Value::Null), "{status}");
+    assert_eq!(stage(open).0, "awaiting_claim", "nothing in the ledger yet: {status}");
+}
+
 async fn settlement_of(context: &BuyerContext, job_id: &str) -> Value {
     let read = get_job(context, json!(1), json!({ "job_id": job_id }))
         .await

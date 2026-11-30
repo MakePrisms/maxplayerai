@@ -461,6 +461,23 @@ impl BuyerStore {
         Ok(())
     }
 
+    /// Mark a `sent` turn `delivered` with its result: `false` when the turn is no longer `sent`
+    /// (a settle, a refusal or a release got there first), which this never overwrites. Facts read
+    /// outside the money lock record relay-seen deliveries through this, never [`Self::set_turn_state`].
+    pub fn mark_turn_delivered(
+        &self,
+        followup_id: &str,
+        result_id: &str,
+        now_unix: i64,
+    ) -> Result<bool, StoreError> {
+        let n = self.lock()?.execute(
+            "UPDATE session_turns SET state = 'delivered', result_id = ?2, updated_at_unix = ?3
+             WHERE followup_id = ?1 AND state = 'sent'",
+            params![followup_id, result_id, now_unix],
+        )?;
+        Ok(n == 1)
+    }
+
     /// One turn by its follow-up id (also how a reservation key is recognised as a turn's).
     pub fn turn(&self, followup_id: &str) -> Result<Option<BuyerTurn>, StoreError> {
         let conn = self.lock()?;

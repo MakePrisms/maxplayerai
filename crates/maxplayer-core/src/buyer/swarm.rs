@@ -1957,7 +1957,12 @@ fn members_view(members_json: &str, now: u64) -> Value {
     members
 }
 
-fn job_status(context: &BuyerContext, me: &str, d: &str, page: usize) -> Result<Value, String> {
+pub(super) fn job_status(
+    context: &BuyerContext,
+    me: &str,
+    d: &str,
+    page: usize,
+) -> Result<Value, String> {
     let store = &context.store;
     let j = store
         .swarm_job(d)

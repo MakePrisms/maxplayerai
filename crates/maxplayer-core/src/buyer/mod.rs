@@ -901,6 +901,8 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
     // fetch and the subscribe would be lost, and the wait would then sleep on a view that was
     // already stale when it read it.
     let events = context.relay.subscribe_events();
+    // No later than the relay read the view comes from: what a missing turn result is judged by.
+    let read_from = now_unix();
     match job_lifecycle::get_job_awaiting_events_async(&context.home, request, events).await {
         Ok(mut view) => {
             // #481: enrich the relay-truth view with the buyer-LOCAL committed award. The view
@@ -924,8 +926,8 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // here, never content. An accept-bind already present also counts as delivered.
             let delivered = awarded_delivery_pending || view.accepted.is_some();
             // Release overdue session turns BEFORE `settlement` is built, so it and `session` below
-            // read the same turn state.
-            session_reply::sweep_overdue_turns(context, &view).await;
+            // read the same turn state, and before `protect_job_view` may withhold a result.
+            session_reply::sweep_overdue_turns(context, &view, read_from).await;
             let settlement_hint =
                 settlement::facts(context, &view.job_id, awarded.is_some(), delivered)
                     .map(|facts| {
