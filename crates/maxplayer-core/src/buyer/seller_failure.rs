@@ -2,13 +2,23 @@
 //! the buyer store (`seller_failures`) so `get_job`, the swarm engine and the daemon log can show
 //! it instead of a bare `refused`.
 //!
-//! The `reason_code` TAG stays the only thing any decision reads (release, session end). The text
-//! is seller-authored: it is cleaned and capped ([`job_lifecycle::clean_seller_reason`]) and only
-//! ever displayed.
+//! The `reason_code` TAG stays the only thing any decision reads (release, session end); the copy
+//! kept here is limited to a short token ([`reason_code`]). The text is seller-authored: it is cleaned
+//! and capped ([`job_lifecycle::clean_seller_reason`]) and only ever displayed.
+//!
+//! The failure is read first ([`read`], outside the money lock: a private job's text is one relay
+//! read) and saved under the money lock together with the release ([`save`]), so nothing that sees
+//! the turn refused or the job released can see it without its reason.
 use super::store::SellerFailure;
 use super::*;
 
-/// The feedback's `reason_code` tag (`unknown` when it carries none).
+/// The longest `reason_code` the buyer keeps, in bytes.
+const REASON_CODE_MAX_BYTES: usize = 64;
+
+/// The feedback's `reason_code` tag as the buyer keeps and shows it: a token of ASCII letters,
+/// digits, `_`, `-` and `.` of at most [`REASON_CODE_MAX_BYTES`]; `unknown` when the tag is
+/// missing or anything else (on a follow-up the code is not checked against a known set, and it
+/// reaches log lines and outcomes).
 pub(super) fn reason_code(event: &nostr_sdk::Event) -> String {
     event
         .tags
@@ -18,6 +28,13 @@ pub(super) fn reason_code(event: &nostr_sdk::Event) -> String {
             (p.first().map(String::as_str) == Some("reason_code"))
                 .then(|| p.get(1).cloned())
                 .flatten()
+        })
+        .filter(|code| {
+            !code.is_empty()
+                && code.len() <= REASON_CODE_MAX_BYTES
+                && code
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
         })
         .unwrap_or_else(|| "unknown".into())
 }
@@ -45,6 +62,14 @@ async fn read_reason(
     if !private_carrier(event) {
         return job_lifecycle::clean_seller_reason(&event.content);
     }
+    // A private carrier with no text has no `content-id`: nothing to read, so no relay read.
+    let has_content = event
+        .tags
+        .iter()
+        .any(|t| t.as_slice().first().map(String::as_str) == Some("content-id"));
+    if !has_content {
+        return None;
+    }
     let keys = buyer_keys(&context.home).ok()?;
     let view = job_lifecycle::fetch_job_view_async(
         &context.home,
@@ -62,32 +87,26 @@ async fn read_reason(
         .and_then(|c| c.reason)
 }
 
-/// Record the failure the awarded seller reported for turn `key` (the job id for turn 1, else the
-/// follow-up id), then read and keep its text. Call after the release, outside the money lock: the
-/// private read goes to the relay. Store errors only cost the display, never the release.
-pub(super) async fn record(
+/// The failure the awarded seller reported in `event` for a turn of `job_id`: its code and its text.
+/// Call BEFORE taking the money lock (a private job's text is a bounded relay read), and only for a
+/// feedback that already passed the cheap author/turn checks, so a stranger's feedback costs no read.
+pub(super) async fn read(
     context: &BuyerContext,
-    key: &str,
     job_id: &str,
     event: &nostr_sdk::Event,
 ) -> SellerFailure {
-    let reason_code = reason_code(event);
-    let feedback_id = event.id.to_hex();
-    let _ =
-        context
-            .store
-            .record_seller_failure(key, job_id, &reason_code, &feedback_id, now_unix());
-    let reason = read_reason(context, job_id, event).await;
-    if let Some(reason) = &reason {
-        let _ = context
-            .store
-            .set_seller_failure_reason(key, &feedback_id, reason);
-    }
     SellerFailure {
-        reason_code,
-        reason,
-        feedback_id,
+        reason_code: reason_code(event),
+        reason: read_reason(context, job_id, event).await,
+        feedback_id: event.id.to_hex(),
     }
+}
+
+/// Keep `failure` for turn `key` (the job id for turn 1, else the follow-up id). Call under the
+/// money lock, in the same critical section as the release. Store errors only cost the display,
+/// never the release.
+pub(super) fn save(store: &store::BuyerStore, key: &str, job_id: &str, failure: &SellerFailure) {
+    let _ = store.record_seller_failure(key, job_id, failure, now_unix());
 }
 
 /// `code: text` (or just `code`) for a log line or an outcome. A turn's feedback ends with
@@ -153,6 +172,13 @@ mod tests {
             clean_seller_reason("answer is 5950 bytes,\nover the\r\n4076-byte \u{1b}[31m cap\t "),
             Some("answer is 5950 bytes, over the 4076-byte [31m cap".into())
         );
+        // Invisible format characters (bidi overrides, zero-width, tag characters) are dropped, not
+        // turned into spaces; text made only of them is nothing.
+        assert_eq!(
+            clean_seller_reason("over\u{202e}flow \u{200b}\u{2066}cap\u{e0041}\u{feff}"),
+            Some("overflow cap".into())
+        );
+        assert_eq!(clean_seller_reason("\u{200b}\u{202e} \u{e0041}"), None);
         // Capped on a character boundary, the cut marked.
         let long = "é".repeat(SELLER_REASON_MAX_BYTES);
         let kept = clean_seller_reason(&long).unwrap();

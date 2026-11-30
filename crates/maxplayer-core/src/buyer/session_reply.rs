@@ -686,10 +686,10 @@ pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) 
     let progress = progress(&facts);
     // The seller's failure of the CURRENT turn, as recorded from its feedback: turn ≥ 2 by its
     // follow-up id; turn 1 by the job id, and only while turn 1 has no delivery (the job's
-    // reservation was released on it, so the session never started).
+    // reservation was released on it, so the session never started) and was never collected.
     let failure_key = match latest {
         Some(t) if t.state == "refused" => Some(t.followup_id.as_str()),
-        None if !facts.turn1_delivered => Some(job_id),
+        None if !facts.turn1_delivered && !facts.turn1_collected => Some(job_id),
         _ => None,
     };
     let failure = failure_key.and_then(|key| {
@@ -1182,20 +1182,30 @@ pub(super) async fn on_turn_feedback(context: &BuyerContext, event: &nostr_sdk::
     {
         return true;
     }
+    // Why, as the seller said it, for `get_job`, the swarm engine and the line below. Read before the
+    // money lock (a private job's text is a relay read) and saved with the refusal under it, so no
+    // reader sees the turn refused without its reason.
+    let failure = super::seller_failure::read(context, &turn.job_id, event).await;
     let guard = context.money_lock.lock().await;
+    // Re-read under the lock: the turn may have been collected (paid), or refused by another copy of
+    // this feedback, meanwhile. A paid turn is never turned into a refusal.
+    if !matches!(context.store.turn(&followup), Ok(Some(t)) if live(&t) && t.state != "collected") {
+        return true;
+    }
     let now = now_unix();
-    let _ = context
-        .store
-        .set_turn_state(&followup, "refused", None, now);
-    let _ = context.store.release(&followup, now);
+    // Session end first, then the failure, then the refusal: a reader without the lock that sees the
+    // turn refused also sees its reason and whether the seller ended the session.
     let expired =
         tag("reason_code").as_deref() == Some(crate::gateway::ReasonCode::SessionExpired.as_str());
     if expired {
         let _ = context.store.expire_session(&turn.job_id, now);
     }
+    super::seller_failure::save(&context.store, &followup, &turn.job_id, &failure);
+    let _ = context
+        .store
+        .set_turn_state(&followup, "refused", None, now);
+    let _ = context.store.release(&followup, now);
     drop(guard);
-    // Why, as the seller said it: kept for `get_job`, the swarm engine and this line.
-    let failure = super::seller_failure::record(context, &followup, &turn.job_id, event).await;
     crate::opline!(
         "buyer: session {} turn {} refused by the seller{} ({}); reservation released",
         turn.job_id,

@@ -511,40 +511,30 @@ impl BuyerStore {
         Ok(())
     }
 
-    /// Record the seller's failure of turn `key` (the job id for turn 1, else the follow-up id). A
-    /// newer feedback for the same turn replaces an older one (and its text); a redelivery of the
-    /// same feedback keeps the text already read.
+    /// Record the seller's failure of turn `key` (the job id for turn 1, else the follow-up id): its
+    /// code and text in one write, so a reader never sees the code without the text read with it. A
+    /// later write for the same key replaces both.
     pub fn record_seller_failure(
         &self,
         key: &str,
         job_id: &str,
-        reason_code: &str,
-        feedback_id: &str,
+        failure: &SellerFailure,
         now_unix: i64,
     ) -> Result<(), StoreError> {
         self.lock()?.execute(
             "INSERT INTO seller_failures (key, job_id, reason_code, reason, feedback_id, created_at_unix)
-             VALUES (?1, ?2, ?3, NULL, ?4, ?5)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(key) DO UPDATE SET reason_code = excluded.reason_code,
-                 reason = NULL, feedback_id = excluded.feedback_id,
-                 created_at_unix = excluded.created_at_unix
-             WHERE seller_failures.feedback_id != excluded.feedback_id",
-            params![key, job_id, reason_code, feedback_id, now_unix],
-        )?;
-        Ok(())
-    }
-
-    /// The reason text of the failure recorded for `key`, only while it is still the one read from
-    /// `feedback_id` (a newer feedback's code never gets an older text).
-    pub fn set_seller_failure_reason(
-        &self,
-        key: &str,
-        feedback_id: &str,
-        reason: &str,
-    ) -> Result<(), StoreError> {
-        self.lock()?.execute(
-            "UPDATE seller_failures SET reason = ?3 WHERE key = ?1 AND feedback_id = ?2",
-            params![key, feedback_id, reason],
+                 reason = excluded.reason, feedback_id = excluded.feedback_id,
+                 created_at_unix = excluded.created_at_unix",
+            params![
+                key,
+                job_id,
+                failure.reason_code,
+                failure.reason,
+                failure.feedback_id,
+                now_unix
+            ],
         )?;
         Ok(())
     }
@@ -1855,36 +1845,15 @@ mod tests {
             feedback_id: feedback.into(),
         };
         assert_eq!(store.seller_failure("f").unwrap(), None);
-        store
-            .record_seller_failure("f", "j", "delivery_failed", "e1", 1)
-            .unwrap();
-        store
-            .set_seller_failure_reason("f", "e1", "too long")
-            .unwrap();
-        // Another feedback's text never lands on this one's code.
-        store
-            .set_seller_failure_reason("f", "other", "not this")
-            .unwrap();
-        assert_eq!(
-            store.seller_failure("f").unwrap(),
-            Some(failure("delivery_failed", Some("too long"), "e1"))
-        );
-        // A redelivery of the same feedback keeps the text already read.
-        store
-            .record_seller_failure("f", "j", "delivery_failed", "e1", 2)
-            .unwrap();
-        assert_eq!(
-            store.seller_failure("f").unwrap(),
-            Some(failure("delivery_failed", Some("too long"), "e1"))
-        );
-        // A newer feedback for the same turn replaces code and text.
-        store
-            .record_seller_failure("f", "j", "session_expired", "e2", 3)
-            .unwrap();
-        assert_eq!(
-            store.seller_failure("f").unwrap(),
-            Some(failure("session_expired", None, "e2"))
-        );
+        // Code and text are written together.
+        let first = failure("delivery_failed", Some("too long"), "e1");
+        store.record_seller_failure("f", "j", &first, 1).unwrap();
+        assert_eq!(store.seller_failure("f").unwrap(), Some(first));
+        // Another feedback for the same key replaces code and text, never mixing them.
+        let second = failure("session_expired", None, "e2");
+        store.record_seller_failure("f", "j", &second, 3).unwrap();
+        assert_eq!(store.seller_failure("f").unwrap(), Some(second));
+        assert_eq!(store.seller_failure("g").unwrap(), None);
     }
 
     /// Session jobs §8.1 (buyer store v9): the session cap is fixed once, a live turn number is

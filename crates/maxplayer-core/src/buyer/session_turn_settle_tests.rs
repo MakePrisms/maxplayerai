@@ -1748,6 +1748,77 @@ async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
     }
 }
 
+// #1472 review (advisor-2 r1) H1 + L1. The seller's `reason_code` on a follow-up is checked against
+// no known set and reaches log lines, `get_job` and swarm outcomes: anything but a short token is
+// kept as `unknown`; invisible format characters (bidi overrides, zero-width) are dropped from its
+// text. And a turn the buyer already collected (paid) is never turned into a refusal by a late
+// failure feedback. Red-on-revert: keep the raw tag in `seller_failure::reason_code`, or drop the
+// `collected` check under the money lock in `on_turn_feedback`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_failure_keeps_only_a_safe_code_and_never_refuses_a_paid_turn() {
+    use crate::gateway::{ReasonCode, TagSpec};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 100).await;
+    let fid = session.followup_id.clone();
+    let buyer_hex = daemon.buyer().public_key().to_hex();
+    let seller_hex = session.seller.public_key().to_hex();
+    let feedback = |code: &str, text: &str| {
+        let mut draft = crate::gateway::error_draft(
+            &session.job_id,
+            &buyer_hex,
+            &seller_hex,
+            ReasonCode::DeliveryFailed,
+            text.to_owned(),
+        );
+        draft.tags.retain(|t| t.first() != Some("reason_code"));
+        draft.tags.push(TagSpec::new(["reason_code", code]));
+        draft
+            .tags
+            .push(TagSpec::new(["e", fid.as_str(), "", "reply"]));
+        draft
+    };
+
+    // A collected turn: a late failure feedback changes nothing.
+    context
+        .store
+        .set_turn_state(&fid, "collected", None, now_unix())
+        .unwrap();
+    let late = daemon
+        .publish(&session.seller, &feedback("delivery_failed", "too late"))
+        .await;
+    release_on_failure_feedback(context, &late).await;
+    assert_eq!(
+        context.store.turn(&fid).unwrap().unwrap().state,
+        "collected"
+    );
+    assert_eq!(context.store.seller_failure(&fid).unwrap(), None);
+
+    // A live turn: a forged-line code is kept as `unknown`, the text without invisible characters.
+    context
+        .store
+        .set_turn_state(&fid, "sent", None, now_unix())
+        .unwrap();
+    let forged = daemon
+        .publish(
+            &session.seller,
+            &feedback(
+                "delivery_failed\nbuyer: session settled",
+                "too\u{202e} long\u{200b}\u{e0041} ",
+            ),
+        )
+        .await;
+    release_on_failure_feedback(context, &forged).await;
+    assert_eq!(context.store.turn(&fid).unwrap().unwrap().state, "refused");
+    let stored = context
+        .store
+        .seller_failure(&fid)
+        .unwrap()
+        .expect("the turn's failure is kept");
+    assert_eq!(stored.reason_code, "unknown");
+    assert_eq!(stored.reason.as_deref(), Some("too long"));
+}
+
 // The instinct-swarm case of the same soak: an oversized TURN 1, the seller's failure feedback
 // released the job's reservation with no reason anywhere, and get_job kept reading the session as
 // running/pending. Now the job keeps the seller's reason (`seller_failure`), the session reads

@@ -385,18 +385,24 @@ pub struct ClaimView {
 pub const SELLER_REASON_MAX_BYTES: usize = 600;
 
 /// A seller's failure text as the buyer keeps and shows it: control characters (newlines included)
-/// become spaces, whitespace runs collapse, and the text is capped at [`SELLER_REASON_MAX_BYTES`] on
-/// a character boundary (`…` marks a cut). `None` when nothing printable is left.
+/// become spaces, whitespace runs collapse, invisible format characters (bidi overrides, zero-width
+/// characters, tag characters: [`crate::gateway::is_invisible_format`]) are dropped, and the text is
+/// capped at [`SELLER_REASON_MAX_BYTES`] on a character boundary (`…` marks a cut). `None` when
+/// nothing printable is left.
 pub fn clean_seller_reason(text: &str) -> Option<String> {
     let mut cleaned = String::new();
-    for word in text
-        .split(|c: char| c.is_whitespace() || c.is_control())
-        .filter(|w| !w.is_empty())
-    {
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let visible = word
+            .chars()
+            .filter(|c| !crate::gateway::is_invisible_format(*c));
+        let mut visible = visible.peekable();
+        if visible.peek().is_none() {
+            continue;
+        }
         if !cleaned.is_empty() {
             cleaned.push(' ');
         }
-        cleaned.push_str(word);
+        cleaned.extend(visible);
     }
     if cleaned.is_empty() {
         return None;

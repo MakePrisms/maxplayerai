@@ -3387,13 +3387,27 @@ async fn release_on_failure_feedback(context: &BuyerContext, event: &nostr_sdk::
     // collect's melt→flip window and transiently free ecash that has already left the wallet. The
     // store re-reads state under this lock, so a job that settled while we waited is a no-op here,
     // never a wrong release.
+    // Why, as the seller said it, for `get_job`, the swarm engine and the line below. Read before the
+    // money lock (a private job's text is a relay read), only for a feedback that names one of our
+    // awarded jobs from its awarded seller, and saved with the release under the lock, so no reader
+    // sees the job released without its reason.
+    let failure = match failure_feedback_job(&context.store, event) {
+        Ok(Some(job_id)) => Some(seller_failure::read(context, &job_id, event).await),
+        _ => None,
+    };
     let guard = context.money_lock.lock().await;
     let released = release_reservation_on_failure_feedback(&context.store, event, now_unix());
+    if let (Ok(Some((job_id, _))), Some(failure)) = (&released, &failure) {
+        seller_failure::save(&context.store, job_id, job_id, failure);
+    }
     drop(guard);
     match released {
         Ok(Some((job_id, amount))) => {
-            // Why, as the seller said it: kept for `get_job`, the swarm engine and this line.
-            let failure = seller_failure::record(context, &job_id, &job_id, event).await;
+            let failure = failure.unwrap_or_else(|| store::SellerFailure {
+                reason_code: seller_failure::reason_code(event),
+                reason: None,
+                feedback_id: event.id.to_hex(),
+            });
             crate::opline!(
                 "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
                  ({}; freed {amount} sat; budget NOT spent)",
@@ -3488,6 +3502,23 @@ fn release_reservation_on_failure_feedback(
     event: &nostr_sdk::Event,
     now_unix: i64,
 ) -> Result<Option<(String, u64)>, store::StoreError> {
+    let Some(job_id) = failure_feedback_job(store, event)? else {
+        return Ok(None);
+    };
+    Ok(match store.release(&job_id, now_unix)? {
+        reservations::Released::Freed { amount } => Some((job_id, amount)),
+        // Already spent (delivered) or already released (duplicate feedback): never re-release.
+        _ => None,
+    })
+}
+
+/// The awarded-and-unsettled job of ours that a releasable failure FEEDBACK names, when its
+/// verified author is the seller we awarded; `None` otherwise. Reads only; the release is the
+/// caller's ([`release_reservation_on_failure_feedback`]).
+fn failure_feedback_job(
+    store: &store::BuyerStore,
+    event: &nostr_sdk::Event,
+) -> Result<Option<String>, store::StoreError> {
     if !is_releasable_failure_feedback(event) {
         return Ok(None);
     }
@@ -3509,11 +3540,7 @@ fn release_reservation_on_failure_feedback(
         if author != award.seller_pubkey {
             return Ok(None); // ANTI-GRIEFING: not the seller we awarded for this job — a strict no-op.
         }
-        return Ok(match store.release(&job_id, now_unix)? {
-            reservations::Released::Freed { amount } => Some((job_id, amount)),
-            // Already spent (delivered) or already released (duplicate feedback): never re-release.
-            _ => None,
-        });
+        return Ok(Some(job_id));
     }
     Ok(None)
 }
