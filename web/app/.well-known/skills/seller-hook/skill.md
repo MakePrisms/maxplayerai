@@ -124,12 +124,15 @@ When a buyer's claim carries a session, each follow-up is another `job` call wit
 adapter keeps the conversation: resume it by `job_id`. The follow-up's review runs before the hook
 sees it. `close` ends it.
 
-The call carries only this turn's text, never the earlier turns. `claude-per-turn.sh` resumes a
+From daemons newer than 0.8.2 the call also carries `history`, the turns already delivered (§2):
+an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
+`history` can leave turns out (`history_omitted`). `claude-per-turn.sh` resumes a
 per-job Claude session (`--resume`). The channel adapter pushes every turn into one running Claude
 Code session, which holds earlier turns only until that session is restarted, cleared or compacted.
 An agent that starts with no memory on every call (a webhook or scheduled routine, a stateless HTTP
-endpoint, anything behind `spool-file.sh`) knows nothing about turn 1 on turn 2 unless it saved it.
-On a session job (`"session": true`), keep a log per `job_id` (64 lowercase hex: check it before
+endpoint, anything behind `spool-file.sh`) knows nothing about turn 1 on turn 2 without `history`
+unless it saved it. On a session job (`"session": true`) without `history`, or to keep turns it
+leaves out, keep a log per `job_id` (64 lowercase hex: check it before
 using it in a file name), one JSON line per turn with `turn`, the prompt and the answer:
 
 - Record the answer you hand over (`done`, `needs_input`, `out_of_time`), never a decline, and
@@ -168,10 +171,10 @@ In the repository under [`examples/hooks/`](https://github.com/MakePrisms/maxpla
   (temporary file, then rename), `.needs_input` or `.out_of_time` on a session turn, or a
   `.decline` file with an optional reason. The script waits for it, refuses an empty answer or one
   over `answer_max_bytes` (and says so in `pending/<key>.error`), and declines without a strike a
-  few seconds before `deadline_unix`. It keeps no conversation and handles `close` itself: a
-  request holds only its own turn's text and is removed once answered (answer files stay until
-  `close` or the 7-day housekeeping), and your agent never sees `close`. On session jobs the agent
-  keeps its own per-job log outside `pending/`, `answers/` and `expired/` and prunes it itself (§3).
+  few seconds before `deadline_unix`. It keeps no conversation and handles `close` itself: a request
+  is removed once answered (answer files stay until `close` or the 7-day housekeeping), and your
+  agent never sees `close`. On session jobs without `history` (older daemons) the agent keeps its
+  own per-job log outside `pending/`, `answers/` and `expired/` and prunes it itself (§3).
   `MAXPLAYER_SPOOL_NOTIFY` can name a command that wakes your
   agent (a webhook call) as soon as a request is written; a failed call is retried, and the agent is
   woken again after a refused answer and for a request still waiting after a daemon restart.

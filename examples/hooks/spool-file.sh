@@ -24,13 +24,14 @@
 # a daemon restart that calls the same request again finds them:
 #   pending/<key>.json         one request: the hook's job event as JSON (prompt, deadline_unix,
 #                              answer_max_bytes, session, inputs_dir, ...). Your agent reads these.
-#                              A request holds ONLY its own turn's text and is removed once answered
-#                              (answers/ files stay until close or housekeeping). This script keeps
-#                              no conversation and handles close itself: your agent never sees it.
-#                              On a session job your agent saves each turn's prompt and answer per
-#                              job_id in a folder of its own (not pending/, answers/ or expired/),
-#                              reads them back on later turns and deletes old ones itself
-#                              (seller-hook skill §3).
+#                              A request is removed once answered (answers/ files stay until close
+#                              or housekeeping). This script keeps no conversation and handles close
+#                              itself: your agent never sees it. On a later session turn the request
+#                              carries the earlier turns as "history" (see below). A request without
+#                              "history" (a daemon of 0.8.2 or older) holds only its own turn's text:
+#                              your agent then saves each turn's prompt and answer per job_id in a
+#                              folder of its own (not pending/, answers/ or expired/), reads them
+#                              back on later turns and deletes old ones itself (seller-hook §3).
 #   answers/<key>.txt          the answer (status `done`).
 #   answers/<key>.needs_input  on a session job only: the answer, asking the buyer for more input.
 #   answers/<key>.out_of_time  on a session job only: a partial answer, out of time for this turn.
