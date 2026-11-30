@@ -350,18 +350,62 @@ async fn a_seen_delivery_never_reopens_a_settled_refused_or_released_turn() {
         assert!(!store.mark_turn_delivered(&followup, &hex(0xe1), now).unwrap(), "{state}");
         assert_eq!(store.turn(&followup).unwrap().unwrap().state, state);
     }
+    // Not yet sent, or already delivered (with its own result): left alone too.
+    let pending = hex(0xf006);
+    store.put_turn(&pending, &hex(0xb0b), 6, "{}", 10, now as u64 + 600, now).unwrap();
+    assert!(!store.mark_turn_delivered(&pending, &hex(0xe1), now).unwrap());
+    assert_eq!(store.turn(&pending).unwrap().unwrap().state, "pending");
     let sent = hex(0xf005);
     store.put_turn(&sent, &hex(0xb0b), 5, "{}", 10, now as u64 + 600, now).unwrap();
     store.set_turn_state(&sent, "sent", None, now).unwrap();
     assert!(store.mark_turn_delivered(&sent, &hex(0xe1), now).unwrap());
     let row = store.turn(&sent).unwrap().unwrap();
     assert_eq!((row.state.as_str(), row.result_id.as_deref()), ("delivered", Some(hex(0xe1).as_str())));
+    assert!(!store.mark_turn_delivered(&sent, &hex(0xe2), now).unwrap());
+    assert_eq!(store.turn(&sent).unwrap().unwrap().result_id, Some(hex(0xe1)));
+    // The no_response mark is guarded the same way: only a pending or sent turn.
+    assert!(!store.mark_turn_no_response(&sent, now).unwrap(), "delivered stays delivered");
+    assert!(store.mark_turn_no_response(&pending, now).unwrap());
+}
+
+// The `session` view itself never releases a turn: only get_job's single sweep before `settlement`
+// does. A second sweep inside the view could split the two fields within one response, or release
+// a delivered turn whose inline answer the delivery review withheld from the view. Red-on-revert:
+// put the sweep back in `session_reply::view` and the turn reads `no_response` after the first call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_session_view_never_releases_a_turn_itself() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let due = now_unix() as u64 - 5;
+    let session = session_on_relay_due(&daemon, 10, Some(due)).await;
+    let keys = buyer_keys(&context.home).expect("buyer keys");
+    let view = job_lifecycle::fetch_job_view_async(
+        &context.home,
+        &keys,
+        &session.job_id,
+        RELAY_TIMEOUT,
+        now_unix() as u64,
+    )
+    .await
+    .expect("job view");
+    let _ = session_reply::view(context, &view);
+    assert_eq!(
+        context.store.turn(&session.followup_id).unwrap().unwrap().state,
+        "sent",
+        "the view reads, it does not release"
+    );
+    session_reply::sweep_overdue_turns(context, &view, now_unix()).await;
+    assert_eq!(
+        context.store.turn(&session.followup_id).unwrap().unwrap().state,
+        "no_response"
+    );
 }
 
 // swarm_job_status, end to end through `job_status`: three running one-off tasks whose task rows
 // still say `posted` read `settled` (paid: award + spent reservation), `settled` (free: award +
 // the real free-collect record file) and `released` (released reservation), with no stage_secs.
-// Red-on-revert: pass `Ledger::Open` at the `job_status` call site and they read `awaiting_claim`.
+// Red-on-revert: pass `Ledger::Open` at the `job_status` call site and the paid and free tasks
+// read `awarded`, the released one `awaiting_claim`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn swarm_status_reads_paid_free_and_released_tasks_off_the_ledger() {
     use super::store::swarm::{NewTask, SwarmJobRow};

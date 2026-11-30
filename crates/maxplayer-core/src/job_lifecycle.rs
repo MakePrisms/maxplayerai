@@ -1355,17 +1355,31 @@ const SAFETY_RECHECK: Duration = Duration::from_secs(3);
 pub async fn get_job_awaiting_events_async(
     home: &MaxplayerHome,
     request: GetJobRequest,
-    mut events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
 ) -> Result<JobView, JobLifecycleError> {
+    get_job_awaiting_events_read_at_async(home, request, events)
+        .await
+        .map(|(view, _)| view)
+}
+
+/// [`get_job_awaiting_events_async`], plus when the relay read the returned view comes from began
+/// (unix seconds, taken just before that read; with `wait_for`, the LAST read of the wait). Nothing
+/// in the view can be newer, so a caller judging a deadline by what the view lacks uses this clock.
+pub async fn get_job_awaiting_events_read_at_async(
+    home: &MaxplayerHome,
+    request: GetJobRequest,
+    mut events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+) -> Result<(JobView, u64), JobLifecycleError> {
     let keys = buyer_keys(home)?;
     let fetch_timeout = Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS);
 
     let Some(wait_for) = request.wait_for else {
+        let read_at = now_unix();
         let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, fetch_timeout, now_unix()).await?;
+            fetch_job_view_async(home, &keys, &request.job_id, fetch_timeout, read_at).await?;
         view.pending = false;
         maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
-        return Ok(view);
+        return Ok((view, read_at));
     };
 
     let wait_cap_secs = request
@@ -1377,18 +1391,19 @@ pub async fn get_job_awaiting_events_async(
     loop {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let this_fetch = wait_read_window(fetch_timeout, remaining);
+        let read_at = now_unix();
         let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, this_fetch, now_unix()).await?;
+            fetch_job_view_async(home, &keys, &request.job_id, this_fetch, read_at).await?;
         if view_is_ready(&view, wait_for) {
             view.pending = false;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
-            return Ok(view);
+            return Ok((view, read_at));
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             view.pending = true;
             maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
-            return Ok(view);
+            return Ok((view, read_at));
         }
         await_job_event(&mut events, &request.job_id, remaining.min(SAFETY_RECHECK)).await;
     }

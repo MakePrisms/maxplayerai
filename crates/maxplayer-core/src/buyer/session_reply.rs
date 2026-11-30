@@ -192,7 +192,11 @@ pub(super) fn sweep_no_response_seen_at(
             && seen_at >= turn.deadline_unix as i64
             && !facts.delivered.contains_key(&turn.followup_id)
         {
-            let _ = store.set_turn_state(&turn.followup_id, "no_response", None, now);
+            // Guarded: a delivery recorded since `facts` was read (outside the money lock) keeps
+            // the turn, and only a turn this marked releases its reservation.
+            if !matches!(store.mark_turn_no_response(&turn.followup_id, now), Ok(true)) {
+                continue;
+            }
             let _ = store.release(&turn.followup_id, now);
             crate::opline!(
                 "buyer: session {} turn {} got no result by its deadline; reservation released",
@@ -248,16 +252,17 @@ pub(super) fn facts(
         {
             // Guarded: this may run outside the money lock, so a turn settled, refused or released
             // since it was read keeps that state (re-read here) and is never set back to delivered.
-            match store.mark_turn_delivered(&turn.followup_id, result, now) {
-                Ok(true) => {
-                    turn.state = "delivered".into();
-                    turn.result_id = Some(result.clone());
-                }
-                _ => {
-                    if let Ok(Some(row)) = store.turn(&turn.followup_id) {
-                        *turn = row;
-                    }
-                }
+            if store
+                .mark_turn_delivered(&turn.followup_id, result, now)
+                .map_err(|e| e.to_string())?
+            {
+                turn.state = "delivered".into();
+                turn.result_id = Some(result.clone());
+            } else {
+                *turn = store
+                    .turn(&turn.followup_id)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("session turn {} vanished", turn.followup_id))?;
             }
         }
     }
@@ -721,7 +726,7 @@ pub(super) async fn sweep_overdue_turns(
 }
 
 /// `get_job.session` (§10). `None` unless sessions are enabled and the job is a session job.
-pub(super) async fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
+pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
     if !context.home.config.sessions.enabled() {
         return None;
     }
@@ -1538,5 +1543,39 @@ mod tests {
             store.reservation("done").unwrap(),
             Some((reservations::ReservationState::Reserved, _))
         ));
+    }
+
+    /// A turn is released only when the relay read the facts came from began at or after its
+    /// deadline (`seen_at`), whatever the clock says now; and never once the store moved it on
+    /// since those facts were read (a delivery recorded outside the money lock).
+    #[test]
+    fn a_turn_is_released_only_by_a_read_after_its_deadline_and_only_while_still_waiting() {
+        let (_dir, store) = store();
+        let reserved = |id: &str| {
+            matches!(store.reservation(id).unwrap(), Some((reservations::ReservationState::Reserved, _)))
+        };
+        for (id, n) in [("t", 2), ("raced", 3)] {
+            store.put_turn(id, "job", n, "{}", 10, 100, 1).unwrap();
+            store.set_turn_state(id, "sent", None, 1).unwrap();
+            store
+                .reserve_at(id, 10, &reservations::MintCeiling::pooled(100), 1)
+                .unwrap();
+        }
+        let mut facts = ready();
+        facts.turns = store.session_turns("job").unwrap();
+        let lock = tokio::sync::Mutex::new(());
+        let guard = lock.try_lock().unwrap();
+        // Read before the deadline, judged after it: kept.
+        sweep_no_response_seen_at(&store, &facts, 99, 110, &guard);
+        assert_eq!(store.turn("t").unwrap().unwrap().state, "sent");
+        assert!(reserved("t"));
+        // A delivery recorded since the facts were read: the stale "sent" in facts must not win.
+        assert!(store.mark_turn_delivered("raced", "r", 105).unwrap());
+        sweep_no_response_seen_at(&store, &facts, 100, 110, &guard);
+        assert_eq!(store.turn("t").unwrap().unwrap().state, "no_response");
+        assert!(!reserved("t"), "released");
+        let raced = store.turn("raced").unwrap().unwrap();
+        assert_eq!((raced.state.as_str(), raced.result_id.as_deref()), ("delivered", Some("r")));
+        assert!(reserved("raced"), "a delivered turn keeps its reservation");
     }
 }

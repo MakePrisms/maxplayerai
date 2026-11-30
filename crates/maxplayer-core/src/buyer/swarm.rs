@@ -1877,7 +1877,7 @@ enum Ledger {
     Released,
 }
 
-/// [`Ledger`] from the rows `get_job.settlement` reports and the engine's settle pass reads
+/// [`Ledger`] from the rows the engine's settle pass reads
 /// (`DaemonIo::task`, `DaemonIo::turn`): a follow-up's turn row (`collected`, or `refused` /
 /// `no_response`), else the job's award plus its spent reservation or free-collect record, or its
 /// released reservation. `free_collected` says whether a job's free-collect record exists.

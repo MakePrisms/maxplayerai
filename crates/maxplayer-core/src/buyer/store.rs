@@ -478,6 +478,18 @@ impl BuyerStore {
         Ok(n == 1)
     }
 
+    /// Mark a `pending` or `sent` turn `no_response`: `false` when it is no longer either (a
+    /// delivery seen on the relay, a settle or a refusal got there first), which this never
+    /// overwrites. Only a `true` here may release the turn's reservation.
+    pub fn mark_turn_no_response(&self, followup_id: &str, now_unix: i64) -> Result<bool, StoreError> {
+        let n = self.lock()?.execute(
+            "UPDATE session_turns SET state = 'no_response', updated_at_unix = ?2
+             WHERE followup_id = ?1 AND state IN ('pending', 'sent')",
+            params![followup_id, now_unix],
+        )?;
+        Ok(n == 1)
+    }
+
     /// One turn by its follow-up id (also how a reservation key is recognised as a turn's).
     pub fn turn(&self, followup_id: &str) -> Result<Option<BuyerTurn>, StoreError> {
         let conn = self.lock()?;
