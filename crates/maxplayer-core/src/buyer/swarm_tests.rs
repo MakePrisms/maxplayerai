@@ -953,7 +953,6 @@ async fn private_swarm_hides_tasks_and_tally_matches_the_store() {
     assert_eq!(serde_json::from_str::<Value>(&update).unwrap(), tally);
 }
 
-/// Seller 0 of `math-1` collected task A at T0+120 with a session-capable claim.
 /// #1475 review r1 L6: a `closed` session row has ended, as `send` reads it: the session of a new
 /// job that settles replaces it.
 #[tokio::test]
@@ -978,6 +977,7 @@ async fn a_settled_new_job_replaces_a_closed_session() {
     );
 }
 
+/// Seller 0 of `math-1` collected task A at T0+120 with a session-capable claim.
 async fn session_open(fx: &Fx, e: &Engine) -> (i64, String) {
     let a = fx.queue(e, "math-1", "a", false);
     e.tick(&fx.stub).await.unwrap();
