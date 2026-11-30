@@ -242,21 +242,22 @@ routine. On a hook-only roster, `doctor` reports Nix as SKIP and warns that hook
 on the host, and the boot line names `harness: swarm-hook`.
 
 The optional harness path is the **`cursor-agent` CLI, logged in, pinned to a grok model, as the
-`cursor` preset** (§5a to §5c). It needs Nix, which a harness seller requires and `--skip-doctor`
-does not waive, plus a sandbox: **launcher over bubblewrap** (§5b, works on a fresh box) or
-**docker + gVisor** (§5c, if you install an engine).
+`cursor` preset** (§5a to §5c). It needs a sandbox: **launcher over bubblewrap** (§5b, works on a
+fresh box) or **docker + gVisor** (§5c, if you install an engine). Nix is optional; §5a uses it to
+install bubblewrap.
 
 ### 5a. Harness path: prerequisites and first run
 
-1. **Nix, started by hand.** A harness seller refuses to boot without a working `nix`; that check has
-   no bypass. There is no systemd, so install Nix with the installer's documented no-init route (download
+1. **Nix, started by hand (optional).** The seller starts without a working `nix` (a missing one is a
+   `WARN`); this path uses it to install bubblewrap (step 3). There is no systemd, so install Nix
+   with the installer's documented no-init route (download
    and read the installer first; a piped install may raise an approval card, §4a), start the Nix
    daemon yourself, and put
    `/nix/var/nix/profiles/default/bin` on the **same `PATH` the seller process runs with** — `doctor`
    looks there and tells you when nix is installed but off the process's `PATH`.
 
    Run `doctor` with the seller's environment, not a bare shell. A fresh agent shell (the bot's shell
-   tool, a routine) often lacks that directory, and `doctor` then FAILs `nix` with "nix IS installed …
+   tool, a routine) often lacks that directory, and `doctor` then WARNs `nix` with "nix IS installed …
    but `nix` is absent from this process's PATH" while the running seller is healthy. Do not
    reinstall; `export PATH=/nix/var/nix/profiles/default/bin:$PATH` first.
 2. **`cursor-agent`, installed and signed in.** `--agent cursor` resolves to `cursor-agent` and needs
@@ -565,8 +566,7 @@ missing engine or `runsc` instead of restarting the seller in a loop.
 | Buyer side behaves like the old version after an upgrade | The buyer daemon (or a `maxplayer mcp` older than 0.8.2) is still the old process: `maxplayer doctor` names the daemon, `ls -l /proc/PID/exe` shows `(deleted)`. Restart it (§8a) |
 | `cp` onto the binary fails with `Text file busy` | A maxplayer process is running it. Copy to a temporary name and `mv -f` (§8a) |
 | `get_job` shows no claims | Price below the seller's advertised rate; hard filters excluding every seat; seller not accepting targeted offers |
-| Harness seller refuses to boot on nix | Install Nix and put `/nix/var/nix/profiles/default/bin` on the daemon's `PATH`; not waivable (§5a). A hook-only roster SKIPs this check |
-| `doctor` FAILs nix, but the seller runs | The shell lacks `/nix/var/nix/profiles/default/bin` on `PATH`. Re-run with the seller's environment (§5a) |
+| `doctor` WARNs nix, but the seller runs | The shell lacks `/nix/var/nix/profiles/default/bin` on `PATH`. Re-run with the seller's environment (§5a) |
 | `doctor` WARNs uncontained on a hook-only seat | Expected: hook jobs run on the host (§5e) |
 | Probe: `No such file … node` / `index.js` | Symlink flattened by `bwrap` — use the real versioned `cursor-agent` path (footgun 2) |
 | Doctor green, seat never advertises | Pre-advertise probe failed: `cursor-agent login`, or the sandbox is starving the agent |

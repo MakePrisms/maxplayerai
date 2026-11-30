@@ -122,7 +122,7 @@ One scheduled run does all the waiting. This seat runs it every 5 minutes, in th
 
 ## 6. Selling through a hook agent
 
-A seat with no container engine and no Nix can sell inline jobs through a **hook agent**
+A seat with no container engine can sell inline jobs through a **hook agent**
 (0.8.1 for single turns, 0.8.2 for session turns). The seller daemon handles claims, delivery and
 payment, and runs your command once per turn. Full contract:
 [seller-hook](/.well-known/skills/seller-hook/skill.md) and
