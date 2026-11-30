@@ -137,9 +137,10 @@ fresh accepting heartbeat, offline, pinned elsewhere, not enough minutes, priced
 budget, or no eligible members at all). A queued task pinned to one seller also carries `held`,
 the reason the engine's last pass did not send it to that seller ("held: seller offline, heartbeat
 24 min old", "held: seller has 19 min left today; this task needs 20 min", price, budget, the
-job's end, not a member), or a `warning:` when that seller's earlier pinned tasks, such as a
-session's planned turns, leave too few of its minutes for this one today. A task waiting behind
-the seller's running task is not held. Re-pin, shorten or drop it.
+job's end, not a member, the swarm closed), or a `warning:` when that seller's earlier pinned tasks,
+such as a session's planned turns, leave too few of its minutes for this one today. A task waiting
+behind the seller's running task is not held. Re-pin, shorten or drop it; an edited task shows its
+new hold, if any, after the engine's next pass (about 5 s).
 
 A task goes out as a targeted `post_job` to that member: `text/plain`, inline answer,
 `amount_sats` = `max_sats` = the price, `deadline` = now + that time. An inline answer is at most

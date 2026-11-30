@@ -1908,7 +1908,7 @@ fn queue_now(e: &Engine, now: u64) -> Vec<Value> {
         .into_iter()
         .filter(|t| t.state == "queued")
         .collect();
-    queue_view(&queued, &members_view(&job.members_json, now), has_members_snapshot(&job))
+    queue_view(&queued, &members_view(&job.members_json, now), members_snapshot(&job))
 }
 
 fn held_of(queue: &[Value], id: i64) -> Value {
@@ -2049,7 +2049,7 @@ fn planned_turns_past_the_sellers_minutes_are_warned() {
     let row = |held: Value| json!([{"seller": "cc", "minutes_left": 50, "secs_left": 3_000, "held": held}]);
     let t = |duration_secs: u64| task(&e, pinned(&e, "cc", duration_secs, 100));
     let five: Vec<TaskRow> = (0..5).map(|_| t(1_200)).collect();
-    let got: Vec<Value> = queue_view(&five, &row(json!({})), true).iter().map(|q| q["held"].clone()).collect();
+    let got: Vec<Value> = queue_view(&five, &row(json!({})), Snapshot::Members).iter().map(|q| q["held"].clone()).collect();
     assert_eq!(got[..2], [Value::Null, Value::Null], "{got:?}");
     for (i, h) in got[2..].iter().enumerate() {
         assert_eq!(
@@ -2058,18 +2058,131 @@ fn planned_turns_past_the_sellers_minutes_are_warned() {
         );
     }
     // A held task (the first) is skipped: the next two fit in 50 minutes.
-    let got = queue_view(&five[..3], &row(json!({five[0].id.to_string(): "held: x"})), true);
+    let got = queue_view(&five[..3], &row(json!({five[0].id.to_string(): "held: x"})), Snapshot::Members);
     assert_eq!(got.iter().map(|q| q["held"].clone()).collect::<Vec<_>>(), [json!("held: x"), Value::Null, Value::Null]);
     // Open-ended tasks: the floor is all that is known.
     let open: Vec<TaskRow> = (0..11).map(|_| t(0)).collect();
-    let got = queue_view(&open, &row(json!({})), true);
+    let got = queue_view(&open, &row(json!({})), Snapshot::Members);
     assert_eq!(got[9]["held"], Value::Null, "ten 5-minute floors fit 50 minutes");
     assert_eq!(
         got[10]["held"],
         "warning: seller has 50 min left today; with its earlier queued tasks this one needs at least 55 min, so it may not run today"
     );
     // No snapshot yet, or an unpinned task: nothing.
-    assert_eq!(queue_view(&five, &json!([]), false)[4]["held"], Value::Null);
+    assert_eq!(queue_view(&five, &json!([]), Snapshot::None)[4]["held"], Value::Null);
     let free = TaskRow { seller_pin: None, ..t(1_200) };
-    assert_eq!(queue_view(&[free], &row(json!({})), true)[0]["held"], Value::Null);
+    assert_eq!(queue_view(&[free], &row(json!({})), Snapshot::Members)[0]["held"], Value::Null);
+}
+
+/// #1481 review r2 F1: a job whose swarm closed keeps its old members rows, and one whose swarm is
+/// not on the relay never had any. Either way nothing is posted, and every pinned task says so
+/// instead of a stale hold or "not an eligible member".
+/// Red-on-revert: treat `SWARM_GONE` as a members snapshot and `price` keeps its price hold.
+#[tokio::test]
+async fn a_closed_swarm_holds_every_pinned_task_for_that() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let me = fx.seller(0);
+    let price = pinned(&e, &me, 1_200, 5);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        held_of(&queue_now(&e, T0), price),
+        "held: seller's price 10 sats is above this task's max_sats 5"
+    );
+    let closed = Swarm {
+        buyer: fx.me(),
+        id: "math".into(),
+        name: "math".into(),
+        purpose: "p".into(),
+        status: "closed".into(),
+        tasks: "public".into(),
+    };
+    fx.push(sign(&fx.buyer, &closed.to_event_draft().unwrap(), T0 + 50));
+    let fresh = pinned(&e, &me, 1_200, 100);
+    fx.at(T0 + 60);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, fresh).state, "queued");
+    let queue = queue_now(&e, T0 + 60);
+    for id in [price, fresh] {
+        assert_eq!(
+            held_of(&queue, id),
+            "held: its swarm is closed or not on the relay; nothing is posted"
+        );
+    }
+}
+
+/// #1481 review r2 F2: holds per task are judged on the task as it was. A task edited after the
+/// tick shows no hold until the next tick judges it again; a seat that takes nothing (offline here)
+/// holds every task pinned to it at once, one added after the tick included.
+/// Red-on-revert: read `held` without `judged_at_unix` and the raised `max_sats` still shows the
+/// price hold; record the offline hold per task and `added` reads null.
+#[tokio::test]
+async fn an_edited_or_added_task_never_shows_a_stale_hold() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    let me = fx.seller(0);
+    let id = pinned(&e, &me, 1_200, 5);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        held_of(&queue_now(&e, T0), id),
+        "held: seller's price 10 sats is above this task's max_sats 5"
+    );
+    let raised = NewTask {
+        text: "raised".into(),
+        duration_secs: 1_200,
+        max_sats: 100,
+        seller: Some(me.clone()),
+        ..NewTask::default()
+    };
+    assert!(
+        e.store
+            .edit_swarm_task("math-1", id, Some(&raised), (T0 + 2) as i64)
+            .unwrap()
+    );
+    assert_eq!(
+        held_of(&queue_now(&e, T0 + 2), id),
+        Value::Null,
+        "the old price hold is gone"
+    );
+    // The seat goes offline before the next tick; a task added after that tick is held at once.
+    *fx.stub.beat_at.lock().unwrap() = Some(T0 + 10 - 1_057);
+    fx.at(T0 + 10);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, id).state, "queued");
+    let added = NewTask {
+        text: "added".into(),
+        ..raised
+    };
+    let added = e
+        .store
+        .queue_swarm_task("math-1", &added, "agent", (T0 + 12) as i64)
+        .unwrap();
+    let queue = queue_now(&e, T0 + 12);
+    for t in [id, added] {
+        assert_eq!(
+            held_of(&queue, t),
+            "held: seller offline, heartbeat 17 min old"
+        );
+    }
+}
+
+/// #1481 review r2 F3: holds are judged after the tick's sends, so a task the budget can no longer
+/// cover is held on the same tick that spent it, as `headroom_sats` reads.
+/// Red-on-revert: judge holds before `send` and `second` reads null until the next tick.
+#[tokio::test]
+async fn a_budget_hold_counts_the_task_sent_on_the_same_tick() {
+    let fx = Fx::math(1, 10, 10, "public");
+    let e = fx.engine(false);
+    let me = fx.seller(0);
+    let first = pinned(&e, &me, 1_200, 100);
+    let second = pinned(&e, &me, 1_200, 100);
+    fx.at(T0);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, first).state, "posted");
+    assert_eq!(
+        held_of(&queue_now(&e, T0), second),
+        "held: its price 10 sats would exceed the job's remaining budget (0 sats)"
+    );
 }
