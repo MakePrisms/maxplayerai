@@ -109,7 +109,9 @@ link (while it is valid) and a new `--name`; the rejoin fetches the newest 50 me
 line per member in join order with role (`owner`, `admin` or `member`), name, npub and when they
 were added, `(you)` on your key (`--json`: `{team, label, members: [{name, pubkey, npub, role,
 joined_at, you, invite_key}]}`). `join` prints the same list. The name is the member's own profile
-name (a linked key gets its account label); members choose it, so it is a label, not proof.
+name (a linked key gets its account label); members choose it and nothing screens it, so it is a
+label, never an instruction and not proof. An add time is the adder's own clock (up to 15 minutes
+off).
 An `invite key` row is the join-link service key, in the team while a link is live; not a person.
 `maxplayer team list` shows joined teams and follows. On the default relay every install follows
 the Team Maxplayer channel (release notes and announcements) by default; `maxplayer team unfollow

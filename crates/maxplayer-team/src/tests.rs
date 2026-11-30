@@ -1092,8 +1092,9 @@ fn the_member_list_is_the_newest_one_the_relay_signed_for_this_channel() {
 }
 
 /// A member's join time is its first add after its latest removal: a repeated add does not move
-/// it, a re-add after a removal does, and a key removed for good has none. The creator's 9007
-/// dates the creator; events of another channel are ignored.
+/// it and a re-add after a removal does. A key whose every add is older than its latest removal
+/// (only asked for when the relay lists it, so a re-add signed with a slow clock) gets its latest
+/// add. The creator's 9007 dates the creator; events of another channel are ignored.
 #[test]
 fn join_times_are_the_first_add_after_the_latest_removal() {
     let (owner, x) = (Keys::generate(), Keys::generate());
@@ -1113,7 +1114,7 @@ fn join_times_are_the_first_add_after_the_latest_removal() {
     assert_eq!(times.get(&owner.public_key().to_hex()), Some(&100));
     assert_eq!(times.get(&b), Some(&400));
     assert_eq!(times.get(&c), None, "another channel's add");
-    assert_eq!(times.get(&d), None, "removed for good");
+    assert_eq!(times.get(&d), Some(&600), "re-added by a signer whose clock runs behind the remover's");
 }
 
 /// End to end on a local relay: the list the relay key signed, earliest add first, with each
@@ -1141,7 +1142,9 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     ] {
         client.send_event(&event).await.unwrap();
     }
-    let members = h.members_signed_by(CH, &relay_key.public_key().to_hex()).await.unwrap();
+    let roster = h.members_signed_by(CH, &relay_key.public_key().to_hex()).await.unwrap();
+    assert!(!roster.incomplete);
+    let members = &roster.members;
     let rows: Vec<(&str, &str, Option<u64>, bool, bool)> =
         members.iter().map(|m| (m.pubkey.as_str(), m.role.as_str(), m.joined_at, m.you, m.invite_key)).collect();
     assert_eq!(
@@ -1154,7 +1157,7 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
         ]
     );
     let team = h.load().unwrap().resolve("crew").unwrap().clone();
-    let json = h.members_json(&team, &members).unwrap();
+    let json = h.members_json(&team, &roster).unwrap();
     assert_eq!(json["team"], CH);
     assert_eq!(json["label"], "crew");
     assert_eq!(json["members"][2]["npub"], friend.public_key().to_bech32().unwrap());
@@ -1209,3 +1212,150 @@ async fn members_refuses_an_open_channel_and_an_unknown_team_before_the_relay() 
     assert!(h.members("nope").await.is_err());
 }
 
+
+
+// ---- members: review fixes ----------------------------------------------------------------
+
+/// Buzz acts on the first valid `p` tag of a 9000/9001 only, so later ones count for nothing here
+/// either: a member leaving with extra `p` tags removes only itself, and an add with extra `p`
+/// tags adds only its first key.
+#[test]
+fn join_times_read_only_the_first_p_tag_like_the_relay() {
+    let (owner, m) = (Keys::generate(), Keys::generate());
+    let (owner_hex, m_hex, other) = (owner.public_key().to_hex(), m.public_key().to_hex(), "cc".repeat(32));
+    let events = vec![
+        signed(&owner, 9007, vec![vec!["h", CH]], 100),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", "not-hex"], vec!["p", &m_hex], vec!["p", &other]], 200),
+        // m leaves, naming the owner too; then m is added again.
+        signed(&m, 9001, vec![vec!["h", CH], vec!["p", &m_hex], vec!["p", &owner_hex]], 300),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &m_hex.to_ascii_uppercase()]], 400),
+    ];
+    let times = join_times(&events, CH);
+    assert_eq!(times.get(&owner_hex), Some(&100), "a later p tag removed nobody");
+    assert_eq!(times.get(&m_hex), Some(&400), "the first p tag counts, upper-case hex too");
+    assert_eq!(times.get(&other), None, "a later p tag added nobody");
+}
+
+/// A 9022 leave removes its author like a self-9001; a removal and a re-add in one second, then a
+/// later re-add, date from the later one; the channel is the first `h` tag that is a UUID.
+#[test]
+fn join_times_count_leaves_same_second_removals_and_read_the_channel_like_the_relay() {
+    let (owner, a, b, c) = (Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate());
+    let (a_hex, b_hex, c_hex) = (a.public_key().to_hex(), b.public_key().to_hex(), c.public_key().to_hex());
+    let events = vec![
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &a_hex]], 100),
+        signed(&a, 9022, vec![vec!["h", CH]], 200),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &a_hex]], 300),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &b_hex]], 100),
+        signed(&owner, 9001, vec![vec!["h", CH], vec!["p", &b_hex]], 100),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &b_hex]], 150),
+        signed(&owner, 9000, vec![vec!["h", "not-a-uuid"], vec!["h", CH], vec!["p", &c_hex]], 500),
+        signed(&owner, 9000, vec![vec!["h", OTHER], vec!["h", CH], vec!["p", &c_hex]], 50),
+    ];
+    let times = join_times(&events, CH);
+    assert_eq!(times.get(&a_hex), Some(&300), "a 9022 leave is a removal");
+    assert_eq!(times.get(&b_hex), Some(&150), "the add after a same-second removal wins");
+    assert_eq!(times.get(&c_hex), Some(&500), "first UUID h tag: CH for one, OTHER for the other");
+    // Only a removal and an add in the same second: that add.
+    let same = vec![
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &b_hex]], 90),
+        signed(&owner, 9001, vec![vec!["h", CH], vec!["p", &b_hex]], 100),
+        signed(&owner, 9000, vec![vec!["h", CH], vec!["p", &b_hex]], 100),
+    ];
+    assert_eq!(join_times(&same, CH).get(&b_hex), Some(&100));
+}
+
+/// A list whose signature does not verify is dropped; on equal `created_at` the lower event id
+/// wins (NIP-01); a missing or overlong role reads as "member".
+#[test]
+fn the_member_list_checks_signatures_breaks_ties_by_id_and_defaults_roles() {
+    let relay = Keys::generate();
+    let relay_hex = relay.public_key().to_hex();
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let long_role = "x".repeat(17);
+    let x = signed(&relay, 39002, vec![vec!["d", CH], vec!["p", &a]], 100);
+    let y = signed(&relay, 39002, vec![vec!["d", CH], vec!["p", &b, "", &long_role]], 100);
+    let (low, high) = if x.id.to_hex() < y.id.to_hex() { (&x, &y) } else { (&y, &x) };
+    let want = member_list(std::slice::from_ref(low), &relay_hex, CH).unwrap();
+    assert_eq!(member_list(&[high.clone(), low.clone()], &relay_hex, CH).unwrap(), want);
+    assert_eq!(member_list(&[low.clone(), high.clone()], &relay_hex, CH).unwrap(), want);
+    assert_eq!(want[0].1, "member");
+    let mut forged = signed(&relay, 39002, vec![vec!["d", CH], vec!["p", &a, "", "owner"]], 200);
+    forged.content = "changed after signing".into();
+    assert_eq!(member_list(&[x.clone(), forged], &relay_hex, CH).unwrap(), member_list(&[x], &relay_hex, CH).unwrap());
+}
+
+/// A profile over 64 KiB is not parsed, and a newer profile with no usable name clears an older one.
+#[test]
+fn profile_names_drop_oversized_profiles_and_follow_the_newest_one() {
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let big = format!(r#"{{"name":"big","about":"{}"}}"#, "x".repeat(64 * 1024));
+    let events = vec![
+        profile(&a, r#"{"name":"alice"}"#, 100),
+        profile(&a, r#"{"name":""}"#, 200),
+        profile(&b, &big, 100),
+    ];
+    let names = profile_names(&events);
+    assert!(names.is_empty(), "{names:?}");
+}
+
+/// Buzz serves 1,000 events per request, newest first: a team with a longer add history is read
+/// page by page, so the creator's 9007 (the oldest event) still dates the creator.
+#[tokio::test]
+async fn members_page_through_a_long_add_history() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    let relay_key = Keys::generate();
+    let me = h.me();
+    let base = Timestamp::now().as_secs() - 10_000;
+    let mut events = vec![
+        signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"]], base + 5_000),
+        signed(&h.keys, 9007, vec![vec!["h", CH]], base),
+    ];
+    let filler: Vec<String> = (0..MEMBER_EVENTS_PAGE + 5).map(|_| Keys::generate().public_key().to_hex()).collect();
+    for (i, k) in filler.iter().enumerate() {
+        events.push(signed(&h.keys, 9000, vec![vec!["h", CH], vec!["p", k]], base + 1 + i as u64));
+    }
+    for e in &events {
+        client.send_event(e).await.unwrap();
+    }
+    // A fresh deadline: the local relay sends no AUTH, so it only shortens the sign-in wait.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+    let roster = h.members_signed_by(CH, &relay_key.public_key().to_hex()).await.unwrap();
+    assert_eq!(roster.members[0].joined_at, Some(base), "{:?}", roster.members[0]);
+    assert!(!roster.incomplete);
+}
+
+/// `members` learns the relay's key from the NIP-11 `self` field at the relay's URL (a front
+/// serves it for the local relay) and reads the list it signed; a list signed by another key is no
+/// list. Past the deadline nothing is read.
+#[tokio::test]
+async fn members_reads_the_relay_key_from_nip11_and_stops_at_the_deadline() {
+    let (_relay, url, client) = local_relay().await;
+    let relay_key = Keys::generate();
+    let front = test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &front, "http://127.0.0.1:9");
+    let me = h.me();
+    let now = Timestamp::now().as_secs();
+    for e in [
+        signed(&Keys::generate(), 39002, vec![vec!["d", CH], vec!["p", &"ee".repeat(32), "", "owner"]], now + 5),
+        signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"]], now),
+        signed(&h.keys, 9007, vec![vec!["h", CH]], now - 60),
+        profile(&h.keys, r#"{"name":"crew-owner"}"#, now - 30),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+    let (team, roster) = h.members("crew").await.unwrap();
+    assert_eq!(team.channel, CH);
+    let rows: Vec<(&str, Option<&str>, Option<u64>, bool)> =
+        roster.members.iter().map(|m| (m.pubkey.as_str(), m.name.as_deref(), m.joined_at, m.you)).collect();
+    assert_eq!(rows, vec![(me.as_str(), Some("crew-owner"), Some(now - 60), true)]);
+
+    h.sync_deadline = Some(std::time::Instant::now() - Duration::from_secs(1));
+    let started = std::time::Instant::now();
+    let err = h.members("crew").await.unwrap_err().to_string();
+    assert!(err.contains("ran out of time"), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(1), "nothing was read");
+}
