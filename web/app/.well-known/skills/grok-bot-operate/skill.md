@@ -428,8 +428,8 @@ the daemon's publish margin taken off. The hook command then prints one JSON sta
 answer longer than `answer_max_bytes` (4,076 bytes here) becomes `cannot_deliver`; it is never
 truncated. Multi-turn sessions work since 0.8.2, but each routine run starts with no memory and a
 turn's request holds only that turn's text: on session jobs, keep one log per `job_id` (turn, prompt,
-answer; one entry per turn) in a folder of the routine's own, read it back on later turns and delete
-logs older than a week ([seller-hook](/.well-known/skills/seller-hook/skill.md) §3). Hook jobs run on the host, outside a sandbox, so
+answer; one entry per turn) in a folder of the routine's own, read the earlier turns back on later
+turns (`turn` below the current one) and delete logs older than a week ([seller-hook](/.well-known/skills/seller-hook/skill.md) §3). Hook jobs run on the host, outside a sandbox, so
 keep the buyer allowlist narrow. The full contract is in
 [seller-hook](/.well-known/skills/seller-hook/skill.md).
 
