@@ -94,7 +94,8 @@ pub enum JobOutcome {
     /// Exit 0, a valid answer, but over the inline cap. Never truncated. `delivery_failed`, no strike.
     TooLarge { bytes: usize, cap: usize },
     /// Exit 0, `{"status":"cannot_deliver","reason":…}`: the hook's honest refusal (spec §5.0).
-    /// `delivery_failed`, no strike. The reason is for the seller log only.
+    /// `delivery_failed`, no strike. The reason goes to the seller log whole, and to the buyer
+    /// cleaned and capped by [`buyer_reason`], quoted as the hook's own words.
     CannotDeliver(String),
     /// The hook broke the contract (bad stdout, non-zero exit, signal). `execution_failed` + strike.
     Broken(String),
@@ -144,7 +145,71 @@ pub struct RunReport {
     pub wall: Duration,
 }
 
+/// Hard bound on the `history` array of one `job` event, in serialized bytes: the same 64 KiB as a
+/// container turn's context-reset history (`session::RESET_HISTORY_MAX_BYTES`, session-jobs §6.3).
+pub const HISTORY_MAX_BYTES: usize = 64 * 1024;
+
+/// One earlier turn of a hook session, as a later `job` event carries it (§5.1 `history`): the
+/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct HistoryTurn {
+    pub turn: u32,
+    pub prompt: String,
+    pub status: String,
+    pub answer: String,
+}
+
+/// The earlier turns a `job` event carries, oldest first, and how many were left out for size.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct History {
+    pub turns: Vec<HistoryTurn>,
+    pub omitted: usize,
+}
+
+impl History {
+    /// Trim delivered turns (oldest first) so the serialized `history` array is at most
+    /// [`HISTORY_MAX_BYTES`], a hard bound: the oldest turns after turn 1 go first, then the newest
+    /// earlier turn, then turn 1 (the original task) itself. A turn 1 that alone is over the bound
+    /// can never be sent, so it goes first, and the later turns then go oldest first: the newest
+    /// turns are kept. Every dropped turn is counted in `omitted`. Buyer prompts are not otherwise size-capped (a public one is bounded only by the
+    /// relay's frame), so without the hard bound two large prompts could carry a hook event past
+    /// what an adapter reads (the shipped bash adapters read 2 MB).
+    pub fn trimmed(turns: Vec<HistoryTurn>) -> Self {
+        let mut sized: Vec<(usize, HistoryTurn)> = turns
+            .into_iter()
+            .map(|turn| (serde_json::to_vec(&turn).map_or(usize::MAX / 4, |bytes| bytes.len()), turn))
+            .collect();
+        // `[a,b,c]`: the entries, a comma between each two, and the brackets.
+        let array_bytes = |sized: &[(usize, HistoryTurn)]| -> usize {
+            sized.iter().map(|(bytes, _)| bytes + 1).sum::<usize>() + 1
+        };
+        let mut omitted = 0;
+        // Keep turn 1 (the task) to the last, unless it alone is over the bound.
+        let keep_task = match sized.first() {
+            Some((bytes, _)) if bytes + 2 > HISTORY_MAX_BYTES => {
+                sized.remove(0);
+                omitted += 1;
+                false
+            }
+            Some(_) => true,
+            None => false,
+        };
+        while !sized.is_empty() && array_bytes(&sized) > HISTORY_MAX_BYTES {
+            // With the task kept, index 1 is the oldest turn after it while more than two remain,
+            // then the newest earlier turn; the task (index 0) goes last. Without it, oldest first.
+            sized.remove(if keep_task && sized.len() > 1 { 1 } else { 0 });
+            omitted += 1;
+        }
+        Self {
+            turns: sized.into_iter().map(|(_, turn)| turn).collect(),
+            omitted,
+        }
+    }
+}
+
 /// The JSON line for a `job` event (§5.1). `inputs_dir`/`output` are `null` when absent.
+/// `history` is given on session turns ≥ 2 only: the event then carries `history` (the earlier
+/// delivered turns, oldest first) and `history_omitted`; a turn-1 event has neither field.
 /// `deadline_unix` is what the hook sees: the offer's (or follow-up's) deadline with
 /// [`PUBLISH_MARGIN_SECS`] already taken off, the same instant [`job_cutoff`] computes from the
 /// raw deadline.
@@ -160,8 +225,9 @@ pub fn job_event(
     output: Option<&str>,
     inputs_dir: Option<&Path>,
     deadline_unix: u64,
+    history: Option<&History>,
 ) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&serde_json::json!({
+    let mut event = serde_json::json!({
         "v": HOOK_CONTRACT_VERSION,
         "event": "job",
         "invocation": invocation,
@@ -175,8 +241,12 @@ pub fn job_event(
         "answer_max_bytes": answer_max_bytes,
         "files_delivered": false,
         "deadline_unix": deadline_unix,
-    }))
-    .expect("a JSON value always serializes");
+    });
+    if let (Some(history), Some(object)) = (history, event.as_object_mut()) {
+        object.insert("history".into(), serde_json::json!(history.turns));
+        object.insert("history_omitted".into(), serde_json::json!(history.omitted));
+    }
+    let mut line = serde_json::to_vec(&event).expect("a JSON value always serializes");
     line.push(b'\n');
     line
 }
@@ -282,6 +352,44 @@ impl WireAnswer {
             reason: field("reason")?,
         })
     }
+}
+
+/// The most of a hook's `cannot_deliver` reason the buyer is sent, in bytes.
+pub const BUYER_REASON_MAX_BYTES: usize = 200;
+
+/// A hook's `cannot_deliver` reason as the buyer reads it: control characters (newlines included)
+/// become spaces, whitespace runs collapse, invisible format characters (bidi overrides, zero-width
+/// characters, tag characters: [`crate::gateway::is_invisible_format`]) are dropped, and the text is
+/// capped at [`BUYER_REASON_MAX_BYTES`] on a character boundary (`…` marks a cut), so the size
+/// details a hook puts first are kept. `None` when nothing printable is left. It travels inside the
+/// job's feedback content, which a private job encrypts to the buyer.
+pub fn buyer_reason(reason: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for word in reason.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let mut visible = word
+            .chars()
+            .filter(|c| !crate::gateway::is_invisible_format(*c))
+            .peekable();
+        if visible.peek().is_none() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.extend(visible);
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() > BUYER_REASON_MAX_BYTES {
+        let mut end = BUYER_REASON_MAX_BYTES - '…'.len_utf8();
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        cleaned.push('…');
+    }
+    Some(cleaned)
 }
 
 /// Interpret a finished run as a `job` outcome (§5.1). `cap` is the inline answer cap in bytes.
@@ -1517,6 +1625,42 @@ mod tests {
     }
 
     #[test]
+    fn a_cannot_deliver_reason_reaches_the_buyer_on_one_line_and_capped() {
+        assert_eq!(buyer_reason(""), None);
+        assert_eq!(buyer_reason(" \n\u{0}\u{1b} "), None);
+        // Invisible format characters (bidi overrides, zero-width, tag characters) are dropped, not
+        // turned into spaces; a reason made only of them is none.
+        assert_eq!(buyer_reason("\u{200b}\u{202e} \u{e0041}"), None);
+        assert_eq!(
+            buyer_reason("answer\u{202e} is\u{200b} 5950\u{2066} bytes\u{e0041}"),
+            Some("answer is 5950 bytes".into())
+        );
+        // Inside a word they join it; a token made only of them leaves no extra space.
+        assert_eq!(
+            buyer_reason("an\u{202e}swer \u{200b} 59\u{e0041}50"),
+            Some("answer 5950".into())
+        );
+        // The 0.8.2 soak's reason, as a hook wrote it.
+        assert_eq!(
+            buyer_reason("answer is 5950 bytes,\nover the 4076-byte inline cap\r\n"),
+            Some("answer is 5950 bytes, over the 4076-byte inline cap".into())
+        );
+        let long = format!(
+            "answer is 5950 bytes; {}",
+            "ü".repeat(BUYER_REASON_MAX_BYTES)
+        );
+        let kept = buyer_reason(&long).unwrap();
+        assert!(kept.len() <= BUYER_REASON_MAX_BYTES, "{}", kept.len());
+        assert!(
+            kept.starts_with("answer is 5950 bytes; "),
+            "the sizes first are kept: {kept}"
+        );
+        assert!(kept.ends_with('…'), "{kept}");
+        let exact = "a".repeat(BUYER_REASON_MAX_BYTES);
+        assert_eq!(buyer_reason(&exact), Some(exact.clone()));
+    }
+
+    #[test]
     fn cannot_deliver_is_an_honest_refusal_and_never_a_strike() {
         let report = run_sh(
             r#"printf '{"status":"cannot_deliver","reason":"needs files"}'"#,
@@ -1671,7 +1815,7 @@ mod tests {
             .collect();
         env.push(("MAXPLAYER_SECRETISH_TEST".into(), "leak".into()));
         env.push(("MAXPLAYER_HOME".into(), "/home/seller/.maxplayer".into()));
-        let event = job_event("inv1", 1, 4076, "job1", 2, true, "the task, verbatim \"quoted\"", None, None, 99);
+        let event = job_event("inv1", 1, 4076, "job1", 2, true, "the task, verbatim \"quoted\"", None, None, 99, None);
         let dir = tempfile::tempdir().expect("tmp");
         let report = run_with_env(&sh(
             r#"in=$(cat); env | grep '^MAXPLAYER_' | sort > /dev/stderr; printf '%s' "$in" | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"status":"done","answer":d["prompt"]+"|"+d["invocation"]+"|"+str(d["turn"])+"|"+str(d["output"])+"|"+str(d["inputs_dir"])}))'"#,
@@ -1683,6 +1827,85 @@ mod tests {
             }
             other => panic!("{other:?} stderr={}", report.stderr_tail),
         }
+    }
+
+    fn history_turn(turn: u32, answer_bytes: usize) -> HistoryTurn {
+        HistoryTurn {
+            turn,
+            prompt: format!("question {turn}"),
+            status: "done".into(),
+            answer: "x".repeat(answer_bytes),
+        }
+    }
+
+    fn history_bytes(history: &History) -> usize {
+        serde_json::to_vec(&history.turns).expect("serializes").len()
+    }
+
+    #[test]
+    fn a_history_over_the_bound_drops_the_oldest_turns_after_turn_one() {
+        let small = History::trimmed(vec![history_turn(1, 10), history_turn(2, 10)]);
+        assert_eq!((small.turns.len(), small.omitted), (2, 0), "under the bound: kept whole");
+
+        // 30 turns with answers near the inline cap are ~120 KiB: turn 1 stays, then the newest.
+        let history = History::trimmed((1..=30).map(|n| history_turn(n, 4_000)).collect());
+        let kept: Vec<u32> = history.turns.iter().map(|turn| turn.turn).collect();
+        assert_eq!(kept[0], 1, "turn 1 (the task) is always kept");
+        let newest: Vec<u32> = ((31 - (kept.len() as u32 - 1))..=30).collect();
+        assert_eq!(kept[1..], newest[..], "the oldest turns after turn 1 go first");
+        assert_eq!(history.omitted, 30 - kept.len(), "every dropped turn is counted");
+        assert!(history_bytes(&history) <= HISTORY_MAX_BYTES);
+        assert!(
+            history_bytes(&history) + history_bytes(&History::trimmed(vec![history_turn(2, 4_000)]))
+                > HISTORY_MAX_BYTES,
+            "no more than needed is dropped"
+        );
+
+        // The bound is hard: after the middle turns, the newest earlier turn goes, then turn 1.
+        let kept = |history: &History| history.turns.iter().map(|turn| turn.turn).collect::<Vec<u32>>();
+        let newest_big = History::trimmed(vec![history_turn(1, 10), history_turn(2, 10), history_turn(3, 70_000)]);
+        assert_eq!((kept(&newest_big), newest_big.omitted), (vec![1], 2));
+        let both_big = History::trimmed(vec![history_turn(1, 40_000), history_turn(2, 10), history_turn(3, 40_000)]);
+        assert_eq!((kept(&both_big), both_big.omitted), (vec![1], 2));
+        // A turn 1 that alone is over goes first, and the later turns then go oldest first.
+        let task_big = History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 10), history_turn(3, 10)]);
+        assert_eq!((kept(&task_big), task_big.omitted), (vec![2, 3], 1), "a turn 1 over the bound alone");
+        let task_and_two_big =
+            History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 40_000), history_turn(3, 40_000)]);
+        assert_eq!((kept(&task_and_two_big), task_and_two_big.omitted), (vec![3], 2));
+        // A prompt of control characters escapes to 6 bytes each; the bound counts the escaped size.
+        let mut escaped = history_turn(1, 0);
+        escaped.prompt = "\u{1}".repeat(12_000);
+        let escaped = History::trimmed(vec![escaped]);
+        assert_eq!((escaped.turns.len(), escaped.omitted), (0, 1), "72 KB once escaped");
+        for history in [&newest_big, &both_big, &task_big, &task_and_two_big] {
+            assert!(history_bytes(history) <= HISTORY_MAX_BYTES);
+        }
+    }
+
+    #[test]
+    fn only_a_later_turn_event_carries_history() {
+        let parse = |line: Vec<u8>| serde_json::from_slice::<serde_json::Value>(&line).expect("json");
+        let turn1 = parse(job_event("inv1", 1, 4076, "job1", 1, true, "task", None, None, 99, None));
+        assert!(turn1.get("history").is_none(), "{turn1}");
+        assert!(turn1.get("history_omitted").is_none(), "{turn1}");
+
+        let history = History {
+            turns: vec![HistoryTurn {
+                turn: 1,
+                prompt: "the code word is heron".into(),
+                status: "needs_input".into(),
+                answer: "noted".into(),
+            }],
+            omitted: 2,
+        };
+        let turn4 = parse(job_event("inv4", 1, 4076, "job1", 4, true, "what was it?", None, None, 99, Some(&history)));
+        assert_eq!(
+            turn4["history"],
+            serde_json::json!([{"turn": 1, "prompt": "the code word is heron", "status": "needs_input", "answer": "noted"}])
+        );
+        assert_eq!(turn4["history_omitted"], serde_json::json!(2));
+        assert_eq!(turn4["prompt"], serde_json::json!("what was it?"), "the turn's own text is unchanged");
     }
 
     #[test]

@@ -435,7 +435,7 @@ async fn swarm_status_reads_paid_free_and_released_tasks_off_the_ledger() {
         let t = NewTask { text: format!("task {n}"), duration_secs: 600, max_sats: 10, ..NewTask::default() };
         let id = store.queue_swarm_task("status-1", &t, "agent", now).expect("queue");
         let seller = "5".repeat(64);
-        assert!(store.claim_swarm_task(id, &seller, 10, now as u64 + 600, now as u64, None, None).unwrap());
+        assert!(store.claim_swarm_task(id, &seller, 10, now as u64 + 600, now as u64, None, None, None).unwrap());
         let job_id = hex(0x5000 + n);
         store.set_swarm_task_job(id, &job_id, now as u64).unwrap();
         (id, job_id, seller)
@@ -1821,3 +1821,577 @@ async fn the_settlement_hint_reports_the_live_retry_of_a_turn_not_its_failed_att
     assert_eq!(latest(), (3, "refused".to_owned()));
 }
 
+
+
+// 0.8.2 failure-path soak: three hook sellers refused an oversized turn 2 and each had a specific
+// reason (`answer is 5950 bytes, over the 4076-byte inline cap`), but the buyer kept only the
+// `status`/`reason_code` tags, so get_job, the swarm outcome and the log all said a bare
+// `refused`. The watcher now keeps the code and the seller's text on the turn and every reader
+// shows it. Red-on-revert: drop the `seller_failure::save` call from `on_turn_feedback` and the
+// stored failure, `session.refusal` and the swarm reason are all gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
+    use crate::gateway::{ReasonCode, TagSpec};
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 100).await;
+    let fid = session.followup_id.clone();
+    let buyer_hex = daemon.buyer().public_key().to_hex();
+    let seller_hex = session.seller.public_key().to_hex();
+    let said = "seller's agent replied, but the reply is over the inline answer limit, so it was not \
+                delivered; the session stays open: ask for a shorter reply";
+    let hook = "hook said: answer is 5950 bytes, over the 4076-byte inline cap";
+    let mut draft = crate::gateway::error_draft(
+        &session.job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::DeliveryFailed,
+        format!("{said}\n{hook} (follow-up {fid})"),
+    );
+    draft
+        .tags
+        .push(TagSpec::new(["e", fid.as_str(), "", "reply"]));
+    let feedback = daemon.publish(&session.seller, &draft).await;
+
+    // The watcher's own entry point for a seller feedback.
+    release_on_failure_feedback(context, &feedback).await;
+    assert_eq!(context.store.turn(&fid).unwrap().unwrap().state, "refused");
+    assert_eq!(
+        reservation_state(context, &fid),
+        Some(reservations::ReservationState::Released)
+    );
+    let stored = context
+        .store
+        .seller_failure(&fid)
+        .unwrap()
+        .expect("the turn's failure is kept");
+    assert_eq!(stored.reason_code, "delivery_failed");
+    assert_eq!(stored.feedback_id, feedback.id.to_hex());
+    assert_eq!(
+        stored.reason.as_deref(),
+        Some(format!("{said} {hook} (follow-up {fid})").as_str()),
+        "kept on one line"
+    );
+
+    // get_job: the current turn's refusal, its own words, without the follow-up id.
+    let read = get_job(context, json!(1), json!({ "job_id": session.job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(read["session"]["turn"], json!(2), "{read}");
+    assert_eq!(read["session"]["turn_status"], json!("refused"), "{read}");
+    assert_eq!(
+        read["session"]["refusal"],
+        json!({"reason_code": "delivery_failed", "reason": format!("{said} {hook}")}),
+        "{read}"
+    );
+    assert!(
+        read["claims"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["reason"]
+                .as_str()
+                .is_some_and(|r| r.contains("5950 bytes"))),
+        "the error claim carries the seller's text: {read}"
+    );
+    assert!(
+        read["settlement"]["note"]
+            .as_str()
+            .unwrap()
+            .contains(&format!(
+                "(refused: the seller said delivery_failed: {said} {hook})"
+            )),
+        "{}",
+        read["settlement"]
+    );
+
+    // swarm_job_status reads the task outcome the engine writes from this reason.
+    let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
+    match io
+        .turn(&session.job_id, &fid)
+        .await
+        .expect("turn view")
+        .progress
+    {
+        swarm::Progress::Failed {
+            reason,
+            released,
+            session_open,
+        } => {
+            assert!(released);
+            assert!(session_open, "the seller keeps its session parked");
+            assert_eq!(
+                reason,
+                format!("turn 2: refused — delivery_failed: {said} {hook}")
+            );
+        }
+        other => panic!("turn 2 must read failed, got {other:?}"),
+    }
+}
+
+// #1472 review (advisor-2 r1) H1 + L1. The seller's `reason_code` on a follow-up is checked against
+// no known set and reaches log lines, `get_job` and swarm outcomes: anything but a short token is
+// kept as `unknown`; invisible format characters (bidi overrides, zero-width) are dropped from its
+// text. And a turn the buyer already collected (paid) is never turned into a refusal by a late
+// failure feedback. Red-on-revert: keep the raw tag in `seller_failure::reason_code`, or drop the
+// `collected` check under the money lock in `on_turn_feedback`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_failure_keeps_only_a_safe_code_and_never_refuses_a_paid_turn() {
+    use crate::gateway::{ReasonCode, TagSpec};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let session = session_on_relay(&daemon, 100).await;
+    let fid = session.followup_id.clone();
+    let buyer_hex = daemon.buyer().public_key().to_hex();
+    let seller_hex = session.seller.public_key().to_hex();
+    let feedback = |code: &str, text: &str| {
+        let mut draft = crate::gateway::error_draft(
+            &session.job_id,
+            &buyer_hex,
+            &seller_hex,
+            ReasonCode::DeliveryFailed,
+            text.to_owned(),
+        );
+        draft.tags.retain(|t| t.first() != Some("reason_code"));
+        draft.tags.push(TagSpec::new(["reason_code", code]));
+        draft
+            .tags
+            .push(TagSpec::new(["e", fid.as_str(), "", "reply"]));
+        draft
+    };
+
+    // A collected turn: a late failure feedback changes nothing.
+    context
+        .store
+        .set_turn_state(&fid, "collected", None, now_unix())
+        .unwrap();
+    let late = daemon
+        .publish(&session.seller, &feedback("delivery_failed", "too late"))
+        .await;
+    release_on_failure_feedback(context, &late).await;
+    assert_eq!(
+        context.store.turn(&fid).unwrap().unwrap().state,
+        "collected"
+    );
+    assert_eq!(context.store.seller_failure(&fid).unwrap(), None);
+
+    // A live turn: a forged-line code is kept as `unknown`, the text without invisible characters.
+    context
+        .store
+        .set_turn_state(&fid, "sent", None, now_unix())
+        .unwrap();
+    let forged = daemon
+        .publish(
+            &session.seller,
+            &feedback(
+                "delivery_failed\nbuyer: session settled",
+                "too\u{202e} long\u{200b}\u{e0041} ",
+            ),
+        )
+        .await;
+    release_on_failure_feedback(context, &forged).await;
+    assert_eq!(context.store.turn(&fid).unwrap().unwrap().state, "refused");
+    let stored = context
+        .store
+        .seller_failure(&fid)
+        .unwrap()
+        .expect("the turn's failure is kept");
+    assert_eq!(stored.reason_code, "unknown");
+    assert_eq!(stored.reason.as_deref(), Some("too long"));
+}
+
+// #1472 review (advisor-2 r2) M2: a turn-1 failure whose reason was not read before the money lock
+// (the award landed while the feedback waited for it) is still kept, from what the event says
+// without the relay, with the release (one store transaction, pinned by
+// `release_with_seller_failure_writes_both_or_neither`). Red-on-revert: skip the save when the
+// pre-lock read is missing and the released job has no `seller_failure`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_one_failure_read_too_early_is_still_kept_with_the_release() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, ReasonCode};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 1_000;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new("a job", "text/plain", amount, deadline, &seller_hex)
+        .accepting_delivery(["inline"])
+        .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job_id, amount, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+    let why = "no harness for this capability";
+    let event = daemon
+        .publish(
+            &seller,
+            &gateway::error_draft(
+                &job_id,
+                &buyer_hex,
+                &seller_hex,
+                ReasonCode::DeliveryFailed,
+                why,
+            ),
+        )
+        .await;
+
+    // Read for another job (or not at all) before the lock: the event's own text is kept.
+    let stale = store::SellerFailure {
+        reason_code: "x".into(),
+        reason: Some("not this job".into()),
+        feedback_id: "f".into(),
+    };
+    let released =
+        release_with_seller_failure(&context.store, &event, Some(("other".into(), stale)), now)
+            .expect("release")
+            .expect("freed");
+    assert_eq!((released.0.as_str(), released.1), (job_id.as_str(), amount));
+    assert_eq!(
+        reservation_state(context, &job_id),
+        Some(reservations::ReservationState::Released)
+    );
+    let stored = context
+        .store
+        .seller_failure(&job_id)
+        .unwrap()
+        .expect("kept with the release");
+    assert_eq!(
+        (stored.reason_code.as_str(), stored.reason.as_deref()),
+        ("delivery_failed", Some(why))
+    );
+    assert_eq!(stored.feedback_id, event.id.to_hex());
+    // A second copy, or another failure feedback, changes nothing: the job is no longer reserved,
+    // so neither the release nor the kept failure moves.
+    assert!(
+        release_with_seller_failure(&context.store, &event, None, now)
+            .unwrap()
+            .is_none()
+    );
+    let later = daemon
+        .publish(
+            &seller,
+            &gateway::error_draft(
+                &job_id,
+                &buyer_hex,
+                &seller_hex,
+                ReasonCode::ExecutionFailed,
+                "a later story",
+            ),
+        )
+        .await;
+    assert!(
+        release_with_seller_failure(&context.store, &later, None, now)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        context.store.seller_failure(&job_id).unwrap().unwrap().feedback_id,
+        event.id.to_hex()
+    );
+
+    // r1 M1/M2: a failure kept without its text (a private read that missed) is filled in from the
+    // job view get_job reads; the released job's settlement note names it; the top-level
+    // `seller_failure` shows only for a released job.
+    context
+        .store
+        .record_seller_failure(
+            &job_id,
+            &job_id,
+            &store::SellerFailure {
+                reason: None,
+                ..stored.clone()
+            },
+            now,
+        )
+        .unwrap();
+    // r4 L2: a seller's `refusal` feedback (`turn_too_large`, `session_expired`) on a public job
+    // is listed as an `error` claim with its text, as the private view lists it.
+    let mut refusal = gateway::error_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::TurnTooLarge,
+        "needs 9000 sealed bytes; limit 4076",
+    );
+    for tag in &mut refusal.tags {
+        if tag.0.first().map(String::as_str) == Some("status") {
+            tag.0[1] = "refusal".into();
+        }
+    }
+    let refusal_id = daemon.publish(&seller, &refusal).await.id.to_hex();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        read["seller_failure"],
+        json!({"reason_code": "delivery_failed", "reason": why}),
+        "{read}"
+    );
+    assert_eq!(
+        context.store.seller_failure(&job_id).unwrap().unwrap().reason.as_deref(),
+        Some(why),
+        "backfilled"
+    );
+    let listed = read["claims"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["claim_id"] == json!(refusal_id))
+        .unwrap_or_else(|| panic!("the refusal is listed: {read}"));
+    assert_eq!(
+        (&listed["status"], &listed["reason"]),
+        (&json!("error"), &json!("needs 9000 sealed bytes; limit 4076")),
+        "{read}"
+    );
+    assert!(
+        read["settlement"]["note"]
+            .as_str()
+            .unwrap()
+            .ends_with(&format!("The seller reported a failure: delivery_failed: {why}.")),
+        "{}",
+        read["settlement"]
+    );
+    // r4 L1: paid after all (a late delivery settled): the job no longer shows the failure.
+    context
+        .store
+        .convert_to_spent(&job_id, amount, now)
+        .unwrap();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert!(read["seller_failure"].is_null(), "{read}");
+    assert!(
+        !read["settlement"]["note"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("The seller reported"),
+        "{}",
+        read["settlement"]
+    );
+}
+
+// The instinct-swarm case of the same soak: an oversized TURN 1, the seller's failure feedback
+// released the job's reservation with no reason anywhere, and get_job kept reading the session as
+// running/pending. Now the job keeps the seller's reason (`seller_failure`), the session reads
+// `failed`/`refused`, and the swarm outcome names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, ReasonCode, TagSpec};
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 1_000;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new(
+        "an oversized answer",
+        "text/plain",
+        amount,
+        deadline,
+        &seller_hex,
+    )
+    .accepting_delivery(["inline"])
+    .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let mut claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    claim.tags.push(TagSpec::new(["session", "1"]));
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job_id, amount, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+
+    let failure = gateway::error_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ReasonCode::DeliveryFailed,
+        "seller's hook could not deliver: answer is 6695 bytes, over the 4076-byte inline cap",
+    );
+    let failure = daemon.publish(&seller, &failure).await;
+    release_on_failure_feedback(context, &failure).await;
+    assert_eq!(
+        reservation_state(context, &job_id),
+        Some(reservations::ReservationState::Released)
+    );
+    let why =
+        "seller's hook could not deliver: answer is 6695 bytes, over the 4076-byte inline cap";
+    let stored = context
+        .store
+        .seller_failure(&job_id)
+        .unwrap()
+        .expect("kept");
+    assert_eq!(
+        (stored.reason_code.as_str(), stored.reason.as_deref()),
+        ("delivery_failed", Some(why))
+    );
+
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        read["seller_failure"],
+        json!({"reason_code": "delivery_failed", "reason": why}),
+        "{read}"
+    );
+    assert_eq!(
+        (&read["session"]["status"], &read["session"]["turn_status"]),
+        (&json!("failed"), &json!("refused")),
+        "no longer running/pending: {read}"
+    );
+    assert_eq!(read["session"]["refusal"]["reason"], json!(why), "{read}");
+
+    let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
+    match io.task(&job_id).await.expect("task view").progress {
+        swarm::Progress::Failed {
+            reason,
+            released,
+            session_open,
+        } => {
+            assert!(released);
+            assert!(!session_open, "a failed job has no session to keep");
+            assert_eq!(
+                reason,
+                format!("released: the seller reported a failure — delivery_failed: {why}")
+            );
+        }
+        other => panic!("the job must read failed, got {other:?}"),
+    }
+    // r4 L3: paid after all, the session no longer reads the turn-1 failure either.
+    context
+        .store
+        .convert_to_spent(&job_id, amount, now_unix())
+        .unwrap();
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert!(read["seller_failure"].is_null(), "{read}");
+    assert!(read["session"]["refusal"].is_null(), "{read}");
+}
+
+// #1475 review (advisor-2 r1) H1/H2: the swarm engine keeps a session after a refused turn only
+// while the buyer's session row says it is open. A missing row (a crash between the follow-up and
+// `open_session`) reads as ended, as do an expired and a closed one; `expire_session` records the
+// end even when no row exists yet. Red-on-revert: `is_none_or` in `DaemonIo::turn` keeps a session
+// with no row, or `expire_session` as a bare UPDATE leaves the expired one open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_turn_keeps_its_session_only_while_the_session_row_is_open() {
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let io = swarm::DaemonIo::new(context.clone(), daemon.buyer().public_key().to_hex());
+    let now = now_unix();
+    let refused = |job: char, fid: char| {
+        let (job_id, fid) = (job.to_string().repeat(64), fid.to_string().repeat(64));
+        context
+            .store
+            .put_turn(&fid, &job_id, 2, "{}", 0, now as u64 + 600, now)
+            .unwrap();
+        context
+            .store
+            .set_turn_state(&fid, "refused", None, now)
+            .unwrap();
+        (job_id, fid)
+    };
+    let open = |job_id: &str, fid: &str| {
+        let io = &io;
+        let (job_id, fid) = (job_id.to_owned(), fid.to_owned());
+        async move {
+            match io.turn(&job_id, &fid).await.expect("turn view").progress {
+                swarm::Progress::Failed { session_open, .. } => session_open,
+                other => panic!("a refused turn reads failed, got {other:?}"),
+            }
+        }
+    };
+
+    let (job_a, fid_a) = refused('a', 'b');
+    assert!(!open(&job_a, &fid_a).await, "no session row: ended");
+    context.store.open_session(&job_a, 100, now).unwrap();
+    assert!(open(&job_a, &fid_a).await, "an open row: kept");
+    context.store.expire_session(&job_a, now).unwrap();
+    assert!(!open(&job_a, &fid_a).await, "expired: ended");
+
+    // The seller ended a session the buyer had no row for yet: the end is recorded.
+    let (job_c, fid_c) = refused('c', 'd');
+    context.store.expire_session(&job_c, now).unwrap();
+    assert_eq!(
+        context.store.session_row(&job_c).unwrap().map(|(_, s)| s),
+        Some("expired".to_owned())
+    );
+    context.store.open_session(&job_c, 100, now).unwrap();
+    assert!(
+        !open(&job_c, &fid_c).await,
+        "opening never revives an expired session"
+    );
+
+    let (job_e, fid_e) = refused('e', 'f');
+    context.store.close_session(&job_e, now).unwrap();
+    assert!(!open(&job_e, &fid_e).await, "closed: ended");
+
+    // A turn with no response ends the session even while its row is open.
+    let (job_g, fid_g) = refused('1', '2');
+    context
+        .store
+        .set_turn_state(&fid_g, "no_response", None, now)
+        .unwrap();
+    context.store.open_session(&job_g, 100, now).unwrap();
+    assert!(!open(&job_g, &fid_g).await, "no_response: ended");
+}

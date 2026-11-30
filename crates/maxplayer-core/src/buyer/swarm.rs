@@ -55,10 +55,45 @@ pub(crate) enum Progress {
         context_reset: bool,
     },
     /// Over without a delivery to pay. `released`: no funds are held for it any more.
+    /// `session_open`: a session turn the seller refused while keeping its session parked (it did
+    /// not deliver; the buyer may send that turn again), so the next turn still rides the session.
+    /// False for a job (turn 1), a turn with no response, and a session the seller ended.
     Failed {
         reason: String,
         released: bool,
+        session_open: bool,
     },
+}
+
+/// How a task that would have ridden a session, but found it ended, says it went out as a new job.
+const NEW_JOB_NOTE: &str = "new job: ";
+
+/// A session turn is attempted at most this many times in all in the same session (the first send
+/// and its retries): once that many tasks failed at the same turn of the same session, the session
+/// is ended and the next task goes out as a new job (a seller whose parked session keeps failing
+/// must not fail the rest of the queue).
+const SESSION_TURN_MAX_FAILURES: u32 = 2;
+
+/// `outcome` with the task's new-job note (`swarm_tasks.new_job_note`, written by the engine when
+/// it sent the task as a new job, never read back out of outcome text) appended once.
+fn noted(outcome: &str, note: Option<&str>) -> String {
+    match note {
+        None => outcome.to_owned(),
+        Some(note) if outcome.is_empty() || outcome == note => note.to_owned(),
+        Some(note) if outcome.ends_with(&format!(" ({note})")) => outcome.to_owned(),
+        Some(note) => format!("{outcome} ({note})"),
+    }
+}
+
+/// `outcome` without the exact note [`noted`] appended (`""` when it was only the note).
+fn unnoted<'a>(outcome: &'a str, note: Option<&str>) -> &'a str {
+    match note {
+        None => outcome,
+        Some(note) if outcome == note => "",
+        Some(note) => outcome
+            .strip_suffix(&format!(" ({note})"))
+            .unwrap_or(outcome),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -484,8 +519,9 @@ impl Engine {
         now: u64,
     ) -> Result<(), String> {
         let answer = answer.map(|a| a.chars().take(ANSWER_MAX_CHARS).collect::<String>());
+        let outcome = noted(outcome, t.new_job_note.as_deref());
         self.store
-            .finish_swarm_task(t.id, state, outcome, answer.as_deref(), released, now)
+            .finish_swarm_task(t.id, state, &outcome, answer.as_deref(), released, now)
             .map_err(es)
     }
 
@@ -506,7 +542,8 @@ impl Engine {
             x.id != t.id
                 && x.state == "posted"
                 && x.session_job_id.as_deref() == Some(job_id.as_str())
-                && x.turn > t.turn
+                // `>=`: a refused turn is retried under the same number by another task.
+                && x.turn >= t.turn
         });
         if later_running {
             return Ok(());
@@ -591,8 +628,26 @@ impl Engine {
                         .put_swarm_session(&t.job, seller, &job_id, n, state, now)
                         .map_err(es)
                 }
-                Progress::Failed { reason, released } => {
+                Progress::Failed {
+                    reason,
+                    released,
+                    session_open,
+                } => {
                     self.finish(t, "failed", &reason, None, released, now)?;
+                    // The seller keeps its session parked after a turn it did not deliver (the
+                    // buyer may send that turn again): the session stays open at its last settled
+                    // turn and the next task rides it, up to [`SESSION_TURN_MAX_FAILURES`] failures
+                    // of that turn. A session the seller ended (`session_expired`) or a turn with
+                    // no response ends it here.
+                    if session_open
+                        && self
+                            .store
+                            .swarm_session_turn_failures(&t.job, &job_id, n)
+                            .map_err(es)?
+                            < SESSION_TURN_MAX_FAILURES
+                    {
+                        return Ok(());
+                    }
                     self.session_dead(t, now)
                 }
                 Progress::Pending if now > deadline + EXPIRED_GRACE_SECS => {
@@ -607,7 +662,14 @@ impl Engine {
         }
         let Some(job_id) = &t.job_id else {
             if now > deadline {
-                let why = t.outcome.clone().unwrap_or_else(|| "no job id".into());
+                // The note is appended once by `finish`, not nested inside `why`.
+                let why = t
+                    .outcome
+                    .as_deref()
+                    .map(|o| unnoted(o, t.new_job_note.as_deref()))
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or("no job id")
+                    .to_owned();
                 return self.finish(
                     t,
                     "failed",
@@ -619,7 +681,9 @@ impl Engine {
             }
             let params: Value =
                 serde_json::from_str(t.params_json.as_deref().unwrap_or("null")).map_err(es)?;
-            return self.post(io, t.id, params, now).await;
+            return self
+                .post(io, t.id, params, t.new_job_note.as_deref(), now)
+                .await;
         };
         let view = io.task(job_id).await?;
         if let (Some(at), None) = (view.awarded_at, t.awarded_at_unix) {
@@ -641,7 +705,7 @@ impl Engine {
                     .store
                     .swarm_session(&t.job, seller)
                     .map_err(es)?
-                    .is_some_and(|s| s.state != "dead");
+                    .is_some_and(|s| matches!(s.state.as_str(), "open" | "context_reset"));
                 if view.session && self.sessions && !live {
                     self.store
                         .put_swarm_session(&t.job, seller, job_id, 1, "open", now)
@@ -649,9 +713,9 @@ impl Engine {
                 }
                 Ok(())
             }
-            Progress::Failed { reason, released } => {
-                self.finish(t, "failed", &reason, None, released, now)
-            }
+            Progress::Failed {
+                reason, released, ..
+            } => self.finish(t, "failed", &reason, None, released, now),
             Progress::Pending if now > deadline + EXPIRED_GRACE_SECS => {
                 let outcome = format!(
                     "expired: no delivery {EXPIRED_GRACE_SECS}s after its deadline; seller freed"
@@ -663,22 +727,36 @@ impl Engine {
         }
     }
 
+    /// `note`: the task went out as a new job because its session had ended; every outcome it
+    /// gets from here on keeps saying so.
     async fn post<I: SwarmIo + ?Sized>(
         &self,
         io: &I,
         id: i64,
         params: Value,
+        note: Option<&str>,
         now: u64,
     ) -> Result<(), String> {
+        let noted = |outcome: &str| noted(outcome, note);
         match io.post(params).await {
-            Ok(Some(job_id)) => self.store.set_swarm_task_job(id, &job_id, now).map_err(es),
+            Ok(Some(job_id)) => {
+                self.store
+                    .set_swarm_task_job(id, &job_id, now)
+                    .map_err(es)?;
+                if note.is_some() {
+                    self.store
+                        .set_swarm_task_outcome(id, &noted(""), false, now)
+                        .map_err(es)?;
+                }
+                Ok(())
+            }
             Ok(None) => self
                 .store
-                .set_swarm_task_outcome(id, "preparing", false, now)
+                .set_swarm_task_outcome(id, &noted("preparing"), false, now)
                 .map_err(es),
             Err(e) => {
                 self.store
-                    .set_swarm_task_outcome(id, &format!("post failed: {e}"), false, now)
+                    .set_swarm_task_outcome(id, &noted(&format!("post failed: {e}")), false, now)
                     .map_err(es)?;
                 Err(format!("post failed: {e}"))
             }
@@ -1109,13 +1187,16 @@ impl Engine {
         let deadline = now + secs;
         // Private swarms use session turns too: `reply` encrypts a private job's follow-up like its
         // offer (session-jobs §2.1), proven live on free and paid private jobs (§7.6 last bullet).
-        let session = if self.sessions && rides_session(task, secs) {
-            self.store
-                .swarm_session(&job.d, seller)
-                .map_err(es)?
-                .filter(|s| matches!(s.state.as_str(), "open" | "context_reset"))
+        // A task that would have ridden this seller's session, which has ended (`ended`): it goes
+        // out as a new job (turn 1, a fresh agent conversation), and its outcome says so.
+        let (session, ended) = if self.sessions && rides_session(task, secs) {
+            match self.store.swarm_session(&job.d, seller).map_err(es)? {
+                Some(s) if matches!(s.state.as_str(), "open" | "context_reset") => (Some(s), None),
+                Some(s) if matches!(s.state.as_str(), "dead" | "closed") => (None, Some(s)),
+                _ => (None, None),
+            }
         } else {
-            None
+            (None, None)
         };
         if let Some(s) = session {
             let next = s.last_turn + 1;
@@ -1129,6 +1210,7 @@ impl Engine {
                     now,
                     None,
                     Some((s.job_id.as_str(), next)),
+                    None,
                 )
                 .map_err(es)?
             {
@@ -1143,6 +1225,20 @@ impl Engine {
             return Ok(true);
         }
         let params = post_params(&self.buyer, job, swarm, task, seller, price, deadline, now);
+        let note = ended.map(|s| {
+            let how = if s.state == "closed" {
+                "was closed"
+            } else {
+                "had ended, its last turn failed or expired"
+            };
+            format!(
+                "{NEW_JOB_NOTE}the session with this seller (job {}, turn {}) {how}; this task is \
+                 turn 1 of a new job with no earlier context",
+                s.job_id, s.last_turn
+            )
+        });
+        // The note is kept on the task (`new_job_note`), so every later outcome, a retry after a
+        // restart included, says so; and a task that never fell back has none.
         if !self
             .store
             .claim_swarm_task(
@@ -1153,12 +1249,13 @@ impl Engine {
                 now,
                 Some(&params.to_string()),
                 None,
+                note.as_deref(),
             )
             .map_err(es)?
         {
             return Ok(false);
         }
-        self.post(io, task.id, params, now).await?;
+        self.post(io, task.id, params, note.as_deref(), now).await?;
         Ok(true)
     }
 }
@@ -1360,12 +1457,18 @@ impl SwarmIo for DaemonIo {
             });
         }
         if reservation == Some(ReservationState::Released) {
+            // The seller's own reason when it reported the failure (`seller_failures`).
+            let reason = match super::seller_failure::stored(c, job_id, None) {
+                Some(why) => format!("released: the seller reported a failure — {why}"),
+                None => "released: the job ended with nothing to pay".into(),
+            };
             return Ok(TaskView {
                 awarded_at,
                 session: false,
                 progress: Progress::Failed {
-                    reason: "released: the job ended with nothing to pay".into(),
+                    reason,
                     released: true,
+                    session_open: false,
                 },
             });
         }
@@ -1379,6 +1482,7 @@ impl SwarmIo for DaemonIo {
                 progress: Progress::Failed {
                     reason: format!("not awarded: {}", reason.unwrap_or_default()),
                     released: reservation != Some(ReservationState::Reserved),
+                    session_open: false,
                 },
             });
         }
@@ -1438,8 +1542,22 @@ impl SwarmIo for DaemonIo {
                 }
             }
             "refused" | "no_response" => Progress::Failed {
-                reason: format!("turn {}: {}", row.turn, row.state),
+                // `turn 2: refused — turn_too_large: …` when the seller said why.
+                reason: match super::seller_failure::stored(c, followup_id, Some(followup_id)) {
+                    Some(why) if row.state == "refused" => {
+                        format!("turn {}: {} — {why}", row.turn, row.state)
+                    }
+                    _ => format!("turn {}: {}", row.turn, row.state),
+                },
                 released: true,
+                // A refused turn leaves the seller's session parked unless the seller ended it
+                // (`session_expired` marks the buyer's session row expired) or the buyer closed it.
+                // No session row (a crash between the follow-up and `open_session`) reads as ended.
+                session_open: row.state == "refused"
+                    && matches!(
+                        c.store.session_row(job_id).map_err(es)?,
+                        Some((_, state)) if state == "open"
+                    ),
             },
             _ => Progress::Pending,
         };

@@ -40,6 +40,9 @@ pub(super) struct Facts {
     pub review_retry_at: Option<u64>,
     /// The newest session turn row, when sessions are enabled and a follow-up exists.
     pub latest_turn: Option<Turn>,
+    /// Why the awarded seller failed turn 1 (`code: text`), from its feedback; read only for a
+    /// released job.
+    pub seller_failure: Option<String>,
 }
 
 /// A session turn ≥ 2 as the hint needs it.
@@ -58,6 +61,8 @@ pub(super) struct Turn {
     pub review_hold: Option<(String, String)>,
     /// When the watcher retries a throttled turn hold on its own ([`throttle_retry_at`]).
     pub review_retry_at: Option<u64>,
+    /// Why the seller refused or failed this turn (`code: text`), from its feedback.
+    pub seller_failure: Option<String>,
 }
 
 fn body(
@@ -93,7 +98,7 @@ pub(super) fn hint(f: &Facts) -> Value {
     }
     if !f.awarded {
         if f.reservation == Some(ReservationState::Released) {
-            return released();
+            return released(f.seller_failure.as_deref());
         }
         return body(
             MODE_AUTO,
@@ -107,7 +112,7 @@ pub(super) fn hint(f: &Facts) -> Value {
         );
     }
     match f.reservation {
-        Some(ReservationState::Released) => released(),
+        Some(ReservationState::Released) => released(f.seller_failure.as_deref()),
         // The watcher's work set is awards JOIN reservations WHERE state='reserved'
         // (`BuyerStore::awarded_unsettled_job_ids`): an award with no reservation row is outside it.
         None if f.delivered => body(
@@ -516,18 +521,16 @@ fn settled_turn_one(f: &Facts) -> Value {
     )
 }
 
-fn released() -> Value {
-    body(
-        MODE_AUTO,
-        "none",
-        1,
-        None,
-        None,
-        "Nothing to settle: this job's reservation was released (no payable delivery: a seller \
-         failure report, a missed deadline, or an award that never completed). Nothing will be \
-         paid, and there is nothing to collect."
-            .to_owned(),
-    )
+/// `seller_failure`: the seller's own reason (`code: text`) when it reported the failure.
+fn released(seller_failure: Option<&str>) -> Value {
+    let mut note = "Nothing to settle: this job's reservation was released (no payable delivery: a \
+         seller failure report, a missed deadline, or an award that never completed). Nothing will \
+         be paid, and there is nothing to collect."
+        .to_owned();
+    if let Some(why) = seller_failure {
+        note.push_str(&format!(" The seller reported a failure: {why}."));
+    }
+    body(MODE_AUTO, "none", 1, None, None, note)
 }
 
 /// A session turn ≥ 2. The delivery watcher settles these too (`session_reply::settle_delivered_turns`,
@@ -638,9 +641,13 @@ fn turn_hint(turn: &Turn) -> Value {
             None,
             None,
             format!(
-                "Turn {n} ended without a payable result ({}); its reservation was released and \
+                "Turn {n} ended without a payable result ({}{}); its reservation was released and \
                  there is nothing to collect for it.",
-                turn.state
+                turn.state,
+                turn.seller_failure
+                    .as_deref()
+                    .map(|why| format!(": the seller said {why}"))
+                    .unwrap_or_default()
             ),
         ),
         _ => body(
@@ -840,6 +847,11 @@ pub(super) fn facts(
                 Turn {
                     turn: t.turn,
                     failure: last_refusal(context, &t.followup_id),
+                    seller_failure: (t.state == "refused")
+                        .then(|| {
+                            super::seller_failure::stored(context, &t.followup_id, Some(&t.followup_id))
+                        })
+                        .flatten(),
                     results_path: existing_dir(
                         &context.home,
                         &crate::session::collect_dir_name(job_id, t.turn),
@@ -863,12 +875,35 @@ pub(super) fn facts(
         review_hold,
         review_retry_at,
         latest_turn,
+        seller_failure: (reservation == Some(ReservationState::Released))
+            .then(|| super::seller_failure::stored(context, job_id, None))
+            .flatten(),
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1472 review (advisor-2 r1) M2: a released job's note names the seller's reported failure.
+    #[test]
+    fn a_released_job_names_the_sellers_failure() {
+        let mut f = Facts {
+            awarded: true,
+            reservation: Some(ReservationState::Released),
+            ..Default::default()
+        };
+        let plain = hint(&f)["note"].as_str().unwrap().to_owned();
+        assert!(!plain.contains("The seller reported"), "{plain}");
+        f.seller_failure = Some("delivery_failed: answer over the cap".into());
+        let note = hint(&f)["note"].as_str().unwrap().to_owned();
+        assert!(
+            note.ends_with(" The seller reported a failure: delivery_failed: answer over the cap."),
+            "{note}"
+        );
+        f.awarded = false;
+        assert_eq!(hint(&f)["note"].as_str().unwrap(), note, "unawarded: the same");
+    }
 
     fn reserved_award() -> Facts {
         Facts {

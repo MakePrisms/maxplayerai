@@ -11,7 +11,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use maxplayer_core::hook::{self, Exit, JobOutcome, PingReason, RunReport};
+use maxplayer_core::hook::{self, Exit, JobOutcome, PingReason};
 
 const SUCCESS: i32 = 0;
 const USAGE_ERROR: i32 = 1;
@@ -201,15 +201,27 @@ fn run_all_steps(argv: &[String], home_root: &Path, out: &mut dyn Write) -> (boo
         }
     };
     // 2. job, turn 1 of a session, with an input file. 3. job, turn 2 of the same job, a new
-    // invocation.
+    // invocation, carrying turn 1 as its `history` (as the daemon sends it once turn 1 delivered).
     let inputs = dir.join("inputs");
-    for (turn, invocation, prompt) in [
-        (1u32, job_id.clone(), TURN1_PROMPT),
-        (2, random_hex(), TURN2_PROMPT),
-    ] {
-        let label = format!("job turn {turn}");
-        passed &= job_step(out, argv, &dir, &job_id, &invocation, turn, prompt, true, Some(&inputs), &label);
-    }
+    let (turn1_passed, turn1) = job_step(
+        out, argv, &dir, &job_id, &job_id, 1, TURN1_PROMPT, true, Some(&inputs), None, "job turn 1",
+    );
+    passed &= turn1_passed;
+    let history = hook::History::trimmed(
+        turn1
+            .map(|answer| hook::HistoryTurn {
+                turn: 1,
+                prompt: TURN1_PROMPT.to_owned(),
+                status: answer.status.as_str().to_owned(),
+                answer: answer.answer,
+            })
+            .into_iter()
+            .collect(),
+    );
+    passed &= job_step(
+        out, argv, &dir, &job_id, &random_hex(), 2, TURN2_PROMPT, true, Some(&inputs), Some(&history), "job turn 2",
+    )
+    .0;
     let _ = std::fs::remove_dir_all(&dir);
     // 4. a single-turn job (no session, no inputs): only `done` is delivered there.
     let single_id = random_hex();
@@ -225,8 +237,10 @@ fn run_all_steps(argv: &[String], home_root: &Path, out: &mut dyn Write) -> (boo
                 SINGLE_TURN_PROMPT,
                 false,
                 None,
+                None,
                 "job single-turn",
-            );
+            )
+            .0;
             let _ = std::fs::remove_dir_all(&single_dir);
         }
         Err(error) => {
@@ -289,8 +303,9 @@ fn job_step(
     prompt: &str,
     session: bool,
     inputs: Option<&Path>,
+    history: Option<&hook::History>,
     label: &str,
-) -> bool {
+) -> (bool, Option<hook::HookAnswer>) {
     let cap = maxplayer_core::seller_node::run::INLINE_ANSWER_MAX_BYTES;
     let now = now_unix();
     let deadline = now + TEST_JOB_SECS;
@@ -305,6 +320,7 @@ fn job_step(
         Some("text/plain"),
         inputs,
         deadline.saturating_sub(hook::PUBLISH_MARGIN_SECS),
+        history,
     );
     let started = Instant::now();
     let report = hook::run(argv, &event, dir, hook::job_cutoff(deadline, now, started));
@@ -315,15 +331,21 @@ fn job_step(
             report.stderr_tail.trim().replace('\n', " | ")
         );
     }
-    let (failure, verdict) = verdict(&report, cap, session);
-    step(out, label, started, failure.as_deref(), &verdict)
+    let outcome = hook::classify_job(&report, cap);
+    let (failure, verdict) = verdict(&outcome, session);
+    let passed = step(out, label, started, failure.as_deref(), &verdict);
+    let answer = match outcome {
+        JobOutcome::Answer(answer) if passed => Some(answer),
+        _ => None,
+    };
+    (passed, answer)
 }
 
 /// The daemon's verdict on a `job` call (§5.1 "Outcomes"): `(None, what it would do)` when it would
 /// deliver, `(Some(why), …)` when it would fail the job. `session`: whether the call was a session
 /// turn; a single-turn job delivers `done` only (§5.0 rule 3, as `hook_run` decides).
-fn verdict(report: &RunReport, cap: usize, session: bool) -> (Option<String>, String) {
-    match hook::classify_job(report, cap) {
+fn verdict(outcome: &JobOutcome, session: bool) -> (Option<String>, String) {
+    match outcome {
         JobOutcome::Answer(answer)
             if !session && answer.status != hook::HookStatus::Done =>
         {
@@ -512,6 +534,46 @@ esac"#;
             assert!(out.contains(line), "missing {line:?} in:\n{out}");
         }
         assert!(out.contains("\"it is a sample\""), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Turn 2 carries turn 1 as `history` (its prompt and the hook's own answer), as the daemon sends
+    /// it once turn 1 delivered; turn 1 and the single-turn job carry none.
+    #[test]
+    fn turn_two_carries_turn_one_as_history() {
+        let root = std::env::temp_dir().join(format!("mx-hook-test-history-{}", std::process::id()));
+        let events = format!("{}.events", root.display());
+        let _ = std::fs::remove_file(&events);
+        let script = format!(
+            r#"line=$(cat); printf '%s
+' "$line" >> '{events}'
+case "$line" in
+  *'"event":"ping"'*|*'"event":"close"'*) exit 0;;
+  *'"event":"job"'*) printf '%s' '{{"status":"done","answer":"answer of this turn"}}';;
+  *) exit 64;;
+esac"#
+        );
+        let root = home_with_hook("history", &script);
+        let (code, out, err) = run_test(&root, "my-hook");
+        assert_eq!(code, SUCCESS, "out: {out}
+err: {err}");
+        let jobs: Vec<serde_json::Value> = std::fs::read_to_string(&events)
+            .expect("events")
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .filter(|event| event["event"] == "job")
+            .collect();
+        assert_eq!(jobs.len(), 3, "turn 1, turn 2, single-turn: {jobs:?}");
+        for (index, event) in jobs.iter().enumerate() {
+            let carries = event.get("history").is_some() || event.get("history_omitted").is_some();
+            assert_eq!(carries, index == 1, "only turn 2 carries history: {event}");
+        }
+        assert_eq!(
+            jobs[1]["history"],
+            serde_json::json!([{"turn": 1, "prompt": TURN1_PROMPT, "status": "done", "answer": "answer of this turn"}])
+        );
+        assert_eq!(jobs[1]["history_omitted"], serde_json::json!(0));
+        let _ = std::fs::remove_file(&events);
         let _ = std::fs::remove_dir_all(&root);
     }
 

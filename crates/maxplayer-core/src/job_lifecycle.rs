@@ -374,6 +374,48 @@ pub struct ClaimView {
     /// a one-shot view is byte-identical to today's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub session: bool,
+    /// A seller FEEDBACK of status `error`/`refusal` only: the reason text the seller sent with it,
+    /// read from the event's content (public) or its decrypted content (private), cleaned and
+    /// capped by [`clean_seller_reason`]. Seller-authored and untrusted: display it, never act on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// The most of a seller's failure text the buyer keeps and shows, in bytes.
+pub const SELLER_REASON_MAX_BYTES: usize = 600;
+
+/// A seller's failure text as the buyer keeps and shows it: control characters (newlines included)
+/// become spaces, whitespace runs collapse, invisible format characters (bidi overrides, zero-width
+/// characters, tag characters: [`crate::gateway::is_invisible_format`]) are dropped, and the text is
+/// capped at [`SELLER_REASON_MAX_BYTES`] on a character boundary (`…` marks a cut). `None` when
+/// nothing printable is left.
+pub fn clean_seller_reason(text: &str) -> Option<String> {
+    let mut cleaned = String::new();
+    for word in text.split(|c: char| c.is_whitespace() || c.is_control()) {
+        let visible = word
+            .chars()
+            .filter(|c| !crate::gateway::is_invisible_format(*c));
+        let mut visible = visible.peekable();
+        if visible.peek().is_none() {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.extend(visible);
+    }
+    if cleaned.is_empty() {
+        return None;
+    }
+    if cleaned.len() > SELLER_REASON_MAX_BYTES {
+        let mut end = SELLER_REASON_MAX_BYTES - '…'.len_utf8();
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+        cleaned.push('…');
+    }
+    Some(cleaned)
 }
 
 /// Session-job tags on a RESULT (§2.3). All default on a one-shot (turn-1) result.
@@ -3601,6 +3643,7 @@ fn claim_view_from_tags(
         capability: crate::heartbeat::SeatCapability::from_tags(tags),
         // Read from the claim's OWN tag, never from `creq.is_none()` above (§2.0).
         payment_mode: PaymentMode::from_claim_tags(tags),
+        reason: None,
     }
 }
 
@@ -4026,17 +4069,26 @@ pub(crate) async fn fetch_job_view_async(
         let status = first_tag_value(&draft.tags, "status")
             .unwrap_or("")
             .to_owned();
-        if status != "processing" && status != "error" {
+        // A seller's `refusal` (`session_expired`, `turn_too_large`) reads like an `error`, as the
+        // private view reads it.
+        let failed = matches!(status.as_str(), "error" | "refusal");
+        if status != "processing" && !failed {
             // accepts are buyer-authored; skip for claim list
             continue;
         }
-        claims.push(claim_view_from_tags(
+        let status = if failed { "error".to_owned() } else { status };
+        let mut view = claim_view_from_tags(
             event.id.to_hex(),
             event.created_at.as_secs(),
             event.pubkey.to_hex(),
             status,
             &draft.tags,
-        ));
+        );
+        // A public feedback's content is the seller's own text (`error_draft`).
+        if failed {
+            view.reason = clean_seller_reason(&event.content);
+        }
+        claims.push(view);
     }
     claims.sort_by_key(|c| std::cmp::Reverse(c.created_at));
 
@@ -4337,10 +4389,16 @@ fn private_view_from_events(
                     .then_some((candidate, award))
             });
             let (candidate, award) = selected.map(|(c,a)| (Some(c),Some(a))).unwrap_or_default();
-            if ct.has("content-id") && context.accept_content(claim, event, candidate, award, None, now).is_err() { continue; }
+            let text = if ct.has("content-id") {
+                let Ok(content) = context.accept_content(claim, event, candidate, award, None, now) else { continue; };
+                Some(content.body().text.clone())
+            } else { None };
             if matches!(ct.get("status"), Some("error" | "refusal" | "claim_released")) {
-                claims.push(claim_view_from_tags(claim.id.to_hex(), claim.created_at.as_secs(),
-                    claim.pubkey.to_hex(), "error".into(), &event_to_draft(claim).tags));
+                let mut view = claim_view_from_tags(claim.id.to_hex(), claim.created_at.as_secs(),
+                    claim.pubkey.to_hex(), "error".into(), &event_to_draft(claim).tags);
+                // The seller's reason travels in the encrypted content, never in the public carrier.
+                view.reason = text.as_deref().and_then(clean_seller_reason);
+                claims.push(view);
             }
             continue;
         }
@@ -6426,6 +6484,7 @@ mod tests {
     fn claim_with(claim_id: &str, seller: &str, status: &str, live: bool) -> ClaimView {
         ClaimView {
             session: false,
+            reason: None,
             payment_mode: crate::gateway::PaymentMode::Sat,
             claim_id: claim_id.to_owned(),
             created_at: 100,
@@ -6565,6 +6624,7 @@ mod tests {
     fn claim_view(claim_id: &str, created_at: u64, status: &str) -> ClaimView {
         ClaimView {
             session: false,
+            reason: None,
             payment_mode: crate::gateway::PaymentMode::Sat,
             claim_id: claim_id.to_owned(),
             created_at,
@@ -9050,6 +9110,7 @@ mod free_lane_tests {
     fn claim_view(mode: PaymentMode, creq: Option<&str>) -> ClaimView {
         ClaimView {
             session: false,
+            reason: None,
             payment_mode: mode,
             capability: crate::heartbeat::SeatCapability::default(),
             claim_id: "c".repeat(64),
@@ -9596,6 +9657,24 @@ mod private_flow_tests {
                     usize::from(bound),
                     "targeted={targeted} bound={bound}: the decline shows only when bound to the awarded claim"
                 );
+                // The seller's reason is read from the DECRYPTED content (the public carrier holds
+                // none) and kept on the error claim for get_job and the buyer's failure record.
+                if bound {
+                    assert_ne!(
+                        feedback.content,
+                        "seller can no longer serve the claim you awarded"
+                    );
+                    let reason = view
+                        .claims
+                        .iter()
+                        .find(|c| c.status == "error")
+                        .and_then(|c| c.reason.as_deref());
+                    assert_eq!(
+                        reason,
+                        Some("seller can no longer serve the claim you awarded"),
+                        "targeted={targeted}: the decrypted reason"
+                    );
+                }
             }
         }
     }

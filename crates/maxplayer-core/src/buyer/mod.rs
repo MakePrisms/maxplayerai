@@ -32,6 +32,7 @@ mod preparations;
 mod auto_award_retry;
 /// Session jobs (docs/specs/session-jobs.md §8, §10): `reply`, `get_job.session`, turn collect.
 mod session_reply;
+mod seller_failure;
 /// `get_job.settlement`: whether the daemon settles a delivery on its own, and where it stands.
 mod settlement;
 /// The swarm engine (docs/specs/swarm.md §7, §8): inert unless `[swarm] enabled = true`.
@@ -925,6 +926,8 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // Read before `protect_job_view` may withhold result fields: delivery is a ledger fact
             // here, never content. An accept-bind already present also counts as delivered.
             let delivered = awarded_delivery_pending || view.accepted.is_some();
+            // A failure kept without its text (the private read missed it): this view has it.
+            seller_failure::backfill(context, &view);
             // Release overdue session turns BEFORE `settlement` is built, so it and `session` below
             // read the same turn state, and before `protect_job_view` may withhold a result.
             session_reply::sweep_overdue_turns(context, &view, read_from as i64).await;
@@ -963,7 +966,9 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             response["award_read_confirmed"] = json!(award_read_confirmed);
             // Only the existing buyer reconciliation decides that held funds are released.
             // An unreadable ledger is unknown, never an empty reservation.
-            response["reservation_state"] = json!(context.store.reservation(response["job_id"].as_str().unwrap_or_default())
+            // Read once: `reservation_state` and `seller_failure` below never disagree.
+            let reservation = context.store.reservation(response["job_id"].as_str().unwrap_or_default());
+            response["reservation_state"] = json!(reservation.as_ref()
                 .ok().map(|row| row.map(|(state, _)| state.as_str()).unwrap_or("none")));
             response["auto_award_state"] = json!(context.store.pending_award_state(response["job_id"].as_str().unwrap_or_default())
                 .ok().flatten().map(|(state, _)| state));
@@ -973,6 +978,20 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // Session jobs (§10): absent unless `[sessions] enabled` (one-shot bytes unchanged).
             if let Some(session) = session {
                 response["session"] = session;
+            }
+            // The awarded seller reported a post-award failure of this job and its reservation was
+            // released on it: the reason ({reason_code, reason}). Absent otherwise (a job paid or
+            // reserved again after all shows no failure).
+            let job_id = response["job_id"].as_str().unwrap_or_default().to_owned();
+            let released = matches!(
+                reservation,
+                Ok(Some((reservations::ReservationState::Released, _)))
+            );
+            if let Some(failure) = released
+                .then(|| seller_failure::json(context, &job_id, None))
+                .flatten()
+            {
+                response["seller_failure"] = failure;
             }
             Response::ok(id, response)
         }
@@ -3382,12 +3401,28 @@ async fn release_on_failure_feedback(context: &BuyerContext, event: &nostr_sdk::
     // collect's melt→flip window and transiently free ecash that has already left the wallet. The
     // store re-reads state under this lock, so a job that settled while we waited is a no-op here,
     // never a wrong release.
-    let _guard = context.money_lock.lock().await;
-    match release_reservation_on_failure_feedback(&context.store, event, now_unix()) {
-        Ok(Some((job_id, amount))) => crate::opline!(
-            "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
-             (freed {amount} sat; budget NOT spent)"
-        ),
+    // Why, as the seller said it, for `get_job`, the swarm engine and the line below. Read before the
+    // money lock (a private job's text is a relay read), only for a feedback that names one of our
+    // awarded jobs from its awarded seller, and saved with the release under the lock, so no reader
+    // sees the job released without its reason.
+    let read = match failure_feedback_job(&context.store, event) {
+        Ok(Some(job_id)) => {
+            let failure = seller_failure::read(context, &job_id, event).await;
+            Some((job_id, failure))
+        }
+        _ => None,
+    };
+    let guard = context.money_lock.lock().await;
+    let released = release_with_seller_failure(&context.store, event, read, now_unix());
+    drop(guard);
+    match released {
+        Ok(Some((job_id, amount, failure))) => {
+            crate::opline!(
+                "buyer: delivery watcher released {job_id} on a seller-reported post-award failure \
+                 ({}; freed {amount} sat; budget NOT spent)",
+                seller_failure::describe(&failure, None)
+            )
+        }
         // No awarded-unsettled job of ours, a non-awarded author (anti-griefing), or an
         // already-terminal reservation (settled/released — idempotent): a deliberate silent no-op.
         Ok(None) => {}
@@ -3425,7 +3460,7 @@ async fn release_on_failure_feedback(context: &BuyerContext, event: &nostr_sdk::
 /// **That is safe, and NOT because of this discriminator.** A pre-award emit frees nothing by two
 /// independent downstream mechanisms: a job that was never awarded is not in
 /// `awarded_unsettled_job_ids()` at all, and a job awarded to a DIFFERENT seat fails the author gate
-/// in [`release_reservation_on_failure_feedback`] (`author != award.seller_pubkey` ⇒ strict
+/// in [`failure_feedback_job`] (`author != award.seller_pubkey` ⇒ strict
 /// no-op). This predicate only decides whether a feedback is worth taking the money lock for; the
 /// authorization is reason-code-agnostic and downstream. ⛔ Both of those are now load-bearing for
 /// this member rather than incidental, so they are pinned by test — do not refactor either into a
@@ -3471,11 +3506,53 @@ fn is_releasable_failure_feedback(event: &nostr_sdk::Event) -> bool {
 /// The releasable reason-code set lives entirely in [`is_releasable_failure_feedback`]; this core is
 /// reason-code-agnostic, so #574's widening from `delivery_failed` to its siblings changed only that
 /// discriminator, never the authorization / idempotency below.
+///
+/// Production calls [`release_with_seller_failure`] (which also keeps the seller's failure); this is
+/// its release-only view for the tests that pin the authorization and idempotency above.
+#[cfg(test)]
 fn release_reservation_on_failure_feedback(
     store: &store::BuyerStore,
     event: &nostr_sdk::Event,
     now_unix: i64,
 ) -> Result<Option<(String, u64)>, store::StoreError> {
+    Ok(release_with_seller_failure(store, event, None, now_unix)?
+        .map(|(job_id, amount, _)| (job_id, amount)))
+}
+
+/// Release the reservation a seller's post-award failure FEEDBACK names, keeping that failure: call
+/// under the money lock. The failure row and the release are one store transaction
+/// ([`store::BuyerStore::release_with_seller_failure`]; readers of either do not take the lock, so one
+/// that sees the job released also sees why). `read`: the failure as read before the lock, for
+/// the job it was read for; when it is missing or for another job (the award landed while the
+/// feedback waited for the lock), the failure is what the event says without the relay (a public
+/// job's text; a private job's code only), never nothing.
+fn release_with_seller_failure(
+    store: &store::BuyerStore,
+    event: &nostr_sdk::Event,
+    read: Option<(String, store::SellerFailure)>,
+    now_unix: i64,
+) -> Result<Option<(String, u64, store::SellerFailure)>, store::StoreError> {
+    let Some(job_id) = failure_feedback_job(store, event)? else {
+        return Ok(None);
+    };
+    let failure = match read {
+        Some((read_for, failure)) if read_for == job_id => failure,
+        _ => seller_failure::read_local(event),
+    };
+    // One transaction: the failure row only with the release that it explains.
+    Ok(match store.release_with_seller_failure(&job_id, &failure, now_unix)? {
+        reservations::Released::Freed { amount } => Some((job_id, amount, failure)),
+        _ => None,
+    })
+}
+
+/// The awarded-and-unsettled job of ours that a releasable failure FEEDBACK names, when its
+/// verified author is the seller we awarded; `None` otherwise. Reads only; the release is the
+/// caller's ([`release_with_seller_failure`]).
+fn failure_feedback_job(
+    store: &store::BuyerStore,
+    event: &nostr_sdk::Event,
+) -> Result<Option<String>, store::StoreError> {
     if !is_releasable_failure_feedback(event) {
         return Ok(None);
     }
@@ -3497,11 +3574,7 @@ fn release_reservation_on_failure_feedback(
         if author != award.seller_pubkey {
             return Ok(None); // ANTI-GRIEFING: not the seller we awarded for this job — a strict no-op.
         }
-        return Ok(match store.release(&job_id, now_unix)? {
-            reservations::Released::Freed { amount } => Some((job_id, amount)),
-            // Already spent (delivered) or already released (duplicate feedback): never re-release.
-            _ => None,
-        });
+        return Ok(Some(job_id));
     }
     Ok(None)
 }
@@ -7331,6 +7404,7 @@ mod tests {
         fn claim_with(status: &str, seller_pubkey: String) -> job_lifecycle::ClaimView {
             job_lifecycle::ClaimView {
                 session: false,
+                reason: None,
                 payment_mode: crate::gateway::PaymentMode::Sat,
                 // The UNSTATED capability — a seat advertising nothing. Set explicitly because `ClaimView`
                 // has no `Default` derive and must not gain one: a default `SandboxConfig` is a meaningful

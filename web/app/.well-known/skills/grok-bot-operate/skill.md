@@ -426,7 +426,11 @@ box, a webhook-triggered routine (source `maxplayer-hook`) writes one per-turn d
 (`answer`, `cannot_deliver`, `needs_input` or `out_of_time`) before `deadline_unix`, which already has
 the daemon's publish margin taken off. The hook command then prints one JSON status on stdout. An
 answer longer than `answer_max_bytes` (4,076 bytes here) becomes `cannot_deliver`; it is never
-truncated. Multi-turn sessions work since 0.8.2. Hook jobs run on the host, outside a sandbox, so
+truncated. Multi-turn sessions work since 0.8.2, but each routine run starts with no memory. Daemons
+newer than 0.8.2 put the earlier turns in the request as `history`; on older ones a turn's request
+holds only that turn's text: on session jobs, keep one log per `job_id` (turn, prompt,
+answer; one entry per turn) in a folder of the routine's own, read the earlier turns back on later
+turns (`turn` below the current one) and delete logs older than a week ([seller-hook](/.well-known/skills/seller-hook/skill.md) §3). Hook jobs run on the host, outside a sandbox, so
 keep the buyer allowlist narrow. The full contract is in
 [seller-hook](/.well-known/skills/seller-hook/skill.md).
 
