@@ -193,20 +193,21 @@ pub(super) fn sweep_no_response_seen_at(
             && !facts.delivered.contains_key(&turn.followup_id)
         {
             // Guarded: a delivery recorded since `facts` was read (outside the money lock) keeps
-            // the turn, and only a turn this marked releases its reservation.
-            if !matches!(store.mark_turn_no_response(&turn.followup_id, now), Ok(true)) {
-                continue;
-            }
-            match store.release(&turn.followup_id, now) {
-                Ok(_) => crate::opline!(
-                    "buyer: session {} turn {} got no result by its deadline; reservation released",
-                    turn.job_id,
-                    turn.turn
+            // the turn, and only a turn this marked releases its reservation, in the same write.
+            let (job, n) = (&turn.job_id, turn.turn);
+            match store.mark_turn_no_response_and_release(&turn.followup_id, now) {
+                Ok(None) => {}
+                Ok(Some(reservations::Released::Freed { .. } | reservations::Released::AlreadyReleased)) => crate::opline!(
+                    "buyer: session {job} turn {n} got no result by its deadline; reservation released"
+                ),
+                Ok(Some(reservations::Released::NoReservation)) => crate::opline!(
+                    "buyer: session {job} turn {n} got no result by its deadline (it held no reservation)"
+                ),
+                Ok(Some(reservations::Released::WasSpent)) => crate::opline!(
+                    "buyer: session {job} turn {n} got no result by its deadline, but its reservation is already spent; left as is"
                 ),
                 Err(error) => crate::opline!(
-                    "buyer: session {} turn {} got no result by its deadline; marked no_response, but releasing its reservation failed ({error}); reconciliation retries it",
-                    turn.job_id,
-                    turn.turn
+                    "buyer: session {job} turn {n} is past its deadline, but marking it no_response failed ({error}); the next sweep retries"
                 ),
             }
         }
@@ -704,6 +705,9 @@ pub(super) async fn sweep_overdue_turns(
 ) {
     // An unanswered or offer-less read lists no results because it read none: releasing on it would
     // drop an on-time delivery already on the relay for good (`mark_turn_delivered` needs `sent`).
+    // With the offer read, a session job's results come from the v2 history read, which fails the
+    // whole view rather than return a partial list. Every job `post_job` makes is v2; a legacy v1
+    // offer's result read can still time out as an empty list (see `JobView::read_confirmed`).
     if !context.home.config.sessions.enabled() || !view.read_confirmed || view.offer.is_none() {
         return;
     }

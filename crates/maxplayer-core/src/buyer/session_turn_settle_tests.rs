@@ -5,6 +5,7 @@
 //! priced turn whose forged payment request is refused before anything is spent). The others swap
 //! the pay step for [`FakePay`] so the watcher's own guards (turn order, the money lock, the review
 //! hold) can be driven without a mint; everything around the pay step is the production code.
+use super::reservations::{Released, ReservationState};
 use super::*;
 use crate::home::bootstrap as bootstrap_home;
 use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
@@ -364,8 +365,31 @@ async fn a_seen_delivery_never_reopens_a_settled_refused_or_released_turn() {
     assert!(!store.mark_turn_delivered(&sent, &hex(0xe2), now).unwrap());
     assert_eq!(store.turn(&sent).unwrap().unwrap().result_id, Some(hex(0xe1)));
     // The no_response mark is guarded the same way: only a pending or sent turn.
-    assert!(!store.mark_turn_no_response(&sent, now).unwrap(), "delivered stays delivered");
-    assert!(store.mark_turn_no_response(&pending, now).unwrap());
+    assert_eq!(store.mark_turn_no_response_and_release(&sent, now).unwrap(), None, "delivered stays delivered");
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&pending, now).unwrap(),
+        Some(Released::NoReservation)
+    );
+}
+
+// #1480 review r4 L3: marking a turn `no_response` and freeing its reservation is one write, and a
+// turn already moved on frees nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_turn_marked_no_response_frees_its_reservation_in_the_same_write() {
+    let daemon = Daemon::start(false).await;
+    let store = &daemon.context.store;
+    let now = now_unix();
+    let turn = hex(0xf101);
+    store.put_turn(&turn, &hex(0xb0b), 2, "{}", 10, now as u64 + 600, now).unwrap();
+    store.set_turn_state(&turn, "sent", None, now).unwrap();
+    store.reserve(&turn, 10, 1_000, now).unwrap();
+    assert_eq!(
+        store.mark_turn_no_response_and_release(&turn, now).unwrap(),
+        Some(Released::Freed { amount: 10 })
+    );
+    assert_eq!(store.turn(&turn).unwrap().unwrap().state, "no_response");
+    assert_eq!(store.reservation(&turn).unwrap().map(|r| r.0), Some(ReservationState::Released));
+    assert_eq!(store.mark_turn_no_response_and_release(&turn, now).unwrap(), None, "once");
 }
 
 // The `session` view itself never releases a turn: only get_job's single sweep before `settlement`
@@ -404,13 +428,23 @@ async fn the_session_view_never_releases_a_turn_itself() {
         ..view.clone()
     };
     session_reply::sweep_overdue_turns(context, &stalled, now_unix()).await;
+    let still_sent = |why: &str| {
+        assert_eq!(context.store.turn(&session.followup_id).unwrap().unwrap().state, "sent", "{why}");
+    };
+    still_sent("a stalled read releases nothing");
     let unconfirmed_offer = job_lifecycle::JobView { read_confirmed: false, ..view.clone() };
     session_reply::sweep_overdue_turns(context, &unconfirmed_offer, now_unix()).await;
-    assert_eq!(
-        context.store.turn(&session.followup_id).unwrap().unwrap().state,
-        "sent",
-        "an unconfirmed read releases nothing"
-    );
+    still_sent("an unconfirmed read releases nothing");
+    // #1480 review r4 L2: a confirmed read that found no offer read its results the legacy way.
+    // Red-on-revert: drop `|| view.offer.is_none()` and the turn reads `no_response` here.
+    let offerless = job_lifecycle::JobView {
+        read_confirmed: true,
+        offer: None,
+        results: Vec::new(),
+        ..view.clone()
+    };
+    session_reply::sweep_overdue_turns(context, &offerless, now_unix()).await;
+    still_sent("a confirmed read without the offer releases nothing");
     session_reply::sweep_overdue_turns(context, &view, now_unix()).await;
     assert_eq!(
         context.store.turn(&session.followup_id).unwrap().unwrap().state,

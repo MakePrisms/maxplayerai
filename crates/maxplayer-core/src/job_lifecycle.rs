@@ -1406,8 +1406,10 @@ pub async fn get_job_awaiting_events_async(
 
 /// [`get_job_awaiting_events_async`], plus when the relay read the returned view comes from began
 /// (unix seconds, taken just before that read; with `wait_for`, the LAST read of the wait). The
-/// read started no earlier than this, so a CONFIRMED view (`read_confirmed`) lacking a result
-/// proves it was absent at this time; an unconfirmed view proves nothing.
+/// read started no earlier than this. A missing result proves absence at this time only on a
+/// confirmed read (`read_confirmed`) that found a v2 offer, whose history read fails the view rather
+/// than return a partial list; `read_confirmed` alone, an absent offer or a legacy v1 offer prove
+/// nothing (see [`JobView::read_confirmed`]).
 pub async fn get_job_awaiting_events_read_at_async(
     home: &MaxplayerHome,
     request: GetJobRequest,
