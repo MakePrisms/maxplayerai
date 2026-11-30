@@ -22377,6 +22377,7 @@ mod tests {
 case "$line" in
   *'"event":"close"'*) sleep {close_sleep}; exit 0;;
   *'"event":"ping"'*) exit 0;;
+  *'"history":'*) printf '%s' '{{"status":"done","answer":"second"}}';;
   *'"turn":1'*) printf '%s' '{{"status":"{turn1_status}","answer":"first"}}';;
   *) printf '%s' '{{"status":"done","answer":"second"}}';;
 esac"#,
@@ -22680,6 +22681,10 @@ esac"#,
             (Some(1), Some(true)),
             "turn 1 is told it is a session"
         );
+        assert!(
+            turn1.get("history").is_none() && turn1.get("history_omitted").is_none(),
+            "turn 1 has no earlier turns: {turn1}"
+        );
 
         let fid = "f".repeat(64);
         record_hook_followup(&runner, &fid, &job_id, 2, "and now the follow-up");
@@ -22708,6 +22713,12 @@ esac"#,
             "the follow-up text, verbatim"
         );
         assert_eq!(turn2["session"].as_bool(), Some(true));
+        assert_eq!(
+            turn2["history"],
+            serde_json::json!([{"turn": 1, "prompt": "answer me", "status": "done", "answer": "first"}]),
+            "turn 2 carries turn 1's task and delivered answer"
+        );
+        assert_eq!(turn2["history_omitted"].as_u64(), Some(0));
         let session = store.session(&job_id).expect("read").expect("row");
         assert_eq!(
             (session.turn, session.state),
@@ -22739,6 +22750,25 @@ esac"#,
             .run_until(runner.run_turn(&fid))
             .await;
         assert_eq!(hook_events(&root).len(), 2);
+
+        // Turn 3 carries both earlier turns, oldest first.
+        store
+            .set_turn_state(&fid, crate::session::TurnState::Paid, None, None, now_secs_for_test())
+            .expect("turn 2 paid");
+        let fid3 = "e".repeat(64);
+        record_hook_followup(&runner, &fid3, &job_id, 3, "what did I ask first?");
+        tokio::task::LocalSet::new()
+            .run_until(runner.run_turn(&fid3))
+            .await;
+        let events = hook_events(&root);
+        assert_eq!(events.len(), 3, "turn 3 ran the hook: {events:?}");
+        assert_eq!(
+            events[2]["history"],
+            serde_json::json!([
+                {"turn": 1, "prompt": "answer me", "status": "done", "answer": "first"},
+                {"turn": 2, "prompt": "and now the follow-up", "status": "done", "answer": "second"},
+            ]),
+        );
 
         observer.disconnect().await;
         runner.client.disconnect().await;
@@ -24023,6 +24053,7 @@ esac"#,
 case "$line" in
   *'"event":"close"'*) exit 0;;
   *'"event":"ping"'*) exit 0;;
+  *'"history":'*) cat '{root}/turn2.json';;
   *'"turn":1'*) cat '{root}/turn1.json';;
   *) cat '{root}/turn2.json';;
 esac"#,

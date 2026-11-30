@@ -112,6 +112,7 @@ impl SellerNodeRunner {
                     offer.output.as_deref(),
                     inputs.as_deref(),
                     deadline.saturating_sub(hook::PUBLISH_MARGIN_SECS),
+                    None,
                 );
                 let cutoff = hook::job_cutoff(deadline, now, std::time::Instant::now());
                 opline!("seller node hook job_id={job_id}: running {label} (attempt {attempt})");

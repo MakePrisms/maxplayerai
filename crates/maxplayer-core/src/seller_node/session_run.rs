@@ -2180,6 +2180,15 @@ impl SellerNodeRunner {
             );
             return Err(HookTurnEnd::Deferred);
         }
+        // §5.1 `history`: the earlier delivered turns, so an agent with no memory of its own
+        // (a webhook or scheduled routine) can answer a follow-up that refers back. Read before
+        // the attempt is journaled, so an unreadable history leaves no attempt row behind.
+        let history = hook_turn_history(store, job_id, n, &offer.task).map_err(|error| {
+            HookTurnEnd::refused(
+                ReasonCode::ExecutionFailed,
+                format!("session history unreadable ({error})"),
+            )
+        })?;
         let attempt = match store.begin_hook_attempt(fid, job_id, now_unix()) {
             Ok(Some(attempt)) => attempt,
             Ok(None) => {
@@ -2215,6 +2224,7 @@ impl SellerNodeRunner {
             offer.output.as_deref(),
             inputs.as_deref(),
             deadline.saturating_sub(hook::PUBLISH_MARGIN_SECS),
+            Some(&history),
         );
         let cutoff = hook::job_cutoff(deadline, now_secs(), Instant::now());
         opline!(
@@ -2442,6 +2452,30 @@ enum TurnDelivery {
         usage: Option<crate::driver::UsageMetadata>,
         wall_time_ms: u64,
     },
+}
+
+/// The `history` of hook turn `n` (§5.1): every delivered turn before it, oldest first, turn 1's
+/// prompt being the offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
+pub(super) fn hook_turn_history(
+    store: &crate::seller_node::store::SellerStore,
+    job_id: &str,
+    n: u32,
+    task: &str,
+) -> Result<crate::hook::History, crate::seller_node::store::StoreError> {
+    let turns = store
+        .hook_history(job_id, n)?
+        .into_iter()
+        .filter_map(|row| {
+            let prompt = if row.turn == 1 { Some(task.to_owned()) } else { row.text }?;
+            Some(crate::hook::HistoryTurn {
+                turn: row.turn,
+                prompt,
+                status: row.status,
+                answer: row.answer,
+            })
+        })
+        .collect();
+    Ok(crate::hook::History::trimmed(turns))
 }
 
 /// The two prompts of a session turn n ≥ 2 (§7.2): the follow-up sent into a resumed conversation,
