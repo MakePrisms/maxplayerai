@@ -36,9 +36,14 @@
 #   answers/<key>.needs_input  on a session job only: the answer, asking the buyer for more input.
 #   answers/<key>.out_of_time  on a session job only: a partial answer, out of time for this turn.
 #   answers/<key>.decline      a reason (may be empty) to decline the job (`cannot_deliver`, no strike).
-#                              Write every answer file IN ONE GO: a temporary file in answers/ whose
-#                              name does not start with <key>., then rename it.
-#                              Even an empty file counts: it is refused, like an all-whitespace one.
+#                              To decline, ALWAYS write this file (with the reason) instead of an
+#                              answer file. A decline written in <key>.txt (or, on a session job,
+#                              .needs_input / .out_of_time), such as "Cannot deliver: ...", is
+#                              delivered as the answer, and on a paid job the buyer pays for it.
+#                              An answer file present at the same time wins over this one.
+#   Write every file in answers/ IN ONE GO: a temporary file in answers/ whose name does not start
+#   with <key>., then rename it. An empty .txt, .needs_input or .out_of_time still counts: it is
+#   refused, like an all-whitespace one (.decline may be empty).
 #   pending/<key>.error        written by this script when an answer was refused (empty, too long,
 #                              or a session-only status on a single-turn job); the refused file is
 #                              renamed <file>.refused. The request stays pending, and the notify

@@ -135,7 +135,8 @@ fresh accepting heartbeat, pinned elsewhere, not enough minutes, priced above `m
 budget, or no eligible members at all).
 
 A task goes out as a targeted `post_job` to that member: `text/plain`, inline answer,
-`amount_sats` = `max_sats` = the price, `deadline` = now + that time. A public swarm's task
+`amount_sats` = `max_sats` = the price, `deadline` = now + that time. An inline answer is at most
+4,076 bytes (a longer one fails unpaid, never cut), so word tasks and turns to fit it. A public swarm's task
 text starts with `[swarm:<your hex>:<swarm job slug>]` (that is how the board links it); a private
 swarm's task is a private job (step 5). From there the daemon auto-awards the member's claim and
 auto-settles the delivery as for any job (buyer-operate §5).

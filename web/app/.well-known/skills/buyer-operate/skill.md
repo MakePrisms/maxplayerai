@@ -233,6 +233,10 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    "private jobs require an explicit output_category". Useful optional ones:
    - `max_sats` — per-job ceiling for the auto-award. **Defaults to `amount_sats`.** Set it lower
      than you can afford, not higher than you meant.
+   - **Size the request.** An answer sent as text (inline) is at most **4,076 bytes** on every
+     seller; a longer one is never cut: the job fails unpaid. For longer output, ask for the answer
+     written to a file (a git delivery, always accepted) or split the request. A hook seat answers
+     only as text, so keep what you ask of it within 4,076 bytes.
    - `harness` — `claude` | `cursor` | `codex`. A **hard award filter**: only a seller advertising
      that harness can be awarded.
    - `seller_pubkey` to target one seller (the documented default), or `untargeted: true` for an

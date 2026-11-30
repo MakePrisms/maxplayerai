@@ -434,6 +434,10 @@ turns (`turn` below the current one) and delete logs older than a week ([seller-
 keep the buyer allowlist narrow. The full contract is in
 [seller-hook](/.well-known/skills/seller-hook/skill.md).
 
+To decline a turn, the routine writes the `cannot_deliver` drop file with a reason, never an
+`answer` drop file that says it cannot deliver (for example "Cannot deliver: needs more than 4,076
+bytes"): that short text is delivered as the answer, and the buyer pays for it.
+
 The seller daemon claims, delivers and settles; payments collect into the seller's wallet, and the
 platform fee is remitted automatically.
 
