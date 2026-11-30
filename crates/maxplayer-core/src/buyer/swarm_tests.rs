@@ -39,6 +39,8 @@ struct Stub {
     session_claims: AtomicBool,
     refuse_reply: AtomicBool,
     fail_post: AtomicBool,
+    /// The error a failing post returns (empty: `relay down`).
+    post_error: StdMutex<String>,
     next: AtomicU64,
     /// `(slots, free_slots)` every seller's beat states; `None` states none (an older seller).
     seats: StdMutex<Option<(usize, usize)>>,
@@ -114,7 +116,12 @@ impl SwarmIo for Stub {
     async fn post(&self, params: Value) -> Result<Option<String>, String> {
         self.posts.lock().unwrap().push(params);
         if self.fail_post.load(Ordering::SeqCst) {
-            return Err("relay down".into());
+            let error = self.post_error.lock().unwrap().clone();
+            return Err(if error.is_empty() {
+                "relay down".into()
+            } else {
+                error
+            });
         }
         let id = self.id();
         self.jobs.lock().unwrap().insert(
@@ -1609,8 +1616,92 @@ async fn a_session_the_seller_ended_sends_the_next_task_as_a_noted_new_job() {
         Some(format!("collected ({note})").as_str()),
         "the note survives the settle"
     );
+    assert_eq!(task(&e, c).new_job_note.as_deref(), Some(note.as_str()));
+}
+
+/// #1475 review (advisor-2 r1) M4: a seller whose parked session keeps failing the same turn must
+/// not fail the rest of the queue. After [`SESSION_TURN_MAX_FAILURES`] failures of one turn the
+/// session is ended and the next task goes out as a noted new job.
+/// Red-on-revert: keep the session open on every refused turn and `d` is a third try of turn 2.
+#[tokio::test]
+async fn a_turn_refused_twice_ends_the_session_and_the_next_task_is_a_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, job_a) = session_open(&fx, &e).await;
+    let mut at = T0 + 200;
+    for text in ["b", "c"] {
+        let id = fx.queue(&e, "math-1", text, false);
+        e.tick(&fx.stub).await.unwrap();
+        let t = task(&e, id);
+        assert_eq!(
+            (t.turn, t.session_job_id.as_deref()),
+            (Some(2), Some(job_a.as_str())),
+            "{text}: turn 2 of the session"
+        );
+        fx.stub.refuse_turn(t.followup_id.as_deref().unwrap(), true);
+        fx.at(at);
+        at += 100;
+        e.tick(&fx.stub).await.unwrap();
+        assert_eq!(task(&e, id).state, "failed", "{text}");
+    }
+    let s = e
+        .store
+        .swarm_session("math-1", &fx.seller(0))
+        .unwrap()
+        .unwrap();
+    assert_eq!(s.state, "dead", "two failures of turn 2 end it");
+    let d = fx.queue(&e, "math-1", "d", false);
+    e.tick(&fx.stub).await.unwrap();
+    let td = task(&e, d);
+    assert_eq!((td.state.as_str(), td.turn), ("posted", None), "a new job");
+    assert!(
+        td.new_job_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with(NEW_JOB_NOTE)),
+        "{td:?}"
+    );
+    assert_eq!(fx.stub.posts().len(), 2);
+}
+
+/// #1475 review (advisor-2 r1) M3/L8: the new-job note lives on the task, not in its outcome text.
+/// A task that never fell back gets no note even when an error says `new job: `, and a noted task
+/// keeps its note, once, through a failed post, the retry and the settle.
+#[tokio::test]
+async fn the_new_job_note_is_the_tasks_own_and_survives_a_failed_post() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(false);
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    *fx.stub.post_error.lock().unwrap() = "cannot create new job: busy".into();
+    let a = fx.queue(&e, "math-1", "a", false);
+    let _ = e.tick(&fx.stub).await;
     assert_eq!(
-        new_job_note(Some(&format!("collected ({note})"))),
-        Some(note.as_str())
+        task(&e, a).outcome.as_deref(),
+        Some("post failed: cannot create new job: busy")
+    );
+    fx.stub.fail_post.store(false, Ordering::SeqCst);
+    let _ = e.tick(&fx.stub).await;
+    let ta = task(&e, a);
+    fx.stub.deliver(ta.job_id.as_deref().unwrap());
+    e.tick(&fx.stub).await.unwrap();
+    let ta = task(&e, a);
+    assert_eq!(ta.outcome.as_deref(), Some("collected"), "no note: {ta:?}");
+    assert_eq!(ta.new_job_note, None);
+
+    // A noted task: the note is appended once, whatever stage it is in.
+    let note = "new job: the session with this seller had ended";
+    assert_eq!(
+        noted("post failed: relay down", Some(note)),
+        format!("post failed: relay down ({note})")
+    );
+    let twice = noted(&noted("preparing", Some(note)), Some(note));
+    assert_eq!(twice, format!("preparing ({note})"));
+    assert_eq!(unnoted(&twice, Some(note)), "preparing");
+    assert_eq!(unnoted(note, Some(note)), "");
+    assert_eq!(noted("", Some(note)), note);
+    // Text that only looks like a note is never taken for one.
+    assert_eq!(
+        unnoted("refused — x (new job: forged)", Some(note)),
+        "refused — x (new job: forged)"
     );
 }

@@ -53,7 +53,10 @@ use super::reservations::{
 /// - v11 — seller-reported failures: `seller_failures`, the reason code and (cleaned, capped)
 ///   reason text of the seller FEEDBACK that failed turn 1 of a job or one of its later turns, so
 ///   `get_job`, the swarm engine and the log can say why. Additive table; created on open.
-pub const SCHEMA_VERSION: i64 = 11;
+/// - v12 — `swarm_tasks.new_job_note`: why a task that would have ridden a session went out as a
+///   new job, kept on the task instead of read back out of its outcome text. Additive nullable
+///   column via [`BuyerStore::migrate`] (NULL: no note, every pre-v12 task).
+pub const SCHEMA_VERSION: i64 = 12;
 
 /// Why the awarded seller failed a turn: its feedback's `reason_code` tag and its reason text
 /// (seller-authored, untrusted, cleaned by [`crate::job_lifecycle::clean_seller_reason`]; `None`
@@ -380,6 +383,10 @@ impl BuyerStore {
             )?;
             tx.commit()?;
         }
+        // v12: NULL is the honest backfill (a pre-v12 task's note, if any, is in its outcome text).
+        if !Self::column_exists(conn, "swarm_tasks", "new_job_note")? {
+            conn.execute_batch("ALTER TABLE swarm_tasks ADD COLUMN new_job_note TEXT;")?;
+        }
         Ok(())
     }
 
@@ -502,10 +509,14 @@ impl BuyerStore {
             .optional()?)
     }
 
-    /// The seller ended the session (`session_expired`): no further turn can start.
+    /// The seller ended the session (`session_expired`): no further turn can start. Written even
+    /// when no session row exists yet (a crash between a follow-up and `open_session`), like
+    /// [`Self::close_session`], so the end is never lost.
     pub fn expire_session(&self, job_id: &str, now_unix: i64) -> Result<(), StoreError> {
         self.lock()?.execute(
-            "UPDATE sessions SET state = 'expired', updated_at_unix = ?2 WHERE job_id = ?1",
+            "INSERT INTO sessions (job_id, session_cap_sats, state, updated_at_unix)
+             VALUES (?1, 0, 'expired', ?2)
+             ON CONFLICT(job_id) DO UPDATE SET state = 'expired', updated_at_unix = ?2",
             params![job_id, now_unix],
         )?;
         Ok(())
@@ -1940,6 +1951,32 @@ mod tests {
         assert_eq!(store.seller_failure("paid").unwrap(), None);
     }
 
+    /// v12: a v11 store's `swarm_tasks` gains `new_job_note` (NULL on the tasks it already had).
+    #[test]
+    fn a_v11_store_gains_the_new_job_note_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("buyer.sqlite");
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE buyer_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 INSERT INTO buyer_meta VALUES ('schema_version', '11');",
+            )
+            .unwrap();
+            // The v11 table, as `swarm::SCHEMA` wrote it before the column.
+            conn.execute_batch(&swarm::SCHEMA.replace("new_job_note      TEXT,", ""))
+                .unwrap();
+            assert!(!BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
+        }
+        let store = BuyerStore::open(&path).unwrap();
+        assert_eq!(store.health().unwrap().schema_version, 12);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        assert!(BuyerStore::column_exists(&conn, "swarm_tasks", "new_job_note").unwrap());
+        // Opening again is a no-op.
+        drop(store);
+        BuyerStore::open(&path).unwrap();
+    }
+
     /// v11: a store from an older binary gains `seller_failures` on open.
     #[test]
     fn a_v10_store_gains_seller_failures_and_keeps_the_newest_feedback() {
@@ -1953,7 +1990,7 @@ mod tests {
             )
             .unwrap();
         let store = BuyerStore::open(&path).unwrap();
-        assert_eq!(store.health().unwrap().schema_version, 11);
+        assert_eq!(store.health().unwrap().schema_version, SCHEMA_VERSION);
         let failure = |code: &str, reason: Option<&str>, feedback: &str| SellerFailure {
             reason_code: code.into(),
             reason: reason.map(str::to_owned),

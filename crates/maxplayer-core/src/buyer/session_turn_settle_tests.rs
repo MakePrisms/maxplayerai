@@ -1738,9 +1738,12 @@ async fn a_refused_turn_two_keeps_and_shows_the_sellers_reason() {
         .progress
     {
         swarm::Progress::Failed {
-            reason, released, ..
+            reason,
+            released,
+            session_open,
         } => {
             assert!(released);
+            assert!(session_open, "the seller keeps its session parked");
             assert_eq!(
                 reason,
                 format!("turn 2: refused — delivery_failed: {said} {hook}")
@@ -2120,9 +2123,12 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
     let io = swarm::DaemonIo::new(context.clone(), buyer_hex);
     match io.task(&job_id).await.expect("task view").progress {
         swarm::Progress::Failed {
-            reason, released, ..
+            reason,
+            released,
+            session_open,
         } => {
             assert!(released);
+            assert!(!session_open, "a failed job has no session to keep");
             assert_eq!(
                 reason,
                 format!("released: the seller reported a failure — delivery_failed: {why}")
@@ -2141,4 +2147,64 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
         .expect("get_job returns a view");
     assert!(read["seller_failure"].is_null(), "{read}");
     assert!(read["session"]["refusal"].is_null(), "{read}");
+}
+
+// #1475 review (advisor-2 r1) H1/H2: the swarm engine keeps a session after a refused turn only
+// while the buyer's session row says it is open. A missing row (a crash between the follow-up and
+// `open_session`) reads as ended, as do an expired and a closed one; `expire_session` records the
+// end even when no row exists yet. Red-on-revert: `is_none_or` in `DaemonIo::turn` keeps a session
+// with no row, or `expire_session` as a bare UPDATE leaves the expired one open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_turn_keeps_its_session_only_while_the_session_row_is_open() {
+    use swarm::SwarmIo as _;
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let io = swarm::DaemonIo::new(context.clone(), daemon.buyer().public_key().to_hex());
+    let now = now_unix();
+    let refused = |job: char, fid: char| {
+        let (job_id, fid) = (job.to_string().repeat(64), fid.to_string().repeat(64));
+        context
+            .store
+            .put_turn(&fid, &job_id, 2, "{}", 0, now as u64 + 600, now)
+            .unwrap();
+        context
+            .store
+            .set_turn_state(&fid, "refused", None, now)
+            .unwrap();
+        (job_id, fid)
+    };
+    let open = |job_id: &str, fid: &str| {
+        let io = &io;
+        let (job_id, fid) = (job_id.to_owned(), fid.to_owned());
+        async move {
+            match io.turn(&job_id, &fid).await.expect("turn view").progress {
+                swarm::Progress::Failed { session_open, .. } => session_open,
+                other => panic!("a refused turn reads failed, got {other:?}"),
+            }
+        }
+    };
+
+    let (job_a, fid_a) = refused('a', 'b');
+    assert!(!open(&job_a, &fid_a).await, "no session row: ended");
+    context.store.open_session(&job_a, 100, now).unwrap();
+    assert!(open(&job_a, &fid_a).await, "an open row: kept");
+    context.store.expire_session(&job_a, now).unwrap();
+    assert!(!open(&job_a, &fid_a).await, "expired: ended");
+
+    // The seller ended a session the buyer had no row for yet: the end is recorded.
+    let (job_c, fid_c) = refused('c', 'd');
+    context.store.expire_session(&job_c, now).unwrap();
+    assert_eq!(
+        context.store.session_row(&job_c).unwrap().map(|(_, s)| s),
+        Some("expired".to_owned())
+    );
+    context.store.open_session(&job_c, 100, now).unwrap();
+    assert!(
+        !open(&job_c, &fid_c).await,
+        "opening never revives an expired session"
+    );
+
+    let (job_e, fid_e) = refused('e', 'f');
+    context.store.close_session(&job_e, now).unwrap();
+    assert!(!open(&job_e, &fid_e).await, "closed: ended");
 }

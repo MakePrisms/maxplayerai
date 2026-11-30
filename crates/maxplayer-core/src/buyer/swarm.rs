@@ -68,23 +68,31 @@ pub(crate) enum Progress {
 /// How a task that would have ridden a session, but found it ended, says it went out as a new job.
 const NEW_JOB_NOTE: &str = "new job: ";
 
-/// The new-job note an outcome carries ([`NEW_JOB_NOTE`] to its end, without the wrapping paren).
-fn new_job_note(outcome: Option<&str>) -> Option<&str> {
-    let outcome = outcome?;
-    let at = outcome.find(NEW_JOB_NOTE)?;
-    let note = &outcome[at..];
-    Some(if at > 0 {
-        note.strip_suffix(')').unwrap_or(note)
-    } else {
-        note
-    })
+/// A refused session turn is sent again in the same session at most this many times in all: once
+/// that many tasks failed at the same turn of the same session, the session is ended and the next
+/// task goes out as a new job (a seller whose parked session keeps failing must not fail the rest
+/// of the queue).
+const SESSION_TURN_MAX_FAILURES: u32 = 2;
+
+/// `outcome` with the task's new-job note (`swarm_tasks.new_job_note`, written by the engine when
+/// it sent the task as a new job, never read back out of outcome text) appended once.
+fn noted(outcome: &str, note: Option<&str>) -> String {
+    match note {
+        None => outcome.to_owned(),
+        Some(note) if outcome.is_empty() || outcome == note => note.to_owned(),
+        Some(note) if outcome.ends_with(&format!(" ({note})")) => outcome.to_owned(),
+        Some(note) => format!("{outcome} ({note})"),
+    }
 }
 
-/// `outcome`, keeping the new-job note `previous` carried.
-fn with_new_job_note(outcome: &str, previous: Option<&str>) -> String {
-    match new_job_note(previous) {
-        Some(note) if !outcome.contains(note) => format!("{outcome} ({note})"),
-        _ => outcome.to_owned(),
+/// `outcome` without the exact note [`noted`] appended (`""` when it was only the note).
+fn unnoted<'a>(outcome: &'a str, note: Option<&str>) -> &'a str {
+    match note {
+        None => outcome,
+        Some(note) if outcome == note => "",
+        Some(note) => outcome
+            .strip_suffix(&format!(" ({note})"))
+            .unwrap_or(outcome),
     }
 }
 
@@ -511,7 +519,7 @@ impl Engine {
         now: u64,
     ) -> Result<(), String> {
         let answer = answer.map(|a| a.chars().take(ANSWER_MAX_CHARS).collect::<String>());
-        let outcome = with_new_job_note(outcome, t.outcome.as_deref());
+        let outcome = noted(outcome, t.new_job_note.as_deref());
         self.store
             .finish_swarm_task(t.id, state, &outcome, answer.as_deref(), released, now)
             .map_err(es)
@@ -627,9 +635,16 @@ impl Engine {
                     self.finish(t, "failed", &reason, None, released, now)?;
                     // The seller keeps its session parked after a turn it did not deliver (the
                     // buyer may send that turn again): the session stays open at its last settled
-                    // turn and the next task rides it. Only a session the seller ended
-                    // (`session_expired`) or a turn with no response ends it here.
-                    if session_open {
+                    // turn and the next task rides it, up to [`SESSION_TURN_MAX_FAILURES`] failures
+                    // of that turn. A session the seller ended (`session_expired`) or a turn with
+                    // no response ends it here.
+                    if session_open
+                        && self
+                            .store
+                            .swarm_session_turn_failures(&t.job, &job_id, n)
+                            .map_err(es)?
+                            < SESSION_TURN_MAX_FAILURES
+                    {
                         return Ok(());
                     }
                     self.session_dead(t, now)
@@ -646,7 +661,14 @@ impl Engine {
         }
         let Some(job_id) = &t.job_id else {
             if now > deadline {
-                let why = t.outcome.clone().unwrap_or_else(|| "no job id".into());
+                // The note is appended once by `finish`, not nested inside `why`.
+                let why = t
+                    .outcome
+                    .as_deref()
+                    .map(|o| unnoted(o, t.new_job_note.as_deref()))
+                    .filter(|o| !o.is_empty())
+                    .unwrap_or("no job id")
+                    .to_owned();
                 return self.finish(
                     t,
                     "failed",
@@ -658,8 +680,9 @@ impl Engine {
             }
             let params: Value =
                 serde_json::from_str(t.params_json.as_deref().unwrap_or("null")).map_err(es)?;
-            let note = new_job_note(t.outcome.as_deref()).map(str::to_owned);
-            return self.post(io, t.id, params, note.as_deref(), now).await;
+            return self
+                .post(io, t.id, params, t.new_job_note.as_deref(), now)
+                .await;
         };
         let view = io.task(job_id).await?;
         if let (Some(at), None) = (view.awarded_at, t.awarded_at_unix) {
@@ -713,11 +736,7 @@ impl Engine {
         note: Option<&str>,
         now: u64,
     ) -> Result<(), String> {
-        let noted = |outcome: &str| match note {
-            Some(note) if !outcome.is_empty() => format!("{outcome} ({note})"),
-            Some(note) => note.to_owned(),
-            None => outcome.to_owned(),
-        };
+        let noted = |outcome: &str| noted(outcome, note);
         match io.post(params).await {
             Ok(Some(job_id)) => {
                 self.store
@@ -1197,6 +1216,7 @@ impl Engine {
                     now,
                     None,
                     Some((s.job_id.as_str(), next)),
+                    None,
                 )
                 .map_err(es)?
             {
@@ -1211,21 +1231,6 @@ impl Engine {
             return Ok(true);
         }
         let params = post_params(&self.buyer, job, swarm, task, seller, price, deadline, now);
-        if !self
-            .store
-            .claim_swarm_task(
-                task.id,
-                seller,
-                price,
-                deadline,
-                now,
-                Some(&params.to_string()),
-                None,
-            )
-            .map_err(es)?
-        {
-            return Ok(false);
-        }
         let note = ended.map(|s| {
             let how = if s.state == "closed" {
                 "was closed"
@@ -1238,6 +1243,24 @@ impl Engine {
                 s.job_id, s.last_turn
             )
         });
+        // The note is kept on the task (`new_job_note`), so every later outcome, a retry after a
+        // restart included, says so; and a task that never fell back has none.
+        if !self
+            .store
+            .claim_swarm_task(
+                task.id,
+                seller,
+                price,
+                deadline,
+                now,
+                Some(&params.to_string()),
+                None,
+                note.as_deref(),
+            )
+            .map_err(es)?
+        {
+            return Ok(false);
+        }
         self.post(io, task.id, params, note.as_deref(), now).await?;
         Ok(true)
     }
@@ -1535,11 +1558,12 @@ impl SwarmIo for DaemonIo {
                 released: true,
                 // A refused turn leaves the seller's session parked unless the seller ended it
                 // (`session_expired` marks the buyer's session row expired) or the buyer closed it.
+                // No session row (a crash between the follow-up and `open_session`) reads as ended.
                 session_open: row.state == "refused"
-                    && c.store
-                        .session_row(job_id)
-                        .map_err(es)?
-                        .is_none_or(|(_, state)| state == "open"),
+                    && matches!(
+                        c.store.session_row(job_id).map_err(es)?,
+                        Some((_, state)) if state == "open"
+                    ),
             },
             _ => Progress::Pending,
         };
