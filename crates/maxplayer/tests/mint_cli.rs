@@ -7,6 +7,9 @@
 
 #[path = "support/fake_registration.rs"]
 mod fake_registration;
+#[allow(dead_code)]
+#[path = "../src/test_exec.rs"]
+mod test_exec;
 
 use std::fs;
 use std::io::{Read, Write};
@@ -227,7 +230,7 @@ impl World {
     fn put_installed(&self, line: &str) -> Vec<u8> {
         fs::create_dir_all(&self.bin_dir).unwrap();
         let bytes = self.script(line);
-        fs::write(self.target(), &bytes).unwrap();
+        test_exec::write_from_child(self.target(), &bytes);
         fs::set_permissions(self.target(), fs::Permissions::from_mode(0o755)).unwrap();
         bytes
     }
@@ -460,7 +463,7 @@ fn an_existing_binary_is_not_replaced_without_force() {
     w.good_release();
     fs::create_dir_all(&w.bin_dir).unwrap();
     let old = w.script("maxplayer-mint 0.6.0 (0123456789abcdef0123456789abcdef01234567 release)");
-    fs::write(w.target(), &old).unwrap();
+    test_exec::write_from_child(w.target(), &old);
     fs::set_permissions(w.target(), fs::Permissions::from_mode(0o755)).unwrap();
 
     let (code, out, err) = w.install(&[]);
@@ -665,11 +668,10 @@ fn info_on_a_mint_home_reads_only_and_reports_key_version_running_and_link() {
 fn info_flags_a_binary_of_another_version() {
     let w = World::new();
     fs::create_dir_all(&w.bin_dir).unwrap();
-    fs::write(
+    test_exec::write_from_child(
         w.target(),
         w.script("maxplayer-mint 0.6.0 (0123456789abcdef0123456789abcdef01234567 release)"),
-    )
-    .unwrap();
+    );
     fs::set_permissions(w.target(), fs::Permissions::from_mode(0o755)).unwrap();
     let (code, out, _) = w.info(&["--offline"]);
     assert_eq!(code, 0);
@@ -695,11 +697,10 @@ fn info_on_a_mint_that_answers_no_version_names_install_force() {
     // refuses such a binary, so the status line must name the command that replaces it.
     let w = World::new();
     fs::create_dir_all(&w.bin_dir).unwrap();
-    fs::write(
+    test_exec::write_from_child(
         w.target(),
         "#!/bin/sh\necho 'usage: maxplayer-mint <init|run>' >&2\nexit 2\n",
-    )
-    .unwrap();
+    );
     fs::set_permissions(w.target(), fs::Permissions::from_mode(0o755)).unwrap();
     let (code, out, _) = w.info(&["--offline"]);
     assert_eq!(code, 0, "{out}");
@@ -791,14 +792,13 @@ fn force_never_runs_the_binary_it_replaces_and_reports_a_replaced_symlink() {
     fs::create_dir_all(&w.bin_dir).unwrap();
     let marker = w.bin_dir.parent().unwrap().join("old-ran");
     let old = w.bin_dir.parent().unwrap().join("npm-maxplayer-mint");
-    fs::write(
+    test_exec::write_from_child(
         &old,
         format!(
             "#!/bin/sh\ntouch '{}'\necho 'maxplayer-mint 0.6.0'\n",
             marker.display()
         ),
-    )
-    .unwrap();
+    );
     fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
     std::os::unix::fs::symlink(&old, w.target()).unwrap();
     let (code, out, err) = w.install(&["--force"]);
@@ -972,7 +972,7 @@ fn upgrade_refuses_newer_source_built_and_unknown_binaries() {
     let w = World::new();
     w.good_release();
     fs::create_dir_all(&w.bin_dir).unwrap();
-    fs::write(w.target(), b"\x7fELF nope").unwrap();
+    test_exec::write_from_child(w.target(), b"\x7fELF nope");
     fs::set_permissions(w.target(), fs::Permissions::from_mode(0o755)).unwrap();
     let (code, _, err) = w.upgrade(&[]);
     assert_eq!(code, 2, "{err}");
@@ -1084,7 +1084,7 @@ fn uninstall_removes_a_symlink_not_its_target() {
     let w = World::new();
     fs::create_dir_all(&w.bin_dir).unwrap();
     let real = w.bin_dir.parent().unwrap().join("npm-maxplayer-mint");
-    fs::write(&real, w.script(OLD_LINE)).unwrap();
+    test_exec::write_from_child(&real, w.script(OLD_LINE));
     std::os::unix::fs::symlink(&real, w.target()).unwrap();
     let (code, out, err) = w.uninstall();
     assert_eq!(code, 0, "{out}\n{err}");
@@ -1368,7 +1368,7 @@ fn upgrade_refuses_when_the_binary_changes_during_the_download() {
     std::thread::sleep(Duration::from_millis(800));
     let newer = w.script(&format!("maxplayer-mint 999.0.0 ({STAMP} release)"));
     let tmp = w.bin_dir.join("swap");
-    fs::write(&tmp, &newer).unwrap();
+    test_exec::write_from_child(&tmp, &newer);
     fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755)).unwrap();
     fs::rename(&tmp, w.target()).unwrap();
     fs::OpenOptions::new()
@@ -1416,7 +1416,7 @@ fn upgrade_and_uninstall_point_at_the_mint_on_path_instead_of_reporting_nothing(
     let pathbin = w.home.parent().unwrap().join("pathbin");
     fs::create_dir_all(&pathbin).unwrap();
     let bytes = w.script(OLD_LINE);
-    fs::write(pathbin.join("maxplayer-mint"), &bytes).unwrap();
+    test_exec::write_from_child(pathbin.join("maxplayer-mint"), &bytes);
     fs::set_permissions(
         pathbin.join("maxplayer-mint"),
         fs::Permissions::from_mode(0o755),
@@ -1598,7 +1598,7 @@ impl World {
              exit 0\n",
             record = self.record_path(tag).display(),
         );
-        fs::write(path, script).unwrap();
+        test_exec::write_from_child(path, script);
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 

@@ -7691,9 +7691,23 @@ mod tests {
             .unwrap_or_else(|| "/bin/sleep".into());
         let dir = tempfile::tempdir().unwrap();
         let copy = dir.path().join("sleep");
-        std::fs::copy(&sleep, &copy).unwrap();
+        // Written by a child process, never through a descriptor of this one: a test thread that
+        // forks meanwhile would carry that writer into its child and make the exec below fail
+        // with ETXTBSY (see `test_exec`).
+        crate::test_exec::write_executable(&copy, std::fs::read(&sleep).unwrap());
         let child = Reaped(std::process::Command::new(&copy).arg("30").spawn().unwrap());
         let pid = child.0.id();
+        // `spawn` returns once the child's exec has let go of this process's memory, which the
+        // kernel does just BEFORE it switches the child to the new program: for that moment
+        // `/proc/<pid>/exe` still names this binary. Wait until the link itself names something
+        // else (exec's own next step; bounded), so both reads inside `exe_of` see the new program
+        // and a copy that really reads as this binary still fails below at once.
+        let this_binary = std::fs::read_link("/proc/self/exe").unwrap();
+        let child_exe = format!("/proc/{pid}/exe");
+        let switched_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::fs::read_link(&child_exe).ok().as_ref() == Some(&this_binary) && std::time::Instant::now() < switched_by {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
         match exe_of(pid) {
             Exe::Other(path) => assert!(path.ends_with("/sleep"), "{path}"),
             other => panic!("a copy reads as another file, got {other:?}"),

@@ -49,6 +49,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code)]
+#[path = "../src/test_exec.rs"]
+mod test_exec;
+
 /// The command's documented exit codes, asserted exactly. Mirrored from `sandbox_reap`'s private
 /// constants: they are a published interface, so a test that only checked "non-zero" would let a
 /// usage error stand in for a runtime error and vice versa.
@@ -141,7 +145,8 @@ exit 0
         refuses = refuses,
     );
     let docker = bin.join("docker");
-    fs::write(&docker, script).expect("write stand-in docker");
+    // Written from a child process: no ETXTBSY when a sibling test forks meanwhile.
+    test_exec::write_from_child(&docker, script);
     fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).expect("chmod stand-in");
     log
 }

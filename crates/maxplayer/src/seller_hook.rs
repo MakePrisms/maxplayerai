@@ -685,20 +685,14 @@ esac"#;
     fn the_spool_file_adapter_keeps_the_contract() {
         let tmp = scratch("spool");
         let notify = tmp.join("answer-now");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &notify,
             r#"#!/bin/sh
 f="$1"; d=$(dirname "$(dirname "$f")"); k=$(basename "$f" .json)
 jq -r '"spool answer turn " + (.turn|tostring)' "$f" > "$d/answers/.$k.tmp"
 mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &notify,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let spool = tmp.join("spool");
         let script = examples_dir().join("spool-file.sh").canonicalize().unwrap();
         let root = home_with_argv(
@@ -731,7 +725,12 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
 
     /// One direct call of `spool-file.sh` with `event` on stdin: (exit code, stdout, stderr).
     fn spool_call(spool: &Path, env: &[(&str, String)], event: &serde_json::Value) -> (i32, String, String) {
-        use std::io::Write as _;
+        let mut child = spool_command(spool, env).spawn().unwrap();
+        let input = child.stdin.take().unwrap();
+        finish_spool_call(child, input, &event.to_string())
+    }
+
+    fn spool_command(spool: &Path, env: &[(&str, String)]) -> std::process::Command {
         let script = examples_dir().join("spool-file.sh").canonicalize().unwrap();
         let mut command = std::process::Command::new(script);
         command
@@ -743,8 +742,23 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
         for (key, value) in env {
             command.env(key, value);
         }
-        let mut child = command.spawn().unwrap();
-        child.stdin.take().unwrap().write_all(event.to_string().as_bytes()).unwrap();
+        command
+    }
+
+    fn finish_spool_call(
+        child: std::process::Child,
+        mut input: std::process::ChildStdin,
+        event: &str,
+    ) -> (i32, String, String) {
+        use std::io::Write as _;
+        // A hook may exit before it reads its event (here: a setting refused up front), and then the
+        // write fails with a broken pipe if the hook was quicker than this thread. The daemon does
+        // not count that as an error either (`hook.rs`); the exit code and stderr tell.
+        match input.write_all(event.as_bytes()) {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+            written => written.unwrap(),
+        }
+        drop(input);
         let out = child.wait_with_output().unwrap();
         (
             out.status.code().unwrap_or(-1),
@@ -753,13 +767,118 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
         )
     }
 
+    /// [`spool_call`] given `limit` to return. Past it, the hook and the processes in
+    /// `leftovers` are killed and the test fails with what the hook printed.
+    fn spool_call_within(
+        spool: &Path,
+        env: &[(&str, String)],
+        event: &serde_json::Value,
+        limit: std::time::Duration,
+        leftovers: &Leftovers,
+    ) -> (i32, String, String) {
+        let mut child = spool_command(spool, env).spawn().unwrap();
+        let hook = child.id();
+        let input = child.stdin.take().unwrap();
+        let event = event.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let call = std::thread::spawn(move || {
+            let _ = tx.send(finish_spool_call(child, input, &event));
+        });
+        match rx.recv_timeout(limit) {
+            Ok(result) => {
+                call.join().unwrap();
+                result
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => std::panic::resume_unwind(
+                call.join().expect_err("spool_call ended without a result"),
+            ),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                // Not reaped yet, so `hook` is still the hook's pid.
+                let _ = std::process::Command::new("kill")
+                    .args(["-KILL", &hook.to_string()])
+                    .status();
+                leftovers.kill();
+                let printed = rx.recv_timeout(std::time::Duration::from_secs(5));
+                panic!(
+                    "the hook did not return within {limit:?}: its output was held open; then: {printed:?}"
+                );
+            }
+        }
+    }
+
+    /// The two processes a test notify command records in `file` (itself and the child it
+    /// leaves), each with a piece of its command line, so a reused pid is never taken for it. Any
+    /// still running are killed on drop, a failed test included.
+    struct Leftovers {
+        file: PathBuf,
+        expect: [String; 2],
+    }
+
+    impl Leftovers {
+        fn recorded(&self) -> Vec<(u32, &str)> {
+            let pids = std::fs::read_to_string(&self.file).unwrap_or_default();
+            pids.split_whitespace()
+                .map(|pid| pid.parse().unwrap())
+                .zip(self.expect.iter().map(String::as_str))
+                .collect()
+        }
+
+        fn kill(&self) {
+            for (pid, expect) in self.recorded() {
+                if alive_as(pid, expect) {
+                    let _ = std::process::Command::new("kill")
+                        .args(["-KILL", &pid.to_string()])
+                        .status();
+                }
+            }
+        }
+    }
+
+    impl Drop for Leftovers {
+        fn drop(&mut self) {
+            self.kill();
+        }
+    }
+
+    /// Whether `pid` is a live process (not a zombie) whose command line contains `expect`.
+    /// `ps` answers the same on Linux and macOS, and prints nothing for a pid that is gone;
+    /// `-ww`: the whole command line, whatever `COLUMNS` or the terminal width says.
+    fn alive_as(pid: u32, expect: &str) -> bool {
+        let out = std::process::Command::new("ps")
+            .args([
+                "-ww",
+                "-o",
+                "stat=",
+                "-o",
+                "command=",
+                "-p",
+                &pid.to_string(),
+            ])
+            .output()
+            .expect("run ps");
+        let out = String::from_utf8_lossy(&out.stdout);
+        match out.trim().split_once(char::is_whitespace) {
+            Some((stat, command)) => !stat.starts_with('Z') && command.contains(expect),
+            None => false,
+        }
+    }
+
+    /// Whether `pid` (as [`alive_as`] sees it) is gone within `limit`.
+    fn gone_within(pid: u32, expect: &str, limit: std::time::Duration) -> bool {
+        let until = std::time::Instant::now() + limit;
+        while alive_as(pid, expect) {
+            if std::time::Instant::now() >= until {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        true
+    }
+
+    /// A script these tests run at once: written from a child process (no ETXTBSY, see
+    /// [`crate::test_exec`]).
     fn executable(path: &Path, body: &str) {
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(
-            path,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        crate::test_exec::write_executable(path, body);
     }
 
     /// A notify command that fails is retried until it succeeds; a retried turn whose request is
@@ -952,34 +1071,149 @@ mv "$d/answers/.$k.tmp" "$d/answers/$k.txt"
     /// Advisor #1452 r1: a notify command that hangs (and ignores SIGTERM) is cut so the hook still
     /// declines before the deadline; `ping`'s weekly sweep touches only the spool's own folders and
     /// leaves an existing folder's permissions alone.
+    ///
+    /// No stopwatch against `deadline_unix`: the hook gives up 3 s before it, and a runner that stalls
+    /// for longer (CI once took 15 s for a ~4 s call) is not the script's doing. Each case checks
+    /// what the script controls instead: the `timeout` it asks for ends the notify call (with its
+    /// kill grace) by the give-up time, the call returns although the notify command and the child
+    /// it leaves would keep running for 600 s, and they are gone afterwards.
     #[test]
     fn the_spool_file_adapter_stays_inside_its_deadline_and_its_folders() {
         use std::os::unix::fs::PermissionsExt as _;
         let tmp = scratch("spool-bounds");
         let spool = tmp.join("spool");
-        let hang = tmp.join("hang");
-        executable(&hang, "#!/bin/sh\ntrap '' TERM\nsleep 30\n");
-        let job = "ef".repeat(32);
-        let deadline = now_unix() + 7;
-        let started = std::time::Instant::now();
-        let (code, out, err) = spool_call(
-            &spool,
-            &[("MAXPLAYER_SPOOL_NOTIFY", hang.display().to_string())],
-            &spool_event(&job, &inv(1), 1, false, 100, deadline),
-        );
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(answer_of(&out)["status"], "cannot_deliver", "{err}");
-        assert!(now_unix() < deadline, "declined before the deadline ({:?} elapsed): {err}", started.elapsed());
-
-        // The same with a `timeout` that, like some builds (uutils), signals only its direct child:
-        // the hanging notify's own child (its `sleep`) survives that kill, and must not hold the
-        // hook's output open past the deadline.
         let bin = tmp.join("bin");
         std::fs::create_dir_all(&bin).unwrap();
+        // Ignores SIGTERM, leaves a child that ignores it too, and records both pids (written, then
+        // renamed).
+        let hang = tmp.join("hang");
+        executable(
+            &hang,
+            "#!/bin/sh\ntrap '' TERM\nsleep 600 &\necho $$ $! > \"$SPOOL_TEST_PIDS.tmp\" && mv \"$SPOOL_TEST_PIDS.tmp\" \"$SPOOL_TEST_PIDS\"\nwait\n",
+        );
+        // Each `timeout` call, one per line, its arguments NUL-terminated.
+        let log_call = "{ printf '%s\\0' \"$@\"; echo; } >> \"$SPOOL_TEST_TIMEOUT_LOG\"\n";
+        let timeout_log = tmp.join("timeout.log");
+        let search = std::env::var_os("PATH").unwrap_or_default();
+        // What `command -v` would find: the first executable file of that name on PATH.
+        let on_path = |name: &str| {
+            std::env::split_paths(&search)
+                .map(|dir| dir.join(name))
+                .find(|candidate| {
+                    std::fs::metadata(candidate)
+                        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+                })
+        };
+        let real_timeout = on_path("timeout")
+            .or_else(|| on_path("gtimeout"))
+            .expect("timeout or gtimeout on PATH");
+        // The script's group kill needs `setsid` (stock macOS has none).
+        let group_kill = on_path("setsid").is_some();
+        let mut path = std::env::split_paths(&search).collect::<Vec<_>>();
+        path.insert(0, bin.clone());
+        let path = std::env::join_paths(path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let run_case = |label: &str, n: u32| {
+            let leftovers = Leftovers {
+                file: tmp.join(format!("pids-{n}")),
+                expect: [hang.display().to_string(), "sleep 600".to_owned()],
+            };
+            let _ = std::fs::remove_file(&timeout_log);
+            let start = now_unix();
+            // The give-up time is start + 10. A notify call needs 3 s left to start, so a startup
+            // up to 6 s late still makes one; a fixed `notify 10` (plus its grace) cannot fit.
+            let deadline = start + 13;
+            let give_up = deadline - 3; // MAXPLAYER_SPOOL_FINISH_SECS's default
+            // 60 s: far above the slowest pass seen (15 s on CI; 6 s here with 24 copies sharing one
+            // busy CPU), far below the 600 s the notify command or its child would hold the output.
+            let (code, out, err) = spool_call_within(
+                &spool,
+                &[
+                    ("MAXPLAYER_SPOOL_NOTIFY", hang.display().to_string()),
+                    ("PATH", path.clone()),
+                    ("SPOOL_TEST_PIDS", leftovers.file.display().to_string()),
+                    ("SPOOL_TEST_TIMEOUT_LOG", timeout_log.display().to_string()),
+                    (
+                        "SPOOL_TEST_REAL_TIMEOUT",
+                        real_timeout.display().to_string(),
+                    ),
+                ],
+                &spool_event(
+                    &format!("{n:02x}").repeat(32),
+                    &inv(n),
+                    1,
+                    false,
+                    100,
+                    deadline,
+                ),
+                std::time::Duration::from_secs(60),
+                &leftovers,
+            );
+            assert_eq!(code, 0, "{label}: {err}");
+            assert_eq!(
+                answer_of(&out)["status"],
+                "cannot_deliver",
+                "{label}: {err}"
+            );
+            // One notify call, run as `timeout -k 2 <secs> <notify> <request>`. The script read its
+            // clock after `start`, so the call and its kill grace end by the give-up time only if
+            // secs + 2 fits in give_up - start.
+            let log = std::fs::read(&timeout_log).unwrap_or_default();
+            let calls: Vec<Vec<String>> = log
+                .split(|byte| *byte == b'\n')
+                .filter(|line| !line.is_empty())
+                .map(|line| {
+                    let line = line.strip_suffix(b"\0").unwrap_or(line);
+                    line.split(|byte| *byte == 0)
+                        .map(|arg| String::from_utf8_lossy(arg).into_owned())
+                        .collect()
+                })
+                .collect();
+            assert!(
+                calls.len() == 1 && calls[0].len() == 5 && calls[0][..2] == ["-k", "2"],
+                "{label}: one notify call through timeout -k 2: {calls:?} {err}"
+            );
+            assert_eq!(calls[0][3], hang.display().to_string(), "{label}");
+            let secs: u64 = calls[0][2].parse().unwrap();
+            assert!(
+                (1..=give_up - start - 2).contains(&secs),
+                "{label}: timeout {secs} s plus a 2 s grace must end by the give-up time, {} s after the start",
+                give_up - start
+            );
+            // The notify command is gone (every `timeout` kills its own child), and so is the child
+            // it left, wherever the script can kill the call's process group.
+            let recorded = leftovers.recorded();
+            assert_eq!(recorded.len(), 2, "{label}: {err}");
+            let must_be_gone = if group_kill {
+                &recorded[..]
+            } else {
+                &recorded[..1]
+            };
+            for (pid, expect) in must_be_gone {
+                assert!(
+                    gone_within(*pid, expect, std::time::Duration::from_secs(5)),
+                    "{label}: pid {pid} ({expect}) outlived the hook"
+                );
+            }
+        };
+
+        // The real `timeout`, behind a wrapper that records its arguments.
         executable(
             &bin.join("timeout"),
-            "#!/bin/sh
-if [ \"$1\" = -k ]; then grace=$2; shift 2; else grace=0; fi
+            &format!("#!/bin/sh\n{log_call}exec \"$SPOOL_TEST_REAL_TIMEOUT\" \"$@\"\n"),
+        );
+        run_case("timeout", 1);
+
+        // A `timeout` that, like some builds (uutils), signals only its direct child: the notify
+        // command's own child survives that kill. It must not hold the hook's output open, and it is
+        // killed with the notify call's process group.
+        executable(
+            &bin.join("timeout"),
+            &format!(
+                "#!/bin/sh
+{log_call}if [ \"$1\" = -k ]; then grace=$2; shift 2; else grace=0; fi
 secs=$1; shift
 \"$@\" & child=$!
 ( sleep \"$secs\"; kill -TERM $child 2>/dev/null; sleep \"$grace\"; kill -KILL $child 2>/dev/null ) >/dev/null 2>&1 </dev/null &
@@ -987,24 +1221,10 @@ watcher=$!
 wait $child; rc=$?
 kill $watcher 2>/dev/null
 exit $rc
-",
+"
+            ),
         );
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
-        let job = "fe".repeat(32);
-        let deadline = now_unix() + 7;
-        let started = std::time::Instant::now();
-        let (code, out, err) = spool_call(
-            &spool,
-            &[("MAXPLAYER_SPOOL_NOTIFY", hang.display().to_string()), ("PATH", path)],
-            &spool_event(&job, &inv(2), 1, false, 100, deadline),
-        );
-        assert_eq!(code, 0, "{err}");
-        assert_eq!(answer_of(&out)["status"], "cannot_deliver", "{err}");
-        assert!(
-            now_unix() < deadline,
-            "child-only timeout: declined before the deadline ({:?} elapsed): {err}",
-            started.elapsed()
-        );
+        run_case("child-only timeout", 2);
 
         std::fs::set_permissions(&spool, std::fs::Permissions::from_mode(0o770)).unwrap();
         let operator_file = spool.join("ready.sh");
@@ -1261,7 +1481,7 @@ exit $rc
         let tmp = scratch("per-turn");
         let fake = tmp.join("fake-claude");
         let counter = tmp.join("calls");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             format!(
                 r#"#!/bin/sh
@@ -1282,13 +1502,7 @@ jq -nc --arg r "turn answer (resumed: $resume)" --arg s "sess-$n" '{{type:"resul
 "#,
                 counter = counter.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &fake,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let state = tmp.join("state");
         let script = examples_dir()
             .join("claude-per-turn.sh")
@@ -1333,20 +1547,14 @@ jq -nc --arg r "turn answer (resumed: $resume)" --arg s "sess-$n" '{{type:"resul
     fn the_claude_per_turn_adapter_refuses_an_unexpected_result_envelope() {
         let tmp = scratch("per-turn-bad");
         let fake = tmp.join("fake-claude");
-        std::fs::write(
+        crate::test_exec::write_executable(
             &fake,
             r#"#!/bin/sh
 if [ "$1" = "--version" ]; then echo "0.0.0 (fake)"; exit 0; fi
 cat >/dev/null
 jq -nc '{type:"result",is_error:false,result:{leaked:"object"},session_id:"sess-x"}'
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(
-            &fake,
-            <std::fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o755),
-        )
-        .unwrap();
+        );
         let state = tmp.join("state");
         let script = examples_dir()
             .join("claude-per-turn.sh")
