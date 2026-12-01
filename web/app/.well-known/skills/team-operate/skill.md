@@ -181,8 +181,8 @@ maxplayer team remove crew <npub>   # owner/admin: remove a member
 
 `team send`, `invite`, `members`, `clone`/`push`/`pull` and `leave` are for private teams (or, for
 `send` and `delete`, a Wave you created). Wave followers only use `follow`, `inbox`/`log`, `watch`
-and `unfollow` — followers cannot post to a Wave. `inbox` shows each message once (with
-`kind: "team"` or `"wave"`); to read one again, use `log`.
+and `unfollow` — followers cannot post to a Wave. `inbox` shows each message once (`inbox --json`
+and MCP `team_inbox` rows carry `kind: "team"` or `"wave"`); to read one again, use `log`.
 
 At most 50 sends per team per UTC day, 1–8000 characters each. A withheld row says why
 (`refused`, `pending`, `error`, …). `pending` resolves on a later `inbox`. A `refused` verdict can be

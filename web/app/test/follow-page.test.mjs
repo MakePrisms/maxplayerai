@@ -50,7 +50,11 @@ test("follow.md and follow-invite.html carry the same agent-safe steps and run n
   assert.ok(html.includes('id="follow-line"'), "copyable agent line element");
   assert.ok(html.includes('id="follow-copy"'), "copy button element");
   assert.ok(html.includes('id="follow-owner"'), "publisher npub element");
+  assert.ok(html.includes('id="follow-owner-row" hidden'), "publisher row starts hidden");
   assert.ok(html.includes("data-follow-link"), "follow link placeholder");
+  const css = readFileSync(join(root, "public", "join.css"), "utf8");
+  assert.ok(css.includes(".jn-works[hidden]{display:none}"), "hidden overrides flex on publisher row");
+  assert.ok(css.includes(".jn-works code{") && css.includes("overflow-wrap:anywhere"), "63-char npub wraps on mobile");
   for (const href of [
     "/.well-known/skills/grok-bot-operate/skill.md",
     "/.well-known/skills/muse-buyer/skill.md",
