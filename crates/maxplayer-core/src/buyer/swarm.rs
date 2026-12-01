@@ -50,10 +50,9 @@ pub(crate) const HEARTBEAT_FRESH_SECS: u64 = 1_800;
 /// A late delivery of a failed task is still collected within the buyer's pay window.
 const PAY_WINDOW_SECS: u64 = 7 * 86_400;
 /// How long after a task failed with its funds released the engine still looks for the seller's
-/// reason text it did not have yet (a private job's text is a relay read that can lag the release).
+/// reason text it did not have yet (a private job's text is a relay read that can lag the release;
+/// the daemon's late-reason worker fills it in, `super::seller_failure::read_late_reasons`).
 pub(crate) const REASON_WAIT_SECS: u64 = 600;
-/// The daemon reads a job's missing failure text from the relay at most this often.
-const REASON_READ_EVERY_SECS: u64 = 30;
 const ANSWER_MAX_CHARS: usize = 50_000;
 const RESULTS_PAGE: usize = 10;
 
@@ -546,8 +545,9 @@ impl Engine {
     }
 
     /// A refused turn (or released job) whose outcome was written before the seller's reason text
-    /// could be read (`turn 2: refused — delivery_failed`): once the view names more, the outcome
-    /// says it. Only an outcome the newer reason extends is replaced, so nothing else is lost.
+    /// could be read (`turn 2: refused — delivery_failed`): once the store names more (the daemon's
+    /// late-reason worker or a `get_job` filled it in), the outcome says it. Only an outcome the
+    /// newer reason extends is replaced, so nothing else is lost. Store reads only: no relay.
     async fn refresh_reason<I: SwarmIo + ?Sized>(
         &self,
         io: &I,
@@ -1464,8 +1464,6 @@ pub(super) struct DaemonIo {
     context: Arc<BuyerContext>,
     buyer: String,
     relay: Mutex<Option<SwarmRelay>>,
-    /// When each job's missing failure text was last read from the relay ([`Self::late_reason`]).
-    reason_reads: std::sync::Mutex<std::collections::HashMap<String, u64>>,
 }
 
 impl DaemonIo {
@@ -1474,38 +1472,6 @@ impl DaemonIo {
             context,
             buyer,
             relay: Mutex::new(None),
-            reason_reads: std::sync::Mutex::new(std::collections::HashMap::new()),
-        }
-    }
-
-    /// The seller's text for the failure kept under `key` (turn 1: the job id, else the follow-up
-    /// id) when the read at release time missed it: read again from `job_id`'s view, at most every
-    /// [`REASON_READ_EVERY_SECS`] per job, and logged once it is found.
-    async fn late_reason(&self, what: &str, job_id: &str, key: &str, followup_id: Option<&str>) {
-        let c = &self.context;
-        if !matches!(c.store.seller_failure(key), Ok(Some(f)) if f.reason.is_none()) {
-            return;
-        }
-        let now = self.now();
-        {
-            let mut reads = self.reason_reads.lock().unwrap_or_else(|e| e.into_inner());
-            if reads
-                .get(job_id)
-                .is_some_and(|at| now < at.saturating_add(REASON_READ_EVERY_SECS))
-            {
-                return;
-            }
-            reads.insert(job_id.to_owned(), now);
-        }
-        if super::seller_failure::backfill_from_relay(c, job_id).await == 0 {
-            return;
-        }
-        self.reason_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(job_id);
-        if let Some(why) = super::seller_failure::stored(c, key, followup_id) {
-            crate::opline!("buyer: {what}: the seller's reason, read late: {why}");
         }
     }
 
@@ -1687,8 +1653,6 @@ impl SwarmIo for DaemonIo {
             });
         }
         if reservation == Some(ReservationState::Released) {
-            self.late_reason(&format!("job {job_id} released"), job_id, job_id, None)
-                .await;
             // The seller's own reason when it reported the failure (`seller_failures`).
             let reason = match super::seller_failure::stored(c, job_id, None) {
                 Some(why) => format!("released: the seller reported a failure — {why}"),
@@ -1752,11 +1716,6 @@ impl SwarmIo for DaemonIo {
             .turn(followup_id)
             .map_err(es)?
             .ok_or("unknown follow-up")?;
-        if row.state == "refused" {
-            let what = format!("session {job_id} turn {} refused", row.turn);
-            self.late_reason(&what, job_id, followup_id, Some(followup_id))
-                .await;
-        }
         let progress = match row.state.as_str() {
             "collected" => {
                 let bind = job_lifecycle::load_accepted_bind(&c.home, followup_id).map_err(es)?;

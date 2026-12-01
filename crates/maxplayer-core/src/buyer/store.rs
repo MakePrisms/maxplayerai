@@ -603,20 +603,37 @@ impl BuyerStore {
     }
 
     /// Fill in the text of the failure kept for `key` of `job_id`, only while it is still the one
-    /// read from `feedback_id` and has none.
+    /// read from `feedback_id` and has none. `true` when this call filled it.
     pub fn fill_seller_failure_reason(
         &self,
         job_id: &str,
         key: &str,
         feedback_id: &str,
         reason: &str,
-    ) -> Result<(), StoreError> {
-        self.lock()?.execute(
+    ) -> Result<bool, StoreError> {
+        let changed = self.lock()?.execute(
             "UPDATE seller_failures SET reason = ?3
              WHERE key = ?1 AND feedback_id = ?2 AND reason IS NULL AND job_id = ?4",
             params![key, feedback_id, reason, job_id],
         )?;
-        Ok(())
+        Ok(changed == 1)
+    }
+
+    /// The jobs with a failure kept since `since_unix` whose text is not read yet, oldest failure
+    /// first, at most `limit`.
+    pub fn jobs_with_failures_missing_text(
+        &self,
+        since_unix: i64,
+        limit: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT job_id FROM seller_failures
+             WHERE reason IS NULL AND created_at_unix >= ?1
+             GROUP BY job_id ORDER BY MIN(created_at_unix), job_id LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![since_unix, limit as i64], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// [`Self::release`] of turn 1 together with the seller's failure that caused it, in one
@@ -2076,6 +2093,33 @@ mod tests {
         store.record_seller_failure("f", "j", &second, 3).unwrap();
         assert_eq!(store.seller_failure("f").unwrap(), Some(second));
         assert_eq!(store.seller_failure("g").unwrap(), None);
+
+        // PR #1485 r1 M1: a fill says whether it filled; the late-reason query lists each job with
+        // a failure still missing text, oldest first, inside its window only.
+        assert!(store.fill_seller_failure_reason("j", "f", "e2", "late text").unwrap());
+        assert!(
+            !store.fill_seller_failure_reason("j", "f", "e2", "again").unwrap(),
+            "already filled"
+        );
+        assert!(
+            !store.fill_seller_failure_reason("j", "g", "e9", "no such row").unwrap(),
+            "nothing kept for g"
+        );
+        store.record_seller_failure("k2", "j2", &failure("x", None, "e3"), 20).unwrap();
+        store.record_seller_failure("k1", "j1", &failure("x", None, "e4"), 10).unwrap();
+        store.record_seller_failure("k1b", "j1", &failure("x", None, "e5"), 30).unwrap();
+        assert_eq!(
+            store.jobs_with_failures_missing_text(0, 10).unwrap(),
+            vec!["j1".to_string(), "j2".to_string()],
+            "one row per job, oldest failure first; j's is filled"
+        );
+        assert_eq!(store.jobs_with_failures_missing_text(0, 1).unwrap(), vec!["j1".to_string()]);
+        assert_eq!(
+            store.jobs_with_failures_missing_text(15, 10).unwrap(),
+            vec!["j2".to_string(), "j1".to_string()],
+            "the window keeps j1's newer failure only"
+        );
+        assert!(store.jobs_with_failures_missing_text(31, 10).unwrap().is_empty());
     }
 
     /// Session jobs §8.1 (buyer store v9): the session cap is fixed once, a live turn number is

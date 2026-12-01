@@ -389,6 +389,7 @@ pub async fn run_with_ready(
     // freed within the hour rather than at the next restart.
     spawn_reconcile_loop(context.clone());
     spawn_private_content_worker(context.clone());
+    spawn_late_reason_worker(context.clone());
     // `[swarm] enabled` only (default off): with it off no engine task exists.
     swarm::spawn(context.clone());
     let listener = bind_socket(&socket_path)?;
@@ -408,6 +409,27 @@ fn spawn_name_backfill(context: &Arc<BuyerContext>) {
         }) = crate::profile::backfill_name_from_link_async(&mut home).await
         {
             crate::opline!("buyer: public name set from the account label: {name}");
+        }
+    });
+}
+
+/// A refused or failed job's reason text that the release could not read yet (a private job's
+/// content lags it): read it again in the background, so the log, `get_job` and a swarm task's
+/// outcome name it without anyone calling `get_job` (`seller_failure::read_late_reasons`).
+fn spawn_late_reason_worker(context: Arc<BuyerContext>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reads = seller_failure::LateReads::default();
+        loop {
+            ticker.tick().await;
+            for (job_id, key) in
+                seller_failure::read_late_reasons(&context, &mut reads, now_unix()).await
+            {
+                if let Some(line) = seller_failure::late_line(&context, &job_id, &key) {
+                    crate::opline!("{line}");
+                }
+            }
         }
     });
 }
@@ -927,7 +949,11 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // here, never content. An accept-bind already present also counts as delivered.
             let delivered = awarded_delivery_pending || view.accepted.is_some();
             // A failure kept without its text (the private read missed it): this view has it.
-            seller_failure::backfill(context, &view);
+            for key in seller_failure::backfill(context, &view) {
+                if let Some(line) = seller_failure::late_line(context, &view.job_id, &key) {
+                    crate::opline!("{line}");
+                }
+            }
             // Release overdue session turns BEFORE `settlement` is built, so it and `session` below
             // read the same turn state, and before `protect_job_view` may withhold a result.
             session_reply::sweep_overdue_turns(context, &view, read_from as i64).await;

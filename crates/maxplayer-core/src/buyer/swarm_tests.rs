@@ -52,6 +52,14 @@ impl Stub {
     fn id(&self) -> String {
         format!("{:064x}", self.next.fetch_add(1, Ordering::SeqCst) + 1)
     }
+    /// `job_id` ended with nothing to pay, as `DaemonIo::task` words it from the stored failure.
+    fn fail_job_saying(&self, job_id: &str, reason: &str) {
+        self.jobs.lock().unwrap().get_mut(job_id).unwrap().progress = Progress::Failed {
+            reason: reason.into(),
+            released: true,
+            session_open: false,
+        };
+    }
     fn deliver(&self, job_id: &str) {
         self.jobs.lock().unwrap().get_mut(job_id).unwrap().progress = Progress::Settled {
             answer: Some(format!("answer {job_id}")),
@@ -1735,6 +1743,46 @@ async fn a_refused_turns_outcome_takes_the_sellers_reason_when_it_arrives_late()
     assert_eq!(
         task(&e, b).outcome.as_deref(),
         Some("turn 2: refused — delivery_failed: answer over the inline cap")
+    );
+}
+
+/// PR #1485 r1 L1: a released turn-1 job (here a noted new job) takes the late reason the same way,
+/// and keeps its new-job note. Red-on-revert: drop the `io.task` arm of `refresh_reason`.
+#[tokio::test]
+async fn a_released_noted_new_job_takes_the_late_reason_and_keeps_its_note() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, _job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub
+        .refuse_turn(task(&e, b).followup_id.as_deref().unwrap(), false);
+    let c = fx.queue(&e, "math-1", "c", false);
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    e.tick(&fx.stub).await.unwrap();
+    let tc = task(&e, c);
+    let note = tc.new_job_note.clone().expect("a noted new job");
+    let job_c = tc.job_id.clone().unwrap();
+    let bare = "released: the seller reported a failure — delivery_failed";
+    fx.stub.fail_job_saying(&job_c, bare);
+    fx.at(T0 + 300);
+    e.tick(&fx.stub).await.unwrap();
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.outcome.clone()),
+        ("failed", Some(noted(bare, Some(&note))))
+    );
+    let full = format!("{bare}: answer over the inline cap");
+    fx.stub.fail_job_saying(&job_c, &full);
+    fx.at(T0 + 330);
+    e.tick(&fx.stub).await.unwrap();
+    let tc = task(&e, c);
+    assert_eq!(tc.outcome, Some(noted(&full, Some(&note))));
+    assert_eq!(
+        (tc.state.as_str(), tc.new_job_note.as_deref()),
+        ("failed", Some(note.as_str()))
     );
 }
 

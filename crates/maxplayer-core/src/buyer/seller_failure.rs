@@ -106,12 +106,12 @@ pub(super) async fn read(
 /// Fill in the text of `view`'s job's kept failures that have none (a private job whose relay read
 /// missed it), from the decrypted text `view` already carries for that feedback, cleaned again here
 /// so the store never depends on how a view was built. Store errors only cost the display.
-/// Returns how many it filled.
-pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) -> usize {
+/// Returns the keys this call filled (another failure of the same job may still have no text).
+pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) -> Vec<String> {
     let Ok(missing) = context.store.seller_failures_without_reason(&view.job_id) else {
-        return 0;
+        return Vec::new();
     };
-    let mut filled = 0;
+    let mut filled = Vec::new();
     for (key, feedback_id) in missing {
         let text = view
             .claims
@@ -123,37 +123,113 @@ pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) ->
             && context
                 .store
                 .fill_seller_failure_reason(&view.job_id, &key, &feedback_id, &text)
-                .is_ok()
+                .unwrap_or(false)
         {
-            filled += 1;
+            filled.push(key);
         }
     }
     filled
 }
 
-/// [`backfill`] from a fresh view of `job_id` (one bounded relay read), only while one of its kept
-/// failures has no text: a private job's text is often not readable yet when the release reads it,
-/// and without a `get_job` nothing else reads it again. Returns how many it filled.
-pub(super) async fn backfill_from_relay(context: &BuyerContext, job_id: &str) -> usize {
-    match context.store.seller_failures_without_reason(job_id) {
-        Ok(missing) if !missing.is_empty() => {}
-        _ => return 0,
+/// How long after a failure was kept without its text the daemon still reads it from the relay.
+pub(super) const LATE_REASON_WINDOW_SECS: i64 = 600;
+/// Relay reads per pass of the late-reason worker (each bounded by `RELAY_TIMEOUT`).
+pub(super) const LATE_REASON_JOBS_PER_PASS: usize = 4;
+/// Reads per job: 30, 60, 120 and 240 s apart, so a failure that never has text (a seller that sent
+/// none) costs five reads, all inside [`LATE_REASON_WINDOW_SECS`].
+pub(super) const LATE_REASON_MAX_TRIES: u32 = 5;
+/// Jobs the late-reason query considers per pass (the window keeps it small; this only caps it).
+const LATE_REASON_CANDIDATES: usize = 256;
+
+/// The late-reason worker's own memory: per job, `(reads so far, next read at)`. Pruned every pass
+/// to the jobs that still have a failure without text inside the window.
+#[derive(Default)]
+pub(super) struct LateReads {
+    due: std::collections::HashMap<String, (u32, i64)>,
+}
+
+#[cfg(test)]
+impl LateReads {
+    /// Reads made so far for `job_id` (0 once it left the window and was pruned).
+    pub(super) fn tries(&self, job_id: &str) -> u32 {
+        self.due.get(job_id).map_or(0, |d| d.0)
     }
-    let Ok(keys) = buyer_keys(&context.home) else {
-        return 0;
+    pub(super) fn len(&self) -> usize {
+        self.due.len()
+    }
+}
+
+/// One pass of the daemon's late-reason worker: a private job's failure text is a relay read that
+/// often lags the release, which kept only the code (`delivery_failed`). Read each job's view again,
+/// at most [`LATE_REASON_JOBS_PER_PASS`] jobs a pass with a per-job backoff, and fill in what it now
+/// names. Returns `(job_id, key)` of each failure this pass filled.
+pub(super) async fn read_late_reasons(
+    context: &BuyerContext,
+    reads: &mut LateReads,
+    now: i64,
+) -> Vec<(String, String)> {
+    let Ok(jobs) = context
+        .store
+        .jobs_with_failures_missing_text(now - LATE_REASON_WINDOW_SECS, LATE_REASON_CANDIDATES)
+    else {
+        return Vec::new();
     };
-    match job_lifecycle::fetch_job_view_async(
-        &context.home,
-        &keys,
-        job_id,
-        RELAY_TIMEOUT,
-        now_unix() as u64,
-    )
-    .await
-    {
-        Ok(view) => backfill(context, &view),
-        Err(_) => 0,
+    reads.due.retain(|job, _| jobs.contains(job));
+    let mut filled = Vec::new();
+    let mut read = 0;
+    for job_id in jobs {
+        if read == LATE_REASON_JOBS_PER_PASS {
+            break;
+        }
+        let (tries, next_at) = reads.due.get(&job_id).copied().unwrap_or((0, 0));
+        if tries >= LATE_REASON_MAX_TRIES || now < next_at {
+            continue;
+        }
+        read += 1;
+        reads
+            .due
+            .insert(job_id.clone(), (tries + 1, now + (30_i64 << tries)));
+        let Ok(keys) = buyer_keys(&context.home) else {
+            return filled;
+        };
+        let Ok(view) = job_lifecycle::fetch_job_view_async(
+            &context.home,
+            &keys,
+            &job_id,
+            RELAY_TIMEOUT,
+            now.max(0) as u64,
+        )
+        .await
+        else {
+            continue;
+        };
+        for key in backfill(context, &view) {
+            filled.push((job_id.clone(), key));
+        }
     }
+    filled
+}
+
+/// The log line for a failure whose text was filled in after its release: which job or session
+/// turn, and the seller's reason. `None` when nothing is stored for `key`.
+pub(super) fn late_line(context: &BuyerContext, job_id: &str, key: &str) -> Option<String> {
+    let followup = (key != job_id).then_some(key);
+    let why = stored(context, key, followup)?;
+    let what = match followup {
+        None => format!("job {job_id}"),
+        Some(fid) => match context
+            .store
+            .session_turns(job_id)
+            .ok()
+            .and_then(|turns| turns.into_iter().find(|t| t.followup_id == fid))
+        {
+            Some(t) => format!("session {job_id} turn {}", t.turn),
+            None => format!("session {job_id} follow-up {fid}"),
+        },
+    };
+    Some(format!(
+        "buyer: {what} failed; the seller's reason, read late: {why}"
+    ))
 }
 
 /// The failure as far as `event` says it without the relay: its code, and a public job's text (a
