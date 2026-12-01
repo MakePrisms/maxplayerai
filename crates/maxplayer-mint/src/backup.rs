@@ -136,7 +136,7 @@ impl Snapshotter {
         written?;
         self.saved = Some(version);
         if let Err(error) = rotate(&self.dir, self.keep) {
-            eprintln!("maxplayer-mint: backup rotation in {}: {error:#}", self.dir.display());
+            maxplayer_core::opline!("maxplayer-mint: backup rotation in {}: {error:#}", self.dir.display());
         }
         Ok(path)
     }
@@ -240,7 +240,7 @@ async fn attempt(worker: &Arc<Mutex<Worker>>) -> bool {
     tokio::task::spawn_blocking(move || worker.lock().unwrap_or_else(|p| p.into_inner()).attempt())
         .await
         .unwrap_or_else(|error| {
-            eprintln!("maxplayer-mint: BACKUP FAILED: snapshot task panicked: {error}");
+            maxplayer_core::opline!("maxplayer-mint: BACKUP FAILED: snapshot task panicked: {error}");
             true
         })
 }
@@ -298,7 +298,7 @@ impl Worker {
         if changed {
             match snap.snapshot() {
                 Ok(path) => {
-                    eprintln!("maxplayer-mint: backup saved {}", path.display());
+                    maxplayer_core::opline!("maxplayer-mint: backup saved {}", path.display());
                     let mut status = self.status.lock().unwrap_or_else(|p| p.into_inner());
                     status.snapshots += 1;
                     status.last = Some(path);
@@ -333,7 +333,7 @@ impl Worker {
             .last
             .as_ref()
             .map_or_else(|| "none yet".to_owned(), |p| p.display().to_string());
-        eprintln!(
+        maxplayer_core::opline!(
             "maxplayer-mint: BACKUP FAILED into {}: {error:#}. Still serving; retrying in {}s. Newest good backup: {newest}",
             self.dir.display(),
             self.min_interval.as_secs()
@@ -486,7 +486,7 @@ pub fn check_live(mint_dir: &Path, db: &Path, dir: &Path) -> Result<()> {
     let all = match snapshots(dir) {
         Ok(all) => all,
         Err(error) => {
-            eprintln!(
+            maxplayer_core::opline!(
                 "maxplayer-mint: WARNING: cannot read backups in {}: {error:#}; not checking mint.sqlite against them",
                 dir.display()
             );
@@ -526,7 +526,7 @@ pub fn check_live(mint_dir: &Path, db: &Path, dir: &Path) -> Result<()> {
     // Against the newest snapshot that reads: a damaged newest one must not blind the check.
     for snapshot in all.iter().rev() {
         if let Err(error) = open_read_only(snapshot).and_then(|conn| scan(&conn)) {
-            eprintln!(
+            maxplayer_core::opline!(
                 "maxplayer-mint: WARNING: backup {} is unreadable ({error:#}); checking mint.sqlite against an older one",
                 snapshot.display()
             );
@@ -536,7 +536,7 @@ pub fn check_live(mint_dir: &Path, db: &Path, dir: &Path) -> Result<()> {
         let missing = match differences(db, snapshot) {
             Ok(d) => d.missing,
             Err(error) => {
-                eprintln!(
+                maxplayer_core::opline!(
                     "maxplayer-mint: WARNING: backup {} cannot be compared ({error:#}); checking mint.sqlite against an older one",
                     snapshot.display()
                 );
@@ -552,7 +552,7 @@ pub fn check_live(mint_dir: &Path, db: &Path, dir: &Path) -> Result<()> {
         }
         return Ok(());
     }
-    eprintln!(
+    maxplayer_core::opline!(
         "maxplayer-mint: WARNING: no backup in {} is readable; not checking mint.sqlite against them",
         dir.display()
     );
@@ -712,12 +712,12 @@ pub fn restore(home: &MintHome, from: &Path) -> Result<Restored> {
                 d.missing,
                 d.extra
             ),
-            Ok(d) => eprintln!(
+            Ok(d) => maxplayer_core::opline!(
                 "maxplayer-mint: {} lacks {} spent proofs or signatures; replacing it",
                 db.display(),
                 d.missing
             ),
-            Err(error) => eprintln!(
+            Err(error) => maxplayer_core::opline!(
                 "maxplayer-mint: {} is unreadable ({error:#}); replacing it",
                 db.display()
             ),

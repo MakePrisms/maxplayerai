@@ -263,9 +263,12 @@ fn verbless_buyer_still_serves_with_one_deprecation_line_and_serve_prints_none()
             "{args:?}"
         );
         let warnings = lines.iter().filter(|l| l.contains("deprecated")).count();
+        let first = maxplayer_core::oplog::split_stamp(&lines[0])
+            .map(|(_, line)| line)
+            .unwrap_or_else(|| panic!("{args:?}: the start line is not stamped: {lines:?}"));
         assert!(
-            lines[0].starts_with(&format!("maxplayer {} (", env!("CARGO_PKG_VERSION")))
-                && lines[0].ends_with(&format!(") — buyer starting, home {}", home.display())),
+            first.starts_with(&format!("maxplayer {} (", env!("CARGO_PKG_VERSION")))
+                && first.ends_with(&format!(") — buyer starting, home {}", home.display())),
             "{args:?}: the version start line comes first: {lines:?}"
         );
         if deprecated {

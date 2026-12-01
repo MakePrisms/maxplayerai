@@ -55,6 +55,9 @@ fn assert_first_line(mut command: Command, role: &str, place: &str) {
         "start must fail here:\n{stderr}"
     );
     let first = stderr.lines().next().unwrap_or_default();
+    let first = maxplayer_core::oplog::split_stamp(first)
+        .map(|(_, line)| line)
+        .unwrap_or_else(|| panic!("first stderr line is not stamped:\n{stderr}"));
     let prefix = format!("maxplayer {} (", maxplayer_core::version());
     let suffix = format!(") — {role} starting, {place}");
     assert!(

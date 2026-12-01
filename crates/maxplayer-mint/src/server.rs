@@ -88,7 +88,7 @@ impl Server {
             let notification = match self.notifications.recv().await {
                 Ok(notification) => notification,
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    eprintln!("maxplayer-mint: fell behind, {skipped} relay messages skipped");
+                    maxplayer_core::opline!("maxplayer-mint: fell behind, {skipped} relay messages skipped");
                     continue;
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),
@@ -157,7 +157,7 @@ impl Server {
         let digest = match replay::digest(&request) {
             Ok(digest) => digest,
             Err(error) => {
-                eprintln!("maxplayer-mint: {error}");
+                maxplayer_core::opline!("maxplayer-mint: {error}");
                 return failure(code::INTERNAL, "cannot digest request");
             }
         };
@@ -165,13 +165,13 @@ impl Server {
         let record = match replay::read(&self.mint, &key).await {
             Ok(record) => record,
             Err(error) => {
-                eprintln!("maxplayer-mint: {error}");
+                maxplayer_core::opline!("maxplayer-mint: {error}");
                 return failure(code::INTERNAL, "request log unavailable");
             }
         };
         match record {
             Some(record) if !record.matches(&event_id, &digest) => {
-                eprintln!(
+                maxplayer_core::opline!(
                     "maxplayer-mint: ALARM: request id {:?} from {} reused with different content; not executed",
                     request.id, event.pubkey
                 );
@@ -195,7 +195,7 @@ impl Server {
                     digest: digest.clone(),
                 };
                 if let Err(error) = replay::write(&self.mint, &key, &executing).await {
-                    eprintln!("maxplayer-mint: {error}");
+                    maxplayer_core::opline!("maxplayer-mint: {error}");
                     return failure(code::INTERNAL, "request log unavailable");
                 }
                 let outcome = dispatch::execute(&self.mint, &request.op, request.body).await;
@@ -219,7 +219,7 @@ impl Server {
         };
         match replay::signed_outputs(&self.mint, swap.outputs()).await {
             Err(error) => {
-                eprintln!("maxplayer-mint: {error}");
+                maxplayer_core::opline!("maxplayer-mint: {error}");
                 failure(code::INTERNAL, "cannot reconcile request")
             }
             Ok(Signed::All(signatures)) => {
@@ -229,7 +229,7 @@ impl Server {
                 }
             }
             Ok(Signed::Partial) => {
-                eprintln!(
+                maxplayer_core::opline!(
                     "maxplayer-mint: ALARM: swap {:?} is partially signed; not answered",
                     request.id
                 );
@@ -252,7 +252,7 @@ impl Server {
                         ..
                     })
                 ) {
-                    eprintln!(
+                    maxplayer_core::opline!(
                         "maxplayer-mint: swap {:?}: inputs are pending (11002), left executing. \
                          Either another swap holding them is still in flight (it settles by itself), \
                          or an interrupted swap was not compensated at startup: only then does the \
@@ -281,7 +281,7 @@ impl Server {
             };
             if let Err(error) = replay::write(&self.mint, key, &record).await {
                 // The reply is still right; a duplicate is reconciled from the executing record.
-                eprintln!("maxplayer-mint: {error}");
+                maxplayer_core::opline!("maxplayer-mint: {error}");
             }
         }
         outcome
@@ -307,7 +307,7 @@ impl Server {
             return;
         };
         if let Err(error) = self.client.send_event(&event).await {
-            eprintln!(
+            maxplayer_core::opline!(
                 "maxplayer-mint: reply {} not published: {}",
                 to.id,
                 maxplayer_core::relay_refusal::with_hint_for(

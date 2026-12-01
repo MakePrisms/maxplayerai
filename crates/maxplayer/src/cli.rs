@@ -122,7 +122,7 @@ pub(crate) fn daemon_preamble(
     place: &str,
     deprecated: Option<DeprecatedStart>,
 ) {
-    let _ = writeln!(err, "{}", crate::build_stamp::start_line(role, place));
+    let _ = writeln!(err, "{}", maxplayer_core::oplog::stamped(&crate::build_stamp::start_line(role, place)));
     if let Some(alias) = deprecated {
         let _ = writeln!(err, "{}", alias.line());
     }

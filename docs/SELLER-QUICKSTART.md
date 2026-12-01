@@ -1643,7 +1643,7 @@ seller node starting pubkey=… agent=claude rate_sats=100 claim_open_pool=false
 It must **not** print the secret key. Leave it running: on a matching offer the daemon claims,
 executes, delivers, then redeems on payment (fee-aware).
 
-**Reading the log.** Every operator-facing line is prefixed with a `HH:MM:SSZ` UTC stamp, so you
+**Reading the log.** Every operator-facing line is prefixed with a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp, so you
 can tell at a glance whether anything has happened since you last looked, and line the log up
 against relay events. Every ~5 minutes the daemon states its own condition:
 

@@ -1802,7 +1802,8 @@ mod tests {
                 .count();
             // The version start line is FIRST either way (#1354); the deprecation comes second.
             let start = crate::build_stamp::start_line("seller", &format!("home {}", home.display()));
-            assert_eq!(err.lines().next(), Some(start.as_str()), "{tokens:?}: {err}");
+            let first = err.lines().next().and_then(maxplayer_core::oplog::split_stamp);
+            assert_eq!(first.map(|(_, line)| line), Some(start.as_str()), "{tokens:?}: {err}");
             if deprecated {
                 assert_eq!(warnings, 1, "exactly one deprecation line: {err}");
                 assert_eq!(

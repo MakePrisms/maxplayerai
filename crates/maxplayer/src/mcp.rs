@@ -161,7 +161,7 @@ fn serve(handover: Vec<u8>, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         Ok(root) => format!("home {}", root.display()),
         Err(_) => "home unresolved".to_owned(),
     };
-    let _ = writeln!(err, "{}", crate::build_stamp::start_line("mcp", &place));
+    let _ = writeln!(err, "{}", maxplayer_core::oplog::stamped(&crate::build_stamp::start_line("mcp", &place)));
     crate::cli::local_proxy_warning(err);
     let state = match bootstrap_state() {
         Ok(state) => state,

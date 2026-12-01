@@ -94,7 +94,7 @@ use tokio::sync::Semaphore;
 
 /// Emit a `proxy: …` diagnostic line to stderr, but only under `MAXPLAYER_VERBOSE`. These per-request
 /// lines are how a stalled leg gets diagnosed; unconditional they flood the operator console on every
-/// job, so they are gated exactly like [`crate::oplog::opline_verbose`] — but WITHOUT its `HH:MM:SSZ`
+/// job, so they are gated exactly like [`crate::oplog::opline_verbose`] — but WITHOUT its date-time
 /// prefix, because each line already carries its own `ts=<ms>` field.
 macro_rules! plog {
     ($($arg:tt)*) => {
