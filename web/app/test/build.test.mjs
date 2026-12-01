@@ -134,6 +134,18 @@ test("every asset URL in shipped HTML and CSS carries the deploy stamp", () => {
   }
   assert.ok(!/(href|src)="\.\//.test(joinInvite), "join-invite.html uses absolute paths (it is served at /join/<token>)");
   assert.ok(readFileSync(join(root, "dist", "join.css"), "utf8").includes(`/assets/`) === false, "join.css loads no pictures of its own");
+  // The /follow/<uuid>/<owner> preview + browser pages mirror /join/<token>.
+  const followPreview = readFileSync(join(root, "dist", "follow-preview.html"), "utf8");
+  for (const asset of ["fonts.css", "site.css"]) {
+    assert.ok(followPreview.includes(`"/${asset}?v=${stamp}"`), `${asset} is stamped in follow-preview.html`);
+    assert.ok(!followPreview.includes(`"/${asset}"`), `no unstamped ${asset} reference remains in follow-preview.html`);
+  }
+  const followInvite = readFileSync(join(root, "dist", "follow-invite.html"), "utf8");
+  for (const asset of ["fonts.css", "site.css", "join.css", "follow.js", "fonts/instrument-sans-normal-latin.woff2"]) {
+    assert.ok(followInvite.includes(`"/${asset}?v=${stamp}"`), `${asset} is stamped in follow-invite.html`);
+    assert.ok(!followInvite.includes(`"/${asset}"`), `no unstamped ${asset} reference remains in follow-invite.html`);
+  }
+  assert.ok(!/(href|src)="\.\//.test(followInvite), "follow-invite.html uses absolute paths (it is served at /follow/<uuid>/<owner>)");
   // Font preload URLs must match fonts.css URLs byte-for-byte or the browser
   // fetches every preloaded font twice.
   const fontsCss = readFileSync(join(root, "dist", "fonts.css"), "utf8");
@@ -236,7 +248,7 @@ test("the new pages and their bundles carry no inline style or script", () => {
     assert.ok(!/<style\b/.test(html), `${page}: no <style> element`);
     assert.match(html, /<noscript><link rel="stylesheet" href="\.\/nojs\.css\?v=[0-9a-f]{12}"><\/noscript>/, `${page}: its no-script rules are a stylesheet, not inline`);
   }
-  for (const bundle of ["teams.js", "market.js", "swarm.js", "legal.js", "tokens.js", "join.js"]) {
+  for (const bundle of ["teams.js", "market.js", "swarm.js", "legal.js", "tokens.js", "join.js", "follow.js"]) {
     const js = readFileSync(join(root, "dist", bundle), "utf8");
     assert.ok(!/style=\\?["']/.test(js), `${bundle} writes no style attribute into markup`);
     assert.ok(!js.includes("cssText") && !/setAttribute\(["']style/.test(js), `${bundle} sets no style text`);
@@ -663,4 +675,12 @@ test("join.js only fills in the invite line and copies it", () => {
     assert.ok(!js.includes(call), `join.js has no ${call}`);
   }
   assert.ok(js.includes("join this team for me"), "it builds the line for the agent");
+});
+
+test("follow.js only fills in the follow line and copies it", () => {
+  const js = readFileSync(join(root, "dist", "follow.js"), "utf8");
+  for (const call of ["fetch(", "sendBeacon", "XMLHttpRequest", "WebSocket", "_vercel/insights", "localStorage", "indexedDB"]) {
+    assert.ok(!js.includes(call), `follow.js has no ${call}`);
+  }
+  assert.ok(js.includes("follow this Wave for me"), "it builds the line for the agent");
 });

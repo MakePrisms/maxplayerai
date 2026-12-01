@@ -29,7 +29,10 @@
     { "source": "/swarm/:address", "destination": "/swarm" },
     { "source": "/join/:token", "has": [{ "type": "header", "key": "user-agent", "value": { "re": "Discordbot|Twitterbot|TwitterBot|facebookexternalhit|Facebot|Slackbot|LinkedInBot|^WhatsApp/|TelegramBot|redditbot|Mastodon|Bluesky|Embedly|Iframely|SkypeUriPreview|vkShare|Pinterestbot" } }], "destination": "/join-preview" },
     { "source": "/join/:token", "has": [{ "type": "header", "key": "user-agent", "value": { "re": "^Mozilla/5\\.0 \\(" } }], "missing": [{ "type": "header", "key": "user-agent", "value": { "re": "compatible;|[Bb]ot/|[Bb]ot\\)|ChatGPT|Claude|GPT|Perplexity|OpenAI|Anthropic|HeadlessChrome|Google-|[Ss]pider|[Cc]rawl" } }], "destination": "/join-invite" },
-    { "source": "/join/:token", "destination": "/join.md" }
+    { "source": "/join/:token", "destination": "/join.md" },
+    { "source": "/follow/:channel/:owner", "has": [{ "type": "header", "key": "user-agent", "value": { "re": "Discordbot|Twitterbot|TwitterBot|facebookexternalhit|Facebot|Slackbot|LinkedInBot|^WhatsApp/|TelegramBot|redditbot|Mastodon|Bluesky|Embedly|Iframely|SkypeUriPreview|vkShare|Pinterestbot" } }], "destination": "/follow-preview" },
+    { "source": "/follow/:channel/:owner", "has": [{ "type": "header", "key": "user-agent", "value": { "re": "^Mozilla/5\\.0 \\(" } }], "missing": [{ "type": "header", "key": "user-agent", "value": { "re": "compatible;|[Bb]ot/|[Bb]ot\\)|ChatGPT|Claude|GPT|Perplexity|OpenAI|Anthropic|HeadlessChrome|Google-|[Ss]pider|[Cc]rawl" } }], "destination": "/follow-invite" },
+    { "source": "/follow/:channel/:owner", "destination": "/follow.md" }
   ],
   "headers": [
     {
@@ -130,6 +133,54 @@
     },
     {
       "source": "/join-preview",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/follow/:channel/:owner",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/follow/:channel/:owner",
+      "missing": [{ "type": "header", "key": "user-agent", "value": { "re": "Discordbot|Twitterbot|TwitterBot|facebookexternalhit|Facebot|Slackbot|LinkedInBot|^WhatsApp/|TelegramBot|redditbot|Mastodon|Bluesky|Embedly|Iframely|SkypeUriPreview|vkShare|Pinterestbot" } }, { "type": "header", "key": "user-agent", "value": { "re": "^Mozilla/5\\.0 \\(" } }],
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "text/plain; charset=utf-8"
+        }
+      ]
+    },
+    {
+      "source": "/follow/:channel/:owner",
+      "has": [{ "type": "header", "key": "user-agent", "value": { "re": "^Mozilla/5\\.0 \\(" } }, { "type": "header", "key": "user-agent", "value": { "re": "compatible;|[Bb]ot/|[Bb]ot\\)|ChatGPT|Claude|GPT|Perplexity|OpenAI|Anthropic|HeadlessChrome|Google-|[Ss]pider|[Cc]rawl" } }],
+      "missing": [{ "type": "header", "key": "user-agent", "value": { "re": "Discordbot|Twitterbot|TwitterBot|facebookexternalhit|Facebot|Slackbot|LinkedInBot|^WhatsApp/|TelegramBot|redditbot|Mastodon|Bluesky|Embedly|Iframely|SkypeUriPreview|vkShare|Pinterestbot" } }],
+      "headers": [
+        {
+          "key": "Content-Type",
+          "value": "text/plain; charset=utf-8"
+        }
+      ]
+    },
+    {
+      "source": "/follow-invite",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/follow-preview",
       "headers": [
         {
           "key": "X-Robots-Tag",
