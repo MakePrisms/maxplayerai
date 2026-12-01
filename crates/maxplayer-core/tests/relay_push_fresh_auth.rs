@@ -18,6 +18,7 @@
 //! tests do.
 #![cfg(all(unix, feature = "git-delivery"))]
 
+mod exec_fixture;
 mod git_http_fixture;
 
 use std::path::{Path, PathBuf};
@@ -428,15 +429,10 @@ fn a_ref_the_remote_declines_fails_the_push() {
     git2::Repository::init_bare(&relay_repo).expect("relay bare");
     let hook = relay_repo.join("hooks").join("pre-receive");
     std::fs::create_dir_all(relay_repo.join("hooks")).expect("hooks dir");
-    std::fs::write(
+    exec_fixture::write_executable(
         &hook,
         "#!/bin/sh\necho 'delivery policy declined this ref' >&2\nexit 1\n",
-    )
-    .expect("write hook");
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).expect("hook mode");
-    }
+    );
 
     let relay = GitHttpAuthServer::spawn(&relay_repo, "/git/seller/r.git");
     let url = relay.repo_url();

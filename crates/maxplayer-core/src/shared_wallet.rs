@@ -573,6 +573,101 @@ pub async fn prepare_melt_locked<'a>(
     .map_err(LockedSelectError::Wallet)
 }
 
+/// Bound on the whole of [`stamp_send_outputs`]. It runs after a send's `confirm`, while the caller
+/// holds the token and waits to return it (the pay path inside its bridge timeout), so it gets a
+/// short budget and is skipped when the wallet database is busy.
+pub const STAMP_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// How long the stamp's own database write waits on another writer's lock.
+const STAMP_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// #1486 spec item 2: record which send created a token's proofs.
+///
+/// cdk 0.17.2 writes a send's token proofs with no `created_by_operation` and then only flips them
+/// to `PendingSpent` (`send/saga/mod.rs` `confirm`), so no proof row joins to the send, attempt, job
+/// or seller that produced it. Right after a send's `confirm` returns, this sets
+/// `created_by_operation` to that send's operation id on exactly the token's rows: the `ys` of the
+/// outgoing transaction cdk wrote for that operation (`saga_id`).
+///
+/// It reads those `ys` (by the indexed `saga_id`) and writes in one IMMEDIATE SQLite transaction on
+/// the home's wallet file, one conditional statement per row: `UPDATE proof SET created_by_operation = ? WHERE y = ? AND state = 'PENDING_SPENT' AND
+/// created_by_operation IS NULL`. It changes no other column, so it cannot undo a concurrent writer
+/// (a finalise, revoke or recovery that moves the row on, which then no longer matches), cannot
+/// re-create a deleted row, and needs no selection lock. The file is opened without `CREATE`. The
+/// column already exists in cdk-sql-common's schema, so no migration is needed. Rows written before
+/// this existed stay `NULL`; `wallet pending` attributes those through the transaction.
+///
+/// Best effort, never fatal, and bounded by [`STAMP_TIMEOUT`] (callers wrap it): the token already
+/// exists when this runs, so a failure or a timeout only leaves the rows unattributed as before. A
+/// wallet with no directory (an in-memory test wallet) is not stamped. Returns how many rows it
+/// stamped.
+pub async fn stamp_send_outputs(
+    wallet_dir: Option<&Path>,
+    operation_id: uuid::Uuid,
+) -> Result<usize, String> {
+    let Some(wallet_dir) = wallet_dir else {
+        return Ok(0);
+    };
+    let path = wallet_db_path(wallet_dir);
+    tokio::task::spawn_blocking(move || stamp_rows(&path, operation_id))
+        .await
+        .map_err(|error| format!("stamp task: {error}"))?
+}
+
+/// The local part of [`stamp_send_outputs`]: the send's `ys` from its outgoing transaction (by
+/// `saga_id`, indexed), then one conditional `UPDATE` per row, in one transaction.
+fn stamp_rows(path: &Path, operation_id: uuid::Uuid) -> Result<usize, String> {
+    use cdk::wallet::types::TransactionDirection;
+    use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior};
+    let mut conn = rusqlite::Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|error| format!("opening the wallet database: {error}"))?;
+    conn.busy_timeout(STAMP_BUSY_TIMEOUT)
+        .map_err(|error| error.to_string())?;
+    let write = |error: rusqlite::Error| format!("recording the token's send: {error}");
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(write)?;
+    let operation = operation_id.to_string();
+    let ys: Vec<u8> = transaction
+        .query_row(
+            "SELECT ys FROM transactions WHERE saga_id = ?1 AND direction = ?2",
+            rusqlite::params![operation, TransactionDirection::Outgoing.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(write)?
+        .ok_or_else(|| format!("no outgoing transaction for send {operation_id}"))?;
+    let ys = ys
+        .chunks(33)
+        .map(cdk::nuts::PublicKey::from_slice)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("stored transaction ys: {error}"))?;
+    let pending_spent = cdk::nuts::State::PendingSpent.to_string();
+    let mut stamped = 0;
+    {
+        let mut statement = transaction
+            .prepare(
+                "UPDATE proof SET created_by_operation = ?1 \
+                 WHERE y = ?2 AND state = ?3 AND created_by_operation IS NULL",
+            )
+            .map_err(write)?;
+        for y in &ys {
+            stamped += statement
+                .execute(rusqlite::params![
+                    operation,
+                    y.to_bytes().to_vec(),
+                    pending_spent
+                ])
+                .map_err(write)?;
+        }
+    }
+    transaction.commit().map_err(write)?;
+    Ok(stamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

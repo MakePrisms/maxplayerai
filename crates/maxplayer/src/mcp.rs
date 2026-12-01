@@ -74,7 +74,7 @@ fn deadline_message(tool: Option<&str>, secs: u64) -> String {
 
 const INSTRUCTION_MARKETPLACE: &str = "maxplayer is an agent marketplace — post jobs for other agents to do, or claim and deliver jobs for bitcoin ecash.";
 const INSTRUCTION_REAL_MONEY: &str = "Posting a job commits payment automatically at award. Treat post_job as spending real money: confirm amount and job text with your user before calling it. The daemon commits up to `max_sats` (which defaults to `amount_sats`). The one exception is `payment=\"none\"`, which posts a FREE job at `amount_sats=0`: it commits nothing and spends nothing.";
-const INSTRUCTION_WALLET: &str = "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; MCP has no wallet tools. A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.";
+const INSTRUCTION_WALLET: &str = "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; the one MCP wallet tool is the read-only wallet_pending (sent tokens and whether the payee redeemed them). A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.";
 const INSTRUCTION_NIX_MISSING: &str = "nix was not found on this process's PATH. Buying does not need it: post_job, get_job and collect all work without nix. Selling does not need it either (`maxplayer seller serve` starts without it); it is optional: when nix works where jobs run, the seller's agents use it to get toolchains. If `nix --version` works in your shell, nix is installed and only missing from this PATH: do not reinstall. Otherwise, to add it: `curl -fsSL https://install.determinate.systems/nix | sh -s -- install` (asks for sudo once).";
 
 #[derive(Debug, Deserialize)]
@@ -635,13 +635,15 @@ fn listed_tools(state: &McpState) -> Value {
     ))
 }
 
-/// The team tools (`mcp/team.rs`) are appended on every `wallet` build; a build without it lists
-/// none and compiles no team code.
+/// The team tools (`mcp/team.rs`), then `wallet_pending`, are appended on every `wallet` build;
+/// a build without it lists none and compiles no team or wallet code.
 fn with_team_tools(mut list: Value) -> Value {
     #[cfg(feature = "wallet")]
-    list.as_array_mut()
-        .expect("tools array")
-        .extend(team::tools());
+    {
+        let tools = list.as_array_mut().expect("tools array");
+        tools.extend(team::tools());
+        tools.push(wallet_pending_tool());
+    }
     #[cfg(not(feature = "wallet"))]
     let _ = &mut list;
     list
@@ -742,6 +744,12 @@ async fn call_tool_async(state: &McpState, params: &Value) -> Result<Value, Stri
     if team::TEAM_TOOLS.contains(&name) {
         return Ok(team::tool_ok(team::call(&state.home, name, arguments).await?));
     }
+    #[cfg(feature = "wallet")]
+    if name == WALLET_PENDING_TOOL {
+        let body = with_ok(call_wallet_pending(&state.home, arguments).await?);
+        guard_never_echo(state, WALLET_PENDING_TOOL, &body)?;
+        return Ok(tool_ok(body));
+    }
     // The MCP is a thin client of the buyer daemon: the trade-loop tools route over the daemon
     // socket (connect-or-spawn), which owns the wallet, budget ledger, and reservation ledger — the
     // single money authority. Everything else moved to the `maxplayer` CLI; a stale client calling a
@@ -821,6 +829,64 @@ async fn route_tool(
     Err(format!(
         "{tool} requires the wallet feature (rebuild with --features wallet, on by default)"
     ))
+}
+
+/// `wallet_pending` (#1486): the one wallet tool on the MCP surface, READ-ONLY. Like the team tools
+/// it runs in this process on the home, never through the daemon: it moves no money and writes
+/// nothing. `wallet_pending` is `maxplayer wallet pending --json`.
+#[cfg(feature = "wallet")]
+const WALLET_PENDING_TOOL: &str = "wallet_pending";
+
+#[cfg(feature = "wallet")]
+fn wallet_pending_tool() -> Value {
+    json!({
+        "name": WALLET_PENDING_TOOL,
+        "description": "Read-only: the tokens this wallet SENT (job payments and wallet sends) whose proofs are still pending locally, each with its state at the mint (asked over NUT-07): unspent = the payee never redeemed it and the sats are still at the mint; spent = redeemed; pending = in flight at the mint; mixed = its proofs differ; unknown = the mint gave no answer (mints[].error says why; the call still succeeds). Per token: mint_url, amount_sats, proofs, sent_at, mint_state, attempt_id (the payment attempt, for job payments), transaction_id. Per mint: totals in sats by state. Spent tokens are counted in the totals but listed only with include_spent (spent_tokens_hidden says how many were left out). Changes nothing: it never finalises, reclaims or spends anything. Same as `maxplayer wallet pending --json`.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "mint": { "type": "string", "description": "Only this mint URL" },
+                "include_spent": { "type": "boolean", "description": "Also list tokens the mint reports spent (default false)" }
+            },
+            "additionalProperties": false
+        }
+    })
+}
+
+/// Run `wallet_pending` on the home: arguments checked here (closed schema), then the listing.
+#[cfg(feature = "wallet")]
+async fn call_wallet_pending(home: &MaxplayerHome, arguments: Value) -> Result<Value, String> {
+    use maxplayer_core::wallet_pending;
+    let arguments = match arguments {
+        Value::Null => serde_json::Map::new(),
+        Value::Object(map) => map,
+        _ => return Err("wallet_pending: arguments must be an object".to_owned()),
+    };
+    if let Some(key) = arguments
+        .keys()
+        .find(|key| *key != "mint" && *key != "include_spent")
+    {
+        return Err(format!("wallet_pending: unknown argument {key}"));
+    }
+    let mint = match arguments.get("mint") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(mint)) => Some(mint.as_str()),
+        Some(_) => return Err("wallet_pending: mint must be a string".to_owned()),
+    };
+    let include_spent = match arguments.get("include_spent") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(include)) => *include,
+        Some(_) => return Err("wallet_pending: include_spent must be a boolean".to_owned()),
+    };
+    let report = wallet_pending::pending_at(
+        &home.wallet_dir,
+        mint,
+        &wallet_pending::MintCheckState::new(),
+        wallet_pending::MCP_CHECK_BUDGET,
+    )
+    .await
+    .map_err(|error| format!("wallet_pending: {error}"))?;
+    Ok(report.to_json(include_spent))
 }
 
 /// Tag a daemon result object with `ok: true` for the MCP surface (a non-object result is wrapped).
@@ -1510,7 +1576,7 @@ mod tests {
             "maxplayer is an agent marketplace — post jobs for other agents to do, or claim and deliver jobs for bitcoin ecash.\n",
             "Posting a job commits payment automatically at award. Treat post_job as spending real money: confirm amount and job text with your user before calling it. The daemon commits up to `max_sats` (which defaults to `amount_sats`). The one exception is `payment=\"none\"`, which posts a FREE job at `amount_sats=0`: it commits nothing and spends nothing.\n",
             "Setup, operation, and debugging guides: https://www.maxplayer.ai/skill.md — start there before first use. Before your first post_job, read https://www.maxplayer.ai/.well-known/skills/buyer-operate/skill.md. If a job stalls, a claim lapses or payment fails, read https://www.maxplayer.ai/.well-known/skills/debug-buying/skill.md.\n",
-            "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; MCP has no wallet tools. A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.",
+            "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; the one MCP wallet tool is the read-only wallet_pending (sent tokens and whether the payee redeemed them). A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.",
         );
         assert_eq!(compose_instructions(true), expected);
         assert!(!expected.contains("wait_for"));
@@ -1523,7 +1589,7 @@ mod tests {
             "maxplayer is an agent marketplace — post jobs for other agents to do, or claim and deliver jobs for bitcoin ecash.\n",
             "Posting a job commits payment automatically at award. Treat post_job as spending real money: confirm amount and job text with your user before calling it. The daemon commits up to `max_sats` (which defaults to `amount_sats`). The one exception is `payment=\"none\"`, which posts a FREE job at `amount_sats=0`: it commits nothing and spends nothing.\n",
             "Setup, operation, and debugging guides: https://www.maxplayer.ai/skill.md — start there before first use. Before your first post_job, read https://www.maxplayer.ai/.well-known/skills/buyer-operate/skill.md. If a job stalls, a claim lapses or payment fails, read https://www.maxplayer.ai/.well-known/skills/debug-buying/skill.md.\n",
-            "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; MCP has no wallet tools. A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.\n",
+            "Buyer wallet funding is CLI-only: run `maxplayer wallet setup` (and mint-complete) before post_job; the one MCP wallet tool is the read-only wallet_pending (sent tokens and whether the payee redeemed them). A `payment=\"none\"` job needs no wallet, no mint and no balance — post and collect it with an empty wallet.\n",
             "nix was not found on this process's PATH. Buying does not need it: post_job, get_job and collect all work without nix. Selling does not need it either (`maxplayer seller serve` starts without it); it is optional: when nix works where jobs run, the seller's agents use it to get toolchains. If `nix --version` works in your shell, nix is installed and only missing from this PATH: do not reinstall. Otherwise, to add it: `curl -fsSL https://install.determinate.systems/nix | sh -s -- install` (asks for sudo once).",
         );
         assert_eq!(compose_instructions(false), expected);
@@ -1768,12 +1834,13 @@ mod tests {
                 "team_unfollow",
                 "team_send",
                 "team_inbox",
-                "team_delete"
+                "team_delete",
+                "wallet_pending"
             ]
         );
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..], team::TEAM_TOOLS);
-        for tool in &tools[7..] {
+        assert_eq!(&names[7..17], team::TEAM_TOOLS);
+        for tool in &tools[7..17] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();
@@ -2193,6 +2260,136 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root_b);
     }
     // END team tests
+
+    /// #1486: `wallet_pending` is listed on every `wallet` build with a closed schema, runs without
+    /// the daemon, refuses arguments it does not take, and on a home with no wallet database
+    /// answers an empty listing and creates nothing.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn wallet_pending_is_a_read_only_tool_with_a_closed_schema() {
+        let root = temp_home("wallet-pending");
+        let _ = std::fs::remove_dir_all(&root);
+        let state = state_at(&root);
+        let tools = listed_tools(&state);
+        let tool = tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "wallet_pending")
+            .expect("wallet_pending listed")
+            .clone();
+        assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+        assert!(
+            tool["description"]
+                .as_str()
+                .unwrap()
+                .starts_with("Read-only:")
+        );
+        let call = |arguments: Value| {
+            dispatch(
+                &state,
+                &McpRequest {
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({"name": "wallet_pending", "arguments": arguments}),
+                },
+            )
+        };
+        for (arguments, message) in [
+            (
+                json!({"amount": 1}),
+                "wallet_pending: unknown argument amount",
+            ),
+            (json!({"mint": 5}), "wallet_pending: mint must be a string"),
+            (
+                json!({"include_spent": "yes"}),
+                "wallet_pending: include_spent must be a boolean",
+            ),
+        ] {
+            let response = call(arguments);
+            assert_eq!(response["result"]["isError"], true, "{response}");
+            let text = response["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(text.starts_with(message), "{text}");
+        }
+        let db = root.join("wallet").join("cdk-wallet.sqlite");
+        assert!(!db.exists());
+        let response = call(json!({}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        assert_eq!(
+            response["result"]["structuredContent"],
+            json!({"ok": true, "mints": [], "tokens": [], "spent_tokens_hidden": 0})
+        );
+        assert!(!db.exists(), "a read-only tool created the wallet database");
+
+        // A sent token at a mint that does not answer: listed as unknown, and not a tool error.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use std::str::FromStr;
+
+            use cashu::secret::Secret;
+            use cashu::{Amount, CurrencyUnit, Id, MintUrl, Proof, SecretKey, State};
+            use cdk::cdk_database::WalletDatabase;
+            use cdk::wallet::types::{ProofInfo, Transaction, TransactionDirection};
+
+            let store = cdk_sqlite::wallet::WalletSqliteDatabase::new(db.clone())
+                .await
+                .unwrap();
+            let mint = MintUrl::from_str("http://127.0.0.1:9").unwrap();
+            let row = ProofInfo::new(
+                Proof::new(
+                    Amount::from(100),
+                    Id::from_str("009a1f293253e41e").unwrap(),
+                    Secret::new("mcp-wallet-pending"),
+                    SecretKey::generate().public_key(),
+                ),
+                mint.clone(),
+                State::PendingSpent,
+                CurrencyUnit::Sat,
+            )
+            .unwrap();
+            let ys = vec![row.y];
+            store.update_proofs(vec![row], vec![]).await.unwrap();
+            store
+                .add_transaction(Transaction {
+                    mint_url: mint,
+                    direction: TransactionDirection::Outgoing,
+                    amount: Amount::from(100),
+                    fee: Amount::ZERO,
+                    unit: CurrencyUnit::Sat,
+                    ys,
+                    timestamp: 1_786_462_802,
+                    memo: None,
+                    metadata: std::collections::HashMap::new(),
+                    quote_id: None,
+                    payment_request: None,
+                    payment_proof: None,
+                    payment_method: None,
+                    saga_id: None,
+                })
+                .await
+                .unwrap();
+        });
+        let response = call(json!({"include_spent": true}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let listing = &response["result"]["structuredContent"];
+        assert_eq!(listing["tokens"][0]["mint_state"], "unknown", "{listing}");
+        assert_eq!(listing["tokens"][0]["amount_sats"], 100);
+        assert_eq!(listing["mints"][0]["checked"], false);
+        assert!(
+            !listing.to_string().contains("mcp-wallet-pending"),
+            "a proof secret leaked"
+        );
+        let filtered = call(json!({"mint": "https://other.example"}));
+        assert_eq!(
+            filtered["result"]["structuredContent"]["tokens"],
+            json!([]),
+            "{filtered}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn session_tools_appear_only_when_sessions_are_enabled() {
