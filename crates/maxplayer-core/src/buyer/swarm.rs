@@ -51,8 +51,10 @@ pub(crate) const HEARTBEAT_FRESH_SECS: u64 = 1_800;
 const PAY_WINDOW_SECS: u64 = 7 * 86_400;
 /// How long after a task failed with its funds released the engine still looks for the seller's
 /// reason text it did not have yet (a private job's text is a relay read that can lag the release;
-/// the daemon's late-reason worker fills it in, `super::seller_failure::read_late_reasons`).
-pub(crate) const REASON_WAIT_SECS: u64 = 600;
+/// the daemon's late-reason worker fills it in, `super::seller_failure::read_late_reasons`): the
+/// worker's window plus one tick, so a fill at the very end of it is still seen.
+pub(crate) const REASON_WAIT_SECS: u64 =
+    super::seller_failure::LATE_REASON_WINDOW_SECS as u64 + TICK.as_secs();
 const ANSWER_MAX_CHARS: usize = 50_000;
 const RESULTS_PAGE: usize = 10;
 

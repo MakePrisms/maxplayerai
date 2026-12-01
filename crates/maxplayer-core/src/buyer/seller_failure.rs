@@ -141,11 +141,12 @@ pub(super) const LATE_REASON_MAX_TRIES: u32 = 5;
 /// Jobs the late-reason query considers per pass (the window keeps it small; this only caps it).
 const LATE_REASON_CANDIDATES: usize = 256;
 
-/// The late-reason worker's own memory: per job, `(reads so far, next read at)`. Pruned every pass
-/// to the jobs that still have a failure without text inside the window.
+/// The late-reason worker's own memory: per job, `(reads so far, next read at, newest failure
+/// marker)`. Pruned every pass to the jobs that still have a failure without text inside the
+/// window; a job whose marker moved (another turn of its session failed) starts again from zero.
 #[derive(Default)]
 pub(super) struct LateReads {
-    due: std::collections::HashMap<String, (u32, i64)>,
+    due: std::collections::HashMap<String, (u32, i64, (i64, i64))>,
 }
 
 #[cfg(test)]
@@ -168,34 +169,46 @@ pub(super) async fn read_late_reasons(
     reads: &mut LateReads,
     now: i64,
 ) -> Vec<(String, String)> {
-    let Ok(jobs) = context
-        .store
-        .jobs_with_failures_missing_text(now - LATE_REASON_WINDOW_SECS, LATE_REASON_CANDIDATES)
-    else {
+    let Ok(jobs) = context.store.jobs_with_failures_missing_text(
+        now.saturating_sub(LATE_REASON_WINDOW_SECS),
+        LATE_REASON_CANDIDATES,
+    ) else {
         return Vec::new();
     };
-    reads.due.retain(|job, _| jobs.contains(job));
+    // Forget jobs that left the window, and restart a job whose newest failure is a new one.
+    reads
+        .due
+        .retain(|job, d| jobs.iter().any(|(j, m)| j == job && *m == d.2));
+    let tries = |reads: &LateReads, job: &str| reads.due.get(job).map_or(0, |d| d.0);
+    let mut due: Vec<&(String, (i64, i64))> = jobs
+        .iter()
+        .filter(|(job, _)| {
+            reads
+                .due
+                .get(job)
+                .is_none_or(|d| d.0 < LATE_REASON_MAX_TRIES && now >= d.1)
+        })
+        .collect();
+    // Never-read jobs first, then the fewest reads; oldest failure first within each (stable sort).
+    due.sort_by_key(|(job, _)| tries(reads, job));
+    due.truncate(LATE_REASON_JOBS_PER_PASS);
+    if due.is_empty() {
+        return Vec::new();
+    }
+    let Ok(keys) = buyer_keys(&context.home) else {
+        return Vec::new();
+    };
     let mut filled = Vec::new();
-    let mut read = 0;
-    for job_id in jobs {
-        if read == LATE_REASON_JOBS_PER_PASS {
-            break;
-        }
-        let (tries, next_at) = reads.due.get(&job_id).copied().unwrap_or((0, 0));
-        if tries >= LATE_REASON_MAX_TRIES || now < next_at {
-            continue;
-        }
-        read += 1;
-        reads
-            .due
-            .insert(job_id.clone(), (tries + 1, now + (30_i64 << tries)));
-        let Ok(keys) = buyer_keys(&context.home) else {
-            return filled;
-        };
+    for (job_id, marker) in due {
+        let n = tries(reads, job_id);
+        reads.due.insert(
+            job_id.clone(),
+            (n + 1, now.saturating_add(30_i64 << n), *marker),
+        );
         let Ok(view) = job_lifecycle::fetch_job_view_async(
             &context.home,
             &keys,
-            &job_id,
+            job_id,
             RELAY_TIMEOUT,
             now.max(0) as u64,
         )
