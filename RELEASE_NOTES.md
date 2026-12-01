@@ -1,3 +1,43 @@
+## v0.8.3-rc2
+
+Release candidate for 0.8.3, built from main after #1493. It carries v0.8.3-rc1 plus two logging
+changes: every long-running process (buyer, seller and reviewer daemons, `mcp`, `team watch`,
+`maxplayer-chat watch`, `maxplayer-mint serve` and `maxplayer-trade serve`) now stamps its
+plain-text log lines with a full UTC date-time, so a log that spans days can be lined up with relay
+and mint events. After publication, install with `npm install -g maxplayer@0.8.3-rc2` (or
+`install.sh --version 0.8.3-rc2`). Publish as a GitHub prerelease on npm `rc`; leave stable
+`latest` (0.8.2) unchanged.
+
+**Relay, reviewer and registration service: nothing to deploy for this RC.** Nothing in
+`crates/buzz`, the registration service, the relay write policy or the `nix` relay modules
+changed since v0.8.3-rc1. The only reviewer change is the date-time on its start line; it needs no
+redeploy. No wire change. The buyer store stays at schema 12 and the seller store at 16. The sandbox
+image is rebuilt and tagged `maxplayer-sandbox:v0.8.3-rc2`. Website pages keep naming the latest
+stable release (0.8.2). Restart seller daemons and buyer daemons to pick up the changes below.
+
+**Upgrade notes.**
+
+- **Log readers:** a log line's stamp is now `YYYY-MM-DDTHH:MM:SSZ` instead of `HH:MM:SSZ`, and
+  daemon start lines, `team watch` stderr lines, mint server lines and `maxplayer-trade serve`
+  text lines now start with one. A script that matches the start of one of these lines must skip
+  the stamp first. JSON lines on stderr (trade lifecycle, progress and serve objects) are unchanged.
+
+### Changes
+
+- **Logs: full UTC date-time on every daemon log line** (#1492). `opline!` stamps now render
+  `YYYY-MM-DDTHH:MM:SSZ`, so the buyer and seller daemons' lines carry the date. The start lines of
+  `buyer serve`, `seller serve`, `mcp` and `reviewer serve` are stamped, as are every
+  `maxplayer team watch` stderr line (relay reconnects, notify failures, reviewer rate limits,
+  damaged-line warnings), the `maxplayer-chat watch` start and `notify failed` lines, and the
+  `maxplayer-mint serve` start, serving, backup and server log lines. One-shot CLI errors and
+  deprecation notices stay bare. `docs/SELLER-QUICKSTART.md` and the debug-selling skill page
+  describe the new format.
+- **Trade: UTC date-time on `serve`'s plain-text log lines** (#1493). The text lines
+  `maxplayer-trade serve` prints while it works (retained messages, lock/claim/refund and money
+  recovery, send/receive quarantine and reclaim, the inbox rate limit) carry the same stamp as its
+  lifecycle and swap progress lines, from the trade display clock. JSON lines on stderr and one-shot
+  client output are unchanged.
+
 ## v0.8.3-rc1
 
 Release candidate for 0.8.3, the first after stable v0.8.2, built from main after #1481. Buyers: the
