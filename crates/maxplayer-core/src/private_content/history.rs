@@ -265,41 +265,140 @@ mod tests {
             Err(Error("lifecycle history pagination budget exhausted"))
         ));
     }
+    /// Fake relay for the wire-reader tests: answers every REQ with `event`, a second copy of it
+    /// (tampered when `invalid`), then EOSE.
+    ///
+    /// Only Text frames are requests. nostr-sdk pings as soon as it connects, with a random u64
+    /// nonce as the payload, and `Message::to_text()` accepts a ping whose 8 bytes happen to be
+    /// valid UTF-8 (about 1 in 112). Parsing that as JSON used to panic this task, and the client
+    /// then saw "lifecycle relay disconnected" instead of the frames.
+    fn spawn_history_relay(
+        listener: tokio::net::TcpListener,
+        event: Event,
+        invalid: bool,
+    ) -> tokio::task::JoinHandle<()> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(message)) = ws.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap_or_else(|e| {
+                    panic!("the client sent a text frame that is not JSON ({e}): {text:?}")
+                });
+                if value[0] != "REQ" {
+                    continue;
+                }
+                let mut second = serde_json::to_value(&event).unwrap();
+                if invalid {
+                    second["content"] = "tampered".into();
+                }
+                for frame in [
+                    serde_json::json!(["EVENT", value[1], event]),
+                    serde_json::json!(["EVENT", value[1], second]),
+                    serde_json::json!(["EOSE", value[1]]),
+                ] {
+                    if ws
+                        .send(Message::Text(frame.to_string().into()))
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+        })
+    }
+
+    /// Stops the fake relay and re-raises its panic, so a fixture failure names its own cause
+    /// rather than surfacing as the client's "lifecycle relay disconnected".
+    async fn stop_history_relay(server: tokio::task::JoinHandle<()>) {
+        server.abort();
+        if let Err(error) = server.await {
+            if error.is_panic() {
+                std::panic::resume_unwind(error.into_panic());
+            }
+        }
+    }
+
     #[tokio::test]
     async fn wire_reader_accepts_duplicate_valid_frames_but_rejects_dropped_invalid_frames() {
-        use futures_util::{SinkExt, StreamExt};
         for invalid in [false, true] {
             let event = events_at(&Keys::generate(), 10, 1).pop().unwrap();
             let expected = event.clone();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("ws://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move {
-                let (stream, _) = listener.accept().await.unwrap();
-                let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
-                while let Some(Ok(message)) = ws.next().await {
-                    let Ok(text) = message.to_text() else { continue; };
-                    let value: serde_json::Value = serde_json::from_str(text).unwrap();
-                    if value[0] != "REQ" { continue; }
-                    let mut second = serde_json::to_value(&event).unwrap();
-                    if invalid { second["content"] = "tampered".into(); }
-                    for frame in [serde_json::json!(["EVENT", value[1], event]),
-                        serde_json::json!(["EVENT", value[1], second]),
-                        serde_json::json!(["EOSE", value[1]])] {
-                        ws.send(tokio_tungstenite::tungstenite::Message::Text(frame.to_string().into())).await.unwrap();
-                    }
-                }
-            });
+            let server = spawn_history_relay(listener, event, invalid);
             let (client, wire) = WireHistory::client(&Keys::generate());
             client.add_relay(&url).await.unwrap();
             client.connect().await;
             let relay = client.relay(&url).await.unwrap();
             relay.wait_for_connection(Duration::from_secs(2)).await;
-            let result = fetch(&wire, &relay, Filter::new().kind(expected.kind), Duration::from_secs(2)).await;
-            if invalid { assert!(result.is_err(), "invalid duplicate cannot satisfy wire completeness"); }
-            else { assert_eq!(result.unwrap(), vec![expected]); }
+            let result = fetch(
+                &wire,
+                &relay,
+                Filter::new().kind(expected.kind),
+                Duration::from_secs(2),
+            )
+            .await;
             client.disconnect().await;
-            server.abort();
+            stop_history_relay(server).await;
+            if invalid {
+                assert!(
+                    result.is_err(),
+                    "invalid duplicate cannot satisfy wire completeness"
+                );
+            } else {
+                assert_eq!(result.unwrap(), vec![expected]);
+            }
         }
+    }
+
+    /// The ping that broke the test above, sent on purpose: nostr-sdk's ping nonce `7` is the
+    /// payload `\0\0\0\0\0\0\0\x07`, valid UTF-8 but not JSON. The fake relay must still answer.
+    #[tokio::test]
+    async fn the_fake_history_relay_answers_a_req_that_follows_a_text_shaped_ping() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+        let event = events_at(&Keys::generate(), 10, 1).pop().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", listener.local_addr().unwrap());
+        let server = spawn_history_relay(listener, event.clone(), false);
+        let (mut ws, _) = tokio_tungstenite::connect_async(url.as_str())
+            .await
+            .unwrap();
+        ws.send(Message::Ping(7u64.to_be_bytes().to_vec().into()))
+            .await
+            .unwrap();
+        let req = serde_json::json!(["REQ", "ping-first", {}]).to_string();
+        ws.send(Message::Text(req.into())).await.unwrap();
+        let mut frames = Vec::new();
+        let read = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(message)) = ws.next().await {
+                let Message::Text(text) = message else {
+                    continue;
+                };
+                let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+                let done = value[0] == "EOSE";
+                frames.push(value);
+                if done {
+                    break;
+                }
+            }
+        })
+        .await;
+        drop(ws);
+        stop_history_relay(server).await;
+        assert!(
+            read.is_ok(),
+            "no EOSE within 5 s; frames so far: {frames:?}"
+        );
+        let kinds: Vec<_> = frames.iter().map(|frame| frame[0].clone()).collect();
+        assert_eq!(kinds, ["EVENT", "EVENT", "EOSE"], "{frames:?}");
+        assert_eq!(frames[0][2]["id"], event.id.to_hex());
     }
 
     #[tokio::test]
