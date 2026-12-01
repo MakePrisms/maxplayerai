@@ -921,16 +921,16 @@ impl Home {
     fn path(&self, name: &str) -> PathBuf {
         self.root.join("team").join(name)
     }
-    /// The state lock. With a [`Home::sync_deadline`] it is polled, and given up
-    /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
-    /// holds it through a slow review. Without one, [`Home::lock_wait`] bounds the wait the same
-    /// way (`watch`), so another process holding the lock cannot stop the watch for good.
     /// The state lock if it is free now, without waiting.
     fn try_lock(&self) -> Option<Lock> {
         let file = private_file(&self.path("state.lock")).ok()?;
         // SAFETY: valid owned descriptor; flock changes only its advisory lock.
         (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(file))
     }
+    /// The state lock. With a [`Home::sync_deadline`] it is polled, and given up
+    /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
+    /// holds it through a slow review. Without one, [`Home::lock_wait`] bounds the wait the same
+    /// way (`watch`), so another process holding the lock cannot stop the watch for good.
     fn lock(&self) -> Result<Lock> {
         let file = private_file(&self.path("state.lock"))?;
         let give_up = self.lock_give_up();

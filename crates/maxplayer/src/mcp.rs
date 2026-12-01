@@ -2129,6 +2129,7 @@ mod tests {
         let late = rt.block_on(team::joined_json(&t, &team_b, started - Duration::from_secs(1))).unwrap();
         assert_eq!(late["channel"], json!(channel));
         assert!(late["members_error"].as_str().unwrap().contains("ran out of time"), "{late}");
+        assert!(late.get("team_name").is_none(), "the stored name never rides on members_error: {late}");
         assert!(late.get("members").is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
         // team_members past the team budget reads nothing.
