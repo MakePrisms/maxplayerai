@@ -1780,6 +1780,104 @@ async fn a_turn_refused_twice_ends_the_session_and_the_next_task_is_a_new_job() 
     assert_eq!(fx.stub.posts().len(), 2);
 }
 
+/// A seller whose claim offers no session delivers turn 1 without opening one: every later task to
+/// it goes out as a new job, and its outcome says so (it used to go out with no note). Its first
+/// task and a fresh task have no note. Red-on-revert: drop `unopened_session` from `send`.
+#[tokio::test]
+async fn a_seller_without_sessions_gets_noted_new_jobs() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(true);
+    let (a, job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let ta = task(&e, a);
+    assert_eq!(
+        (ta.state.as_str(), ta.outcome.as_deref(), ta.new_job_note),
+        ("collected", Some("collected"), None),
+        "the first task to a seller has no note"
+    );
+    assert_eq!(
+        e.store.swarm_session("math-1", &fx.seller(0)).unwrap(),
+        None,
+        "no session opened"
+    );
+    let tb = task(&e, b);
+    assert_eq!((tb.state.as_str(), tb.turn), ("posted", None), "a new job");
+    assert_eq!(fx.stub.posts().len(), 2);
+    let note = format!(
+        "new job: this seller's earlier job ({job_a}) was delivered without opening a session \
+         (its claim offered none); this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(tb.new_job_note.as_deref(), Some(note.as_str()));
+    assert_eq!(tb.outcome.as_deref(), Some(note.as_str()));
+    // A fresh task asks for a new job: no note.
+    fx.stub.deliver(tb.job_id.as_deref().unwrap());
+    fx.at(T0 + 240);
+    let c = fx.queue(&e, "math-1", "c", true);
+    e.tick(&fx.stub).await.unwrap();
+    let tc = task(&e, c);
+    assert_eq!(
+        (tc.state.as_str(), tc.new_job_note.as_deref()),
+        ("posted", None),
+        "{tc:?}"
+    );
+}
+
+/// A seller whose first job expired (or failed) before any session opened: the next task goes out
+/// as a new job and says so, instead of a silent turn 1. Red-on-revert: drop
+/// `unopened_session` from `send`.
+#[tokio::test]
+async fn a_task_after_an_expired_first_job_is_a_noted_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let a = fx.queue(&e, "math-1", "a", false);
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let job_a = task(&e, a).job_id.unwrap();
+    assert_eq!(task(&e, b).state, "queued");
+    fx.at(T0 + MIN_SESSION_TURN_SECS + EXPIRED_GRACE_SECS + 1);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, a).state, "failed");
+    assert_eq!(
+        e.store.swarm_session("math-1", &fx.seller(0)).unwrap(),
+        None,
+        "no session ever opened"
+    );
+    let tb = task(&e, b);
+    assert_eq!((tb.state.as_str(), tb.turn), ("posted", None), "a new job");
+    let note = format!(
+        "new job: this seller's earlier job ({job_a}) failed or expired before a session opened; \
+         this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(tb.new_job_note.as_deref(), Some(note.as_str()), "{tb:?}");
+}
+
+/// The seller's beat frees it while its first job is still undelivered past the deadline: the next
+/// task goes out as a new job and says why no session is open.
+#[tokio::test]
+async fn a_task_sent_while_the_first_job_is_overdue_is_a_noted_new_job() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    *fx.stub.seats.lock().unwrap() = Some((1, 1));
+    let e = fx.engine(true);
+    let a = fx.queue(&e, "math-1", "a", false);
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let ta = task(&e, a);
+    let job_a = ta.job_id.clone().unwrap();
+    fx.at(ta.deadline_unix.unwrap() + 120);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, a).state, "posted", "still collectable");
+    let tb = task(&e, b);
+    assert_eq!((tb.state.as_str(), tb.turn), ("posted", None), "a new job");
+    let note = format!(
+        "new job: this seller's earlier job ({job_a}) has not delivered by its deadline, so no \
+         session is open; this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(tb.new_job_note.as_deref(), Some(note.as_str()), "{tb:?}");
+}
+
 /// #1475 review (advisor-2 r1) M3/L8: the new-job note lives on the task, not in its outcome text.
 /// A task that never fell back gets no note even when an error says `new job: `, and a noted task
 /// keeps its note, once, through a failed post, the retry and the settle.
