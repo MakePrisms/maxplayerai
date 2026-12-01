@@ -24,7 +24,9 @@ use crate::payment::{
 use crate::payment_send::{PaymentPayload, PaymentSend, PaymentSent};
 use crate::wallet::{TradeLock, VerifiedPayment, verify_trade_p2pk_with_connector};
 
-const ATTEMPT_METADATA: &str = "mobee_attempt_id";
+/// Outgoing-transaction metadata key naming the payment attempt a send paid (also read by
+/// [`crate::wallet_pending`] to attribute a token).
+pub(crate) const ATTEMPT_METADATA: &str = "mobee_attempt_id";
 
 /// Default bound for the mint-touching legs of the buyer money path.
 ///
@@ -617,6 +619,7 @@ impl<'a> CdkBuyerMint<'a> {
             }
         };
         drop(select);
+        let operation_id = prepared.operation_id();
         // Redeem fee = CDK input-count fee on the proofs the seller will present.
         // prepared.send_fee() is that same fee API the send path uses.
         let send_fee = prepared.send_fee();
@@ -664,6 +667,14 @@ impl<'a> CdkBuyerMint<'a> {
             }
             return Err(error);
         }
+        // #1486: attribute the token's proof rows to this send (attempt → job → seller). Best
+        // effort: the token exists, so a failure only leaves the rows unattributed as before.
+        let _ = crate::shared_wallet::stamp_send_outputs(
+            self.wallet,
+            self.wallet_dir.as_deref(),
+            operation_id,
+        )
+        .await;
         Ok(LockedPayment::new(token))
     }
 
@@ -6868,6 +6879,227 @@ mod tests {
             })
             .await
             .unwrap();
+    }
+
+    /// A wallet on an on-disk store whose mint (SigningSwapTransport) really signs swaps, holding
+    /// one unspent `input_sats` proof.
+    async fn signing_send_wallet(transport: &SigningSwapTransport, input_sats: u64) -> Wallet {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let store = Arc::new(
+            cdk_sqlite::WalletSqliteDatabase::new(&dir.join("wallet.sqlite"))
+                .await
+                .unwrap(),
+        );
+        store
+            .add_mint(mint(MINT), Some(MintInfo::new()))
+            .await
+            .unwrap();
+        store
+            .add_mint_keysets(
+                mint(MINT),
+                vec![KeySetInfo {
+                    id: transport.keyset.id,
+                    unit: CurrencyUnit::Sat,
+                    active: true,
+                    input_fee_ppk: 0,
+                    final_expiry: None,
+                }],
+            )
+            .await
+            .unwrap();
+        store.add_keys(transport.keyset.clone()).await.unwrap();
+        let connector = Arc::new(BaseHttpClient::with_transport(
+            mint(MINT),
+            transport.clone(),
+            None,
+        ));
+        let wallet = WalletBuilder::new()
+            .mint_url(mint(MINT))
+            .unit(CurrencyUnit::Sat)
+            .localstore(store)
+            .seed([8; 64])
+            .shared_client(connector)
+            .build()
+            .unwrap();
+        let input = Proof::new(
+            Amount::from(input_sats),
+            transport.keyset.id,
+            Secret::generate(),
+            secret_key(9).public_key(),
+        );
+        wallet
+            .localstore
+            .update_proofs(
+                vec![ProofInfo::new(input, mint(MINT), State::Unspent, CurrencyUnit::Sat).unwrap()],
+                vec![],
+            )
+            .await
+            .unwrap();
+        wallet
+    }
+
+    // #1486 spec item 2: a job payment's token rows name the send that created them, so a row joins
+    // to its transaction (attempt → job → seller). cdk alone leaves created_by_operation NULL.
+    #[tokio::test]
+    async fn a_payment_records_its_send_on_the_token_proof_rows() {
+        let transport = SigningSwapTransport::default();
+        let wallet = signing_send_wallet(&transport, 8).await;
+        let terms = wallet_terms(secret_key(1).public_key());
+        let attempt_id = payment_key(&terms).attempt_id();
+
+        let locked = CdkBuyerMint::new(&wallet)
+            .lock_or_reconcile(&attempt_id, &terms)
+            .await
+            .expect("a real P2PK send");
+
+        let transactions = wallet
+            .list_transactions(Some(TransactionDirection::Outgoing))
+            .await
+            .unwrap();
+        assert_eq!(transactions.len(), 1);
+        let send = &transactions[0];
+        assert_eq!(
+            send.metadata.get(ATTEMPT_METADATA).map(String::as_str),
+            Some(attempt_id.as_str())
+        );
+        let operation = send.saga_id.expect("cdk names the send saga");
+        let rows = wallet
+            .localstore
+            .get_proofs_by_ys(send.ys.clone())
+            .await
+            .unwrap();
+        assert!(!rows.is_empty());
+        assert_eq!(
+            rows.iter()
+                .map(|row| u64::from(row.proof.amount))
+                .sum::<u64>(),
+            7,
+            "the token's rows: {rows:?}"
+        );
+        for row in &rows {
+            assert_eq!(row.state, State::PendingSpent);
+            assert_eq!(
+                row.created_by_operation,
+                Some(operation),
+                "token row not attributed to its send"
+            );
+        }
+        // The change is not the token: it stays unattributed and spendable.
+        let change = wallet
+            .localstore
+            .get_proofs(None, None, Some(vec![State::Unspent]), None)
+            .await
+            .unwrap();
+        assert!(change.iter().all(|row| row.created_by_operation.is_none()));
+        // A retry of the same attempt reconciles that token: no second send.
+        let again = CdkBuyerMint::new(&wallet)
+            .lock_or_reconcile(&attempt_id, &terms)
+            .await
+            .unwrap();
+        assert_eq!(
+            again.token().value().unwrap(),
+            locked.token().value().unwrap()
+        );
+        assert_eq!(
+            wallet
+                .list_transactions(Some(TransactionDirection::Outgoing))
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    // The stamp touches exactly the token's still-PendingSpent, unattributed rows of THIS send.
+    #[tokio::test]
+    async fn stamping_a_send_leaves_every_other_row_as_it_was() {
+        let transport = SigningSwapTransport::default();
+        let wallet = signing_send_wallet(&transport, 8).await;
+        let row = |secret: &str, state: State, creator: Option<uuid::Uuid>| {
+            let mut info = ProofInfo::new(
+                Proof::new(
+                    Amount::from(1),
+                    transport.keyset.id,
+                    Secret::new(secret),
+                    secret_key(9).public_key(),
+                ),
+                mint(MINT),
+                state,
+                CurrencyUnit::Sat,
+            )
+            .unwrap();
+            info.created_by_operation = creator;
+            info
+        };
+        let earlier = uuid::Uuid::new_v4();
+        let ours = row("ours", State::PendingSpent, None);
+        let redeemed = row("redeemed", State::Spent, None);
+        let claimed = row("claimed", State::PendingSpent, Some(earlier));
+        let other_send = row("other-send", State::PendingSpent, None);
+        wallet
+            .localstore
+            .update_proofs(
+                vec![
+                    ours.clone(),
+                    redeemed.clone(),
+                    claimed.clone(),
+                    other_send.clone(),
+                ],
+                vec![],
+            )
+            .await
+            .unwrap();
+        let operation = uuid::Uuid::new_v4();
+        for (saga, ys) in [
+            (operation, vec![ours.y, redeemed.y, claimed.y]),
+            (uuid::Uuid::new_v4(), vec![other_send.y]),
+        ] {
+            wallet
+                .localstore
+                .add_transaction(Transaction {
+                    mint_url: mint(MINT),
+                    direction: TransactionDirection::Outgoing,
+                    amount: Amount::from(ys.len() as u64),
+                    fee: Amount::ZERO,
+                    unit: CurrencyUnit::Sat,
+                    ys,
+                    timestamp: 1,
+                    memo: None,
+                    metadata: HashMap::new(),
+                    quote_id: None,
+                    payment_request: None,
+                    payment_proof: None,
+                    payment_method: None,
+                    saga_id: Some(saga),
+                })
+                .await
+                .unwrap();
+        }
+
+        let stamped = crate::shared_wallet::stamp_send_outputs(&wallet, None, operation)
+            .await
+            .unwrap();
+
+        assert_eq!(stamped, 1);
+        let read = |y| {
+            let wallet = &wallet;
+            async move { wallet.localstore.get_proofs_by_ys(vec![y]).await.unwrap()[0].clone() }
+        };
+        let after = read(ours.y).await;
+        assert_eq!(
+            (after.state, after.created_by_operation),
+            (State::PendingSpent, Some(operation))
+        );
+        assert_eq!(after.proof, ours.proof, "only the creator column changes");
+        assert_eq!(read(redeemed.y).await, redeemed);
+        assert_eq!(read(claimed.y).await, claimed);
+        assert_eq!(read(other_send.y).await, other_send);
+        assert!(
+            crate::shared_wallet::stamp_send_outputs(&wallet, None, uuid::Uuid::new_v4())
+                .await
+                .is_err(),
+            "an operation with no outgoing transaction stamps nothing"
+        );
     }
 
     // Exercise CDK's actual producer, not a hand-built saga: swap marks inputs Spent

@@ -814,7 +814,7 @@ impl MeltQuoteStatus {
     }
 }
 
-fn sqlite_path(wallet_dir: &Path) -> std::path::PathBuf {
+pub(crate) fn sqlite_path(wallet_dir: &Path) -> std::path::PathBuf {
     wallet_dir.join("cdk-wallet.sqlite")
 }
 
@@ -1447,10 +1447,15 @@ pub async fn send_async(
     // past this point the ecash has left the spendable balance and the caller MUST receive the token.
     // The post-confirm balance read is observational; a read failure must never discard the token
     // (finding U — see `post_confirm_balance`).
+    let operation_id = prepared.operation_id();
     let token = prepared
         .confirm(None)
         .await
         .map_err(|error| WalletOpsError::Wallet(error.to_string()))?;
+    // #1486: attribute the token's proof rows to this send. Best effort: the token must reach the
+    // caller whatever happens here.
+    let _ = crate::shared_wallet::stamp_send_outputs(&wallet, Some(&home.wallet_dir), operation_id)
+        .await;
     let read = wallet
         .total_balance()
         .await

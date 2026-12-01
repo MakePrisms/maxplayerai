@@ -573,6 +573,84 @@ pub async fn prepare_melt_locked<'a>(
     .map_err(LockedSelectError::Wallet)
 }
 
+/// How long [`stamp_send_outputs`] waits for the selection lock before giving up.
+const STAMP_LOCK_WAIT: Duration = Duration::from_secs(1);
+
+/// #1486 spec item 2: record which send created a token's proofs.
+///
+/// cdk 0.17.2 writes a send's token proofs from its swap saga with no `created_by_operation` and
+/// then only flips them to `PendingSpent` (`send/saga/mod.rs` `confirm`), so no proof row joins to
+/// the send, attempt, job or seller that produced it. Right after a send's `confirm` returns, this
+/// sets `created_by_operation` to that send's operation id on exactly the token's rows: the
+/// `ys` of the outgoing transaction cdk wrote for that operation (`saga_id`), that are still
+/// `PendingSpent` and name no creator yet. Every other column is written back as read, under the
+/// selection lock, in one local transaction; nothing is sent to the mint.
+///
+/// The proof table already has the column (cdk-sql-common's schema), so no migration is needed.
+/// Rows written before this existed stay `NULL`; `wallet pending` attributes those through the
+/// transaction instead.
+///
+/// Best effort, never fatal: the token already exists when this runs, so a failure only leaves the
+/// rows unattributed as before. Returns how many rows it stamped.
+pub async fn stamp_send_outputs(
+    wallet: &Wallet,
+    wallet_dir: Option<&Path>,
+    operation_id: uuid::Uuid,
+) -> Result<usize, String> {
+    use cdk::nuts::State;
+    use cdk::wallet::types::TransactionDirection;
+
+    let transactions = wallet
+        .localstore
+        .list_transactions(
+            Some(wallet.mint_url.clone()),
+            Some(TransactionDirection::Outgoing),
+            None,
+        )
+        .await
+        .map_err(|error| format!("reading outgoing transactions: {error}"))?;
+    let ys = transactions
+        .into_iter()
+        .find(|transaction| transaction.saga_id == Some(operation_id))
+        .map(|transaction| transaction.ys)
+        .ok_or_else(|| format!("no outgoing transaction for send {operation_id}"))?;
+    if ys.is_empty() {
+        return Ok(0);
+    }
+    // The rows are re-read and written under the selection lock, so nothing that selects or
+    // reserves proofs can change them in between. A short wait: the send already succeeded and its
+    // caller is waiting for the token, so a busy wallet skips the stamp instead.
+    let _select = match wallet_dir {
+        Some(dir) => Some(
+            acquire(dir, STAMP_LOCK_WAIT)
+                .await
+                .map_err(|error| error.to_string())?,
+        ),
+        None => None,
+    };
+    let rows: Vec<_> = wallet
+        .localstore
+        .get_proofs_by_ys(ys)
+        .await
+        .map_err(|error| format!("reading the token's proofs: {error}"))?
+        .into_iter()
+        .filter(|row| row.state == State::PendingSpent && row.created_by_operation.is_none())
+        .map(|mut row| {
+            row.created_by_operation = Some(operation_id);
+            row
+        })
+        .collect();
+    let stamped = rows.len();
+    if stamped > 0 {
+        wallet
+            .localstore
+            .update_proofs(rows, vec![])
+            .await
+            .map_err(|error| format!("recording the token's send: {error}"))?;
+    }
+    Ok(stamped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
