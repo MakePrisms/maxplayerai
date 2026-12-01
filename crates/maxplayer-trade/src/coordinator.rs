@@ -568,7 +568,11 @@ async fn replay_one(home: &Path, j: &Journal, m: &Market, r: Retained) -> Result
     match tokio::time::timeout(budget, Box::pin(handle(home, j, m, &r.event))).await {
         Ok(Ok(())) => {
             j.remove("inbox_retry", &id).await?;
-            crate::clock::stamped_eprintln!("swap {}: retained {} message handled", r.swap_id, r.step);
+            crate::clock::stamped_eprintln!(
+                "swap {}: retained {} message handled",
+                r.swap_id,
+                r.step
+            );
         }
         Ok(Err(e))
             if crate::backoff::unanswered(&e)
@@ -579,20 +583,26 @@ async fn replay_one(home: &Path, j: &Journal, m: &Market, r: Retained) -> Result
             return_pending = true;
             crate::clock::stamped_eprintln!(
                 "swap {}: retained {} message still waits for its mint: {e}",
-                r.swap_id, r.step
+                r.swap_id,
+                r.step
             );
         }
         Ok(Err(e)) => {
             // A refusal, or the message was handled and a later step of the advance failed
             // (that step is retried by the swap's own recovery).
             j.remove("inbox_retry", &id).await?;
-            crate::clock::stamped_eprintln!("swap {}: retained {} message done: {e}", r.swap_id, r.step);
+            crate::clock::stamped_eprintln!(
+                "swap {}: retained {} message done: {e}",
+                r.swap_id,
+                r.step
+            );
         }
         Err(_) => {
             return_pending = true;
             crate::clock::stamped_eprintln!(
                 "swap {}: retained {} message timed out; kept",
-                r.swap_id, r.step
+                r.swap_id,
+                r.step
             );
         }
     }
@@ -1032,7 +1042,10 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
                         s.state = "expired".into();
                         save(j, s).await?;
                         if let Err(e) = finish_listing(j, m, &mut l, Status::Cancelled).await {
-                            crate::clock::stamped_eprintln!("expired lock {} listing publication: {e}", s.id);
+                            crate::clock::stamped_eprintln!(
+                                "expired lock {} listing publication: {e}",
+                                s.id
+                            );
                         }
                         return Ok(());
                     }
@@ -1097,7 +1110,9 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
         match tokio::time::timeout_at(refund_end, maker_refund(home, j, s, &q, &own_mint)).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => crate::clock::stamped_eprintln!("maker refund phase {}: {e}", s.id),
-            Err(_) => crate::clock::stamped_eprintln!("maker refund phase {}: budget exhausted", s.id),
+            Err(_) => {
+                crate::clock::stamped_eprintln!("maker refund phase {}: budget exhausted", s.id)
+            }
         }
         match tokio::time::timeout_at(end, maker_claim(home, j, m, s, &q, &claim_id)).await {
             Ok(Ok(())) => {}
@@ -1520,12 +1535,16 @@ fn start_unit<'a>(
                     Ok(Err(err)) if retained(j, &e).await => crate::clock::stamped_eprintln!(
                         "trade message waits for its mint (no answer); retained, retried on the recovery tick: {err}"
                     ),
-                    Ok(Err(err)) => crate::clock::stamped_eprintln!("trade message rejected: {err}"),
+                    Ok(Err(err)) => {
+                        crate::clock::stamped_eprintln!("trade message rejected: {err}")
+                    }
                     Err(_) => match retain_timed_out(j, m, &e).await {
                         Ok(true) => crate::clock::stamped_eprintln!(
                             "trade message timed out; retained, retried on the recovery tick"
                         ),
-                        _ => crate::clock::stamped_eprintln!("trade message timed out; dropped; journal retained"),
+                        _ => crate::clock::stamped_eprintln!(
+                            "trade message timed out; dropped; journal retained"
+                        ),
                     },
                 }
             }

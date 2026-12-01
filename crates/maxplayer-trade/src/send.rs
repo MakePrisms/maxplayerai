@@ -984,7 +984,9 @@ pub async fn reclaim(
                 )),
                 Ok(false) => Err(error),
                 Err(write) => {
-                    crate::clock::stamped_eprintln!("send {id}: reclaim retry not recorded: {write:#}");
+                    crate::clock::stamped_eprintln!(
+                        "send {id}: reclaim retry not recorded: {write:#}"
+                    );
                     Err(error)
                 }
             }

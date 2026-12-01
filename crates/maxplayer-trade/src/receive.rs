@@ -630,7 +630,10 @@ pub async fn resume(home: &Path, j: &Journal, r: &mut Receipt) -> Result<()> {
     {
         Ok(()) => {}
         Err(cdk::Error::CouldNotVerifyDleq) => {
-            crate::clock::stamped_eprintln!("receive {}: DLEQ verification failed; quarantined", r.id);
+            crate::clock::stamped_eprintln!(
+                "receive {}: DLEQ verification failed; quarantined",
+                r.id
+            );
             return finish(j, r, ReceiveState::Quarantined).await;
         }
         Err(e) => return Err(e.into()),

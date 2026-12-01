@@ -70,11 +70,20 @@ mod tests {
     /// Reads the live clock (no freeze: other tests freeze it), so it checks the stamp's shape.
     #[test]
     fn a_log_line_is_stamped_and_keeps_its_message() {
-        let rendered = line(format_args!("swap {}: retained {} message handled", "s1", "claim"));
+        let rendered = line(format_args!(
+            "swap {}: retained {} message handled",
+            "s1", "claim"
+        ));
         let (stamp, message) = rendered.split_once(' ').expect("stamp separator");
         assert_eq!(message, "swap s1: retained claim message handled");
         assert_eq!(stamp.len(), 20, "{rendered}");
-        assert!(stamp.ends_with('Z') && stamp.as_bytes()[10] == b'T', "{rendered}");
-        assert!(stamp[..4].parse::<u32>().is_ok_and(|y| y >= 2024), "{rendered}");
+        assert!(
+            stamp.ends_with('Z') && stamp.as_bytes()[10] == b'T',
+            "{rendered}"
+        );
+        assert!(
+            stamp[..4].parse::<u32>().is_ok_and(|y| y >= 2024),
+            "{rendered}"
+        );
     }
 }
