@@ -127,7 +127,9 @@ impl Market {
                                     break;
                                 }
                             } else if entry.1 == 65 {
-                                eprintln!("trade inbox: peer rate limit (64 messages/minute)");
+                                crate::clock::stamped_eprintln!(
+                                    "trade inbox: peer rate limit (64 messages/minute)"
+                                );
                             }
                         }
                     }

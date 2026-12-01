@@ -717,7 +717,14 @@ async fn recover_prints_redacted_deferral_reason_for_receive() {
     assert_eq!(out.status.code(), Some(3), "unresolved: {err}");
     let line = err
         .lines()
-        .find(|l| l.starts_with(&format!("receive {}: recovery deferred (", r.id)))
+        // Recovery lines carry a date-time stamp first (clock::stamped_eprintln!).
+        .find(|l| {
+            l.split_once(' ').is_some_and(|(stamp, rest)| {
+                stamp.len() == 20
+                    && stamp.ends_with('Z')
+                    && rest.starts_with(&format!("receive {}: recovery deferred (", r.id))
+            })
+        })
         .unwrap_or_else(|| panic!("no deferral line:\n{err}"));
     assert!(
         !line.contains("(error or timeout)"),

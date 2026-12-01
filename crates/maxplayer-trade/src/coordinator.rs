@@ -568,7 +568,11 @@ async fn replay_one(home: &Path, j: &Journal, m: &Market, r: Retained) -> Result
     match tokio::time::timeout(budget, Box::pin(handle(home, j, m, &r.event))).await {
         Ok(Ok(())) => {
             j.remove("inbox_retry", &id).await?;
-            eprintln!("swap {}: retained {} message handled", r.swap_id, r.step);
+            crate::clock::stamped_eprintln!(
+                "swap {}: retained {} message handled",
+                r.swap_id,
+                r.step
+            );
         }
         Ok(Err(e))
             if crate::backoff::unanswered(&e)
@@ -577,22 +581,28 @@ async fn replay_one(home: &Path, j: &Journal, m: &Market, r: Retained) -> Result
                     .is_some_and(|s| awaiting(&r.step, &s.role) == Some(s.state.as_str())) =>
         {
             return_pending = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "swap {}: retained {} message still waits for its mint: {e}",
-                r.swap_id, r.step
+                r.swap_id,
+                r.step
             );
         }
         Ok(Err(e)) => {
             // A refusal, or the message was handled and a later step of the advance failed
             // (that step is retried by the swap's own recovery).
             j.remove("inbox_retry", &id).await?;
-            eprintln!("swap {}: retained {} message done: {e}", r.swap_id, r.step);
+            crate::clock::stamped_eprintln!(
+                "swap {}: retained {} message done: {e}",
+                r.swap_id,
+                r.step
+            );
         }
         Err(_) => {
             return_pending = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "swap {}: retained {} message timed out; kept",
-                r.swap_id, r.step
+                r.swap_id,
+                r.step
             );
         }
     }
@@ -990,7 +1000,7 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
                 save(j, s).await?;
             }
             Err(e) => {
-                eprintln!("lock {}: {e}", s.id);
+                crate::clock::stamped_eprintln!("lock {}: {e}", s.id);
                 if let Some(proofs) = mint::unforwardable(j, &lock_id).await? {
                     s.outgoing = proofs;
                     s.state = "lock_unforwardable".into();
@@ -1008,7 +1018,7 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
                     }
                     if taker {
                         if let Err(e) = mint::release(home, &s.plan, &s.id).await {
-                            eprintln!("lock release {}: {e}", s.id);
+                            crate::clock::stamped_eprintln!("lock release {}: {e}", s.id);
                             return Ok(());
                         }
                     } else {
@@ -1019,7 +1029,7 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
                         // Keep the active index intact if a late lock races release. Recovery
                         // must reach execute again, not loop in cancelled-listing cleanup.
                         if let Err(e) = mint::release(home, &l.plan, &l.reservation).await {
-                            eprintln!("maker lock release {}: {e}", s.id);
+                            crate::clock::stamped_eprintln!("maker lock release {}: {e}", s.id);
                             return Ok(());
                         }
                         l.cancelled = true;
@@ -1032,7 +1042,10 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
                         s.state = "expired".into();
                         save(j, s).await?;
                         if let Err(e) = finish_listing(j, m, &mut l, Status::Cancelled).await {
-                            eprintln!("expired lock {} listing publication: {e}", s.id);
+                            crate::clock::stamped_eprintln!(
+                                "expired lock {} listing publication: {e}",
+                                s.id
+                            );
                         }
                         return Ok(());
                     }
@@ -1047,7 +1060,7 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
         // Do not forward even if a later restore repairs DLEQ. Settle owned change and
         // funding reservations independently of the normal timed refund path.
         if let Err(e) = mint::settle_unforwardable(home, j, &lock_id).await {
-            eprintln!("unforwardable settle {}: {e}", s.id);
+            crate::clock::stamped_eprintln!("unforwardable settle {}: {e}", s.id);
         }
     }
     if taker && s.state == "second_validated" {
@@ -1077,7 +1090,7 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
         }
         .await;
         if let Err(e) = result {
-            eprintln!("claim {}: {e}", s.id);
+            crate::clock::stamped_eprintln!("claim {}: {e}", s.id);
         }
     }
     if !taker
@@ -1096,13 +1109,15 @@ async fn advance_inner(home: &Path, j: &Journal, m: &Market, s: &mut Swap) -> Re
         let refund_end = (tokio::time::Instant::now() + refund_budget).min(end);
         match tokio::time::timeout_at(refund_end, maker_refund(home, j, s, &q, &own_mint)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("maker refund phase {}: {e}", s.id),
-            Err(_) => eprintln!("maker refund phase {}: budget exhausted", s.id),
+            Ok(Err(e)) => crate::clock::stamped_eprintln!("maker refund phase {}: {e}", s.id),
+            Err(_) => {
+                crate::clock::stamped_eprintln!("maker refund phase {}: budget exhausted", s.id)
+            }
         }
         match tokio::time::timeout_at(end, maker_claim(home, j, m, s, &q, &claim_id)).await {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => eprintln!("maker claim {}: {e}", s.id),
-            Err(_) => eprintln!("maker claim {}: budget exhausted", s.id),
+            Ok(Err(e)) => crate::clock::stamped_eprintln!("maker claim {}: {e}", s.id),
+            Err(_) => crate::clock::stamped_eprintln!("maker claim {}: budget exhausted", s.id),
         }
         let refund_id = refund_attempt_id(s);
         let all_spent = mint::states(&own_mint, &s.outgoing)
@@ -1220,7 +1235,7 @@ async fn recover_pass(home: &Path, j: &Journal, m: &Market, explicit: bool) -> R
         Ok(pending) => deferred |= pending,
         Err(error) => {
             deferred = true;
-            eprintln!("retained message replay deferred: {error}");
+            crate::clock::stamped_eprintln!("retained message replay deferred: {error}");
         }
     }
     let mut swaps = j.all::<Swap>("swap").await?;
@@ -1232,7 +1247,7 @@ async fn recover_pass(home: &Path, j: &Journal, m: &Market, explicit: bool) -> R
         match crate::money::recover_fundings(home, j, None, true).await {
             Ok(pending) => pending,
             Err(error) => {
-                eprintln!(
+                crate::clock::stamped_eprintln!(
                     "money recovery deferred; journal retained: {}",
                     crate::redact_reason(&format!("{error:#}"))
                 );
@@ -1257,7 +1272,7 @@ async fn recover_money(home: &Path, j: &Journal, mint: Option<&str>) -> bool {
     match crate::money::recover_for(home, j, mint).await {
         Ok(pending) => pending,
         Err(error) => {
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "money recovery deferred; journal retained: {}",
                 crate::redact_reason(&format!("{error:#}"))
             );
@@ -1304,7 +1319,7 @@ async fn recover_swap(home: &Path, j: &Journal, m: &Market, mut s: Swap) -> Resu
                 .await;
                 if let Err(error) = publication {
                     deferred |= !error.is::<crate::market::PublicationAbandoned>();
-                    eprintln!("terminal listing publication: {error}");
+                    crate::clock::stamped_eprintln!("terminal listing publication: {error}");
                 }
             }
             return Ok::<(), anyhow::Error>(());
@@ -1345,7 +1360,7 @@ async fn recover_swap(home: &Path, j: &Journal, m: &Market, mut s: Swap) -> Resu
     let item = tokio::time::timeout(budget, item).await;
     if !matches!(item, Ok(Ok(()))) {
         deferred = true;
-        eprintln!(
+        crate::clock::stamped_eprintln!(
             "swap {}: recovery deferred ({}); journal retained",
             s.id,
             crate::deferral_reason(&item, budget.as_secs())
@@ -1439,7 +1454,7 @@ async fn recover_listing(
     .await;
     if let Err(error) = publication {
         deferred |= !error.is::<crate::market::PublicationAbandoned>();
-        eprintln!("listing recovery: {error}");
+        crate::clock::stamped_eprintln!("listing recovery: {error}");
     }
     deferred
 }
@@ -1517,15 +1532,19 @@ fn start_unit<'a>(
                 let budget = message_budget(j, m, &e).await;
                 match tokio::time::timeout(budget, Box::pin(handle(home, j, m, &e))).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(err)) if retained(j, &e).await => eprintln!(
+                    Ok(Err(err)) if retained(j, &e).await => crate::clock::stamped_eprintln!(
                         "trade message waits for its mint (no answer); retained, retried on the recovery tick: {err}"
                     ),
-                    Ok(Err(err)) => eprintln!("trade message rejected: {err}"),
+                    Ok(Err(err)) => {
+                        crate::clock::stamped_eprintln!("trade message rejected: {err}")
+                    }
                     Err(_) => match retain_timed_out(j, m, &e).await {
-                        Ok(true) => eprintln!(
+                        Ok(true) => crate::clock::stamped_eprintln!(
                             "trade message timed out; retained, retried on the recovery tick"
                         ),
-                        _ => eprintln!("trade message timed out; dropped; journal retained"),
+                        _ => crate::clock::stamped_eprintln!(
+                            "trade message timed out; dropped; journal retained"
+                        ),
                     },
                 }
             }
@@ -1773,7 +1792,7 @@ async fn run_loop<'a>(
             }
             Next::Tick => {
                 if let Err(error) = enqueue_recovery(j, sched).await {
-                    eprintln!("recovery scan deferred: {error}");
+                    crate::clock::stamped_eprintln!("recovery scan deferred: {error}");
                 }
                 // Display only: derived from the journal, never fed back into the state machine.
                 let now = now();
@@ -2113,7 +2132,7 @@ async fn maker_refund(
                 save(j, s).await?;
             }
             Ok(None) => {}
-            Err(e) => eprintln!("witness {}: {e}", s.id),
+            Err(e) => crate::clock::stamped_eprintln!("witness {}: {e}", s.id),
         }
     }
     let mut refund_started = j
@@ -2122,11 +2141,11 @@ async fn maker_refund(
         .is_some();
     if refund_started {
         if let Err(e) = mint::execute(home, j, &refund_id).await {
-            eprintln!("refund recovery {}: {e}", s.id);
+            crate::clock::stamped_eprintln!("refund recovery {}: {e}", s.id);
             let retired = match mint::failed_refund(j, &refund_id, &q.request.hash).await {
                 Ok(pre) => pre.is_some(),
                 Err(e) => {
-                    eprintln!("refund evidence {}: {e}", s.id);
+                    crate::clock::stamped_eprintln!("refund evidence {}: {e}", s.id);
                     false
                 }
             };
@@ -2162,11 +2181,11 @@ async fn maker_refund(
                 )
                 .await
                 {
-                    eprintln!("maker refund {}: {e}", s.id);
+                    crate::clock::stamped_eprintln!("maker refund {}: {e}", s.id);
                 }
             }
             Ok(_) => {}
-            Err(e) => eprintln!("refundable {}: {e}", s.id),
+            Err(e) => crate::clock::stamped_eprintln!("refundable {}: {e}", s.id),
         }
     }
     Ok(())

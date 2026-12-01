@@ -249,7 +249,7 @@ pub async fn receive(home: &Path, j: &Journal, mint: &str, raw: &str) -> Result<
     if let Some(mut r) = existing {
         // `refused` is terminal, so `resume` below only no-ops: a refusal is final.
         if let Err(error) = resume(home, j, &mut r).await {
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "receive {}: {}; attempt retained",
                 r.id,
                 crate::redact_reason(&format!("{error:#}"))
@@ -354,7 +354,7 @@ pub async fn receive(home: &Path, j: &Journal, mint: &str, raw: &str) -> Result<
     };
     j.put("receive", &r.id, &r).await?;
     if let Err(error) = resume(home, j, &mut r).await {
-        eprintln!(
+        crate::clock::stamped_eprintln!(
             "receive {}: {}; attempt retained",
             r.id,
             crate::redact_reason(&format!("{error:#}"))
@@ -612,7 +612,7 @@ pub async fn resume(home: &Path, j: &Journal, r: &mut Receipt) -> Result<()> {
     let result = r.result.clone().context("missing receive result")?;
     // Credit only DLEQ-verified proofs. Signed-but-unverifiable outputs need a human.
     if result.iter().any(|p| p.dleq.is_none()) {
-        eprintln!("receive {}: mint omitted DLEQ; quarantined", r.id);
+        crate::clock::stamped_eprintln!("receive {}: mint omitted DLEQ; quarantined", r.id);
         return finish(j, r, ReceiveState::Quarantined).await;
     }
     let w = wallet(home, &r.mint).await?;
@@ -630,7 +630,10 @@ pub async fn resume(home: &Path, j: &Journal, r: &mut Receipt) -> Result<()> {
     {
         Ok(()) => {}
         Err(cdk::Error::CouldNotVerifyDleq) => {
-            eprintln!("receive {}: DLEQ verification failed; quarantined", r.id);
+            crate::clock::stamped_eprintln!(
+                "receive {}: DLEQ verification failed; quarantined",
+                r.id
+            );
             return finish(j, r, ReceiveState::Quarantined).await;
         }
         Err(e) => return Err(e.into()),
@@ -712,7 +715,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
         if r.terminal() {
             if let Err(error) = release(home, j, &mut r).await {
                 failed = true;
-                eprintln!(
+                crate::clock::stamped_eprintln!(
                     "receive {}: release deferred: {}",
                     r.id,
                     crate::redact_reason(&format!("{error:#}"))
@@ -731,7 +734,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
         .await;
         if !matches!(item, Ok(Ok(()))) || !r.terminal() {
             failed = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "receive {}: recovery deferred ({}); attempt retained",
                 r.id,
                 crate::deferral_reason(&item, RECOVERY_ITEM_SECONDS)

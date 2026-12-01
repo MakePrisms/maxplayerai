@@ -864,7 +864,7 @@ async fn resume_withdraw_inner(
             // UNPAID and UNSPENT observations, never the error body alone.
             a.final_reply = true;
         } else {
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "withdrawal {}: no definitive melt reply; identical request retained",
                 a.id
             );
@@ -1004,7 +1004,7 @@ pub async fn recover_fundings(
         .await;
         if !matches!(item, Ok(Ok(()))) {
             failed = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "funding {}: recovery deferred ({}); authorization retained",
                 f.id,
                 crate::deferral_reason(&item, 120)
@@ -1026,7 +1026,7 @@ pub async fn recover_fundings(
         .await;
         if !matches!(item, Ok(Ok(()))) {
             failed = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "withdrawal {}: recovery deferred ({}); authorization retained",
                 a.id,
                 crate::deferral_reason(&item, 120)
