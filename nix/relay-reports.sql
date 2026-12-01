@@ -124,3 +124,46 @@ LEFT JOIN created c ON c.day = d.day
 LEFT JOIN deleted x ON x.day = d.day
 LEFT JOIN sent s ON s.day = d.day
 ORDER BY d.day;
+-- Team cohorts: one row per creation day (UTC) and team age in days, for building a "messages by day
+-- since the team was created" chart. A team is in its cohort's rows from day 0 (its creation day)
+-- through today, or through the day it was deleted. `teams` is how many of the cohort's teams were
+-- live for that age (so averages can divide by it), `active_teams` how many sent at least one message
+-- that day, and `messages` the kind-9 team messages sent that day, without deleted messages. The
+-- newest age of every cohort is today, which is still in progress.
+CREATE VIEW reports.team_cohorts AS
+WITH teams AS (
+    SELECT
+        community_id,
+        id,
+        (created_at AT TIME ZONE 'UTC')::date AS cohort_day,
+        coalesce((deleted_at AT TIME ZONE 'UTC')::date, (now() AT TIME ZONE 'UTC')::date) AS last_day
+    FROM public.channels
+    WHERE description LIKE 'maxplayer-team/1 %'
+),
+team_days AS (
+    SELECT t.community_id, t.id, t.cohort_day, a.day_n
+    FROM teams t
+    CROSS JOIN LATERAL generate_series(0, t.last_day - t.cohort_day) AS a(day_n)
+),
+sent AS (
+    SELECT
+        t.community_id,
+        t.id,
+        (e.created_at AT TIME ZONE 'UTC')::date - t.cohort_day AS day_n,
+        count(*) AS messages
+    FROM public.events e
+    JOIN teams t ON t.community_id = e.community_id AND t.id = e.channel_id
+    WHERE e.kind = 9
+      AND e.deleted_at IS NULL
+    GROUP BY 1, 2, 3
+)
+SELECT
+    d.cohort_day,
+    d.day_n,
+    count(*) AS teams,
+    count(s.messages) AS active_teams,
+    coalesce(sum(s.messages), 0) AS messages
+FROM team_days d
+LEFT JOIN sent s ON s.community_id = d.community_id AND s.id = d.id AND s.day_n = d.day_n
+GROUP BY d.cohort_day, d.day_n
+ORDER BY d.cohort_day, d.day_n;
