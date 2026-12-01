@@ -13,6 +13,7 @@
 //! override, so the whole 401 → credential fill → authorized retry dance is real git.
 #![cfg(unix)]
 
+mod exec_fixture;
 mod git_http_fixture;
 
 use std::fs;
@@ -49,7 +50,7 @@ fn init_test_env() {
         let helper_dir = temp("cred-helper");
         fs::create_dir_all(&helper_dir).expect("helper dir");
         let helper = helper_dir.join("git-credential-nostr-stub");
-        fs::write(
+        exec_fixture::write_executable(
             &helper,
             "#!/bin/sh\n\
              # NIP-98 stand-in: any `get` yields a static credential; the fixture only\n\
@@ -57,12 +58,7 @@ fn init_test_env() {
              if [ \"$1\" = \"get\" ]; then\n\
              \tprintf 'username=nostr\\npassword=nip98-test-token\\n'\n\
              fi\n",
-        )
-        .expect("write helper stub");
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = fs::metadata(&helper).expect("helper meta").permissions();
-        perms.set_mode(0o755);
-        fs::set_permissions(&helper, perms).expect("helper exec bit");
+        );
 
         // SAFETY (edition 2024 set_var): every test funnels through this Once before
         // spawning any git child; racing test threads block in call_once until the env

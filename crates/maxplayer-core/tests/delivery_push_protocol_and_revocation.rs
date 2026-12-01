@@ -17,9 +17,9 @@
 
 #![cfg(feature = "git-delivery")]
 
+mod exec_fixture;
 mod wedge;
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -53,12 +53,7 @@ fn scratch(label: &str) -> PathBuf {
 
 fn fixture(dir: &Path, body: &str) -> PathBuf {
     let path = dir.join("child.sh");
-    let mut file = std::fs::File::create(&path).expect("create fixture");
-    write!(file, "#!/bin/sh\n{body}").expect("write fixture");
-    drop(file);
-    let mut perms = std::fs::metadata(&path).expect("stat").permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
-    std::fs::set_permissions(&path, perms).expect("chmod");
+    exec_fixture::write_executable(&path, format!("#!/bin/sh\n{body}"));
     path
 }
 
