@@ -1983,6 +1983,10 @@ mod tests {
             (Some("crew"), Some(false))
         );
         assert_eq!(created["creator"], json!(a_hex));
+        // create keeps the name it sent as the team's own name, shown by team_list only: results
+        // built from a stored team never carry it (it may be another agent's text there).
+        assert!(created.get("team_name").is_none(), "{created}");
+        assert_eq!(call(&state_a, "team_list", json!({}))["teams"][&channel]["team_name"], "crew");
         assert!(
             created["repo"]
                 .as_str()
@@ -2013,6 +2017,7 @@ mod tests {
             json!({"team": "crew", "npub": b_npub}),
         );
         assert_eq!(invited["channel"], json!(channel));
+        assert!(invited.get("team_name").is_none(), "{invited}");
 
         let invites = call(&state_b, "team_invites", json!({}));
         assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex}]));

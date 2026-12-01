@@ -1203,10 +1203,68 @@ fn team_name_is_the_newest_plain_name_the_relay_signed() {
     }
     let unnamed = vec![signed(&relay, 39000, vec![vec!["d", CH]], 100)];
     assert_eq!(team_name(&unnamed, &key, CH), Some(None));
+    // Only channel metadata counts: a newer member list carrying a name tag is not one.
+    let other_kind = vec![meta(&relay, CH, "real", 100), signed(&relay, 39002, vec![vec!["d", CH], vec!["name", "wrong kind"]], 500)];
+    assert_eq!(team_name(&other_kind, &key, CH), Some(Some("real".into())));
+    // Equal created_at: the lower event id wins (NIP-01), whatever the order read.
+    let (x, y) = (meta(&relay, CH, "name x", 600), meta(&relay, CH, "name y", 600));
+    let (low, high) = if x.id.to_hex() < y.id.to_hex() { (x, y) } else { (y, x) };
+    let want = tag_value(&low, "name");
+    for events in [vec![low.clone(), high.clone()], vec![high, low]] {
+        assert_eq!(team_name(&events, &key, CH), Some(want.clone()));
+    }
     // A forged signature on a relay-keyed event does not count.
     let mut forged = meta(&relay, CH, "tampered", 400);
     forged.sig = meta(&relay, CH, "other text", 400).sig;
     assert_eq!(team_name(&[meta(&relay, CH, "real", 100), forged], &key, CH), Some(Some("real".into())));
+}
+
+/// `members` keeps the team name it reads in local state for `list`: a relay with no metadata
+/// leaves (and shows) the stored name, a newer metadata with no usable name clears it, and a state
+/// lock another command holds is skipped at once (the name read is still shown).
+#[tokio::test]
+async fn members_stores_the_team_name_without_waiting_for_a_busy_lock() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    let relay_key = Keys::generate();
+    let key = relay_key.public_key().to_hex();
+    let me = h.me();
+    let now = Timestamp::now().as_secs();
+    let stored = || h.load().unwrap().teams[CH].team_name.clone();
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.get_mut(CH).unwrap().team_name = Some("kept name".into());
+        h.save(&s).unwrap();
+    }
+    client.send_event(&signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"]], now)).await.unwrap();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("kept name"), Some("kept name")), "no metadata");
+
+    client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "new name"]], now)).await.unwrap();
+    let held = h.lock().unwrap();
+    let started = std::time::Instant::now();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?} for the lock", started.elapsed());
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("kept name")), "busy lock");
+    drop(held);
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("new name")));
+
+    client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "a: b"]], now + 1)).await.unwrap();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name, stored()), (None, None), "a newer unusable name clears it");
+}
+
+/// State written before `team_name` existed still loads, and a team with none writes no key.
+#[test]
+fn team_state_without_a_team_name_round_trips() {
+    let old = serde_json::json!({"teams": {CH: {"name": "crew", "channel": CH, "creator": "ab".repeat(32), "open": false}}});
+    let state: State = serde_json::from_value(old).unwrap();
+    assert_eq!(state.teams[CH].team_name, None);
+    let written = serde_json::to_value(&state.teams[CH]).unwrap();
+    assert!(written.get("team_name").is_none(), "{written}");
 }
 
 fn profile(keys: &Keys, content: &str, at: u64) -> Event {

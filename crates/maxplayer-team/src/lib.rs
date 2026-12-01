@@ -861,9 +861,13 @@ impl Home {
         invites.iter().map(|(c, o)| serde_json::json!({"channel": c, "creator": o})).collect()
     }
     /// A team (`team_join`, `team_create`, `team_invite`): `{name, channel, creator, open, repo}`;
-    /// an open channel has no `repo`.
+    /// an open channel has no `repo`. The stored `team_name` is left out: it is the creator's
+    /// unscreened text, shown only where a result says so (`members_json`, `list_json`).
     pub fn team_json(&self, team: &Team) -> Result<serde_json::Value> {
         let mut v = serde_json::to_value(team)?;
+        if let Some(map) = v.as_object_mut() {
+            map.remove("team_name");
+        }
         if !team.open {
             v["repo"] = self.repo_url(team)?.into();
         }
@@ -921,6 +925,12 @@ impl Home {
     /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
     /// holds it through a slow review. Without one, [`Home::lock_wait`] bounds the wait the same
     /// way (`watch`), so another process holding the lock cannot stop the watch for good.
+    /// The state lock if it is free now, without waiting.
+    fn try_lock(&self) -> Option<Lock> {
+        let file = private_file(&self.path("state.lock")).ok()?;
+        // SAFETY: valid owned descriptor; flock changes only its advisory lock.
+        (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(file))
+    }
     fn lock(&self) -> Result<Lock> {
         let file = private_file(&self.path("state.lock"))?;
         let give_up = self.lock_give_up();
@@ -1377,12 +1387,16 @@ impl Home {
             self.connected()
         );
         let client = client?;
-        let roster = match key {
+        let read = match key {
             Ok(key) => self.members_on(&client, &t.channel, &key).await,
             Err(e) => Err(format!("could not read the relay's key: {e}").into()),
         };
         close(client).await;
-        Ok((t, roster?))
+        let (mut roster, name) = read?;
+        roster.team_name = self.remember_team_name(&t.channel, name);
+        let mut t = t;
+        t.team_name = roster.team_name.clone();
+        Ok((t, roster))
     }
     /// [`Home::members`] for a relay whose key is already known.
     pub async fn members_signed_by(&self, channel: &str, relay_key: &str) -> Result<Roster> {
@@ -1390,11 +1404,15 @@ impl Home {
             return Err("ran out of time; the member list was not read".into());
         }
         let client = self.connected().await?;
-        let roster = self.members_on(&client, channel, relay_key).await;
+        let read = self.members_on(&client, channel, relay_key).await;
         close(client).await;
-        roster
+        let (mut roster, name) = read?;
+        roster.team_name = self.remember_team_name(channel, name);
+        Ok(roster)
     }
-    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<Roster> {
+    /// The roster (its `team_name` unset) and the team name read with it ([`team_name`]), for
+    /// [`Home::remember_team_name`] once the relay connection is closed.
+    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<(Roster, Option<Option<String>>)> {
         let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
         let lists: Vec<Event> = client
             .fetch_events(
@@ -1440,22 +1458,22 @@ impl Home {
         // The relay orders by its own join record, which a re-add does not move; sorted by the add
         // time shown, the list reads in order. Stable, so equal times keep the relay's order.
         members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
-        let team_name = self.remember_team_name(channel, team_name(&lists, relay_key, channel)).await;
-        Ok(Roster { members, incomplete, team_name })
+        Ok((Roster { members, incomplete, team_name: None }, team_name(&lists, relay_key, channel)))
     }
     /// Keep a joined team's relay name (`read`, from [`team_name`]) in local state for `list`,
-    /// and return the name to show: the one read, or the stored one when the relay returned no
-    /// metadata. Storing is best effort: a state that cannot be locked or saved keeps the old name.
-    async fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
-        let stored = self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
-        let Some(fresh) = read else { return stored };
-        if fresh != stored {
-            if let Ok(_lock) = self.lock_async().await {
-                if let Ok(mut state) = self.load() {
-                    if let Some(t) = state.teams.get_mut(channel) {
-                        t.team_name = fresh.clone();
-                        let _ = self.save(&state);
-                    }
+    /// and return the name to show: the one read, or, when the relay returned no metadata (e.g.
+    /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
+    /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
+    /// next read stores it.
+    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
+        let Some(fresh) = read else {
+            return self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
+        };
+        if let Some(_lock) = self.try_lock() {
+            if let Ok(mut state) = self.load() {
+                if let Some(t) = state.teams.get_mut(channel).filter(|t| t.team_name != fresh) {
+                    t.team_name = fresh.clone();
+                    let _ = self.save(&state);
                 }
             }
         }
