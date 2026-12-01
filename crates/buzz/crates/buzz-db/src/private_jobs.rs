@@ -112,6 +112,10 @@ impl Db {
         job: &PrivateJobRepo,
     ) -> Result<bool> {
         let mut tx = self.pool.begin().await?;
+        // MAXPLAYER: the 0090-era write-fence trigger and the community foreign key are
+        // gone (see runtime/migration.rs and 100028), so admit the write the way upstream's
+        // own writers do: shared deletion lock, then an active, untombstoned community.
+        crate::deletion::guard_community_write(&mut tx, community).await?;
         sqlx::query("INSERT INTO private_job_repositories(community_id,buyer,job_id,offer_id,target,service) VALUES($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING")
             .bind(community.as_uuid()).bind(&job.buyer).bind(&job.job_id).bind(&job.offer_id).bind(&job.target).bind(&job.service).execute(&mut *tx).await?;
         let row=sqlx::query("SELECT offer_id,target,service,seller,award_id,closed FROM private_job_repositories WHERE community_id=$1 AND buyer=$2 AND job_id=$3 FOR UPDATE")
@@ -550,6 +554,71 @@ mod postgres_tests {
             .unwrap();
         assert!(closed.closed);
         assert!(!closed.can_create_ref(&seller, &delivery, &zero, &oid));
+        pool.close().await;
+    }
+    // MAXPLAYER: with the trigger and the community FK retired, the writer itself must
+    // refuse fenced, quiescing, tombstoned and missing communities.
+    #[tokio::test]
+    #[ignore = "requires disposable Postgres via PRIVATE_JOB_TEST_DATABASE_URL"]
+    async fn ensure_private_job_repo_refuses_unadmitted_communities() {
+        let url = std::env::var("PRIVATE_JOB_TEST_DATABASE_URL")
+            .expect("explicit disposable test database required");
+        let pool = PgPool::connect(&url).await.unwrap();
+        crate::migration::run_migrations(&pool).await.unwrap();
+        let db = Db::from_pool(pool.clone());
+        let job = |n: u8| PrivateJobRepo {
+            buyer: format!("{n:02x}").repeat(32),
+            job_id: "22".repeat(32),
+            offer_id: format!("{:02x}", n.wrapping_add(1)).repeat(32),
+            target: None,
+            seller: None,
+            award_id: None,
+            service: "44".repeat(32),
+            closed: false,
+            input_frozen: false,
+            session: false,
+        };
+        let community = |id: Uuid| CommunityId::from_uuid(id);
+        let mut ids = vec![];
+        for _ in 0..4 {
+            let id = Uuid::new_v4();
+            sqlx::query("INSERT INTO communities(id,host) VALUES($1,$2)")
+                .bind(id)
+                .bind(format!("{}.example.invalid", id))
+                .execute(&pool)
+                .await
+                .unwrap();
+            ids.push(id);
+        }
+        assert!(db.ensure_private_job_repo(community(ids[0]), &job(0x10)).await.unwrap());
+        for (id, state) in [(ids[1], "quiescing"), (ids[2], "fenced")] {
+            sqlx::query("UPDATE communities SET deletion_state = $2 WHERE id = $1")
+                .bind(id)
+                .bind(state)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        sqlx::query("UPDATE communities SET deleted_at = now() WHERE id = $1")
+            .bind(ids[3])
+            .execute(&pool)
+            .await
+            .unwrap();
+        for id in [ids[1], ids[2], ids[3], Uuid::new_v4()] {
+            let refused = db.ensure_private_job_repo(community(id), &job(0x20)).await;
+            assert!(
+                matches!(refused, Err(crate::DbError::AccessDenied(_))),
+                "community {id} admitted a private-job write: {refused:?}"
+            );
+            let rows: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM private_job_repositories WHERE community_id = $1",
+            )
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(rows, 0);
+        }
         pool.close().await;
     }
 }
