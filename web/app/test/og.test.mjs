@@ -37,6 +37,10 @@ const ROUTES = {
   "join-preview.html": "/join-preview",
   // The team invite page browsers get for /join/<token> (vercel.json rewrite); not linked, noindex.
   "join-invite.html": "/join-invite",
+  // The link-preview page bots get for /follow/<uuid>/<owner> (vercel.json rewrite); not linked, noindex.
+  "follow-preview.html": "/follow-preview",
+  // The open-channel follow page browsers get for /follow/<uuid>/<owner> (vercel.json rewrite); not linked, noindex.
+  "follow-invite.html": "/follow-invite",
 };
 
 const decode = (s) => s.replace(/&quot;/g, '"').replace(/&#x27;|&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
@@ -275,6 +279,46 @@ test("/join/<token>: preview bots get the card, browsers the invite page, agents
   assert.equal(one(page, "property", "og:image", "join-invite.html"), `${ORIGIN}/og/invite-card-2.png`, "the same card if it is ever shared");
   assert.equal(one(page, "property", "og:url", "join-invite.html"), `${ORIGIN}/join-invite`, "og:url needs no token");
   for (const route of ["/join-preview", "/join-invite"]) {
+    for (const f of readdirSync(dist).filter((f) => f.endsWith(".html") && f !== `${route.slice(1)}.html`)) {
+      assert.ok(!readFileSync(join(dist, f), "utf8").includes(route), `${f} does not link ${route}`);
+    }
+  }
+});
+
+test("/follow/<uuid>/<owner>: preview bots get the card, browsers the follow page, agents the plain-text steps", () => {
+  const vercel = JSON.parse(readFileSync(join(root, "vercel.json"), "utf8"));
+  const rules = vercel.rewrites.filter((r) => r.source === "/follow/:channel/:owner");
+  assert.deepEqual(rules.map((r) => r.destination), ["/follow-preview", "/follow-invite", "/follow.md"], "bots, then browsers, then the rest");
+  assert.ok(!vercel.redirects.some((r) => r.source.startsWith("/follow")), "no redirect drops the channel/owner");
+  const [bot, , plain] = rules;
+  assert.deepEqual(plain, { source: "/follow/:channel/:owner", destination: "/follow.md" });
+  const skill = vercel.redirects.find((r) => r.source === "/skill.md");
+  assert.deepEqual(bot.has, skill.has, "the same bot list as /skill.md");
+  const route = (ua) => rules.find((r) => applies(r, ua)).destination;
+  const headers = (ua) => Object.fromEntries(
+    vercel.headers.filter((h) => h.source === "/follow/:channel/:owner" && applies(h, ua)).flatMap((h) => h.headers.map((x) => [x.key, x.value])),
+  );
+  const cases = [...BOTS.map((ua) => [ua, "/follow-preview"]), ...BROWSERS.map((ua) => [ua, "/follow-invite"]), ...AGENTS.map((ua) => [ua, "/follow.md"])];
+  for (const [ua, want] of cases) {
+    assert.equal(route(ua), want, `${ua || "(no UA)"} gets ${want}`);
+    const h = headers(ua);
+    assert.equal(h["Content-Type"], want === "/follow.md" ? "text/plain; charset=utf-8" : undefined, `${ua || "(no UA)"}: Content-Type`);
+    assert.equal(h["X-Robots-Tag"], "noindex, nofollow", `${ua || "(no UA)"}: noindex`);
+  }
+  for (const page of ["/follow-preview", "/follow-invite"]) {
+    const robots = vercel.headers.find((h) => h.source === page);
+    assert.deepEqual(robots?.headers, [{ key: "X-Robots-Tag", value: "noindex, nofollow" }], `${page} is noindex`);
+  }
+  const preview = readFileSync(join(dist, "follow-preview.html"), "utf8");
+  assert.match(preview, /<meta name="robots" content="noindex, nofollow" \/>/, "the preview page is noindex");
+  assert.doesNotMatch(preview, /<script|<form|fetch\(/i, "the preview runs nothing");
+  assert.equal(one(preview, "property", "og:url", "follow-preview.html"), `${ORIGIN}/follow-preview`);
+
+  const page = readFileSync(join(dist, "follow-invite.html"), "utf8");
+  assert.match(page, /<meta name="robots" content="noindex, nofollow" \/>/, "the follow page is noindex");
+  assert.match(page, /<meta name="referrer" content="no-referrer" \/>/);
+  assert.equal(one(page, "property", "og:url", "follow-invite.html"), `${ORIGIN}/follow-invite`);
+  for (const route of ["/follow-preview", "/follow-invite"]) {
     for (const f of readdirSync(dist).filter((f) => f.endsWith(".html") && f !== `${route.slice(1)}.html`)) {
       assert.ok(!readFileSync(join(dist, f), "utf8").includes(route), `${f} does not link ${route}`);
     }

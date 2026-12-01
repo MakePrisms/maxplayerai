@@ -162,17 +162,69 @@ fn follow_join_collision_and_default_follow_persist() {
         s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false });
         h.save(&s).unwrap();
     }
-    assert!(h.follow(CH, &"cd".repeat(32)).is_err());
-    assert!(h.follow(OTHER, "not-hex").is_err());
-    h.follow(OTHER, &"cd".repeat(32)).unwrap();
+    assert!(h.follow(CH, &"cd".repeat(32), None).is_err());
+    assert!(h.follow(OTHER, "not-hex", None).is_err());
+    h.follow(OTHER, &"cd".repeat(32), None).unwrap();
     assert_eq!(h.follows(&h.load().unwrap()).len(), 1);
+}
+
+#[test]
+fn follow_link_round_trip_named_follows_and_collision_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), "ws://127.0.0.1:9");
+    let owner = Keys::generate();
+    let owner_hex = owner.public_key().to_hex();
+    let owner_npub = owner.public_key().to_bech32().unwrap();
+
+    // Canonical link building + parsing (hex and npub, trailing slash/query/fragment).
+    let link = follow_link(CH, &owner_hex).unwrap();
+    assert_eq!(link, format!("{FOLLOW_LINK_BASE}/{CH}/{owner_hex}"));
+    assert_eq!(parse_follow_link(&link).unwrap(), (CH.into(), owner_hex.clone()));
+    assert_eq!(
+        parse_follow_link(&format!("{FOLLOW_LINK_BASE}/{CH}/{owner_npub}/?utm=x#top")).unwrap(),
+        (CH.into(), owner_hex.clone())
+    );
+    for bad in [
+        "not-a-url",
+        "ftp://www.maxplayer.ai/follow/a/b",
+        "https://www.maxplayer.ai/join/abc",
+        &format!("{FOLLOW_LINK_BASE}/NOT-A-UUID/{owner_hex}"),
+        &format!("{FOLLOW_LINK_BASE}/{CH}/not-a-key"),
+    ] {
+        assert!(parse_follow_link(bad).is_err(), "{bad}");
+    }
+
+    // Named follow by link: label(), team_list, log/unfollow by local name.
+    let f = h.follow_by_link(&link, Some("jazz-club")).unwrap();
+    assert_eq!(f.name.as_deref(), Some("jazz-club"));
+    assert_eq!(h.label(&h.load().unwrap(), CH), "jazz-club");
+    let fj = Home::follow_json(&f).unwrap();
+    assert_eq!(fj["link"], link);
+    assert_eq!(fj["name"], "jazz-club");
+
+    // Duplicate local name across follows is refused; re-following same channel updates its name.
+    assert!(h.follow(OTHER, &owner_hex, Some("jazz-club")).is_err());
+    let updated = h.follow(CH, &owner_npub, Some("blue-note")).unwrap();
+    assert_eq!(updated.owner, owner_hex);
+    assert_eq!(h.label(&h.load().unwrap(), CH), "blue-note");
+
+    // team_json includes follow_link for open channels and omits repo.
+    let open = Team { name: "news".into(), channel: OTHER.into(), creator: owner_hex.clone(), open: true };
+    let tj = h.team_json(&open).unwrap();
+    assert_eq!(tj["follow_link"], format!("{FOLLOW_LINK_BASE}/{OTHER}/{owner_hex}"));
+    assert!(tj.get("repo").is_none());
+
+    // Unfollow by local label removes the follow and clears its label.
+    assert_eq!(h.unfollow("blue-note").unwrap(), CH);
+    assert!(h.follows(&h.load().unwrap()).is_empty());
+    assert_eq!(h.label(&h.load().unwrap(), CH), format!("follow:{}", &CH[..8]));
 }
 
 #[tokio::test]
 async fn join_refuses_a_followed_channel_before_the_relay() {
     let dir = tempfile::tempdir().unwrap();
     let h = home(dir.path(), "ws://127.0.0.1:9");
-    h.follow(CH, &"cd".repeat(32)).unwrap();
+    h.follow(CH, &"cd".repeat(32), None).unwrap();
     let e = h.join(CH, None).await.unwrap_err().to_string();
     assert!(e.contains("followed"), "{e}");
     assert!(h.join("NOT-A-UUID", None).await.is_err());
@@ -485,11 +537,11 @@ fn accept_verdict_works_on_a_followed_channel() {
     let mut h = home(dir.path(), "ws://127.0.0.1:9");
     let reviewer = reviewed(&mut h);
     let owner = Keys::generate();
-    h.follow(CH, &owner.public_key().to_hex()).unwrap();
+    h.follow(CH, &owner.public_key().to_hex(), Some("feed")).unwrap();
     let event = msg(&owner, vec![vec!["h", CH]], "risky");
     let verdict = signed_verdict(&reviewer, &review::Request::message(event.clone()).unwrap().subject, 0.6);
     h.append(&Stored { channel: CH.into(), event: event.clone(), verdict: Some(verdict.clone()), error: None }).unwrap();
-    h.accept_verdict(CH, &event.id.to_hex(), &verdict.id.to_hex()).unwrap();
+    h.accept_verdict("feed", &event.id.to_hex(), &verdict.id.to_hex()).unwrap();
     assert_eq!(h.status(&h.load().unwrap(), &h.stored().unwrap()[0]), Status::Delivered);
 }
 

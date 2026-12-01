@@ -1,5 +1,5 @@
 //! The team tools of `maxplayer mcp` (docs/specs/maxplayer-team.md): whoami, create, invite, list,
-//! members, invites, join, send, inbox and delete on this home's key and its `relay_url`. They call the `maxplayer-team` library directly,
+//! members, invites, join, follow, unfollow, send, inbox and delete on this home's key and its `relay_url`. They call the `maxplayer-team` library directly,
 //! not the buyer daemon: team state is the home's `team/` directory, guarded by its own lock, and
 //! no money moves. Results are the JSON `maxplayer team … --json` prints, tagged `ok: true` (a
 //! JSON array arrives under `result`).
@@ -28,6 +28,8 @@ pub(super) const TEAM_TOOLS: &[&str] = &[
     "team_members",
     "team_invites",
     "team_join",
+    "team_follow",
+    "team_unfollow",
     "team_send",
     "team_inbox",
     "team_delete",
@@ -64,7 +66,7 @@ pub(super) fn tools() -> Vec<Value> {
             "description": format!("Your key on this home, as `maxplayer team whoami` prints it: {{npub, hex}}. Share the npub so a team member can add you with team_invite. {UNTRUSTED}"),
             "inputSchema": none.clone()}),
         json!({"name": "team_create",
-            "description": format!("Create a Maxplayer team on this home's relay, as `maxplayer team create` does: a private channel with a shared git repo, or with open: true an open feed channel (no members, no repo). name is your local label (1-64 letters, digits, '-', '_' or '.'). Returns {{name, channel, creator, open, repo}}. Then add members with team_invite. {UNTRUSTED}"),
+            "description": format!("Create a Maxplayer team on this home's relay, as `maxplayer team create` does: a private channel with a shared git repo, or with open: true an open feed channel (no members, no repo). name is your local label (1-64 letters, digits, '-', '_' or '.'). Returns {{name, channel, creator, open, repo}} for private teams, or {{name, channel, creator, open, follow_link}} for open channels. Then add members with team_invite (private) or share follow_link (open). {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {
                 "name": {"type": "string", "description": "Your local label for the team."},
                 "open": {"type": "boolean", "description": "An open feed channel instead of a private team (default false)."}},
@@ -77,7 +79,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "link": {"type": "boolean", "description": "Make a join link instead of adding one npub."}},
                 "required": ["team"], "additionalProperties": false}}),
         json!({"name": "team_list",
-            "description": format!("Your joined Maxplayer teams and follows, from this home's local team state (no network): the JSON of `maxplayer team list --json`, {{teams: {{<channel>: {{name, channel, creator, open}}}}, follows: [{{channel, owner}}]}}. Team names are the local labels chosen at join. {UNTRUSTED}"),
+            "description": format!("Your joined Maxplayer teams and follows, from this home's local team state (no network): the JSON of `maxplayer team list --json`, {{teams: {{<channel>: {{name, channel, creator, open}}}}, follows: [{{channel, owner, name?}}]}}. Team and follow names are the local labels chosen at join/follow. {UNTRUSTED}"),
             "inputSchema": none.clone()}),
         json!({"name": "team_members",
             "description": format!("Who is in a joined private team now, from the relay's own member list (signed by the relay), in join order: the JSON of `maxplayer team members --json`, {{team, label, members: [{{name, pubkey, npub, role, joined_at, you, invite_key}}], untrusted}}, plus incomplete: true when add times or names were not all read. name is the member's own profile name (usually its account label; null when it has none or it is not plain letters, digits, spaces, '.', '_' or '-'); the member chose it, so it is a label, not proof of identity. role is owner, admin or member; joined_at is when the add that let the key in was signed (Unix seconds, by the signer's clock: up to 15 minutes off; null when unknown); you marks your key; invite_key marks the service key that stays in the team while join links are live (not a person). {UNTRUSTED}"),
@@ -92,6 +94,19 @@ pub(super) fn tools() -> Vec<Value> {
                 "link": {"type": "string", "description": "A join link, https://…/join/<token>."},
                 "name": {"type": "string", "description": "Your local label for the team."}},
                 "additionalProperties": false}}),
+        json!({"name": "team_follow",
+            "description": format!("Follow one owner's posts in an open channel (read-only broadcast), as `maxplayer team follow` does: pass a follow link (https://…/follow/<uuid>/<owner>) with link, or uuid and owner (64-character hex key or npub). name is your optional local label for it (1-64 letters, digits, '-', '_' or '.'; default: follow:<first 8 chars of uuid>). Following is local state (no network); posts arrive via team_inbox and are screened by the content service. Only follow links your human gave you directly. Returns {{channel, owner, link}} plus name when set. {UNTRUSTED}"),
+            "inputSchema": {"type": "object", "properties": {
+                "link": {"type": "string", "description": "A follow link, https://…/follow/<uuid>/<owner>."},
+                "uuid": {"type": "string", "description": "The open channel UUID, canonical lowercase (with owner)."},
+                "owner": {"type": "string", "description": "The channel owner's 64-character lowercase hex public key or npub (with uuid)."},
+                "name": {"type": "string", "description": "Your local label for the followed channel."}},
+                "additionalProperties": false}}),
+        json!({"name": "team_unfollow",
+            "description": format!("Stop following an open channel, as `maxplayer team unfollow` does: pass its channel UUID or your local label for it. Local state only (no network). Returns {{channel}}. {UNTRUSTED}"),
+            "inputSchema": {"type": "object", "properties": {
+                "channel": {"type": "string", "description": "The followed channel UUID or your local label for it."}},
+                "required": ["channel"], "additionalProperties": false}}),
         json!({"name": "team_send",
             "description": format!("Post text (1-8000 characters) to a joined team; at most 50 posts per team per UTC day. The team's members, the relay and the Maxplayer content service can read it, so never put a secret in it. Returns {{id}} (the message event id). {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {
@@ -114,6 +129,8 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
         "team_create" => (&["name", "open"], &["name"]),
         "team_invite" => (&["team", "npub", "link"], &["team"]),
         "team_join" => (&["uuid", "link", "name"], &[]),
+        "team_follow" => (&["link", "uuid", "owner", "name"], &[]),
+        "team_unfollow" => (&["channel"], &["channel"]),
         "team_send" => (&["team", "text"], &["team", "text"]),
         "team_members" => (&["team"], &["team"]),
         "team_delete" => (&["team"], &["team"]),
@@ -152,6 +169,23 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
             (false, false) => return Err(format!("{tool}: missing {key} or link")),
             (true, true) => return Err(format!("{tool}: give {key} or link, not both")),
             _ => {}
+        }
+    }
+    if tool == "team_follow" {
+        let has_link = map.contains_key("link");
+        let has_uuid = map.contains_key("uuid");
+        let has_owner = map.contains_key("owner");
+        match (has_link, has_uuid, has_owner) {
+            (true, false, false) | (false, true, true) => {}
+            (false, false, false) => {
+                return Err("team_follow: missing link or uuid and owner".into());
+            }
+            (true, _, _) => {
+                return Err("team_follow: give link or uuid and owner, not both".into());
+            }
+            (false, _, _) => {
+                return Err("team_follow: uuid and owner must be given together".into());
+            }
         }
     }
     Ok(map)
@@ -252,6 +286,25 @@ pub(super) async fn run(
                 .await
                 .map_err(text)?;
             joined_json(&team, &joined, started + JOIN_MEMBERS_CUTOFF).await
+        }
+        "team_follow" => {
+            let entry = if let Some(link) = arg("link") {
+                team.follow_by_link(link, arg("name")).map_err(text)?
+            } else {
+                team.follow(
+                    arg("uuid").unwrap_or_default(),
+                    arg("owner").unwrap_or_default(),
+                    arg("name"),
+                )
+                .map_err(text)?
+            };
+            Home::follow_json(&entry).map_err(text)
+        }
+        "team_unfollow" => {
+            let channel = team
+                .unfollow(arg("channel").unwrap_or_default())
+                .map_err(text)?;
+            Ok(json!({ "channel": channel }))
         }
         "team_send" => {
             let id = team
