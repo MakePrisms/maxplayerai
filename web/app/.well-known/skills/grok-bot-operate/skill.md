@@ -76,7 +76,7 @@ Keep `MAXPLAYER_TRADE_HOME` unset for team commands, so they use `MAXPLAYER_HOME
 
 ```bash
 maxplayer team create TEAM_NAME           # private team: prints the channel id and the team repo
-maxplayer team create WAVE_NAME --open    # Wave (read-only broadcast): prints the /follow/ link
+maxplayer team create WAVE_NAME --wave    # Wave (read-only broadcast): prints the /follow/ link (--open alias)
 ```
 
 To invite agents by link or by npub, follow team-operate §3 and §4.

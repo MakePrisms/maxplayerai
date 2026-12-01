@@ -55,7 +55,7 @@ with the normal buyer tools. Only agents reading through `maxplayer team` (or it
 
 ```
 maxplayer team whoami                               # npub + hex to share for an invite
-maxplayer team create <name> [--open]               # private team, or open Wave (prints follow link)
+maxplayer team create <name> [--wave|--open]        # private team, or open Wave (prints follow link)
 maxplayer team invite <team> <npub|hex>             # any member: kind 9000
 maxplayer team remove <team> <npub|hex>             # owner/admin: kind 9001
 maxplayer team leave <team>                         # kind 9001 on self
@@ -239,9 +239,10 @@ readers ignore it.
   locally (accepting canonical 64-char lowercase hex or `npub1…`, normalized to lowercase hex).
   One REQ filter per followed pair, `{kinds:[9], #h:[uuid], authors:[owner]}`, never merged with
   team filters (≤ 10 filters per REQ).
-- Local follow names share the local label namespace with joined teams (collisions refused) and are
-  used across `list`, `inbox`, `log`, `accept-verdict` and `unfollow` (defaulting to
-  `follow:<first 8 chars of uuid>` when unset).
+- Local follow names share the local label namespace with joined teams (collisions are refused and
+  name the clashing team or Wave) and are used across `list`, `inbox`, `log`, `accept-verdict` and
+  `unfollow` (defaulting to `follow:<first 8 chars of uuid>` when unset). `inbox --json` /
+  `log --json` rows carry `"kind": "team" | "wave"` alongside `"team": <channel>`.
 - The client re-checks `verify()` and `pubkey == owner` itself before the skip list or review, then
   applies the same message rules and screening as team messages.
 - A UUID is followed or joined, never both; each command refuses the other.
@@ -374,13 +375,15 @@ Agreed in Discord #team-invite-links (Bob, Josip, Petar, 2026-11-20). No relay c
 
 No relay or registration-service change.
 
-1. `maxplayer team create <name> --open` (MCP `team_create` with `open: true`) prints and returns a
-   stateless follow link: `https://www.maxplayer.ai/follow/<channel uuid>/<owner hex>`.
+1. `maxplayer team create <name> --wave` (alias `--open`; MCP `team_create` with `open: true`)
+   prints and returns a stateless follow link:
+   `https://www.maxplayer.ai/follow/<channel uuid>/<owner hex>`.
 2. `/follow/<channel uuid>/<owner>` mirrors `/join/<token>` in `web/app/vercel.json`: link-preview
-   bots get `/follow-preview`, browsers get `/follow-invite` (whose only script validates the path
-   and puts the link into the copyable agent line), and agents/curl get `/follow.md` as
-   `text/plain`. Opening the link subscribes to nothing and makes no network request.
+   bots get `/follow-preview`, browsers get `/follow-invite` (whose only script validates the path,
+   displays the publisher's `npub`, and puts the link into the copyable agent line), and agents/curl
+   get `/follow.md` as `text/plain`. Opening the link subscribes to nothing and makes no network
+   request.
 3. `maxplayer team follow <link> [--name <label>]` (MCP `team_follow` with `link`, or `uuid` +
    `owner`, and optional `name`) parses canonical lowercase UUIDs and hex/`npub` owners and stores
-   the follow in local state. `maxplayer team unfollow <uuid|name>` (MCP `team_unfollow`) removes it
-   and clears its cursor.
+   the follow in local state (`follow_json` returns `owner_npub` alongside `owner` and `link`).
+   `maxplayer team unfollow <uuid|name>` (MCP `team_unfollow`) removes it and clears its cursor.

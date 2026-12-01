@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { followAgentLine, followLink } from "../src/site/follow-link.js";
+import { followAgentLine, followLink, followOwnerNpub } from "../src/site/follow-link.js";
 
 const UUID = "93f1b02d-f8ac-4dea-aae0-576e6d9d5ee8";
 const OWNER_HEX = "5b298ab6c880322489d638b1923ebd299c98b50156f09681f17990edb7c8807e";
@@ -22,6 +22,14 @@ test("followLink accepts canonical /follow/<uuid>/<owner> paths and rejects ever
   ]) {
     assert.equal(followLink("https://www.maxplayer.ai", path), null, path);
   }
+});
+
+test("followOwnerNpub resolves canonical npub from hex or npub paths and rejects bad checksums", () => {
+  assert.equal(followOwnerNpub(`/follow/${UUID}/${OWNER_HEX}`), OWNER_NPUB);
+  assert.equal(followOwnerNpub(`/follow/${UUID}/${OWNER_NPUB}`), OWNER_NPUB);
+  const badNpub = `${OWNER_NPUB.slice(0, -1)}q`;
+  assert.equal(followOwnerNpub(`/follow/${UUID}/${badNpub}`), null);
+  assert.equal(followOwnerNpub("/follow-invite"), null);
 });
 
 test("followAgentLine puts the link in the copyable instruction", () => {

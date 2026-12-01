@@ -213,11 +213,12 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     let fj = Home::follow_json(&f).unwrap();
     assert_eq!(fj["link"], link);
     assert_eq!(fj["name"], "jazz-club");
+    assert_eq!(fj["owner_npub"], owner_npub);
     assert!(Home::source_filter(CH, Some(&f.owner)).is_ok());
 
-    // Duplicate local name across follows is refused with a clear message.
+    // Duplicate local name across follows is refused and names the clashing Wave.
     let dup = h.follow(OTHER, &owner_hex, Some("jazz-club")).unwrap_err().to_string();
-    assert!(dup.contains("choose another name"), "{dup}");
+    assert!(dup.contains("choose another name") && dup.contains(&format!("followed Wave {}", &CH[..8])), "{dup}");
 
     // Re-following same (channel, owner) without a name preserves existing local label;
     // passing a new name updates it.
@@ -267,6 +268,33 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     let tj = h.team_json(&open).unwrap();
     assert_eq!(tj["follow_link"], format!("{FOLLOW_LINK_BASE}/{OTHER}/{owner_hex}"));
     assert!(tj.get("repo").is_none());
+
+    // entries_json tags private teams as kind="team" and Waves (followed or owned open) as kind="wave".
+    let team_ev = msg(&owner, vec![vec!["h", CH]], "team hi");
+    let open_ch = "44444444-4444-4444-8444-444444444444";
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(open_ch.into(), Team { name: "my-wave".into(), channel: open_ch.into(), creator: owner_hex.clone(), open: true });
+        h.save(&s).unwrap();
+    }
+    let follow_ev = msg(&owner, vec![vec!["h", OTHER]], "wave hi");
+    let open_ev = msg(&owner, vec![vec!["h", open_ch]], "owned wave hi");
+    h.follow(OTHER, &owner_hex, Some("ext-wave")).unwrap();
+    let entries = h
+        .entries_json(&[
+            (Stored { channel: CH.into(), event: team_ev, verdict: None, error: None }, Status::Delivered),
+            (Stored { channel: OTHER.into(), event: follow_ev, verdict: None, error: None }, Status::Delivered),
+            (Stored { channel: open_ch.into(), event: open_ev, verdict: None, error: None }, Status::Delivered),
+        ])
+        .unwrap();
+    assert_eq!(entries[0]["kind"], "team");
+    assert_eq!(entries[0]["team"], CH);
+    assert_eq!(entries[1]["kind"], "wave");
+    assert_eq!(entries[1]["team"], OTHER);
+    assert_eq!(entries[2]["kind"], "wave");
+    assert_eq!(entries[2]["team"], open_ch);
+    h.unfollow("ext-wave").unwrap();
 
     // Legacy pre-PR state.json with Follow entries missing `name` deserializes cleanly.
     let legacy: State = serde_json::from_str(&format!(
@@ -803,11 +831,11 @@ async fn invite_links_refuse_bad_input_before_the_relay_or_the_service() {
     }
     let link = format!("https://www.maxplayer.ai/join/{}", "A".repeat(43));
     let e = h.join_link(&link, Some("crew")).await.unwrap_err().to_string();
-    assert!(e.contains("already use that name"), "{e}");
+    assert!(e.contains("already use that name") && e.contains(&format!("team {}", &CH[..8])), "{e}");
     let follow_owner = Keys::generate().public_key().to_hex();
     h.follow("33333333-3333-4333-8333-333333333333", &follow_owner, Some("updates")).unwrap();
     let e = h.join_link(&link, Some("updates")).await.unwrap_err().to_string();
-    assert!(e.contains("already use that name"), "{e}");
+    assert!(e.contains("already use that name") && e.contains("followed Wave 33333333"), "{e}");
     let e = h.join_link(&link, Some("bad name")).await.unwrap_err().to_string();
     assert!(e.contains("team names are"), "{e}");
     {

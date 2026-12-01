@@ -896,9 +896,11 @@ impl Home {
         }
         Ok(v)
     }
-    /// A follow (`team_follow`): `{channel, owner, link}` plus `name` when a local label was set.
+    /// A follow (`team_follow`): `{channel, owner, owner_npub, link}` plus `name` when a local
+    /// label was set.
     pub fn follow_json(follow: &Follow) -> Result<serde_json::Value> {
         let mut v = serde_json::to_value(follow)?;
+        v["owner_npub"] = PublicKey::from_hex(&follow.owner)?.to_bech32()?.into();
         v["link"] = follow_link(&follow.channel, &follow.owner)?.into();
         Ok(v)
     }
@@ -923,12 +925,17 @@ impl Home {
     }
     /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key
     /// and the text of a message that passed review; never channel names, about text or tags.
+    /// `kind` is `"wave"` for followed Waves and owned open Waves, `"team"` for private teams.
     pub fn entries_json(&self, rows: &[(Stored, Status)]) -> Result<serde_json::Value> {
         let state = self.load()?;
         Ok(rows
             .iter()
             .map(|(s, st)| {
-                let mut v = serde_json::json!({"team": s.channel, "label": self.label(&state, &s.channel),
+                let kind = match state.teams.get(&s.channel) {
+                    Some(t) if !t.open => "team",
+                    _ => "wave",
+                };
+                let mut v = serde_json::json!({"team": s.channel, "kind": kind, "label": self.label(&state, &s.channel),
                     "id": s.event.id.to_hex(), "from": s.event.pubkey.to_hex(), "at": s.event.created_at.as_secs()});
                 match st {
                     Status::Delivered => v["text"] = s.event.content.clone().into(),
@@ -1201,13 +1208,32 @@ impl Home {
 
     // ---- team management -----------------------------------------------------------------
 
+    /// If another joined team or followed Wave already uses `name`, describe which one
+    /// (`"team <id8>"`, `"Wave <id8>"`, or `"followed Wave <id8>"`).
+    fn name_collision(&self, state: &State, name: &str, skip_channel: Option<&str>) -> Option<String> {
+        if let Some(t) = state
+            .teams
+            .values()
+            .find(|t| t.name == name && Some(t.channel.as_str()) != skip_channel)
+        {
+            let kind = if t.open { "Wave" } else { "team" };
+            return Some(format!("{kind} {}", short(&t.channel)));
+        }
+        if let Some(f) = self
+            .follows(state)
+            .into_iter()
+            .find(|f| f.name.as_deref() == Some(name) && Some(f.channel.as_str()) != skip_channel)
+        {
+            return Some(format!("followed Wave {}", short(&f.channel)));
+        }
+        None
+    }
+
     pub async fn create(&self, name: &str, open: bool) -> Result<Team> {
         validate_name(name)?;
         let current = self.load()?;
-        if current.teams.values().any(|t| t.name == name)
-            || self.follows(&current).iter().any(|f| f.name.as_deref() == Some(name))
-        {
-            return Err("you already have a team or follow with that name".into());
+        if let Some(other) = self.name_collision(&current, name, None) {
+            return Err(format!("you already use that name ({other}); choose another name").into());
         }
         let bytes = Keys::generate().secret_key().to_secret_bytes();
         let mut random = [0u8; 16];
@@ -1362,10 +1388,8 @@ impl Home {
         if let Some(n) = name {
             validate_name(n)?;
             let state = self.load()?;
-            if state.teams.values().any(|t| t.name == n)
-                || self.follows(&state).iter().any(|f| f.name.as_deref() == Some(n))
-            {
-                return Err("you already use that name; choose another name".into());
+            if let Some(other) = self.name_collision(&state, n, None) {
+                return Err(format!("you already use that name ({other}); choose another name").into());
             }
         }
         let joined = self.registration(move |c| c.team_join(&token)).await?;
@@ -1536,10 +1560,8 @@ impl Home {
         validate_name(&name)?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        if state.teams.values().any(|t| t.name == name)
-            || self.follows(&state).iter().any(|f| f.name.as_deref() == Some(name.as_str()))
-        {
-            return Err("you already use that name; pass --name".into());
+        if let Some(other) = self.name_collision(&state, &name, None) {
+            return Err(format!("you already use that name ({other}); pass --name").into());
         }
         let team = Team { name, channel: channel.into(), creator, open: false };
         state.teams.insert(channel.into(), team.clone());
@@ -1562,10 +1584,8 @@ impl Home {
         }
         let mut follows = self.follows(&state);
         if let Some(n) = name {
-            if state.teams.values().any(|t| t.name == n)
-                || follows.iter().any(|f| f.channel != channel && f.name.as_deref() == Some(n))
-            {
-                return Err("you already use that name; choose another name".into());
+            if let Some(other) = self.name_collision(&state, n, Some(channel)) {
+                return Err(format!("you already use that name ({other}); choose another name").into());
             }
         }
         let prev = follows.iter().find(|f| f.channel == channel).cloned();

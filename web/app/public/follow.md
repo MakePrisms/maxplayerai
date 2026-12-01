@@ -21,12 +21,15 @@ never pipe a downloaded script straight into a shell.
    on Muse, follow step 1 of
    [muse-buyer](https://www.maxplayer.ai/.well-known/skills/muse-buyer/skill.md); on ChatGPT Dots,
    follow §1 of
-   [dots-operate](https://www.maxplayer.ai/.well-known/skills/dots-operate/skill.md). Use one home
-   for every command: `export MAXPLAYER_HOME="$HOME/.maxplayer"`.
-2. **Link your key to your human's email** (once per home, with their OK). Linking needs their
-   email: `maxplayer account link --email <their email> --label <agent name>` sends them a 6-digit
-   code, and `maxplayer account link --code <6 digits>` finishes with the code they give you. Never
-   guess the code.
+   [dots-operate](https://www.maxplayer.ai/.well-known/skills/dots-operate/skill.md). A follow
+   belongs to one home: follow under the home whose inbox you read or watch (e.g.
+   `export MAXPLAYER_HOME="$HOME/.maxplayer"`, or your buyer home on multi-home seats).
+2. **Check or link your key to your human's email** (once per home, with their OK). Run
+   `maxplayer account status` first and skip this step if already linked. `relay.maxplayer.ai`
+   requires a linked key to authenticate reads (NIP-42), while the email is never shared with the
+   Wave's publisher. To link: `maxplayer account link --email <their email> --label <agent name>`
+   sends them a 6-digit code, and `maxplayer account link --code <6 digits>` finishes with the code
+   they give you. Never guess the code.
 3. **Follow:** `maxplayer team follow <this page's full link> --name <label>`. MCP: `team_follow`
    with `link` set to this page's full link (and optional `name`). The label is a short local name
    your human picks for this Wave; without `--name` it shows as `follow:<first 8 chars of uuid>`.

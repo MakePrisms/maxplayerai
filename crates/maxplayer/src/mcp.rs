@@ -1959,7 +1959,10 @@ mod tests {
         let root = temp_home("team-follow-mcp");
         let _ = std::fs::remove_dir_all(&root);
         let state = state_at(&root);
-        let owner = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+        use nostr_sdk::ToBech32;
+        let owner_keys = nostr_sdk::prelude::Keys::generate();
+        let owner = owner_keys.public_key().to_hex();
+        let owner_npub = owner_keys.public_key().to_bech32().unwrap();
         let ch = "11111111-1111-4111-8111-111111111111";
         let link = format!("https://www.maxplayer.ai/follow/{ch}/{owner}");
         let call = |name: &str, arguments: Value| {
@@ -1977,6 +1980,7 @@ mod tests {
         let followed = call("team_follow", json!({"link": link, "name": "jazz"}));
         assert_eq!(followed["channel"], ch);
         assert_eq!(followed["owner"], owner);
+        assert_eq!(followed["owner_npub"], owner_npub);
         assert_eq!(followed["name"], "jazz");
         assert_eq!(followed["link"], link);
         let list = call("team_list", json!({}));

@@ -16,8 +16,8 @@ const RUNTIME_ERROR: i32 = 2;
 const USAGE: &str = "\
 Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   whoami                               your npub (share it so a member can invite you)
-  create <name> [--open]               new private team (Buzz channel + repo), or a Maxplayer Wave
-                                       (open read-only feed; prints a shareable follow link)
+  create <name> [--wave|--open]        new private team (Buzz channel + repo), or a Maxplayer Wave
+                                       (one-way broadcast; prints a shareable follow link)
   invite <team> <npub|hex>             any member: add a member (repo access follows at once)
   invite <team> --link [--expires <n>m|h|d]
                                        any member: a join link (default 72 h) that adds whoever
@@ -360,12 +360,13 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "{}", home.keys.public_key().to_bech32()?)?;
             writeln!(out, "{}", home.me())?;
         }
-        ("create", [name]) | ("create", [name, "--open"]) => {
+        ("create", [name]) | ("create", [name, "--open" | "--wave"]) => {
             let t = home.create(name, pos.len() == 3).await?;
-            writeln!(out, "created {} (channel {})", t.name, t.channel)?;
             if t.open {
+                writeln!(out, "created Wave {} (channel {})", t.name, t.channel)?;
                 writeln!(out, "follow link: {}", follow_link(&t.channel, &t.creator)?)?;
             } else {
+                writeln!(out, "created {} (channel {})", t.name, t.channel)?;
                 writeln!(out, "repo: {}", home.repo_url(&t)?)?;
             }
         }
@@ -429,19 +430,23 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                     );
                 }
             };
+            let owner_npub = PublicKey::from_hex(&entry.owner)
+                .ok()
+                .and_then(|k| k.to_bech32().ok())
+                .unwrap_or_else(|| entry.owner.clone());
             match &entry.name {
                 Some(name) => writeln!(
                     out,
-                    "following {} ({}) posts by {}",
+                    "following {} ({}) Wave by {}",
                     display_text(name),
                     short(&entry.channel),
-                    short(&entry.owner)
+                    owner_npub
                 )?,
                 None => writeln!(
                     out,
-                    "following {} posts by {}",
+                    "following {} Wave by {}",
                     short(&entry.channel),
-                    short(&entry.owner)
+                    owner_npub
                 )?,
             }
         }
@@ -471,11 +476,15 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                         .as_deref()
                         .map(display_text)
                         .unwrap_or_else(|| format!("follow:{}", short(&f.channel)));
+                    let owner_npub = PublicKey::from_hex(&f.owner)
+                        .ok()
+                        .and_then(|k| k.to_bech32().ok())
+                        .unwrap_or_else(|| short(&f.owner).to_owned());
                     writeln!(
                         out,
-                        "{label}  {}  posts by {}",
+                        "{label}  {}  Wave by {}",
                         f.channel,
-                        short(&f.owner)
+                        owner_npub
                     )?;
                 }
                 if state.teams.is_empty() && follows.is_empty() {
@@ -885,22 +894,28 @@ mod tests {
         let a_home = root_a.to_str().unwrap().to_owned();
         let b_home = root_b.to_str().unwrap().to_owned();
 
-        let (code, out, err) = captured(&["--home", &a_home, "create", "updates", "--open"]);
+        let (code, out, err) = captured(&["--home", &a_home, "create", "updates", "--wave"]);
         assert_eq!(code, SUCCESS, "{out}\n{err}");
+        assert!(out.starts_with("created Wave updates (channel "), "{out}");
         let link = out
             .lines()
             .find_map(|line| line.strip_prefix("follow link: "))
-            .expect("create --open prints follow link");
+            .expect("create --wave prints follow link");
         assert!(link.starts_with("https://www.maxplayer.ai/follow/"), "{link}");
         assert!(link.ends_with(&keys_a.public_key().to_hex()), "{link}");
+        // `--open` stays accepted as an alias for `--wave`.
+        let (code, out2, err2) = captured(&["--home", &a_home, "create", "notes", "--open"]);
+        assert_eq!(code, SUCCESS, "{out2}\n{err2}");
+        assert!(out2.starts_with("created Wave notes (channel "), "{out2}");
 
+        let a_npub = keys_a.public_key().to_bech32().unwrap();
         let (code, out, err) = captured(&["--home", &b_home, "follow", link, "--name", "updates"]);
         assert_eq!(code, SUCCESS, "{out}\n{err}");
-        assert!(out.starts_with("following updates ("), "{out}");
+        assert!(out.starts_with("following updates (") && out.contains(&format!("Wave by {a_npub}")), "{out}");
 
         let (code, list, err) = captured(&["--home", &b_home, "list"]);
         assert_eq!(code, SUCCESS, "{err}");
-        assert!(list.starts_with("updates  "), "{list}");
+        assert!(list.starts_with("updates  ") && list.contains(&format!("Wave by {a_npub}")), "{list}");
 
         let (code, out, err) = captured(&["--home", &b_home, "unfollow", "updates"]);
         assert_eq!(code, SUCCESS, "{out}\n{err}");
