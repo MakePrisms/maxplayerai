@@ -26,5 +26,5 @@ test("followLink accepts canonical /follow/<uuid>/<owner> paths and rejects ever
 
 test("followAgentLine puts the link in the copyable instruction", () => {
   const link = `https://www.maxplayer.ai/follow/${UUID}/${OWNER_HEX}`;
-  assert.equal(followAgentLine(link), `Read ${link} and follow this channel for me`);
+  assert.equal(followAgentLine(link), `Read ${link} and follow this Pulse for me`);
 });
