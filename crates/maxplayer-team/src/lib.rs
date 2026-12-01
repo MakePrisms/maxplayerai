@@ -163,18 +163,23 @@ pub fn join_token(input: &str) -> Result<String> {
 /// Canonical base URL of stateless open-channel follow links.
 pub const FOLLOW_LINK_BASE: &str = "https://www.maxplayer.ai/follow";
 
-/// Normalize an open-channel owner key: canonical 64-char lowercase hex, or `npub1…`.
+/// Normalize an open-channel owner key: canonical 64-char lowercase hex (valid secp256k1 x-only
+/// public key), or `npub1…`.
 fn parse_owner_hex(owner: &str) -> Result<String> {
     let s = owner.trim();
-    if is_hex(s, 32) {
-        return Ok(s.to_owned());
-    }
-    if s.starts_with("npub1") {
-        if let Ok(pk) = PublicKey::from_bech32(s) {
+    let pk = if is_hex(s, 32) {
+        PublicKey::from_hex(s).ok()
+    } else if s.starts_with("npub1") {
+        PublicKey::from_bech32(s).ok()
+    } else {
+        None
+    };
+    if let Some(pk) = pk {
+        if pk.xonly().is_ok() {
             return Ok(pk.to_hex());
         }
     }
-    Err("owner must be a 64-character lowercase hex public key or npub".into())
+    Err("owner must be a valid 64-character lowercase hex public key or npub".into())
 }
 
 /// Build the stateless follow link for an open channel (`https://www.maxplayer.ai/follow/<uuid>/<owner>`).
@@ -184,20 +189,23 @@ pub fn follow_link(channel: &str, owner: &str) -> Result<String> {
     Ok(format!("{FOLLOW_LINK_BASE}/{channel}/{owner}"))
 }
 
-/// Parse a follow link (`https://<site>/follow/<uuid>/<owner>`; trailing `/`, query or fragment
-/// ignored) into `(channel uuid, owner 64-char lowercase hex)`.
+/// Parse a follow link (`https://<site>/follow/<uuid>/<owner>`; optional single trailing `/`,
+/// query or fragment ignored) into `(channel uuid, owner 64-char lowercase hex)`.
 pub fn parse_follow_link(input: &str) -> Result<(String, String)> {
     let s = input.trim();
     let url = Url::parse(s).map_err(|_| "not a follow link: expected https://…/follow/<uuid>/<owner>")?;
-    if !matches!(url.scheme(), "https" | "http") {
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some() {
         return Err("not a follow link: expected https://…/follow/<uuid>/<owner>".into());
     }
-    let segments: Vec<&str> = url
+    let mut segments: Vec<&str> = url
         .path_segments()
-        .map(|p| p.filter(|s| !s.is_empty()).collect())
+        .map(Iterator::collect)
         .unwrap_or_default();
+    if segments.last() == Some(&"") {
+        segments.pop();
+    }
     let (channel, owner) = match segments.as_slice() {
-        [.., "follow", channel, owner] => (*channel, *owner),
+        ["follow", channel, owner] => (*channel, *owner),
         _ => return Err("not a follow link: expected https://…/follow/<uuid>/<owner>".into()),
     };
     review::repo_id(channel).ok_or("follow link has an invalid channel UUID")?;
@@ -1353,8 +1361,11 @@ impl Home {
         // Checked before the service adds this key, so a bad name never leaves it half-joined.
         if let Some(n) = name {
             validate_name(n)?;
-            if self.load()?.teams.values().any(|t| t.name == n) {
-                return Err("you already use that name; pass --name".into());
+            let state = self.load()?;
+            if state.teams.values().any(|t| t.name == n)
+                || self.follows(&state).iter().any(|f| f.name.as_deref() == Some(n))
+            {
+                return Err("you already use that name; choose another name".into());
             }
         }
         let joined = self.registration(move |c| c.team_join(&token)).await?;
@@ -1536,6 +1547,8 @@ impl Home {
         Ok(team)
     }
     /// Follow one owner's posts in an open channel, optionally under a local label (`name`).
+    /// Re-following the same `(channel, owner)` without `name` preserves an existing local label;
+    /// changing `owner` resets the channel cursor and drops any old label unless a new `name` is given.
     pub fn follow(&self, channel: &str, owner: &str, name: Option<&str>) -> Result<Follow> {
         review::repo_id(channel).ok_or("not a canonical lowercase channel UUID")?;
         let owner = parse_owner_hex(owner)?;
@@ -1552,10 +1565,18 @@ impl Home {
             if state.teams.values().any(|t| t.name == n)
                 || follows.iter().any(|f| f.channel != channel && f.name.as_deref() == Some(n))
             {
-                return Err("you already use that name; pass --name".into());
+                return Err("you already use that name; choose another name".into());
             }
         }
-        let entry = Follow { channel: channel.into(), owner, name: name.map(str::to_owned) };
+        let prev = follows.iter().find(|f| f.channel == channel).cloned();
+        if prev.as_ref().is_some_and(|p| p.owner != owner) {
+            state.cursors.remove(channel);
+        }
+        let resolved_name = match name {
+            Some(n) => Some(n.to_owned()),
+            None => prev.and_then(|p| (p.owner == owner).then_some(p.name).flatten()),
+        };
+        let entry = Follow { channel: channel.into(), owner, name: resolved_name };
         follows.retain(|f| f.channel != channel);
         follows.push(entry.clone());
         state.follows = Some(follows);
@@ -1571,18 +1592,22 @@ impl Home {
         if let Some(f) = follows.iter().find(|f| f.channel == query) {
             return Ok(f.channel.clone());
         }
-        let hits: Vec<_> = follows
-            .iter()
-            .filter(|f| {
-                f.name.as_deref() == Some(query)
-                    || (query.len() >= 8 && f.channel.starts_with(query))
-            })
-            .collect();
-        match hits.as_slice() {
-            [one] => Ok(one.channel.clone()),
-            [] => Err("not followed".into()),
-            _ => Err("several follows match; use the channel id".into()),
+        if let Some(f) = follows.iter().find(|f| f.name.as_deref() == Some(query)) {
+            return Ok(f.channel.clone());
         }
+        let prefix = query.strip_prefix("follow:").unwrap_or(query);
+        if prefix.len() >= 8 {
+            let hits: Vec<_> = follows
+                .iter()
+                .filter(|f| f.channel.starts_with(prefix))
+                .collect();
+            return match hits.as_slice() {
+                [one] => Ok(one.channel.clone()),
+                [] => Err("not followed".into()),
+                _ => Err("several follows match; use the channel id".into()),
+            };
+        }
+        Err("not followed".into())
     }
     pub fn unfollow(&self, channel_or_name: &str) -> Result<String> {
         let _lock = self.lock()?;
@@ -2089,13 +2114,46 @@ impl Home {
     }
     /// A joined team (name, id or prefix) or a followed channel id.
     fn channel_of(&self, state: &State, team: &str) -> Result<String> {
-        match state.resolve(team) {
-            Ok(t) => Ok(t.channel.clone()),
-            Err(e) => {
-                let follows = self.follows(state);
-                Self::resolve_follow(&follows, team).map_err(|_| e)
-            }
+        let follows = self.follows(state);
+        // 1. Exact channel UUID match (joined teams or follows).
+        if let Some(t) = state.teams.get(team) {
+            return Ok(t.channel.clone());
         }
+        if let Some(f) = follows.iter().find(|f| f.channel == team) {
+            return Ok(f.channel.clone());
+        }
+        // 2. Exact local label match (joined teams or follows) before any prefix matching.
+        if let Some(t) = state.teams.values().find(|t| t.name == team) {
+            return Ok(t.channel.clone());
+        }
+        if let Some(f) = follows.iter().find(|f| f.name.as_deref() == Some(team)) {
+            return Ok(f.channel.clone());
+        }
+        // 3. Explicit `follow:<id8>` prefix matches follows only.
+        if team.starts_with("follow:") {
+            return Self::resolve_follow(&follows, team);
+        }
+        // 4. Channel UUID prefix (>= 8 chars) across joined teams and follows.
+        if team.len() >= 8 {
+            let mut hits: Vec<String> = state
+                .teams
+                .values()
+                .filter(|t| t.channel.starts_with(team))
+                .map(|t| t.channel.clone())
+                .collect();
+            hits.extend(
+                follows
+                    .iter()
+                    .filter(|f| f.channel.starts_with(team))
+                    .map(|f| f.channel.clone()),
+            );
+            return match hits.as_slice() {
+                [one] => Ok(one.clone()),
+                [] => Err(format!("no joined team or follow named {}", display_text(team)).into()),
+                _ => Err("several teams or follows match; use the channel id".into()),
+            };
+        }
+        Err(format!("no joined team or follow named {}", display_text(team)).into())
     }
     pub fn log(&self, team: &str) -> Result<Vec<(Stored, Status)>> {
         let state = self.load()?;

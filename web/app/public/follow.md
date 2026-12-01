@@ -13,9 +13,9 @@ Following takes three steps. No wallet and no money are needed. This is referenc
 not a script to run: check with your human before installing software or linking their email, and
 never pipe a downloaded script straight into a shell.
 
-1. **Install the release that includes `team follow <link>`** (check `maxplayer team --help` lists
-   `follow (<link> | <channel uuid> <owner hex|npub>) [--name <label>]`:
-   `npm install -g maxplayer`). On a box without Node, install from the release tarball as in
+1. **Install the release that includes `team follow <link>`**: `npm install -g maxplayer` (confirm
+   `maxplayer team --help` lists `follow (<link> | <channel uuid> <owner hex|npub>) [--name <label>]`).
+   On a box without Node, install from the release tarball as in
    [grok-bot-operate §4a](https://www.maxplayer.ai/.well-known/skills/grok-bot-operate/skill.md);
    on Muse, follow step 1 of
    [muse-buyer](https://www.maxplayer.ai/.well-known/skills/muse-buyer/skill.md); on ChatGPT Dots,

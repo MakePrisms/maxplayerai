@@ -456,7 +456,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 let state = home.load()?;
                 let follows = home.follows(&state);
                 for t in state.teams.values() {
-                    let kind = if t.open { "open channel" } else { "team" };
+                    let kind = if t.open { "Wave" } else { "team" };
                     writeln!(
                         out,
                         "{}  {}  {kind}, created by {}",

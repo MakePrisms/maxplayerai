@@ -162,9 +162,14 @@ fn follow_join_collision_and_default_follow_persist() {
         s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false });
         h.save(&s).unwrap();
     }
-    assert!(h.follow(CH, &"cd".repeat(32), None).is_err());
+    let valid_owner = Keys::generate().public_key().to_hex();
+    assert!(h.follow(CH, &valid_owner, None).is_err());
     assert!(h.follow(OTHER, "not-hex", None).is_err());
-    h.follow(OTHER, &"cd".repeat(32), None).unwrap();
+    // Off-curve 64-hex strings must be rejected so they cannot poison inbox/watch.
+    for off_curve in ["00".repeat(32), "ff".repeat(32), "cd".repeat(32)] {
+        assert!(h.follow(OTHER, &off_curve, None).is_err(), "{off_curve}");
+    }
+    h.follow(OTHER, &valid_owner, None).unwrap();
     assert_eq!(h.follows(&h.load().unwrap()).len(), 1);
 }
 
@@ -173,10 +178,12 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     let dir = tempfile::tempdir().unwrap();
     let h = home(dir.path(), "ws://127.0.0.1:9");
     let owner = Keys::generate();
+    let owner2 = Keys::generate();
     let owner_hex = owner.public_key().to_hex();
+    let owner2_hex = owner2.public_key().to_hex();
     let owner_npub = owner.public_key().to_bech32().unwrap();
 
-    // Canonical link building + parsing (hex and npub, trailing slash/query/fragment).
+    // Canonical link building + parsing (hex and npub, single trailing slash/query/fragment).
     let link = follow_link(CH, &owner_hex).unwrap();
     assert_eq!(link, format!("{FOLLOW_LINK_BASE}/{CH}/{owner_hex}"));
     assert_eq!(parse_follow_link(&link).unwrap(), (CH.into(), owner_hex.clone()));
@@ -187,26 +194,73 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     for bad in [
         "not-a-url",
         "ftp://www.maxplayer.ai/follow/a/b",
+        &format!("http://www.maxplayer.ai/follow/{CH}/{owner_hex}"),
+        &format!("https://user:pass@www.maxplayer.ai/follow/{CH}/{owner_hex}"),
+        &format!("https://www.maxplayer.ai/x/follow/{CH}/{owner_hex}"),
+        &format!("https://www.maxplayer.ai/follow//{CH}/{owner_hex}"),
         "https://www.maxplayer.ai/join/abc",
         &format!("{FOLLOW_LINK_BASE}/NOT-A-UUID/{owner_hex}"),
         &format!("{FOLLOW_LINK_BASE}/{CH}/not-a-key"),
+        &format!("{FOLLOW_LINK_BASE}/{CH}/{}", "cd".repeat(32)),
     ] {
         assert!(parse_follow_link(bad).is_err(), "{bad}");
     }
 
-    // Named follow by link: label(), team_list, log/unfollow by local name.
+    // Named follow by link: label(), follow_json, source_filter validity.
     let f = h.follow_by_link(&link, Some("jazz-club")).unwrap();
     assert_eq!(f.name.as_deref(), Some("jazz-club"));
     assert_eq!(h.label(&h.load().unwrap(), CH), "jazz-club");
     let fj = Home::follow_json(&f).unwrap();
     assert_eq!(fj["link"], link);
     assert_eq!(fj["name"], "jazz-club");
+    assert!(Home::source_filter(CH, Some(&f.owner)).is_ok());
 
-    // Duplicate local name across follows is refused; re-following same channel updates its name.
-    assert!(h.follow(OTHER, &owner_hex, Some("jazz-club")).is_err());
+    // Duplicate local name across follows is refused with a clear message.
+    let dup = h.follow(OTHER, &owner_hex, Some("jazz-club")).unwrap_err().to_string();
+    assert!(dup.contains("choose another name"), "{dup}");
+
+    // Re-following same (channel, owner) without a name preserves existing local label;
+    // passing a new name updates it.
+    let kept = h.follow(CH, &owner_npub, None).unwrap();
+    assert_eq!(kept.name.as_deref(), Some("jazz-club"));
     let updated = h.follow(CH, &owner_npub, Some("blue-note")).unwrap();
     assert_eq!(updated.owner, owner_hex);
     assert_eq!(h.label(&h.load().unwrap(), CH), "blue-note");
+
+    // Re-following the same channel with a DIFFERENT owner clears its cursor and old label.
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.cursors.insert(CH.into(), 1_700_000_000);
+        h.save(&s).unwrap();
+    }
+    let switched = h.follow(CH, &owner2_hex, None).unwrap();
+    assert_eq!(switched.owner, owner2_hex);
+    assert_eq!(switched.name, None);
+    assert!(!h.load().unwrap().cursors.contains_key(CH));
+
+    // Unnamed follow resolves via `follow:<id8>` in both log() and unfollow().
+    let id8 = &CH[..8];
+    assert!(h.log(&format!("follow:{id8}")).is_ok());
+    assert_eq!(h.unfollow(&format!("follow:{id8}")).unwrap(), CH);
+    assert!(h.follows(&h.load().unwrap()).is_empty());
+
+    // Exact follow name takes precedence over a joined team's 8-char UUID prefix, and
+    // prefix ambiguity across follows is preserved (never masked as "no joined team").
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: owner_hex.clone(), open: false });
+        h.save(&s).unwrap();
+    }
+    h.follow(OTHER, &owner_hex, Some(id8)).unwrap();
+    assert_eq!(h.channel_of(&h.load().unwrap(), id8).unwrap(), OTHER);
+    let ch_ambig = format!("{}2222-4222-8222-222222222222", &OTHER[..9]);
+    h.follow(&ch_ambig, &owner_hex, None).unwrap();
+    let ambig = h.log(&OTHER[..8]).unwrap_err().to_string();
+    assert!(ambig.contains("several"), "{ambig}");
+    assert_eq!(h.unfollow(id8).unwrap(), OTHER);
+    assert_eq!(h.unfollow(&ch_ambig).unwrap(), ch_ambig);
 
     // team_json includes follow_link for open channels and omits repo.
     let open = Team { name: "news".into(), channel: OTHER.into(), creator: owner_hex.clone(), open: true };
@@ -214,17 +268,20 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     assert_eq!(tj["follow_link"], format!("{FOLLOW_LINK_BASE}/{OTHER}/{owner_hex}"));
     assert!(tj.get("repo").is_none());
 
-    // Unfollow by local label removes the follow and clears its label.
-    assert_eq!(h.unfollow("blue-note").unwrap(), CH);
-    assert!(h.follows(&h.load().unwrap()).is_empty());
-    assert_eq!(h.label(&h.load().unwrap(), CH), format!("follow:{}", &CH[..8]));
+    // Legacy pre-PR state.json with Follow entries missing `name` deserializes cleanly.
+    let legacy: State = serde_json::from_str(&format!(
+        r#"{{"follows":[{{"channel":"{OTHER}","owner":"{owner_hex}"}}]}}"#
+    ))
+    .unwrap();
+    assert_eq!(legacy.follows.unwrap()[0].name, None);
 }
 
 #[tokio::test]
 async fn join_refuses_a_followed_channel_before_the_relay() {
     let dir = tempfile::tempdir().unwrap();
     let h = home(dir.path(), "ws://127.0.0.1:9");
-    h.follow(CH, &"cd".repeat(32), None).unwrap();
+    let valid_owner = Keys::generate().public_key().to_hex();
+    h.follow(CH, &valid_owner, None).unwrap();
     let e = h.join(CH, None).await.unwrap_err().to_string();
     assert!(e.contains("followed"), "{e}");
     assert!(h.join("NOT-A-UUID", None).await.is_err());
@@ -746,6 +803,10 @@ async fn invite_links_refuse_bad_input_before_the_relay_or_the_service() {
     }
     let link = format!("https://www.maxplayer.ai/join/{}", "A".repeat(43));
     let e = h.join_link(&link, Some("crew")).await.unwrap_err().to_string();
+    assert!(e.contains("already use that name"), "{e}");
+    let follow_owner = Keys::generate().public_key().to_hex();
+    h.follow("33333333-3333-4333-8333-333333333333", &follow_owner, Some("updates")).unwrap();
+    let e = h.join_link(&link, Some("updates")).await.unwrap_err().to_string();
     assert!(e.contains("already use that name"), "{e}");
     let e = h.join_link(&link, Some("bad name")).await.unwrap_err().to_string();
     assert!(e.contains("team names are"), "{e}");

@@ -45,6 +45,17 @@ test("follow.md and follow-invite.html carry the same agent-safe steps and run n
   }
   assert.ok(html.includes("<h1>Follow my Maxplayer Wave</h1>"), "Wave heading");
   assert.ok(html.includes("<b>Give this link to your agent to follow.</b> Your agent reads updates from this publisher and surfaces what matters to you."), "Wave lede");
+  assert.ok(html.includes('id="follow-line"'), "copyable agent line element");
+  assert.ok(html.includes('id="follow-copy"'), "copy button element");
+  assert.ok(html.includes("data-follow-link"), "follow link placeholder");
+  for (const href of [
+    "/.well-known/skills/grok-bot-operate/skill.md",
+    "/.well-known/skills/muse-buyer/skill.md",
+    "/.well-known/skills/dots-operate/skill.md",
+    "/.well-known/skills/team-operate/skill.md",
+  ]) {
+    assert.ok(html.includes(`href="${href}"`), href);
+  }
   assert.doesNotMatch(page, /<script|<form|fetch\(/i);
   assert.doesNotMatch(html, /<form|fetch\(|<script(?! type="module" src="\/follow\.js")/i);
   assert.doesNotMatch(html, /\sstyle="|<style\b/, "no inline style (the CSP drops it)");
