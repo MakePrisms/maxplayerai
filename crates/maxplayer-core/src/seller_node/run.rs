@@ -196,6 +196,28 @@ pub(crate) const UNDISPATCHABLE_REASON_CODE: ReasonCode = ReasonCode::Capability
 /// a display-only mirror of the `delivery_failed` reason_code (§10; the tag governs).
 const DELIVERY_FAILURE_FEEDBACK: &str =
     "seller executed the job but delivery failed before it reached you";
+
+/// The operator line when the largest inline answer would not fit one delivery review with this
+/// offer's task, worded by the agent that runs the job. An ACP agent loses the inline route and
+/// must deliver through Git. A hook has no Git route: it answers inline as usual, and only its real
+/// answer's size is checked before delivery, so its line says nothing about Git (rc1: a hook seat
+/// read the Git wording as a delivery or trust problem).
+fn inline_short_line(job_id: &str, hook: bool) -> String {
+    if hook {
+        format!(
+            "seller job_id={job_id}: this hook answers inline as usual; its answer is size-checked \
+             before delivery because the largest inline answer would not fit one delivery review \
+             together with this offer's task (nothing to do unless the answer is too large)"
+        )
+    } else {
+        format!(
+            "seller job_id={job_id}: reserving delivery review space; agent must deliver files \
+             through Git (the largest inline answer would not fit one delivery review together \
+             with this offer's task)"
+        )
+    }
+}
+
 /// Buyer-facing reason when the node observed no genuine execution (the quota-dead case §19 catches),
 /// so it refused to deliver without a sentinel — a display-only mirror of the `no_sentinel` reason_code.
 const NO_SENTINEL_FEEDBACK: &str =
@@ -11767,12 +11789,8 @@ impl SellerNodeRunner {
         ).await {
             Ok(false) if inline_requested => {
                 offer.accepts_delivery.retain(|m| m != gateway::DELIVERY_MODE_INLINE);
+                // Logged once the agent is selected: the wording depends on its kind.
                 inline_ceiling_short = true;
-                opline!(
-                    "seller job_id={job_id}: reserving delivery review space; agent must deliver files through Git \
-                     (the largest inline answer would not fit one delivery review together with this offer's task; \
-                     a hook still answers inline and its answer is size-checked before delivery)"
-                );
             }
             Ok(_) => {}
             Err(error) => {
@@ -11865,6 +11883,9 @@ impl SellerNodeRunner {
             return;
         };
         let agent_kind = selected.agent.kind.clone();
+        if inline_ceiling_short {
+            opline!("{}", inline_short_line(job_id, agent_kind.is_hook()));
+        }
         let agent_command = selected.agent.argv.clone();
         let agent_label = selected.agent.name.clone();
         // The registry index travels with the run: reporting a fault happens long after dispatch, and
@@ -15346,6 +15367,44 @@ mod tests {
             "the shutdown arm must terminate the hook groups before breaking: {body}"
         );
         assert_eq!(production.matches("crate::hook::terminate_all").count(), 1);
+    }
+
+    // rc1: a hook seat whose inline review budget was short read "agent must deliver files through
+    // Git" and took it for a trust problem; a hook has no Git route. The line is worded by the
+    // selected agent's kind, printed once, after selection. Red-on-revert: print the ACP wording at
+    // the budget check (before any agent is selected) or pass `false` for a hook.
+    #[test]
+    fn a_short_inline_budget_line_is_worded_by_the_agent_kind() {
+        let hook = inline_short_line("j1", true);
+        assert!(
+            hook.starts_with("seller job_id=j1: this hook answers inline"),
+            "{hook}"
+        );
+        assert!(!hook.contains("Git"), "a hook has no Git route: {hook}");
+        let acp = inline_short_line("j1", false);
+        assert!(
+            acp.contains("agent must deliver files through Git"),
+            "{acp}"
+        );
+        assert!(!acp.contains("hook"), "{acp}");
+        let source = include_str!("run.rs");
+        let production = &source[..source
+            .find("\n#[cfg(test)]\nmod tests {\n")
+            .expect("tests module")];
+        let call = "opline!(\"{}\", inline_short_line(job_id, agent_kind.is_hook()));";
+        assert_eq!(
+            production.matches("inline_short_line(").count(),
+            2,
+            "the fn and one call"
+        );
+        assert_eq!(production.matches(call).count(), 1);
+        let selected = production
+            .find("let agent_kind = selected.agent.kind.clone();")
+            .expect("agent selection");
+        assert!(
+            production.find(call).unwrap() > selected,
+            "printed after the agent is selected"
+        );
     }
 
     #[test]
