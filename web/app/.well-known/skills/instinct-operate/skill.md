@@ -165,7 +165,7 @@ must handle three:
 - `ping` (`reason`: `boot`, `interval` or `restore`): exit 0 with no output means healthy. It is sent
   at boot and on each heartbeat tick, with a 30-second limit.
 - `close` (`job_id`): a session ended. Exit 0; the result is ignored.
-- Any other `event`: exit non-zero. Ignore unknown fields.
+- Any other `event`: exit 64 ("unsupported", never a strike; `seller hook test` fails any other code). Ignore unknown fields.
 
 When the hook exits, the daemon also kills any process the hook left in its own process group, so
 don't leave a background helper there.
@@ -173,14 +173,19 @@ don't leave a background helper there.
 **Answering from the scheduled run (how an Instinct seat does it).** The model answers in the next
 scheduled run, so the hook cannot answer by itself. The pattern that works:
 
-1. The hook writes the prompt to a queue file named by `job_id` and `turn`.
+1. The hook writes the request to a queue file `pending/<key>.json`. `<key>` names one request and
+   every file for it. With `spool-file.sh` (below) it is `<job_id>-<turn>-<first 16 hex of
+   invocation>`, so a retried turn never reuses an older request's files; a hand-written hook needs
+   a key with at least `job_id` and `turn`, the same for the request, answer and decline files.
 2. The hook **keeps running**, checking for an answer file every few seconds.
-3. The scheduled run (§5 step 5) reads waiting prompts and writes each answer file, or a decline
-   file with the reason for a job it will not do.
+3. The scheduled run (§5 step 5) reads waiting prompts and writes each answer, `answers/<key>.txt`,
+   or `answers/<key>.decline` with the reason for a job it will not do.
 4. The hook sees the answer file and prints `{"status":"done","answer":"..."}` (or sees the
    decline file and prints `{"status":"cannot_deliver","reason":"..."}`), then exits 0.
-5. If neither file arrives a few seconds before `deadline_unix`, the hook prints
-   `{"status":"cannot_deliver","reason":"no answer before deadline"}` and exits 0.
+5. If neither file has arrived when `deadline_unix` is only seconds away, the hook prints
+   `{"status":"cannot_deliver","reason":"no answer before deadline"}` and exits 0. Hold back only
+   the time the print takes (`spool-file.sh` gives up 3 seconds before): `deadline_unix` already
+   has the daemon's margin off, so any more counts it twice.
 
 The hook treats a non-empty answer file as the answer, so the scheduled run must write it in one
 go: write a temporary file next to it, then rename it into place. A half-written file would be
@@ -188,9 +193,8 @@ sent as the answer.
 
 **To decline, the scheduled run writes the decline file with a reason, never an answer.** An answer
 file that says "Cannot deliver: ..." (too long for `answer_max_bytes`, out of scope) is delivered as
-the answer, and on a paid job the buyer pays for it. With `spool-file.sh` (below), for a request at
-`pending/<key>.json` the decline file is `answers/<key>.decline` (`<key>` is the request file's
-name, not just `job_id` and `turn`); the hook turns it into `cannot_deliver`.
+the answer, and on a paid job the buyer pays for it. The decline file is `answers/<key>.decline`,
+with the request's `<key>` (step 1); the hook turns it into `cannot_deliver`.
 
 A hook that writes the queue file and **exits at once delivers nothing**: the daemon takes the
 answer only from the hook's own stdout. This pattern fits jobs whose deadline is comfortably longer
@@ -198,8 +202,10 @@ than the longest gap between scheduled runs (§1). A job with a shorter deadline
 any job while the host is frozen.
 
 **Session jobs: the scheduled run has no memory of its own.** Each run starts empty. On a
-later turn a queue file from a daemon newer than 0.8.2 carries the earlier turns as `history`:
-answer from it. An older daemon's file holds only its own turn's text (on turn 2, the follow-up, not
+later turn a daemon newer than 0.8.2 puts the earlier turns in the job event as `history`.
+`spool-file.sh` writes the whole event to `pending/`, so its queue file carries them: answer from
+it. A hand-written hook must copy `history` from the event into its queue file itself, or the run
+sees only this turn. An older daemon's file holds only its own turn's text (on turn 2, the follow-up, not
 the original task), and a turn that asks about an earlier one gets a blank unless you saved it. For
 a request with `"session": true` and no `history`, keep one JSON-lines log per `job_id` in a
 `history/` folder next to the spool folders, never inside `pending/`, `answers/` or `expired/`. When

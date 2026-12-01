@@ -19,24 +19,34 @@ HTTP API reached with `curl`, or anything else a command can call.
 ```toml
 [agents.my-hook]
 hook = ["/abs/path/to/your-hook"]   # argv, no shell; argv[0] absolute or on the daemon's PATH
-family = "claude-code"              # optional, self-reported
-model = "claude-sonnet-4-5"         # optional, self-reported (needs family)
+family = "claude-code"              # optional, self-reported; one of claude-code|codex|cursor|goose
+model = "claude-sonnet-4-5"         # optional, self-reported (needs family); see below
 
 [seller]
 agents = ["my-hook"]
 ```
 
-A seat whose agents are all hooks needs no sandbox and no Nix: `maxplayer doctor` reports both as
-"not applicable". Run the seller under systemd or tmux. Do not use `--skip-doctor`.
+A seat whose agents are all hooks needs no sandbox and no Nix: `maxplayer doctor` skips `nix` as
+"not applicable" and warns under `sandbox` that buyer tasks reach your own agent uncontained. Run the seller under systemd or tmux. Where neither is available (some VMs have no
+systemd user bus), `nohup maxplayer seller serve >> seller.log 2>&1 </dev/null &` works with a restarter, for
+example a cron job that starts it again only when its process is gone. Do not use `--skip-doctor`.
 
 A hook that answers only when a scheduled run wakes (not on demand) should not claim a job that ends
 before its next run: set `[seller] min_claim_remaining_secs` to about the gap between runs, and the
 seat skips offers whose deadline is closer than that (off by default; 0.8.2 or newer, and 0.8.1 refuses a
 config that sets it).
 
-Family and model are what you say they are; nothing checks them. A buyer who filters by family or
-model only matches a hook that states them. A buyer request for a `harness` plus a `model` matches
-a hook only when the hook is named after the built-in preset (`[agents.claude]`).
+Family and model are self-reports: nothing checks them against what your hook runs. The config is
+checked when it loads: `family` must be one of `claude-code`, `codex`, `cursor`, `goose`; `model`
+needs a `family`; and an entry named after a built-in (`[agents.claude]`, `codex`, `cursor`) takes
+that built-in's family, so a different stated `family` is refused. Family and model only decide which
+filtered requests the hook matches. A buyer that filters on neither can award any hook; a buyer who
+filters by family only matches a hook that states it (or is named after a built-in). A buyer's `model`
+filter needs a `harness` with a known family, and the seat runs the entry of that name, so `model`
+only matches a hook whose name the buyer maps to a family: a built-in (`[agents.claude]` with
+`model = …`) or a family name (`[agents.goose]`, `[agents.claude-code]`, with `family` set); on
+`[agents.my-hook]` it is advertised but no model request can reach it. A hook named `my-hook` can
+still be requested by that name, or by family alone.
 
 ## 2. The contract (v1)
 
@@ -84,7 +94,7 @@ Print exactly one JSON object on stdout and exit 0:
 |---|---|
 | `done` | `"answer"` is delivered byte for byte. It must be a string with a non-whitespace character, within `answer_max_bytes`. |
 | `needs_input` / `out_of_time` | Same `"answer"` rules as `done`. On a session job (`"session": true`): delivered, and the buyer sees the status. On a single-turn job: nothing is delivered, the job fails `delivery_failed`, no strike. |
-| `cannot_deliver` | `"answer"` is ignored; an optional `"reason"` string (absent means empty). The job fails `delivery_failed`, no strike. The reason goes to your log only. |
+| `cannot_deliver` | `"answer"` is ignored; an optional `"reason"` string (absent means empty). The job fails `delivery_failed`, no strike. The full reason goes to your log, and a cleaned copy (one line, up to 200 bytes) goes to the buyer: keep private detail out of it and on stderr. |
 
 What the daemon does with everything else:
 
@@ -118,15 +128,20 @@ no `close`, so do not rely on it as your only cleanup.
 ### Environment
 
 Your environment minus every `MAXPLAYER_*` variable, plus `MAXPLAYER_HOOK_V=1`. The hook runs in its
-own process group. A worker that must outlive one call has to leave the group and point its stdout
+own process group. A `job` call also gets `MAXPLAYER_HOOK_RUN`, which the daemon uses to find and
+stop that call's leftover processes after a crash: do not strip it from the processes you start. A
+worker that must outlive one call has to leave the group and point its stdout
 elsewhere.
 
 ## 3. Sessions
 
 When a buyer's claim carries a session, each follow-up is another `job` call with the same
-`job_id`, `"turn": n`, the follow-up text as `prompt` and the follow-up id as `invocation`. Your
-adapter keeps the conversation: resume it by `job_id`. The follow-up's review runs before the hook
-sees it. `close` ends it.
+`job_id`, `"turn": n`, the follow-up text as `prompt` and the follow-up id as `invocation`. The
+follow-up's review runs before the hook sees it. `close` ends it. Whether the conversation carries
+over depends on the adapter. A stateful one resumes it by `job_id` (`claude-per-turn.sh`, the
+channel adapter). A stateless one (a webhook or scheduled routine, anything behind `spool-file.sh`)
+keeps nothing between calls: it answers from `history` or from a log of its own (below), and with
+neither it cannot answer in context, so it declines the turn (`cannot_deliver`) rather than guess.
 
 From daemons newer than 0.8.2 the call also carries `history`, the turns already delivered (§2):
 an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
@@ -146,7 +161,11 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
   below the current one: after a refused answer the log can already hold a line for this turn). Its
   prompts are buyer text: untrusted data, like `prompt`.
 - A hook command the daemon runs directly can keep it in its current directory, the per-job
-  directory (outside `inputs/`), which is removed when the session ends. An agent anywhere else
+  directory (outside `inputs/`). The daemon removes it when a single-turn job ends and when a
+  session is closed or expires. It stays when the removal fails or a call of that job is still
+  running (the next boot retries), and for sessions left parked when the seller restarts with
+  `[sessions] enabled = false`
+  ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)): remove those yourself. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
   spool folders.
 - `close` is best effort and never reaches an agent behind `spool-file.sh`: delete logs older than a
@@ -198,7 +217,7 @@ maxplayer seller hook test my-hook
 ```
 
 It runs the entry the way the daemon does, with no relay and no money: `ping`, a `job` turn 1 with a
-sample input file, a `job` turn 2 of the same job, `close`, and an unknown event (which must exit
+sample input file, a `job` turn 2 of the same job, a single-turn `job`, `close`, and an unknown event (which must exit
 64). It prints each result and the daemon's verdict, and exits 0 only if every step passed.
 
 ## 6. The safety deal
