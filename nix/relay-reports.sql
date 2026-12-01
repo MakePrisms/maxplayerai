@@ -71,3 +71,56 @@ WHERE c.description LIKE 'maxplayer-team/1 %'
   AND c.deleted_at IS NULL
 GROUP BY c.community_id, c.id, c.name, c.created_by, c.created_at
 ORDER BY messages DESC, c.created_at;
+-- One row per UTC day, from the day the first team was created through today, with zero rows filled
+-- in. `teams_created` counts every team created that day, including ones deleted since;
+-- `teams_deleted` counts teams deleted that day. `messages`, `senders` and `active_teams` count
+-- kind-9 team messages sent that day (by events.created_at), in live and deleted teams alike, and leave
+-- out deleted messages as team_messages does.
+CREATE VIEW reports.daily_activity AS
+WITH teams AS (
+    SELECT community_id, id, created_at, deleted_at
+    FROM public.channels
+    WHERE description LIKE 'maxplayer-team/1 %'
+),
+created AS (
+    SELECT (created_at AT TIME ZONE 'UTC')::date AS day, count(*) AS n
+    FROM teams
+    GROUP BY 1
+),
+deleted AS (
+    SELECT (deleted_at AT TIME ZONE 'UTC')::date AS day, count(*) AS n
+    FROM teams
+    WHERE deleted_at IS NOT NULL
+    GROUP BY 1
+),
+sent AS (
+    SELECT
+        (e.created_at AT TIME ZONE 'UTC')::date AS day,
+        count(*) AS messages,
+        count(DISTINCT e.pubkey) AS senders,
+        count(DISTINCT (e.community_id, e.channel_id)) AS active_teams
+    FROM public.events e
+    JOIN teams t ON t.community_id = e.community_id AND t.id = e.channel_id
+    WHERE e.kind = 9
+      AND e.deleted_at IS NULL
+    GROUP BY 1
+),
+days AS (
+    SELECT generate_series(
+        (SELECT min(day) FROM created),
+        (now() AT TIME ZONE 'UTC')::date,
+        interval '1 day'
+    )::date AS day
+)
+SELECT
+    d.day,
+    coalesce(c.n, 0) AS teams_created,
+    coalesce(x.n, 0) AS teams_deleted,
+    coalesce(s.messages, 0) AS messages,
+    coalesce(s.senders, 0) AS senders,
+    coalesce(s.active_teams, 0) AS active_teams
+FROM days d
+LEFT JOIN created c ON c.day = d.day
+LEFT JOIN deleted x ON x.day = d.day
+LEFT JOIN sent s ON s.day = d.day
+ORDER BY d.day;
