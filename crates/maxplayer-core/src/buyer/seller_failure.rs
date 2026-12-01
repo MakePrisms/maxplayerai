@@ -106,10 +106,12 @@ pub(super) async fn read(
 /// Fill in the text of `view`'s job's kept failures that have none (a private job whose relay read
 /// missed it), from the decrypted text `view` already carries for that feedback, cleaned again here
 /// so the store never depends on how a view was built. Store errors only cost the display.
-pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) {
+/// Returns how many it filled.
+pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) -> usize {
     let Ok(missing) = context.store.seller_failures_without_reason(&view.job_id) else {
-        return;
+        return 0;
     };
+    let mut filled = 0;
     for (key, feedback_id) in missing {
         let text = view
             .claims
@@ -117,14 +119,40 @@ pub(super) fn backfill(context: &BuyerContext, view: &job_lifecycle::JobView) {
             .find(|c| c.claim_id == feedback_id)
             .and_then(|c| c.reason.as_deref())
             .and_then(job_lifecycle::clean_seller_reason);
-        if let Some(text) = text {
-            let _ = context.store.fill_seller_failure_reason(
-                &view.job_id,
-                &key,
-                &feedback_id,
-                &text,
-            );
+        if let Some(text) = text
+            && context
+                .store
+                .fill_seller_failure_reason(&view.job_id, &key, &feedback_id, &text)
+                .is_ok()
+        {
+            filled += 1;
         }
+    }
+    filled
+}
+
+/// [`backfill`] from a fresh view of `job_id` (one bounded relay read), only while one of its kept
+/// failures has no text: a private job's text is often not readable yet when the release reads it,
+/// and without a `get_job` nothing else reads it again. Returns how many it filled.
+pub(super) async fn backfill_from_relay(context: &BuyerContext, job_id: &str) -> usize {
+    match context.store.seller_failures_without_reason(job_id) {
+        Ok(missing) if !missing.is_empty() => {}
+        _ => return 0,
+    }
+    let Ok(keys) = buyer_keys(&context.home) else {
+        return 0;
+    };
+    match job_lifecycle::fetch_job_view_async(
+        &context.home,
+        &keys,
+        job_id,
+        RELAY_TIMEOUT,
+        now_unix() as u64,
+    )
+    .await
+    {
+        Ok(view) => backfill(context, &view),
+        Err(_) => 0,
     }
 }
 

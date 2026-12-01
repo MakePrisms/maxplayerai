@@ -72,13 +72,21 @@ impl Stub {
     /// The seller refuses `followup` (no delivery, released). `session_open`: its session stays
     /// parked, as a seller does for every refusal but `session_expired`.
     fn refuse_turn(&self, followup: &str, session_open: bool) {
+        self.refuse_turn_saying(
+            followup,
+            session_open,
+            "turn 2: refused — delivery_failed: answer over the inline cap",
+        );
+    }
+    /// [`Self::refuse_turn`] with the outcome text the buyer has for it so far.
+    fn refuse_turn_saying(&self, followup: &str, session_open: bool, reason: &str) {
         self.turns
             .lock()
             .unwrap()
             .get_mut(followup)
             .unwrap()
             .progress = Progress::Failed {
-            reason: "turn 2: refused — delivery_failed: answer over the inline cap".into(),
+            reason: reason.into(),
             released: true,
             session_open,
         };
@@ -1687,6 +1695,70 @@ async fn a_refused_turn_keeps_the_session_and_the_next_task_rides_it() {
     assert_eq!(
         (s.state.as_str(), s.last_turn, s.job_id.as_str()),
         ("open", 2, job_a.as_str())
+    );
+}
+
+/// rc1 failure-path replay: on a private job the seller's reason text is a relay read that can lag
+/// the refusal, so the engine wrote the bare `turn 2: refused — delivery_failed` and never looked
+/// again, while `get_job` later showed the full reason. A released task's outcome now takes the
+/// reason once it is readable, within [`REASON_WAIT_SECS`] of the failure.
+/// Red-on-revert: drop the `refresh_reason` pass in `settle` and the outcome stays bare.
+#[tokio::test]
+async fn a_refused_turns_outcome_takes_the_sellers_reason_when_it_arrives_late() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, _job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let fid = task(&e, b).followup_id.unwrap();
+    fx.stub
+        .refuse_turn_saying(&fid, true, "turn 2: refused — delivery_failed");
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(
+        (tb.state.as_str(), tb.outcome.as_deref()),
+        ("failed", Some("turn 2: refused — delivery_failed"))
+    );
+    fx.stub.refuse_turn(&fid, true);
+    fx.at(T0 + 320);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, b).outcome.as_deref(),
+        Some("turn 2: refused — delivery_failed: answer over the inline cap")
+    );
+    // A reason that does not extend the outcome never replaces it.
+    fx.stub.refuse_turn_saying(&fid, true, "turn 2: refused");
+    fx.at(T0 + 330);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, b).outcome.as_deref(),
+        Some("turn 2: refused — delivery_failed: answer over the inline cap")
+    );
+}
+
+/// The late look is bounded: a reason that only becomes readable after [`REASON_WAIT_SECS`] leaves
+/// the outcome as it was (the engine stops reading failures that old).
+#[tokio::test]
+async fn a_refused_turns_reason_is_not_looked_for_after_the_wait() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let (_a, _job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let fid = task(&e, b).followup_id.unwrap();
+    fx.stub
+        .refuse_turn_saying(&fid, true, "turn 2: refused — delivery_failed");
+    fx.at(T0 + 200);
+    e.tick(&fx.stub).await.unwrap();
+    fx.stub.refuse_turn(&fid, true);
+    fx.at(T0 + 200 + REASON_WAIT_SECS + 1);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(
+        task(&e, b).outcome.as_deref(),
+        Some("turn 2: refused — delivery_failed")
     );
 }
 
