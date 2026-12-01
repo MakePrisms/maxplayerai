@@ -313,15 +313,30 @@ fn cmd_balance(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
 /// mint did not answer reads `unknown`. Exit 2 only when the local wallet cannot be read.
 #[cfg(feature = "wallet")]
 fn cmd_pending(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // `--json`/`--all` are this command's own switches; a value flag keeps its next argument, so
+    // `--home --json <dir>` stays a usage error instead of losing the switch.
     let mut json = false;
     let mut all = false;
     let mut rest = Vec::with_capacity(args.len());
-    for arg in args {
-        match arg.as_str() {
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
             "--json" => json = true,
             "--all" => all = true,
-            _ => rest.push(arg.clone()),
+            flag @ ("--home" | "--mint" | "--amount") => {
+                rest.push(flag.to_owned());
+                if let Some(value) = args.get(index + 1).filter(|value| !value.starts_with("--")) {
+                    rest.push(value.clone());
+                    index += 1;
+                } else {
+                    let _ = writeln!(err, "{flag} requires a value");
+                    wallet_usage(err);
+                    return USAGE_ERROR;
+                }
+            }
+            _ => rest.push(args[index].clone()),
         }
+        index += 1;
     }
     let (opts, positional) = match parse_common(&rest) {
         Ok(value) => value,
@@ -353,21 +368,17 @@ fn cmd_pending(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
             }
         },
     };
-    // Read-only: a home that does not exist yet has sent nothing, and is not created here.
-    let report = if home::is_initialized(&root) {
-        let home = match bootstrap_home(&opts, err) {
-            Ok(home) => home,
-            Err(code) => return code,
-        };
-        match maxplayer_core::wallet_pending::pending_blocking(&home, filter.as_deref()) {
-            Ok(report) => report,
-            Err(error) => {
-                let _ = writeln!(err, "{error}");
-                return RUNTIME_ERROR;
-            }
+    // Read-only: no home bootstrap (it may create or rewrite files). The wallet database is read
+    // in place, read-only; a home or wallet that does not exist has sent nothing.
+    let report = match maxplayer_core::wallet_pending::pending_blocking(
+        &root.join("wallet"),
+        filter.as_deref(),
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = writeln!(err, "{error}");
+            return RUNTIME_ERROR;
         }
-    } else {
-        maxplayer_core::wallet_pending::PendingReport::default()
     };
     if json {
         let _ = writeln!(out, "{}", report.to_json(all));
@@ -2593,6 +2604,66 @@ mod tests {
         assert!(!root.exists());
     }
 
+    /// The readable listing hides spent tokens behind a count unless `--all`, and keeps its line shapes.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn pending_readable_output_hides_spent_tokens_unless_all() {
+        use maxplayer_core::wallet_pending::{
+            MintPending, MintState, PendingReport, PendingToken, StateTotals,
+        };
+        let token = |state: MintState, sent_at: &str| PendingToken {
+            mint_url: "https://m.example".to_owned(),
+            transaction_id: Some("ab".to_owned()),
+            sent_at_unix: Some(1),
+            sent_at: Some(sent_at.to_owned()),
+            amount_sats: 100,
+            proofs: 3,
+            mint_state: state,
+            proof_states: StateTotals::default(),
+            attempt_id: Some("att".to_owned()),
+            operation_id: None,
+        };
+        let report = PendingReport {
+            mints: vec![MintPending {
+                mint_url: "https://m.example".to_owned(),
+                tokens: 2,
+                proofs: 6,
+                amount_sats: 200,
+                sats: StateTotals {
+                    spent: 100,
+                    unspent: 100,
+                    pending: 0,
+                    unknown: 0,
+                },
+                checked: true,
+                error: None,
+            }],
+            tokens: vec![
+                token(MintState::Spent, "2026-08-11T15:40:02Z"),
+                token(MintState::Unspent, "2026-08-12T17:00:29Z"),
+            ],
+        };
+        let render = |all: bool| {
+            let mut out = Vec::new();
+            write_pending(&report, all, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(false),
+            concat!(
+                "mint=https://m.example tokens=2 proofs=6 amount_sats=200 spent_sats=100 unspent_sats=100 pending_sats=0 unknown_sats=0\n",
+                "token mint=https://m.example sent_at=2026-08-12T17:00:29Z amount_sats=100 proofs=3 mint_state=unspent attempt=att tx=ab\n",
+                "spent_tokens_hidden=1 (redeemed by the payee; --all lists them)\n",
+            )
+        );
+        let all = render(true);
+        assert!(
+            all.contains("sent_at=2026-08-11T15:40:02Z amount_sats=100 proofs=3 mint_state=spent"),
+            "{all}"
+        );
+        assert!(!all.contains("spent_tokens_hidden"), "{all}");
+    }
+
     #[cfg(feature = "wallet")]
     #[test]
     fn pending_refuses_arguments_it_does_not_take() {
@@ -2600,6 +2671,9 @@ mod tests {
             vec!["pending", "extra"],
             vec!["pending", "--amount", "5"],
             vec!["pending", "--mint", "not a url"],
+            // A switch between a value flag and its value is not taken as that value's switch.
+            vec!["pending", "--home", "--json", "/tmp/h"],
+            vec!["pending", "--mint", "--all", "https://mint.example"],
         ] {
             let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
             let code = run(&args, &mut Vec::new(), &mut Vec::new());

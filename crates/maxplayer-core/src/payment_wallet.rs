@@ -668,11 +668,15 @@ impl<'a> CdkBuyerMint<'a> {
             return Err(error);
         }
         // #1486: attribute the token's proof rows to this send (attempt → job → seller). Best
-        // effort: the token exists, so a failure only leaves the rows unattributed as before.
-        let _ = crate::shared_wallet::stamp_send_outputs(
-            self.wallet,
-            self.wallet_dir.as_deref(),
-            operation_id,
+        // effort and bounded: the token exists, so a failure or timeout only leaves the rows
+        // unattributed as before, and the payment goes on.
+        let _ = tokio::time::timeout(
+            crate::shared_wallet::STAMP_TIMEOUT,
+            crate::shared_wallet::stamp_send_outputs(
+                self.wallet,
+                self.wallet_dir.as_deref(),
+                operation_id,
+            ),
         )
         .await;
         Ok(LockedPayment::new(token))
@@ -6881,12 +6885,15 @@ mod tests {
             .unwrap();
     }
 
-    /// A wallet on an on-disk store whose mint (SigningSwapTransport) really signs swaps, holding
-    /// one unspent `input_sats` proof.
-    async fn signing_send_wallet(transport: &SigningSwapTransport, input_sats: u64) -> Wallet {
+    /// A wallet in a home-style wallet directory (`<dir>/cdk-wallet.sqlite`) whose mint
+    /// (SigningSwapTransport) really signs swaps, holding one unspent `input_sats` proof.
+    async fn signing_send_wallet(
+        transport: &SigningSwapTransport,
+        input_sats: u64,
+    ) -> (Wallet, std::path::PathBuf) {
         let dir = tempfile::tempdir().unwrap().keep();
         let store = Arc::new(
-            cdk_sqlite::WalletSqliteDatabase::new(&dir.join("wallet.sqlite"))
+            cdk_sqlite::WalletSqliteDatabase::new(&crate::shared_wallet::wallet_db_path(&dir))
                 .await
                 .unwrap(),
         );
@@ -6935,7 +6942,7 @@ mod tests {
             )
             .await
             .unwrap();
-        wallet
+        (wallet, dir)
     }
 
     // #1486 spec item 2: a job payment's token rows name the send that created them, so a row joins
@@ -6943,11 +6950,12 @@ mod tests {
     #[tokio::test]
     async fn a_payment_records_its_send_on_the_token_proof_rows() {
         let transport = SigningSwapTransport::default();
-        let wallet = signing_send_wallet(&transport, 8).await;
+        let (wallet, wallet_dir) = signing_send_wallet(&transport, 8).await;
         let terms = wallet_terms(secret_key(1).public_key());
         let attempt_id = payment_key(&terms).attempt_id();
 
         let locked = CdkBuyerMint::new(&wallet)
+            .with_wallet_dir(Some(wallet_dir.clone()))
             .lock_or_reconcile(&attempt_id, &terms)
             .await
             .expect("a real P2PK send");
@@ -6991,8 +6999,26 @@ mod tests {
             .await
             .unwrap();
         assert!(change.iter().all(|row| row.created_by_operation.is_none()));
+        // `wallet pending` reads cdk's own rows for this send as one token of this attempt.
+        let listing = crate::wallet_pending::pending_at(
+            &wallet_dir,
+            None,
+            &crate::wallet_pending::MintCheckState::new(),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listing.tokens.len(), 1, "{listing:?}");
+        let token = &listing.tokens[0];
+        assert_eq!(
+            (token.amount_sats, token.proofs, token.attempt_id.as_deref()),
+            (7, rows.len() as u64, Some(attempt_id.as_str()))
+        );
+        assert_eq!(token.operation_id, Some(operation.to_string()));
+        assert_eq!(token.transaction_id, Some(send.id().to_string()));
         // A retry of the same attempt reconciles that token: no second send.
         let again = CdkBuyerMint::new(&wallet)
+            .with_wallet_dir(Some(wallet_dir.clone()))
             .lock_or_reconcile(&attempt_id, &terms)
             .await
             .unwrap();
@@ -7014,7 +7040,7 @@ mod tests {
     #[tokio::test]
     async fn stamping_a_send_leaves_every_other_row_as_it_was() {
         let transport = SigningSwapTransport::default();
-        let wallet = signing_send_wallet(&transport, 8).await;
+        let (wallet, wallet_dir) = signing_send_wallet(&transport, 8).await;
         let row = |secret: &str, state: State, creator: Option<uuid::Uuid>| {
             let mut info = ProofInfo::new(
                 Proof::new(
@@ -7076,9 +7102,10 @@ mod tests {
                 .unwrap();
         }
 
-        let stamped = crate::shared_wallet::stamp_send_outputs(&wallet, None, operation)
-            .await
-            .unwrap();
+        let stamped =
+            crate::shared_wallet::stamp_send_outputs(&wallet, Some(&wallet_dir), operation)
+                .await
+                .unwrap();
 
         assert_eq!(stamped, 1);
         let read = |y| {
@@ -7095,10 +7122,21 @@ mod tests {
         assert_eq!(read(claimed.y).await, claimed);
         assert_eq!(read(other_send.y).await, other_send);
         assert!(
-            crate::shared_wallet::stamp_send_outputs(&wallet, None, uuid::Uuid::new_v4())
-                .await
-                .is_err(),
+            crate::shared_wallet::stamp_send_outputs(
+                &wallet,
+                Some(&wallet_dir),
+                uuid::Uuid::new_v4()
+            )
+            .await
+            .is_err(),
             "an operation with no outgoing transaction stamps nothing"
+        );
+        // A wallet with no directory (in memory) is never stamped.
+        assert_eq!(
+            crate::shared_wallet::stamp_send_outputs(&wallet, None, operation)
+                .await
+                .unwrap(),
+            0
         );
     }
 

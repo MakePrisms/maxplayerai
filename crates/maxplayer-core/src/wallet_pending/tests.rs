@@ -1,13 +1,17 @@
 //! Unit tests for [`super`]: token grouping, NUT-07 chunking, `unknown` on any missing answer, the
-//! JSON shape, and that the listing writes nothing to the wallet database.
+//! time budget, the JSON shape, and that the listing reads the database read-only and writes
+//! nothing. Rows are written through cdk's own store, so the raw reads are checked against cdk's
+//! encodings.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cashu::secret::Secret;
-use cashu::{Amount, Id, Proof, ProofState, SecretKey};
+use cashu::{Amount, CurrencyUnit, Id, Proof, ProofState, SecretKey};
+use cdk::cdk_database::WalletDatabase;
 use cdk::wallet::types::{ProofInfo, Transaction, TransactionDirection, TransactionId};
 use cdk_sqlite::wallet::WalletSqliteDatabase;
 
@@ -18,13 +22,41 @@ static NEXT: AtomicU64 = AtomicU64::new(0);
 const MINT: &str = "https://mint.pending.example";
 const OTHER_MINT: &str = "https://other.pending.example";
 const KEYSET: &str = "009a1f293253e41e";
+const BUDGET: Duration = Duration::from_secs(30);
 
-fn temp_root(label: &str) -> std::path::PathBuf {
-    let id = NEXT.fetch_add(1, Ordering::SeqCst);
-    std::env::temp_dir().join(format!(
-        "maxplayer-wallet-pending-{label}-{}-{id}",
-        std::process::id()
-    ))
+/// A fresh, empty wallet directory (removed on drop).
+struct WalletDir(PathBuf);
+
+impl WalletDir {
+    fn new(label: &str) -> Self {
+        let id = NEXT.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!(
+            "maxplayer-wallet-pending-{label}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn db(&self) -> PathBuf {
+        crate::shared_wallet::wallet_db_path(&self.0)
+    }
+
+    /// cdk's own store on this directory's wallet file (created on first open).
+    async fn store(&self) -> WalletSqliteDatabase {
+        WalletSqliteDatabase::new(self.db()).await.unwrap()
+    }
+}
+
+impl Drop for WalletDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 fn proof(mint: &str, amount: u64, secret: &str, state: State) -> ProofInfo {
@@ -43,7 +75,15 @@ fn proof(mint: &str, amount: u64, secret: &str, state: State) -> ProofInfo {
     .expect("proof info")
 }
 
-fn outgoing(mint: &str, rows: &[&ProofInfo], timestamp: u64, attempt: Option<&str>) -> Transaction {
+fn pending_proofs(mint: &str, label: &str, amounts: &[u64]) -> Vec<ProofInfo> {
+    amounts
+        .iter()
+        .enumerate()
+        .map(|(i, amount)| proof(mint, *amount, &format!("{label}-{i}"), State::PendingSpent))
+        .collect()
+}
+
+fn outgoing(mint: &str, rows: &[ProofInfo], timestamp: u64, attempt: Option<&str>) -> Transaction {
     let mut metadata = HashMap::new();
     if let Some(attempt) = attempt {
         metadata.insert(
@@ -73,29 +113,57 @@ fn outgoing(mint: &str, rows: &[&ProofInfo], timestamp: u64, attempt: Option<&st
     }
 }
 
-/// A scripted mint: answers each request with `answer` and records the size of every request.
+/// Write proofs and their outgoing transactions through cdk's store.
+async fn seed(dir: &WalletDir, proofs: Vec<ProofInfo>, transactions: Vec<Transaction>) {
+    let store = dir.store().await;
+    store.update_proofs(proofs, vec![]).await.unwrap();
+    for transaction in transactions {
+        store.add_transaction(transaction).await.unwrap();
+    }
+}
+
+type Answer = Box<dyn Fn(&str, &[PublicKey]) -> Result<Vec<ProofState>, String> + Send + Sync>;
+
+/// A scripted mint: answers each request with `answer` and records every request; a mint in
+/// `hang` never answers.
 struct Script {
     calls: Mutex<Vec<(String, usize)>>,
-    answer: Box<dyn Fn(&[PublicKey]) -> Result<Vec<ProofState>, String> + Send + Sync>,
+    answer: Answer,
+    hang: Vec<String>,
 }
 
 impl Script {
     fn new(
-        answer: impl Fn(&[PublicKey]) -> Result<Vec<ProofState>, String> + Send + Sync + 'static,
+        answer: impl Fn(&str, &[PublicKey]) -> Result<Vec<ProofState>, String> + Send + Sync + 'static,
     ) -> Self {
         Self {
             calls: Mutex::new(Vec::new()),
             answer: Box::new(answer),
+            hang: Vec::new(),
         }
     }
 
     /// Every requested proof reads `state`.
     fn all(state: State) -> Self {
-        Self::new(move |ys| Ok(ys.iter().map(|y| answer(*y, state)).collect()))
+        Self::new(move |_, ys| Ok(ys.iter().map(|y| answer(*y, state)).collect()))
+    }
+
+    fn hanging(mut self, mint: &str) -> Self {
+        self.hang.push(mint.to_owned());
+        self
     }
 
     fn sizes(&self) -> Vec<usize> {
         self.calls.lock().unwrap().iter().map(|(_, n)| *n).collect()
+    }
+
+    fn calls_to(&self, mint: &str) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(url, _)| url.trim_end_matches('/') == mint)
+            .count()
     }
 }
 
@@ -109,56 +177,38 @@ fn answer(y: PublicKey, state: State) -> ProofState {
 
 impl StateSource for Script {
     fn check_state<'a>(&'a self, mint_url: &'a MintUrl, ys: Vec<PublicKey>) -> StateCheck<'a> {
-        self.calls
-            .lock()
-            .unwrap()
-            .push((mint_url.to_string(), ys.len()));
-        let reply = (self.answer)(&ys);
+        let mint = mint_url.to_string();
+        self.calls.lock().unwrap().push((mint.clone(), ys.len()));
+        if self
+            .hang
+            .iter()
+            .any(|hang| hang == mint.trim_end_matches('/'))
+        {
+            return Box::pin(std::future::pending());
+        }
+        let reply = (self.answer)(mint.trim_end_matches('/'), &ys);
         Box::pin(async move { reply })
     }
 }
 
-async fn memory_store() -> WalletSqliteDatabase {
-    cdk_sqlite::wallet::memory::empty()
-        .await
-        .expect("memory store")
-}
-
-const BUDGET: Duration = Duration::from_secs(30);
-
 #[tokio::test(flavor = "current_thread")]
 async fn proofs_group_into_tokens_by_their_outgoing_transaction() {
-    let store = memory_store().await;
-    // Two 100-sat tokens (4 + 32 + 64), as the issue measured, plus one proof no transaction lists.
-    let a: Vec<ProofInfo> = [4, 32, 64]
-        .iter()
-        .enumerate()
-        .map(|(i, amount)| proof(MINT, *amount, &format!("a-{i}"), State::PendingSpent))
-        .collect();
-    let b: Vec<ProofInfo> = [4, 32, 64]
-        .iter()
-        .enumerate()
-        .map(|(i, amount)| proof(MINT, *amount, &format!("b-{i}"), State::PendingSpent))
-        .collect();
+    let dir = WalletDir::new("group");
+    // Two 100-sat tokens (4 + 32 + 64), as #1486 measured, plus one proof no transaction lists.
+    let a = pending_proofs(MINT, "a", &[4, 32, 64]);
+    let b = pending_proofs(MINT, "b", &[4, 32, 64]);
     let orphan = proof(MINT, 8, "orphan", State::PendingSpent);
     // Rows in other states are not this listing's business.
     let spendable = proof(MINT, 16, "spendable", State::Unspent);
+    let tx_a = outgoing(MINT, &a, 1_786_462_802, Some("attempt-a"));
+    let tx_b = outgoing(MINT, &b, 1_786_466_402, None);
     let mut rows = a.clone();
     rows.extend(b.clone());
-    rows.extend([orphan.clone(), spendable]);
-    store.update_proofs(rows, vec![]).await.unwrap();
-    let tx_a = outgoing(
-        MINT,
-        &a.iter().collect::<Vec<_>>(),
-        1_786_462_802,
-        Some("attempt-a"),
-    );
-    let tx_b = outgoing(MINT, &b.iter().collect::<Vec<_>>(), 1_786_466_402, None);
-    store.add_transaction(tx_a.clone()).await.unwrap();
-    store.add_transaction(tx_b.clone()).await.unwrap();
+    rows.extend([orphan, spendable]);
+    seed(&dir, rows, vec![tx_a.clone(), tx_b.clone()]).await;
 
     let unspent_a: HashSet<PublicKey> = a.iter().map(|row| row.y).collect();
-    let source = Script::new(move |ys| {
+    let source = Script::new(move |_, ys| {
         Ok(ys
             .iter()
             .map(|y| {
@@ -173,7 +223,7 @@ async fn proofs_group_into_tokens_by_their_outgoing_transaction() {
             })
             .collect())
     });
-    let report = pending_report(&store, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
 
     assert_eq!(report.tokens.len(), 3, "{report:#?}");
     let by_tx = |tx: &Transaction| {
@@ -228,28 +278,42 @@ async fn proofs_group_into_tokens_by_their_outgoing_transaction() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn unattributed_proofs_group_by_their_creating_operation() {
+    let dir = WalletDir::new("creator");
+    let send = uuid::Uuid::new_v4();
+    let mut stamped = pending_proofs(MINT, "stamped", &[2, 4]);
+    for row in &mut stamped {
+        row.created_by_operation = Some(send);
+    }
+    let mut rows = stamped;
+    rows.push(proof(MINT, 1, "loose", State::PendingSpent));
+    seed(&dir, rows, vec![]).await;
+    let report = pending_at(dir.path(), None, &Script::all(State::Spent), BUDGET)
+        .await
+        .unwrap();
+    let groups: Vec<(u64, Option<String>)> = report
+        .tokens
+        .iter()
+        .map(|token| (token.amount_sats, token.operation_id.clone()))
+        .collect();
+    assert_eq!(groups, vec![(1, None), (6, Some(send.to_string()))]);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn proofs_are_asked_in_chunks_per_mint() {
-    let store = memory_store().await;
+    let dir = WalletDir::new("chunks");
     let rows: Vec<ProofInfo> = (0..(2 * CHECKSTATE_CHUNK + 7))
         .map(|i| proof(MINT, 1, &format!("chunk-{i}"), State::PendingSpent))
         .chain((0..3).map(|i| proof(OTHER_MINT, 2, &format!("other-{i}"), State::PendingSpent)))
         .collect();
-    store.update_proofs(rows, vec![]).await.unwrap();
+    seed(&dir, rows, vec![]).await;
     let source = Script::all(State::Spent);
-    let report = pending_report(&store, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
 
     let mut sizes = source.sizes();
     sizes.sort_unstable();
     assert_eq!(sizes, vec![3, 7, CHECKSTATE_CHUNK, CHECKSTATE_CHUNK]);
-    assert!(
-        source
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(mint, n)| *n <= CHECKSTATE_CHUNK
-                && (mint.starts_with(MINT) || mint.starts_with(OTHER_MINT)))
-    );
+    assert_eq!((source.calls_to(MINT), source.calls_to(OTHER_MINT)), (3, 1));
     let total: u64 = report.mints.iter().map(|mint| mint.sats.spent).sum();
     assert_eq!(total, (2 * CHECKSTATE_CHUNK + 7) as u64 + 6);
     assert!(report.mints.iter().all(|mint| mint.checked));
@@ -257,13 +321,13 @@ async fn proofs_are_asked_in_chunks_per_mint() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn an_unreachable_mint_reads_unknown_and_is_asked_once() {
-    let store = memory_store().await;
+    let dir = WalletDir::new("dead");
     let rows: Vec<ProofInfo> = (0..(3 * CHECKSTATE_CHUNK))
         .map(|i| proof(MINT, 1, &format!("dead-{i}"), State::PendingSpent))
         .collect();
-    store.update_proofs(rows, vec![]).await.unwrap();
-    let source = Script::new(|_| Err("connection refused".to_owned()));
-    let report = pending_report(&store, None, &source, BUDGET)
+    seed(&dir, rows, vec![]).await;
+    let source = Script::new(|_, _| Err("connection refused".to_owned()));
+    let report = pending_at(dir.path(), None, &source, BUDGET)
         .await
         .expect("a mint failure is part of the listing, not an error");
 
@@ -286,22 +350,18 @@ async fn an_unreachable_mint_reads_unknown_and_is_asked_once() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_partial_or_untrustworthy_answer_leaves_those_proofs_unknown() {
-    let store = memory_store().await;
-    let rows: Vec<ProofInfo> = (0..4)
-        .map(|i| proof(MINT, 10, &format!("partial-{i}"), State::PendingSpent))
-        .collect();
+    let dir = WalletDir::new("partial");
+    let rows = pending_proofs(MINT, "partial", &[10, 10, 10, 10]);
     let ys: Vec<PublicKey> = rows.iter().map(|row| row.y).collect();
     // Each proof is its own token, so every token's state is one proof's state.
-    for row in &rows {
-        store
-            .add_transaction(outgoing(MINT, &[row], 1_000, None))
-            .await
-            .unwrap();
-    }
-    store.update_proofs(rows, vec![]).await.unwrap();
+    let transactions = rows
+        .iter()
+        .map(|row| outgoing(MINT, std::slice::from_ref(row), 1_000, None))
+        .collect();
+    seed(&dir, rows, transactions).await;
     let stranger = SecretKey::generate().public_key();
     let (y0, y1, y2, y3) = (ys[0], ys[1], ys[2], ys[3]);
-    let source = Script::new(move |_| {
+    let source = Script::new(move |_, _| {
         Ok(vec![
             answer(y0, State::Unspent),
             // y1: answered twice, differently.
@@ -313,7 +373,7 @@ async fn a_partial_or_untrustworthy_answer_leaves_those_proofs_unknown() {
             answer(stranger, State::Unspent),
         ])
     });
-    let report = pending_report(&store, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
     let state_of = |y: PublicKey| {
         report
             .tokens
@@ -340,48 +400,71 @@ async fn a_partial_or_untrustworthy_answer_leaves_those_proofs_unknown() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn the_first_failure_is_kept_and_a_mint_answering_nothing_is_not_asked_again() {
+    let dir = WalletDir::new("first-failure");
+    let rows: Vec<ProofInfo> = (0..(3 * CHECKSTATE_CHUNK))
+        .map(|i| proof(MINT, 1, &format!("ff-{i}"), State::PendingSpent))
+        .collect();
+    seed(&dir, rows, vec![]).await;
+    // First request: all but one answered. Second: an error. A third is never sent.
+    let calls = std::sync::Arc::new(AtomicU64::new(0));
+    let seen = calls.clone();
+    let source = Script::new(move |_, ys| match seen.fetch_add(1, Ordering::SeqCst) {
+        0 => Ok(ys[1..].iter().map(|y| answer(*y, State::Spent)).collect()),
+        _ => Err("HTTP 500".to_owned()),
+    });
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let mint = &report.mints[0];
+    assert!(
+        mint.error
+            .as_deref()
+            .is_some_and(|error| error.starts_with("partial answer")),
+        "the first failure is the one reported: {mint:?}"
+    );
+    assert_eq!(mint.sats.spent, (CHECKSTATE_CHUNK - 1) as u64);
+
+    // A mint that answers with nothing usable is asked once.
+    let empty = Script::new(|_, _| Ok(vec![]));
+    let report = pending_at(dir.path(), None, &empty, BUDGET).await.unwrap();
+    assert_eq!(empty.sizes().len(), 1);
+    assert_eq!(report.mints[0].sats.unknown, (3 * CHECKSTATE_CHUNK) as u64);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_token_with_one_unknown_proof_is_unknown_and_known_differences_are_mixed() {
-    let store = memory_store().await;
-    let mixed: Vec<ProofInfo> = (0..2)
-        .map(|i| proof(MINT, 50, &format!("mixed-{i}"), State::PendingSpent))
-        .collect();
-    let half: Vec<ProofInfo> = (0..2)
-        .map(|i| proof(MINT, 50, &format!("half-{i}"), State::PendingSpent))
-        .collect();
-    store
-        .add_transaction(outgoing(MINT, &mixed.iter().collect::<Vec<_>>(), 1, None))
-        .await
-        .unwrap();
-    store
-        .add_transaction(outgoing(MINT, &half.iter().collect::<Vec<_>>(), 2, None))
-        .await
-        .unwrap();
+    let dir = WalletDir::new("mixed");
+    let mixed = pending_proofs(MINT, "mixed", &[50, 50]);
+    let half = pending_proofs(MINT, "half", &[50, 50]);
     let (m0, m1, h0) = (mixed[0].y, mixed[1].y, half[0].y);
-    store
-        .update_proofs(mixed.into_iter().chain(half).collect(), vec![])
-        .await
-        .unwrap();
-    let source = Script::new(move |_| {
+    let transactions = vec![
+        outgoing(MINT, &mixed, 1, None),
+        outgoing(MINT, &half, 2, None),
+    ];
+    seed(&dir, mixed.into_iter().chain(half).collect(), transactions).await;
+    let source = Script::new(move |_, _| {
         Ok(vec![
             answer(m0, State::Spent),
             answer(m1, State::Unspent),
             answer(h0, State::Spent),
         ])
     });
-    let report = pending_report(&store, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
     let states: Vec<MintState> = report.tokens.iter().map(|token| token.mint_state).collect();
     assert_eq!(states, vec![MintState::Mixed, MintState::Unknown]);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn a_used_up_budget_reads_unknown_without_asking() {
-    let store = memory_store().await;
-    store
-        .update_proofs(vec![proof(MINT, 5, "late", State::PendingSpent)], vec![])
-        .await
-        .unwrap();
+    let dir = WalletDir::new("late");
+    seed(
+        &dir,
+        vec![proof(MINT, 5, "late", State::PendingSpent)],
+        vec![],
+    )
+    .await;
     let source = Script::all(State::Spent);
-    let report = pending_report(&store, None, &source, Duration::ZERO)
+    let report = pending_at(dir.path(), None, &source, Duration::ZERO)
         .await
         .unwrap();
     assert!(source.sizes().is_empty());
@@ -395,22 +478,59 @@ async fn a_used_up_budget_reads_unknown_without_asking() {
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn a_hanging_mint_runs_out_the_budget_without_starving_another_mint() {
+    let dir = WalletDir::new("hang");
+    let rows: Vec<ProofInfo> = (0..3)
+        .map(|i| proof(MINT, 1, &format!("hang-{i}"), State::PendingSpent))
+        .chain([proof(OTHER_MINT, 7, "healthy", State::PendingSpent)])
+        .collect();
+    seed(&dir, rows, vec![]).await;
+    let source = Script::all(State::Unspent).hanging(MINT);
+    let started = std::time::Instant::now();
+    let report = pending_at(dir.path(), None, &source, Duration::from_millis(300))
+        .await
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let mint = |url: &str| {
+        report
+            .mints
+            .iter()
+            .find(|mint| mint.mint_url == url)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(mint(MINT).sats.unknown, 3);
+    assert!(
+        mint(MINT)
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("time budget"))
+    );
+    assert_eq!(mint(OTHER_MINT).sats.unspent, 7);
+    assert!(mint(OTHER_MINT).checked);
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn a_mint_filter_lists_and_asks_only_that_mint() {
-    let store = memory_store().await;
-    store
-        .update_proofs(
-            vec![
-                proof(MINT, 5, "mine", State::PendingSpent),
-                proof(OTHER_MINT, 7, "theirs", State::PendingSpent),
-            ],
-            vec![],
-        )
-        .await
-        .unwrap();
+    let dir = WalletDir::new("filter");
+    seed(
+        &dir,
+        vec![
+            proof(MINT, 5, "mine", State::PendingSpent),
+            proof(OTHER_MINT, 7, "theirs", State::PendingSpent),
+        ],
+        vec![],
+    )
+    .await;
     let source = Script::all(State::Unspent);
-    let report = pending_report(&store, Some(OTHER_MINT), &source, BUDGET)
-        .await
-        .unwrap();
+    let report = pending_at(
+        dir.path(),
+        Some("https://other.pending.example/"),
+        &source,
+        BUDGET,
+    )
+    .await
+    .unwrap();
     assert_eq!(report.mints.len(), 1);
     assert_eq!(report.mints[0].mint_url, OTHER_MINT);
     assert_eq!(report.mints[0].amount_sats, 7);
@@ -419,13 +539,15 @@ async fn a_mint_filter_lists_and_asks_only_that_mint() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn nothing_pending_asks_no_mint() {
-    let store = memory_store().await;
-    store
-        .update_proofs(vec![proof(MINT, 5, "spendable", State::Unspent)], vec![])
-        .await
-        .unwrap();
+    let dir = WalletDir::new("nothing");
+    seed(
+        &dir,
+        vec![proof(MINT, 5, "spendable", State::Unspent)],
+        vec![],
+    )
+    .await;
     let source = Script::all(State::Spent);
-    let report = pending_report(&store, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
     assert_eq!(report, PendingReport::default());
     assert!(source.sizes().is_empty());
 }
@@ -436,7 +558,7 @@ async fn a_nostr_mint_is_not_asked_over_the_network() {
         "nostr://npub1sg6plzptd64u62a878hep2kev88swjh3tw00gjsfl8f237lmu63q0uf63m",
     )
     .expect("nostr mint url");
-    let reply = MintCheckState
+    let reply = MintCheckState::new()
         .check_state(&mint, vec![SecretKey::generate().public_key()])
         .await;
     assert_eq!(
@@ -531,7 +653,7 @@ fn utc_timestamps() {
 }
 
 /// Every row of every table, as text: the whole database content.
-fn snapshot(path: &std::path::Path) -> Vec<String> {
+fn snapshot(path: &Path) -> Vec<String> {
     let conn =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
             .expect("open read-only");
@@ -561,62 +683,71 @@ fn snapshot(path: &std::path::Path) -> Vec<String> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn the_listing_writes_nothing_to_the_wallet_database() {
-    let root = temp_root("no-write");
-    let _ = std::fs::remove_dir_all(&root);
-    let home = crate::home::bootstrap(&root).expect("bootstrap");
-    let path = crate::wallet_ops::sqlite_path(&home.wallet_dir);
-    {
-        let store = WalletSqliteDatabase::new(path.clone()).await.unwrap();
-        let sent: Vec<ProofInfo> = [4, 32, 64]
-            .iter()
-            .enumerate()
-            .map(|(i, amount)| proof(MINT, *amount, &format!("nw-{i}"), State::PendingSpent))
-            .collect();
-        let tx = outgoing(
-            MINT,
-            &sent.iter().collect::<Vec<_>>(),
-            1_786_462_802,
-            Some("a"),
-        );
-        let mut rows = sent;
-        rows.push(proof(MINT, 2, "nw-spent", State::Spent));
-        rows.push(proof(MINT, 8, "nw-unspent", State::Unspent));
-        store.update_proofs(rows, vec![]).await.unwrap();
-        store.add_transaction(tx).await.unwrap();
-    }
-    let before = snapshot(&path);
+    let dir = WalletDir::new("no-write");
+    let sent = pending_proofs(MINT, "nw", &[4, 32, 64]);
+    let tx = outgoing(MINT, &sent, 1_786_462_802, Some("a"));
+    let mut rows = sent;
+    rows.push(proof(MINT, 2, "nw-spent", State::Spent));
+    rows.push(proof(MINT, 8, "nw-unspent", State::Unspent));
+    seed(&dir, rows, vec![tx]).await;
+    let before = snapshot(&dir.db());
     assert!(before.iter().any(|row| row.starts_with("proof: ")));
 
     // Spent at the mint: exactly what a finalise pass (#314) would act on, and this must not.
     let spent = Script::all(State::Spent);
-    let report = pending_async(&home, None, &spent, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &spent, BUDGET).await.unwrap();
     assert_eq!(report.tokens[0].mint_state, MintState::Spent);
     // A dead mint too.
-    let dead = Script::new(|_| Err("down".to_owned()));
-    let report = pending_async(&home, None, &dead, BUDGET).await.unwrap();
+    let dead = Script::new(|_, _| Err("down".to_owned()));
+    let report = pending_at(dir.path(), None, &dead, BUDGET).await.unwrap();
     assert_eq!(report.tokens[0].mint_state, MintState::Unknown);
 
     assert_eq!(
-        snapshot(&path),
+        snapshot(&dir.db()),
         before,
         "the listing changed the wallet database"
     );
-    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The database is opened read-only: a wallet file nobody may write to still lists.
+#[tokio::test(flavor = "current_thread")]
+async fn a_read_only_wallet_file_still_lists() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = WalletDir::new("read-only");
+    let sent = pending_proofs(MINT, "ro", &[4, 32, 64]);
+    let tx = outgoing(MINT, &sent, 1_786_462_802, None);
+    seed(&dir, sent, vec![tx]).await;
+    // Fold the WAL into the main file and leave journal mode as cdk set it.
+    {
+        let conn = rusqlite::Connection::open(dir.db()).unwrap();
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+            .unwrap();
+    }
+    let file = std::fs::metadata(dir.db()).unwrap();
+    let mut readonly = file.permissions();
+    readonly.set_mode(0o444);
+    std::fs::set_permissions(dir.db(), readonly).unwrap();
+    let report = pending_at(dir.path(), None, &Script::all(State::Unspent), BUDGET)
+        .await
+        .expect("a read-only file lists");
+    assert_eq!(report.tokens.len(), 1);
+    assert_eq!(report.tokens[0].mint_state, MintState::Unspent);
+    assert_eq!(report.tokens[0].amount_sats, 100);
 }
 
 #[tokio::test(flavor = "current_thread")]
-async fn a_home_without_a_wallet_database_lists_nothing_and_creates_none() {
-    let root = temp_root("no-db");
-    let _ = std::fs::remove_dir_all(&root);
-    let home = crate::home::bootstrap(&root).expect("bootstrap");
-    let path = crate::wallet_ops::sqlite_path(&home.wallet_dir);
-    assert!(!path.exists());
+async fn a_wallet_without_a_database_lists_nothing_and_creates_none() {
+    let dir = WalletDir::new("no-db");
+    assert!(!dir.db().exists());
     let source = Script::all(State::Spent);
-    let report = pending_async(&home, None, &source, BUDGET).await.unwrap();
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
     assert_eq!(report, PendingReport::default());
     assert!(
-        !path.exists(),
+        !dir.db().exists(),
         "a read-only listing created the wallet database"
     );
-    let _ = std::fs::remove_dir_all(&root);
+    let missing = dir.path().join("no-such-home").join("wallet");
+    let report = pending_at(&missing, None, &source, BUDGET).await.unwrap();
+    assert_eq!(report, PendingReport::default());
+    assert!(!missing.exists());
 }

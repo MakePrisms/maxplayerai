@@ -746,9 +746,9 @@ async fn call_tool_async(state: &McpState, params: &Value) -> Result<Value, Stri
     }
     #[cfg(feature = "wallet")]
     if name == WALLET_PENDING_TOOL {
-        return Ok(tool_ok(with_ok(
-            call_wallet_pending(&state.home, arguments).await?,
-        )));
+        let body = with_ok(call_wallet_pending(&state.home, arguments).await?);
+        guard_never_echo(state, WALLET_PENDING_TOOL, &body)?;
+        return Ok(tool_ok(body));
     }
     // The MCP is a thin client of the buyer daemon: the trade-loop tools route over the daemon
     // socket (connect-or-spawn), which owns the wallet, budget ledger, and reservation ledger — the
@@ -878,10 +878,10 @@ async fn call_wallet_pending(home: &MaxplayerHome, arguments: Value) -> Result<V
         Some(Value::Bool(include)) => *include,
         Some(_) => return Err("wallet_pending: include_spent must be a boolean".to_owned()),
     };
-    let report = wallet_pending::pending_async(
-        home,
+    let report = wallet_pending::pending_at(
+        &home.wallet_dir,
         mint,
-        &wallet_pending::MintCheckState,
+        &wallet_pending::MintCheckState::new(),
         wallet_pending::MCP_CHECK_BUDGET,
     )
     .await
@@ -2256,6 +2256,74 @@ mod tests {
             json!({"ok": true, "mints": [], "tokens": [], "spent_tokens_hidden": 0})
         );
         assert!(!db.exists(), "a read-only tool created the wallet database");
+
+        // A sent token at a mint that does not answer: listed as unknown, and not a tool error.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            use std::str::FromStr;
+
+            use cashu::secret::Secret;
+            use cashu::{Amount, CurrencyUnit, Id, MintUrl, Proof, SecretKey, State};
+            use cdk::cdk_database::WalletDatabase;
+            use cdk::wallet::types::{ProofInfo, Transaction, TransactionDirection};
+
+            let store = cdk_sqlite::wallet::WalletSqliteDatabase::new(db.clone())
+                .await
+                .unwrap();
+            let mint = MintUrl::from_str("http://127.0.0.1:9").unwrap();
+            let row = ProofInfo::new(
+                Proof::new(
+                    Amount::from(100),
+                    Id::from_str("009a1f293253e41e").unwrap(),
+                    Secret::new("mcp-wallet-pending"),
+                    SecretKey::generate().public_key(),
+                ),
+                mint.clone(),
+                State::PendingSpent,
+                CurrencyUnit::Sat,
+            )
+            .unwrap();
+            let ys = vec![row.y];
+            store.update_proofs(vec![row], vec![]).await.unwrap();
+            store
+                .add_transaction(Transaction {
+                    mint_url: mint,
+                    direction: TransactionDirection::Outgoing,
+                    amount: Amount::from(100),
+                    fee: Amount::ZERO,
+                    unit: CurrencyUnit::Sat,
+                    ys,
+                    timestamp: 1_786_462_802,
+                    memo: None,
+                    metadata: std::collections::HashMap::new(),
+                    quote_id: None,
+                    payment_request: None,
+                    payment_proof: None,
+                    payment_method: None,
+                    saga_id: None,
+                })
+                .await
+                .unwrap();
+        });
+        let response = call(json!({"include_spent": true}));
+        assert_eq!(response["result"]["isError"], false, "{response}");
+        let listing = &response["result"]["structuredContent"];
+        assert_eq!(listing["tokens"][0]["mint_state"], "unknown", "{listing}");
+        assert_eq!(listing["tokens"][0]["amount_sats"], 100);
+        assert_eq!(listing["mints"][0]["checked"], false);
+        assert!(
+            !listing.to_string().contains("mcp-wallet-pending"),
+            "a proof secret leaked"
+        );
+        let filtered = call(json!({"mint": "https://other.example"}));
+        assert_eq!(
+            filtered["result"]["structuredContent"]["tokens"],
+            json!([]),
+            "{filtered}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
