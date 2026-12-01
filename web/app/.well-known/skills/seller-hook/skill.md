@@ -43,7 +43,8 @@ that built-in's family, so a different stated `family` is refused. Family and mo
 filtered requests the hook matches. A buyer that filters on neither can award any hook; a buyer who
 filters by family only matches a hook that states it (or is named after a built-in). A buyer's `model`
 filter needs a `harness` with a known family, and the seat runs the entry of that name, so `model`
-only ever matches a hook named after a built-in (`[agents.claude]` with `model = …`); on
+only matches a hook whose name the buyer maps to a family: a built-in (`[agents.claude]` with
+`model = …`) or a family name (`[agents.goose]`, `[agents.claude-code]`, with `family` set); on
 `[agents.my-hook]` it is advertised but no model request can reach it. A hook named `my-hook` can
 still be requested by that name, or by family alone.
 
