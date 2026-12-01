@@ -265,7 +265,7 @@ deliverable is files. Three rules keep a hook honest about that:
    skill page pass them to the agent ("your reply is the whole deliverable; files you write are not
    delivered; keep it under N bytes").
 2. **An honest exit.** `{"status":"cannot_deliver","reason":"…"}` at exit 0 fails the job
-   `delivery_failed` with no strike, and the reason goes to the seller log only. The only other
+   `delivery_failed` with no strike, and the reason goes to the seller log, and a cleaned copy (one line, at most 200 bytes, `hook::buyer_reason`) goes to the buyer in the feedback. The only other
    options would be a strike or a paid non-answer.
 3. **Single-turn statuses.** When the claim did not advertise a session, `needs_input` and
    `out_of_time` fail the job `delivery_failed` (no strike) and publish nothing — protocol §6.4

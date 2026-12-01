@@ -154,7 +154,7 @@ must handle three:
 - `ping` (`reason`: `boot`, `interval` or `restore`): exit 0 with no output means healthy. It is sent
   at boot and on each heartbeat tick, with a 30-second limit.
 - `close` (`job_id`): a session ended. Exit 0; the result is ignored.
-- Any other `event`: exit non-zero. Ignore unknown fields.
+- Any other `event`: exit 64 ("unsupported", never a strike; `seller hook test` fails any other code). Ignore unknown fields.
 
 When the hook exits, the daemon also kills any process the hook left in its own process group, so
 don't leave a background helper there.
