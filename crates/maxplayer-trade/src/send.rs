@@ -888,13 +888,13 @@ pub async fn resume(home: &Path, j: &Journal, r: &mut SendAttempt) -> Result<()>
                 return release(home, j, r).await;
             }
             Probe::Spent => {
-                eprintln!("send {}: inputs spent without our outputs", r.id);
+                crate::clock::stamped_eprintln!("send {}: inputs spent without our outputs", r.id);
                 return finish(j, r, SendState::InputsSpent).await;
             }
             Probe::Unspent => bail!("swap neither signed nor refused; retained"),
         };
         let Some(proofs) = verified(home, &r.mint, &r.swap, signatures).await? else {
-            eprintln!("send {}: missing or invalid DLEQ; quarantined", r.id);
+            crate::clock::stamped_eprintln!("send {}: missing or invalid DLEQ; quarantined", r.id);
             return finish(j, r, SendState::Quarantined).await;
         };
         update(j, r, |n| {
@@ -959,7 +959,7 @@ pub async fn reclaim(
             })
             .await?;
             if let Err(error) = resume(home, j, &mut r).await {
-                eprintln!("send {}: {error:#}; reclaim retained", r.id);
+                crate::clock::stamped_eprintln!("send {}: {error:#}; reclaim retained", r.id);
             }
             return Ok(r);
         }
@@ -984,7 +984,7 @@ pub async fn reclaim(
                 )),
                 Ok(false) => Err(error),
                 Err(write) => {
-                    eprintln!("send {id}: reclaim retry not recorded: {write:#}");
+                    crate::clock::stamped_eprintln!("send {id}: reclaim retry not recorded: {write:#}");
                     Err(error)
                 }
             }
@@ -1136,7 +1136,7 @@ async fn attempt(
     })
     .await?;
     if let Err(error) = resume(home, j, &mut r).await {
-        eprintln!("send {}: {error:#}; reclaim retained", r.id);
+        crate::clock::stamped_eprintln!("send {}: {error:#}; reclaim retained", r.id);
     }
     Ok(r)
 }
@@ -1208,7 +1208,7 @@ async fn resume_reclaim(home: &Path, j: &Journal, r: &mut SendAttempt) -> Result
                         "reclaim inputs SPENT and our outputs not restorable yet; reclaim retained"
                     );
                 }
-                eprintln!(
+                crate::clock::stamped_eprintln!(
                     "send {}: reclaim inputs spent and outputs still absent; manual recovery, secrets retained",
                     r.id
                 );
@@ -1231,7 +1231,7 @@ async fn resume_reclaim(home: &Path, j: &Journal, r: &mut SendAttempt) -> Result
             Probe::Unspent => bail!("reclaim neither signed nor refused; retained"),
         };
         let Some(proofs) = verified(home, &r.mint, &leg, signatures).await? else {
-            eprintln!("send {}: reclaim DLEQ invalid; quarantined", r.id);
+            crate::clock::stamped_eprintln!("send {}: reclaim DLEQ invalid; quarantined", r.id);
             return finish(j, r, SendState::ReclaimQuarantined).await;
         };
         leg.result = Some(proofs);
@@ -1321,7 +1321,7 @@ fn archive_reclaim(n: &mut SendAttempt) {
 /// [`release`] on a path that is about to report its own error.
 async fn release_quietly(home: &Path, j: &Journal, r: &mut SendAttempt) {
     if let Err(error) = release(home, j, r).await {
-        eprintln!("send {}: release deferred: {error:#}", r.id);
+        crate::clock::stamped_eprintln!("send {}: release deferred: {error:#}", r.id);
     }
 }
 
@@ -1349,7 +1349,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
             // Idempotent: a crash between journaling the state and the release.
             if let Err(error) = release(home, j, &mut r).await {
                 failed = true;
-                eprintln!("send {}: release deferred: {error:#}", r.id);
+                crate::clock::stamped_eprintln!("send {}: release deferred: {error:#}", r.id);
             }
             if !r.reclaim_retry_pending() {
                 continue;
@@ -1369,7 +1369,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
             .await;
             match &item {
                 Ok(Ok(n)) if n.terminal() && !n.reclaim_retry_pending() => {}
-                Ok(Err(e)) if e.is::<NeedsHuman>() => eprintln!(
+                Ok(Err(e)) if e.is::<NeedsHuman>() => crate::clock::stamped_eprintln!(
                     "send {}: reclaim retry stopped ({}); token still outstanding; run send \
                      --reclaim {} again",
                     r.id,
@@ -1378,7 +1378,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
                 ),
                 _ => {
                     failed = true;
-                    eprintln!(
+                    crate::clock::stamped_eprintln!(
                         "send {}: reclaim retry deferred ({}); token still outstanding",
                         r.id,
                         crate::deferral_reason(&item, RECOVERY_ITEM_SECONDS)
@@ -1398,7 +1398,7 @@ pub async fn recover_for(home: &Path, j: &Journal, mint: Option<&str>) -> Result
         .await;
         if !matches!(item, Ok(Ok(()))) || !r.terminal() {
             failed = true;
-            eprintln!(
+            crate::clock::stamped_eprintln!(
                 "send {}: recovery deferred ({}); attempt retained",
                 r.id,
                 crate::deferral_reason(&item, RECOVERY_ITEM_SECONDS)
