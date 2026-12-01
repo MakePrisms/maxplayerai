@@ -238,6 +238,9 @@ pub(super) fn facts(
         .any(|r| r.is_turn_one_delivery());
     let bind =
         job_lifecycle::load_accepted_bind(&context.home, job_id).map_err(|e| e.to_string())?;
+    // An accept-bind is a delivery too, when the result event itself is gone from the view (pruned
+    // by the relay, or withheld by review in get_job): turn 1 is accepted, only payment may remain.
+    let turn1_delivered = turn1_delivered || bind.is_some();
     let turn1_collected = bind.as_ref().is_some_and(|bind| {
         if bind.payment_mode.is_free() {
             collect::free_collect_record_path(&context.home, job_id).exists()
@@ -422,14 +425,15 @@ async fn reply_inner(context: &Arc<BuyerContext>, params: ReplyParams) -> Result
         send_close(context, job_id, &award.seller_pubkey).await?;
         return Ok(json!({"job_id": job_id, "session": "closed"}));
     }
-    // Not "a turn is already in flight": turn 1 is over and nothing will answer it.
-    if turn_one_released(context, job_id, &facts) {
-        return Err(TURN_ONE_RELEASED.into());
-    }
     let text = params
         .text
         .filter(|t| !t.trim().is_empty())
         .ok_or("reply needs non-empty text (or close: true)")?;
+    // Not "a turn is already in flight": turn 1 is over and nothing will answer it. A claim with no
+    // session support keeps its own refusal (the preflight below).
+    if facts.claim_session && turn_one_released(context, job_id, &facts) {
+        return Err(TURN_ONE_RELEASED.into());
+    }
     let price = if offer.payment_mode.is_free() {
         0
     } else {
@@ -746,8 +750,9 @@ pub(super) async fn sweep_overdue_turns(
 }
 
 /// Turn 1 is over with nothing delivered or collected and the job's reservation released (a seller
-/// failure report, a claim that expired, an award that never completed): no session started, and
-/// no turn is in flight whatever [`progress`] says of an undelivered turn 1.
+/// failure report, or the claim's deadline passing with no delivery): no session started, and no
+/// turn is in flight whatever [`progress`] says of an undelivered turn 1. "Delivered" counts a
+/// result the review withheld from this view and an accept-bind (`Facts::turn1_delivered`).
 fn turn_one_released(context: &BuyerContext, job_id: &str, facts: &Facts) -> bool {
     facts.turns.is_empty()
         && !facts.turn1_delivered
@@ -759,7 +764,13 @@ fn turn_one_released(context: &BuyerContext, job_id: &str, facts: &Facts) -> boo
 }
 
 /// `get_job.session` (§10). `None` unless sessions are enabled and the job is a session job.
-pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
+/// `delivered`: the awarded seller delivered, read by `get_job` before `protect_job_view` may
+/// withhold a result's fields (an inline answer the review has not passed reads as no delivery).
+pub(super) fn view(
+    context: &BuyerContext,
+    view: &job_lifecycle::JobView,
+    delivered: bool,
+) -> Option<Value> {
     if !context.home.config.sessions.enabled() {
         return None;
     }
@@ -767,7 +778,8 @@ pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Opt
     let award = context.store.award_record(job_id).ok().flatten()?;
     let row = context.store.session_row(job_id).ok().flatten();
     // `get_job` released overdue turns already (`sweep_overdue_turns`), before `settlement`.
-    let facts = facts(context, job_id, &award, view).ok()?;
+    let mut facts = facts(context, job_id, &award, view).ok()?;
+    facts.turn1_delivered |= delivered && facts.turns.is_empty();
     // A row opened only by `post_job max_session_sats` (open, no turn yet) is not evidence of a
     // session: the claim decides, as before.
     let post_only = row.as_ref().is_some_and(|(_, s)| s == "open") && facts.turns.is_empty();
@@ -791,8 +803,8 @@ pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Opt
         super::seller_failure::json(context, key, latest.map(|t| t.followup_id.as_str()))
     });
     let turn_one_failed = latest.is_none() && failure.is_some();
-    // Released without a failure report (the claim expired, or the award never completed): the
-    // seller never answered turn 1. It reads `no_response`, as a later turn past its deadline does,
+    // Released without a failure report (the claim's deadline passed): the seller never answered
+    // turn 1. It reads `no_response`, as a later turn past its deadline does,
     // not `running`/`pending` (`progress` counts any undelivered turn 1 as in flight).
     let turn_one_unanswered = turn_one_over && !turn_one_failed;
     let status = match row.as_ref().map(|(_, s)| s.as_str()) {

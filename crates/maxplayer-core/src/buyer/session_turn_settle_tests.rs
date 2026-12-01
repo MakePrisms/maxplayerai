@@ -426,7 +426,7 @@ async fn the_session_view_never_releases_a_turn_itself() {
     )
     .await
     .expect("job view");
-    let _ = session_reply::view(context, &view);
+    let _ = session_reply::view(context, &view, false);
     assert_eq!(
         context.store.turn(&session.followup_id).unwrap().unwrap().state,
         "sent",
@@ -2396,7 +2396,8 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
 // its reservation released, but get_job kept reading the session as `running`/`pending` and
 // `reply` said a turn was still in flight. With no failure report it now reads `no_response`
 // (get_job's description: the deadline passed with no result), and `reply` says to post a new job.
-// Red-on-revert: drop `turn_one_unanswered` from `view` and the session reads running/pending.
+// Red-on-revert: drop `turn_one_unanswered` from `view` and the session reads running/pending; drop the
+// `turn_one_released` check in `reply_inner` and reply says a turn is in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unanswered_turn_one_reads_no_response_once_released() {
     use crate::gateway::{self, ClaimPayment, OfferDraft, TagSpec};
@@ -2476,6 +2477,196 @@ async fn an_unanswered_turn_one_reads_no_response_once_released() {
         reply_to(context, &job_id).await.unwrap_err(),
         session_reply::TURN_ONE_RELEASED,
         "not 'a turn is already in flight'"
+    );
+}
+
+/// A job awarded to `seller` on the relay (offer, claim with or without `["session","1"]`, award),
+/// its award row recorded and, when `reserve`, its reservation held. Turn 1 is undelivered.
+struct AwardedJob {
+    job_id: String,
+    claim_id: String,
+    seller: Keys,
+    job_hash: String,
+    amount: u64,
+}
+
+async fn awarded_turn_one(daemon: &Daemon, session: bool, reserve: bool) -> AwardedJob {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, TagSpec};
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 25;
+    let task = "turn one";
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new(task, "text/plain", amount, deadline, &seller_hex)
+        .accepting_delivery(["inline"])
+        .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let mut claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    if session {
+        claim.tags.push(TagSpec::new(["session", "1"]));
+    }
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    if reserve {
+        context
+            .store
+            .reserve(&job_id, amount, 1_000_000, now)
+            .expect("reserve");
+    }
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+    AwardedJob {
+        job_hash: job_lifecycle::job_hash_for_offer(&job_id, task, amount),
+        job_id,
+        claim_id,
+        seller,
+        amount,
+    }
+}
+
+async fn session_of(context: &Arc<BuyerContext>, job_id: &str) -> (Value, Value, Value) {
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    (
+        read["session"]["status"].clone(),
+        read["session"]["turn_status"].clone(),
+        read,
+    )
+}
+
+// #1490 advisor-2 r1 M1: a late inline turn-1 delivery after the release, read while the buyer's
+// review has not passed it: `protect_job_view` withholds its answer, but get_job still counts it
+// as delivered (read before the redaction), so the session is not `no_response` and `reply` does
+// not say "post a new job". Red-on-revert: pass `false` for `delivered` to `session_reply::view`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_inline_turn_one_held_by_review_is_not_no_response() {
+    let daemon = Daemon::start(true).await;
+    let context = &daemon.context;
+    let job = awarded_turn_one(&daemon, true, true).await;
+    context
+        .store
+        .release(&job.job_id, now_unix())
+        .expect("release");
+    assert_eq!(
+        session_of(context, &job.job_id).await.0,
+        json!("no_response")
+    );
+    let late = crate::gateway::inline_result_draft(
+        &job.job_id,
+        &daemon.buyer().public_key().to_hex(),
+        "text/plain",
+        job.amount,
+        &job.job_hash,
+        &"ab".repeat(32),
+        "late turn one answer",
+        &[],
+    );
+    daemon.publish(&job.seller, &late).await;
+    let (status, turn_status, read) = session_of(context, &job.job_id).await;
+    assert!(
+        read["results"]
+            .as_array()
+            .is_some_and(|r| r.len() == 1 && r[0]["inline_answer"].is_null()),
+        "the review withheld the answer: {read}"
+    );
+    assert_eq!(read["awarded_delivery_pending"], json!(true), "{read}");
+    assert_ne!(status, json!("no_response"), "{read}");
+    assert_ne!(turn_status, json!("no_response"), "{read}");
+    assert_eq!(read["session"]["uncollected_turn"], json!(1), "{read}");
+}
+
+// #1490 advisor-2 r1 M2: turn 1 accepted (accept-bind on disk) but not paid, its reservation still
+// released and its result gone from the relay view: delivered, not `no_response`, and `reply`
+// does not refuse with TURN_ONE_RELEASED. Red-on-revert: drop `|| bind.is_some()` in `facts`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_accepted_turn_one_with_a_released_reservation_is_not_no_response() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let job = awarded_turn_one(&daemon, true, true).await;
+    context
+        .store
+        .release(&job.job_id, now_unix())
+        .expect("release");
+    write_turn_one_bind(
+        &context.home,
+        &job.job_id,
+        &job.claim_id,
+        &hex(0x7e57),
+        &job.seller.public_key().to_hex(),
+        crate::gateway::PaymentMode::Sat,
+        job.amount,
+        &job.job_hash,
+    );
+    let (status, turn_status, read) = session_of(context, &job.job_id).await;
+    assert_ne!(status, json!("no_response"), "{read}");
+    assert_ne!(turn_status, json!("no_response"), "{read}");
+    assert_ne!(
+        reply_to(context, &job.job_id).await.err().as_deref(),
+        Some(session_reply::TURN_ONE_RELEASED),
+        "an accepted turn 1 is collectable, not over"
+    );
+}
+
+// #1490 advisor-2 r1 L3/L4: a job without a reservation row (free, never reserved) never reads
+// `no_response` from the release rule; on a one-shot claim `reply` keeps "no session support",
+// and empty text keeps its own refusal, both before TURN_ONE_RELEASED.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_released_turn_one_rule_needs_a_released_session_reservation() {
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let unreserved = awarded_turn_one(&daemon, true, false).await;
+    let (status, turn_status, read) = session_of(context, &unreserved.job_id).await;
+    assert_eq!(
+        (status, turn_status),
+        (json!("running"), json!("pending")),
+        "no reservation row: {read}"
+    );
+    let one_shot = awarded_turn_one(&daemon, false, true).await;
+    context
+        .store
+        .release(&one_shot.job_id, now_unix())
+        .expect("release");
+    let refusal = reply_to(context, &one_shot.job_id).await.unwrap_err();
+    assert_ne!(refusal, session_reply::TURN_ONE_RELEASED);
+    assert!(refusal.contains("does not support sessions"), "{refusal}");
+    let session = awarded_turn_one(&daemon, true, true).await;
+    context
+        .store
+        .release(&session.job_id, now_unix())
+        .expect("release");
+    let empty = session_reply::reply(
+        context,
+        json!(1),
+        json!({ "job_id": session.job_id, "text": " " }),
+    )
+    .await;
+    assert_eq!(
+        empty.error.map(|e| e.message).as_deref(),
+        Some("reply needs non-empty text (or close: true)")
     );
 }
 

@@ -961,7 +961,7 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
                 json!({"claim_id": claim.claim_id, "seller_pubkey": claim.seller_pubkey, "amount_sats": amount})
             }).collect();
             // Session jobs (§10): absent unless `[sessions] enabled` (one-shot bytes unchanged).
-            let session = session_reply::view(context, &view);
+            let session = session_reply::view(context, &view, delivered);
             let mut response = json!(GetJobResponse { view, awarded, awarded_delivery_pending, review_status });
             response["award_read_confirmed"] = json!(award_read_confirmed);
             // Only the existing buyer reconciliation decides that held funds are released.
