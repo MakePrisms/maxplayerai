@@ -1923,6 +1923,39 @@ async fn a_task_after_a_late_delivered_first_job_says_it_was_late() {
     assert_eq!(task(&e, b).new_job_note.as_deref(), Some(note.as_str()));
 }
 
+/// #1488 advisor-2 r2 nit: an earlier job that was itself a noted new job, then failed and was
+/// delivered late, still reads as late (its outcome carries its own note after the late-delivery
+/// text). Red-on-revert: compare `prev.outcome` without `unnoted`.
+#[tokio::test]
+async fn a_noted_new_job_delivered_late_is_named_as_late() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(true);
+    let (_a, _job_a) = session_open(&fx, &e).await;
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    let note_b = tb.new_job_note.clone().expect("b is a noted new job");
+    let job_b = tb.job_id.clone().unwrap();
+    fx.at(tb.deadline_unix.unwrap() + EXPIRED_GRACE_SECS + 1);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, b).state, "failed");
+    fx.stub.deliver(&job_b);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    let late = format!("{LATE_DELIVERED} ({note_b})");
+    assert_eq!(
+        (tb.state.as_str(), tb.outcome.as_deref()),
+        ("collected", Some(late.as_str()))
+    );
+    let c = fx.queue(&e, "math-1", "c", false);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: this seller's earlier job ({job_b}) was delivered late, after it had failed, so \
+         no session opened; this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(task(&e, c).new_job_note.as_deref(), Some(note.as_str()));
+}
+
 /// #1488 advisor-2 r1 L2: each seller's note names its own earlier job; another seller's job never
 /// leaks into it. Red-on-revert: drop the seller filter in `unopened_session`.
 #[tokio::test]
