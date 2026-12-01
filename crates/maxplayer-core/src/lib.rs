@@ -173,6 +173,10 @@ pub mod sandbox_net;
 /// for the same reason as the renderer above — the argv that grants `NET_ADMIN` and the one that
 /// contains the job are decided here, so they are compiled and tested on every build.
 pub mod sandbox_netns;
+/// Test-only: write stand-in executables without this process ever holding them open for writing
+/// (a sibling test's fork would otherwise make the exec fail with ETXTBSY).
+#[cfg(all(test, unix))]
+mod test_exec;
 pub mod seller;
 /// The hook runner: a seller's own agent behind a blocking command (docs/specs/hook-agents.md §5).
 /// Seller-node only (`wallet`, which carries `libc` for the non-blocking pipes and `waitid`).

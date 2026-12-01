@@ -4028,17 +4028,12 @@ mod tests {
     #[cfg(feature = "acp")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_sidecar_whose_client_was_killed_stays_a_cleanup_target() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = std::env::temp_dir().join(format!("mx-custody-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let slow = dir.join("slow");
         let quick = dir.join("quick");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 30\n").expect("write slow");
-        std::fs::write(&quick, "#!/bin/sh\nexit 0\n").expect("write quick");
-        for path in [&slow, &quick] {
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
-        }
+        crate::test_exec::write_executable(&slow, "#!/bin/sh\nsleep 30\n");
+        crate::test_exec::write_executable(&quick, "#!/bin/sh\nexit 0\n");
 
         let holder = NetnsHolder::adopt("maxplayer-netns-custody".into(), DockerCli::system());
 
@@ -4102,13 +4097,10 @@ mod tests {
     #[cfg(feature = "acp")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_reaped_client_whose_container_is_still_there_keeps_custody() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = std::env::temp_dir().join(format!("mx-err-custody-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let failing = dir.join("failing");
-        std::fs::write(&failing, "#!/bin/sh\nexit 7\n").expect("write failing");
-        std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&failing, "#!/bin/sh\nexit 7\n");
 
         /// Docker answering "that container is still here".
         fn still_present(_client: &DockerCli, _name: &str) -> Option<bool> {
@@ -4163,14 +4155,11 @@ mod tests {
     #[cfg(feature = "acp")]
     #[tokio::test(flavor = "current_thread")]
     async fn a_signal_killed_client_does_not_end_custody_by_itself() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = std::env::temp_dir().join(format!("mx-signal-custody-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let suicide = dir.join("suicide");
         // Kills ITSELF with SIGKILL: reaped with a status, but `code()` is None.
-        std::fs::write(&suicide, "#!/bin/sh\nkill -9 $$\n").expect("write suicide");
-        std::fs::set_permissions(&suicide, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&suicide, "#!/bin/sh\nkill -9 $$\n");
 
         fn still_present(_client: &DockerCli, _name: &str) -> Option<bool> {
             Some(false)
@@ -4222,8 +4211,6 @@ mod tests {
     /// assert on what production actually sent rather than on what it believes production sends.
     #[cfg(feature = "acp")]
     fn stand_in_docker(work: &std::path::Path, create_delay: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let script = work.join("docker");
         let body = r#"#!/bin/sh
 WORK="__WORK__"
@@ -4316,8 +4303,7 @@ exit 0
 "#
         .replace("__WORK__", &work.to_string_lossy())
         .replace("__DELAY__", create_delay);
-        std::fs::write(&script, body).expect("write stand-in docker");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&script, body);
         script
     }
 
@@ -4391,8 +4377,6 @@ exit 0
     /// it. A stand-in that replayed a canned listing could not tell any of those apart.
     #[cfg(feature = "acp")]
     fn stand_in_sweep_docker(work: &std::path::Path) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let script = work.join("docker");
         let body = r#"#!/bin/sh
 WORK="__WORK__"
@@ -4421,8 +4405,7 @@ esac
 exit 0
 "#
         .replace("__WORK__", &work.to_string_lossy());
-        std::fs::write(&script, body).expect("write sweep stand-in docker");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&script, body);
         script
     }
 
@@ -5497,13 +5480,10 @@ exit 0
     #[cfg(feature = "acp")]
     #[test]
     fn the_deadline_bounds_the_whole_create_flow_including_the_stdin_write() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let work = stand_in_work_dir("stdin-bound");
         let script = work.join("docker");
         // Never reads stdin, so a large plan fills the pipe and the write blocks.
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&script, "#!/bin/sh\nsleep 30\n");
 
         let deadline = std::time::Duration::from_millis(300);
         let mut child_exited = false;
@@ -5948,8 +5928,6 @@ exit 0
     #[cfg(feature = "acp")]
     #[test]
     fn a_descendant_holding_the_output_pipe_cannot_outlast_the_bound() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let work = stand_in_work_dir("descendant-pipe");
         let script = work.join("docker");
         // SYNCHRONIZED TO THE BRANCH THIS GATE EXISTS FOR.
@@ -5980,8 +5958,7 @@ exit 0
         //   exact regression it exists for. Held until released, an unbounded drain runs into the
         //   descendant's own safety cap and the bound fails, as it must.
         let trivial = work.join("docker-trivial");
-        std::fs::write(&trivial, "#!/bin/sh\nexit 0\n").expect("write trivial stand-in");
-        std::fs::set_permissions(&trivial, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&trivial, "#!/bin/sh\nexit 0\n");
         let measured = {
             let fence = std::sync::Arc::new(CreationFence::default());
             let mut exited = false;
@@ -6002,15 +5979,13 @@ exit 0
 
         // 0.05 s × 2400 = two minutes, the descendant's own safety cap: if an assertion below
         // panics before the release, nothing is left holding a pipe on this machine indefinitely.
-        std::fs::write(
+        crate::test_exec::write_executable(
             &script,
             format!(
                 "#!/bin/sh\n( echo holding > \"{work}/holding\"\n  i=0\n  while [ ! -f \"{work}/release\" ] && [ $i -lt 2400 ]; do sleep 0.05; i=$((i+1)); done ) &\nexit 0\n",
                 work = work.to_string_lossy()
             ),
-        )
-        .expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        );
 
         let fence = std::sync::Arc::new(CreationFence::default());
         let mut child_exited = false;
@@ -6084,8 +6059,6 @@ exit 0
     #[cfg(feature = "acp")]
     #[test]
     fn a_plan_writer_still_running_after_the_deadline_is_reported_not_abandoned() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let work = stand_in_work_dir("writer-outstanding");
         let script = work.join("docker");
         // Never reads stdin, so a large plan fills the pipe and the write blocks; the descendant
@@ -6099,9 +6072,7 @@ exit 0
         // inherited untouched, so fd 3 keeps the pipe genuinely open. Written the obvious way this
         // test raced: the writer took `EPIPE` instead, and whether it arrived inside the grace
         // decided the result — it passed single-threaded and failed under parallel load.
-        std::fs::write(&script, "#!/bin/sh\nexec 3<&0\nsleep 30 &\nsleep 30\n")
-            .expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&script, "#!/bin/sh\nexec 3<&0\nsleep 30 &\nsleep 30\n");
 
         let deadline = std::time::Duration::from_millis(300);
         let mut child_exited = false;
@@ -6151,12 +6122,9 @@ exit 0
     #[cfg(feature = "acp")]
     #[test]
     fn the_bound_counts_the_time_the_work_spent_queued_for_a_thread() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let work = stand_in_work_dir("queue-time");
         let script = work.join("docker");
-        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").expect("write stand-in");
-        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&script, "#!/bin/sh\nsleep 30\n");
 
         let deadline = std::time::Duration::from_millis(600);
         let queued_for = std::time::Duration::from_millis(500);
@@ -6467,13 +6435,10 @@ exit 0
     #[cfg(feature = "acp")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_sidecar_create_still_in_flight_fences_cleanup() {
-        use std::os::unix::fs::PermissionsExt as _;
-
         let dir = std::env::temp_dir().join(format!("mx-sc-fence-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let slow = dir.join("slow");
-        std::fs::write(&slow, "#!/bin/sh\nsleep 1\n").expect("write slow");
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        crate::test_exec::write_executable(&slow, "#!/bin/sh\nsleep 1\n");
 
         fn never_asked(_client: &DockerCli, _name: &str) -> Option<bool> {
             panic!("a cancelled create must not reach the absence check")

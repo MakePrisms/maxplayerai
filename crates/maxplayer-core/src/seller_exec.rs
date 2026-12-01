@@ -5715,10 +5715,7 @@ mod tests {
 
     /// Write an executable shell stub at `path` and return its path.
     fn write_stub(path: PathBuf, script: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::write(&path, format!("#!/bin/sh\n{script}\n")).expect("write the stub");
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .expect("make the stub executable");
+        crate::test_exec::write_executable(&path, format!("#!/bin/sh\n{script}\n"));
         path
     }
 
