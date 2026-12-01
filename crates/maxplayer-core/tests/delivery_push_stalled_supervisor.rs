@@ -27,6 +27,7 @@
 #![cfg(unix)]
 #![cfg(feature = "git-delivery")]
 
+mod exec_fixture;
 mod wedge;
 
 use std::path::PathBuf;
@@ -74,9 +75,7 @@ fn deaf_child() -> PathBuf {
     std::fs::create_dir_all(&dir).expect("fixture dir");
     let path = dir.join("child.sh");
     // One process, wedged on a FIFO: a group kill has exactly one member to reach. See `wedge`.
-    std::fs::write(&path, format!("#!/bin/sh\n{}", wedge::wedge(&dir))).expect("fixture script");
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    exec_fixture::write_executable(&path, format!("#!/bin/sh\n{}", wedge::wedge(&dir)));
     path
 }
 

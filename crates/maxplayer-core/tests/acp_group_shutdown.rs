@@ -22,6 +22,8 @@
 
 #![cfg(all(feature = "acp", target_os = "linux"))]
 
+mod exec_fixture;
+
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -89,11 +91,8 @@ fn install_procps_406_kill(dir: &Path) {
     let kill_dir = match std::env::var_os("MAXPLAYER_TEST_KILL_DIR") {
         Some(dir) => PathBuf::from(dir),
         None => {
-            use std::os::unix::fs::PermissionsExt;
             let shim = dir.join("kill");
-            std::fs::write(&shim, PROCPS_406_KILL_SHIM).expect("write kill shim");
-            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
-                .expect("chmod kill shim");
+            exec_fixture::write_executable(&shim, PROCPS_406_KILL_SHIM);
             dir.to_path_buf()
         }
     };
