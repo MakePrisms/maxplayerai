@@ -741,10 +741,19 @@ async fn nostr_nostr_trade_completes_through_lost_swap_replies() {
             lab,
             "production deadlines must complete through lost replies: {maker}/{taker}"
         );
+        // A leg whose lock landed ends `refunded`. A leg whose lock call ran out of its clamped
+        // window ends `expired` instead: recovery proved the lock never landed and released the
+        // inputs ("nothing locked; reservation released"). Either way every sat is back with its
+        // owner; the balances below are the safety property, the state names only say which.
+        let unwound = |state: &str| ["refunded", "expired"].contains(&state);
+        assert!(
+            unwound(&maker) && unwound(&taker),
+            "SAFETY: a lab-deadline miss unwinds both legs: {maker}/{taker}"
+        );
         assert_eq!(
-            (maker.as_str(), taker.as_str(), held),
-            ("refunded", "refunded", [128, 0, 0, 128]),
-            "SAFETY: a lab-deadline miss refunds both legs in full"
+            held,
+            [128, 0, 0, 128],
+            "SAFETY: a lab-deadline miss refunds both legs in full ({maker}/{taker})"
         );
     }
 }
