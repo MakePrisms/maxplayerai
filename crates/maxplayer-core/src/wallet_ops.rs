@@ -1456,7 +1456,7 @@ pub async fn send_async(
     // reach the caller whatever happens here.
     let _ = tokio::time::timeout(
         crate::shared_wallet::STAMP_TIMEOUT,
-        crate::shared_wallet::stamp_send_outputs(&wallet, Some(&home.wallet_dir), operation_id),
+        crate::shared_wallet::stamp_send_outputs(Some(&home.wallet_dir), operation_id),
     )
     .await;
     let read = wallet

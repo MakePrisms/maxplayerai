@@ -672,11 +672,7 @@ impl<'a> CdkBuyerMint<'a> {
         // unattributed as before, and the payment goes on.
         let _ = tokio::time::timeout(
             crate::shared_wallet::STAMP_TIMEOUT,
-            crate::shared_wallet::stamp_send_outputs(
-                self.wallet,
-                self.wallet_dir.as_deref(),
-                operation_id,
-            ),
+            crate::shared_wallet::stamp_send_outputs(self.wallet_dir.as_deref(), operation_id),
         )
         .await;
         Ok(LockedPayment::new(token))
@@ -7103,7 +7099,7 @@ mod tests {
         }
 
         let stamped =
-            crate::shared_wallet::stamp_send_outputs(&wallet, Some(&wallet_dir), operation)
+            crate::shared_wallet::stamp_send_outputs(Some(&wallet_dir), operation)
                 .await
                 .unwrap();
 
@@ -7122,18 +7118,14 @@ mod tests {
         assert_eq!(read(claimed.y).await, claimed);
         assert_eq!(read(other_send.y).await, other_send);
         assert!(
-            crate::shared_wallet::stamp_send_outputs(
-                &wallet,
-                Some(&wallet_dir),
-                uuid::Uuid::new_v4()
-            )
+            crate::shared_wallet::stamp_send_outputs(Some(&wallet_dir), uuid::Uuid::new_v4())
             .await
             .is_err(),
             "an operation with no outgoing transaction stamps nothing"
         );
         // A wallet with no directory (in memory) is never stamped.
         assert_eq!(
-            crate::shared_wallet::stamp_send_outputs(&wallet, None, operation)
+            crate::shared_wallet::stamp_send_outputs(None, operation)
                 .await
                 .unwrap(),
             0

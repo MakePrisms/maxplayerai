@@ -589,8 +589,8 @@ const STAMP_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 /// `created_by_operation` to that send's operation id on exactly the token's rows: the `ys` of the
 /// outgoing transaction cdk wrote for that operation (`saga_id`).
 ///
-/// The write is one conditional statement per row in one SQLite transaction on the home's wallet
-/// file: `UPDATE proof SET created_by_operation = ? WHERE y = ? AND state = 'PENDING_SPENT' AND
+/// It reads those `ys` (by the indexed `saga_id`) and writes in one IMMEDIATE SQLite transaction on
+/// the home's wallet file, one conditional statement per row: `UPDATE proof SET created_by_operation = ? WHERE y = ? AND state = 'PENDING_SPENT' AND
 /// created_by_operation IS NULL`. It changes no other column, so it cannot undo a concurrent writer
 /// (a finalise, revoke or recovery that moves the row on, which then no longer matches), cannot
 /// re-create a deleted row, and needs no selection lock. The file is opened without `CREATE`. The
@@ -602,44 +602,23 @@ const STAMP_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 /// wallet with no directory (an in-memory test wallet) is not stamped. Returns how many rows it
 /// stamped.
 pub async fn stamp_send_outputs(
-    wallet: &Wallet,
     wallet_dir: Option<&Path>,
     operation_id: uuid::Uuid,
 ) -> Result<usize, String> {
-    use cdk::wallet::types::TransactionDirection;
-
     let Some(wallet_dir) = wallet_dir else {
         return Ok(0);
     };
-    let ys = wallet
-        .localstore
-        .list_transactions(
-            Some(wallet.mint_url.clone()),
-            Some(TransactionDirection::Outgoing),
-            None,
-        )
-        .await
-        .map_err(|error| format!("reading outgoing transactions: {error}"))?
-        .into_iter()
-        .find(|transaction| transaction.saga_id == Some(operation_id))
-        .map(|transaction| transaction.ys)
-        .ok_or_else(|| format!("no outgoing transaction for send {operation_id}"))?;
-    if ys.is_empty() {
-        return Ok(0);
-    }
     let path = wallet_db_path(wallet_dir);
-    tokio::task::spawn_blocking(move || stamp_rows(&path, &ys, operation_id))
+    tokio::task::spawn_blocking(move || stamp_rows(&path, operation_id))
         .await
         .map_err(|error| format!("stamp task: {error}"))?
 }
 
-/// The local write of [`stamp_send_outputs`]: one conditional `UPDATE` per row, one transaction.
-fn stamp_rows(
-    path: &Path,
-    ys: &[cdk::nuts::PublicKey],
-    operation_id: uuid::Uuid,
-) -> Result<usize, String> {
-    use rusqlite::OpenFlags;
+/// The local part of [`stamp_send_outputs`]: the send's `ys` from its outgoing transaction (by
+/// `saga_id`, indexed), then one conditional `UPDATE` per row, in one transaction.
+fn stamp_rows(path: &Path, operation_id: uuid::Uuid) -> Result<usize, String> {
+    use cdk::wallet::types::TransactionDirection;
+    use rusqlite::{OpenFlags, OptionalExtension, TransactionBehavior};
     let mut conn = rusqlite::Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -648,8 +627,24 @@ fn stamp_rows(
     conn.busy_timeout(STAMP_BUSY_TIMEOUT)
         .map_err(|error| error.to_string())?;
     let write = |error: rusqlite::Error| format!("recording the token's send: {error}");
-    let transaction = conn.transaction().map_err(write)?;
+    let transaction = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(write)?;
     let operation = operation_id.to_string();
+    let ys: Vec<u8> = transaction
+        .query_row(
+            "SELECT ys FROM transactions WHERE saga_id = ?1 AND direction = ?2",
+            rusqlite::params![operation, TransactionDirection::Outgoing.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(write)?
+        .ok_or_else(|| format!("no outgoing transaction for send {operation_id}"))?;
+    let ys = ys
+        .chunks(33)
+        .map(cdk::nuts::PublicKey::from_slice)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| format!("stored transaction ys: {error}"))?;
     let pending_spent = cdk::nuts::State::PendingSpent.to_string();
     let mut stamped = 0;
     {
@@ -659,7 +654,7 @@ fn stamp_rows(
                  WHERE y = ?2 AND state = ?3 AND created_by_operation IS NULL",
             )
             .map_err(write)?;
-        for y in ys {
+        for y in &ys {
             stamped += statement
                 .execute(rusqlite::params![
                     operation,

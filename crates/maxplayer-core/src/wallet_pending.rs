@@ -257,7 +257,8 @@ pub async fn pending_at(
     let deadline = Instant::now() + budget;
     let filter = mint_filter.map(normalize_mint_url).transpose()?;
     let path = crate::shared_wallet::wallet_db_path(wallet_dir);
-    let rows = tokio::task::spawn_blocking(move || read_wallet(&path, filter.as_deref()))
+    let busy = READ_BUSY_TIMEOUT.min(budget);
+    let rows = tokio::task::spawn_blocking(move || read_wallet(&path, filter.as_deref(), busy))
         .await
         .map_err(|error| WalletOpsError::Wallet(format!("reading the wallet: {error}")))?
         .map_err(WalletOpsError::Wallet)?;
@@ -311,19 +312,29 @@ struct WalletRows {
 }
 
 /// Read the `PENDING_SPENT` sat proofs (at `mint_filter`, a normalized URL, if given) and, when there
-/// are any, the outgoing transactions. Opens the file read-only; a missing file reads empty.
-fn read_wallet(path: &PathBuf, mint_filter: Option<&str>) -> Result<WalletRows, String> {
+/// are any, the outgoing transactions. Opens the file read-only; a missing file reads empty, any
+/// other failure to reach it is an error. SQLite still needs the `-shm` file of a WAL database, so
+/// the directory must be writable unless the wallet's own `-wal`/`-shm` already exist (a live home
+/// always has them).
+fn read_wallet(
+    path: &PathBuf,
+    mint_filter: Option<&str>,
+    busy: Duration,
+) -> Result<WalletRows, String> {
     use rusqlite::OpenFlags;
-    if !path.exists() {
-        return Ok(WalletRows::default());
+    match std::fs::metadata(path) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(WalletRows::default());
+        }
+        Err(error) => return Err(format!("checking the wallet database: {error}")),
     }
     let conn = rusqlite::Connection::open_with_flags(
         path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )
     .map_err(|error| format!("opening the wallet database read-only: {error}"))?;
-    conn.busy_timeout(READ_BUSY_TIMEOUT)
-        .map_err(|error| error.to_string())?;
+    conn.busy_timeout(busy).map_err(|error| error.to_string())?;
     let read = |error: rusqlite::Error| format!("reading the wallet database: {error}");
 
     let mut pending = Vec::new();
@@ -618,10 +629,10 @@ fn answers_for(
             continue;
         }
         let read = MintState::from_answer(state.state);
-        if let Some(previous) = answers.insert(state.y, read) {
-            if previous != read {
-                conflicting.insert(state.y);
-            }
+        if let Some(previous) = answers.insert(state.y, read)
+            && previous != read
+        {
+            conflicting.insert(state.y);
         }
     }
     answers.retain(|y, state| !conflicting.contains(y) && *state != MintState::Unknown);

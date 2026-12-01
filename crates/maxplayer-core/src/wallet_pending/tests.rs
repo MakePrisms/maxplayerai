@@ -746,6 +746,10 @@ async fn a_wallet_without_a_database_lists_nothing_and_creates_none() {
         !dir.db().exists(),
         "a read-only listing created the wallet database"
     );
+    // A wallet path that cannot be reached (here: under a regular file) is an error, not empty.
+    let file = dir.path().join("not-a-directory");
+    std::fs::write(&file, b"").unwrap();
+    assert!(pending_at(&file, None, &source, BUDGET).await.is_err());
     let missing = dir.path().join("no-such-home").join("wallet");
     let report = pending_at(&missing, None, &source, BUDGET).await.unwrap();
     assert_eq!(report, PendingReport::default());
