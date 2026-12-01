@@ -121,6 +121,8 @@ in
         );
       };
     }
+    # Read-only report views and their SSH readers (services.maxplayer.relay.reports).
+    ./relay-reports.nix
   ];
 
   options.services.maxplayer.relay = {

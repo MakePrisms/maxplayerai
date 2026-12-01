@@ -112,6 +112,12 @@
     };
   };
 
+  # Read-only report views (nix/relay-reports.nix, views in nix/relay-reports.sql). Each reader key can
+  # only run `ssh reports_<name>@34.225.223.145 [list | <report>]`; PUBLIC keys, made for this alone.
+  services.maxplayer.relay.reports.readers = {
+    maxie = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBTPYaiU9231LLmBAqg/52agZYdBcVzfG4egeD49ILYv maxie-relay-reports";
+  };
+
   # Provision both raw secret files on the target BEFORE enabling the reviewer.
   # Missing credentials fail only this service; they do not stop the relay.
   services.maxplayer.reviewer = {
