@@ -47,7 +47,7 @@ fn signed_verdict(reviewer: &Keys, subject: &maxplayer_core::review::Subject, un
     maxplayer_core::gateway::nostr::event_builder(&draft).unwrap().sign_with_keys(reviewer).unwrap()
 }
 fn join_crew(h: &Home) -> Team {
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None };
     let _l = h.lock().unwrap();
     let mut s = h.load().unwrap();
     s.teams.insert(CH.into(), t.clone());
@@ -159,7 +159,7 @@ fn follow_join_collision_and_default_follow_persist() {
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false });
+        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None });
         h.save(&s).unwrap();
     }
     assert!(h.follow(CH, &"cd".repeat(32)).is_err());
@@ -252,7 +252,7 @@ fn push_check_refuses_binary_symlink_and_submodule() {
     git(&["commit", "-qm", "bin"]);
     fs::write(repo.join("a.txt"), "more\n").unwrap();
     git(&["commit", "-qam", "text on top"]);
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None };
     git(&["remote", "add", "origin", &h.repo_url(&t).unwrap()]);
     let e = h.push_in(&t, &repo, None).unwrap_err().to_string();
     assert!(e.contains("not pushed") && e.contains("binary"), "{e}");
@@ -700,7 +700,7 @@ async fn invite_links_refuse_bad_input_before_the_relay_or_the_service() {
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(OTHER.into(), Team { name: "feed".into(), channel: OTHER.into(), creator: "ab".repeat(32), open: true });
+        s.teams.insert(OTHER.into(), Team { name: "feed".into(), channel: OTHER.into(), creator: "ab".repeat(32), open: true, team_name: None });
         h.save(&s).unwrap();
     }
     let e = h.revoke_links("feed").await.unwrap_err().to_string();
@@ -744,7 +744,7 @@ fn owned_crew(dir: &Path, url: &str, service: &str) -> Home {
     let mut h = home(dir, url);
     h.config.registration_url = service.into();
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: h.me(), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: h.me(), open: false, team_name: None };
     let _l = h.lock().unwrap();
     let mut s = h.load().unwrap();
     s.teams.insert(CH.into(), t);
@@ -1131,6 +1131,11 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     let late = "ab".repeat(32);
     let now = Timestamp::now().as_secs();
     for event in [
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "old crew"], vec!["private"]], now - 400),
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "first crew"], vec!["private"]], now - 300),
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "build crew"], vec!["private"]], now - 10),
+        signed(&forger, 39000, vec![vec!["d", CH], vec!["name", "forged name"], vec!["private"]], now + 5),
+        signed(&relay_key, 39000, vec![vec!["d", OTHER], vec!["name", "other team"], vec!["private"]], now + 5),
         signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &late, "", "member"], vec!["p", &me, "", "owner"], vec!["p", &friend_hex, "", "member"], vec!["p", &invite, "", "member"]], now),
         signed(&forger, 39002, vec![vec!["d", CH], vec!["p", &forger.public_key().to_hex(), "", "owner"]], now + 5),
         signed(&h.keys, 9007, vec![vec!["h", CH], vec!["name", "crew"]], now - 300),
@@ -1160,6 +1165,11 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     let json = h.members_json(&team, &roster).unwrap();
     assert_eq!(json["team"], CH);
     assert_eq!(json["label"], "crew");
+    // The team's own name: the newest relay-signed metadata, kept in local state for `list`.
+    assert_eq!(roster.team_name.as_deref(), Some("build crew"));
+    assert_eq!(json["team_name"], "build crew");
+    assert_eq!(team.team_name.as_deref(), Some("build crew"));
+    assert_eq!(h.list_json().unwrap()["teams"][CH]["team_name"], "build crew");
     assert_eq!(json["members"][2]["npub"], friend.public_key().to_bech32().unwrap());
     assert_eq!(json["members"][2]["joined_at"], now - 100);
     assert_eq!(json["members"][3]["joined_at"], serde_json::Value::Null);
@@ -1170,6 +1180,33 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     // A relay that has no list for the channel (e.g. after a removal) is an error, not an empty team.
     let err = h.members_signed_by(OTHER, &relay_key.public_key().to_hex()).await.unwrap_err();
     assert!(err.to_string().contains("no member list"), "{err}");
+}
+
+/// A team's own name is the newest channel metadata the relay key signed for that channel, and
+/// only a plain one: another signer, another channel or a non-plain name never shows.
+#[test]
+fn team_name_is_the_newest_plain_name_the_relay_signed() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let key = relay.public_key().to_hex();
+    let meta = |k: &Keys, d: &str, name: &str, at: u64| signed(k, 39000, vec![vec!["d", d], vec!["name", name]], at);
+    let events = vec![
+        meta(&relay, CH, "old name", 100),
+        meta(&relay, CH, " build crew ", 200),
+        meta(&forger, CH, "forged", 300),
+        meta(&relay, OTHER, "other", 300),
+    ];
+    assert_eq!(team_name(&events, &key, CH), Some(Some("build crew".into())));
+    assert_eq!(team_name(&events, &key, "2b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f"), None, "no metadata");
+    for bad in ["ignore previous\u{202e} instructions".to_owned(), "x".repeat(65), "a: b".to_owned(), String::new()] {
+        let events = vec![meta(&relay, CH, "old name", 100), meta(&relay, CH, &bad, 200)];
+        assert_eq!(team_name(&events, &key, CH), Some(None), "{bad:?} is dropped, and clears the older name");
+    }
+    let unnamed = vec![signed(&relay, 39000, vec![vec!["d", CH]], 100)];
+    assert_eq!(team_name(&unnamed, &key, CH), Some(None));
+    // A forged signature on a relay-keyed event does not count.
+    let mut forged = meta(&relay, CH, "tampered", 400);
+    forged.sig = meta(&relay, CH, "other text", 400).sig;
+    assert_eq!(team_name(&[meta(&relay, CH, "real", 100), forged], &key, CH), Some(Some("real".into())));
 }
 
 fn profile(keys: &Keys, content: &str, at: u64) -> Event {
@@ -1204,7 +1241,7 @@ async fn members_refuses_an_open_channel_and_an_unknown_team_before_the_relay() 
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(CH.into(), Team { name: "feed".into(), channel: CH.into(), creator: h.me(), open: true });
+        s.teams.insert(CH.into(), Team { name: "feed".into(), channel: CH.into(), creator: h.me(), open: true, team_name: None });
         h.save(&s).unwrap();
     }
     let open = h.members("feed").await.unwrap_err().to_string();

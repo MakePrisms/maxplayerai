@@ -178,6 +178,11 @@ pub struct Team {
     /// `create --open`: an open feed channel; no repo, no invite/remove.
     #[serde(default)]
     pub open: bool,
+    /// The team's own name on the relay (the name its creator gave it; the same for every member),
+    /// as last read with `members` ([`team_name`]), or the name given at `create`. Unlike
+    /// `name` it is not ours: shown only when it passes the account-label rule, never screened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
 }
 impl Team {
     pub fn repo(&self) -> String {
@@ -524,6 +529,8 @@ impl Notifier {
 
 /// The relay's member list of a channel (NIP-29 kind 39002), signed by the relay itself.
 pub const MEMBER_LIST_KIND: u16 = 39002;
+/// The relay's channel metadata (NIP-29 kind 39000), signed by the relay itself.
+pub const CHANNEL_METADATA_KIND: u16 = 39000;
 /// The add/remove kinds read to date the members' joins: put user, remove user, create group (the
 /// creator's add) and leave (a self-removal Buzz handles like a self-9001).
 pub const MEMBER_EVENT_KINDS: [u16; 4] = [9000, 9001, 9007, 9022];
@@ -542,6 +549,9 @@ pub struct Roster {
     /// history is longer than [`MEMBER_EVENT_PAGES`] pages): the missing ones are unset, and from a
     /// partly read history only the times it proves are set ([`join_times_since`]).
     pub incomplete: bool,
+    /// The team's own name from the relay's channel metadata ([`team_name`]); when the relay
+    /// returned none, the one stored at the last read. `None` when there is no plain name.
+    pub team_name: Option<String>,
 }
 
 /// One member of a team (`members`, `team_members`), as the relay lists it.
@@ -601,6 +611,27 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
             Some((key, name))
         })
         .collect()
+}
+
+/// A team's own name: the `name` tag of the newest channel metadata (NIP-29 kind 39000) of
+/// `channel` signed by `relay_pubkey` (hex). The relay copies it from the creator's 9007 (or a
+/// later metadata edit), so it is the creator's words: kept only when it passes the account-label
+/// rule (as [`profile_names`]), else `Some(None)`. `None` when there is no such metadata. Each
+/// event's signature is checked here.
+pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<String>> {
+    let newest = events
+        .iter()
+        .filter(|e| {
+            e.kind.as_u16() == CHANNEL_METADATA_KIND
+                && e.pubkey.to_hex() == relay_pubkey
+                && e.tags.identifier() == Some(channel)
+                && e.verify().is_ok()
+        })
+        .fold(None::<&Event>, |best, e| match best {
+            Some(b) if !newer(e, b) => Some(b),
+            _ => Some(e),
+        })?;
+    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
 }
 
 /// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
@@ -838,9 +869,10 @@ impl Home {
         }
         Ok(v)
     }
-    /// `members --json` (and `team_members`): `{team, label, members: [{name, pubkey, npub, role,
-    /// joined_at, you, invite_key}]}`; `name` is null when the member has no usable profile name,
-    /// and `incomplete: true` is added when add times or names were not all read.
+    /// `members --json` (and `team_members`): `{team, label, team_name, members: [{name, pubkey,
+    /// npub, role, joined_at, you, invite_key}]}`; `team_name` (the team's own name on the relay)
+    /// and a member's `name` are null when there is no usable one, and `incomplete: true` is added
+    /// when add times or names were not all read.
     pub fn members_json(&self, team: &Team, roster: &Roster) -> Result<serde_json::Value> {
         let rows = roster
             .members
@@ -851,7 +883,7 @@ impl Home {
                 Ok(v)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut v = serde_json::json!({"team": team.channel, "label": team.name, "members": rows});
+        let mut v = serde_json::json!({"team": team.channel, "label": team.name, "team_name": roster.team_name, "members": rows});
         if roster.incomplete {
             v["incomplete"] = true.into();
         }
@@ -1152,7 +1184,7 @@ impl Home {
         let result = self.publish(&client, 9007, "", tags).await;
         client.shutdown().await;
         result?;
-        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open };
+        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         let _lock = self.lock()?;
         let mut state = self.load()?;
         state.teams.insert(channel, team.clone());
@@ -1365,7 +1397,13 @@ impl Home {
     async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<Roster> {
         let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
         let lists: Vec<Event> = client
-            .fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait())
+            .fetch_events(
+                Filter::new()
+                    .kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)])
+                    .author(author)
+                    .identifier(channel),
+                self.read_wait(),
+            )
             .await?
             .into_iter()
             .collect();
@@ -1402,7 +1440,26 @@ impl Home {
         // The relay orders by its own join record, which a re-add does not move; sorted by the add
         // time shown, the list reads in order. Stable, so equal times keep the relay's order.
         members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
-        Ok(Roster { members, incomplete })
+        let team_name = self.remember_team_name(channel, team_name(&lists, relay_key, channel)).await;
+        Ok(Roster { members, incomplete, team_name })
+    }
+    /// Keep a joined team's relay name (`read`, from [`team_name`]) in local state for `list`,
+    /// and return the name to show: the one read, or the stored one when the relay returned no
+    /// metadata. Storing is best effort: a state that cannot be locked or saved keeps the old name.
+    async fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
+        let stored = self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
+        let Some(fresh) = read else { return stored };
+        if fresh != stored {
+            if let Ok(_lock) = self.lock_async().await {
+                if let Ok(mut state) = self.load() {
+                    if let Some(t) = state.teams.get_mut(channel) {
+                        t.team_name = fresh.clone();
+                        let _ = self.save(&state);
+                    }
+                }
+            }
+        }
+        fresh
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
     /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
@@ -1462,7 +1519,7 @@ impl Home {
         if state.teams.values().any(|t| t.name == name) {
             return Err("you already use that name; pass --name".into());
         }
-        let team = Team { name, channel: channel.into(), creator, open: false };
+        let team = Team { name, channel: channel.into(), creator, open: false, team_name: None };
         state.teams.insert(channel.into(), team.clone());
         self.save(&state)?;
         Ok(team)

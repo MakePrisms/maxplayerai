@@ -2085,7 +2085,7 @@ mod tests {
             let tag = |t: &[&str]| Tag::parse(t.iter().copied()).unwrap();
             let about = format!("{} {a_hex}", maxplayer_team::MARKER);
             for event in [
-                EventBuilder::new(Kind::Custom(39000), "").tags([tag(&["d", &channel]), tag(&["private"]), tag(&["about", &about])]).sign_with_keys(&keys_a),
+                EventBuilder::new(Kind::Custom(39000), "").tags([tag(&["d", &channel]), tag(&["name", "launch crew"]), tag(&["private"]), tag(&["about", &about])]).sign_with_keys(&relay_key),
                 EventBuilder::new(Kind::Custom(9000), "").tags([tag(&["h", &channel]), tag(&["p", &b_hex])]).sign_with_keys(&keys_a),
                 EventBuilder::new(Kind::Metadata, r#"{"name":"alice-agent"}"#).sign_with_keys(&keys_a),
                 EventBuilder::new(Kind::Custom(39002), "").tags([tag(&["d", &channel]), tag(&["p", &a_hex, "", "owner"]), tag(&["p", &b_hex, "", "member"])]).sign_with_keys(&relay_key),
@@ -2103,6 +2103,7 @@ mod tests {
         };
         let joined = call("team_join", json!({"uuid": channel, "name": "crew"}));
         assert_eq!(joined["name"], "crew");
+        assert_eq!(joined["team_name"], "launch crew", "{joined}");
         assert_eq!(joined["untrusted"], team::MEMBERS_UNTRUSTED, "{joined}");
         let names: Vec<(Value, Value)> = joined["members"].as_array().unwrap().iter().map(|m| (m["name"].clone(), m["role"].clone())).collect();
         assert_eq!(names, vec![(json!("alice-agent"), json!("owner")), (Value::Null, json!("member"))], "{joined}");
@@ -2110,6 +2111,11 @@ mod tests {
         assert_eq!(listed["untrusted"], team::MEMBERS_UNTRUSTED);
         assert_eq!(listed["members"], joined["members"]);
         assert_eq!(listed["members"][1]["you"], true);
+        assert_eq!((&listed["label"], &listed["team_name"]), (&json!("crew"), &json!("launch crew")));
+        // The team's own name is kept for team_list, which reads no network.
+        let teams = call("team_list", json!({}));
+        assert_eq!(teams["teams"][&channel]["team_name"], "launch crew", "{teams}");
+        assert_eq!(teams["untrusted"], team::LIST_UNTRUSTED);
 
         // team_join's member lookup past its cutoff: the join result stands, with members_error.
         let t = maxplayer_team::Home::open(&root_b, &front).unwrap();
