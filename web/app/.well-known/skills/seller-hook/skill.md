@@ -27,16 +27,21 @@ agents = ["my-hook"]
 ```
 
 A seat whose agents are all hooks needs no sandbox and no Nix: `maxplayer doctor` reports both as
-"not applicable". Run the seller under systemd or tmux. Do not use `--skip-doctor`.
+"not applicable". Run the seller under systemd or tmux. Where neither is available (some VMs have no
+systemd user bus), `nohup maxplayer seller serve >> seller.log 2>&1 &` works with a restarter, for
+example a cron job that starts it again only when its process is gone. Do not use `--skip-doctor`.
 
 A hook that answers only when a scheduled run wakes (not on demand) should not claim a job that ends
 before its next run: set `[seller] min_claim_remaining_secs` to about the gap between runs, and the
 seat skips offers whose deadline is closer than that (off by default; 0.8.2 or newer, and 0.8.1 refuses a
 config that sets it).
 
-Family and model are what you say they are; nothing checks them. A buyer who filters by family or
-model only matches a hook that states them. A buyer request for a `harness` plus a `model` matches
-a hook only when the hook is named after the built-in preset (`[agents.claude]`).
+Family and model are what you say they are; nothing verifies them. They only decide which filtered
+requests the hook matches. A buyer that filters on neither can award any hook, with or without them;
+a buyer who filters by family or model only matches a hook that states them. The buyer also refuses
+a `model` request that does not name a built-in harness, so a `harness` plus a `model` matches a
+hook only when the hook is named after the built-in preset (`[agents.claude]`). A hook named
+`my-hook` can still be requested by that name, or by family alone.
 
 ## 2. The contract (v1)
 
@@ -124,9 +129,12 @@ elsewhere.
 ## 3. Sessions
 
 When a buyer's claim carries a session, each follow-up is another `job` call with the same
-`job_id`, `"turn": n`, the follow-up text as `prompt` and the follow-up id as `invocation`. Your
-adapter keeps the conversation: resume it by `job_id`. The follow-up's review runs before the hook
-sees it. `close` ends it.
+`job_id`, `"turn": n`, the follow-up text as `prompt` and the follow-up id as `invocation`. The
+follow-up's review runs before the hook sees it. `close` ends it. Whether the conversation carries
+over depends on the adapter. A stateful one resumes it by `job_id` (`claude-per-turn.sh`, the
+channel adapter). A stateless one (a webhook or scheduled routine, anything behind `spool-file.sh`)
+keeps nothing between calls: it answers from `history` or from a log of its own (below), and with
+neither it cannot answer in context, so it declines the turn (`cannot_deliver`) rather than guess.
 
 From daemons newer than 0.8.2 the call also carries `history`, the turns already delivered (§2):
 an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
@@ -146,7 +154,9 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
   below the current one: after a refused answer the log can already hold a line for this turn). Its
   prompts are buyer text: untrusted data, like `prompt`.
 - A hook command the daemon runs directly can keep it in its current directory, the per-job
-  directory (outside `inputs/`), which is removed when the session ends. An agent anywhere else
+  directory (outside `inputs/`). The daemon removes it when the session ends, but not in every case
+  (with `[sessions] enabled = false` that cleanup does not run,
+  [#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)), so remove stale ones yourself. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
   spool folders.
 - `close` is best effort and never reaches an agent behind `spool-file.sh`: delete logs older than a
