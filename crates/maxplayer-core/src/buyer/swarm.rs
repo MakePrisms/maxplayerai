@@ -98,6 +98,10 @@ fn noted(outcome: &str, note: Option<&str>) -> String {
     }
 }
 
+/// A failed task's outcome once its seller delivers after all, inside the pay window. Such a job
+/// opens no session.
+const LATE_DELIVERED: &str = "collected (delivered after it was failed)";
+
 /// `outcome` without the exact note [`noted`] appended (`""` when it was only the note).
 fn unnoted<'a>(outcome: &'a str, note: Option<&str>) -> &'a str {
     match note {
@@ -590,7 +594,7 @@ impl Engine {
                 Progress::Settled { answer, .. } => self.finish(
                     t,
                     "collected",
-                    "collected (delivered after it was failed)",
+                    LATE_DELIVERED,
                     answer,
                     false,
                     now,
@@ -741,8 +745,8 @@ impl Engine {
         }
     }
 
-    /// `note`: the task went out as a new job because its session had ended; every outcome it
-    /// gets from here on keeps saying so.
+    /// `note`: the task went out as a new job because its session had ended or never opened; every
+    /// outcome it gets from here on keeps saying so.
     async fn post<I: SwarmIo + ?Sized>(
         &self,
         io: &I,
@@ -1258,8 +1262,10 @@ impl Engine {
     /// Why `task` cannot ride a session with `seller` although this swarm job already sent that
     /// seller a job: the note for a seller with no session row. The tasks table is the record:
     /// the seller's latest earlier job (turn 1) was collected without opening a session (its claim
-    /// offered none), failed or expired before one opened, or is still undelivered past its
-    /// deadline. `None`: no earlier job to this seller (its first task gets no note).
+    /// offered none, or sessions were off), was delivered late after it had failed (no session
+    /// opens then), failed or expired before one opened, or was still undelivered past its deadline
+    /// when the seller's beat freed it. `None`: no earlier job to this seller (its first task gets no
+    /// note).
     fn unopened_session(
         &self,
         job: &SwarmJobRow,
@@ -1279,10 +1285,26 @@ impl Engine {
         else {
             return Ok(None);
         };
+        // Past tense throughout: the note stays on this task's outcome after the earlier job moves on.
         let how = match prev.state.as_str() {
-            "collected" => "was delivered without opening a session (its claim offered none)",
+            "collected"
+                if unnoted(
+                    prev.outcome.as_deref().unwrap_or_default(),
+                    prev.new_job_note.as_deref(),
+                ) == LATE_DELIVERED =>
+            {
+                "was delivered late, after it had failed, so no session opened"
+            }
+            "collected" => {
+                "was collected without opening a session (its claim offered none, or sessions \
+                 were off)"
+            }
             "failed" => "failed or expired before a session opened",
-            _ => "has not delivered by its deadline, so no session is open",
+            "posted" => {
+                "had not delivered by its deadline when this task was sent (it was still \
+                 collectable), so no session was open"
+            }
+            _ => "had not opened a session when this task was sent",
         };
         Ok(Some(format!(
             "{NEW_JOB_NOTE}this seller's earlier job ({}) {how}; this task is turn 1 of a new job \
@@ -1318,7 +1340,8 @@ impl Engine {
                     (Some(s), None, None)
                 }
                 Some(s) if matches!(s.state.as_str(), "dead" | "closed") => (None, Some(s), None),
-                _ => (None, None, self.unopened_session(job, task, seller)?),
+                Some(_) => (None, None, None),
+                None => (None, None, self.unopened_session(job, task, seller)?),
             }
         } else {
             (None, None, None)

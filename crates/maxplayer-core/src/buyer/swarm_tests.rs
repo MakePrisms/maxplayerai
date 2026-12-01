@@ -1805,8 +1805,9 @@ async fn a_seller_without_sessions_gets_noted_new_jobs() {
     assert_eq!((tb.state.as_str(), tb.turn), ("posted", None), "a new job");
     assert_eq!(fx.stub.posts().len(), 2);
     let note = format!(
-        "new job: this seller's earlier job ({job_a}) was delivered without opening a session \
-         (its claim offered none); this task is turn 1 of a new job with no earlier context"
+        "new job: this seller's earlier job ({job_a}) was collected without opening a session \
+         (its claim offered none, or sessions were off); this task is turn 1 of a new job with no \
+         earlier context"
     );
     assert_eq!(tb.new_job_note.as_deref(), Some(note.as_str()));
     assert_eq!(tb.outcome.as_deref(), Some(note.as_str()));
@@ -1821,6 +1822,14 @@ async fn a_seller_without_sessions_gets_noted_new_jobs() {
         ("posted", None),
         "{tc:?}"
     );
+    // Several earlier jobs: the note names the latest (c), not the first (a).
+    let job_c = tc.job_id.clone().unwrap();
+    fx.stub.deliver(&job_c);
+    fx.at(T0 + 480);
+    let d = fx.queue(&e, "math-1", "d", false);
+    e.tick(&fx.stub).await.unwrap();
+    let note = task(&e, d).new_job_note.unwrap_or_default();
+    assert!(note.contains(&format!("earlier job ({job_c})")), "{note}");
 }
 
 /// A seller whose first job expired (or failed) before any session opened: the next task goes out
@@ -1872,10 +1881,107 @@ async fn a_task_sent_while_the_first_job_is_overdue_is_a_noted_new_job() {
     let tb = task(&e, b);
     assert_eq!((tb.state.as_str(), tb.turn), ("posted", None), "a new job");
     let note = format!(
-        "new job: this seller's earlier job ({job_a}) has not delivered by its deadline, so no \
-         session is open; this task is turn 1 of a new job with no earlier context"
+        "new job: this seller's earlier job ({job_a}) had not delivered by its deadline when this \
+         task was sent (it was still collectable), so no session was open; this task is turn 1 of a \
+         new job with no earlier context"
     );
     assert_eq!(tb.new_job_note.as_deref(), Some(note.as_str()), "{tb:?}");
+}
+
+/// #1488 advisor-2 r1 M1: a session-capable seller whose first job expired, then delivered late
+/// inside the pay window, opened no session: the next task's note says it was delivered late, not
+/// that the claim offered no session. Red-on-revert: drop the `LATE_DELIVERED` arm.
+#[tokio::test]
+async fn a_task_after_a_late_delivered_first_job_says_it_was_late() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    fx.stub.session_claims.store(true, Ordering::SeqCst);
+    let e = fx.engine(true);
+    let a = fx.queue(&e, "math-1", "a", false);
+    e.tick(&fx.stub).await.unwrap();
+    let job_a = task(&e, a).job_id.unwrap();
+    fx.at(T0 + MIN_SESSION_TURN_SECS + EXPIRED_GRACE_SECS + 1);
+    e.tick(&fx.stub).await.unwrap();
+    assert_eq!(task(&e, a).state, "failed");
+    fx.stub.deliver(&job_a);
+    e.tick(&fx.stub).await.unwrap();
+    let ta = task(&e, a);
+    assert_eq!(
+        (ta.state.as_str(), ta.outcome.as_deref()),
+        ("collected", Some(LATE_DELIVERED))
+    );
+    assert_eq!(
+        e.store.swarm_session("math-1", &fx.seller(0)).unwrap(),
+        None,
+        "a late delivery opens no session"
+    );
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let note = format!(
+        "new job: this seller's earlier job ({job_a}) was delivered late, after it had failed, so \
+         no session opened; this task is turn 1 of a new job with no earlier context"
+    );
+    assert_eq!(task(&e, b).new_job_note.as_deref(), Some(note.as_str()));
+}
+
+/// #1488 advisor-2 r1 L2: each seller's note names its own earlier job; another seller's job never
+/// leaks into it. Red-on-revert: drop the seller filter in `unopened_session`.
+#[tokio::test]
+async fn the_new_job_note_names_the_same_sellers_earlier_job() {
+    let fx = Fx::math(2, 10, 10_000, "public");
+    let e = fx.engine(true);
+    let first = [
+        fx.queue(&e, "math-1", "a", false),
+        fx.queue(&e, "math-1", "b", false),
+    ];
+    e.tick(&fx.stub).await.unwrap();
+    let mut by_seller = std::collections::BTreeMap::new();
+    for id in first {
+        let t = task(&e, id);
+        assert_eq!(t.new_job_note, None, "each seller's first task: {t:?}");
+        fx.stub.deliver(t.job_id.as_deref().unwrap());
+        by_seller.insert(t.seller.clone().unwrap(), t.job_id.unwrap());
+    }
+    assert_eq!(by_seller.len(), 2, "one task per seller");
+    fx.at(T0 + 240);
+    let next = [
+        fx.queue(&e, "math-1", "c", false),
+        fx.queue(&e, "math-1", "d", false),
+    ];
+    e.tick(&fx.stub).await.unwrap();
+    for id in next {
+        let t = task(&e, id);
+        let own = &by_seller[t.seller.as_deref().unwrap()];
+        let note = t.new_job_note.clone().unwrap_or_default();
+        assert!(note.contains(&format!("earlier job ({own})")), "{t:?}");
+    }
+}
+
+/// #1488 advisor-2 r1 L2: a first task that was never posted (no job id) is not an earlier job:
+/// the next task to that seller has no note. Red-on-revert: drop `t.job_id.is_some()`.
+#[tokio::test]
+async fn a_first_task_that_was_never_posted_gives_no_note() {
+    let fx = Fx::math(1, 10, 10_000, "public");
+    let e = fx.engine(true);
+    fx.stub.fail_post.store(true, Ordering::SeqCst);
+    let a = fx.queue(&e, "math-1", "a", false);
+    let _ = e.tick(&fx.stub).await;
+    fx.at(task(&e, a).deadline_unix.unwrap() + 1);
+    let _ = e.tick(&fx.stub).await;
+    let ta = task(&e, a);
+    assert_eq!(
+        (ta.state.as_str(), ta.job_id.as_deref()),
+        ("failed", None),
+        "{ta:?}"
+    );
+    fx.stub.fail_post.store(false, Ordering::SeqCst);
+    let b = fx.queue(&e, "math-1", "b", false);
+    e.tick(&fx.stub).await.unwrap();
+    let tb = task(&e, b);
+    assert_eq!(
+        (tb.state.as_str(), tb.new_job_note.as_deref()),
+        ("posted", None),
+        "{tb:?}"
+    );
 }
 
 /// #1475 review (advisor-2 r1) M3/L8: the new-job note lives on the task, not in its outcome text.
