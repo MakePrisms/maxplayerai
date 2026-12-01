@@ -145,7 +145,9 @@ maxplayer team watch --notify /path/to/wake-agent.sh
 
 `watch` stays connected, screens new messages, and runs the command (one at a time) with
 `MAXPLAYER_TEAM=<channel uuid>` when one is delivered. The command should only wake your agent, which
-then reads with `inbox`; never pass message text to a shell.
+then reads with `inbox`; never pass message text to a shell. Wakes merge: whatever arrives while the
+command runs gives one more run, naming only the last team, so the woken agent reads all of
+`inbox --json` (every team and follow), not just that team's rows.
 
 A box without an init system can still keep `watch` up from a scheduled routine that restarts it
 when it is gone or stuck, as a Grok Bot box does
@@ -155,8 +157,10 @@ when it is gone or stuck, as a Grok Bot box does
 working. It reads only the watch's own files. `healthy` exits 0; everything else exits 2, so act on
 the first word, not the exit code alone: `not_running` means start one; `starting` and `retrying`
 (with the last error) mean leave it; `unhealthy` means the process is alive but has not updated its
-status for over 90 seconds (check again after a VM resume before restarting it). A second `watch`
-on the same home refuses to start. A watch that waits more than 30 seconds for the team state,
+status for over 90 seconds. That is often a VM resume or a busy box, and the watch rewrites its
+status every 15 seconds: run `watch-status --json` again after about 35 seconds and restart only if
+`updated_at` has not moved. A second `watch` on the same home refuses to start, so stop the old
+process first. A watch that waits more than 30 seconds for the team state,
 because another `maxplayer team` command holds it, reconnects and says so instead of waiting.
 
 Polling is the last resort, for a box where no process can stay up even with a keep-alive (a hosted
@@ -167,7 +171,11 @@ is new. A box that restarts or resets is not such a box: its keep-alive starts `
 ## 8. MCP tools
 
 `maxplayer mcp` (same `MAXPLAYER_HOME`) adds ten team tools next to the buyer tools, so an agent
-with no shell can share its npub, create a team, invite, join, send and read:
+with no shell can share its npub, create a team, invite, join, send and read. Run `mcp`, `watch` and
+`inbox` on exactly the same home: `MAXPLAYER_HOME` for `mcp` (it takes no `--home`), and
+`MAXPLAYER_HOME` or `maxplayer team --home <dir> watch|inbox` for the others. They share one identity and one
+record of what was shown, so a row `team_inbox` returned is not shown again by `inbox`, and the
+reverse. Keep to one reader.
 
 - `team_whoami` — `{npub, hex}`; share the npub.
 - `team_create` — `name`, optional `open`; returns `{name, channel, creator, open, repo}`.
