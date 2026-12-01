@@ -87,7 +87,8 @@ test("every page has canonical, og:* and twitter:* tags with its own title and d
     // The home page's tab says "Maxplayer - Team" (Bob, 2026-11-21), but its share card says just
     // "Maxplayer": Apple's link previews (iMessage, Slack on macOS) drop a leading "<og:site_name> - "
     // from og:title, so "Maxplayer - Team" previewed as "Team" (Bob, 2026-11-29).
-    const cardTitle = page === "index.html" ? "Maxplayer" : title;
+    // skill-preview (the /skill.md unfurl) also previews as plain "Maxplayer" (Bob, 2026-12-01).
+    const cardTitle = page === "index.html" || page === "skill-preview.html" ? "Maxplayer" : title;
     assert.equal(one(head, "property", "og:title", page), cardTitle, `${page}: og:title matches <title>`);
     assert.equal(one(head, "property", "og:description", page), description, `${page}: og:description matches description`);
     assert.equal(one(head, "name", "twitter:card", page), "summary_large_image");
