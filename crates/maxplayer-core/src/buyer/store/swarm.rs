@@ -164,7 +164,8 @@ pub struct TaskRow {
     #[serde(skip)]
     pub params_json: Option<String>,
     pub released: bool,
-    /// Why this task went out as a new job instead of riding its seller's session (it had ended).
+    /// Why this task went out as a new job instead of riding its seller's session (it had ended,
+    /// or the seller's earlier job opened none).
     pub new_job_note: Option<String>,
     /// Last write to the row (an edit of a queued task among them).
     pub updated_at_unix: u64,

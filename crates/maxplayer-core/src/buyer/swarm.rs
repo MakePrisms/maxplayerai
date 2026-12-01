@@ -71,7 +71,8 @@ pub(crate) enum Progress {
     },
 }
 
-/// How a task that would have ridden a session, but found it ended, says it went out as a new job.
+/// How a task that would have ridden a session, but found it ended or never opened, says it went
+/// out as a new job.
 const NEW_JOB_NOTE: &str = "new job: ";
 /// `idle_reason` when a running job's swarm is closed or missing from the relay. Its members
 /// snapshot is not rewritten, so status reads this instead of the rows left from before.
@@ -96,6 +97,10 @@ fn noted(outcome: &str, note: Option<&str>) -> String {
         Some(note) => format!("{outcome} ({note})"),
     }
 }
+
+/// A failed task's outcome once its seller delivers after all, inside the pay window. Such a job
+/// opens no session.
+const LATE_DELIVERED: &str = "collected (delivered after it was failed)";
 
 /// `outcome` without the exact note [`noted`] appended (`""` when it was only the note).
 fn unnoted<'a>(outcome: &'a str, note: Option<&str>) -> &'a str {
@@ -589,7 +594,7 @@ impl Engine {
                 Progress::Settled { answer, .. } => self.finish(
                     t,
                     "collected",
-                    "collected (delivered after it was failed)",
+                    LATE_DELIVERED,
                     answer,
                     false,
                     now,
@@ -740,8 +745,8 @@ impl Engine {
         }
     }
 
-    /// `note`: the task went out as a new job because its session had ended; every outcome it
-    /// gets from here on keeps saying so.
+    /// `note`: the task went out as a new job because its session had ended or never opened; every
+    /// outcome it gets from here on keeps saying so.
     async fn post<I: SwarmIo + ?Sized>(
         &self,
         io: &I,
@@ -1254,6 +1259,60 @@ impl Engine {
             .and_then(|t| t.price_sats))
     }
 
+    /// Why `task` cannot ride a session with `seller` although this swarm job already sent that
+    /// seller a job: the note for a seller with no session row. The tasks table is the record:
+    /// the seller's latest earlier job (turn 1) was collected without opening a session (its claim
+    /// offered none, or sessions were off), was delivered late after it had failed (no session
+    /// opens then), failed or expired before one opened, or was still undelivered past its deadline
+    /// when the seller's beat freed it. `None`: no earlier job to this seller (its first task gets no
+    /// note).
+    fn unopened_session(
+        &self,
+        job: &SwarmJobRow,
+        task: &TaskRow,
+        seller: &str,
+    ) -> Result<Option<String>, String> {
+        let tasks = self.store.swarm_tasks(&job.d).map_err(es)?;
+        let Some(prev) = tasks
+            .iter()
+            .filter(|t| {
+                t.id != task.id
+                    && t.seller.as_deref() == Some(seller)
+                    && t.session_job_id.is_none()
+                    && t.job_id.is_some()
+            })
+            .max_by_key(|t| (t.posted_at_unix, t.id))
+        else {
+            return Ok(None);
+        };
+        // Past tense throughout: the note stays on this task's outcome after the earlier job moves on.
+        let how = match prev.state.as_str() {
+            "collected"
+                if unnoted(
+                    prev.outcome.as_deref().unwrap_or_default(),
+                    prev.new_job_note.as_deref(),
+                ) == LATE_DELIVERED =>
+            {
+                "was delivered late, after it had failed, so no session opened"
+            }
+            "collected" => {
+                "was collected without opening a session (its claim offered none, or sessions \
+                 were off)"
+            }
+            "failed" => "failed or expired before a session opened",
+            "posted" => {
+                "had not delivered by its deadline when this task was sent (it was still \
+                 collectable), so no session was open"
+            }
+            _ => "had not opened a session when this task was sent",
+        };
+        Ok(Some(format!(
+            "{NEW_JOB_NOTE}this seller's earlier job ({}) {how}; this task is turn 1 of a new job \
+             with no earlier context",
+            prev.job_id.as_deref().unwrap_or_default()
+        )))
+    }
+
     /// Post `task` to `seller`: a session turn when a live session exists (§7.6), else a new job.
     /// `Ok(false)`: the task was no longer queued (dropped or replaced meanwhile).
     #[allow(clippy::too_many_arguments)]
@@ -1271,16 +1330,21 @@ impl Engine {
         let deadline = now + secs;
         // Private swarms use session turns too: `reply` encrypts a private job's follow-up like its
         // offer (session-jobs §2.1), proven live on free and paid private jobs (§7.6 last bullet).
-        // A task that would have ridden this seller's session, which has ended (`ended`): it goes
-        // out as a new job (turn 1, a fresh agent conversation), and its outcome says so.
-        let (session, ended) = if self.sessions && rides_session(task, secs) {
+        // A task that would have ridden this seller's session, which has ended (`ended`) or never
+        // opened after an earlier job to this seller (`unopened`): it goes out as a new job (turn
+        // 1, a fresh agent conversation), and its outcome says so. The first task to a seller and a
+        // fresh task have no note.
+        let (session, ended, unopened) = if self.sessions && rides_session(task, secs) {
             match self.store.swarm_session(&job.d, seller).map_err(es)? {
-                Some(s) if matches!(s.state.as_str(), "open" | "context_reset") => (Some(s), None),
-                Some(s) if matches!(s.state.as_str(), "dead" | "closed") => (None, Some(s)),
-                _ => (None, None),
+                Some(s) if matches!(s.state.as_str(), "open" | "context_reset") => {
+                    (Some(s), None, None)
+                }
+                Some(s) if matches!(s.state.as_str(), "dead" | "closed") => (None, Some(s), None),
+                Some(_) => (None, None, None),
+                None => (None, None, self.unopened_session(job, task, seller)?),
             }
         } else {
-            (None, None)
+            (None, None, None)
         };
         if let Some(s) = session {
             let next = s.last_turn + 1;
@@ -1309,18 +1373,20 @@ impl Engine {
             return Ok(true);
         }
         let params = post_params(&self.buyer, job, swarm, task, seller, price, deadline, now);
-        let note = ended.map(|s| {
-            let how = if s.state == "closed" {
-                "was closed"
-            } else {
-                "had ended, its last turn failed or expired"
-            };
-            format!(
-                "{NEW_JOB_NOTE}the session with this seller (job {}, turn {}) {how}; this task is \
-                 turn 1 of a new job with no earlier context",
-                s.job_id, s.last_turn
-            )
-        });
+        let note = ended
+            .map(|s| {
+                let how = if s.state == "closed" {
+                    "was closed"
+                } else {
+                    "had ended, its last turn failed or expired"
+                };
+                format!(
+                    "{NEW_JOB_NOTE}the session with this seller (job {}, turn {}) {how}; this task \
+                     is turn 1 of a new job with no earlier context",
+                    s.job_id, s.last_turn
+                )
+            })
+            .or(unopened);
         // The note is kept on the task (`new_job_note`), so every later outcome, a retry after a
         // restart included, says so; and a task that never fell back has none.
         if !self
