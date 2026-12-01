@@ -19,7 +19,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let _ = writeln!(
             err,
             "{}",
-            crate::build_stamp::start_line("reviewer", &format!("config {config}"))
+            maxplayer_core::oplog::stamped(&crate::build_stamp::start_line("reviewer", &format!("config {config}")))
         );
         let config: maxplayer_core::reviewer::ServiceConfig = serde_json::from_slice(
             &std::fs::read(config).map_err(|_| "cannot read reviewer config")?,

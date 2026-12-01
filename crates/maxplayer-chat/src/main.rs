@@ -112,7 +112,7 @@ async fn run() -> Result<i32> {
     if argv.first() == Some(&"watch") {
         // First line of the watcher's log, before the home is opened: which build is running. No
         // build stamp exists for this crate, so it carries the version alone.
-        eprintln!("{}", start_line(&root));
+        eprintln!("{}", maxplayer_core::oplog::stamped(&start_line(&root)));
     }
     let home = Home::open(root)?;
     match args

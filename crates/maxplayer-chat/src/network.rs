@@ -238,7 +238,7 @@ async fn receive(home: &Home, event: &Event, notifier: &mut Notifier) -> Result<
 }
 fn tick(notifier: &mut Notifier) {
     if notifier.tick().is_err() {
-        eprintln!("notify failed; messages remain in inbox");
+        maxplayer_core::opline!("notify failed; messages remain in inbox");
     }
 }
 // Use Message::Event, not the SDK's deduplicated Event notification: pagination must

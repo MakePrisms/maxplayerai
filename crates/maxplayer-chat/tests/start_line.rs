@@ -20,7 +20,11 @@ fn watch_prints_its_version_as_the_first_stderr_line() {
     assert!(!out.status.success(), "{stderr}");
     let mut lines = stderr.lines();
     assert_eq!(
-        lines.next().unwrap_or_default(),
+        lines
+            .next()
+            .and_then(maxplayer_core::oplog::split_stamp)
+            .map(|(_, line)| line)
+            .unwrap_or_default(),
         format!(
             "maxplayer-chat {} — chat starting, home {}",
             env!("CARGO_PKG_VERSION"),

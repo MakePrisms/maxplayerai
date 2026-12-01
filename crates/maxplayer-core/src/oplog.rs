@@ -1,12 +1,11 @@
 //! Operator console output — the stderr an operator actually watches.
 //!
-//! Every operator-facing line carries a `HH:MM:SSZ` UTC stamp, because an unstamped stream cannot
-//! answer the two questions an operator asks of it: *did anything happen since I last looked*, and
-//! *does this line line up with that relay event*. Before this the seller printed bare lines and
-//! neither question was answerable from the log alone (#489).
-//!
-//! Time-of-day only, deliberately: it is exact epoch arithmetic with no calendar involved, so there
-//! is no date-conversion bug to have. A run spanning midnight is still ordered by arrival.
+//! Every operator-facing line carries a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp, because an unstamped stream
+//! cannot answer the two questions an operator asks of it: *did anything happen since I last looked*,
+//! and *does this line line up with that relay event*. Before this the seller printed bare lines and
+//! neither question was answerable from the log alone (#489). The date is part of the stamp because
+//! a daemon's log spans days: a time of day alone cannot place a line from yesterday next to a
+//! message sent yesterday.
 //!
 //! This is the console channel. It is NOT [`crate::log`] (the durable event envelope log), NOT
 //! [`crate::telemetry`] (the episode/brain stream), and NOT [`crate::announce`] (lifecycle signals).
@@ -17,27 +16,71 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Env var that opts into the verbose console lines. Any non-empty value other than `0` enables.
 pub const VERBOSE_ENV: &str = "MAXPLAYER_VERBOSE";
 
-/// `HH:MM:SSZ` in UTC. Falls back to `--:--:--Z` if the clock is before the Unix epoch, so a
-/// broken clock degrades one field instead of panicking a daemon.
+/// Width of [`stamp`]: `YYYY-MM-DDTHH:MM:SSZ`.
+pub const STAMP_LEN: usize = 20;
+
+/// `YYYY-MM-DDTHH:MM:SSZ` in UTC. Falls back to `----------T--:--:--Z` (same width) if the clock is
+/// before the Unix epoch, so a broken clock degrades one field instead of panicking a daemon.
 pub fn stamp() -> String {
     match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(since) => format_seconds_of_day(since.as_secs() % 86_400),
-        Err(_) => "--:--:--Z".to_owned(),
+        Ok(since) => format_unix(since.as_secs()),
+        Err(_) => "----------T--:--:--Z".to_owned(),
     }
 }
 
-/// Render a second-of-day as `HH:MM:SSZ`.
+/// Render unix seconds as `YYYY-MM-DDTHH:MM:SSZ`.
 ///
 /// Split from [`stamp`] so the formatting is testable at chosen times. Asserting the width of a
-/// live clock reading cannot prove zero-padding: at 15:42:33 an unpadded formatter produces nine
-/// characters too, so that check passes for most of the day no matter what the code does.
-fn format_seconds_of_day(seconds_of_day: u64) -> String {
+/// live clock reading cannot prove zero-padding: at 15:42:33 an unpadded formatter produces the
+/// full width too, so that check passes for most of the day no matter what the code does.
+fn format_unix(unix: u64) -> String {
+    let (year, month, day) = civil_from_days(unix / 86_400);
+    let seconds_of_day = unix % 86_400;
     format!(
-        "{:02}:{:02}:{:02}Z",
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
         seconds_of_day / 3600,
         (seconds_of_day % 3600) / 60,
         seconds_of_day % 60
     )
+}
+
+/// Days since 1970-01-01 to a proleptic Gregorian (year, month, day), after Howard Hinnant's
+/// `civil_from_days`. Unsigned throughout: a stamp is never before the epoch (see [`stamp`]).
+fn civil_from_days(days: u64) -> (u64, u64, u64) {
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097; // [0, 146096]
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
+    let mp = (5 * doy + 2) / 153; // [0, 11], March-based
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    (year, month, day)
+}
+
+/// Split a stamped line into its stamp and the message after it, or `None` when the line does not
+/// start with a stamp of [`stamp`]'s shape. For tests and log readers that check what follows it.
+pub fn split_stamp(line: &str) -> Option<(&str, &str)> {
+    let (stamp, rest) = line.split_once(' ')?;
+    let shaped = stamp.len() == STAMP_LEN
+        && stamp.ends_with('Z')
+        && stamp
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| match i {
+                4 | 7 => b == b'-',
+                10 => b == b'T',
+                13 | 16 => b == b':',
+                19 => b == b'Z',
+                _ => b.is_ascii_digit() || b == b'-',
+            });
+    shaped.then_some((stamp, rest))
+}
+
+/// `line` with the current [`stamp`] in front: for a line built as a string (a start line).
+pub fn stamped(line: &str) -> String {
+    format!("{} {line}", stamp())
 }
 
 /// Whether verbose console lines are enabled.
@@ -93,37 +136,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stamp_is_a_utc_time_of_day() {
+    fn stamp_is_a_utc_date_time() {
         let stamp = stamp();
-        assert_eq!(stamp.len(), 9, "expected HH:MM:SSZ, got {stamp}");
+        assert_eq!(stamp.len(), STAMP_LEN, "expected YYYY-MM-DDTHH:MM:SSZ, got {stamp}");
         assert!(stamp.ends_with('Z'), "not UTC-marked: {stamp}");
-
-        let fields: Vec<&str> = stamp.trim_end_matches('Z').split(':').collect();
-        assert_eq!(fields.len(), 3, "expected three fields: {stamp}");
-        let hours: u32 = fields[0].parse().expect("hours");
-        let minutes: u32 = fields[1].parse().expect("minutes");
-        let seconds: u32 = fields[2].parse().expect("seconds");
-        assert!(hours < 24, "hours out of range: {stamp}");
-        assert!(minutes < 60, "minutes out of range: {stamp}");
-        assert!(seconds < 60, "seconds out of range: {stamp}");
+        let (date, time) = stamp.trim_end_matches('Z').split_once('T').expect("T separator");
+        let date: Vec<u32> = date.split('-').map(|f| f.parse().expect("date field")).collect();
+        let time: Vec<u32> = time.split(':').map(|f| f.parse().expect("time field")).collect();
+        assert_eq!((date.len(), time.len()), (3, 3), "{stamp}");
+        assert!(date[0] >= 2024, "year: {stamp}");
+        assert!((1..=12).contains(&date[1]) && (1..=31).contains(&date[2]), "{stamp}");
+        assert!(time[0] < 24 && time[1] < 60 && time[2] < 60, "{stamp}");
     }
 
-    /// Zero-padding keeps the column aligned and greppable. Tested at CHOSEN times, including one
-    /// where every field is single-digit — the only input at which a missing `{:02}` is visible.
+    /// Known instants, including every-field-single-digit ones (the only inputs where a missing
+    /// `{:02}` is visible), a leap day, the last second of a leap year, and a century leap rule.
     #[test]
-    fn seconds_of_day_render_zero_padded() {
-        assert_eq!(format_seconds_of_day(0), "00:00:00Z");
-        assert_eq!(format_seconds_of_day(9 * 3600 + 5 * 60 + 3), "09:05:03Z");
-        assert_eq!(format_seconds_of_day(23 * 3600 + 59 * 60 + 59), "23:59:59Z");
-        assert_eq!(format_seconds_of_day(12 * 3600 + 34 * 60 + 56), "12:34:56Z");
+    fn unix_seconds_render_as_utc_date_times() {
+        assert_eq!(format_unix(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_unix(951_782_400), "2000-02-29T00:00:00Z");
+        assert_eq!(format_unix(1_709_164_800 + 9 * 3600 + 5 * 60 + 3), "2024-02-29T09:05:03Z");
+        assert_eq!(format_unix(1_735_689_599), "2024-12-31T23:59:59Z");
+        assert_eq!(format_unix(1_735_689_600), "2025-01-01T00:00:00Z");
+        assert_eq!(format_unix(1_796_122_915), "2026-12-01T11:01:55Z");
+        assert_eq!(format_unix(4_107_542_400), "2100-03-01T00:00:00Z");
     }
 
-    /// Every second of a day renders at the fixed width the log column depends on.
+    /// Every day across several years (leap and not) renders at the fixed width, and consecutive
+    /// days never repeat or skip a date.
     #[test]
-    fn every_second_of_day_renders_at_fixed_width() {
-        for seconds in (0..86_400).step_by(37) {
-            let rendered = format_seconds_of_day(seconds);
-            assert_eq!(rendered.len(), 9, "width drifted at {seconds}: {rendered}");
+    fn every_day_renders_at_fixed_width_in_order() {
+        let mut last = String::new();
+        for day in 19_000..21_000u64 {
+            let rendered = format_unix(day * 86_400 + 3_661);
+            assert_eq!(rendered.len(), STAMP_LEN, "width drifted on day {day}: {rendered}");
+            assert!(rendered > last, "day {day} not after the previous: {last} -> {rendered}");
+            last = rendered;
         }
     }
 
@@ -133,13 +181,23 @@ mod tests {
     #[test]
     fn a_composed_line_is_stamped_and_keeps_its_message() {
         let rendered = line(format_args!("seller node live: pubkey={} jobs={}", "abc", 3));
-
-        let (prefix, message) = rendered
-            .split_once(' ')
-            .unwrap_or_else(|| panic!("no stamp separator in {rendered:?}"));
+        let (prefix, message) =
+            split_stamp(&rendered).unwrap_or_else(|| panic!("not stamped: {rendered:?}"));
         assert_eq!(message, "seller node live: pubkey=abc jobs=3");
-        assert_eq!(prefix.len(), 9, "stamp width wrong in {rendered:?}");
-        assert!(prefix.ends_with('Z'), "stamp not UTC-marked in {rendered:?}");
+        assert_eq!(prefix.len(), STAMP_LEN, "stamp width wrong in {rendered:?}");
+        let built = stamped("maxplayer 1.0 — seller starting, home /h");
+        assert_eq!(split_stamp(&built).map(|(_, m)| m), Some("maxplayer 1.0 — seller starting, home /h"));
+    }
+
+    #[test]
+    fn split_stamp_rejects_unstamped_lines() {
+        assert_eq!(split_stamp("maxplayer-mint 1.0 — mint starting, dir /m"), None);
+        assert_eq!(split_stamp("09:05:03Z old time-only stamp"), None);
+        assert_eq!(split_stamp("2026-12-01T11:01:55Z"), None, "no message after the stamp");
+        assert_eq!(
+            split_stamp("2026-12-01T11:01:55Z lost the relay connection"),
+            Some(("2026-12-01T11:01:55Z", "lost the relay connection"))
+        );
     }
 
     /// The knob's parsing, without mutating process-global env (which races parallel tests).

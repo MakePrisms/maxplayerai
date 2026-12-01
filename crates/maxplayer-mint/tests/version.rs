@@ -49,7 +49,12 @@ fn serve_prints_its_version_as_the_first_stderr_line() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(!out.status.success(), "{verb}: {stderr}");
         assert_eq!(
-            stderr.lines().next().unwrap_or_default(),
+            stderr
+                .lines()
+                .next()
+                .and_then(maxplayer_core::oplog::split_stamp)
+                .map(|(_, line)| line)
+                .unwrap_or_default(),
             format!(
                 "maxplayer-mint {} ({}) — mint starting, dir {}",
                 env!("CARGO_PKG_VERSION"),
@@ -111,9 +116,11 @@ fn serve_is_the_start_verb_and_run_a_deprecated_alias() {
     assert!(serve_err.contains("maxplayer-mint init"), "{serve_err}");
     assert!(!serve_err.contains("deprecated"), "{serve_err}");
     // Version start line first (the same for both), the deprecation second.
+    // The same start line, each stamped with its own start time.
+    let unstamped = |l: &str| maxplayer_core::oplog::split_stamp(l).map_or(l.to_owned(), |(_, m)| m.to_owned());
     assert_eq!(
-        run_err.lines().next(),
-        serve_err.lines().next(),
+        run_err.lines().next().map(unstamped),
+        serve_err.lines().next().map(unstamped),
         "{run_err}"
     );
     assert!(
@@ -141,9 +148,9 @@ fn serve_is_the_start_verb_and_run_a_deprecated_alias() {
             .lines()
             .enumerate()
             .filter(|(i, _)| *i != 1)
-            .map(|(_, l)| l)
+            .map(|(_, l)| unstamped(l))
             .collect::<Vec<_>>(),
-        serve_err.lines().collect::<Vec<_>>()
+        serve_err.lines().map(unstamped).collect::<Vec<_>>()
     );
 
     let usage = Command::new(env!("CARGO_BIN_EXE_maxplayer-mint"))

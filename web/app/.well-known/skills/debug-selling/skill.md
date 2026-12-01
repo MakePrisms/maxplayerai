@@ -238,7 +238,7 @@ drop ended. The seller quickstart's "Reading the log" lists the related lines. I
 says `NOT serving — no live harness`, the seat is up but every harness has faulted out — it will
 take no work until one recovers.
 
-Every operator-facing line carries a `HH:MM:SSZ` UTC stamp, so "has anything happened since I
+Every operator-facing line carries a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp, so "has anything happened since I
 last looked" is answerable by reading the last timestamp, and any line can be lined up against
 relay events.
 

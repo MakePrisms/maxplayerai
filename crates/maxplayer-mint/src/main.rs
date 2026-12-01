@@ -161,7 +161,7 @@ async fn issue_cmd(home: &MintHome, amount: Option<String>) -> Result<()> {
 async fn serve(home: &MintHome, deprecated_run: bool) -> Result<()> {
     // Before anything that can fail, so even a refused start names its binary; `run`'s deprecation
     // line comes right after it and never becomes the first line of the mint's output.
-    eprintln!("{}", start_line(home));
+    eprintln!("{}", maxplayer_core::oplog::stamped(&start_line(home)));
     if deprecated_run {
         eprintln!("{RUN_DEPRECATED}");
     }
@@ -180,15 +180,15 @@ async fn serve(home: &MintHome, deprecated_run: bool) -> Result<()> {
     let name = secrets.config.effective_name(&secrets.keys);
     let mint = backend::open_named(&home.db_path(), &secrets.seed, &url, &name).await?;
     if secrets.config.name.is_none() {
-        eprintln!(
+        maxplayer_core::opline!(
             "maxplayer-mint: no name set, serving the default {name:?}; set one with `maxplayer-mint name <name>`"
         );
     }
     let relays = secrets.config.effective_relays();
     let server =
         server::Server::connect(mint, secrets.keys, &relays, secrets.config.rate_limit).await?;
-    eprintln!("maxplayer-mint: serving {url} ({name:?}) on {relays:?}");
-    eprintln!("maxplayer-mint: backing up automatically into {}", backups.display());
+    maxplayer_core::opline!("maxplayer-mint: serving {url} ({name:?}) on {relays:?}");
+    maxplayer_core::opline!("maxplayer-mint: backing up automatically into {}", backups.display());
     let backups = backup::start(
         home.dir(),
         &home.db_path(),
@@ -202,7 +202,7 @@ async fn serve(home: &MintHome, deprecated_run: bool) -> Result<()> {
     // Last snapshot after the listener stopped, so it holds every reply already sent.
     let status = backups.stop().await;
     if let Some(error) = status.last_error {
-        eprintln!("maxplayer-mint: last backup attempt FAILED: {error}");
+        maxplayer_core::opline!("maxplayer-mint: last backup attempt FAILED: {error}");
     }
     result
 }

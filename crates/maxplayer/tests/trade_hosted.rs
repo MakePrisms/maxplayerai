@@ -166,6 +166,9 @@ fn a_buyer_daemon_on_a_home_that_never_traded_creates_no_trade_state() {
     // other daemons and the failed-start case); this is the booted daemon writing it to its log file.
     let log = daemon.log();
     let first = log.lines().next().unwrap_or_default();
+    let first = maxplayer_core::oplog::split_stamp(first)
+        .map(|(_, line)| line)
+        .unwrap_or_else(|| panic!("first daemon.log line is not stamped:\n{log}"));
     assert!(
         first.starts_with(&format!("maxplayer {} (", env!("CARGO_PKG_VERSION")))
             && first.ends_with(&format!(

@@ -516,7 +516,7 @@ impl Notifier {
                 .spawn()
             {
                 Ok(child) => self.child = Some(child),
-                Err(_) => eprintln!("notify failed; messages remain in inbox"),
+                Err(_) => maxplayer_core::opline!("notify failed; messages remain in inbox"),
             }
         }
     }
@@ -978,7 +978,7 @@ impl Home {
                 continue;
             }
             let Ok(s) = serde_json::from_str::<Stored>(&line) else {
-                eprintln!("warning: skipping a damaged line in team/messages.jsonl");
+                maxplayer_core::opline!("warning: skipping a damaged line in team/messages.jsonl");
                 continue;
             };
             match at.get(&s.event.id) {
@@ -1545,7 +1545,7 @@ impl Home {
         match result {
             Ok(v) => Outcome::Verdict(v),
             Err(e) if failure_state(&e) == "error" => {
-                eprintln!("review unavailable: {}", display_text(&e));
+                maxplayer_core::opline!("review unavailable: {}", display_text(&e));
                 if e.contains("(rate_limited)") { Outcome::RateLimited } else { Outcome::Retry }
             }
             Err(e) => Outcome::Final(e),
@@ -1699,7 +1699,7 @@ impl Home {
                             Some(o) if full && events.len() > before => until = Some(o),
                             // A saturated second: step back one second and warn.
                             Some(o) if full && o.as_secs() > since => {
-                                eprintln!("warning: more than 1000 messages in one second; some skipped");
+                                maxplayer_core::opline!("warning: more than 1000 messages in one second; some skipped");
                                 until = Some(Timestamp::from(o.as_secs() - 1));
                             }
                             _ => break,
@@ -1770,7 +1770,7 @@ impl Home {
                 Err(e) => {
                     failures += 1;
                     let error = display_text(&e.to_string());
-                    eprintln!("maxplayer team watch: {error}");
+                    maxplayer_core::opline!("maxplayer team watch: {error}");
                     status.state = "retrying".into();
                     status.consecutive_failures = failures;
                     status.last_error = Some(error);
@@ -2166,7 +2166,7 @@ impl Home {
                 // More than 10 new commits in a minute: wait for the reviewer's window.
                 Ok(false) if waits < 10 && self.sync_deadline.is_none() => {
                     waits += 1;
-                    eprintln!("reviewer rate limit (10 commits a minute): waiting a minute");
+                    maxplayer_core::opline!("reviewer rate limit (10 commits a minute): waiting a minute");
                     tokio::time::sleep(Duration::from_secs(61)).await;
                 }
                 Ok(false) => {
