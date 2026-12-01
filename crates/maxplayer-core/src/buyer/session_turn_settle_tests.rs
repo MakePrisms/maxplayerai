@@ -2597,6 +2597,12 @@ async fn a_late_inline_turn_one_held_by_review_is_not_no_response() {
     assert_ne!(status, json!("no_response"), "{read}");
     assert_ne!(turn_status, json!("no_response"), "{read}");
     assert_eq!(read["session"]["uncollected_turn"], json!(1), "{read}");
+    // `reply` reads the unredacted view: it asks to collect turn 1, never "post a new job".
+    assert_ne!(
+        reply_to(context, &job.job_id).await.err().as_deref(),
+        Some(session_reply::TURN_ONE_RELEASED),
+        "a delivered turn 1 is collectable, not over"
+    );
 }
 
 // #1490 advisor-2 r1 M2: turn 1 accepted (accept-bind on disk) but not paid, its reservation still
