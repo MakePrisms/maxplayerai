@@ -6,6 +6,10 @@ use super::*;
 use crate::session::{FollowUp, FollowUpStatus, ReplyPreflight, UncollectedTurn};
 use nostr_sdk::JsonUtil;
 
+/// `reply`'s refusal on a job whose turn 1 ended undelivered with its reservation released.
+pub(super) const TURN_ONE_RELEASED: &str = "turn 1 ended with no delivery and its reservation was released, so \
+     no session started; post a new job";
+
 /// A turn the seller may still answer or the buyer still owes a decision on.
 pub(super) fn live(turn: &BuyerTurn) -> bool {
     !matches!(turn.state.as_str(), "refused" | "no_response")
@@ -418,6 +422,10 @@ async fn reply_inner(context: &Arc<BuyerContext>, params: ReplyParams) -> Result
         send_close(context, job_id, &award.seller_pubkey).await?;
         return Ok(json!({"job_id": job_id, "session": "closed"}));
     }
+    // Not "a turn is already in flight": turn 1 is over and nothing will answer it.
+    if turn_one_released(context, job_id, &facts) {
+        return Err(TURN_ONE_RELEASED.into());
+    }
     let text = params
         .text
         .filter(|t| !t.trim().is_empty())
@@ -737,6 +745,19 @@ pub(super) async fn sweep_overdue_turns(
     sweep_no_response_seen_at(&context.store, &facts, seen_at, now_unix(), &guard);
 }
 
+/// Turn 1 is over with nothing delivered or collected and the job's reservation released (a seller
+/// failure report, a claim that expired, an award that never completed): no session started, and
+/// no turn is in flight whatever [`progress`] says of an undelivered turn 1.
+fn turn_one_released(context: &BuyerContext, job_id: &str, facts: &Facts) -> bool {
+    facts.turns.is_empty()
+        && !facts.turn1_delivered
+        && !facts.turn1_collected
+        && matches!(
+            context.store.reservation(job_id),
+            Ok(Some((super::reservations::ReservationState::Released, _)))
+        )
+}
+
 /// `get_job.session` (§10). `None` unless sessions are enabled and the job is a session job.
 pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Option<Value> {
     if !context.home.config.sessions.enabled() {
@@ -760,27 +781,25 @@ pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Opt
     // follow-up id; turn 1 by the job id, and only while turn 1 has no delivery, was never
     // collected and the job's reservation is still the released one (the session never started;
     // a job paid or reserved again shows no failure, as get_job's `seller_failure`).
+    let turn_one_over = turn_one_released(context, job_id, &facts);
     let failure_key = match latest {
         Some(t) if t.state == "refused" => Some(t.followup_id.as_str()),
-        None if !facts.turn1_delivered
-            && !facts.turn1_collected
-            && matches!(
-                context.store.reservation(job_id),
-                Ok(Some((super::reservations::ReservationState::Released, _)))
-            ) =>
-        {
-            Some(job_id)
-        }
+        None if turn_one_over => Some(job_id),
         _ => None,
     };
     let failure = failure_key.and_then(|key| {
         super::seller_failure::json(context, key, latest.map(|t| t.followup_id.as_str()))
     });
     let turn_one_failed = latest.is_none() && failure.is_some();
+    // Released without a failure report (the claim expired, or the award never completed): the
+    // seller never answered turn 1. It reads `no_response`, as a later turn past its deadline does,
+    // not `running`/`pending` (`progress` counts any undelivered turn 1 as in flight).
+    let turn_one_unanswered = turn_one_over && !turn_one_failed;
     let status = match row.as_ref().map(|(_, s)| s.as_str()) {
         Some("closed") => "closed",
         Some("expired") => "expired",
         _ if turn_one_failed => "failed",
+        _ if turn_one_unanswered => "no_response",
         _ if progress.in_flight => "running",
         _ if latest.is_some_and(|t| t.state == "no_response") => "no_response",
         _ => "parked",
@@ -798,6 +817,8 @@ pub(super) fn view(context: &BuyerContext, view: &job_lifecycle::JobView) -> Opt
     let turn = current.turn;
     let turn_status = if turn_one_failed {
         "refused".to_owned()
+    } else if turn_one_unanswered {
+        "no_response".to_owned()
     } else {
         turn_status_for(
             current.followup_state.as_deref(),

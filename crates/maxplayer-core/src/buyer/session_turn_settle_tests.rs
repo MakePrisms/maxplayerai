@@ -2392,6 +2392,93 @@ async fn a_seller_reported_turn_one_failure_keeps_its_reason() {
     assert!(read["session"]["refusal"].is_null(), "{read}");
 }
 
+// rc1 soak (jobs fef8e118…, 41c2d2a1…): a turn 1 whose claim expired with nothing delivered had
+// its reservation released, but get_job kept reading the session as `running`/`pending` and
+// `reply` said a turn was still in flight. With no failure report it now reads `no_response`
+// (get_job's description: the deadline passed with no result), and `reply` says to post a new job.
+// Red-on-revert: drop `turn_one_unanswered` from `view` and the session reads running/pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unanswered_turn_one_reads_no_response_once_released() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, TagSpec};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 25;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new("turn one", "text/plain", amount, deadline, &seller_hex)
+        .accepting_delivery(["inline"])
+        .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let mut claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    claim.tags.push(TagSpec::new(["session", "1"]));
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    let award_id = daemon.publish(&buyer, &award).await.id.to_hex();
+    let now = now_unix();
+    context
+        .store
+        .reserve(&job_id, amount, 1_000_000, now)
+        .expect("reserve");
+    context
+        .store
+        .record_award(&job_id, &claim_id, &award_id, &seller_hex, amount, now)
+        .expect("award");
+    let session = |read: &Value| {
+        (
+            read["session"]["status"].clone(),
+            read["session"]["turn_status"].clone(),
+        )
+    };
+
+    // Awarded, reserved, undelivered: turn 1 is running.
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        session(&read),
+        (json!("running"), json!("pending")),
+        "{read}"
+    );
+
+    // The deadline passed with no delivery and no failure report: the reservation is released.
+    context.store.release(&job_id, now_unix()).expect("release");
+    let read = get_job(context, json!(1), json!({ "job_id": job_id }))
+        .await
+        .result
+        .expect("get_job returns a view");
+    assert_eq!(
+        session(&read),
+        (json!("no_response"), json!("no_response")),
+        "no longer running/pending: {read}"
+    );
+    assert!(read["session"]["refusal"].is_null(), "{read}");
+    assert!(read["seller_failure"].is_null(), "{read}");
+    assert_eq!(
+        reply_to(context, &job_id).await.unwrap_err(),
+        session_reply::TURN_ONE_RELEASED,
+        "not 'a turn is already in flight'"
+    );
+}
+
 // #1475 review (advisor-2 r1) H1/H2: the swarm engine keeps a session after a refused turn only
 // while the buyer's session row says it is open. A missing row (a crash between the follow-up and
 // `open_session`) reads as ended, as do an expired and a closed one; `expire_session` records the
