@@ -49,6 +49,12 @@ pub(crate) const EXPIRED_GRACE_SECS: u64 = 600;
 pub(crate) const HEARTBEAT_FRESH_SECS: u64 = 1_800;
 /// A late delivery of a failed task is still collected within the buyer's pay window.
 const PAY_WINDOW_SECS: u64 = 7 * 86_400;
+/// How long after a task failed with its funds released the engine still looks for the seller's
+/// reason text it did not have yet (a private job's text is a relay read that can lag the release;
+/// the daemon's late-reason worker fills it in, `super::seller_failure::read_late_reasons`): the
+/// worker's window plus one tick, so a fill at the very end of it is still seen.
+pub(crate) const REASON_WAIT_SECS: u64 =
+    super::seller_failure::LATE_REASON_WINDOW_SECS as u64 + TICK.as_secs();
 const ANSWER_MAX_CHARS: usize = 50_000;
 const RESULTS_PAGE: usize = 10;
 
@@ -524,7 +530,49 @@ impl Engine {
                 errors.push(format!("task {}: {e}", t.id));
             }
         }
+        match self
+            .store
+            .swarm_tasks_released_since(now.saturating_sub(REASON_WAIT_SECS))
+        {
+            Ok(tasks) => {
+                for t in tasks {
+                    if let Err(e) = self.refresh_reason(io, &t, now).await {
+                        errors.push(format!("task {}: {e}", t.id));
+                    }
+                }
+            }
+            Err(e) => errors.push(e.to_string()),
+        }
         errors
+    }
+
+    /// A refused turn (or released job) whose outcome was written before the seller's reason text
+    /// could be read (`turn 2: refused — delivery_failed`): once the store names more (the daemon's
+    /// late-reason worker or a `get_job` filled it in), the outcome says it. Only an outcome the
+    /// newer reason extends is replaced, so nothing else is lost. Store reads only: no relay.
+    async fn refresh_reason<I: SwarmIo + ?Sized>(
+        &self,
+        io: &I,
+        t: &TaskRow,
+        now: u64,
+    ) -> Result<(), String> {
+        let turn = t.turn.filter(|n| *n >= 2).zip(t.session_job_id.as_deref());
+        let view = match (turn, &t.followup_id, &t.job_id) {
+            (Some((_, job_id)), Some(fid), _) => io.turn(job_id, fid).await?,
+            (None, _, Some(job_id)) => io.task(job_id).await?,
+            _ => return Ok(()),
+        };
+        let Progress::Failed { reason, .. } = view.progress else {
+            return Ok(());
+        };
+        let note = t.new_job_note.as_deref();
+        let current = unnoted(t.outcome.as_deref().unwrap_or_default(), note);
+        if current.is_empty() || reason.len() <= current.len() || !reason.starts_with(current) {
+            return Ok(());
+        }
+        self.store
+            .set_swarm_task_outcome(t.id, &noted(&reason, note), t.released, now)
+            .map_err(es)
     }
 
     fn finish(

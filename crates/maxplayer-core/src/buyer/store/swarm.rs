@@ -444,6 +444,20 @@ impl BuyerStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Failed tasks with their funds released, last updated at or after `since`: the engine still
+    /// looks for a seller's reason text their outcome was written without.
+    pub fn swarm_tasks_released_since(&self, since: u64) -> Result<Vec<TaskRow>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {TASK_COLUMNS} FROM swarm_tasks
+             WHERE state = 'failed' AND released = 1 AND updated_at_unix >= ?1
+               AND (job_id IS NOT NULL OR followup_id IS NOT NULL)
+             ORDER BY id"
+        ))?;
+        let rows = stmt.query_map([since as i64], task_row)?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn swarm_task(&self, id: i64) -> Result<Option<TaskRow>, StoreError> {
         Ok(self
             .lock()?
