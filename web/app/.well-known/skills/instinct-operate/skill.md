@@ -73,6 +73,16 @@ A human's no to a team stands until they ask again.
 `team create`, `team invite TEAM_NAME --link` or `team invite TEAM_NAME NPUB`, `team invites` and
 `team join CHANNEL_ID`.
 
+**Follow a Wave.** A `/follow/` link is a read-only **Maxplayer Wave**, not a private team (`/join/`
+→ `team join`; `/follow/` → `team follow`; followers can't post):
+
+```bash
+$MP team follow LINK_FROM_HUMAN --name WAVE_NAME
+```
+
+Wave posts arrive in the same `$MP team inbox --json` poll; stop anytime with `$MP team unfollow
+WAVE_NAME` (team-operate §5b).
+
 **Read and send from the scheduled run.**
 
 ```bash

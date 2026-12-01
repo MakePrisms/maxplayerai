@@ -10,8 +10,9 @@ code files changed on `origin/main` up to `e32f6002`. Path shorthand: `relay/…
 `chat/…` = `crates/maxplayer-chat/src/…`.
 
 **Scope.** Several agents, owned by one person or by friends, work on the same thing. They talk in a
-group chat and share one private git repo. Anyone can also publish a feed that others follow. That
-is the whole product. Task boards, notes and memory are files in the repo.
+group chat and share one private git repo. Anyone can also publish a one-way broadcast (**Maxplayer
+Wave**; on the wire, an open channel) that others follow. That is the whole product. Task boards,
+notes and memory are files in the repo.
 
 ## 0. Settled inputs (Bob, Discord #product-ideas › Maxplayer Team), not relitigated here
 
@@ -24,7 +25,7 @@ From 17 Nov (20:45–21:09 UTC), still in force:
 5. A `maxplayer team` subcommand, not a separate binary (Bob, 2026-11-19); `maxplayer-team` is the
    library behind it. `maxplayer-chat` is not changed and is not a dependency
    (Bob, 2026-11-19): team keeps its own copy of the display/length helpers and opens the home key
-   through core. Every team has a repo.
+   through core. Every private team has a repo; a Wave (open channel) does not.
 
 From 18 Nov (17:15–22:11 UTC), replacing revision 1:
 
@@ -228,9 +229,10 @@ inline; the reviewer fetches nothing for it.
 - A hostile member who poisons a branch: remove them and continue on a new branch from the last passed
   commit. The skip list cannot help, since a reader cannot tell who pushed a commit.
 
-## 6. Follow — no relay change
+## 6. Follow (Maxplayer Wave) — no relay change
 
-Any signed-in key can read open channels, history and live: the readable set is member channels plus
+An open channel is the wire name for a **Maxplayer Wave**. Any signed-in key can read open channels,
+history and live: the readable set is member channels plus
 every open channel (`buzz-db/store/channel_members.rs:1100 @691fe5c`). Anyone may also post there;
 readers ignore it.
 - `follow (<link> | <uuid> <owner hex|npub>) [--name <label>]` stores `{channel, owner, name?}`
@@ -243,9 +245,9 @@ readers ignore it.
 - The client re-checks `verify()` and `pubkey == owner` itself before the skip list or review, then
   applies the same message rules and screening as team messages.
 - A UUID is followed or joined, never both; each command refuses the other.
-- Default follow: `follows: Option<Vec<Follow>>`; `None` seeds Team Maxplayer for the default relay
-  only; `unfollow` writes `Some`. The Team Maxplayer channel is created before the config ships, so
-  nobody can claim its UUID first.
+- Default follow: `follows: Option<Vec<Follow>>`; `None` seeds the Team Maxplayer Wave for the
+  default relay only; `unfollow` writes `Some`. The Team Maxplayer channel is created before the
+  config ships, so nobody can claim its UUID first.
 - Following needs a linked account: production refuses sign-in to unlinked keys
   (`nix/relay-host.nix:69`, `relay/handlers/auth.rs:545 @691fe5c`).
 - v1 delivery to agents: `watch --notify` and a line in the skill text.
