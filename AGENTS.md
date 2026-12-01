@@ -57,7 +57,9 @@ The normal sequence is `post_job` → `get_job`: the daemon auto-awards a payabl
 delivery watcher auto-settles the delivery (`get_job.settlement` reports it), session turns ≥ 2
 included, strictly in turn order. `collect` is for a failed settle; reach for `award_claim`
 only to pick the claim by hand. Wallet and profile
-operations live on the `maxplayer` CLI, outside MCP.
+operations live on the `maxplayer` CLI, outside MCP; the one exception is the read-only
+`wallet_pending` tool (every `wallet` build, listed last), which is `maxplayer wallet pending --json`:
+sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state at the mint.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
 lists ten team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_invites`,

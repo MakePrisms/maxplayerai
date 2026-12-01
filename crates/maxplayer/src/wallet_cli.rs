@@ -48,6 +48,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.first().map(String::as_str) {
         Some("setup") => cmd_setup(&args[1..], out, err),
         Some("balance") => cmd_balance(&args[1..], out, err),
+        Some("pending") => cmd_pending(&args[1..], out, err),
         Some("mint") => cmd_mint(&args[1..], out, err),
         Some("mint-complete") => cmd_mint_complete(&args[1..], out, err),
         Some("send") => cmd_send(&args[1..], out, err),
@@ -70,6 +71,7 @@ fn wallet_usage(err: &mut dyn Write) {
         "Usage:\n\
          \x20 maxplayer wallet setup [<amount>] [--mint <url>] [--home <path>]   # bootstrap ~/.maxplayer, then invoice <amount> (default 21) from the mint\n\
          \x20 maxplayer wallet balance [--mint <url>] [--home <path>]\n\
+         \x20 maxplayer wallet pending [--mint <url>] [--all] [--json] [--home <path>]   # read-only: sent tokens still pending here, with their state at the mint (unspent = never redeemed); --all adds redeemed ones; exits 0 when the mint does not answer (state unknown)\n\
          \x20 maxplayer wallet mint <amount> [--mint <url>] [--home <path>]\n\
          \x20 maxplayer wallet mint-complete <quote_id> [--amount <sats>] [--mint <url>] [--home <path>]\n\
          \x20 maxplayer wallet send <amount> [--out <file>] [--mint <url>] [--home <path>]   # max 100000; --out writes a new 0600 token file instead of stdout; take an unredeemed token back with `receive --token-file <file>`\n\
@@ -189,6 +191,10 @@ fn cmd_balance(_args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i
     USAGE_ERROR
 }
 #[cfg(not(feature = "wallet"))]
+fn cmd_pending(_args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    cmd_balance(_args, _out, err)
+}
+#[cfg(not(feature = "wallet"))]
 fn cmd_setup(_args: &[String], _out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     cmd_balance(_args, _out, err)
 }
@@ -299,6 +305,149 @@ fn cmd_balance(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     let _ = writeln!(out, "total_sats={total}");
     write_held_sagas(&home, filter.as_deref(), out, err);
     SUCCESS
+}
+
+/// `wallet pending` (#1486): READ-ONLY. Every sent token whose proofs are still `PENDING_SPENT` in
+/// this wallet, with its state at the mint (NUT-07). Unredeemed (`unspent`) tokens are listed by
+/// default; `--all` adds the redeemed (`spent`) ones. Exits 0 whatever the mint answers: a proof the
+/// mint did not answer reads `unknown`. Exit 2 only when the local wallet cannot be read.
+#[cfg(feature = "wallet")]
+fn cmd_pending(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    // `--json`/`--all` are this command's own switches; a value flag keeps its next argument, so
+    // `--home --json <dir>` stays a usage error instead of losing the switch.
+    let mut json = false;
+    let mut all = false;
+    let mut rest = Vec::with_capacity(args.len());
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" => json = true,
+            "--all" => all = true,
+            flag @ ("--home" | "--mint" | "--amount") => {
+                rest.push(flag.to_owned());
+                if let Some(value) = args.get(index + 1).filter(|value| !value.starts_with("--")) {
+                    rest.push(value.clone());
+                    index += 1;
+                } else {
+                    let _ = writeln!(err, "{flag} requires a value");
+                    wallet_usage(err);
+                    return USAGE_ERROR;
+                }
+            }
+            _ => rest.push(args[index].clone()),
+        }
+        index += 1;
+    }
+    let (opts, positional) = match parse_common(&rest) {
+        Ok(value) => value,
+        Err(message) => {
+            let _ = writeln!(err, "{message}");
+            wallet_usage(err);
+            return USAGE_ERROR;
+        }
+    };
+    if !positional.is_empty() || opts.amount.is_some() {
+        wallet_usage(err);
+        return USAGE_ERROR;
+    }
+    let filter = match opts.mint.as_deref().map(wallet_ops::normalize_mint_url) {
+        Some(Ok(url)) => Some(url),
+        Some(Err(error)) => {
+            let _ = writeln!(err, "{error}");
+            return USAGE_ERROR;
+        }
+        None => None,
+    };
+    let root = match opts.home.clone() {
+        Some(path) => path,
+        None => match home::default_home_dir() {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = writeln!(err, "{error}");
+                return RUNTIME_ERROR;
+            }
+        },
+    };
+    // Read-only: no home bootstrap (it may create or rewrite files). The wallet database is read
+    // in place, read-only; a home or wallet that does not exist has sent nothing.
+    let report = match maxplayer_core::wallet_pending::pending_blocking(
+        &root.join("wallet"),
+        filter.as_deref(),
+    ) {
+        Ok(report) => report,
+        Err(error) => {
+            let _ = writeln!(err, "{error}");
+            return RUNTIME_ERROR;
+        }
+    };
+    if json {
+        let _ = writeln!(out, "{}", report.to_json(all));
+    } else {
+        write_pending(&report, all, out);
+    }
+    SUCCESS
+}
+
+/// The readable `wallet pending` listing: one `mint=` line per mint, one `token` line per listed
+/// token, then what was left out and why some states are unknown.
+#[cfg(feature = "wallet")]
+fn write_pending(
+    report: &maxplayer_core::wallet_pending::PendingReport,
+    all: bool,
+    out: &mut dyn Write,
+) {
+    use maxplayer_core::wallet_pending::MintState;
+    if report.tokens.is_empty() {
+        let _ = writeln!(out, "no sent tokens are pending in this wallet");
+        return;
+    }
+    for mint in &report.mints {
+        let mut line = format!(
+            "mint={} tokens={} proofs={} amount_sats={} spent_sats={} unspent_sats={} pending_sats={} unknown_sats={}",
+            mint.mint_url,
+            mint.tokens,
+            mint.proofs,
+            mint.amount_sats,
+            mint.sats.spent,
+            mint.sats.unspent,
+            mint.sats.pending,
+            mint.sats.unknown,
+        );
+        if let Some(error) = &mint.error {
+            line.push_str(&format!(" error={error:?}"));
+        }
+        let _ = writeln!(out, "{line}");
+    }
+    let mut hidden = 0usize;
+    for token in &report.tokens {
+        if !all && token.mint_state == MintState::Spent {
+            hidden += 1;
+            continue;
+        }
+        let _ = writeln!(
+            out,
+            "token mint={} sent_at={} amount_sats={} proofs={} mint_state={} attempt={} tx={}",
+            token.mint_url,
+            token.sent_at.as_deref().unwrap_or("-"),
+            token.amount_sats,
+            token.proofs,
+            token.mint_state.as_str(),
+            token.attempt_id.as_deref().unwrap_or("-"),
+            token.transaction_id.as_deref().unwrap_or("-"),
+        );
+    }
+    if hidden > 0 {
+        let _ = writeln!(
+            out,
+            "spent_tokens_hidden={hidden} (redeemed by the payee; --all lists them)"
+        );
+    }
+    if report.mints.iter().any(|mint| !mint.checked) {
+        let _ = writeln!(
+            out,
+            "unknown = the mint gave no answer for those proofs (see error=); run again later"
+        );
+    }
 }
 
 /// Review r3 L2: the sagas the last wallet pass kept (as `reconcile` reports them), so a held swap's
@@ -2286,6 +2435,250 @@ mod tests {
             "{out}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Seed one sent 100-sat token (4 + 32 + 64, as #1486 measured) at `mint_url`: its proofs
+    /// `PENDING_SPENT` and the outgoing transaction cdk writes for a send.
+    #[cfg(feature = "wallet")]
+    fn seed_sent_token(root: &std::path::Path, mint_url: &str) {
+        use std::str::FromStr;
+
+        use cashu::secret::Secret;
+        use cashu::{Amount, CurrencyUnit, Id, MintUrl, Proof, SecretKey, State};
+        use cdk::cdk_database::WalletDatabase;
+        use cdk::wallet::types::{ProofInfo, Transaction, TransactionDirection};
+        use cdk_sqlite::wallet::WalletSqliteDatabase;
+
+        let home = home::bootstrap(root).expect("bootstrap proof home");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("test runtime");
+        runtime.block_on(async {
+            let store = WalletSqliteDatabase::new(home.wallet_dir.join("cdk-wallet.sqlite"))
+                .await
+                .expect("open on-disk wallet database");
+            let mint = MintUrl::from_str(mint_url).expect("mint URL");
+            let rows: Vec<ProofInfo> = [4u64, 32, 64]
+                .iter()
+                .map(|amount| {
+                    let proof = Proof::new(
+                        Amount::from(*amount),
+                        Id::from_str("009a1f293253e41e").expect("keyset id"),
+                        Secret::new(format!("wallet-cli-pending-{amount}-{mint_url}")),
+                        SecretKey::generate().public_key(),
+                    );
+                    ProofInfo::new(proof, mint.clone(), State::PendingSpent, CurrencyUnit::Sat)
+                        .expect("proof info")
+                })
+                .collect();
+            let ys = rows.iter().map(|row| row.y).collect();
+            store
+                .update_proofs(rows, vec![])
+                .await
+                .expect("seed proofs");
+            store
+                .add_transaction(Transaction {
+                    mint_url: mint,
+                    direction: TransactionDirection::Outgoing,
+                    amount: Amount::from(100),
+                    fee: Amount::ZERO,
+                    unit: CurrencyUnit::Sat,
+                    ys,
+                    timestamp: 1_786_462_802,
+                    memo: None,
+                    metadata: std::collections::HashMap::new(),
+                    quote_id: None,
+                    payment_request: None,
+                    payment_proof: None,
+                    payment_method: None,
+                    saga_id: None,
+                })
+                .await
+                .expect("seed transaction");
+        });
+    }
+
+    /// #1486: `wallet pending` against a mint that does not answer lists the token as `unknown` and
+    /// still exits 0, in both output modes.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn pending_lists_an_unanswered_token_as_unknown_and_exits_0() {
+        let root = ux_test_home("pending-unknown");
+        let _ = std::fs::remove_dir_all(&root);
+        seed_testnut_default_home(&root);
+        // Nothing listens on the discard port: the request is refused at once.
+        seed_sent_token(&root, "http://127.0.0.1:9");
+        let home_arg = root.to_string_lossy().into_owned();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "pending".into(),
+                "--json".into(),
+                "--home".into(),
+                home_arg.clone(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        let listing: serde_json::Value = serde_json::from_slice(&out).expect("json listing");
+        assert_eq!(
+            listing["tokens"].as_array().map(Vec::len),
+            Some(1),
+            "{listing}"
+        );
+        let token = &listing["tokens"][0];
+        assert_eq!(token["mint_state"], "unknown");
+        assert_eq!(token["amount_sats"], 100);
+        assert_eq!(token["proofs"], 3);
+        assert_eq!(token["sent_at"], "2026-08-11T15:40:02Z");
+        assert_eq!(listing["mints"][0]["checked"], false);
+        assert_eq!(listing["mints"][0]["sats"]["unknown"], 100);
+        assert!(listing["mints"][0]["error"].is_string());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &["pending".into(), "--home".into(), home_arg],
+            &mut out,
+            &mut err,
+        );
+        let out = String::from_utf8(out).expect("utf8");
+        assert_eq!(code, SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        assert!(
+            out.contains("mint=http://127.0.0.1:9 tokens=1 proofs=3 amount_sats=100 spent_sats=0 unspent_sats=0 pending_sats=0 unknown_sats=100 error="),
+            "{out}"
+        );
+        assert!(
+            out.contains("token mint=http://127.0.0.1:9 sent_at=2026-08-11T15:40:02Z amount_sats=100 proofs=3 mint_state=unknown attempt=- tx="),
+            "{out}"
+        );
+        assert!(out.contains("unknown = the mint gave no answer"), "{out}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #1486: the listing is read-only, so a home that does not exist is not created for it.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn pending_on_a_missing_home_lists_nothing_and_creates_nothing() {
+        let root = ux_test_home("pending-missing");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run(
+            &[
+                "pending".into(),
+                "--home".into(),
+                root.to_string_lossy().into_owned(),
+            ],
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, SUCCESS, "stderr: {}", String::from_utf8_lossy(&err));
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "no sent tokens are pending in this wallet\n"
+        );
+        assert!(!root.exists(), "wallet pending created a home");
+
+        let mut out = Vec::new();
+        let code = run(
+            &[
+                "pending".into(),
+                "--json".into(),
+                "--home".into(),
+                root.to_string_lossy().into_owned(),
+            ],
+            &mut out,
+            &mut Vec::new(),
+        );
+        assert_eq!(code, SUCCESS);
+        let listing: serde_json::Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(
+            listing,
+            serde_json::json!({"mints": [], "tokens": [], "spent_tokens_hidden": 0})
+        );
+        assert!(!root.exists());
+    }
+
+    /// The readable listing hides spent tokens behind a count unless `--all`, and keeps its line shapes.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn pending_readable_output_hides_spent_tokens_unless_all() {
+        use maxplayer_core::wallet_pending::{
+            MintPending, MintState, PendingReport, PendingToken, StateTotals,
+        };
+        let token = |state: MintState, sent_at: &str| PendingToken {
+            mint_url: "https://m.example".to_owned(),
+            transaction_id: Some("ab".to_owned()),
+            sent_at_unix: Some(1),
+            sent_at: Some(sent_at.to_owned()),
+            amount_sats: 100,
+            proofs: 3,
+            mint_state: state,
+            proof_states: StateTotals::default(),
+            attempt_id: Some("att".to_owned()),
+            operation_id: None,
+        };
+        let report = PendingReport {
+            mints: vec![MintPending {
+                mint_url: "https://m.example".to_owned(),
+                tokens: 2,
+                proofs: 6,
+                amount_sats: 200,
+                sats: StateTotals {
+                    spent: 100,
+                    unspent: 100,
+                    pending: 0,
+                    unknown: 0,
+                },
+                checked: true,
+                error: None,
+            }],
+            tokens: vec![
+                token(MintState::Spent, "2026-08-11T15:40:02Z"),
+                token(MintState::Unspent, "2026-08-12T17:00:29Z"),
+            ],
+        };
+        let render = |all: bool| {
+            let mut out = Vec::new();
+            write_pending(&report, all, &mut out);
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            render(false),
+            concat!(
+                "mint=https://m.example tokens=2 proofs=6 amount_sats=200 spent_sats=100 unspent_sats=100 pending_sats=0 unknown_sats=0\n",
+                "token mint=https://m.example sent_at=2026-08-12T17:00:29Z amount_sats=100 proofs=3 mint_state=unspent attempt=att tx=ab\n",
+                "spent_tokens_hidden=1 (redeemed by the payee; --all lists them)\n",
+            )
+        );
+        let all = render(true);
+        assert!(
+            all.contains("sent_at=2026-08-11T15:40:02Z amount_sats=100 proofs=3 mint_state=spent"),
+            "{all}"
+        );
+        assert!(!all.contains("spent_tokens_hidden"), "{all}");
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn pending_refuses_arguments_it_does_not_take() {
+        for args in [
+            vec!["pending", "extra"],
+            vec!["pending", "--amount", "5"],
+            vec!["pending", "--mint", "not a url"],
+            // A switch between a value flag and its value is not taken as that value's switch.
+            vec!["pending", "--home", "--json", "/tmp/h"],
+            vec!["pending", "--mint", "--all", "https://mint.example"],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let code = run(&args, &mut Vec::new(), &mut Vec::new());
+            assert_eq!(code, USAGE_ERROR, "{args:?}");
+        }
     }
 
     /// Review r3 L2: `wallet balance` prints the held sagas the last wallet pass recorded (count and

@@ -88,6 +88,9 @@ pub mod shared_wallet;
 pub mod buyer;
 #[cfg(feature = "wallet")]
 pub mod wallet_ops;
+/// `maxplayer wallet pending`: sent tokens still PENDING_SPENT here, with their mint state (#1486).
+#[cfg(feature = "wallet")]
+pub mod wallet_pending;
 #[cfg(feature = "wallet")]
 pub mod payment;
 pub mod payment_send;
