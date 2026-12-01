@@ -14,5 +14,5 @@ export function followLink(origin: string, pathname: string): string | null {
 
 /** The line the person copies for their agent. */
 export function followAgentLine(link: string): string {
-  return `Read ${link} and follow this Pulse for me`;
+  return `Read ${link} and follow this Wave for me`;
 }

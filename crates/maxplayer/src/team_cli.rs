@@ -16,7 +16,8 @@ const RUNTIME_ERROR: i32 = 2;
 const USAGE: &str = "\
 Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   whoami                               your npub (share it so a member can invite you)
-  create <name> [--open]               new private team (Buzz channel + repo), or an open feed channel
+  create <name> [--open]               new private team (Buzz channel + repo), or a Maxplayer Wave
+                                       (open read-only feed; prints a shareable follow link)
   invite <team> <npub|hex>             any member: add a member (repo access follows at once)
   invite <team> --link [--expires <n>m|h|d]
                                        any member: a join link (default 72 h) that adds whoever
@@ -33,9 +34,9 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
                                        invite (several or none: lists them and joins nothing).
                                        Open channels: use follow
   follow (<link> | <channel uuid> <owner hex|npub>) [--name <label>]
-                                       read one owner's posts in an open channel (or a follow link
-                                       https://…/follow/<uuid>/<owner>)
-  unfollow <channel uuid|name>         stop following an open channel
+                                       follow a Maxplayer Wave (one owner's posts in an open
+                                       channel, or a follow link https://…/follow/<uuid>/<owner>)
+  unfollow <channel uuid|name>         stop following a Maxplayer Wave
   list [--json]                        joined teams and follows
   members <team> [--json]              who is in the team now (the relay's member list): role,
                                        name, npub and when each was added
