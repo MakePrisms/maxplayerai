@@ -157,8 +157,11 @@ const PRIVATE_JOB_WRITE_FENCE_TRIGGER: &str = "community_write_fence_private_job
 /// without CASCADE. It does not know this table, so with the trigger still
 /// attached `DROP FUNCTION enforce_community_write_fence()` fails and the relay
 /// cannot start. Upstream replaced the fence with app-side admission; the
-/// private-job writers already check the community in their own transaction.
+/// private-job writer (`Db::ensure_private_job_repo`) admits through
+/// `guard_community_write` in its own transaction.
 /// A no-op when the table or the trigger is absent, so later boots take no lock.
+/// The drop runs in its own transaction with a 5 s lock timeout, like 0090 and
+/// 100028, so a session holding the table fails this boot instead of hanging it.
 async fn retire_private_job_write_fence(conn: &mut PgConnection) -> Result<()> {
     let fenced: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_trigger \
@@ -171,12 +174,17 @@ async fn retire_private_job_write_fence(conn: &mut PgConnection) -> Result<()> {
     if !fenced {
         return Ok(());
     }
+    let mut tx = conn.begin().await?;
+    sqlx::query("SET LOCAL lock_timeout = '5s'")
+        .execute(&mut *tx)
+        .await?;
     sqlx::query(
         "DROP TRIGGER IF EXISTS community_write_fence_private_job_repositories \
          ON public.private_job_repositories",
     )
-    .execute(&mut *conn)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     tracing::info!("dropped the private-job write-fence trigger before migration 0090");
     Ok(())
 }

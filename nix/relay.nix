@@ -67,11 +67,7 @@ let
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
 
-    # Partition manager: keep the pre-2026-11 behaviour (upstream #8464 flipped this to true).
-    # Every event since 2026-07 sits in the populated catch-all events_p_future; advancing a
-    # populated catch-all needs an operator, so with this on the relay logs "Failed to ensure
-    # partitions" (operator_required) on every maintenance run. Writes are unaffected either way.
-    BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = "false";
+    BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
   // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; };
 in
@@ -224,6 +220,24 @@ in
       '';
     };
 
+    partitionManagerAdvance = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Let the relay's partition manager create future monthly `events`/`delivery_log` partitions
+        on its periodic run. Wires BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED. Upstream #8464 made this
+        true by default; it stays false here, the pre-2026-11 behaviour, because production has
+        every event since 2026-07 in the populated catch-all `events_p_future`. Advancing a populated
+        catch-all needs an operator, so with this on the relay logs "Failed to ensure partitions"
+        (operator_required) on every maintenance run. Writes are unaffected either way.
+
+        Cost of false: new rows keep landing in the catch-all, so it grows without partition
+        pruning. A NEW relay with an empty catch-all can set this to true before its first write.
+        On production, turn it on only after an operator has split the catch-all into monthly
+        partitions (a separate maintenance task).
+      '';
+    };
+
     teamRepos = lib.mkOption {
       type = lib.types.bool;
       default = false;
@@ -244,16 +258,16 @@ in
         and carries a NIP-40 `expiration` tag. Wires BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS.
 
         A seller mints one push token on the host BEFORE a sandboxed job starts and pushes with it at
-        the end, minutes later, so the relay's ±60 s freshness window cannot serve that push. The ref
+        the end, minutes later, so the relay's ±120 s freshness window cannot serve that push. The ref
         scope is what makes the longer life safe: the token may write one branch of one repo, and the
-        pre-receive hook enforces that exactly. UNSCOPED tokens keep the ±60 s window whatever this
+        pre-receive hook enforces that exactly. UNSCOPED tokens keep the ±120 s window whatever this
         value says.
 
         Keep it at or above the longest job deadline the marketplace allows. A token that asks for
         more is REJECTED outright, not shortened, so raising the deadline without raising this value
         breaks delivery at push time. The effective value is advertised in the relay's NIP-11
         `limitation` object as `scoped_token_max_lifetime_secs`, which is how a client checks the cap
-        before it mints. 0 switches the relaxation off and puts every token back on ±60 s — the
+        before it mints. 0 switches the relaxation off and puts every token back on ±120 s — the
         exact rule from before this feature, so 0 is the rollback switch. The relay REFUSES to
         start on a value that is not a whole number of seconds; it never falls back to the
         default, because a mistyped narrower limit must not become the wider default.
