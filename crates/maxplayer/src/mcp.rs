@@ -1839,8 +1839,9 @@ mod tests {
             ]
         );
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..17], team::TEAM_TOOLS);
-        for tool in &tools[7..17] {
+        let team_end = 7 + team::TEAM_TOOLS.len();
+        assert_eq!(&names[7..team_end], team::TEAM_TOOLS);
+        for tool in &tools[7..team_end] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();
