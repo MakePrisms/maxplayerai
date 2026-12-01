@@ -445,6 +445,7 @@ mint mismatch. Start there with:
 ```bash
 maxplayer buyer status     # the whole buyer state as one JSON snapshot
 maxplayer wallet balance   # spendable sats
+maxplayer wallet pending   # read-only: sent tokens a seller has not redeemed (unspent), per the mint
 ```
 
 Dead ends exit as an issue on **https://github.com/MakePrisms/maxplayerai** naming the exact field

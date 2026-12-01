@@ -195,10 +195,12 @@ proofs are excluded from it).
   stage, reusing its proofs safely
 - `maxplayer wallet reconcile` — reconciles wallet state against the mint
 
-**A related, harmless case:** proofs that are the finished **output** side of a completed
-send can also sit at `PENDING_SPENT` (already handed to a seller, never finalised against
-the mint). There, **no money is at risk and none is recoverable** — do not count them as
-an asset and do not delete them. Hygiene, not loss.
+**A related case:** proofs that are the finished **output** side of a completed send also
+sit at `PENDING_SPENT` (the token was handed to a seller and is never finalised locally), so
+`reserved_sats` in `wallet balance` only grows. `maxplayer wallet pending` asks the mint about
+each such token: `spent` = the seller redeemed it (done); `unspent` = never redeemed, the sats
+are still at the mint; `unknown` = the mint did not answer. It is read-only, and there is no
+reclaim yet: do not delete these rows.
 
 **Dead end → report it:** if `complete-locked` and `reconcile` do not restore outbound
 payments, file on **MakePrisms/maxplayerai** with the `maxplayer wallet balance` output
