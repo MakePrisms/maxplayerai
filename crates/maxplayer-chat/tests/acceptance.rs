@@ -189,9 +189,23 @@ impl Drop for RelayFixture {
     }
 }
 fn home() -> (tempfile::TempDir, Home) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = scratch_dir();
     let home = Home::open(dir.path().join("home")).unwrap();
     (dir, home)
+}
+/// A temp dir on tmpfs (/dev/shm) where there is one. The watch writes its files with
+/// `sync_all` from its async task, and the health tests bound how long status.json may go
+/// unwritten (700 ms at a 100 ms refresh). On a disk that a busy runner holds an fsync for
+/// seconds, that measured the disk rather than the watch ("status.json went 4.79s without a write"
+/// and "liveness must reconnect: Elapsed" together, main CI 1 Dec).
+fn scratch_dir() -> tempfile::TempDir {
+    let shm = Path::new("/dev/shm");
+    if shm.is_dir()
+        && let Ok(dir) = tempfile::tempdir_in(shm)
+    {
+        return dir;
+    }
+    tempfile::tempdir().unwrap()
 }
 fn approve(a: &Home, b: &Home, name: &str) {
     a.add_peer(&b.keys.public_key().to_hex(), name).unwrap();
@@ -1175,6 +1189,18 @@ async fn wait_healthy_pid(h: &Home, pid: Option<u32>) {
     .await
     .expect("EOSE-verified healthy status");
 }
+/// The watch process's log once `done` holds, or as it stands after 10 s.
+async fn wait_log(h: &Home, done: impl Fn(&str) -> bool) -> String {
+    let path = h.root.join("chat/watch-test.log");
+    let started = std::time::Instant::now();
+    loop {
+        let logs = std::fs::read_to_string(&path).unwrap_or_default();
+        if done(&logs) || started.elapsed() > Duration::from_secs(10) {
+            return logs;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
 struct WatchProcess(std::process::Child);
 impl Drop for WatchProcess {
     fn drop(&mut self) {
@@ -1216,7 +1242,12 @@ async fn health_cli_ready_logs_status_and_process_restart_catchup() {
         serde_json::from_slice::<Value>(&status.stdout).unwrap()["state"],
         "healthy"
     );
-    let logs = std::fs::read_to_string(b.root.join("chat/watch-test.log")).unwrap();
+    // The watch saves the healthy status BEFORE it logs "authenticated" / "subscribed", so the
+    // lines can still be on their way to the log when the status already reads healthy.
+    let logs = wait_log(&b, |logs| {
+        logs.contains("authenticated") && logs.contains("subscribed, caught up 0 messages since")
+    })
+    .await;
     assert!(
         logs.contains("authenticated") && logs.contains("subscribed, caught up 0 messages since"),
         "{logs}"
