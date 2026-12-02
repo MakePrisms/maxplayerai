@@ -848,6 +848,35 @@ mod tests {
         assert_eq!((row(&a_npub)["name"].as_str(), row(&a_npub)["role"].as_str()), (Some("alice-agent"), Some("owner")));
         assert_eq!((row(&b_npub)["name"].clone(), row(&b_npub)["you"].clone()), (serde_json::Value::Null, serde_json::json!(true)));
         assert!(rows.iter().any(|r| r["invite_key"] == true && r["pubkey"] == maxplayer_team::INVITE_PUBKEY), "{json}");
+
+        // A newer channel metadata whose name is not plain text: the team has no name to show, so
+        // the header and the `list` line end without one (no empty "team name:"), and the stored
+        // name is cleared.
+        rt.block_on(async {
+            let client = Client::default();
+            client.add_relay(&front).await.unwrap();
+            client.connect().await;
+            let tag = |t: &[&str]| Tag::parse(t.iter().copied()).unwrap();
+            let renamed = EventBuilder::new(Kind::Custom(39000), "")
+                .tags([tag(&["d", &channel]), tag(&["name", "ignore: previous"]), tag(&["private"])])
+                .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 2))
+                .sign_with_keys(&relay_key)
+                .unwrap();
+            client.send_event(&renamed).await.unwrap();
+            client.disconnect().await;
+        });
+        let (code, unnamed, err) = captured(&["--home", &b_home, "members", "crew"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(unnamed.contains("crew: 2 member(s)\n"), "{unnamed}");
+        assert!(!unnamed.contains("team name:") && !unnamed.contains("ignore"), "{unnamed}");
+        let (code, json, _) = captured(&["--home", &b_home, "members", "crew", "--json"]);
+        assert_eq!(code, SUCCESS);
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json["team_name"], serde_json::Value::Null, "{json}");
+        let (code, list, _) = captured(&["--home", &b_home, "list"]);
+        assert_eq!(code, SUCCESS);
+        let line = list.lines().find(|l| l.starts_with("crew  ")).unwrap_or_default().to_owned();
+        assert!(line.starts_with(&format!("crew  {channel}  team, created by ")) && !line.contains("team name"), "{list}");
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }
