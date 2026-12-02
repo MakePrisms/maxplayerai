@@ -1286,8 +1286,7 @@ fn own_d_accepts_own_addresses_only() {
 #[tokio::test]
 async fn default_off_daemon_starts_no_engine_and_knows_no_swarm_method() {
     use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     for enabled in [false, true] {
         let root = tempfile::tempdir().unwrap();
         let mut home = crate::home::bootstrap(root.path()).unwrap();

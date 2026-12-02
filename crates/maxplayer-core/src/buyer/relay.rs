@@ -655,10 +655,9 @@ mod tests {
         };
         use nostr_sdk::prelude::EventBuilder;
 
-        let relay_fixture = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
+        let relay_fixture = crate::test_relay::start(|| RelayBuilder::default().nip42(RelayBuilderNip42 {
             mode: RelayBuilderNip42Mode::Both,
-        }));
-        relay_fixture.run().await.expect("fixture relay run");
+        })).await;
         let relay_url = relay_fixture.url().await.to_string();
 
         let buyer = Keys::generate();
@@ -859,10 +858,9 @@ mod tests {
         };
         use nostr_sdk::prelude::EventBuilder;
 
-        let relay_fixture = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
+        let relay_fixture = crate::test_relay::start(|| RelayBuilder::default().nip42(RelayBuilderNip42 {
             mode: RelayBuilderNip42Mode::Both,
-        }));
-        relay_fixture.run().await.expect("fixture relay run");
+        })).await;
         let relay_url = relay_fixture.url().await.to_string();
 
         let buyer = Keys::generate();

@@ -25,8 +25,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start(buyer_review: bool) -> Self {
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let root = tempfile::tempdir().expect("tempdir");
         let mut home = bootstrap_home(root.path()).expect("bootstrap home");
@@ -1107,8 +1106,7 @@ async fn reply_to(context: &Arc<BuyerContext>, job_id: &str) -> Result<Value, St
 /// disabled text.
 #[tokio::test]
 async fn sessions_off_refuses_reply_and_turn_two_collect() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.expect("relay run");
+    let relay = crate::test_relay::start_default().await;
     let root = tempfile::tempdir().expect("tempdir");
     let mut home = bootstrap_home(root.path()).expect("bootstrap home");
     home.config.relay_url = relay.url().await.to_string();

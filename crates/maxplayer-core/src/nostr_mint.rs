@@ -2115,8 +2115,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn request_ends_at_once_when_every_shared_relay_is_shut_down() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let local = LocalRelay::new(RelayBuilder::default());
-        local.run().await.expect("relay run");
+        let local = crate::test_relay::start_default().await;
         let identity = Keys::generate();
         // No mint listens for G_NPUB: only the shutdown can end the request before its window.
         let connector = NostrMintConnector::new(

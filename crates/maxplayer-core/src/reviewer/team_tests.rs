@@ -38,8 +38,7 @@ async fn verdicts(client: &Client, who: &Keys, reviewer: &Keys, subject: &Subjec
 }
 
 async fn scenario() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     // Exactly one provider response: a second classifier call would fail.
     let (provider, calls, http) =

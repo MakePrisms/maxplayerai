@@ -13,8 +13,7 @@ fn key(n: u8) -> Keys {
 
 async fn scenario(targeted: bool, delivery: bool, provider_failure: bool) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -310,8 +309,7 @@ async fn encrypted_review_provider_errors_never_fall_back_to_public() {
 /// A refused-but-authentic request must produce a signed error reply, never the
 /// silent drop that left clients with a bare 300-second timeout (#1115).
 async fn refusal_reply_scenario() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let (evidence, _, _, policy) = crate::private_content::evidence::inline_fixture_for(true);
     let subject = Subject {
@@ -421,8 +419,7 @@ async fn refused_private_bundle_gets_a_signed_error_reply_not_a_timeout() {
 
 /// A stale-but-authentic public request also gets a signed terminal error.
 async fn stale_request_reply_scenario() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
@@ -633,8 +630,7 @@ async fn private_git_review_reads_exact_commit_and_refuses_changed_binding() {
 
 #[tokio::test]
 async fn reviewer_public_v2_snapshot_remains_public_and_reads_exact_inline_envelope() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.unwrap();
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let (evidence, buyer) = crate::private_content::public_v2::tests::fixture(false, false);
     let client = Client::new(buyer.clone());

@@ -1360,8 +1360,7 @@ mod tests {
     async fn generated_about_noop_is_wired_into_the_publish_path() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let root = profile_test_root("about-rewrite-726");
@@ -1592,16 +1591,7 @@ mod name_fill_tests {
     /// nostr-relay-builder 0.44.1 probes a free port, releases it, then binds it again, so a
     /// parallel test can take it in between: retry only that AddrInUse, with a fresh relay.
     async fn start_relay() -> LocalRelay {
-        for attempt in 1..=8 {
-            let relay = LocalRelay::new(RelayBuilder::default());
-            match relay.run().await {
-                Ok(()) => return relay,
-                Err(nostr_relay_builder::Error::IO(error))
-                    if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 8 => {}
-                Err(error) => panic!("relay run: {error}"),
-            }
-        }
-        unreachable!("the last attempt returns or panics")
+        crate::test_relay::start_default().await
     }
 
     /// A fresh home on a local relay, with `registration_url` (or an unused loopback port).
