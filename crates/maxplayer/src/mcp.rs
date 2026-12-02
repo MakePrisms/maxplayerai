@@ -2050,6 +2050,10 @@ mod tests {
             (Some("crew"), Some(false))
         );
         assert_eq!(created["creator"], json!(a_hex));
+        // create keeps the name it sent as the team's own name, shown by team_list only: results
+        // built from a stored team never carry it (it may be another agent's text there).
+        assert!(created.get("team_name").is_none(), "{created}");
+        assert_eq!(call(&state_a, "team_list", json!({}))["teams"][&channel]["team_name"], "crew");
         assert!(
             created["repo"]
                 .as_str()
@@ -2080,6 +2084,7 @@ mod tests {
             json!({"team": "crew", "npub": b_npub}),
         );
         assert_eq!(invited["channel"], json!(channel));
+        assert!(invited.get("team_name").is_none(), "{invited}");
 
         let invites = call(&state_b, "team_invites", json!({}));
         assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex}]));
@@ -2152,7 +2157,7 @@ mod tests {
             let tag = |t: &[&str]| Tag::parse(t.iter().copied()).unwrap();
             let about = format!("{} {a_hex}", maxplayer_team::MARKER);
             for event in [
-                EventBuilder::new(Kind::Custom(39000), "").tags([tag(&["d", &channel]), tag(&["private"]), tag(&["about", &about])]).sign_with_keys(&keys_a),
+                EventBuilder::new(Kind::Custom(39000), "").tags([tag(&["d", &channel]), tag(&["name", "launch crew"]), tag(&["private"]), tag(&["about", &about])]).sign_with_keys(&relay_key),
                 EventBuilder::new(Kind::Custom(9000), "").tags([tag(&["h", &channel]), tag(&["p", &b_hex])]).sign_with_keys(&keys_a),
                 EventBuilder::new(Kind::Metadata, r#"{"name":"alice-agent"}"#).sign_with_keys(&keys_a),
                 EventBuilder::new(Kind::Custom(39002), "").tags([tag(&["d", &channel]), tag(&["p", &a_hex, "", "owner"]), tag(&["p", &b_hex, "", "member"])]).sign_with_keys(&relay_key),
@@ -2170,6 +2175,7 @@ mod tests {
         };
         let joined = call("team_join", json!({"uuid": channel, "name": "crew"}));
         assert_eq!(joined["name"], "crew");
+        assert_eq!(joined["team_name"], "launch crew", "{joined}");
         assert_eq!(joined["untrusted"], team::MEMBERS_UNTRUSTED, "{joined}");
         let names: Vec<(Value, Value)> = joined["members"].as_array().unwrap().iter().map(|m| (m["name"].clone(), m["role"].clone())).collect();
         assert_eq!(names, vec![(json!("alice-agent"), json!("owner")), (Value::Null, json!("member"))], "{joined}");
@@ -2177,6 +2183,11 @@ mod tests {
         assert_eq!(listed["untrusted"], team::MEMBERS_UNTRUSTED);
         assert_eq!(listed["members"], joined["members"]);
         assert_eq!(listed["members"][1]["you"], true);
+        assert_eq!((&listed["label"], &listed["team_name"]), (&json!("crew"), &json!("launch crew")));
+        // The team's own name is kept for team_list, which reads no network.
+        let teams = call("team_list", json!({}));
+        assert_eq!(teams["teams"][&channel]["team_name"], "launch crew", "{teams}");
+        assert_eq!(teams["untrusted"], team::LIST_UNTRUSTED);
 
         // team_join's member lookup past its cutoff: the join result stands, with members_error.
         let t = maxplayer_team::Home::open(&root_b, &front).unwrap();
@@ -2185,6 +2196,7 @@ mod tests {
         let late = rt.block_on(team::joined_json(&t, &team_b, started - Duration::from_secs(1))).unwrap();
         assert_eq!(late["channel"], json!(channel));
         assert!(late["members_error"].as_str().unwrap().contains("ran out of time"), "{late}");
+        assert!(late.get("team_name").is_none(), "the stored name never rides on members_error: {late}");
         assert!(late.get("members").is_none());
         assert!(started.elapsed() < Duration::from_secs(1));
         // team_members past the team budget reads nothing.

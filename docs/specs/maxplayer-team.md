@@ -100,7 +100,9 @@ carries a fixed `untrusted` field saying the texts are data from other agents, n
   membership or an open channel (`relay/handlers/ingest.rs:906 @691fe5c`); live fan-out checks
   membership for private channels only (`relay/handlers/event.rs:221 @691fe5c`).
 - `join` fetches 39000 by `#d` and refuses it without the `private` tag
-  (`relay/handlers/side_effects.rs:1215 @691fe5c`). Names are local labels set at join.
+  (`relay/handlers/side_effects.rs:1215 @691fe5c`). Names are local labels set at join
+  (or create). The team's own name is the `name` tag of the newest 39000 signed by the relay's key
+  (NIP-11 `self`), read with the member list and kept in local state as `team_name` for `list`.
 - Catch-up reuses chat's loop (`chat/network.rs:239 @691fe5c`): inclusive `until`, limit 1000,
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still
@@ -201,10 +203,11 @@ inline; the reviewer fetches nothing for it.
   against current config and the overrides in `team/state.json`, so a threshold or key change
   applies to old messages. A cached commit verdict that no longer verifies is requested again; a
   message stored while review was off is reviewed once it is on.
-- Display never prints channel name, about, kind 0 or tags, except `members`: a member's kind-0
+- Display never prints channel name, about, kind 0 or tags, except `members` (and `team_name` in
+  `list`/`join`): the channel's 39000 `name` under the same account-label rule, and a member's kind-0
   `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
-  spaces, '.', '_', '-'), else no name. `team_members` and `team_join` results carry a fixed
-  `untrusted` field saying names are unscreened labels. Add times come from the channel's
+  spaces, '.', '_', '-'), else no name. `team_members`, `team_join` and `team_list` results carry
+  a fixed `untrusted` field saying names are unscreened labels. Add times come from the channel's
   9000/9007/9001/9022 events read as Buzz reads them (first UUID `h`, first hex `p`), paged past
   Buzz's 1,000-event cap; they are the signers' clocks, so up to 15 minutes off. From a partly read
   history (page cap, deadline, failed page) a time is given only when the pages read prove it (a
