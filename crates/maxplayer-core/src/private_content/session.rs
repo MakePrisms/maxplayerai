@@ -630,10 +630,9 @@ mod tests {
             LocalRelay, RelayBuilder, RelayBuilderNip42, RelayBuilderNip42Mode,
         };
         use nostr_sdk::prelude::*;
-        let fixture = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
+        let fixture = crate::test_relay::start(|| RelayBuilder::default().nip42(RelayBuilderNip42 {
             mode: RelayBuilderNip42Mode::Both,
-        }));
-        fixture.run().await.unwrap();
+        })).await;
         let url = fixture.url().await.to_string();
         // LocalRelay challenges lazily, unlike the deployed relay's connect-time AUTH.
         let client = Client::new(keys(2));

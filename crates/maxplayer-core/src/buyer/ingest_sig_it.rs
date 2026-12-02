@@ -114,8 +114,7 @@ async fn wait_seen(seen: &Arc<Mutex<HashSet<String>>>, id_hex: &str, timeout: Du
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_signature_invalid_event_is_dropped_at_client_ingest_before_any_consumer() {
     // A real in-process relay, and a client built EXACTLY as the buyer daemon builds it in prod.
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.expect("relay run");
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
 
     let author = Keys::generate(); // the "seller" whose pubkey a forgery would spoof
@@ -269,8 +268,7 @@ async fn prod_client(url: &str, author: &Keys) -> Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_same_id_redelivery_with_altered_content_never_surfaces_as_an_event_nor_authorizes() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.expect("relay run");
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let author = Keys::generate();
     let client = prod_client(&url, &author).await;
@@ -332,8 +330,7 @@ async fn a_same_id_redelivery_with_altered_content_never_surfaces_as_an_event_no
 // saved). Red on nostr-relay-pool 0.44.1's "save before verify" ordering.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_forgery_arriving_first_does_not_block_the_genuine_event_with_its_id() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.expect("relay run");
+    let relay = crate::test_relay::start_default().await;
     let url = relay.url().await.to_string();
     let author = Keys::generate();
     let client = prod_client(&url, &author).await;

@@ -180,6 +180,10 @@ pub mod sandbox_netns;
 /// (a sibling test's fork would otherwise make the exec fail with ETXTBSY).
 #[cfg(all(test, unix))]
 mod test_exec;
+/// Test-only: a `LocalRelay` that is listening, retried on the dependency's check-then-bind
+/// port race (#363).
+#[cfg(test)]
+mod test_relay;
 pub mod seller;
 /// The hook runner: a seller's own agent behind a blocking command (docs/specs/hook-agents.md §5).
 /// Seller-node only (`wallet`, which carries `libc` for the non-blocking pipes and `waitid`).

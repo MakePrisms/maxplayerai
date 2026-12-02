@@ -891,8 +891,7 @@ mod tests {
     }
 
     async fn local_relay() -> (LocalRelay, u16) {
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let port = url(&relay.url().await.to_string()).port().unwrap();
         (relay, port)
     }

@@ -1945,8 +1945,7 @@ mod tests {
         let mut home = home::bootstrap(&root).expect("home");
 
         // In-process NIP-01 relay; point the buyer home at it.
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         home.config.relay_url = relay_url.clone();
         // Isolate the existing payment-signature refusal from reviewer availability.

@@ -2083,7 +2083,7 @@ mod integration_tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let local = tokio::task::LocalSet::new();
         local.run_until(async {
-            let relay=LocalRelay::new(RelayBuilder::default());relay.run().await.unwrap();let url=relay.url().await.to_string();
+            let relay=crate::test_relay::start_default().await;let url=relay.url().await.to_string();
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let addr=listener.local_addr().unwrap();
             let http=tokio::spawn(async move {
                 let (mut socket,_)=listener.accept().await.unwrap();let mut bytes=Vec::new();
@@ -2124,8 +2124,7 @@ mod snapshot_tests {
     use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
     #[tokio::test]
     async fn review_inline_snapshot_binds_exact_event_and_rejects_foreign_requester() {
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
         let buyer = Keys::generate();
         let seller = Keys::generate();
