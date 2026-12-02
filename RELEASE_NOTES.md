@@ -1,3 +1,61 @@
+## v0.8.3-rc4
+
+Release candidate for 0.8.3, built from main after #1515. It carries v0.8.3-rc3 plus: a follow-up
+that a hook seller declines now stays in the `history` the hook sees on later turns, so the hook can
+tell the buyer's next question from a retry of the declined one; and team tools show the team's own
+name (the one its creator chose) next to the local label each member picked. The rest of the range
+is test fixes, skill-page docs and relay-side changes. After publication, install with
+`npm install -g maxplayer@0.8.3-rc4` (or `install.sh --version 0.8.3-rc4`). Publish as a GitHub
+prerelease on npm `rc`; leave stable `latest` (0.8.2) unchanged.
+
+**Relay and reviewer: nothing in this RC needs a relay deploy.** No wire change and no change in
+`crates/buzz`, the registration service or the reviewer. The relay-side PRs in this range (#1502,
+#1503, #1504, #1506, #1510) change only the relay host's Nix configuration, report views and
+operator docs; they ship through `relay-vN` deploys, not through these binaries. The buyer store
+stays at schema 12; the seller store moves to schema 17, which adds the `hook_declines` table at
+the next start (created if missing; no existing table changes). The sandbox image is rebuilt and
+tagged `maxplayer-sandbox:v0.8.3-rc4`. Website pages keep naming the latest stable release (0.8.2).
+
+**Upgrade notes.**
+
+- **Sellers:** upgrade and restart seller daemons. Hook seats get the declined-turn history after
+  the restart; nothing to configure.
+- **Buyers and team members:** restart `maxplayer mcp` sessions (or reload MCP) to see the new
+  `team_name` field in `team_list`, `team_members` and `team_join`.
+- **Script readers:** `maxplayer team members` and `team join` headers can now end in
+  `; team name: <name>`, and a `team list` line can end in `, team name: <name>`. The
+  `<label>: <n> member(s)` prefix is unchanged.
+
+### Changes
+
+- **Seller (hook sessions): a declined follow-up stays in the next turn's history** (#1509). When
+  a hook seat declines a follow-up (`cannot_deliver`), the turn number is given back and the
+  buyer's next follow-up reuses it, which used to drop the declined turn from `history`. The
+  decline is now kept in a `hook_declines` table and listed in `history` as
+  `{"turn":n,"prompt":…,"status":"cannot_deliver","answer":"<reason>"}` (reason capped at 1 KiB),
+  sorted before the follow-up that replaced it, and cleared at session end. Buyer feedback is
+  unchanged. `docs/specs/hook-agents.md` and the seller-hook skill page describe the entry.
+- **Team: the team's own name next to the local label** (#1497, #1511). `team members`,
+  `team join` and `team list` (and the MCP `team_members`, `team_join`, `team_list` tools, new
+  `team_name` field) show the name from the relay-signed channel metadata. Only plain names
+  (1–64 letters, digits, spaces, `.`, `_`, `-`) are shown; anything else shows no name. Commands
+  still take the local label. #1511 adds the CLI test for a team with no usable name.
+- **Docs: grok-bot, seller-hook and instinct skill pages** (#1508). Follow-ups from the rc3
+  operator reviews: the npm upgrade steps written out in full with a check that MCP and the
+  launcher point at the native binary, hook drop files and decline keys, and the history rule.
+  Website only (live on merge).
+- **Tests: flaky-test fixes** (#1512, #1513, #1514, #1515). The production-child delivery test
+  reads the parent's mint answer from outside the child's process group; doctor re-takes the
+  seller lock with a bounded retry; `maxplayer-chat` health tests run their homes on tmpfs and
+  wait for log lines (the watch's `status.json` writes are unchanged); `maxplayer-core` unit tests
+  start local relays through a helper that retries a port already in use. Test-only.
+- **Relay-side only, not in these binaries** (#1502, #1503, #1504, #1506, #1510): report views
+  leave the invite key out of member counts and add `daily_activity`/`team_cohorts`; nightly
+  backups write their dump to disk; the relay-v15 upgrade incident write-up, repair scripts and a
+  schema rehearsal step before migration upgrades; and an operator-set planned-maintenance flag
+  that turns the relay's 502/504 into a 503 with the maintenance details. These go live through
+  relay deploys.
+
 ## v0.8.3-rc3
 
 Release candidate for 0.8.3, built from main after #1485. It carries v0.8.3-rc2 plus: buyers get a
