@@ -7718,6 +7718,29 @@ mod tests {
         assert_eq!(exe_of(std::process::id()), Exe::This);
     }
 
+    /// Take the seller lock again right after dropping it. Dropping closes our descriptor, but the
+    /// flock is released only when no copy of that descriptor is left open, and a sibling test thread
+    /// that forks while we hold it gives its half-started child a copy until the child execs. Under
+    /// load that outlasts `HomeLock::acquire`'s own ~10 ms retry, and the test failed with
+    /// `Held { path: …/seller.lock, holder: None }` (main, run 46672645450). Nothing else in this
+    /// test holds the lock, so a refusal that persists for 5 s is still a failure.
+    #[cfg(feature = "wallet")]
+    fn reacquire_seller_lock(
+        path: &std::path::Path,
+    ) -> maxplayer_core::seller_node::lock::HomeLock {
+        use maxplayer_core::seller_node::lock::{HomeLock, LockError};
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match HomeLock::acquire(path) {
+                Ok(lock) => return lock,
+                Err(LockError::Held { .. }) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(error) => panic!("taking the seller lock again: {error:?}"),
+            }
+        }
+    }
+
     /// The real entry: a seller lock held by a seller that recorded no pid (older than #1299, or
     /// still booting), one held and recorded, and a buyer socket that holds the buyer lock and answers
     /// `status` with an older version, are all found and reported.
@@ -7744,7 +7767,7 @@ mod tests {
         assert!(found.render().contains(&format!("seller daemon pid {me} {this_file}")), "the kernel lock table names it: {}", found.render());
         drop(unrecorded);
 
-        let seller = maxplayer_core::seller_node::lock::HomeLock::acquire(&seller_lock).unwrap();
+        let seller = reacquire_seller_lock(&seller_lock);
         seller.record_pid().unwrap();
         let found = checks::check_running_daemons(root);
         assert_eq!(found.status, Status::Pass, "{}", found.render());
