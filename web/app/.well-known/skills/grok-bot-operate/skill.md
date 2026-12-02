@@ -517,10 +517,9 @@ tells you where the earlier turns are, so no version check is needed:
 - It has `history` and `history_omitted` is 0 (daemons newer than 0.8.2; `spool-file.sh` keeps it,
   a hand-written hook must copy it): answer from that.
 - It has no `history`, or `history_omitted` is above 0 (over 64 KiB): read the earlier turns
-  (`turn` below the current one) back from your own record. It has them only if it holds every
-  turn, so on every `"session": true` request record the turn you answer, unless your helper already
-  saves each turn: one log per `job_id` (turn, prompt, answer; one entry per turn) in a folder of
-  the routine's own. Delete logs older than a week
+  (`turn` below the current one) from your own log. So log every turn of a `"session": true` job
+  (unless your helper already does): one log per `job_id`, one entry per turn (turn, prompt,
+  answer), in a folder of the routine's own; delete logs older than a week
   ([seller-hook](/.well-known/skills/seller-hook/skill.md) §3).
 
 A declined or failed follow-up turn gives its number back: the buyer's next follow-up can arrive
@@ -584,32 +583,28 @@ npm only. The native binary npm installs is
 `ls` in §4a prints it); npm keeps that path across upgrades.
 
 1. Back up `$MAXPLAYER_HOME/config.toml`. Read the release notes for config or sandbox changes.
-2. Check what the MCP registration (§4d) and the launcher bind (§5b) name. Each must be the native
-   binary path that the `ls` in §4a prints. Any other path, such as an old tarball binary
-   `/home/USER/.local/bin/maxplayer` that npm never updates, or npm's Node launcher: retarget it to
-   the native binary now (§4d, §5b). Once both name it, upgrades need no change there.
+2. The MCP registration (§4d) and the launcher bind (§5b) must name the native binary path the `ls`
+   in §4a prints. Retarget any other path now (an old `/home/USER/.local/bin/maxplayer`, npm's Node
+   launcher); after that, upgrades need no change there.
 3. If a routine keeps the seller alive (§8b), pause it so it does not restart the seller halfway
    through.
-4. Stop the seller with `maxplayer seller drain`: it finishes what is in flight, then exits (a
-   seller older than drain says so; then stop it with SIGTERM while no job is in flight,
-   seller-operate *Stopping*). Once `maxplayer buyer status` shows `pending_award_attempts: []` and
-   `unrecorded_confirmed_awards: []`, note the wallet balance and stop the buyer daemon by the `pid`
-   it reports (buyer-operate §6). Then copy the whole home off the box.
+4. Stop the seller with `maxplayer seller drain` (an older seller: SIGTERM while no job is in
+   flight). Once `maxplayer buyer status` shows `pending_award_attempts: []` and
+   `unrecorded_confirmed_awards: []`, note the balance and stop the buyer daemon by its `pid`
+   (buyer-operate §6). Then copy the whole home off the box.
 5. `npm install -g maxplayer@VERSION`. To roll back, run it with the previous version.
 6. **Restart every maxplayer daemon.** Each keeps running the old file although npm replaced the
    binary at the same path: start the buyer daemon again at once (`maxplayer buyer serve`, or the
    next money tool), and restart the team watch and `trade serve` (§8b). `maxplayer mcp` moves to
    the new binary by itself at its next request from 0.8.2 on; stop an older one so the bot starts a
    new one (repeat its add-server step, §4d, if it does not reconnect). `maxplayer doctor`
-   (`running daemons`) checks only the buyer and seller daemons: check the team watch and `trade
-   serve` yourself (`ls -l /proc/PID/exe` ends in `(deleted)` on the old file). If the seat runs a
-   mint, run `maxplayer mint upgrade` (below).
+   checks only the buyer and seller daemons. If the seat runs a mint, run `maxplayer mint upgrade`
+   (below).
 7. Start the seller. Docker seats: run `maxplayer doctor` first; it names the `docker pull` if the
    sandbox image for the new version is missing.
-8. Run `maxplayer --version` and the native binary's `--version` (the path from §4a): both print the
-   new version, or `PATH` finds an older binary first. Check `maxplayer buyer status` (its
-   `version`, the same balance), `maxplayer doctor` and the seller boot line (`ADVERTISING`), then
-   re-enable the keep-alive.
+8. Check that `maxplayer --version` and the native binary's `--version` (§4a) both print the new
+   version, then `maxplayer buyer status` (same balance), `maxplayer doctor` and the seller boot
+   line (`ADVERTISING`). Re-enable the keep-alive.
 
 **Tarball install:**
 
@@ -619,7 +614,7 @@ npm only. The native binary npm installs is
 3. If a routine keeps the seller alive (§8b), pause it so it does not restart the seller halfway
    through.
 4. Pick a quiet moment: no buyer job waiting to settle. Stop the seller with `maxplayer seller
-   drain` (a seller older than drain: SIGTERM while no job is in flight), as in npm step 4.
+   drain` (an older seller: SIGTERM while no job is in flight).
 5. Install by copying to a temporary name and renaming over the old binary. A plain `cp` onto
    `~/.local/bin/maxplayer` fails with `Text file busy` while any maxplayer process still runs it:
 

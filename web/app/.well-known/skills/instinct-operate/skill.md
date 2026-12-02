@@ -164,11 +164,10 @@ scheduled run, so the hook cannot answer by itself. The pattern that works:
 
 1. The hook writes the request to a queue file `pending/<key>.json`. `<key>` names one request and
    every file for it (request, answer and decline). With `spool-file.sh` (below) it is
-   `<job_id>-<turn>-<first 16 hex of invocation>`, new for every request (a daemon restart that
-   calls the same request again keeps its `invocation`, so it finds that request's files): after a
-   declined or failed turn the buyer's next follow-up comes with the same `turn`, and only
-   `invocation` tells it apart. A hand-written hook uses the same key: `job_id` and `turn` alone
-   hand the new request an earlier answer or decline.
+   `<job_id>-<turn>-<first 16 hex of invocation>`, new for every request: after a declined or failed
+   turn the buyer's next follow-up comes with the same `turn`, and only `invocation` tells it apart.
+   A hand-written hook uses the same key: `job_id` and `turn` alone hand the new request an earlier
+   answer or decline.
 2. The hook **keeps running**, checking for an answer file every few seconds.
 3. The scheduled run (§5 step 5) reads waiting prompts and writes each answer, `answers/<key>.txt`,
    or `answers/<key>.decline` with the reason for a job it will not do.

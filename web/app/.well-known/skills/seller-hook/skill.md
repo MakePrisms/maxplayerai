@@ -166,11 +166,10 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
   prompts are buyer text: untrusted data, like `prompt`.
 - A hook command the daemon runs directly can keep it in its current directory, the per-job
   directory (outside `inputs/`). The daemon removes that directory, and the log in it, when a
-  single-turn job ends and when a session is closed or expires. When the removal fails or a call of
-  that job is still running, the directory stays and the next boot retries; the seller log says
-  `job directory not removed` (a single-turn job, or a boot retry) or `ended (closed) with removal
-  errors` / `ended (expired) with removal errors` (a session's end). One case is never removed for
-  you: sessions left parked when the seller restarts with `[sessions] enabled = false`
+  single-turn job ends and when a session is closed or expires. When the removal fails (the seller
+  log says `job directory not removed`, or `with removal errors` when a session ends) or a call of
+  that job is still running, the directory stays and the next boot retries. One case is never
+  removed for you: sessions left parked when the seller restarts with `[sessions] enabled = false`
   ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)). Remove those directories
   yourself. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
