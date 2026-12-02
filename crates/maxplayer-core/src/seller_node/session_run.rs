@@ -2223,10 +2223,9 @@ impl SellerNodeRunner {
             );
             return Err(HookTurnEnd::Deferred);
         }
-        // §5.1 `history`: the earlier delivered turns and the follow-ups the hook declined (never
-        // this one's own), so an agent with no memory of its own (a webhook or scheduled routine)
-        // can answer a follow-up that refers back. Read before the attempt is journaled, so an
-        // unreadable history leaves no attempt row behind.
+        // §5.1 `history`: the earlier delivered (or declined) turns, so an agent with no memory of
+        // its own (a webhook or scheduled routine) can answer a follow-up that refers back. Read
+        // before the attempt is journaled, so an unreadable history leaves no attempt row behind.
         let history = hook_turn_history(store, job_id, n, fid, &offer.task).map_err(|error| {
             HookTurnEnd::refused(
                 ReasonCode::ExecutionFailed,
@@ -2511,9 +2510,9 @@ enum TurnDelivery {
     },
 }
 
-/// The `history` of hook turn `n` (§5.1): every delivered turn before it and every kept decline up
-/// to and including `n` except follow-up `fid`'s own, oldest first, turn 1's prompt being the
-/// offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
+/// The `history` of hook turn `n` (follow-up `fid`, §5.1): every delivered turn before it and every
+/// other declined follow-up, oldest first, turn 1's prompt being the offer's task, trimmed to
+/// [`crate::hook::HISTORY_MAX_BYTES`].
 pub(super) fn hook_turn_history(
     store: &crate::seller_node::store::SellerStore,
     job_id: &str,

@@ -311,30 +311,18 @@ limited to offers that are explicitly answer-shaped. The default above keeps the
   failed turns are left out, except a follow-up the hook itself declined (`cannot_deliver`). A
   declined follow-up gives its turn number back, so the buyer's next follow-up, often a different
   question, arrives under the same `turn` and evicts the declined `session_turns` row. The decline
-  is kept in `hook_declines` (seller store v17: follow-up id, turn, its text capped at 4 KiB, the
-  hook's reason capped at 1 KiB) and listed as
-  `{"turn":n,"prompt":"<its text>","status":"cannot_deliver","answer":"<reason>"}`, up to and
-  including the current turn number, so `history` can hold several entries with the same `turn`:
-  declines of one number in the order they were recorded, then the delivered follow-up that
-  replaced them. A follow-up never sees its own decline (a re-drive after a restart), and one that
-  is answered after all drops it. At most the newest 3 declines per turn number are kept. Every
-  `cannot_deliver` counts, including one an adapter emits on the agent's behalf (`spool-file.sh`
-  when no answer came before its deadline, `claude-per-turn.sh` for an empty or over-long reply):
-  wire v1 cannot tell them from an agent's own refusal. Daemon-side refusals (deadline kill, answer
-  over the limit) are not listed. Without it an agent asked "how did you handle turn 2?" never saw
-  turn 2, and a hook keyed by turn number could not tell the new question from a retry of the
-  declined one. The serialized `history` array is at most 64 KiB, a hard bound (the
+  is kept in `hook_declines` (the latest per turn number: its text and the hook's reason, capped at
+  1 KiB) and listed as `{"turn":n,"prompt":"<its text>","status":"cannot_deliver","answer":"<reason>"}`,
+  up to and including the current turn number, before the delivered follow-up that replaced it. A
+  `cannot_deliver` the adapter sent for the agent (`spool-file.sh` past its deadline) counts too.
+  The serialized `history` array is at most 64 KiB, a hard bound (the
   size of a container's context-reset history, session-jobs §6.3): the oldest turns after turn 1 go
   first, then the newest earlier turn, then turn 1 itself (a turn 1 that alone is over the bound goes
   first, and the later turns then go oldest first), each counted in `history_omitted`. Buyer
   prompts have no size cap of their own (a public one is bounded only by the relay's frame), so the
   hard bound keeps the event within what adapters read (the shipped bash adapters read 2 MB).
-  Besides the declines above, nothing new is stored: the follow-up texts already live in
-  `session_turns` (kept as before) and the staged outcomes until the session ends (§8.3). The
-  declines (the decrypted text of a private follow-up included) stay in `seller.sqlite` until the
-  session ends, which clears them with the staged outcomes; a session parked when the seller
-  restarts with `[sessions] enabled = false` is not expired, so its rows stay until sessions are
-  enabled again. This lets an agent with no memory of its own (a
+  The follow-up texts are already in `session_turns`; the staged outcomes and the declines (a
+  private follow-up's text included) stay in the seller store until the session ends (§8.3). This lets an agent with no memory of its own (a
   webhook or scheduled routine behind `spool-file.sh`, which writes the whole event to its request
   file) answer a follow-up that refers back. **Privacy:** every later turn now repeats the earlier
   buyer prompts and answers to the hook, so whatever the adapter keeps of an event keeps the
@@ -558,8 +546,7 @@ So the validated outcome (status, answer bytes, wall time) is written to a new t
 `hook_outcomes(invocation PRIMARY KEY, job_id, turn, status, answer, wall_time_ms,
 created_at_unix)` in the seller store as soon as the runner returns it, before step 8. A resumed
 job or re-driven turn whose invocation has a row delivers that row and never runs the hook again.
-The row is deleted when the job or session ends, together with the session's `hook_declines` rows
-(§5.1). Once the result is journaled, today's outbox
+The row is deleted when the job or session ends. Once the result is journaled, today's outbox
 dedup (`deliver_and_enqueue`, `core/seller_node/store.rs:1972 @4caf510`) already prevents a second
 publication.
 
@@ -599,7 +586,7 @@ session lookup. For a `hook` record it skips the holder gate and calls `run_hook
 ### 8.3 End, expiry, restart
 
 - `end_session` (`core/seller_node/session_gc.rs:871 @4caf510`) skips every docker call for a
-  `hook` record, removes the per-job directory, the staged outcomes and the kept declines, and the caller sends
+  `hook` record, removes the per-job directory and the staged outcomes, and the caller sends
   `close` (§5.3) off the loop. Buyer close, lifetime expiry and eviction all go through it.
 - Lifetime expiry today runs only on the container sweep tick, which is enabled only with a
   sandbox network (`run.rs:6378`, `:6535 @4caf510`), so on a hook-only seat sessions would never
