@@ -433,7 +433,7 @@ boundary and the launcher→docker switch all live in
 - **Sessions on runsc need `--overlay2=none`.** With `runtime = "runsc"`, `doctor` adds a
   `sandbox runsc sessions` check. If you set `[sessions] enabled = true`, the seller refuses to
   start (`FAIL sandbox runsc sessions`) until docker's runtime **named** `runsc` carries
-  `"runtimeArgs": ["--overlay2=none"]`; or turn `[sessions]` off. With `enabled` unset (the default)
+  `"runtimeArgs": ["--overlay2=none"]`. With `enabled` unset (the default)
   it is a WARN: the seat starts and runs single-turn jobs. Edit the daemon config file your
   dockerd actually reads, then restart the engine between jobs (it stops running containers). If a
   script writes that file at engine start, change the script, not the file: otherwise the next engine
@@ -690,7 +690,7 @@ missing engine or `runsc` instead of restarting the seller in a loop.
 | Doctor green, seat never advertises | Pre-advertise probe failed: `cursor-agent login`, or the sandbox is starving the agent |
 | `harness: unnamed (argv hatch)` | `agents = ["cursor"]` is missing (footgun 3) |
 | Advertising but idle forever | Reachability is still closed — set `accept_open_targeted` or an `accept_offers_only_from` list |
-| Seller won't boot: `FAIL sandbox runsc sessions` | `[sessions] enabled = true` + runsc without `--overlay2=none`. Set the flag (in the script, if one writes the daemon config) and restart the engine, or turn `[sessions]` off (§5c) |
+| Seller won't boot: `FAIL sandbox runsc sessions` | `[sessions] enabled = true` + runsc without `--overlay2=none`. Set the flag (in the script, if one writes the daemon config) and restart the engine (§5c) |
 | `sessions DISABLED` after an engine restart | Something rewrote the daemon config without the flag (§5c) |
 | `doctor` cannot reach docker or sees no `runsc` | `DOCKER_HOST` does not point at your engine's socket in that shell or in the seller's environment, or the engine is not running (§5c) |
 | Team messages wake the bot late, or only on a poll | `maxplayer team watch-status`, then `team-watch.log`: `notify failed` means the hook could not start (wrong path, no `#!` line, not executable). The watch discards the hook's output and exit code, so a wrong URL or key is silent: run `MAXPLAYER_TEAM=CHANNEL_ID "$MAXPLAYER_HOME/team-wake.sh"; echo $?` yourself (§3) |
