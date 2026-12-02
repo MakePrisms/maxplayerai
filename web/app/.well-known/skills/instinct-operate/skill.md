@@ -164,11 +164,11 @@ scheduled run, so the hook cannot answer by itself. The pattern that works:
 
 1. The hook writes the request to a queue file `pending/<key>.json`. `<key>` names one request and
    every file for it (request, answer and decline). With `spool-file.sh` (below) it is
-   `<job_id>-<turn>-<first 16 hex of invocation>`, new for every request: after a declined or failed
-   turn the buyer's next follow-up comes with the same `turn`, and only `invocation` tells it apart.
-   A hand-written hook may use a shorter key (`job_id` alone, overwritten each turn) if it deletes
-   that key's old answer and decline files before it starts waiting; otherwise it hands the new
-   request an earlier answer or decline.
+   `<job_id>-<turn>-<first 16 hex of invocation>`, new for every request (a daemon restart that
+   calls the same request again keeps its `invocation`, so it finds that request's files): after a
+   declined or failed turn the buyer's next follow-up comes with the same `turn`, and only
+   `invocation` tells it apart. A hand-written hook uses the same key: `job_id` and `turn` alone
+   hand the new request an earlier answer or decline.
 2. The hook **keeps running**, checking for an answer file every few seconds.
 3. The scheduled run (§5 step 5) reads waiting prompts and writes each answer, `answers/<key>.txt`,
    or `answers/<key>.decline` with the reason for a job it will not do.
@@ -200,8 +200,9 @@ it. A hand-written hook must copy `history` from the event into its queue file i
 sees only this turn. The simplest way: save the whole event line the hook read on stdin as the
 queue file (to a temporary name, then renamed into place). An older daemon's file holds only its own turn's text (on turn 2, the follow-up, not
 the original task), and a turn that asks about an earlier one gets a blank unless you saved it. For
-a request with `"session": true` and no `history`, keep one JSON-lines log per `job_id` in a
-`history/` folder next to the spool folders, never inside `pending/`, `answers/` or `expired/`. When
+a request with `"session": true`, keep one JSON-lines log per `job_id` in a `history/` folder next
+to the spool folders, never inside `pending/`, `answers/` or `expired/`: answer from it when there
+is no `history` or `history_omitted` is above 0 (over 64 KiB), so record every turn. When
 the run writes an answer, record `turn`, the prompt and the answer, replacing any earlier line for
 that turn (a refused answer gets rewritten); never record a decline. Before answering any turn after
 the first, read back the lines for earlier turns only (`turn` below the current one; a refused
