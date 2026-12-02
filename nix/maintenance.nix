@@ -114,7 +114,9 @@ in
         Type = "oneshot";
         ExecStart = "${lib.getExe cli} expire";
         ProtectSystem = "strict";
-        ReadWritePaths = [ cfg.stateDir ];
+        # "-": a missing state dir must not fail the unit (and with it nginx's start ordering).
+        ReadWritePaths = [ "-${cfg.stateDir}" ];
+        TimeoutStartSec = "15s";
         ProtectHome = true;
         PrivateTmp = true;
         PrivateNetwork = true;
@@ -146,7 +148,14 @@ in
       locations."= /.maxplayer-maintenance-504".extraConfig = maintenanceErrorPage "504";
       locations."@maxplayer_502".extraConfig = fallback "502";
       locations."@maxplayer_504".extraConfig = fallback "504";
-      locations."@maxplayer_404".extraConfig = fallback "404";
+      # /maintenance.json "no flag": same headers as its 200, so a browser client sees a readable 404
+      # (CORS) rather than a network error, and nobody caches it.
+      locations."@maxplayer_404".extraConfig = ''
+        add_header Cache-Control "no-store" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        add_header Access-Control-Allow-Origin "*" always;
+      ''
+      + fallback "404";
       locations."= /maintenance.json".extraConfig = ''
         root ${cfg.stateDir};
         default_type application/json;

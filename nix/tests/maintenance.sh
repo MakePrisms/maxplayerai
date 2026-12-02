@@ -154,6 +154,9 @@ check "websocket upgrade -> 502" "502||text/html" "$(probe / "${ws[@]}")"
 check "12 MiB git push -> 502, not 413" "502||text/html" "$(probe /git/o/r/git-receive-pack -X POST --data-binary @"$work/big")"
 check "12 MiB PUT /upload -> 502, not 413" "502||text/html" "$(probe /upload -X PUT --data-binary @"$work/big")"
 check "/maintenance.json -> 404" "404" "$(probe /maintenance.json | cut -d'|' -f1)"
+check "404 Access-Control-Allow-Origin" "*" "$(header Access-Control-Allow-Origin)"
+check "404 Cache-Control" "no-store" "$(header Cache-Control)"
+check "404 X-Content-Type-Options" "nosniff" "$(header X-Content-Type-Options)"
 check "the internal error pages are not public (502)" "404" "$(probe /.maxplayer-maintenance-502 | cut -d'|' -f1)"
 check "the internal error pages are not public (504)" "404" "$(probe /.maxplayer-maintenance-504 | cut -d'|' -f1)"
 check "maxplayer-maintenance status -> off" "off" "$(maxplayer-maintenance status)"
@@ -203,6 +206,7 @@ check "/maintenance.json -> 200 JSON" "200||application/json" "$(probe /maintena
 check "/maintenance.json is the flag" "relay upgrade" "$(jq -r .reason "$work/body")"
 check "/maintenance.json Access-Control-Allow-Origin" "*" "$(header Access-Control-Allow-Origin)"
 check "/maintenance.json Cache-Control" "no-store" "$(header Cache-Control)"
+check "/maintenance.json X-Content-Type-Options" "nosniff" "$(header X-Content-Type-Options)"
 odd='quote " backslash \ <b>tag</b> é'
 maxplayer-maintenance on 5 "$odd" >/dev/null
 check "on again replaces the flag; JSON-special reason round-trips" "$odd" "$(jq -r .reason "$flag")"
@@ -229,6 +233,8 @@ maxplayer-maintenance on 20 hidden >/dev/null
 chmod 0000 "$flag"
 check "GET / -> plain 502, not 403" "502||text/html" "$(probe /)"
 check "/maintenance.json -> 404, not 403" "404" "$(probe /maintenance.json | cut -d'|' -f1)"
+check "unreadable-flag 404 Access-Control-Allow-Origin" "*" "$(header Access-Control-Allow-Origin)"
+check "unreadable-flag 404 Cache-Control" "no-store" "$(header Cache-Control)"
 chmod 0600 "$flag" # readable by its owner only, as after a manual root edit
 maxplayer-maintenance expire >/dev/null
 check "expire removes a flag nginx cannot read" "off" "$(maxplayer-maintenance status)"
