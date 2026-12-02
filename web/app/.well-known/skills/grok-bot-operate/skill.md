@@ -613,8 +613,8 @@ npm only. The native binary npm installs is
    and `$MAXPLAYER_HOME/config.toml`. Read the release notes for config or sandbox changes.
 3. If a routine keeps the seller alive (§8b), pause it so it does not restart the seller halfway
    through.
-4. Pick a quiet moment: no buyer job waiting to settle. Stop the seller with `maxplayer seller
-   drain` (an older seller: SIGTERM while no job is in flight).
+4. Pick a quiet moment: no buyer job waiting to settle. Stop the seller with
+   `maxplayer seller drain` (an older seller: SIGTERM while no job is in flight).
 5. Install by copying to a temporary name and renaming over the old binary. A plain `cp` onto
    `~/.local/bin/maxplayer` fails with `Text file busy` while any maxplayer process still runs it:
 
