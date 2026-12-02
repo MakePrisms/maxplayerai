@@ -23972,6 +23972,128 @@ esac"#
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// rc3 swarm: answer, decline, answer. A hook declines turn 2; the buyer's next follow-up reuses
+    /// number 2 with a different question. That follow-up's `history` shows the declined one (what was
+    /// asked, `cannot_deliver`, the hook's reason) after turn 1, and turn 3's shows it before the
+    /// delivered turn 2. Before, the decline vanished from history and a hook keyed by turn number
+    /// could not tell the new question from a retry of the declined one.
+    /// Red-on-revert: drop `record_hook_decline` from `call_hook_turn`'s `CannotDeliver` arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_declined_hook_turn_stays_in_the_next_turns_history() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = LocalRelay::new(RelayBuilder::default());
+        relay.run().await.expect("relay run");
+        let relay_url = relay.url().await.to_string();
+        let (runner, root) = boot_hook_session_seller_tweaked(
+            "hook-session-decline-history",
+            &relay_url,
+            "done",
+            0,
+            true,
+            false,
+            |home| {
+                let events = home.root.join("events");
+                let declined = home.root.join("declined-once");
+                let script = format!(
+                    r#"line=$(cat); printf '%s\n' "$line" >> '{events}'
+case "$line" in
+  *'"event":"close"'*|*'"event":"ping"'*) exit 0;;
+  *'"history":'*) ;;
+  *) printf '%s' '{{"status":"done","answer":"first"}}'; exit 0;;
+esac
+if [ -e '{declined}' ]; then printf '%s' '{{"status":"done","answer":"later"}}'
+else : > '{declined}'; printf '%s' '{{"status":"cannot_deliver","reason":"NO-TEST: not today"}}'
+fi"#,
+                    events = events.display(),
+                    declined = declined.display()
+                );
+                let mut preset =
+                    crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]);
+                preset.model = Some("my-model".into());
+                home.config.agents.insert("my-hook".to_owned(), preset);
+            },
+        )
+        .await;
+        let runner = Arc::new(runner);
+        let buyer_hex = Keys::generate().public_key().to_hex();
+        let job_id = "8".repeat(64);
+        seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
+        runner.execute_job(&job_id, None, false).await;
+        let store = runner.node.store();
+        let run = |fid: String| {
+            let runner = Arc::clone(&runner);
+            async move {
+                tokio::task::LocalSet::new()
+                    .run_until(runner.run_turn(&fid))
+                    .await
+            }
+        };
+
+        let asked = "a".repeat(64);
+        record_hook_followup(&runner, &asked, &job_id, 2, "please decline");
+        run(asked.clone()).await;
+        assert_eq!(
+            store.turn(&asked).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused),
+            "the hook declined turn 2"
+        );
+
+        let first = serde_json::json!({"turn": 1, "prompt": "answer me", "status": "done", "answer": "first"});
+        let declined = serde_json::json!({
+            "turn": 2, "prompt": "please decline", "status": "cannot_deliver", "answer": "NO-TEST: not today"
+        });
+        let next = "b".repeat(64);
+        record_hook_followup(&runner, &next, &job_id, 2, "the code word?");
+        run(next.clone()).await;
+        assert_eq!(
+            store.turn(&next).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Delivered),
+            "the next follow-up, under the same number, was answered"
+        );
+        let events = hook_events(&root);
+        assert_eq!(
+            events.len(),
+            3,
+            "turn 1, the decline, the next follow-up: {events:?}"
+        );
+        assert_eq!(
+            (events[2]["turn"].as_u64(), events[2]["prompt"].as_str()),
+            (Some(2), Some("the code word?"))
+        );
+        assert_eq!(
+            events[2]["history"],
+            serde_json::json!([first.clone(), declined.clone()]),
+            "the reused turn number's history shows the declined follow-up"
+        );
+
+        // One unpaid turn at most (session-jobs §8.3): the buyer pays turn 2 before turn 3 runs.
+        store
+            .set_turn_state(
+                &next,
+                crate::session::TurnState::Paid,
+                None,
+                None,
+                now_secs_for_test(),
+            )
+            .expect("pay turn 2");
+        let third = "c".repeat(64);
+        record_hook_followup(&runner, &third, &job_id, 3, "and one more");
+        run(third.clone()).await;
+        let events = hook_events(&root);
+        assert_eq!(
+            events[3]["history"],
+            serde_json::json!([
+                first,
+                declined,
+                {"turn": 2, "prompt": "the code word?", "status": "done", "answer": "later"}
+            ]),
+            "later turns see the decline before the turn that replaced it"
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #1473 review (advisor-2 r1) M2: a hook's over-long answer on a FOLLOW-UP names its size to the
     /// buyer too (after the limit text, before the follow-up id); the turn is refused and the session
     /// stays parked for a shorter reply. Red-on-revert: drop `said` from `call_hook_turn`'s

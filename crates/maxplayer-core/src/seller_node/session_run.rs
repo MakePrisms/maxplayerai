@@ -2313,7 +2313,19 @@ impl SellerNodeRunner {
                     ..reply_too_long().on_hook_seat()
                 }))
             }
-            JobOutcome::CannotDeliver(reason) => Err(HookTurnEnd::Refused(hook_declined(&reason))),
+            JobOutcome::CannotDeliver(reason) => {
+                // A declined follow-up gives its turn number back: the buyer's next follow-up may
+                // come under the same number, and evicts this one's `session_turns` row. Keep what
+                // was asked and why it was declined, so the next turn's `history` shows it.
+                if let Err(error) =
+                    store.record_hook_decline(fid, job_id, n, text, &reason, now_unix())
+                {
+                    opline!(
+                        "seller node session job_id={job_id}: turn {n}: decline not kept for history ({error})"
+                    );
+                }
+                Err(HookTurnEnd::Refused(hook_declined(&reason)))
+            }
             JobOutcome::Interrupted => {
                 opline!(
                     "seller node session job_id={job_id}: turn {n} interrupted by daemon shutdown; re-driven at the next start"

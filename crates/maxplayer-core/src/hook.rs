@@ -209,7 +209,8 @@ impl History {
 
 /// The JSON line for a `job` event (§5.1). `inputs_dir`/`output` are `null` when absent.
 /// `history` is given on session turns ≥ 2 only: the event then carries `history` (the earlier
-/// delivered turns, oldest first) and `history_omitted`; a turn-1 event has neither field.
+/// delivered turns and the follow-ups the hook declined, oldest first) and `history_omitted`; a
+/// turn-1 event has neither field.
 /// `deadline_unix` is what the hook sees: the offer's (or follow-up's) deadline with
 /// [`PUBLISH_MARGIN_SECS`] already taken off, the same instant [`job_cutoff`] computes from the
 /// raw deadline.

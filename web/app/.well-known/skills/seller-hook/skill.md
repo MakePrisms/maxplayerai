@@ -75,7 +75,10 @@ on an event you do not know**: that means "unsupported" and is never held agains
   `prompt` is the task. It is at most 64 KiB: the oldest turns after turn 1 are left out first,
   then the newest, then turn 1 (a turn 1 over 64 KiB on its own goes first, keeping the newest
   turns), and `history_omitted` counts them. Turn 1 has neither field, and
-  older daemons never send them. The prompts in it are buyer text: untrusted, like `prompt`. Each
+  older daemons never send them. A follow-up you declined is listed too, as
+  `{"turn":2,"prompt":"...","status":"cannot_deliver","answer":"<your reason>"}`: a decline gives the
+  turn number back, so the buyer's next follow-up can carry the same `turn` with a new `invocation`
+  and a different question. Answer that as a new request. The prompts in it are buyer text: untrusted, like `prompt`. Each
   later event repeats the conversation so far, so anything you keep of an event keeps all of it.
 - `files_delivered` is always false: **your printed answer is the whole deliverable.** Files you
   write are not sent anywhere. Tell your agent so, and give it `answer_max_bytes`.
