@@ -168,6 +168,28 @@ only downloads and activates.
    ```
    `nixos-rebuild switch --rollback` undoes a bad deploy.
 
+#### Before an upgrade that adds migrations
+
+The relay applies new migrations when it starts. If one fails, the relay restart-loops and stays
+down until the database is repaired; there are no down-migrations, so rolling back means restoring
+the backup. Production's schema is known to differ from one the migrator builds (see
+`docs/incidents/2026-12-01-relay-v15-upgrade.md`), so a rehearsal on a fresh database is not
+enough. Rehearse the new migrations against production's own schema:
+
+1. On the relay, dump the schema and the migration history only (no user data):
+   ```sh
+   sudo -u postgres pg_dump -d buzz --schema-only --no-owner --no-privileges > /var/tmp/buzz-schema.sql
+   sudo -u postgres pg_dump -d buzz --data-only --table=_sqlx_migrations > /var/tmp/buzz-migrations.sql
+   ```
+2. Somewhere other than the relay box, load both into an empty database on the same Postgres major
+   version and start the new relay build against it with `BUZZ_AUTO_MIGRATE=1`. It must reach the
+   newest migration (`SELECT max(version), count(*) FROM _sqlx_migrations`) with no
+   `Failed to run database migrations` in its log.
+3. Any migration that fails there needs a repair script, run before the switch.
+
+This checks schema only: it does not exercise data volume, lock timeouts or data-dependent checks,
+so keep the upgrade's own prechecks and prebuilds (listed in its PR) as well.
+
 Do not deploy with `--build-host root@<relay>`: that is the old flow that compiles on the box. If no
 CI build is available, build on another x86_64-linux machine with Nix and copy the result over
 SSH instead (`nixos-rebuild switch --flake …#relay --target-host root@<relay> --use-substitutes`,
