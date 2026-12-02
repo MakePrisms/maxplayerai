@@ -60,23 +60,36 @@ upgrade was rehearsed only on databases built by replaying them:
    carry their own copies of the `events` triggers. Migrations retire a trigger with
    `DROP TRIGGER … ON events`, which removes the parent's trigger and the clones on attached
    partitions only; the standalone copies kept the function alive, so `DROP FUNCTION` failed.
-2. **Objects that were never created.** Migration 0009 creates the NIP-RS guard triggers and
-   functions that 0091 drops; production never had them.
+2. **Objects that were removed.** Migration 0009 creates the NIP-RS guard triggers and
+   functions that 0091 drops; production no longer had them.
 
-Both match a database bootstrapped by **pgschema** from `crates/buzz/schema/schema.sql` rather than
-by the migrator. `scripts/reconcile-schema-after-pgschema.sql` documents that pgschema "emits
-partition children as standalone CREATE TABLE statements" and re-attaches exactly
-`events_p_past`, `events_p2026_01`…, `events_p_future`. `schema.sql` (since the 2026-10-12 sync)
-also has none of the 0009 NIP-RS triggers. The relay itself only uses the migrator
-(`BUZZ_AUTO_MIGRATE=1`, `nix/relay.nix`). **Not confirmed**: we have not established when or how
-production was bootstrapped that way. Check with:
+**How production got this way is still unknown.** What we know:
+
+- The migrations really ran. `_sqlx_migrations` shows 0001–0012 executed one after another on
+  2026-08-04 21:47:24–25 UTC with real execution times (0009 took 6 ms). So 0001 created
+  `events_p_past`…`events_p_future` as attached partitions, and 0009 created the NIP-RS triggers
+  on `events` (cloned onto those partitions).
+- No migration up to `relay-v14` detaches a partition or drops those triggers (only 0091 drops
+  them). So both changes happened outside the migrator: a manual change, or a rebuild/restore of the
+  database. Detaching a partition turns its cloned triggers into standalone ones, which is the state
+  0063 hit.
+- The detached set (`events_p_past`, `events_p2026_01`…`_06`, `events_p_future`) is exactly what
+  0001 creates and what `scripts/reconcile-schema-after-pgschema.sql` re-attaches after a pgschema
+  bootstrap. A pgschema-bootstrapped schema followed by a data-only restore (which would carry the
+  original `_sqlx_migrations` rows and timestamps) would produce this state, but nothing confirms
+  that either.
+
+Ask whoever operated the relay between August and November whether the database was ever rebuilt,
+restored, moved to a new host, or had partitions or triggers changed by hand. Read-only queries that
+narrow it down:
 
 ```sh
-sudo -u postgres psql -d buzz -c "SELECT version, installed_on, execution_time FROM _sqlx_migrations WHERE version <= 12 ORDER BY 1"
+sudo -u postgres psql -d buzz -c "SELECT date(installed_on), min(version), max(version), count(*) FROM _sqlx_migrations GROUP BY 1 ORDER BY 1"
+sudo -u postgres psql -d buzz -c "SELECT oid, relname FROM pg_class WHERE relname IN ('events','events_p_past','events_p_future','events_p2026_08','_sqlx_migrations') ORDER BY oid"
 ```
 
-Rows with one shared `installed_on` and near-zero `execution_time` would mean the migration
-history was stamped onto an existing schema rather than executed.
+OIDs increase as objects are created: an `events` parent with a higher OID than `events_p_past`
+would mean the parent was recreated after the original partitions.
 
 ### Why the rehearsal missed it
 
@@ -111,7 +124,7 @@ the failures for two nights. Fix: PR #1503 writes the dump to `CacheDirectory`
       a human reads?).
 - [x] Rehearsal against production's schema before relay upgrades that add migrations
       (`docs/DEPLOYMENT.md`, "Before an upgrade that adds migrations").
-- [ ] Confirm the bootstrap history with the `_sqlx_migrations` query above.
+- [ ] Find out how the partitions came to be detached and the 0009 triggers dropped (queries above).
 - [ ] Compare production's schema with a migrator-built database at `100028`
       (`pg_dump --schema-only` of both, diff) and list any remaining drift before the next upgrade.
 - [ ] Drop the 14 empty detached `events_p*` / `delivery_log_p*` tables, after re-checking they
