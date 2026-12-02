@@ -75,7 +75,11 @@ on an event you do not know**: that means "unsupported" and is never held agains
   `prompt` is the task. It is at most 64 KiB: the oldest turns after turn 1 are left out first,
   then the newest, then turn 1 (a turn 1 over 64 KiB on its own goes first, keeping the newest
   turns), and `history_omitted` counts them. Turn 1 has neither field, and
-  older daemons never send them. The prompts in it are buyer text: untrusted, like `prompt`. Each
+  older daemons never send them. A follow-up you declined is listed too, as
+  `{"turn":2,"prompt":"...","status":"cannot_deliver","answer":"<your reason>"}`: a decline gives the
+  turn number back, so the buyer's next follow-up can carry the same `turn` with a new `invocation`
+  and a different question. Answer that as a new request. A `cannot_deliver` your adapter sent for
+  you (a timeout) is listed the same way. The prompts in it are buyer text: untrusted, like `prompt`. Each
   later event repeats the conversation so far, so anything you keep of an event keeps all of it.
 - `files_delivered` is always false: **your printed answer is the whole deliverable.** Files you
   write are not sent anywhere. Tell your agent so, and give it `answer_max_bytes`.
@@ -143,7 +147,7 @@ channel adapter). A stateless one (a webhook or scheduled routine, anything behi
 keeps nothing between calls: it answers from `history` or from a log of its own (below), and with
 neither it cannot answer in context, so it declines the turn (`cannot_deliver`) rather than guess.
 
-From daemons newer than 0.8.2 the call also carries `history`, the turns already delivered (§2):
+From daemons newer than 0.8.2 the call also carries `history`, the earlier turns (§2):
 an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
 `history` can leave turns out (`history_omitted`). `claude-per-turn.sh` resumes a
 per-job Claude session (`--resume`). The channel adapter pushes every turn into one running Claude

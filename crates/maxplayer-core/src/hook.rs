@@ -150,7 +150,8 @@ pub struct RunReport {
 pub const HISTORY_MAX_BYTES: usize = 64 * 1024;
 
 /// One earlier turn of a hook session, as a later `job` event carries it (§5.1 `history`): the
-/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it.
+/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it, or a
+/// follow-up it declined (`cannot_deliver`, the reason as `answer`).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct HistoryTurn {
     pub turn: u32,
@@ -167,7 +168,7 @@ pub struct History {
 }
 
 impl History {
-    /// Trim delivered turns (oldest first) so the serialized `history` array is at most
+    /// Trim earlier turns (oldest first) so the serialized `history` array is at most
     /// [`HISTORY_MAX_BYTES`], a hard bound: the oldest turns after turn 1 go first, then the newest
     /// earlier turn, then turn 1 (the original task) itself. A turn 1 that alone is over the bound
     /// can never be sent, so it goes first, and the later turns then go oldest first: the newest
@@ -209,7 +210,8 @@ impl History {
 
 /// The JSON line for a `job` event (§5.1). `inputs_dir`/`output` are `null` when absent.
 /// `history` is given on session turns ≥ 2 only: the event then carries `history` (the earlier
-/// delivered turns, oldest first) and `history_omitted`; a turn-1 event has neither field.
+/// delivered turns and the follow-ups the hook declined, oldest first) and `history_omitted`; a
+/// turn-1 event has neither field.
 /// `deadline_unix` is what the hook sees: the offer's (or follow-up's) deadline with
 /// [`PUBLISH_MARGIN_SECS`] already taken off, the same instant [`job_cutoff`] computes from the
 /// raw deadline.

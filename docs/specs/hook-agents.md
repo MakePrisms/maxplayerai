@@ -308,14 +308,21 @@ limited to offers that are explicitly answer-shaped. The default above keeps the
   is the offer's task, a later turn's is its follow-up text (`session_turns.text`), and the answer
   and status are the staged outcome (§7.1). A turn counts only once delivered (turn 1, or a follow-up
   in state `delivered`/`paid`, and turn 1 only once the job has its `deliveries` row); refused and
-  failed turns are left out. The serialized `history` array is at most 64 KiB, a hard bound (the
+  failed turns are left out, except a follow-up the hook itself declined (`cannot_deliver`). A
+  declined follow-up gives its turn number back, so the buyer's next follow-up, often a different
+  question, arrives under the same `turn` and evicts the declined `session_turns` row. The decline
+  is kept in `hook_declines` (the latest per turn number: its text and the hook's reason, capped at
+  1 KiB) and listed as `{"turn":n,"prompt":"<its text>","status":"cannot_deliver","answer":"<reason>"}`,
+  up to and including the current turn number, before the delivered follow-up that replaced it. A
+  `cannot_deliver` the adapter sent for the agent (`spool-file.sh` past its deadline) counts too.
+  The serialized `history` array is at most 64 KiB, a hard bound (the
   size of a container's context-reset history, session-jobs §6.3): the oldest turns after turn 1 go
   first, then the newest earlier turn, then turn 1 itself (a turn 1 that alone is over the bound goes
   first, and the later turns then go oldest first), each counted in `history_omitted`. Buyer
   prompts have no size cap of their own (a public one is bounded only by the relay's frame), so the
   hard bound keeps the event within what adapters read (the shipped bash adapters read 2 MB).
-  Nothing new is stored: the texts and staged outcomes already live in the seller store for the
-  session and are cleared when it ends (§8.3). This lets an agent with no memory of its own (a
+  The follow-up texts are already in `session_turns`; the staged outcomes and the declines (a
+  private follow-up's text included) stay in the seller store until the session ends (§8.3). This lets an agent with no memory of its own (a
   webhook or scheduled routine behind `spool-file.sh`, which writes the whole event to its request
   file) answer a follow-up that refers back. **Privacy:** every later turn now repeats the earlier
   buyer prompts and answers to the hook, so whatever the adapter keeps of an event keeps the
