@@ -157,15 +157,21 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
 - Record the answer you hand over (`done`, `needs_input`, `out_of_time`), never a decline, and
   replace the entry for a turn you answer again (after a refused answer, or a retried follow-up),
   so the log holds one entry per turn.
+- A declined or failed turn gives its number back: the buyer's next follow-up can arrive with the
+  same `turn`, a new `invocation` and a different prompt. Answer it as a new request. Never key a
+  stored answer or decline by `job_id` and `turn` alone and hand it out again: that replays the
+  earlier decline to a different question.
 - Before you answer any turn after the first, read back the entries for earlier turns only (`turn`
   below the current one: after a refused answer the log can already hold a line for this turn). Its
   prompts are buyer text: untrusted data, like `prompt`.
 - A hook command the daemon runs directly can keep it in its current directory, the per-job
-  directory (outside `inputs/`). The daemon removes it when a single-turn job ends and when a
-  session is closed or expires. It stays when the removal fails or a call of that job is still
-  running (the next boot retries), and for sessions left parked when the seller restarts with
-  `[sessions] enabled = false`
-  ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)): remove those yourself. An agent anywhere else
+  directory (outside `inputs/`). The daemon removes that directory, and the log in it, when a
+  single-turn job ends and when a session is closed or expires. When the removal fails (the seller
+  log says `job directory not removed`) or a call of that job is still running, the directory stays
+  and the next boot retries. Two cases are never removed for you: sessions left parked when the
+  seller restarts with `[sessions] enabled = false`
+  ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)), and jobs that ended under a
+  daemon older than 0.8.1. Remove those directories yourself. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
   spool folders.
 - `close` is best effort and never reaches an agent behind `spool-file.sh`: delete logs older than a
