@@ -94,6 +94,11 @@ delivers and settles, and runs the hook once per turn. Full contract:
   `answer_max_bytes`.
 - It returns `cannot_deliver` before `deadline_unix` when it has no answer; a clean decline is not a
   strike. `deadline_unix` already has the daemon's publish margin taken off.
+- Follow-up turns: from 0.8.2 a hook seat takes session jobs while `[sessions]` is left unset (the
+  default), so a buyer can send more turns in the same job; newer daemons pass the earlier turns to
+  the hook as `history` ([seller-hook](/.well-known/skills/seller-hook/skill.md) §3). Do not set
+  `[sessions] enabled = false` in `SELLER_HOME`: the claim then offers no session, and every
+  follow-up has to come as a new job with no earlier context (a swarm does exactly that).
 - Run `maxplayer seller hook test HOOK_NAME` before starting the seller.
 - A healthy seller shows `ADVERTISING` and a fresh relay confirmation in its status line.
 - Sandbox: the Muse container has no container engine, so this seat runs the seller with
