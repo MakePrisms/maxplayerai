@@ -91,6 +91,8 @@ in
                 User = d.user;
                 Group = d.user;
                 RuntimeDirectory = "buzz-relay-backup-${d.database}";
+                # The dump goes to disk, not the RAM-backed /run (see buzz-relay-backup below).
+                CacheDirectory = "buzz-relay-backup-${d.database}";
               }
               // lib.optionalAttrs (cfg.backup.environmentFile != null) {
                 EnvironmentFile = cfg.backup.environmentFile;
@@ -110,7 +112,9 @@ in
                 set -euo pipefail
                 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
                 export DESTINATION STAMP
-                DUMP="$RUNTIME_DIRECTORY/${d.database}-$STAMP.sql.gz"
+                rm -f "$CACHE_DIRECTORY"/*.sql.gz
+                DUMP="$CACHE_DIRECTORY/${d.database}-$STAMP.sql.gz"
+                trap 'rm -f "$DUMP"' EXIT
                 PGHOST=/run/postgresql pg_dump ${lib.escapeShellArg d.database} | gzip > "$DUMP"
                 echo "pg dump ok (${d.database}): $(wc -c < "$DUMP") bytes"
                 FILE="$DUMP"
@@ -529,6 +533,10 @@ in
         User = cfg.user;
         Group = cfg.group;
         RuntimeDirectory = "buzz-relay-backup";
+        # Write the dump to disk (/var/cache/buzz-relay-backup), not the RAM-backed /run tmpfs: on a
+        # small host /run is ~10% of RAM (484M on prod) and the dump outgrew it on 2026-11-30, so
+        # every nightly backup failed with "No space left on device" until this moved.
+        CacheDirectory = "buzz-relay-backup";
       }
       // lib.optionalAttrs (cfg.backup.environmentFile != null) {
         EnvironmentFile = cfg.backup.environmentFile;
@@ -549,7 +557,10 @@ in
         export DESTINATION STAMP
 
         # Postgres event log — the only durable state not already in S3.
-        DUMP="$RUNTIME_DIRECTORY/buzz-$STAMP.sql.gz"
+        # Drop any leftover from a run that was killed before its EXIT trap ran.
+        rm -f "$CACHE_DIRECTORY"/*.sql.gz
+        DUMP="$CACHE_DIRECTORY/buzz-$STAMP.sql.gz"
+        trap 'rm -f "$DUMP"' EXIT
         PGHOST=/run/postgresql pg_dump ${lib.escapeShellArg cfg.database} | gzip > "$DUMP"
         echo "pg dump ok: $(wc -c < "$DUMP") bytes"
         # $FILE/$KEY set + exported on their OWN lines BEFORE the upload. A `FILE=.. KEY=.. cmd` prefix
