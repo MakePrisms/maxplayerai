@@ -24057,6 +24057,11 @@ fi"#,
             "turn 1, the decline, the next follow-up: {events:?}"
         );
         assert_eq!(
+            events[1]["history"],
+            serde_json::json!([first.clone()]),
+            "the declined follow-up never saw itself"
+        );
+        assert_eq!(
             (events[2]["turn"].as_u64(), events[2]["prompt"].as_str()),
             (Some(2), Some("the code word?"))
         );
@@ -24079,7 +24084,12 @@ fi"#,
         let third = "c".repeat(64);
         record_hook_followup(&runner, &third, &job_id, 3, "and one more");
         run(third.clone()).await;
+        assert_eq!(
+            store.turn(&third).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Delivered)
+        );
         let events = hook_events(&root);
+        assert_eq!(events.len(), 4, "{events:?}");
         assert_eq!(
             events[3]["history"],
             serde_json::json!([
@@ -24089,6 +24099,20 @@ fi"#,
             ]),
             "later turns see the decline before the turn that replaced it"
         );
+
+        // The session's end takes the kept decline with it.
+        let record = store.session(&job_id).expect("read").expect("session");
+        tokio::task::LocalSet::new()
+            .run_until(runner.close_session(record))
+            .await;
+        assert!(
+            store
+                .hook_history(&job_id, 9, "")
+                .expect("history")
+                .is_empty(),
+            "the decline went with the session"
+        );
+        assert!(!store.has_hook_state(&job_id).expect("state"));
         runner.client.disconnect().await;
         relay.shutdown();
         let _ = std::fs::remove_dir_all(&root);

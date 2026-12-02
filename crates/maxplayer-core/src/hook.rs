@@ -150,7 +150,8 @@ pub struct RunReport {
 pub const HISTORY_MAX_BYTES: usize = 64 * 1024;
 
 /// One earlier turn of a hook session, as a later `job` event carries it (§5.1 `history`): the
-/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it.
+/// buyer's text for that turn (turn 1: the task) and the answer the hook delivered for it, or a
+/// follow-up the hook declined (`status` `cannot_deliver`, `answer` the reason).
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct HistoryTurn {
     pub turn: u32,
@@ -167,7 +168,7 @@ pub struct History {
 }
 
 impl History {
-    /// Trim delivered turns (oldest first) so the serialized `history` array is at most
+    /// Trim earlier turns (oldest first) so the serialized `history` array is at most
     /// [`HISTORY_MAX_BYTES`], a hard bound: the oldest turns after turn 1 go first, then the newest
     /// earlier turn, then turn 1 (the original task) itself. A turn 1 that alone is over the bound
     /// can never be sent, so it goes first, and the later turns then go oldest first: the newest
@@ -184,8 +185,10 @@ impl History {
             sized.iter().map(|(bytes, _)| bytes + 1).sum::<usize>() + 1
         };
         let mut omitted = 0;
-        // Keep turn 1 (the task) to the last, unless it alone is over the bound.
+        // Keep turn 1 (the task) to the last, unless it alone is over the bound. Only turn 1 is
+        // pinned: a history that does not start with it is trimmed oldest first.
         let keep_task = match sized.first() {
+            Some((_, first)) if first.turn != 1 => false,
             Some((bytes, _)) if bytes + 2 > HISTORY_MAX_BYTES => {
                 sized.remove(0);
                 omitted += 1;
@@ -1892,12 +1895,15 @@ mod tests {
         let task_and_two_big =
             History::trimmed(vec![history_turn(1, 70_000), history_turn(2, 40_000), history_turn(3, 40_000)]);
         assert_eq!((kept(&task_and_two_big), task_and_two_big.omitted), (vec![3], 2));
+        // Only turn 1 is pinned: a history that does not start with it goes oldest first.
+        let no_task = History::trimmed(vec![history_turn(2, 40_000), history_turn(3, 10), history_turn(4, 40_000)]);
+        assert_eq!((kept(&no_task), no_task.omitted), (vec![3, 4], 1), "no turn 1 to keep");
         // A prompt of control characters escapes to 6 bytes each; the bound counts the escaped size.
         let mut escaped = history_turn(1, 0);
         escaped.prompt = "\u{1}".repeat(12_000);
         let escaped = History::trimmed(vec![escaped]);
         assert_eq!((escaped.turns.len(), escaped.omitted), (0, 1), "72 KB once escaped");
-        for history in [&newest_big, &both_big, &task_big, &task_and_two_big] {
+        for history in [&newest_big, &both_big, &task_big, &task_and_two_big, &no_task] {
             assert!(history_bytes(history) <= HISTORY_MAX_BYTES);
         }
     }

@@ -48,10 +48,20 @@ use crate::gateway::EventDraft;
 /// v15 (session jobs, docs/specs/session-jobs.md §5.4) adds the `sessions` and `session_turns`
 /// tables. Additive only: no existing table or CHECK changes, and both stay empty while
 /// `[sessions] enabled = false`.
-pub const SCHEMA_VERSION: i64 = 16;
+/// v16 (hook agents) adds the claim pin columns, `sessions.kind` and the `hook_outcomes` /
+/// `hook_runs` tables.
+/// v17 adds the `hook_declines` table: follow-ups a hook declined, kept for later turns' `history`
+/// (hook-agents §5.1). Additive only, empty unless a hook session declines a turn.
+pub const SCHEMA_VERSION: i64 = 17;
 
 /// The longest hook decline reason [`SellerStore::record_hook_decline`] keeps for `history`, in bytes.
 pub const HOOK_DECLINE_REASON_MAX_BYTES: usize = 1024;
+
+/// The longest declined follow-up text [`SellerStore::record_hook_decline`] keeps, in bytes.
+pub const HOOK_DECLINE_PROMPT_MAX_BYTES: usize = 4096;
+
+/// The most declined follow-ups kept per session turn number (the newest win).
+pub const HOOK_DECLINES_PER_TURN: i64 = 3;
 
 /// #1203: the most follow-ups of one ENDED session job that are ever answered with a refusal.
 pub const ENDED_REFUSALS_PER_JOB: i64 = 8;
@@ -1599,8 +1609,11 @@ impl SellerStore {
                  pgid_start      TEXT,
                  updated_at_unix INTEGER NOT NULL
              );
-             CREATE INDEX IF NOT EXISTS hook_runs_job ON hook_runs (job_id);
-             CREATE TABLE IF NOT EXISTS hook_declines (
+             CREATE INDEX IF NOT EXISTS hook_runs_job ON hook_runs (job_id);",
+        )?;
+        // v17: follow-ups a hook declined, for later turns' `history` (hook-agents §5.1).
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS hook_declines (
                  invocation      TEXT PRIMARY KEY,
                  job_id          TEXT NOT NULL,
                  turn            INTEGER NOT NULL,
@@ -4065,10 +4078,13 @@ impl SellerStore {
     }
 
     /// Stage a validated hook outcome. Idempotent: an invocation's FIRST outcome wins, so a
-    /// re-drive can never replace the answer that may already be bound.
+    /// re-drive can never replace the answer that may already be bound. A decline an earlier attempt
+    /// of the same invocation left ([`Self::record_hook_decline`]) is dropped in the same
+    /// transaction, so `history` never lists one follow-up as both declined and answered.
     pub fn stage_hook_outcome(&self, row: &HookOutcomeRow, now_unix: i64) -> Result<HookOutcomeRow, StoreError> {
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT OR IGNORE INTO hook_outcomes
                  (invocation, job_id, turn, status, answer, wall_time_ms, created_at_unix)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -4082,6 +4098,11 @@ impl SellerStore {
                 now_unix
             ],
         )?;
+        tx.execute(
+            "DELETE FROM hook_declines WHERE invocation = ?1",
+            [&row.invocation],
+        )?;
+        tx.commit()?;
         drop(conn);
         Ok(self
             .hook_outcome(&row.invocation)?
@@ -4122,13 +4143,20 @@ impl SellerStore {
     /// number. A declined turn gives its number back, so the buyer's next follow-up (often a
     /// different question) arrives under the same `turn`; without this entry the agent behind it
     /// would not know a turn was asked and declined. Within one turn number a decline sorts before
-    /// the delivered follow-up that replaced it.
-    pub fn hook_history(&self, job_id: &str, before: u32) -> Result<Vec<HookHistoryRow>, StoreError> {
+    /// the delivered follow-up that replaced it, and declines of one turn number keep the order they
+    /// were recorded in. `exclude_invocation`'s own decline is never listed: a re-driven follow-up
+    /// must not see itself.
+    pub fn hook_history(
+        &self,
+        job_id: &str,
+        before: u32,
+        exclude_invocation: &str,
+    ) -> Result<Vec<HookHistoryRow>, StoreError> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT turn, text, status, answer FROM (
                SELECT o.turn AS turn, t.text AS text, o.status AS status, o.answer AS answer,
-                      1 AS ord, o.created_at_unix AS at
+                      1 AS ord, o.rowid AS seq
                FROM hook_outcomes o
                LEFT JOIN session_turns t
                  ON t.followup_id = o.invocation AND t.job_id = o.job_id AND t.turn = o.turn
@@ -4138,13 +4166,13 @@ impl SellerStore {
                        AND EXISTS (SELECT 1 FROM deliveries d WHERE d.job_id = o.job_id))
                       OR (o.turn > 1 AND t.text IS NOT NULL AND t.state IN ('delivered', 'paid')))
                UNION ALL
-               SELECT d.turn, d.prompt, 'cannot_deliver', d.reason, 0, d.created_at_unix
+               SELECT d.turn, d.prompt, 'cannot_deliver', d.reason, 0, d.rowid
                FROM hook_declines d
-               WHERE d.job_id = ?1 AND d.turn <= ?2
+               WHERE d.job_id = ?1 AND d.turn > 1 AND d.turn <= ?2 AND d.invocation != ?3
              )
-             ORDER BY turn, ord, at",
+             ORDER BY turn, ord, seq",
         )?;
-        let rows = stmt.query_map(params![job_id, before], |row| {
+        let rows = stmt.query_map(params![job_id, before, exclude_invocation], |row| {
             Ok(HookHistoryRow {
                 turn: row.get(0)?,
                 text: row.get(1)?,
@@ -4156,10 +4184,14 @@ impl SellerStore {
     }
 
     /// Keep a follow-up the hook declined (`cannot_deliver`) for later turns' `history`
-    /// ([`Self::hook_history`]): what the buyer asked and the hook's reason, capped at
-    /// [`HOOK_DECLINE_REASON_MAX_BYTES`]. Its `session_turns` row is evicted when the buyer's next
-    /// follow-up for the same turn number arrives ([`Self::record_turn`]), so it cannot serve. Once
-    /// per follow-up id: a replay keeps the first row.
+    /// ([`Self::hook_history`]): what the buyer asked, capped at [`HOOK_DECLINE_PROMPT_MAX_BYTES`],
+    /// and the hook's reason, capped at [`HOOK_DECLINE_REASON_MAX_BYTES`]. Its `session_turns` row
+    /// is evicted when the buyer's next follow-up for the same turn number arrives
+    /// ([`Self::record_turn`]), so it cannot serve. One row per follow-up id: a re-driven attempt
+    /// that declines again replaces the reason (the buyer is told the last one), and a follow-up
+    /// with a staged outcome is never recorded as declined. Only the newest
+    /// [`HOOK_DECLINES_PER_TURN`] declines of one turn number are kept, so repeated declines cannot
+    /// grow the store or crowd delivered turns out of `history`.
     pub fn record_hook_decline(
         &self,
         invocation: &str,
@@ -4169,25 +4201,42 @@ impl SellerStore {
         reason: &str,
         now_unix: i64,
     ) -> Result<(), StoreError> {
-        let mut end = reason.len().min(HOOK_DECLINE_REASON_MAX_BYTES);
-        while !reason.is_char_boundary(end) {
-            end -= 1;
-        }
-        let conn = self.lock()?;
-        conn.execute(
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO hook_declines (invocation, job_id, turn, prompt, reason, created_at_unix)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) ON CONFLICT(invocation) DO NOTHING",
-            params![invocation, job_id, turn, prompt, &reason[..end], now_unix],
+             SELECT ?1, ?2, ?3, ?4, ?5, ?6
+             WHERE NOT EXISTS (SELECT 1 FROM hook_outcomes WHERE invocation = ?1)
+             ON CONFLICT(invocation) DO UPDATE SET
+                 reason = excluded.reason, created_at_unix = excluded.created_at_unix",
+            params![
+                invocation,
+                job_id,
+                turn,
+                utf8_prefix(prompt, HOOK_DECLINE_PROMPT_MAX_BYTES),
+                utf8_prefix(reason, HOOK_DECLINE_REASON_MAX_BYTES),
+                now_unix
+            ],
         )?;
+        tx.execute(
+            "DELETE FROM hook_declines WHERE job_id = ?1 AND turn = ?2 AND rowid NOT IN
+                 (SELECT rowid FROM hook_declines WHERE job_id = ?1 AND turn = ?2
+                  ORDER BY rowid DESC LIMIT ?3)",
+            params![job_id, turn, HOOK_DECLINES_PER_TURN],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
-    /// Drop every staged outcome and run record of a job (job or session ended).
+    /// Drop every staged outcome, kept decline and run record of a job (job or session ended), in
+    /// one transaction.
     pub fn clear_hook_outcomes(&self, job_id: &str) -> Result<(), StoreError> {
-        let conn = self.lock()?;
-        conn.execute("DELETE FROM hook_outcomes WHERE job_id = ?1", [job_id])?;
-        conn.execute("DELETE FROM hook_declines WHERE job_id = ?1", [job_id])?;
-        conn.execute("DELETE FROM hook_runs WHERE job_id = ?1", [job_id])?;
+        let mut conn = self.lock()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM hook_outcomes WHERE job_id = ?1", [job_id])?;
+        tx.execute("DELETE FROM hook_declines WHERE job_id = ?1", [job_id])?;
+        tx.execute("DELETE FROM hook_runs WHERE job_id = ?1", [job_id])?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -4212,12 +4261,14 @@ impl SellerStore {
         Ok(Some(u32::try_from(attempt).unwrap_or(u32::MAX)))
     }
 
-    /// Whether `job_id` has any hook state (a staged outcome or a run record).
+    /// Whether `job_id` has any hook state (a staged outcome, a kept decline or a run record).
     pub fn has_hook_state(&self, job_id: &str) -> Result<bool, StoreError> {
         let conn = self.lock()?;
         let found: Option<i64> = conn
             .query_row(
-                "SELECT 1 FROM hook_outcomes WHERE job_id = ?1 UNION ALL SELECT 1 FROM hook_runs WHERE job_id = ?1 LIMIT 1",
+                "SELECT 1 FROM hook_outcomes WHERE job_id = ?1
+                 UNION ALL SELECT 1 FROM hook_declines WHERE job_id = ?1
+                 UNION ALL SELECT 1 FROM hook_runs WHERE job_id = ?1 LIMIT 1",
                 [job_id],
                 |row| row.get(0),
             )
@@ -4273,11 +4324,13 @@ impl SellerStore {
         .expect("insert job");
     }
 
-    /// Every job that has any hook state (a staged outcome or a run record), for boot reconciliation.
+    /// Every job that has any hook state (a staged outcome, a kept decline or a run record), for boot
+    /// reconciliation.
     pub fn hook_job_ids(&self) -> Result<Vec<String>, StoreError> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
-            "SELECT job_id FROM hook_outcomes UNION SELECT job_id FROM hook_runs ORDER BY job_id",
+            "SELECT job_id FROM hook_outcomes UNION SELECT job_id FROM hook_declines
+             UNION SELECT job_id FROM hook_runs ORDER BY job_id",
         )?;
         let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
@@ -4585,6 +4638,15 @@ fn wrap_backfill_complete_key(relay_url: &str) -> String {
     format!("wrap_backfill_complete_unix@{}", relay_url.trim_end_matches('/'))
 }
 
+/// The longest prefix of `text` that is at most `max` bytes and ends on a character boundary.
+fn utf8_prefix(text: &str, max: usize) -> &str {
+    let mut end = text.len().min(max);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
 fn read_meta_i64(conn: &Connection, key: &str) -> Result<Option<i64>, StoreError> {
     let value: Option<String> = conn
         .query_row("SELECT value FROM seller_meta WHERE key = ?1", [key], |row| {
@@ -4688,7 +4750,10 @@ mod tests {
         };
         outcome("job-h", "job-h", 1, "done", "a1");
         assert!(
-            store.hook_history("job-h", 2).expect("history").is_empty(),
+            store
+                .hook_history("job-h", 2, "")
+                .expect("history")
+                .is_empty(),
             "a staged turn-1 outcome whose delivery never happened is not history"
         );
         store
@@ -4725,7 +4790,7 @@ mod tests {
             answer: answer.into(),
         };
         assert_eq!(
-            store.hook_history("job-h", 7).expect("history"),
+            store.hook_history("job-h", 7, "").expect("history"),
             vec![
                 row(1, None, "done", "a1"),
                 row(2, Some("q2"), "done", "a2"),
@@ -4733,25 +4798,42 @@ mod tests {
             ]
         );
         assert_eq!(
-            store.hook_history("job-h", 8).expect("history").last(),
+            store.hook_history("job-h", 8, "").expect("history").last(),
             Some(&row(7, Some("q7, retried"), "done", "a7")),
             "the retried turn counts once, by the follow-up that was delivered"
         );
-        assert_eq!(store.hook_history("job-h", 8).expect("history").len(), 4);
         assert_eq!(
-            store.hook_history("job-h", 6).expect("history"),
+            store.hook_history("job-h", 8, "").expect("history").len(),
+            4
+        );
+        assert_eq!(
+            store.hook_history("job-h", 6, "").expect("history"),
             vec![row(1, None, "done", "a1"), row(2, Some("q2"), "done", "a2")],
             "only turns before the current one"
         );
-        assert!(store.hook_history("job-x", 9).expect("history").is_empty());
+        assert!(
+            store
+                .hook_history("job-x", 9, "")
+                .expect("history")
+                .is_empty()
+        );
         store.clear_hook_outcomes("job-h").expect("clear");
-        assert!(store.hook_history("job-h", 8).expect("history").is_empty(), "gone with the session");
+        assert!(
+            store
+                .hook_history("job-h", 8, "")
+                .expect("history")
+                .is_empty(),
+            "gone with the session"
+        );
     }
 
     /// rc3 swarm: a follow-up the hook declined gives its number back, and the buyer's next
     /// follow-up (a different question) evicts its `session_turns` row. The decline stays in
     /// `history`: at its own number for the next follow-up, before the delivered one that replaced it
     /// for every later turn. Red-on-revert: drop the `hook_declines` arm of `hook_history`.
+    /// PR #1509 r1: a re-driven follow-up never sees its own decline, a later answer of it drops the
+    /// decline, declines of one turn keep insertion order (same second, clock stepped back), at most
+    /// three per turn are kept, prompts are capped, and declines alone are hook state.
     #[test]
     fn hook_history_keeps_a_declined_follow_up_under_its_reused_number() {
         use crate::session::TurnState;
@@ -4770,6 +4852,17 @@ mod tests {
                     100,
                 )
                 .expect("stage");
+        };
+        let declines_of = |invocation: &str| -> i64 {
+            store
+                .lock()
+                .expect("lock")
+                .query_row(
+                    "SELECT COUNT(*) FROM hook_declines WHERE invocation = ?1",
+                    [invocation],
+                    |row| row.get(0),
+                )
+                .expect("count")
         };
         outcome("job-d", 1, "a1");
         store
@@ -4792,7 +4885,7 @@ mod tests {
             2,
             Some("please decline"),
             "cannot_deliver",
-            "NO-TEST: not today",
+            "NO-TEST: still not today",
         );
 
         // Turn 2 is asked and declined.
@@ -4812,11 +4905,24 @@ mod tests {
                 101,
             )
             .unwrap();
+        // The daemon died before the refusal committed: the re-driven attempt never sees its own
+        // decline, and when it declines again its reason (the one the buyer is told) replaces it.
+        assert_eq!(
+            store.hook_history("job-d", 2, "f2a").unwrap(),
+            vec![first.clone()]
+        );
         store
-            .set_turn_state("f2a", TurnState::Refused, None, None, 102)
+            .record_hook_decline(
+                "f2a",
+                "job-d",
+                2,
+                "please decline",
+                "NO-TEST: still not today",
+                101,
+            )
             .unwrap();
         store
-            .record_hook_decline("f2a", "job-d", 2, "replayed", "replayed", 103)
+            .set_turn_state("f2a", TurnState::Refused, None, None, 102)
             .unwrap();
 
         // The buyer's next follow-up reuses number 2 and evicts the declined row...
@@ -4830,10 +4936,15 @@ mod tests {
             store.turn("f2a").unwrap().is_none(),
             "the declined turn's row is gone"
         );
-        // ...but its history still shows what was asked and declined (a replay kept the first).
+        // ...but its history still shows what was asked and declined, once.
         assert_eq!(
-            store.hook_history("job-d", 2).unwrap(),
+            store.hook_history("job-d", 2, "f2b").unwrap(),
             vec![first.clone(), declined.clone()]
+        );
+        assert_eq!(
+            store.hook_history("job-d", 1, "f2b").unwrap(),
+            Vec::new(),
+            "a decline past `before` is not listed"
         );
 
         // Once the second follow-up is delivered, later turns see both, the decline first.
@@ -4841,37 +4952,117 @@ mod tests {
             .set_turn_state("f2b", TurnState::Delivered, None, None, 105)
             .unwrap();
         outcome("f2b", 2, "a2");
+        let delivered = row(2, Some("the code word?"), "done", "a2");
         assert_eq!(
-            store.hook_history("job-d", 3).unwrap(),
-            vec![
-                first,
-                declined,
-                row(2, Some("the code word?"), "done", "a2")
-            ]
+            store.hook_history("job-d", 3, "f3").unwrap(),
+            vec![first.clone(), declined.clone(), delivered.clone()]
         );
         assert!(
-            store.hook_history("job-o", 3).unwrap().is_empty(),
+            store.hook_history("job-o", 3, "").unwrap().is_empty(),
             "another job's declines are not this one's history"
         );
 
-        // A long reason is capped on a character boundary.
-        let long = format!("{}é", "x".repeat(HOOK_DECLINE_REASON_MAX_BYTES - 1));
+        // A re-driven follow-up that declined once and then answered leaves no decline behind,
+        // and a decline after its staged outcome is never recorded.
         store
-            .record_hook_decline("f3", "job-d", 3, "q3", &long, 106)
+            .record_hook_decline("f3", "job-d", 3, "q3", "busy", 106)
             .unwrap();
-        let kept = store
-            .hook_history("job-d", 3)
-            .unwrap()
-            .pop()
-            .unwrap()
-            .answer;
-        assert_eq!(kept, "x".repeat(HOOK_DECLINE_REASON_MAX_BYTES - 1));
+        outcome("f3", 3, "a3");
+        assert_eq!(
+            declines_of("f3"),
+            0,
+            "the answer dropped the earlier decline"
+        );
+        store
+            .record_hook_decline("f3", "job-d", 3, "q3", "busy", 107)
+            .unwrap();
+        assert_eq!(
+            declines_of("f3"),
+            0,
+            "an answered follow-up is never declined"
+        );
+
+        // A long prompt and reason are capped on a character boundary.
+        let long = |max: usize| format!("{}é", "x".repeat(max - 1));
+        store
+            .record_hook_decline(
+                "f4",
+                "job-d",
+                4,
+                &long(HOOK_DECLINE_PROMPT_MAX_BYTES),
+                &long(HOOK_DECLINE_REASON_MAX_BYTES),
+                108,
+            )
+            .unwrap();
+        let kept = store.hook_history("job-d", 4, "").unwrap().pop().unwrap();
+        assert_eq!(
+            kept.text.as_deref(),
+            Some("x".repeat(HOOK_DECLINE_PROMPT_MAX_BYTES - 1).as_str())
+        );
+        assert_eq!(kept.answer, "x".repeat(HOOK_DECLINE_REASON_MAX_BYTES - 1));
+
+        // Declines of one turn number list in the order they were recorded, even within one
+        // second or after the clock stepped back, and only the newest three are kept. A turn-1
+        // decline is never listed. Declines alone are hook state (boot reconciliation finds them).
+        let decline = |invocation: &str, turn: u32, at: i64| {
+            store
+                .record_hook_decline(invocation, "job-s", turn, invocation, "no", at)
+                .unwrap();
+        };
+        decline("s0", 1, 500);
+        for (invocation, at) in [("s1", 500), ("s2", 500), ("s3", 499), ("s4", 498)] {
+            decline(invocation, 2, at);
+        }
+        let prompts = |rows: Vec<HookHistoryRow>| -> Vec<String> {
+            rows.into_iter().filter_map(|row| row.text).collect()
+        };
+        assert_eq!(
+            prompts(store.hook_history("job-s", 5, "").unwrap()),
+            ["s2", "s3", "s4"]
+        );
+        assert_eq!(declines_of("s1"), 0, "the oldest decline of the turn went");
+        assert!(store.has_hook_state("job-s").unwrap());
+        assert!(store.hook_job_ids().unwrap().contains(&"job-s".to_owned()));
 
         store.clear_hook_outcomes("job-d").unwrap();
         assert!(
-            store.hook_history("job-d", 9).unwrap().is_empty(),
+            store.hook_history("job-d", 9, "").unwrap().is_empty(),
             "gone with the session"
         );
+        store.clear_hook_outcomes("job-s").unwrap();
+        assert!(!store.has_hook_state("job-s").unwrap());
+        assert!(store.hook_job_ids().unwrap().is_empty());
+    }
+
+    /// PR #1509 r1: v17 adds `hook_declines`. A v16 store (no such table) is refused by the
+    /// read-only opener with the migration hint, and `open` adds the table.
+    #[test]
+    fn a_v16_store_gains_hook_declines_on_open() {
+        let (store, path) = fresh_store("v16-to-v17");
+        drop(store);
+        {
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "DROP TABLE hook_declines;
+                 UPDATE seller_meta SET value = '16' WHERE key = 'schema_version';",
+            )
+            .expect("age to v16");
+        }
+        let error = SellerStore::open_read_only(&path)
+            .err()
+            .expect("a v16 store is refused");
+        assert!(error.0.contains("schema v16 is older"), "{error:?}");
+        let store = SellerStore::open(&path).expect("a v16 store opens under v17");
+        assert_eq!(store.health().expect("health").schema_version, 17);
+        store
+            .record_hook_decline("f2", "job-m", 2, "q", "no", 1)
+            .expect("the table exists");
+        assert_eq!(store.hook_history("job-m", 2, "").unwrap().len(), 1);
+        drop(store);
+        let read_only = SellerStore::open_read_only(&path).expect("migrated store opens");
+        assert_eq!(read_only.hook_history("job-m", 2, "").unwrap().len(), 1);
+        drop(read_only);
+        let _ = std::fs::remove_file(&path);
     }
 
     /// hook-agents §8.1: turn 1's delivery, its result draft and the hook session row commit in ONE
@@ -7969,7 +8160,7 @@ mod tests {
             store.health().expect("health").schema_version,
             SCHEMA_VERSION
         );
-        assert_eq!(SCHEMA_VERSION, 16);
+        assert_eq!(SCHEMA_VERSION, 17);
         let spending = store
             .in_flight_remittance()
             .expect("row")
@@ -8368,8 +8559,8 @@ mod free_lane_tests {
             SCHEMA_VERSION
         );
         assert_eq!(
-            SCHEMA_VERSION, 16,
-            "v7 was the free lane; v8 added the receipt fee columns; v9 the mint fee; v10 the fee remittance ledger; v11 its ownership and settlement provenance; v12 the spending mark; v13 the quote bound at admission; v14 queued-offer capability requirements; v15 session jobs; v16 hook agents (claim pin, staged hook outcomes)"
+            SCHEMA_VERSION, 17,
+            "v7 was the free lane; v8 added the receipt fee columns; v9 the mint fee; v10 the fee remittance ledger; v11 its ownership and settlement provenance; v12 the spending mark; v13 the quote bound at admission; v14 queued-offer capability requirements; v15 session jobs; v16 hook agents (claim pin, staged hook outcomes); v17 hook declines"
         );
 
         // The legacy rows SURVIVE and read as PAID — correct by construction, because every job

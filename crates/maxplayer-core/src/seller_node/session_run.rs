@@ -2223,10 +2223,11 @@ impl SellerNodeRunner {
             );
             return Err(HookTurnEnd::Deferred);
         }
-        // §5.1 `history`: the earlier delivered turns, so an agent with no memory of its own
-        // (a webhook or scheduled routine) can answer a follow-up that refers back. Read before
-        // the attempt is journaled, so an unreadable history leaves no attempt row behind.
-        let history = hook_turn_history(store, job_id, n, &offer.task).map_err(|error| {
+        // §5.1 `history`: the earlier delivered turns and the follow-ups the hook declined (never
+        // this one's own), so an agent with no memory of its own (a webhook or scheduled routine)
+        // can answer a follow-up that refers back. Read before the attempt is journaled, so an
+        // unreadable history leaves no attempt row behind.
+        let history = hook_turn_history(store, job_id, n, fid, &offer.task).map_err(|error| {
             HookTurnEnd::refused(
                 ReasonCode::ExecutionFailed,
                 format!("session history unreadable ({error})"),
@@ -2510,16 +2511,18 @@ enum TurnDelivery {
     },
 }
 
-/// The `history` of hook turn `n` (§5.1): every delivered turn before it, oldest first, turn 1's
-/// prompt being the offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
+/// The `history` of hook turn `n` (§5.1): every delivered turn before it and every kept decline up
+/// to and including `n` except follow-up `fid`'s own, oldest first, turn 1's prompt being the
+/// offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
 pub(super) fn hook_turn_history(
     store: &crate::seller_node::store::SellerStore,
     job_id: &str,
     n: u32,
+    fid: &str,
     task: &str,
 ) -> Result<crate::hook::History, crate::seller_node::store::StoreError> {
     let turns = store
-        .hook_history(job_id, n)?
+        .hook_history(job_id, n, fid)?
         .into_iter()
         .filter_map(|row| {
             let prompt = if row.turn == 1 { Some(task.to_owned()) } else { row.text }?;
