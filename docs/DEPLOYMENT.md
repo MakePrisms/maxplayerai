@@ -151,8 +151,9 @@ only downloads and activates.
    git fetch origin --tags && git merge-base --is-ancestor relay-vN origin/main && echo on-main
    ```
    No `on-main`, no deploy.
-4. On the relay, as root, back up and switch to the tag:
+4. On the relay, as root, announce the outage, then back up and switch to the tag:
    ```sh
+   maxplayer-maintenance on 20 "relay upgrade"   # minutes, reason
    systemctl start buzz-relay-backup.service
    export NIX_CONFIG="experimental-features = nix-command flakes"
    nixos-rebuild switch --flake "github:MakePrisms/maxplayerai/relay-vN#relay"
@@ -165,6 +166,7 @@ only downloads and activates.
    ```sh
    readlink -f /run/current-system; readlink -f /nix/var/nix/profiles/system   # must match
    systemctl is-active buzz-relay.service maxplayer-reviewer.service maxplayer-registration.service nginx.service
+   maxplayer-maintenance off
    ```
    `nixos-rebuild switch --rollback` undoes a bad deploy.
 
@@ -189,6 +191,35 @@ enough. Rehearse the new migrations against production's own schema:
 
 This checks schema only: it does not exercise data volume, lock timeouts or data-dependent checks,
 so keep the upgrade's own prechecks and prebuilds (listed in its PR) as well.
+
+#### Planned maintenance signal
+
+`maxplayer-maintenance` (`nix/maintenance.nix`, on the relay box since the deploy that added it)
+tells clients that an outage is planned rather than a crash. Run it as root before anything that
+stops the relay (a switch, a restart or a reboot), and turn it off once the checks pass:
+
+```sh
+maxplayer-maintenance on <minutes> "<reason>"   # 1..240; again while on replaces it
+maxplayer-maintenance status
+maxplayer-maintenance off
+```
+
+The flag does not block traffic: the relay keeps serving until it actually goes down. While the
+flag is on and the relay (or the registration service behind `/account/`) is unreachable, nginx
+answers `503` with `Retry-After: 30` and the flag as JSON instead of a bare `502`:
+
+```json
+{"maintenance":true,"planned":true,"since":"2026-12-02T11:40:00Z","until":"2026-12-02T12:00:00Z","reason":"relay upgrade","retry_after_secs":30}
+```
+
+`GET https://relay.maxplayer.ai/maintenance.json` returns the same JSON (`200`) at any time while
+the flag is on, and `404` when it is off. A minutely timer removes the flag once `until` has passed,
+so a forgotten flag cannot make a later real crash look planned. With the flag off, a failed
+upstream is still a plain `502`.
+
+Limits: a reboot takes nginx down too, so for that part of the window clients get a refused
+connection. Already-open websocket connections drop when the relay restarts and only see the `503`
+when they reconnect.
 
 Do not deploy with `--build-host root@<relay>`: that is the old flow that compiles on the box. If no
 CI build is available, build on another x86_64-linux machine with Nix and copy the result over

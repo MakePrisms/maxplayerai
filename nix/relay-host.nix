@@ -211,6 +211,14 @@
     };
   };
 
+  # Planned-maintenance signal (nix/maintenance.nix): `maxplayer-maintenance on <minutes> "<reason>"` before
+  # a switch or reboot makes a failed upstream answer 503 + Retry-After + JSON instead of a bare 502, and
+  # serves the flag at https://relay.maxplayer.ai/maintenance.json. Runbook: docs/DEPLOYMENT.md.
+  services.maxplayer.maintenance = {
+    enable = true;
+    virtualHost = "relay.maxplayer.ai";
+  };
+
   security.acme = {
     acceptTerms = true;
     defaults.email = "contact@agi.cash";
