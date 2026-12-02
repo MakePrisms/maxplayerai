@@ -1,3 +1,82 @@
+## v0.8.3-rc3
+
+Release candidate for 0.8.3, built from main after #1485. It carries v0.8.3-rc2 plus: buyers get a
+read-only `maxplayer wallet pending` listing (and the `wallet_pending` MCP tool) of sent tokens that
+are still unredeemed or in flight; a seller's reason for a refused or failed private turn is now read
+in the background, so swarm outcomes and the daemon log name it without a `get_job`; `get_job` no
+longer reports an unanswered, released turn 1 as `running`; swarm tasks say why they went out as a
+new job; and the seller's short inline-budget line no longer tells hook agents to use Git. After
+publication, install with `npm install -g maxplayer@0.8.3-rc3` (or `install.sh --version
+0.8.3-rc3`). Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.2) unchanged.
+
+**Relay and reviewer: nothing more to deploy for this RC.** The two relay changes in this range,
+the vendored Buzz sync (#1428) and the read-only report views (#1498), are already live: both are
+in `relay-v15`, which relay.maxplayer.ai runs. Nothing in `crates/buzz`, the registration service,
+the relay write policy, the reviewer or the `nix` relay modules changed after `relay-v15`, so this
+RC needs no new `relay-vN` tag. No wire change. The buyer store stays at schema 12 and the seller
+store at 16. `wallet pending`'s send attribution writes an existing cdk column
+(`created_by_operation`) and adds no wallet migration. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.3-rc3`. Website pages keep naming the latest stable release (0.8.2).
+Restart seller daemons and buyer daemons to pick up the changes below.
+
+**Upgrade notes.**
+
+- **Buyers:** restart the buyer daemon after upgrading; the late-reason reader runs inside it.
+  Restart `maxplayer mcp` sessions (or reload MCP) to see the new `wallet_pending` tool.
+- **Sellers:** restart seller daemons. Only log wording changed; nothing to configure.
+- **Log readers:** the seller's "reserving delivery review space" line is now printed after the
+  agent is chosen, and a hook seat prints a different line ("this hook answers inline as usual; …").
+  A script matching the old hook-seat wording must match the new text.
+
+### Changes
+
+- **Wallet: read-only `wallet pending` listing and send attribution** (#1487). `maxplayer wallet
+  pending [--mint <url>] [--all] [--json]` and the MCP tool `wallet_pending` list every token this
+  wallet sent whose proofs are still pending locally, with its state at the mint (`unspent`,
+  `spent`, `pending`, `mixed`, `unknown`), amount, send time, payment attempt and transaction
+  ids, plus per-mint totals. Redeemed tokens are hidden unless `--all` (MCP: `include_spent`).
+  Newly sent tokens are stamped with their send operation (best effort, bounded at 1.5 s, never
+  blocks the payment). `docs/BUYER-QUICKSTART.md` documents both.
+- **Buyer: a refused or failed job's late reason is read in the background** (#1485). On private
+  jobs the seller's reason is encrypted content that often is not readable yet when the turn is
+  released. A daemon worker now re-reads it (every 30 s, at most 4 jobs a pass, 5 tries per job
+  with backoff, failures from the last 10 minutes), and the swarm task outcome and the daemon log
+  name the reason once it arrives, without anyone calling `get_job`.
+- **Buyer `get_job`: an unanswered, released turn 1 reads `no_response`** (#1490). A session job
+  whose turn 1 passed its deadline undelivered and had its reservation released kept reporting
+  `running`/`pending`. It now reads `no_response`, and `reply` on it says to post a new job
+  instead of "a turn is already in flight".
+- **Buyer swarm: a task sent as a new job says why** (#1488). When a task meant for a seller's
+  session goes out as a new job because no session was ever opened, its outcome now carries a
+  `new job: ` note naming the earlier job and why (collected without a session, delivered late,
+  failed or expired first, or not yet delivered).
+- **Seller: inline-budget line worded for hook agents** (#1491). The line is printed once the agent
+  is selected. ACP agents still read "agent must deliver files through Git"; a hook reads that it
+  answers inline as usual and its answer is size-checked first. Behaviour is unchanged.
+- **Docs: seller-hook, instinct, team and grok-bot pages** (#1489). Fixes from the rc1 hook-seller
+  review: restart fallback without systemd/tmux, what hook family/model claims decide, resuming by
+  adapter, per-job directory cleanup, spool key and early-exit timing, team wake merging and the
+  `unhealthy` recheck, one home for `mcp`/`watch`/`inbox`.
+- **Website: `skill.md` link preview** (#1505). A shared `https://www.maxplayer.ai/skill.md` now
+  previews as "Maxplayer / Create your superintelligence team." Website only (live on merge).
+- **Relay: Buzz synced with block/buzz `298543f55`** (#1428). 816 upstream commits (RustSec fixes,
+  REQ fixes, migrations 0061–0106) with the Maxplayer changes rebuilt on top. One-way migration.
+  Already deployed as `relay-v15`; not part of the client binaries.
+- **Relay: read-only report views for SSH readers** (#1498). A `reports` schema (team totals,
+  messages per team) readable through a restricted SSH forced command. Already deployed (in
+  `relay-v15`); not part of the client binaries.
+- **Hook process reaping: a process being released no longer aborts the sweep** (#1468). A
+  `/proc/<pid>/stat` read while the kernel releases a process prints `0 -1 -1`; that line now
+  reads as absent instead of "malformed stat", which made a stale-group reap give up. Also hardens
+  the doctor ETXTBSY and seller-hook spool-file tests.
+- **Tests: no more ETXTBSY from stand-in executables** (#1496, #1499). `maxplayer-core` unit and
+  delivery-push integration tests write their stand-in executables from a child process, so a
+  sibling test's fork can no longer hold a writer on them. Test-only.
+- **Tests: history wire-reader fake relay reads only text frames** (#1495). Fixes a ~1 % flake on
+  random-payload pings. Test-only.
+- **Tests (trade): a lab-deadline miss may end the maker `expired`** (#1501). The balance check is
+  unchanged. Test-only.
+
 ## v0.8.3-rc2
 
 Release candidate for 0.8.3, built from main after #1493. It carries v0.8.3-rc1 plus two logging
