@@ -29,6 +29,13 @@ WHERE description LIKE 'maxplayer-team/1 %';
 
 -- One row per live team. Team messages are kind-9 events whose `h` tag names the channel (stored as
 -- events.channel_id); deleted messages are not counted.
+--
+-- `members` counts people and agents only. The service-wide team invite key
+-- (maxplayer_team::INVITE_PUBKEY, docs/specs/maxplayer-team.md §12) is a normal channel member while
+-- the team has a join link and leaves once every link is revoked or has expired (the sweep lags expiry
+-- by up to the reconcile interval), so it is left out of `members` and shown as `invite_link_live`.
+-- The literal below must equal INVITE_PUBKEY (a maxplayer-team test checks it). A test deployment
+-- with its own invite key reports that key as a member.
 CREATE VIEW reports.team_messages AS
 SELECT
     c.id AS team_id,
@@ -41,7 +48,16 @@ SELECT
         WHERE m.community_id = c.community_id
           AND m.channel_id = c.id
           AND m.removed_at IS NULL
+          AND m.pubkey <> decode('632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c', 'hex')
     ) AS members,
+    EXISTS (
+        SELECT 1
+        FROM public.channel_members m
+        WHERE m.community_id = c.community_id
+          AND m.channel_id = c.id
+          AND m.removed_at IS NULL
+          AND m.pubkey = decode('632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c', 'hex')
+    ) AS invite_link_live,
     count(e.id) AS messages,
     count(DISTINCT e.pubkey) AS distinct_senders,
     max(e.created_at) AS last_message_at

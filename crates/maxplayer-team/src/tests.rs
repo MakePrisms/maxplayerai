@@ -1502,3 +1502,13 @@ fn an_unread_add_page_keeps_the_pages_already_read() {
     let err = pages_read(BTreeMap::new(), "ran out of time".into()).unwrap_err().to_string();
     assert!(err.contains("ran out of time"), "{err}");
 }
+
+/// The relay report view leaves the invite key out of a team's member count by its literal pubkey,
+/// so moving INVITE_PUBKEY without the view would count the new key as a member again.
+#[test]
+fn relay_report_view_excludes_the_invite_key() {
+    let sql = include_str!("../../../nix/relay-reports.sql");
+    let literal = format!("decode('{INVITE_PUBKEY}', 'hex')");
+    assert_eq!(sql.matches(&literal).count(), 2, "nix/relay-reports.sql must name INVITE_PUBKEY in both members and invite_link_live");
+    assert_eq!(sql.matches("decode('").count(), 2, "nix/relay-reports.sql names a key other than INVITE_PUBKEY");
+}
