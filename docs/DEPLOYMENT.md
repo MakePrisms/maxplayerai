@@ -205,17 +205,20 @@ maxplayer-maintenance off
 ```
 
 The flag does not block traffic: the relay keeps serving until it actually goes down. While the
-flag is on and the relay (or the registration service behind `/account/`) is unreachable, nginx
-answers `503` with `Retry-After: 30` and the flag as JSON instead of a bare `502`:
+flag is on and the relay (or the registration service behind `/account/`) is unreachable or times
+out, nginx answers `503` with `Retry-After: 30` and the flag as JSON instead of a bare `502`/`504`:
 
 ```json
 {"maintenance":true,"planned":true,"since":"2026-12-02T11:40:00Z","until":"2026-12-02T12:00:00Z","reason":"relay upgrade","retry_after_secs":30}
 ```
 
 `GET https://relay.maxplayer.ai/maintenance.json` returns the same JSON (`200`) at any time while
-the flag is on, and `404` when it is off. A minutely timer removes the flag once `until` has passed,
-so a forgotten flag cannot make a later real crash look planned. With the flag off, a failed
-upstream is still a plain `502`.
+the flag is on, and `404` when it is off. The reason is public (no authentication), so keep
+internal hostnames, addresses and vulnerability details out of it. The flag is removed once `until`
+has passed (checked every minute, and at boot before nginx starts), so a forgotten flag cannot make
+a later real crash look planned. With the flag off, a failed upstream is still a plain `502`, and a
+timeout a plain `504`. Errors the relay itself returns (its own `502`/`503`/`504`) are never
+rewritten.
 
 Limits: a reboot takes nginx down too, so for that part of the window clients get a refused
 connection. Already-open websocket connections drop when the relay restarts and only see the `503`
