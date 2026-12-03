@@ -90,6 +90,23 @@ pub fn maintenance_url(relay_url: &str) -> Result<String, String> {
     ))
 }
 
+/// Whether `relay_url` points at this machine (`localhost`, `127.0.0.0/8`, `::1`). A loopback relay
+/// is a local dev or test relay with no host operator to announce maintenance, so the seller daemon
+/// does not ask it: the GET would only land on the relay's own websocket port.
+pub fn is_loopback_relay(relay_url: &str) -> bool {
+    let rest = relay_url.split_once("://").map_or(relay_url, |(_, rest)| rest);
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = match host_port.strip_prefix('[') {
+        Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
+        None => host_port.split(':').next().unwrap_or_default(),
+    };
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
 /// Read a flag document at `now_unix`. Anything but a current, planned window is
 /// [`MaintenanceStatus::NotAnnounced`].
 pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
@@ -279,6 +296,30 @@ mod tests {
             "until": until, "reason": reason, "retry_after_secs": 30
         })
         .to_string()
+    }
+
+    #[test]
+    fn only_local_relays_are_loopback() {
+        for url in [
+            "ws://127.0.0.1:7777",
+            "ws://localhost:7777/",
+            "ws://LOCALHOST",
+            "ws://[::1]:7777",
+            "ws://127.1.2.3",
+            "wss://user@127.0.0.1:443/path",
+        ] {
+            assert!(is_loopback_relay(url), "{url}");
+        }
+        for url in [
+            "wss://relay.maxplayer.ai",
+            "wss://relay.maxplayer.ai:443/",
+            "ws://10.0.0.5:7777",
+            "wss://127.0.0.1.example.com",
+            "wss://localhost.example.com",
+            "ws://[2001:db8::1]:7777",
+        ] {
+            assert!(!is_loopback_relay(url), "{url}");
+        }
     }
 
     #[test]

@@ -8371,17 +8371,21 @@ impl SellerNodeRunner {
                         Ok(RelayNotification::RelayStatus { status })
                             if status != nostr_sdk::prelude::RelayStatus::Connected =>
                         {
+                            // A reconnect follows: its resubscribe is not the boot replay.
+                            queue_full.end_boot_replay();
                             if matches!(
                                 status,
                                 nostr_sdk::prelude::RelayStatus::Disconnected
                                     | nostr_sdk::prelude::RelayStatus::Terminated
-                            ) && maintenance_check_due(last_maintenance_check, std::time::Instant::now())
+                            ) && !crate::relay_maintenance::is_loopback_relay(&self.relay_url)
+                                && maintenance_check_due(
+                                    last_maintenance_check,
+                                    std::time::Instant::now(),
+                                )
                             {
                                 last_maintenance_check = Some(std::time::Instant::now());
                                 spawn_relay_maintenance_note(self.relay_url.clone());
                             }
-                            // A reconnect follows: its resubscribe is not the boot replay.
-                            queue_full.end_boot_replay();
                             nip42_authed = false;
                             sign_in_known = true;
                             self.private_authenticated.store(false, std::sync::atomic::Ordering::Relaxed);
