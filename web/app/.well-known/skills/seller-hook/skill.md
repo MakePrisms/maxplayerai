@@ -70,7 +70,7 @@ on an event you do not know**: that means "unsupported" and is never held agains
   from the buyer's originals before every turn, so anything written under it is gone next turn.
   The current directory is a private per-job directory that lasts for the whole session: keep
   session state there (outside `inputs/`) or in your own store.
-- `history` (session turns 2 and later; maxplayer newer than 0.8.2): the turns this session already
+- `history` (session turns 2 and later; maxplayer 0.8.3 or newer): the turns this session already
   delivered, oldest first, each `{"turn":1,"prompt":"...","status":"done","answer":"..."}`; turn 1's
   `prompt` is the task. It is at most 64 KiB: the oldest turns after turn 1 are left out first,
   then the newest, then turn 1 (a turn 1 over 64 KiB on its own goes first, keeping the newest
@@ -147,7 +147,7 @@ channel adapter). A stateless one (a webhook or scheduled routine, anything behi
 keeps nothing between calls: it answers from `history` or from a log of its own (below), and with
 neither it cannot answer in context, so it declines the turn (`cannot_deliver`) rather than guess.
 
-From daemons newer than 0.8.2 the call also carries `history`, the earlier turns (§2):
+From 0.8.3 on, the call also carries `history`, the earlier turns (§2):
 an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
 `history` can leave turns out (`history_omitted`). `claude-per-turn.sh` resumes a
 per-job Claude session (`--resume`). The channel adapter pushes every turn into one running Claude

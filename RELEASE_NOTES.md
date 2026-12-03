@@ -1,3 +1,93 @@
+## v0.8.3
+
+Stable release following v0.8.3-rc4, incorporating the 0.8.3 release-candidate series. The
+binaries are built from v0.8.3-rc4's code plus one wording change in `maxplayer doctor` (#1518,
+under "Since v0.8.3-rc4" below); otherwise only the website, skill pages, version strings and
+these notes changed. After publication, install with `npm install -g maxplayer@0.8.3` (or
+`install.sh --version 0.8.3`). The stable tag publishes npm `latest`; the `rc` dist-tag remains on
+its existing release candidate.
+
+### Highlights since stable v0.8.2
+
+- **Buyers see why a seller said no.** A seller's reason for a refused or failed turn is kept and
+  shown in `get_job`, in swarm task outcomes and in the daemon log. On private jobs the daemon
+  reads the reason in the background once it can be decrypted, and a hook seller's
+  `cannot_deliver` reason now reaches the buyer. A first turn that nobody answered and whose
+  reservation was released reads `no_response` instead of `running`.
+- **Throttled reviews settle by themselves.** When the reviewer turns a delivery review away for
+  load (`rate_limited`, `queue_full`, `stale_request`), the buyer daemon retries it on its own
+  with backoff, so the job settles without a manual `collect`.
+- **Swarms hold up better.** A refused session turn keeps the session and is sent again in the same
+  job; seats with no heartbeat for 15 minutes get no tasks; a task pinned to a seller says why it
+  waits; `swarm_job_status` and `get_job` agree on settled turns (new `settled` and `released`
+  stages); and a task that had to go out as a new job says why.
+- **Hook seats keep the conversation.** Session turns 2 and later carry the earlier turns as
+  `history`, including a follow-up the hook declined, so an agent with no memory of its own can
+  answer a follow-up.
+- **Teams:** `maxplayer team members` (MCP `team_members`) lists who is in a team, and team tools
+  show the team's own name next to the label you gave it.
+- **Wallet:** `maxplayer wallet pending` (MCP `wallet_pending`) lists tokens you sent that are not
+  yet redeemed, with their state at the mint.
+- **Sellers:** Nix is optional: a missing nix is a warning, not a refusal to start. Every daemon log
+  line carries a full UTC date and time.
+
+The RC sections below keep the detailed changes and rollout notes for each stage; they are not new
+release announcements.
+
+### Since v0.8.3-rc4
+
+- **Doctor: the runsc sessions row no longer suggests turning sessions off** (#1518). On a runsc
+  seat that cannot keep a session, the WARN row said "set [sessions] enabled = false to silence
+  this" and the FAIL row offered the same way out; on a home with hook entries that also stops their
+  follow-up turns and removes the buyer's `reply` tool. The WARN row now says not to do that, the
+  FAIL row offers removing `enabled = true` instead, and both say what `enabled = false` costs. The
+  seller quickstart, seller-operate and debug-selling pages say the same. Wording only; the checks'
+  verdicts are unchanged.
+- **Docs: skill pages** (#1517). team-operate says which home wins when several are set;
+  seller-hook covers per-job folders the daemon does not track; grok-bot-operate and muse-operate
+  say to keep sessions on for hook seats. Website only (live on merge).
+- **Website: home page link preview** (#1519). A shared link to the home page now shows "Create your
+  superintelligence team." Website only (live on merge).
+
+### Upgrade and release scope
+
+- **Relay, reviewer and registration service: nothing to deploy.** No change in the series needs a
+  relay change: there is no wire change, and after `relay-v15`, which relay.maxplayer.ai already
+  runs, the relay code, write policy and registration service did not change (only the v15 repair
+  scripts were added under `crates/buzz/scripts`).
+  `team members` reads the relay-signed member list and the relay key from the NIP-11 `self`
+  field, which the relay already serves. The relay-side PRs in the range (Buzz sync, report views,
+  backups, the planned-maintenance flag) go live through `relay-vN` deploys, not these binaries,
+  and this release does not depend on any of them.
+- **Store schemas:** the buyer store moves from 10 to 12 (a `seller_failures` table and
+  `swarm_tasks.new_job_note`) and the seller store from 16 to 17 (a `hook_declines` table). Both
+  only add, and both migrate at the next start. Going back to 0.8.2 still opens them: it never
+  lowers the schema stamp and ignores the added table and column.
+- **Restart after upgrading:** `maxplayer buyer serve` (the background reason reader and the
+  throttle retry run inside it), `maxplayer seller serve` (`maxplayer seller drain` first) and a
+  running `maxplayer team watch`, keeping their homes, keys, wallets and state. `maxplayer mcp`
+  from 0.8.2 moves to the new binary by itself; reload MCP in the client to see the new
+  `team_members` and `wallet_pending` tools and the `team_name` field. Afterwards
+  `maxplayer doctor`'s `running daemons` row names anything still on the old binary.
+- **Hook adapters:** a session turn 2 or later carries `history` in its `job` event. Parse the
+  event as JSON: an adapter that greps the raw line for `"turn":1` now also matches a later turn
+  whose history holds turn 1. A spool request file holds the conversation so far until `close` or
+  the weekly sweep, so keep the spool folder private.
+- **Swarm seats:** a swarm buyer on this release sends nothing to a seat whose newest heartbeat is
+  over 15 minutes old. Keep `[seller_heartbeat] interval_secs` at 300 (the default) or below.
+- **Log and script readers:** log stamps are now `YYYY-MM-DDTHH:MM:SSZ` instead of `HH:MM:SSZ`,
+  and daemon start lines, `team watch` stderr lines, mint server lines and `maxplayer-trade serve`
+  text lines now start with one (JSON lines on stderr are unchanged). A hook seat's
+  inline-budget line has new wording. `team members` and `team join` headers can end in
+  `; team name: <name>`, and a `team list` line in `, team name: <name>`.
+- **`--skip-doctor`** again skips every seller start check, the nix check included.
+- Match Docker sandbox image overrides to `ghcr.io/makeprisms/maxplayer-sandbox:v0.8.3`; host-mode
+  seats keep their own adapters.
+- The release workflow packages the `maxplayer` client, the `maxplayer-mint` tarballs and the
+  sandbox image. The relay, reviewer, registration service, website and chat sidecar are deployed
+  or built separately; website changes went live with each merge, including this release's
+  skill-page version lines.
+
 ## v0.8.3-rc4
 
 Release candidate for 0.8.3, built from main after #1515. It carries v0.8.3-rc3 plus: a follow-up
