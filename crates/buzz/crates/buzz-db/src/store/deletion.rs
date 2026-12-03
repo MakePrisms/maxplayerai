@@ -9812,7 +9812,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         let events = vec!["team.message".to_owned()];
         let agent = [9u8; 32];
         for owner in [community, bystander] {
-            let record = db
+            let (record, _) = db
                 .maxplayer_set_webhook(
                     owner,
                     &agent,
@@ -9820,6 +9820,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                         url: "https://hooks.example/x",
                         events: &events,
                         secret_enc: Some("sealed"),
+                        fallback_secret_enc: None,
                     },
                 )
                 .await
@@ -9860,6 +9861,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 url: "https://hooks.example/y",
                 events: &events,
                 secret_enc: Some("sealed"),
+                fallback_secret_enc: None,
             },
         )
         .await

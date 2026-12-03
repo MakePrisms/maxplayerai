@@ -30,6 +30,8 @@ const TABLES: &[&str] = &[
     "pubkey_allowlist",
     "personal_read_frontiers",
     "personal_read_accounts",
+    "maxplayer_agent_webhooks",
+    "maxplayer_webhook_outbox",
     "archived_identities",
     "parameterized_event_watermarks",
     "users",
@@ -110,7 +112,9 @@ impl Fixture {
                 "channel_members"
                 | "join_policy_acceptances"
                 | "relay_members"
-                | "pubkey_allowlist" => Some("pubkey"),
+                | "pubkey_allowlist"
+                | "maxplayer_agent_webhooks"
+                | "maxplayer_webhook_outbox" => Some("pubkey"),
                 "personal_read_frontiers" | "personal_read_accounts" => Some("actor"),
                 _ => None,
             };

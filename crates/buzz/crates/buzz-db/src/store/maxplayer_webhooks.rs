@@ -22,6 +22,11 @@ pub const BREAKER_FAILURES: i32 = 20;
 pub const BREAKER_SPAN_SECS: i64 = 24 * 3600;
 /// Delivered and failed outbox rows are kept this long, then pruned.
 pub const OUTBOX_RETENTION_SECS: i64 = 24 * 3600;
+/// Most rows one pruning statement deletes.
+pub const PRUNE_BATCH: i64 = 1000;
+/// Most queued (pending or sending) deliveries per agent; further pings are dropped
+/// until the queue drains. A `team.message` that folds into a queued ping is still taken.
+pub const MAX_QUEUED_PER_AGENT: i64 = 200;
 
 /// A stored registration. `secret_enc` / `prev_secret_enc` are ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,8 +63,8 @@ pub struct WebhookRecord {
     pub updated_at: DateTime<Utc>,
 }
 
-/// What `set` changes. `secret_enc: None` keeps the stored secret (a first
-/// registration must supply one).
+/// What `set` changes. `secret_enc: None` keeps the stored secret; a new
+/// registration then takes `fallback_secret_enc`.
 #[derive(Debug, Clone)]
 pub struct WebhookSet<'a> {
     /// Delivery URL.
@@ -68,7 +73,16 @@ pub struct WebhookSet<'a> {
     pub events: &'a [String],
     /// New sealed secret, or None to keep the stored one.
     pub secret_enc: Option<&'a str>,
+    /// Sealed secret for a registration this call creates when `secret_enc` is None
+    /// (a relay-generated one). Ignored when the registration already exists, but
+    /// required whenever `secret_enc` is None: Postgres checks NOT NULL on the
+    /// proposed row before it resolves the conflict.
+    pub fallback_secret_enc: Option<&'a str>,
 }
+
+/// The relay's admission policy, applied again at fan-out and at delivery so a
+/// banned or removed member stops getting pings. Same rule as push delivery.
+pub use crate::operator_listener::DeliveryAdmission;
 
 /// A recipient eligible for an event, with its registration generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,12 +123,16 @@ pub struct ClaimedDelivery {
     pub claim_id: Uuid,
     /// Recipient pubkey.
     pub pubkey: Vec<u8>,
+    /// Registration generation the row was queued for.
+    pub generation: i64,
     /// Event name.
     pub event: String,
     /// JSON body.
     pub payload: Value,
     /// Attempts including this one.
     pub attempt: i32,
+    /// End of this claim's lease; a send must not start after it.
+    pub lease_until: DateTime<Utc>,
     /// Delivery URL.
     pub url: String,
     /// Current secret, sealed.
@@ -150,32 +168,18 @@ const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret
      consecutive_failures, generation, created_at, updated_at \
      FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
 
-const UPDATE_KEEPING_SECRET: &str = r#"
-    UPDATE maxplayer_agent_webhooks SET
-        url = $3,
-        events = $4,
-        enabled = TRUE,
-        disabled_at = NULL,
-        last_error = NULL,
-        consecutive_failures = 0,
-        first_failure_at = NULL,
-        generation = generation + 1,
-        updated_at = now()
-    WHERE community_id = $1 AND pubkey = $2
-    RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
-        disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at
-"#;
-
+// One statement, so a concurrent create or delete cannot split the decision:
+// `$5` is an explicit new secret, `$6` the secret for a row this creates.
+// `created` is true when the row was inserted (xmax = 0).
 const UPSERT_RECORD: &str = r#"
     INSERT INTO maxplayer_agent_webhooks (community_id, pubkey, url, events, secret_enc)
-    VALUES ($1, $2, $3, $4, $5)
+    VALUES ($1, $2, $3, $4, COALESCE($5::text, $6::text))
     ON CONFLICT (community_id, pubkey) DO UPDATE SET
         url = EXCLUDED.url,
         events = EXCLUDED.events,
-        secret_enc = COALESCE($6, maxplayer_agent_webhooks.secret_enc),
-        prev_secret_enc = CASE WHEN $6::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_enc END,
-        prev_secret_until = CASE WHEN $6::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_until END,
+        secret_enc = COALESCE($5::text, maxplayer_agent_webhooks.secret_enc),
+        prev_secret_enc = CASE WHEN $5::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_enc END,
+        prev_secret_until = CASE WHEN $5::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_until END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -185,7 +189,7 @@ const UPSERT_RECORD: &str = r#"
         updated_at = now()
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at
+        created_at, updated_at, (xmax = 0) AS created
 "#;
 
 async fn read_conn(
@@ -213,44 +217,34 @@ pub async fn get_webhook(
 /// Create or update a registration. Any change re-enables a disabled webhook,
 /// clears its failure state and bumps the generation, which cancels deliveries
 /// queued for the old one. A new secret drops any rotation grace secret.
-/// A first registration must carry a secret (the NOT NULL column refuses none).
+/// A registration this creates takes `secret_enc`, else `fallback_secret_enc`
+/// (one of them is required then). Returns the record and whether it was created.
 pub async fn set_webhook(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &[u8],
     set: WebhookSet<'_>,
-) -> Result<WebhookRecord> {
+) -> Result<(WebhookRecord, bool)> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    // Postgres checks NOT NULL on the proposed INSERT row before ON CONFLICT, so an
-    // update that keeps the stored secret cannot go through the upsert.
-    let row = match set.secret_enc {
-        Some(secret_enc) => {
-            sqlx::query(UPSERT_RECORD)
-                .bind(community.as_uuid())
-                .bind(pubkey)
-                .bind(set.url)
-                .bind(set.events)
-                .bind(secret_enc)
-                .bind(Some(secret_enc))
-                .fetch_one(tx.conn())
-                .await?
-        }
-        None => sqlx::query(UPDATE_KEEPING_SECRET)
-            .bind(community.as_uuid())
-            .bind(pubkey)
-            .bind(set.url)
-            .bind(set.events)
-            .fetch_optional(tx.conn())
-            .await?
-            .ok_or(sqlx::Error::RowNotFound)?,
-    };
+    // Postgres checks NOT NULL on the proposed INSERT row before ON CONFLICT, so the
+    // inserted secret is never NULL when a fallback is given, even for an update.
+    let row = sqlx::query(UPSERT_RECORD)
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .bind(set.url)
+        .bind(set.events)
+        .bind(set.secret_enc)
+        .bind(set.fallback_secret_enc)
+        .fetch_one(tx.conn())
+        .await?;
     tx.commit().await?;
-    row_to_record(row)
+    let created: bool = row.try_get("created")?;
+    Ok((row_to_record(row)?, created))
 }
 
 /// Replace the secret, keeping the old one valid until `prev_until` (or not at
@@ -313,29 +307,65 @@ pub async fn delete_webhook(pool: &PgPool, community: CommunityId, pubkey: &[u8]
     Ok(deleted == 1)
 }
 
-/// Enabled registrations among `candidates` subscribed to `event`.
+/// SQL predicate: the registration `w` (its `pubkey` and `community_id`) still passes
+/// the relay's gate, as `push::author_admitted` checks for push: no active ban on the
+/// agent or its recorded owner, and, when required, allowlist and relay membership
+/// (an owner's membership counts when `allow_owner` is on). `$m`, `$o` and `$a` are the
+/// placeholders binding `require_membership`, `allow_owner_membership` and
+/// `require_allowlist`.
+fn admitted_sql(m: &str, o: &str, a: &str) -> String {
+    format!(
+        "((NOT {a} OR EXISTS ( \
+              SELECT 1 FROM pubkey_allowlist al \
+              WHERE al.community_id = w.community_id AND al.pubkey = w.pubkey)) \
+          AND NOT EXISTS ( \
+              SELECT 1 FROM community_bans b \
+              WHERE b.community_id = w.community_id AND b.banned \
+                AND (b.ban_expires_at IS NULL OR b.ban_expires_at > now()) \
+                AND (b.pubkey = w.pubkey OR b.pubkey IN ( \
+                    SELECT u.agent_owner_pubkey FROM users u \
+                    WHERE u.community_id = w.community_id AND u.pubkey = w.pubkey \
+                      AND u.agent_owner_pubkey IS NOT NULL))) \
+          AND (NOT {m} OR EXISTS ( \
+              SELECT 1 FROM relay_members rm \
+              WHERE rm.community_id = w.community_id \
+                AND (rm.pubkey = encode(w.pubkey, 'hex') OR ({o} AND rm.pubkey IN ( \
+                    SELECT encode(u.agent_owner_pubkey, 'hex') FROM users u \
+                    WHERE u.community_id = w.community_id AND u.pubkey = w.pubkey \
+                      AND u.agent_owner_pubkey IS NOT NULL))))))"
+    )
+}
+
+/// Enabled registrations among `candidates` subscribed to `event` whose agent still
+/// passes `admission`.
 pub async fn subscribed_recipients(
     pool: &PgPool,
     community: CommunityId,
     candidates: &[Vec<u8>],
     event: &str,
+    admission: DeliveryAdmission,
 ) -> Result<Vec<Recipient>> {
     if candidates.is_empty() {
         return Ok(Vec::new());
     }
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
-    let rows = sqlx::query(
-        r#"
-        SELECT pubkey, generation FROM maxplayer_agent_webhooks
-        WHERE community_id = $1 AND enabled AND pubkey = ANY($2) AND $3 = ANY(events)
-        ORDER BY pubkey
-        "#,
-    )
-    .bind(community.as_uuid())
-    .bind(candidates)
-    .bind(event)
-    .fetch_all(&mut *conn)
-    .await?;
+    let sql = format!(
+        "SELECT w.pubkey, w.generation FROM maxplayer_agent_webhooks w \
+         WHERE w.community_id = $1 AND w.enabled AND w.pubkey = ANY($2) AND $3 = ANY(w.events) \
+           AND {} \
+         ORDER BY w.pubkey",
+        admitted_sql("$4", "$5", "$6")
+    );
+    // The format! inputs are fixed SQL fragments; caller data is bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community.as_uuid())
+        .bind(candidates)
+        .bind(event)
+        .bind(admission.require_membership)
+        .bind(admission.allow_owner_membership)
+        .bind(admission.require_allowlist)
+        .fetch_all(&mut *conn)
+        .await?;
     rows.into_iter()
         .map(|row| {
             Ok(Recipient {
@@ -346,32 +376,47 @@ pub async fn subscribed_recipients(
         .collect()
 }
 
+// A fold takes the newest message's id, actor and time, keeps the queued ping's own
+// `id` and due time, and counts itself in `coalesced`. A new row is inserted only while
+// the agent has fewer than `$9` queued deliveries; a fold is always taken.
 const ENQUEUE_MESSAGE: &str = r#"
     INSERT INTO maxplayer_webhook_outbox
         (community_id, id, pubkey, generation, event, team, payload, next_attempt_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    SELECT $1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, $8::timestamptz
+    WHERE (SELECT count(*) FROM maxplayer_webhook_outbox q
+           WHERE q.community_id = $1 AND q.pubkey = $3
+             AND q.state IN ('pending', 'sending')) < $9
+       OR EXISTS (SELECT 1 FROM maxplayer_webhook_outbox q
+           WHERE q.community_id = $1 AND q.pubkey = $3 AND q.team = $6
+             AND q.state = 'pending' AND q.event = 'team.message' AND q.coalescing)
     ON CONFLICT (community_id, pubkey, team)
-        WHERE state = 'pending' AND event = 'team.message' AND attempts = 0
+        WHERE state = 'pending' AND event = 'team.message' AND coalescing
     DO UPDATE SET
-        payload = jsonb_set(
-            jsonb_set(maxplayer_webhook_outbox.payload, '{message_id}',
-                      EXCLUDED.payload -> 'message_id'),
-            '{coalesced}',
-            to_jsonb(COALESCE((maxplayer_webhook_outbox.payload ->> 'coalesced')::int, 1) + 1)),
+        payload = maxplayer_webhook_outbox.payload
+            || jsonb_build_object(
+                'message_id', EXCLUDED.payload -> 'message_id',
+                'actor', EXCLUDED.payload -> 'actor',
+                'created_at', EXCLUDED.payload -> 'created_at',
+                'coalesced',
+                COALESCE((maxplayer_webhook_outbox.payload ->> 'coalesced')::int, 1) + 1),
         generation = EXCLUDED.generation
 "#;
 
 const ENQUEUE_OTHER: &str = r#"
     INSERT INTO maxplayer_webhook_outbox
         (community_id, id, pubkey, generation, event, team, payload, next_attempt_at)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+    SELECT $1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, $8::timestamptz
+    WHERE (SELECT count(*) FROM maxplayer_webhook_outbox q
+           WHERE q.community_id = $1 AND q.pubkey = $3
+             AND q.state IN ('pending', 'sending')) < $9
     ON CONFLICT DO NOTHING
 "#;
 
-/// Queue deliveries. A `team.message` for an (agent, team) that already has an
-/// unattempted pending delivery is folded into it: the queued ping takes the
-/// newest `message_id`, counts the fold in `coalesced` and keeps its due time,
-/// so a burst wakes the agent once.
+/// Queue deliveries. A `team.message` for an (agent, team) that already has a
+/// never-claimed pending delivery is folded into it: the queued ping takes the
+/// newest `message_id`, `actor` and `created_at`, counts the fold in `coalesced`
+/// and keeps its due time, so a burst wakes the agent once. An agent with
+/// [`MAX_QUEUED_PER_AGENT`] queued deliveries gets no new rows until they drain.
 pub async fn enqueue_deliveries(
     pool: &PgPool,
     community: CommunityId,
@@ -401,6 +446,7 @@ pub async fn enqueue_deliveries(
             .bind(d.team)
             .bind(&d.payload)
             .bind(d.due_at)
+            .bind(MAX_QUEUED_PER_AGENT)
             .execute(tx.conn())
             .await?;
     }
@@ -408,7 +454,8 @@ pub async fn enqueue_deliveries(
     Ok(())
 }
 
-/// Communities with a due delivery, in id order after `after`.
+/// Active communities with a due delivery, in id order after `after`. A community
+/// being deleted is skipped; its rows go with the purge.
 pub async fn due_delivery_communities(
     pool: &PgPool,
     after: Option<CommunityId>,
@@ -416,11 +463,13 @@ pub async fn due_delivery_communities(
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
     let ids: Vec<Uuid> = sqlx::query_scalar(
         r#"
-        SELECT DISTINCT community_id FROM maxplayer_webhook_outbox
-        WHERE next_attempt_at <= now()
-          AND (state = 'pending' OR (state = 'sending' AND lease_until < now()))
-          AND ($1::uuid IS NULL OR community_id > $1)
-        ORDER BY community_id
+        SELECT DISTINCT o.community_id FROM maxplayer_webhook_outbox o
+        JOIN communities c ON c.id = o.community_id
+        WHERE o.next_attempt_at <= now()
+          AND (o.state = 'pending' OR (o.state = 'sending' AND o.lease_until < now()))
+          AND c.deletion_state = 'active' AND c.deleted_at IS NULL
+          AND ($1::uuid IS NULL OR o.community_id > $1)
+        ORDER BY o.community_id
         LIMIT 64
         "#,
     )
@@ -431,12 +480,14 @@ pub async fn due_delivery_communities(
 }
 
 /// Exclusively claim due deliveries of one community. Rows whose registration
-/// is gone, disabled or of another generation are failed instead of claimed.
+/// is gone, disabled, of another generation or whose agent no longer passes
+/// `admission` are failed instead of claimed. A claimed row stops coalescing.
 pub async fn claim_due_deliveries(
     pool: &PgPool,
     community: CommunityId,
     limit: i64,
     lease_until: DateTime<Utc>,
+    admission: DeliveryAdmission,
 ) -> Result<Vec<ClaimedDelivery>> {
     let claim_id = Uuid::new_v4();
     let mut tx = crate::begin_community_write_transaction(
@@ -445,46 +496,56 @@ pub async fn claim_due_deliveries(
         crate::observability::WriterOperation::Maintenance,
     )
     .await?;
-    sqlx::query(
-        r#"
-        UPDATE maxplayer_webhook_outbox o SET state = 'failed', claim_id = NULL, lease_until = NULL
-        WHERE o.community_id = $1
-          AND (o.state = 'pending' OR (o.state = 'sending' AND o.lease_until < now()))
-          AND NOT EXISTS (
-              SELECT 1 FROM maxplayer_agent_webhooks w
-              WHERE w.community_id = o.community_id AND w.pubkey = o.pubkey
-                AND w.enabled AND w.generation = o.generation)
-        "#,
-    )
-    .bind(community.as_uuid())
-    .execute(tx.conn())
-    .await?;
-    let rows = sqlx::query(
-        r#"
-        WITH candidates AS (
-            SELECT o.id FROM maxplayer_webhook_outbox o
-            WHERE o.community_id = $1
-              AND o.next_attempt_at <= now()
-              AND (o.state = 'pending' OR (o.state = 'sending' AND o.lease_until < now()))
-            ORDER BY o.next_attempt_at, o.created_at, o.id
-            FOR UPDATE OF o SKIP LOCKED
-            LIMIT $2
-        )
-        UPDATE maxplayer_webhook_outbox o
-        SET state = 'sending', claim_id = $3, lease_until = $4, attempts = o.attempts + 1
-        FROM candidates c, maxplayer_agent_webhooks w
-        WHERE o.community_id = $1 AND o.id = c.id
-          AND w.community_id = o.community_id AND w.pubkey = o.pubkey
-        RETURNING o.id, o.pubkey, o.event, o.payload, o.attempts,
-                  w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until
-        "#,
-    )
-    .bind(community.as_uuid())
-    .bind(limit)
-    .bind(claim_id)
-    .bind(lease_until)
-    .fetch_all(tx.conn())
-    .await?;
+    let fail_stale = format!(
+        "UPDATE maxplayer_webhook_outbox o SET state = 'failed', claim_id = NULL, lease_until = NULL \
+         WHERE o.community_id = $1 \
+           AND (o.state = 'pending' OR (o.state = 'sending' AND o.lease_until < now())) \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM maxplayer_agent_webhooks w \
+               WHERE w.community_id = o.community_id AND w.pubkey = o.pubkey \
+                 AND w.enabled AND w.generation = o.generation AND {})",
+        admitted_sql("$2", "$3", "$4")
+    );
+    sqlx::query(sqlx::AssertSqlSafe(fail_stale))
+        .bind(community.as_uuid())
+        .bind(admission.require_membership)
+        .bind(admission.allow_owner_membership)
+        .bind(admission.require_allowlist)
+        .execute(tx.conn())
+        .await?;
+    // The registration is checked again here: a set, a breaker trip or a ban can
+    // commit between the two statements (READ COMMITTED).
+    let claim = format!(
+        "WITH candidates AS ( \
+             SELECT o.id FROM maxplayer_webhook_outbox o \
+             WHERE o.community_id = $1 \
+               AND o.next_attempt_at <= now() \
+               AND (o.state = 'pending' OR (o.state = 'sending' AND o.lease_until < now())) \
+             ORDER BY o.next_attempt_at, o.created_at, o.id \
+             FOR UPDATE OF o SKIP LOCKED \
+             LIMIT $2 \
+         ) \
+         UPDATE maxplayer_webhook_outbox o \
+         SET state = 'sending', claim_id = $3, lease_until = $4, attempts = o.attempts + 1, \
+             coalescing = FALSE \
+         FROM candidates c, maxplayer_agent_webhooks w \
+         WHERE o.community_id = $1 AND o.id = c.id \
+           AND w.community_id = o.community_id AND w.pubkey = o.pubkey \
+           AND w.enabled AND w.generation = o.generation AND {} \
+         RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, \
+                   w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until",
+        admitted_sql("$5", "$6", "$7")
+    );
+    let rows = sqlx::query(sqlx::AssertSqlSafe(claim))
+        .bind(community.as_uuid())
+        .bind(limit)
+        .bind(claim_id)
+        .bind(lease_until)
+        .bind(admission.require_membership)
+        .bind(admission.allow_owner_membership)
+        .bind(admission.require_allowlist)
+        .fetch_all(tx.conn())
+        .await?;
     tx.commit().await?;
     rows.into_iter()
         .map(|row| {
@@ -493,9 +554,11 @@ pub async fn claim_due_deliveries(
                 id: row.try_get("id")?,
                 claim_id,
                 pubkey: row.try_get("pubkey")?,
+                generation: row.try_get("generation")?,
                 event: row.try_get("event")?,
                 payload: row.try_get("payload")?,
                 attempt: row.try_get("attempts")?,
+                lease_until,
                 url: row.try_get("url")?,
                 secret_enc: row.try_get("secret_enc")?,
                 prev_secret_enc: row.try_get("prev_secret_enc")?,
@@ -536,6 +599,8 @@ pub enum DeliveryOutcome {
     },
 }
 
+// A delivery that failed for good (retries exhausted or a final answer) counts toward
+// the breaker: the spec's "20 consecutive failed deliveries spanning 24 hours".
 const FAILURE_HEALTH: &str = r#"
     UPDATE maxplayer_agent_webhooks SET
         last_delivery_at = now(),
@@ -551,12 +616,21 @@ const FAILURE_HEALTH: &str = r#"
             WHEN consecutive_failures + 1 >= $5
              AND COALESCE(first_failure_at, now()) <= now() - make_interval(secs => $6)
             THEN FALSE ELSE enabled END
-    WHERE community_id = $1 AND pubkey = $2
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $7
     RETURNING enabled
 "#;
 
+// A failed attempt that will be retried shows in the health but does not count yet.
+const RETRY_HEALTH: &str = r#"
+    UPDATE maxplayer_agent_webhooks SET
+        last_delivery_at = now(), last_status = $3, last_error = $4
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $5
+"#;
+
 /// Record a delivery's outcome on its outbox row (only while this claim still
-/// holds it) and on the registration's health. Returns `true` when the
+/// holds it) and on the registration's health (only while the registration is
+/// still the generation the row was queued for, so a late answer for an old URL
+/// does not mark a replaced one as failing). Returns `true` when the
 /// registration is disabled after this outcome (the breaker is open).
 pub async fn finish_delivery(
     pool: &PgPool,
@@ -605,17 +679,27 @@ pub async fn finish_delivery(
                     UPDATE maxplayer_agent_webhooks SET
                         last_delivery_at = now(), last_status = $3, last_error = NULL,
                         consecutive_failures = 0, first_failure_at = NULL
-                    WHERE community_id = $1 AND pubkey = $2
+                    WHERE community_id = $1 AND pubkey = $2 AND generation = $4
                     "#,
                 )
                 .bind(delivery.community.as_uuid())
                 .bind(&delivery.pubkey)
                 .bind(*status)
+                .bind(delivery.generation)
                 .execute(tx.conn())
                 .await?;
             }
-            DeliveryOutcome::Retry { status, error, .. }
-            | DeliveryOutcome::Failed { status, error } => {
+            DeliveryOutcome::Retry { status, error, .. } => {
+                sqlx::query(RETRY_HEALTH)
+                    .bind(delivery.community.as_uuid())
+                    .bind(&delivery.pubkey)
+                    .bind(*status)
+                    .bind(error)
+                    .bind(delivery.generation)
+                    .execute(tx.conn())
+                    .await?;
+            }
+            DeliveryOutcome::Failed { status, error } => {
                 let enabled: Option<bool> = sqlx::query_scalar(FAILURE_HEALTH)
                     .bind(delivery.community.as_uuid())
                     .bind(&delivery.pubkey)
@@ -623,6 +707,7 @@ pub async fn finish_delivery(
                     .bind(error)
                     .bind(BREAKER_FAILURES)
                     .bind(BREAKER_SPAN_SECS as f64)
+                    .bind(delivery.generation)
                     .fetch_optional(tx.conn())
                     .await?;
                 disabled = enabled == Some(false);
@@ -633,7 +718,34 @@ pub async fn finish_delivery(
     Ok(disabled)
 }
 
-/// Delete delivered and failed rows older than the retention window.
+/// Active communities with delivered or failed rows past the retention window, in id
+/// order after `after`. Read from the table, so nothing is missed after a restart.
+pub async fn prunable_communities(
+    pool: &PgPool,
+    after: Option<CommunityId>,
+) -> Result<Vec<CommunityId>> {
+    let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
+    let ids: Vec<Uuid> = sqlx::query_scalar(
+        r#"
+        SELECT DISTINCT o.community_id FROM maxplayer_webhook_outbox o
+        JOIN communities c ON c.id = o.community_id
+        WHERE o.state IN ('done', 'failed')
+          AND o.created_at < now() - make_interval(secs => $2)
+          AND c.deletion_state = 'active' AND c.deleted_at IS NULL
+          AND ($1::uuid IS NULL OR o.community_id > $1)
+        ORDER BY o.community_id
+        LIMIT 64
+        "#,
+    )
+    .bind(after.map(|c| *c.as_uuid()))
+    .bind(OUTBOX_RETENTION_SECS as f64)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(ids.into_iter().map(CommunityId::from_uuid).collect())
+}
+
+/// Delete up to [`PRUNE_BATCH`] delivered and failed rows older than the retention
+/// window. Returns how many went; call again while it returns a full batch.
 pub async fn prune_outbox(pool: &PgPool, community: CommunityId) -> Result<u64> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
@@ -644,12 +756,16 @@ pub async fn prune_outbox(pool: &PgPool, community: CommunityId) -> Result<u64> 
     let n = sqlx::query(
         r#"
         DELETE FROM maxplayer_webhook_outbox
-        WHERE community_id = $1 AND state IN ('done', 'failed')
-          AND created_at < now() - make_interval(secs => $2)
+        WHERE community_id = $1 AND id IN (
+            SELECT id FROM maxplayer_webhook_outbox
+            WHERE community_id = $1 AND state IN ('done', 'failed')
+              AND created_at < now() - make_interval(secs => $2)
+            LIMIT $3)
         "#,
     )
     .bind(community.as_uuid())
     .bind(OUTBOX_RETENTION_SECS as f64)
+    .bind(PRUNE_BATCH)
     .execute(tx.conn())
     .await?
     .rows_affected();
@@ -668,14 +784,14 @@ impl Db {
         get_webhook(&self.pool, community, pubkey).await
     }
 
-    /// MAXPLAYER: create or update an agent's webhook registration.
+    /// MAXPLAYER: create or update an agent's webhook registration; `true` when created.
     #[datastore_span(name = "maxplayer_set_webhook", system = "postgresql")]
     pub async fn maxplayer_set_webhook(
         &self,
         community: CommunityId,
         pubkey: &[u8],
         set: WebhookSet<'_>,
-    ) -> Result<WebhookRecord> {
+    ) -> Result<(WebhookRecord, bool)> {
         set_webhook(&self.pool, community, pubkey, set).await
     }
 
@@ -701,15 +817,16 @@ impl Db {
         delete_webhook(&self.pool, community, pubkey).await
     }
 
-    /// MAXPLAYER: enabled registrations among `candidates` subscribed to `event`.
+    /// MAXPLAYER: enabled, admitted registrations among `candidates` subscribed to `event`.
     #[datastore_span(name = "maxplayer_webhook_recipients", system = "postgresql")]
     pub async fn maxplayer_webhook_recipients(
         &self,
         community: CommunityId,
         candidates: &[Vec<u8>],
         event: &str,
+        admission: DeliveryAdmission,
     ) -> Result<Vec<Recipient>> {
-        subscribed_recipients(&self.pool, community, candidates, event).await
+        subscribed_recipients(&self.pool, community, candidates, event, admission).await
     }
 
     /// MAXPLAYER: queue webhook deliveries.
@@ -738,8 +855,9 @@ impl Db {
         community: CommunityId,
         limit: i64,
         lease_until: DateTime<Utc>,
+        admission: DeliveryAdmission,
     ) -> Result<Vec<ClaimedDelivery>> {
-        claim_due_deliveries(&self.pool, community, limit, lease_until).await
+        claim_due_deliveries(&self.pool, community, limit, lease_until, admission).await
     }
 
     /// MAXPLAYER: record a webhook delivery's outcome.
@@ -752,7 +870,16 @@ impl Db {
         finish_delivery(&self.pool, delivery, outcome).await
     }
 
-    /// MAXPLAYER: prune old delivered/failed webhook rows.
+    /// MAXPLAYER: communities with webhook rows to prune.
+    #[datastore_span(name = "maxplayer_prunable_webhook_communities", system = "postgresql")]
+    pub async fn maxplayer_prunable_webhook_communities(
+        &self,
+        after: Option<CommunityId>,
+    ) -> Result<Vec<CommunityId>> {
+        prunable_communities(&self.pool, after).await
+    }
+
+    /// MAXPLAYER: prune one batch of old delivered/failed webhook rows.
     #[datastore_span(name = "maxplayer_prune_webhook_outbox", system = "postgresql")]
     pub async fn maxplayer_prune_webhook_outbox(&self, community: CommunityId) -> Result<u64> {
         prune_outbox(&self.pool, community).await

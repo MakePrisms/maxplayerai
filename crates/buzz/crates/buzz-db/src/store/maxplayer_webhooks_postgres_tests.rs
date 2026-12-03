@@ -3,7 +3,8 @@
 //! fence and purge are covered in
 //! `deletion::postgres_tests::maxplayer_webhooks_are_fenced_and_purged`.
 use crate::maxplayer_webhooks::{
-    ClaimedDelivery, DeliveryOutcome, NewDelivery, WebhookSet, BREAKER_FAILURES,
+    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, WebhookSet,
+    BREAKER_FAILURES, MAX_QUEUED_PER_AGENT,
 };
 use crate::{Db, DbConfig};
 use buzz_core::CommunityId;
@@ -38,6 +39,13 @@ async fn create_community(pool: &PgPool) -> CommunityId {
     CommunityId::from_uuid(id)
 }
 
+/// An open relay: no membership, owner or allowlist requirement.
+const OPEN: DeliveryAdmission = DeliveryAdmission {
+    require_membership: false,
+    allow_owner_membership: false,
+    require_allowlist: false,
+};
+
 fn events() -> Vec<String> {
     vec!["team.message".into(), "team.member_joined".into()]
 }
@@ -51,10 +59,12 @@ async fn register(db: &Db, community: CommunityId, pubkey: &[u8], url: &str) -> 
             url,
             events: &events,
             secret_enc: Some("sealed-1"),
+            fallback_secret_enc: None,
         },
     )
     .await
     .expect("set webhook")
+    .0
     .generation
 }
 
@@ -70,7 +80,14 @@ fn ping(pubkey: &[u8], generation: i64, event: &str, team: Uuid, message: &str) 
         generation,
         event: event.to_owned(),
         team: Some(team),
-        payload: json!({ "id": id, "event": event, "team": team.to_string(), "message_id": message }),
+        payload: json!({
+            "id": id,
+            "event": event,
+            "team": team.to_string(),
+            "message_id": message,
+            "actor": { "pubkey": format!("author-of-{message}") },
+            "created_at": message.len(),
+        }),
         due_at: Utc::now() - TimeDelta::seconds(1),
     }
 }
@@ -90,7 +107,12 @@ async fn rows(
 }
 
 async fn claim(db: &Db, community: CommunityId) -> Vec<ClaimedDelivery> {
-    db.maxplayer_claim_webhook_deliveries(community, 16, Utc::now() + TimeDelta::seconds(30))
+    db.maxplayer_claim_webhook_deliveries(
+        community,
+        16,
+        Utc::now() + TimeDelta::seconds(30),
+        OPEN,
+    )
         .await
         .expect("claim")
 }
@@ -114,7 +136,7 @@ async fn registration_lifecycle() {
     );
 
     let only_messages = vec!["team.message".to_owned()];
-    let kept = db
+    let (kept, _) = db
         .maxplayer_set_webhook(
             community,
             &agent,
@@ -122,13 +144,14 @@ async fn registration_lifecycle() {
                 url: "https://b.example/h",
                 events: &only_messages,
                 secret_enc: None,
+                fallback_secret_enc: Some("unused-fallback"),
             },
         )
         .await
         .unwrap();
     assert_eq!(
         kept.secret_enc, "sealed-1",
-        "an update without a secret keeps it"
+        "an update without a secret keeps it, ignoring the fallback"
     );
     assert_eq!(kept.url, "https://b.example/h");
     assert_eq!(kept.events, only_messages);
@@ -148,7 +171,7 @@ async fn registration_lifecycle() {
     assert_eq!(rotated.prev_secret_enc.as_deref(), Some("sealed-1"));
     assert!(rotated.prev_secret_until.is_some());
 
-    let replaced = db
+    let (replaced, _) = db
         .maxplayer_set_webhook(
             community,
             &agent,
@@ -156,6 +179,7 @@ async fn registration_lifecycle() {
                 url: "https://b.example/h",
                 events: &only_messages,
                 secret_enc: Some("sealed-3"),
+                fallback_secret_enc: None,
             },
         )
         .await
@@ -231,6 +255,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
             url: "https://b.example",
             events: &only_joins,
             secret_enc: Some("s"),
+            fallback_secret_enc: None,
         },
     )
     .await
@@ -245,7 +270,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
 
     let candidates = vec![a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec()];
     let messages = db
-        .maxplayer_webhook_recipients(community, &candidates, "team.message")
+        .maxplayer_webhook_recipients(community, &candidates, "team.message", OPEN)
         .await
         .unwrap();
     assert_eq!(
@@ -256,7 +281,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
         vec![a.to_vec()]
     );
     let joins = db
-        .maxplayer_webhook_recipients(community, &candidates, "team.member_joined")
+        .maxplayer_webhook_recipients(community, &candidates, "team.member_joined", OPEN)
         .await
         .unwrap();
     assert_eq!(
@@ -264,7 +289,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
         vec![a.to_vec(), b.to_vec()]
     );
     assert!(db
-        .maxplayer_webhook_recipients(community, &[], "team.message")
+        .maxplayer_webhook_recipients(community, &[], "team.message", OPEN)
         .await
         .unwrap()
         .is_empty());
@@ -304,6 +329,10 @@ async fn message_pings_coalesce_until_claimed() {
         .unwrap();
     assert_eq!(folded.3["message_id"], "m3");
     assert_eq!(folded.3["coalesced"], 3);
+    assert_eq!(
+        folded.3["actor"]["pubkey"], "author-of-m3",
+        "the fold names the newest message's author"
+    );
     assert_eq!(
         queued
             .iter()
@@ -500,7 +529,7 @@ async fn outcomes_health_and_breaker() {
     assert!(!open.enabled);
     assert!(open.disabled_at.is_some());
     assert!(db
-        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.member_joined")
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.member_joined", OPEN)
         .await
         .unwrap()
         .is_empty());
@@ -553,3 +582,424 @@ async fn outcomes_health_and_breaker() {
     assert_eq!((ok.consecutive_failures, ok.last_status), (0, Some(204)));
     assert!(ok.last_error.is_none());
 }
+
+async fn set_with(
+    db: &Db,
+    community: CommunityId,
+    agent: &[u8],
+    secret_enc: Option<&str>,
+    fallback_secret_enc: Option<&str>,
+) -> (crate::maxplayer_webhooks::WebhookRecord, bool) {
+    let events = events();
+    db.maxplayer_set_webhook(
+        community,
+        agent,
+        WebhookSet {
+            url: "https://a.example",
+            events: &events,
+            secret_enc,
+            fallback_secret_enc,
+        },
+    )
+    .await
+    .expect("set webhook")
+}
+
+/// Create-or-update is one statement: a set that creates reports it and stores the
+/// fallback secret; one that updates keeps the stored secret; a set after a delete
+/// creates again instead of failing. (Advisor M5: the read-then-write returned a 500
+/// on a racing delete and could hand out a secret that was overwritten.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn set_creates_or_updates_in_one_statement() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [9u8; 32];
+    let (record, created) = set_with(&db, community, &agent, None, Some("gen-1")).await;
+    assert!(created);
+    assert_eq!(record.secret_enc, "gen-1");
+    let (record, created) = set_with(&db, community, &agent, None, Some("gen-2")).await;
+    assert!(!created, "an existing registration is updated");
+    assert_eq!(record.secret_enc, "gen-1", "a fallback never replaces a secret");
+    let (record, created) = set_with(&db, community, &agent, Some("explicit"), Some("gen-3")).await;
+    assert!(!created);
+    assert_eq!(record.secret_enc, "explicit");
+    assert!(db.maxplayer_delete_webhook(community, &agent).await.unwrap());
+    let (record, created) = set_with(&db, community, &agent, None, Some("gen-4")).await;
+    assert!(created, "a set racing a delete creates a fresh registration");
+    assert_eq!(record.secret_enc, "gen-4");
+    assert_eq!(record.generation, 1);
+}
+
+/// A rate-limit deferral returns a claimed team.message row to pending while a newer
+/// ping for the same (agent, team) is already queued. Both stay; the deferred row does
+/// not reopen for folding, so the next message folds into the newer one. (Advisor H1:
+/// the deferral broke the coalesce index with 23505 and stranded the row.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn deferring_a_claimed_ping_keeps_a_newer_one_queued() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [10u8; 32];
+    let generation = register(&db, community, &agent, "https://a.example").await;
+    let team = Uuid::new_v4();
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(&agent, generation, "team.message", team, "m1")],
+    )
+    .await
+    .unwrap();
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 1);
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(&agent, generation, "team.message", team, "m2")],
+    )
+    .await
+    .unwrap();
+    db.maxplayer_finish_webhook_delivery(
+        &claimed[0],
+        &DeliveryOutcome::Deferred {
+            at: Utc::now() + TimeDelta::seconds(2),
+        },
+    )
+    .await
+    .expect("a deferral next to a newer queued ping must not violate the coalesce index");
+    let queued = rows(db.pool(), community).await;
+    assert_eq!(
+        queued
+            .iter()
+            .map(|(_, s, a, p)| (s.as_str(), *a, p["message_id"].as_str().unwrap()))
+            .collect::<Vec<_>>(),
+        vec![("pending", 0, "m1"), ("pending", 0, "m2")],
+        "the deferral gives the attempt back and keeps both rows"
+    );
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(&agent, generation, "team.message", team, "m3")],
+    )
+    .await
+    .unwrap();
+    let queued = rows(db.pool(), community).await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    assert_eq!(queued[0].3["message_id"], "m1", "the deferred row is not extended");
+    assert_eq!(queued[1].3["message_id"], "m3");
+    assert_eq!(queued[1].3["coalesced"], 2);
+}
+
+/// An outcome for a delivery queued under an older registration does not touch the
+/// replaced registration's health, and a row of an older generation is never claimed.
+/// (Advisor M2.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_stale_generation_outcome_leaves_the_new_registration_alone() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [11u8; 32];
+    let generation = register(&db, community, &agent, "https://old.example").await;
+    let team = Uuid::new_v4();
+    for _ in 0..3 {
+        db.maxplayer_enqueue_webhook_deliveries(
+            community,
+            &[ping(&agent, generation, "team.member_joined", team, "")],
+        )
+        .await
+        .unwrap();
+    }
+    let in_flight = claim(&db, community).await;
+    assert_eq!(in_flight.len(), 3);
+    assert!(in_flight.iter().all(|d| d.generation == generation));
+    register(&db, community, &agent, "https://new.example").await;
+    db.maxplayer_finish_webhook_delivery(
+        &in_flight[0],
+        &DeliveryOutcome::Failed {
+            status: None,
+            error: "request timed out".into(),
+        },
+    )
+    .await
+    .unwrap();
+    db.maxplayer_finish_webhook_delivery(
+        &in_flight[1],
+        &DeliveryOutcome::Retry {
+            status: Some(503),
+            error: "HTTP 503".into(),
+            at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    db.maxplayer_finish_webhook_delivery(&in_flight[2], &DeliveryOutcome::Delivered { status: 200 })
+        .await
+        .unwrap();
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.url, "https://new.example");
+    assert_eq!(
+        (health.consecutive_failures, health.last_error, health.last_status),
+        (0, None, None),
+        "the old URL's answers are not the new one's health"
+    );
+    assert!(
+        claim(&db, community).await.is_empty(),
+        "the retried old-generation row is failed, not claimed"
+    );
+}
+
+/// A failed attempt that will be retried shows in the health but does not count toward
+/// the breaker; only a delivery that failed for good does. (Advisor L5: the spec counts
+/// failed deliveries, and five attempts per delivery tripped it four times too early.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn only_final_failures_count_toward_the_breaker() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [12u8; 32];
+    let generation = register(&db, community, &agent, "https://a.example").await;
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(&agent, generation, "team.member_joined", Uuid::new_v4(), "")],
+    )
+    .await
+    .unwrap();
+    let d = claim(&db, community).await.remove(0);
+    db.maxplayer_finish_webhook_delivery(
+        &d,
+        &DeliveryOutcome::Retry {
+            status: Some(503),
+            error: "HTTP 503".into(),
+            at: Utc::now(),
+        },
+    )
+    .await
+    .unwrap();
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.consecutive_failures, 0);
+    assert_eq!(health.last_status, Some(503));
+    assert_eq!(health.last_error.as_deref(), Some("HTTP 503"));
+    let d = claim(&db, community).await.remove(0);
+    db.maxplayer_finish_webhook_delivery(
+        &d,
+        &DeliveryOutcome::Failed {
+            status: Some(503),
+            error: "HTTP 503".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.consecutive_failures, 1);
+}
+
+/// A banned agent, an agent whose owner is banned and, on a members-only relay, an
+/// agent that is no longer a member get no new pings, and what was queued for them is
+/// failed at claim time instead of sent. (Advisor H3.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn banned_and_removed_agents_get_no_pings() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let pool = db.pool();
+    let (member, banned, owned, owner, gone) =
+        ([21u8; 32], [22u8; 32], [23u8; 32], [24u8; 32], [25u8; 32]);
+    let mut generations = Vec::new();
+    for agent in [member, banned, owned, gone] {
+        generations.push(register(&db, community, &agent, "https://a.example").await);
+    }
+    for key in [member, banned, owned, owner] {
+        sqlx::query(
+            "INSERT INTO relay_members (community_id, pubkey, role) \
+             VALUES ($1, encode($2, 'hex'), 'member')",
+        )
+        .bind(community.as_uuid())
+        .bind(key.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    sqlx::query("INSERT INTO users (community_id, pubkey, agent_owner_pubkey) VALUES ($1, $2, $3)")
+        .bind(community.as_uuid())
+        .bind(owned.as_slice())
+        .bind(owner.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    let team = Uuid::new_v4();
+    // Queued while everyone was admitted.
+    let queued: Vec<NewDelivery> = [member, banned, owned, gone]
+        .iter()
+        .zip(&generations)
+        .map(|(agent, g)| ping(agent, *g, "team.member_joined", team, ""))
+        .collect();
+    db.maxplayer_enqueue_webhook_deliveries(community, &queued)
+        .await
+        .unwrap();
+    for key in [banned, owner] {
+        sqlx::query(
+            "INSERT INTO community_bans (community_id, pubkey, banned, actor_pubkey) \
+             VALUES ($1, $2, true, $2)",
+        )
+        .bind(community.as_uuid())
+        .bind(key.as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let closed = DeliveryAdmission {
+        require_membership: true,
+        ..OPEN
+    };
+    let candidates = vec![member.to_vec(), banned.to_vec(), owned.to_vec(), gone.to_vec()];
+    let db_ref = &db;
+    let to = |admission| {
+        let candidates = candidates.clone();
+        async move {
+            db_ref
+                .maxplayer_webhook_recipients(community, &candidates, "team.member_joined", admission)
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.pubkey)
+                .collect::<Vec<_>>()
+        }
+    };
+    assert_eq!(
+        to(OPEN).await,
+        vec![member.to_vec(), gone.to_vec()],
+        "bans apply on an open relay too, also through the owner"
+    );
+    assert_eq!(
+        to(closed).await,
+        vec![member.to_vec()],
+        "a members-only relay also drops a non-member"
+    );
+    let claimed = db
+        .maxplayer_claim_webhook_deliveries(
+            community,
+            16,
+            Utc::now() + TimeDelta::seconds(30),
+            closed,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        claimed.iter().map(|d| d.pubkey.clone()).collect::<Vec<_>>(),
+        vec![member.to_vec()]
+    );
+    let failed = rows(pool, community)
+        .await
+        .into_iter()
+        .filter(|(_, s, ..)| s == "failed")
+        .count();
+    assert_eq!(failed, 3, "the others' queued pings are failed, not sent");
+}
+
+/// Discovery and pruning read the table and skip a community being deleted; pruning
+/// goes in batches; an agent's queue is capped, but a fold is always taken. (Advisor M1:
+/// pruning only knew communities seen since the process started.)
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn pruning_discovery_and_the_queue_cap() {
+    let db = connect().await;
+    let pool = db.pool();
+    let community = create_community(pool).await;
+    let fenced = create_community(pool).await;
+    let agent = [13u8; 32];
+    let generation = register(&db, community, &agent, "https://a.example").await;
+    let fenced_generation = register(&db, fenced, &agent, "https://a.example").await;
+    let team = Uuid::new_v4();
+    db.maxplayer_enqueue_webhook_deliveries(
+        fenced,
+        &[ping(&agent, fenced_generation, "team.member_joined", team, "")],
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE communities SET deletion_state = 'fenced' WHERE id = $1")
+        .bind(fenced.as_uuid())
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(
+        !db.maxplayer_due_webhook_communities(None)
+            .await
+            .unwrap()
+            .contains(&fenced),
+        "a community being deleted is not polled"
+    );
+
+    // Old finished rows are found from the table alone and pruned.
+    let old: Vec<NewDelivery> = (0..3)
+        .map(|_| ping(&agent, generation, "team.member_joined", team, ""))
+        .collect();
+    db.maxplayer_enqueue_webhook_deliveries(community, &old)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE maxplayer_webhook_outbox SET state = 'done', created_at = now() - interval '25 hours' \
+         WHERE community_id = $1",
+    )
+    .bind(community.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE maxplayer_webhook_outbox SET state = 'done', created_at = now() - interval '25 hours' \
+         WHERE community_id = $1",
+    )
+    .bind(fenced.as_uuid())
+    .execute(pool)
+    .await
+    .unwrap();
+    let prunable = db.maxplayer_prunable_webhook_communities(None).await.unwrap();
+    assert!(prunable.contains(&community));
+    assert!(!prunable.contains(&fenced));
+    assert_eq!(db.maxplayer_prune_webhook_outbox(community).await.unwrap(), 3);
+    assert!(rows(pool, community).await.is_empty());
+
+    // The cap: a full queue takes no new row, but a message still folds.
+    let full: Vec<NewDelivery> = (0..(MAX_QUEUED_PER_AGENT + 5))
+        .map(|_| ping(&agent, generation, "team.member_joined", team, ""))
+        .collect();
+    db.maxplayer_enqueue_webhook_deliveries(community, &full[..full.len() - 6])
+        .await
+        .unwrap();
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(&agent, generation, "team.message", team, "m1")],
+    )
+    .await
+    .unwrap();
+    db.maxplayer_enqueue_webhook_deliveries(community, &full[full.len() - 6..])
+        .await
+        .unwrap();
+    let queued = rows(pool, community).await;
+    assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT, "the queue is capped");
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[
+            ping(&agent, generation, "team.message", team, "m2"),
+            ping(&agent, generation, "team.message", Uuid::new_v4(), "other-team"),
+        ],
+    )
+    .await
+    .unwrap();
+    let queued = rows(pool, community).await;
+    assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT);
+    let folded = queued
+        .iter()
+        .find(|(e, ..)| e == "team.message")
+        .unwrap();
+    assert_eq!(folded.3["message_id"], "m2", "a fold is taken at the cap");
+}
+
