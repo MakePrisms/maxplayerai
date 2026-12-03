@@ -271,6 +271,9 @@ mod checks {
     /// One small JSON document from a host the seat already talks to; a longer wait would only make
     /// a doctor run slower on a relay that is not answering anyway.
     const NIP11_TIMEOUT: Duration = Duration::from_secs(10);
+    /// The planned-maintenance flag is asked only after the relay probe already failed; a short wait
+    /// keeps a down relay host from doubling the doctor's time.
+    const MAINTENANCE_TIMEOUT: Duration = Duration::from_secs(5);
 
     const CREDENTIAL_HELPER_CHECK: &str = "credential helper";
     const KEY_CHECK: &str = "seller key";
@@ -837,10 +840,33 @@ mod checks {
                 "ensure ~/.maxplayer/key exists and is readable (mode 0600)",
             );
         };
-        let outcome = match build_runtime() {
-            Ok(runtime) => runtime.block_on(doctor::probe_relay(&relay_url, &secret, RELAY_TIMEOUT)),
-            Err(error) => Err(error),
+        let runtime = match build_runtime() {
+            Ok(runtime) => runtime,
+            Err(error) => return relay_check_verdict(&relay_url, Err(error), None),
         };
+        let outcome = runtime.block_on(doctor::probe_relay(&relay_url, &secret, RELAY_TIMEOUT));
+        // Only a FAILED probe asks the host whether the outage is planned: a reachable relay needs
+        // no second request.
+        let maintenance = match &outcome {
+            Ok(_) => None,
+            Err(_) => runtime
+                .block_on(maxplayer_core::relay_maintenance::fetch_maintenance(
+                    &relay_url,
+                    MAINTENANCE_TIMEOUT,
+                ))
+                .planned()
+                .cloned(),
+        };
+        relay_check_verdict(&relay_url, outcome, maintenance)
+    }
+
+    /// The relay row from the probe outcome and, for a failed probe, the host's planned-maintenance
+    /// announcement. Split out so every arm is testable without a network.
+    pub(super) fn relay_check_verdict(
+        relay_url: &str,
+        outcome: Result<RelayProbe, String>,
+        maintenance: Option<maxplayer_core::relay_maintenance::PlannedMaintenance>,
+    ) -> Check {
         match outcome {
             Ok(RelayProbe::Authenticated) => {
                 Check::pass(RELAY_CHECK, format!("{relay_url}: connected + NIP-42 authenticated"))
@@ -852,6 +878,20 @@ mod checks {
             // Transient: relay reachability is a live dependency, so a boot-time blip (relay
             // restart, momentary network loss) can clear on a re-run — the seller boot gate retries
             // this before refusing, unlike a misconfiguration such as a missing key.
+            // Planned: still a transient failure (the seat cannot serve without its relay), but the
+            // operator is told it is announced maintenance with an end time, not a misconfiguration.
+            Err(error) if maintenance.is_some() => {
+                let planned = maintenance.expect("checked by the guard");
+                Check::fail_transient(
+                    RELAY_CHECK,
+                    format!("{relay_url}: {error}; {}", planned.summary()),
+                    format!(
+                        "nothing to fix in this seat: the relay operator announced this outage; wait \
+                         until {}, then re-run",
+                        planned.until
+                    ),
+                )
+            }
             Err(error) => Check::fail_transient(
                 RELAY_CHECK,
                 format!("{relay_url}: {error}"),
@@ -3534,6 +3574,41 @@ mod tests {
         assert!(!Check::pass("x", "ok").render().contains("fix:"));
         assert!(Check::fail("x", "bad", "do this").render().contains("(fix: do this)"));
         assert!(Check::warn("x", "hmm", "do this").render().contains("(fix: do this)"));
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn relay_row_names_announced_maintenance_only_when_the_probe_failed() {
+        use maxplayer_core::doctor::RelayProbe;
+        use maxplayer_core::relay_maintenance::PlannedMaintenance;
+
+        let planned = PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: "relay upgrade".to_owned(),
+            retry_after_secs: Some(30),
+        };
+        let url = "wss://relay.example";
+
+        let down = checks::relay_check_verdict(url, Err("connect: HTTP error: 503".into()), Some(planned.clone()));
+        assert_eq!(down.status, Status::Fail);
+        assert!(down.transient, "a planned outage still clears on its own, so the boot gate may retry it");
+        assert!(down.detail.contains("HTTP error: 503"), "{}", down.detail);
+        assert!(down.detail.contains("PLANNED MAINTENANCE until 2026-12-03T18:00:00Z"), "{}", down.detail);
+        assert!(down.detail.contains("not a crash"), "{}", down.detail);
+        let hint = down.hint.clone().unwrap_or_default();
+        assert!(hint.contains("wait until 2026-12-03T18:00:00Z"), "{hint}");
+        assert!(!hint.contains("relay_url"), "a planned outage is not a config problem: {hint}");
+
+        let crashed = checks::relay_check_verdict(url, Err("connect: connection refused".into()), None);
+        assert_eq!(crashed.status, Status::Fail);
+        assert!(crashed.transient);
+        assert!(!crashed.detail.contains("MAINTENANCE"), "{}", crashed.detail);
+        assert!(crashed.hint.unwrap_or_default().contains("relay_url"));
+
+        // A reachable relay passes even if a flag is (still) published.
+        let up = checks::relay_check_verdict(url, Ok(RelayProbe::Authenticated), Some(planned));
+        assert_eq!(up.status, Status::Pass);
+        assert!(!up.detail.contains("MAINTENANCE"), "{}", up.detail);
     }
 
     // Issue #107: a missing seller key must BLOCK `maxplayer seller` (Fail, not Warn) and carry a fix hint.

@@ -388,8 +388,11 @@ async fn dispatch_async(state: &McpState, request: &McpRequest) -> Value {
             .await
             {
                 Ok(Ok(result)) => ok(id, result),
-                Ok(Err(message)) => tool_error(id, message),
-                Err(_) => tool_error(id, deadline_message(tool, deadline)),
+                Ok(Err(message)) => tool_error(id, with_relay_maintenance(state, message).await),
+                Err(_) => tool_error(
+                    id,
+                    with_relay_maintenance(state, deadline_message(tool, deadline)).await,
+                ),
             }
         }
         other => error_response(id, -32601, format!("method not found: {other}")),
@@ -982,6 +985,69 @@ fn error_response(id: Value, code: i32, message: String) -> Value {
     })
 }
 
+/// Lowercased fragments of a tool error that may come from an unreachable relay. Only such an error
+/// pays for the planned-maintenance question; an argument refusal never asks the network.
+const RELAY_TROUBLE_MARKERS: &[&str] = &[
+    "relay",
+    "connect",
+    "timed out",
+    "timeout",
+    "deadline",
+    "unreachable",
+    "http error",
+    "502",
+    "503",
+    "504",
+];
+
+/// Whether a tool error is worth asking the relay host about planned maintenance.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+fn may_be_relay_outage(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    RELAY_TROUBLE_MARKERS.iter().any(|marker| lower.contains(marker))
+}
+
+/// The error with the host's planned-maintenance announcement appended on its own line, so the
+/// original text still starts the message (readers match on it) and an agent reading the error
+/// learns the outage is announced, until when, and that it is not a crash.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+fn append_maintenance(
+    message: String,
+    planned: Option<&maxplayer_core::relay_maintenance::PlannedMaintenance>,
+) -> String {
+    match planned {
+        Some(planned) => format!("{message}\nRelay status: {}", planned.summary()),
+        None => message,
+    }
+}
+
+/// How long a failed tool call may spend asking about planned maintenance.
+#[cfg(feature = "wallet")]
+const MAINTENANCE_CHECK_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// [`append_maintenance`] for a live error: asks the configured relay's host only when the error may
+/// be a relay outage ([`may_be_relay_outage`]), bounded by [`MAINTENANCE_CHECK_TIMEOUT`]. A host
+/// that cannot be asked leaves the error unchanged.
+async fn with_relay_maintenance(state: &McpState, message: String) -> String {
+    #[cfg(feature = "wallet")]
+    {
+        if !may_be_relay_outage(&message) {
+            return message;
+        }
+        let status = maxplayer_core::relay_maintenance::fetch_maintenance(
+            &state.home.config.relay_url,
+            MAINTENANCE_CHECK_TIMEOUT,
+        )
+        .await;
+        append_maintenance(message, status.planned())
+    }
+    #[cfg(not(feature = "wallet"))]
+    {
+        let _ = state;
+        message
+    }
+}
+
 /// Every tool error (daemon refusal, deadline, moved tool, never-echo refusal) flows through here,
 /// so every one carries the debugging-guide line (see [`tool_error_guide_line`]).
 fn tool_error(id: Value, message: String) -> Value {
@@ -1089,6 +1155,117 @@ mod tests {
         let text = tool_error_text(git);
         assert!(!text.contains("maxplayer account link"), "{text}");
         assert!(text.starts_with(git), "{text}");
+    }
+
+    #[test]
+    fn only_errors_that_may_be_a_relay_outage_ask_about_maintenance() {
+        for relay_trouble in [
+            "relay not connected",
+            "get_job: failed to connect to wss://relay.maxplayer.ai: HTTP error: 503 Service Unavailable",
+            "no relay accepted event",
+            "maxplayer daemon did not answer within the tool deadline (15s) for get_job",
+            "request timed out",
+        ] {
+            assert!(may_be_relay_outage(relay_trouble), "{relay_trouble}");
+        }
+        for local in [
+            "amount_sats must be 0 when payment is none",
+            "unknown tool: frobnicate",
+            "job_id must be 64 hex characters",
+        ] {
+            assert!(!may_be_relay_outage(local), "{local}");
+        }
+    }
+
+    #[test]
+    fn an_announced_outage_is_appended_after_the_original_error() {
+        use maxplayer_core::relay_maintenance::PlannedMaintenance;
+        let planned = PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: "relay upgrade".to_owned(),
+            retry_after_secs: Some(30),
+        };
+        let original = "relay not connected".to_owned();
+        assert_eq!(append_maintenance(original.clone(), None), original);
+        let message = append_maintenance(original.clone(), Some(&planned));
+        assert!(message.starts_with("relay not connected\nRelay status: "), "{message}");
+        assert!(message.contains("PLANNED MAINTENANCE until 2026-12-03T18:00:00Z"), "{message}");
+        let text = tool_error_text(&message);
+        assert!(text.starts_with(&original), "{text}");
+        assert!(text.ends_with(&tool_error_guide_line()), "{text}");
+    }
+
+    /// A one-thread HTTP server answering every request with `response`; returns its ws:// url.
+    #[cfg(feature = "wallet")]
+    fn serve_http(response: String) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn a_relay_error_names_the_hosts_announced_maintenance() {
+        let body = serde_json::json!({
+            "maintenance": true, "planned": true, "until": "2999-01-01T00:00:00Z",
+            "reason": "relay upgrade", "retry_after_secs": 30
+        })
+        .to_string();
+        let relay = serve_http(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let root = temp_home("maintenance");
+        let mut state = state_at(&root);
+        state.home.config.relay_url = relay;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+
+        let relay_error = runtime.block_on(with_relay_maintenance(&state, "relay not connected".into()));
+        assert!(relay_error.starts_with("relay not connected\nRelay status: the relay is in PLANNED MAINTENANCE until 2999-01-01T00:00:00Z"), "{relay_error}");
+        assert!(relay_error.contains("(reason: \"relay upgrade\")"), "{relay_error}");
+
+        // An error that cannot be a relay outage is returned untouched, without asking.
+        let local = runtime.block_on(with_relay_maintenance(&state, "unknown tool: frobnicate".into()));
+        assert_eq!(local, "unknown tool: frobnicate");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn a_relay_error_is_unchanged_when_nothing_is_announced_or_the_host_is_down() {
+        let not_found = serve_http(
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
+        );
+        let closed = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let url = format!("ws://{}", listener.local_addr().expect("addr"));
+            drop(listener);
+            url
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        for relay in [not_found, closed] {
+            let root = temp_home("maintenance-none");
+            let mut state = state_at(&root);
+            state.home.config.relay_url = relay.clone();
+            let message = runtime.block_on(with_relay_maintenance(&state, "relay not connected".into()));
+            assert_eq!(message, "relay not connected", "{relay}");
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

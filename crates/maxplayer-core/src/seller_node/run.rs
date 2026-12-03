@@ -2395,6 +2395,38 @@ fn resume_action(
 }
 
 #[cfg(test)]
+mod relay_maintenance_note_tests {
+    use super::{maintenance_check_due, relay_maintenance_line, MAINTENANCE_CHECK_INTERVAL};
+    use crate::relay_maintenance::PlannedMaintenance;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn the_host_is_asked_at_most_once_per_interval() {
+        let now = Instant::now();
+        assert!(maintenance_check_due(None, now), "the first disconnect asks");
+        assert!(!maintenance_check_due(Some(now), now + Duration::from_secs(5)));
+        assert!(!maintenance_check_due(
+            Some(now),
+            now + MAINTENANCE_CHECK_INTERVAL - Duration::from_secs(1)
+        ));
+        assert!(maintenance_check_due(Some(now), now + MAINTENANCE_CHECK_INTERVAL));
+    }
+
+    #[test]
+    fn the_line_says_planned_and_that_the_node_reconnects() {
+        let line = relay_maintenance_line(&PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: "relay upgrade".to_owned(),
+            retry_after_secs: Some(30),
+        });
+        assert!(line.starts_with("seller node relay DOWN (planned): "), "{line}");
+        assert!(line.contains("PLANNED MAINTENANCE until 2026-12-03T18:00:00Z"), "{line}");
+        assert!(line.contains("reconnecting on its own"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+}
+
+#[cfg(test)]
 mod resume_action_tests {
     use super::{resume_action, ResumeAction};
     use crate::seller_node::store::JobState;
@@ -5659,6 +5691,40 @@ impl std::fmt::Display for DrainLeft {
     }
 }
 
+/// Shortest gap between two planned-maintenance questions after relay disconnects. A relay that
+/// stays down makes the SDK reconnect (and disconnect) every few seconds; one line per window is
+/// enough for an operator, and the host is not asked on every retry.
+const MAINTENANCE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// How long the background maintenance question may take; it never blocks the run loop.
+const MAINTENANCE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a disconnect at `now` should ask the relay host about planned maintenance.
+fn maintenance_check_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= MAINTENANCE_CHECK_INTERVAL)
+}
+
+/// The operator line for a disconnect the relay host announced as planned maintenance.
+fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance) -> String {
+    format!(
+        "seller node relay DOWN (planned): {}; the node keeps reconnecting on its own and resumes when the relay is back",
+        planned.summary()
+    )
+}
+
+/// Ask the relay host, off the run loop, whether this disconnect is announced maintenance, and
+/// print one line when it is. Nothing is printed when no outage is announced or the host cannot be
+/// asked: the existing reconnect lines already cover an unplanned outage.
+fn spawn_relay_maintenance_note(relay_url: String) {
+    tokio::spawn(async move {
+        let status =
+            crate::relay_maintenance::fetch_maintenance(&relay_url, MAINTENANCE_CHECK_TIMEOUT).await;
+        if let Some(planned) = status.planned() {
+            opline!("{}", relay_maintenance_line(planned));
+        }
+    });
+}
+
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
     node: SellerNode,
@@ -7462,6 +7528,9 @@ impl SellerNodeRunner {
         // A boot that signs in lazily (first AUTH after the boot REQs) keeps its replay through that
         // one sign-in; any other Authenticated is a re-challenge or a reconnect and ends it.
         let mut lazy_boot_auth = !matches!(self.boot_auth, AuthWait::Authenticated);
+        // When the relay socket drops, the host is asked (at most once per
+        // [`MAINTENANCE_CHECK_INTERVAL`]) whether the outage is announced maintenance.
+        let mut last_maintenance_check: Option<std::time::Instant> = None;
         // Heartbeat supervision (probe + publish + watchdog + recovery), single-flight.
         let mut supervision: Option<SupervisionFuture> = None;
         // Set while a recovery is reconnecting: nothing on the loop may issue a long-lived REQ then
@@ -8302,6 +8371,15 @@ impl SellerNodeRunner {
                         Ok(RelayNotification::RelayStatus { status })
                             if status != nostr_sdk::prelude::RelayStatus::Connected =>
                         {
+                            if matches!(
+                                status,
+                                nostr_sdk::prelude::RelayStatus::Disconnected
+                                    | nostr_sdk::prelude::RelayStatus::Terminated
+                            ) && maintenance_check_due(last_maintenance_check, std::time::Instant::now())
+                            {
+                                last_maintenance_check = Some(std::time::Instant::now());
+                                spawn_relay_maintenance_note(self.relay_url.clone());
+                            }
                             // A reconnect follows: its resubscribe is not the boot replay.
                             queue_full.end_boot_replay();
                             nip42_authed = false;

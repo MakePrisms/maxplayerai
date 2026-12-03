@@ -131,6 +131,7 @@ pub mod relay_transport;
 /// push token" is a safety verdict, so it is compiled and tested on every feature set. Only the one
 /// HTTP GET inside it needs `git-delivery`, which is the feature that carries `reqwest`.
 pub mod relay_info;
+pub mod relay_maintenance;
 pub mod runtime_guard;
 /// The resolver a contained job can actually reach, and the `/etc/resolv.conf` that names it.
 /// Ungated for the same reason as [`sandbox_net`] below: under gVisor a job that cannot resolve
