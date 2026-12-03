@@ -5357,6 +5357,9 @@ mod tests {
     fn doctor_runsc_sessions_reports_the_gate_verdict() {
         use checks::check_sandbox_runsc_sessions_with;
         use maxplayer_core::home::{SandboxConfig, SandboxMode, SessionsConfig};
+        // Both the FAIL and the WARN row say what `enabled = false` would cost, in full.
+        const FALSE_COSTS: &str = "also stops hook agents in this home from taking follow-up turns \
+                                   and removes the buyer's reply tool";
         let on = SessionsConfig {
             enabled: Some(true),
             ..Default::default()
@@ -5393,7 +5396,7 @@ mod tests {
             "names the other way out, which keeps hook sessions: {rendered}"
         );
         assert!(
-            rendered.contains("also stops hook agents in this home from taking follow-up turns"),
+            rendered.contains(FALSE_COSTS),
             "says what false would cost: {rendered}"
         );
         assert!(
@@ -5449,11 +5452,7 @@ mod tests {
                 rendered.contains("Do not set [sessions] enabled = false to silence this"),
                 "never offers turning sessions off as the fix: {rendered}"
             );
-            assert!(
-                rendered
-                    .contains("also stops hook agents in this home from taking follow-up turns"),
-                "{rendered}"
-            );
+            assert!(rendered.contains(FALSE_COSTS), "{rendered}");
             assert!(
                 rendered.contains("--overlay2=none"),
                 "names the fix: {rendered}"

@@ -443,7 +443,7 @@ agent's own conversation under `~/.claude` or `~/.codex`, so turn 2 would start 
 seat therefore offers session jobs only when docker's runtime named `runsc` has `--overlay2=none`.
 A seller that is already running when this happens keeps taking single-turn jobs; a seller that
 starts with `[sessions] enabled = true` and no flag refuses to start until the flag is set or
-`[sessions]` is off; one with `enabled` unset starts single-turn.
+`enabled = true` is removed; one with `enabled` unset starts single-turn.
 
 **Fix:**
 

@@ -230,8 +230,9 @@ a sandbox-private overlay and **discards it when the container stops** — the a
 `~/.claude`/`~/.codex` included, so the next turn would start with nothing. So a runsc seat
 advertises session jobs **only** when docker's runtime named `runsc` has `--overlay2=none` in its
 `runtimeArgs`. **If the flag is missing and you set `[sessions] enabled = true`, the seller refuses
-to start** (`maxplayer doctor`: `FAIL sandbox runsc sessions`, with the fix): set the flag, or turn
-`[sessions]` off to run single-turn only. If `enabled` is unset (sessions are on by default), the
+to start** (`maxplayer doctor`: `FAIL sandbox runsc sessions`, with the fix): set the flag, or
+remove `enabled = true` to run single-turn only. Do not set it to `false` instead: that also stops
+any hook agent in this home from taking follow-up turns and removes the buyer's `reply` tool. If `enabled` is unset (sessions are on by default), the
 same row is a WARN instead: the seat starts, takes single-turn jobs and offers no sessions until the
 flag is set. If `docker info` cannot be read at startup, the row is a WARN and the seat starts
 without offering sessions. If the flag disappears while the seller runs, it logs one
@@ -240,7 +241,8 @@ single-turn jobs. The seat re-reads this at boot and on every heartbeat.
 
 **Session disk budget.** Parked sessions on one seat may use up to `[sessions] disk_budget_bytes`;
 the oldest parked session is evicted first when the sum goes over. Unset, the budget is 5 GiB, or
-20 GiB when you set `[sessions] enabled = true`. Set `enabled = false` to run single-turn jobs only.
+20 GiB when you set `[sessions] enabled = true`. Set `enabled = false` to run single-turn jobs only;
+it applies to the whole home (hook agents and the buyer's `reply` tool too).
 
 Register the runtime with the overlay off, **keeping its name `runsc`**. The one-liner is
 `sudo -- runsc install -- --overlay2=none`; it rewrites the whole `runsc` entry, so list any other
