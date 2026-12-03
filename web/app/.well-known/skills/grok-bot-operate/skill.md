@@ -514,7 +514,7 @@ routine again to write a shorter one; with no valid answer by the deadline the t
 Multi-turn sessions work since 0.8.2, but each routine run starts with no memory. The request file
 tells you where the earlier turns are, so no version check is needed:
 
-- It has `history` and `history_omitted` is 0 (daemons newer than 0.8.2; `spool-file.sh` keeps it,
+- It has `history` and `history_omitted` is 0 (0.8.3 or newer; `spool-file.sh` keeps it,
   a hand-written hook must copy it): answer from that.
 - It has no `history`, or `history_omitted` is above 0 (over 64 KiB): read the earlier turns
   (`turn` below the current one) from your own log. So log every turn of a `"session": true` job

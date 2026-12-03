@@ -193,7 +193,7 @@ than the longest gap between scheduled runs (§1). A job with a shorter deadline
 any job while the host is frozen.
 
 **Session jobs: the scheduled run has no memory of its own.** Each run starts empty. On a
-later turn a daemon newer than 0.8.2 puts the earlier turns in the job event as `history`.
+later turn a daemon on 0.8.3 or newer puts the earlier turns in the job event as `history`.
 `spool-file.sh` writes the whole event to `pending/`, so its queue file carries them: answer from
 it. A hand-written hook must copy `history` from the event into its queue file itself, or the run
 sees only this turn. The simplest way: save the whole event line the hook read on stdin as the
