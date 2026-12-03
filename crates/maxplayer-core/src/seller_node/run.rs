@@ -13109,7 +13109,7 @@ impl SellerNodeRunner {
                         // Consume the request BEFORE publishing its response. Otherwise a fast
                         // container can replace it for the next leg before the host removes it.
                         if let Err(error) =
-                            std::fs::remove_file(io_dir.join(orch::PUSH_TOKEN_REQUEST))
+                            std::fs::remove_file(io_dir.join(orch::push_token_request_name(sequence)))
                         {
                             break Err(Fail::Delivery(format!("token request consume: {error}")));
                         }
@@ -13125,9 +13125,10 @@ impl SellerNodeRunner {
                                 "container token signing exceeded delivery deadline".into(),
                             ));
                         }
-                        if let Err(error) =
-                            orch::write_secret_file(&io_dir.join(orch::PUSH_TOKEN_FILE), &header)
-                        {
+                        if let Err(error) = orch::write_secret_file(
+                            &io_dir.join(orch::push_token_reply_name(sequence)),
+                            &header,
+                        ) {
                             break Err(Fail::Delivery(format!("token refresh hand-off: {error}")));
                         }
                         token_sequence = sequence;

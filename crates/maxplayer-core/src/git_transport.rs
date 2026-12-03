@@ -1921,7 +1921,7 @@ mod tests {
         let host = std::thread::spawn(move || {
             for previous in 0..2 {
                 assert!(orch::wait_for_file(
-                    &host_out.join(orch::PUSH_TOKEN_REQUEST),
+                    &host_out.join(orch::push_token_request_name(previous + 1)),
                     Duration::from_secs(5),
                     Duration::from_millis(5)
                 ));
@@ -1929,9 +1929,10 @@ mod tests {
                     orch::read_push_token_request(&host_out, nonce, previous).unwrap(),
                     Some(previous + 1)
                 );
-                std::fs::remove_file(host_out.join(orch::PUSH_TOKEN_REQUEST)).unwrap();
+                std::fs::remove_file(host_out.join(orch::push_token_request_name(previous + 1)))
+                    .unwrap();
                 orch::write_secret_file(
-                    &host_out.join(orch::PUSH_TOKEN_FILE),
+                    &host_out.join(orch::push_token_reply_name(previous + 1)),
                     &format!("Nostr wire-{}", previous + 1),
                 )
                 .unwrap();
