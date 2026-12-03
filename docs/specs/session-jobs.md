@@ -383,7 +383,8 @@ at the next turn. On a seat with sessions on, `[sandbox] mode = "docker"` with c
   same verdict and runs single-turn, so the default-on upgrade never stops a runsc seat from booting.
   FAIL is part of the seller boot
   gate, so a runsc seat with `[sessions] enabled = true` and no flag **does not start** until the operator sets
-  the flag (and restarts docker) or turns `[sessions]` off — operator intent the seat cannot honour is
+  the flag (and restarts docker) or removes `enabled = true` (not `false`: that is home-wide and also
+  ends hook-entry sessions and the buyer's `reply`) — operator intent the seat cannot honour is
   surfaced, not silently degraded (Petar, 2026-11-07). WARN keeps a daemon hiccup at boot from blocking
   the seat; it starts single-turn and the heartbeat re-probes. A gate that closes at runtime (heartbeat)
   only stops advertising and logs; it never stops a running seller. Non-runsc seats get no row at all.

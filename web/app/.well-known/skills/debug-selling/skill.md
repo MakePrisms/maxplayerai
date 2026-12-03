@@ -420,7 +420,9 @@ check and never logs this line.
 **At startup, a missing flag stops the seller if you set `[sessions] enabled = true`.** When docker
 shows the runtime named `runsc` without `--overlay2=none` (or no `runsc` at all), `maxplayer doctor`
 reports `FAIL sandbox runsc sessions`, and the seller refuses to start with that row and the fix
-below. Either set the flag (below) or turn `[sessions]` off to run single-turn only. With `enabled`
+below. Either set the flag (below) or remove `enabled = true` to run single-turn only. Do not set it
+to `false`: that also stops any hook agent in this home from taking follow-up turns and removes the
+buyer's `reply` tool. With `enabled`
 unset (sessions on by default) the same row is a WARN: the seller starts, logs the line below and
 takes single-turn jobs. If docker cannot be read at startup (timeout, bad output),
 the row is a WARN instead: the seller starts without offering sessions and re-checks on each
@@ -441,7 +443,7 @@ agent's own conversation under `~/.claude` or `~/.codex`, so turn 2 would start 
 seat therefore offers session jobs only when docker's runtime named `runsc` has `--overlay2=none`.
 A seller that is already running when this happens keeps taking single-turn jobs; a seller that
 starts with `[sessions] enabled = true` and no flag refuses to start until the flag is set or
-`[sessions]` is off; one with `enabled` unset starts single-turn.
+`enabled = true` is removed; one with `enabled` unset starts single-turn.
 
 **Fix:**
 
