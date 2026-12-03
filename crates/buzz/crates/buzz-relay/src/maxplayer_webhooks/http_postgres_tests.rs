@@ -155,7 +155,7 @@ impl Harness {
         let channel = uuid::Uuid::new_v4();
         sqlx::query(
             "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-             VALUES ($1, $2, $3, $5, 'private', $4)",
+             VALUES ($1, $2, $3, $5::channel_type, 'private', $4)",
         )
         .bind(channel)
         .bind(self.tenant.community().as_uuid())
@@ -610,11 +610,12 @@ async fn scoping_slow_receivers_redirects_and_validation() {
     );
 
     // Normalization lengthens this URL past the limit: a 400, not a database error.
+    // (Spaces sit between letters because the parser trims trailing ones.)
     let (code, body) = h
         .post(
             &alice,
             super::api::PATH_SET,
-            json!({ "url": format!("{alice_url}?{}", " ".repeat(700)) }),
+            json!({ "url": format!("{alice_url}?{}", " a".repeat(700)) }),
         )
         .await;
     assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");

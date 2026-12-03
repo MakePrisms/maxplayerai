@@ -212,16 +212,17 @@ mod tests {
     }
 
     /// A URL under the limit as typed can pass it once normalized (a space becomes
-    /// `%20`); it is refused here, not by the database. (Advisor M4.)
+    /// `%20`); it is refused here, not by the database. (Advisor M4.) Spaces sit
+    /// between letters because the parser trims trailing ones.
     #[test]
     fn the_normalized_url_must_fit() {
-        let raw = format!("https://example.com/?{}", " ".repeat(700));
+        let raw = format!("https://example.com/?{}", " a".repeat(700));
         assert!(raw.len() <= MAX_URL_LEN);
         assert_eq!(
             validate_url(&raw, false).unwrap_err(),
             "url is longer than 2048 characters"
         );
-        let fits = format!("https://example.com/?{}", " ".repeat(600));
+        let fits = format!("https://example.com/?{}", " a".repeat(300));
         assert!(validate_url(&fits, false).unwrap().as_str().len() <= MAX_URL_LEN);
     }
 
