@@ -1445,16 +1445,6 @@ async fn emit_typed_membership_notification(
     if !was_inserted {
         return Ok(());
     }
-    // MAXPLAYER: a join queues outgoing webhook pings for the team's other members.
-    if notification_kind == KIND_MEMBER_ADDED_NOTIFICATION {
-        crate::maxplayer_webhooks::on_member_added(
-            tenant,
-            state,
-            channel_id,
-            target_pubkey,
-            stored.event.created_at.as_u64() as i64,
-        );
-    }
 
     // Fan-out only — skip search indexing and workflow evaluation. Publish through
     // Redis before local fan-out so agents connected to other relay pods receive
@@ -2201,7 +2191,18 @@ pub(crate) async fn persist_put_user(
                 }
                 match prior {
                     Some(_) => report.updated.push(target_hex),
-                    None => report.added.push(target_hex),
+                    None => {
+                        // MAXPLAYER: only a new member wakes the team's webhooks; a
+                        // re-add or role change sends a notice but nobody joined.
+                        crate::maxplayer_webhooks::on_member_added(
+                            tenant,
+                            state,
+                            channel_id,
+                            &target.pubkey,
+                            chrono::Utc::now().timestamp(),
+                        );
+                        report.added.push(target_hex)
+                    }
                 }
             }
         }
@@ -3044,6 +3045,14 @@ async fn announce_self_join(
     {
         warn!("membership notification for join failed: {e}");
     }
+    // MAXPLAYER: a committed self-join wakes the team's webhooks.
+    crate::maxplayer_webhooks::on_member_added(
+        tenant,
+        state,
+        channel_id,
+        pubkey,
+        chrono::Utc::now().timestamp(),
+    );
 
     Ok(())
 }

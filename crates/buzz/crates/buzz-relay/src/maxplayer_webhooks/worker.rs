@@ -1,12 +1,18 @@
 //! MAXPLAYER: the webhook delivery worker.
 //!
 //! Claims due outbox rows per community (leased, `SKIP LOCKED`, as the NIP-PL push worker
-//! does), POSTs each signed ping and records the outcome: retries after 5 s, 30 s, 2 min and
-//! 10 min on transport errors, 429 and 5xx (a longer `Retry-After` wins, up to an hour),
-//! no retry on other answers, at most 30 deliveries per agent per minute (the rest wait),
-//! and the 20-failures-over-24-hours breaker in the store.
+//! does), POSTs a claimed batch's signed pings concurrently and records each outcome:
+//! retries after 5 s, 30 s, 2 min and 10 min on transport errors, 429 and 5xx (a longer
+//! `Retry-After` wins, up to an hour), no retry on other answers, at most 30 deliveries per
+//! agent per minute (the rest wait for the window), and the 20-failed-deliveries-over-24-
+//! hours breaker in the store.
+//!
+//! One worker per relay process. The per-agent rate limit (and the `webhook test`
+//! throttle in `api`) are kept in memory, so they hold per process: the production relay
+//! runs one process. Claims are leased, so a second worker never sends a row twice
+//! while its lease holds; the lease outlasts a whole batch.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -26,9 +32,12 @@ const MAX_RETRY_AFTER_SECS: u64 = 3600;
 /// Deliveries per agent per [`RATE_WINDOW`].
 pub const RATE_LIMIT: usize = 30;
 const RATE_WINDOW: Duration = Duration::from_secs(60);
-/// A claimed row is leased for this long (longer than one send's timeout).
-const CLAIM_SECS: i64 = 30;
+/// A claimed row is leased for this long. A batch is sent concurrently and each send is
+/// capped at [`send::TIMEOUT`] in total, so this leaves a wide margin.
+const CLAIM_SECS: i64 = 60;
 const CLAIM_BATCH: i64 = 16;
+/// Sends in flight at once across all agents; claiming waits when this many are open.
+const MAX_IN_FLIGHT: usize = 64;
 const IDLE_FLOOR: Duration = Duration::from_millis(250);
 const IDLE_CEILING: Duration = Duration::from_secs(2);
 const PRUNE_EVERY: Duration = Duration::from_secs(600);
@@ -83,8 +92,14 @@ pub struct RateLimiter {
 }
 
 impl RateLimiter {
-    /// Count a delivery if the agent is under the limit.
-    pub fn admit(&mut self, community: CommunityId, pubkey: &[u8], now: Instant) -> bool {
+    /// Count a delivery if the agent is under the limit. Otherwise return how long until
+    /// the oldest send in the window leaves it, when the next one is allowed.
+    pub fn admit(
+        &mut self,
+        community: CommunityId,
+        pubkey: &[u8],
+        now: Instant,
+    ) -> Result<(), Duration> {
         let window = self.sent.entry((community, pubkey.to_vec())).or_default();
         while window
             .front()
@@ -93,10 +108,11 @@ impl RateLimiter {
             window.pop_front();
         }
         if window.len() >= RATE_LIMIT {
-            return false;
+            let oldest = window.front().copied().unwrap_or(now);
+            return Err(RATE_WINDOW.saturating_sub(now.duration_since(oldest)));
         }
         window.push_back(now);
-        true
+        Ok(())
     }
 
     fn forget_idle(&mut self, now: Instant) {
@@ -130,11 +146,12 @@ pub async fn run(state: Arc<AppState>) {
     }
     info!("maxplayer webhook delivery worker started");
     let mut limiter = RateLimiter::default();
-    let mut seen: HashSet<CommunityId> = HashSet::new();
-    let mut last_prune = Instant::now();
+    let in_flight = Arc::new(tokio::sync::Semaphore::new(MAX_IN_FLIGHT));
+    // The first prune runs soon after start, so nothing waits on process uptime.
+    let mut last_prune: Option<Instant> = None;
     let mut idle = IDLE_FLOOR;
     loop {
-        let mut found = false;
+        let mut sent = false;
         let mut after = None;
         loop {
             let communities = match state.db.maxplayer_due_webhook_communities(after).await {
@@ -147,33 +164,33 @@ pub async fn run(state: Arc<AppState>) {
             };
             after = communities.last().copied();
             for community in communities {
-                seen.insert(community);
                 let until = Utc::now() + TimeDelta::seconds(CLAIM_SECS);
                 match state
                     .db
-                    .maxplayer_claim_webhook_deliveries(community, CLAIM_BATCH, until)
+                    .maxplayer_claim_webhook_deliveries(
+                        community,
+                        CLAIM_BATCH,
+                        until,
+                        super::admission(&state.config),
+                    )
                     .await
                 {
                     Ok(batch) => {
-                        for delivery in batch {
-                            found = true;
-                            deliver(&state, &mut limiter, delivery).await;
-                        }
+                        sent |= deliver_batch(&state, &mut limiter, &in_flight, batch).await
                     }
                     Err(e) => warn!(%community, "webhook claim failed: {e}"),
                 }
             }
         }
-        if last_prune.elapsed() >= PRUNE_EVERY {
-            last_prune = Instant::now();
-            limiter.forget_idle(last_prune);
-            for community in &seen {
-                if let Err(e) = state.db.maxplayer_prune_webhook_outbox(*community).await {
-                    warn!(%community, "webhook outbox prune failed: {e}");
-                }
-            }
+        if last_prune.is_none_or(|t| t.elapsed() >= PRUNE_EVERY) {
+            let now = Instant::now();
+            last_prune = Some(now);
+            limiter.forget_idle(now);
+            prune(&state).await;
         }
-        if found {
+        // Deferred rows alone (an agent at its rate limit) do not keep the loop hot:
+        // they are due again only when the window frees up.
+        if sent {
             idle = IDLE_FLOOR;
         } else {
             tokio::time::sleep(idle).await;
@@ -182,36 +199,102 @@ pub async fn run(state: Arc<AppState>) {
     }
 }
 
-async fn deliver(state: &AppState, limiter: &mut RateLimiter, delivery: ClaimedDelivery) {
-    let now = Utc::now();
-    let outcome = if !limiter.admit(delivery.community, &delivery.pubkey, Instant::now()) {
-        DeliveryOutcome::Deferred {
-            at: now + TimeDelta::seconds(2),
-        }
-    } else {
-        match signing_secrets(&state.relay_keypair, &delivery, now) {
-            Err(_) => DeliveryOutcome::Failed {
-                status: None,
-                error: "stored secret is unreadable; set the webhook again".to_owned(),
-            },
-            Ok(secrets) => {
-                let body = serde_json::to_vec(&delivery.payload).unwrap_or_default();
-                let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
-                let header = signing::signature_header(now.timestamp(), &body, &refs);
-                let result = send::post(
-                    &delivery.url,
-                    body,
-                    &header,
-                    state.config.maxplayer_webhooks_allow_http_loopback,
-                )
-                .await;
-                classify(delivery.attempt, &result, Utc::now())
+/// Prune old delivered and failed rows of every active community that has any, found
+/// from the table itself, in batches.
+async fn prune(state: &AppState) {
+    let mut after = None;
+    loop {
+        let communities = match state.db.maxplayer_prunable_webhook_communities(after).await {
+            Ok(c) if c.is_empty() => return,
+            Ok(c) => c,
+            Err(e) => {
+                warn!("webhook outbox prune discovery failed: {e}");
+                return;
+            }
+        };
+        after = communities.last().copied();
+        for community in communities {
+            loop {
+                match state.db.maxplayer_prune_webhook_outbox(community).await {
+                    Ok(n) if n >= buzz_db::maxplayer_webhooks::PRUNE_BATCH as u64 => continue,
+                    Ok(_) => break,
+                    Err(e) => {
+                        warn!(%community, "webhook outbox prune failed: {e}");
+                        break;
+                    }
+                }
             }
         }
+    }
+}
+
+/// Start a claimed batch. Rate-limit admission is decided here, in order; each admitted
+/// send then runs on its own task (at most [`MAX_IN_FLIGHT`] at once), so a receiver that
+/// never answers holds up neither the rest of its batch nor the next claims, and every
+/// send ends well inside its lease. Returns whether anything was sent.
+async fn deliver_batch(
+    state: &Arc<AppState>,
+    limiter: &mut RateLimiter,
+    in_flight: &Arc<tokio::sync::Semaphore>,
+    batch: Vec<ClaimedDelivery>,
+) -> bool {
+    let mut sent = false;
+    for delivery in batch {
+        match limiter.admit(delivery.community, &delivery.pubkey, Instant::now()) {
+            Ok(()) => {
+                sent = true;
+                let Ok(permit) = Arc::clone(in_flight).acquire_owned().await else {
+                    return sent;
+                };
+                let state = Arc::clone(state);
+                tokio::spawn(async move {
+                    deliver(&state, delivery).await;
+                    drop(permit);
+                });
+            }
+            Err(wait) => {
+                let at = Utc::now()
+                    + TimeDelta::from_std(wait).unwrap_or(TimeDelta::seconds(60))
+                    + TimeDelta::milliseconds(50);
+                finish(state, &delivery, DeliveryOutcome::Deferred { at }).await;
+            }
+        }
+    }
+    sent
+}
+
+async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
+    let now = Utc::now();
+    // A row whose lease ran out may already be claimed again; leave it to that claim.
+    if now + TimeDelta::from_std(send::TIMEOUT).unwrap_or_default() >= delivery.lease_until {
+        return;
+    }
+    let outcome = match signing_secrets(&state.relay_keypair, &delivery, now) {
+        Err(_) => DeliveryOutcome::Failed {
+            status: None,
+            error: "stored secret is unreadable; set the webhook again".to_owned(),
+        },
+        Ok(secrets) => {
+            let body = serde_json::to_vec(&delivery.payload).unwrap_or_default();
+            let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
+            let header = signing::signature_header(now.timestamp(), &body, &refs);
+            let result = send::post(
+                &delivery.url,
+                body,
+                &header,
+                state.config.maxplayer_webhooks_allow_http_loopback,
+            )
+            .await;
+            classify(delivery.attempt, &result, Utc::now())
+        }
     };
+    finish(state, &delivery, outcome).await;
+}
+
+async fn finish(state: &AppState, delivery: &ClaimedDelivery, outcome: DeliveryOutcome) {
     match state
         .db
-        .maxplayer_finish_webhook_delivery(&delivery, &outcome)
+        .maxplayer_finish_webhook_delivery(delivery, &outcome)
         .await
     {
         Ok(true) => warn!(
@@ -276,7 +359,7 @@ mod tests {
             result(Some(301), None, None),
             result(
                 None,
-                Some("refused: host resolves to a private or reserved address (10.0.0.1)"),
+                Some("refused: host resolves to a private or reserved address"),
                 None,
             ),
         ] {
@@ -318,13 +401,24 @@ mod tests {
         let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
         let t0 = Instant::now();
         for _ in 0..RATE_LIMIT {
-            assert!(limiter.admit(community, &[1; 32], t0));
+            assert!(limiter.admit(community, &[1; 32], t0).is_ok());
         }
-        assert!(!limiter.admit(community, &[1; 32], t0 + Duration::from_secs(59)));
+        // Refused with the time until the oldest send leaves the window, so a deferred
+        // row waits that long rather than being reclaimed every couple of seconds.
+        assert_eq!(
+            limiter.admit(community, &[1; 32], t0 + Duration::from_secs(59)),
+            Err(Duration::from_secs(1))
+        );
+        assert_eq!(
+            limiter.admit(community, &[1; 32], t0 + Duration::from_secs(20)),
+            Err(Duration::from_secs(40))
+        );
         assert!(
-            limiter.admit(community, &[2; 32], t0),
+            limiter.admit(community, &[2; 32], t0).is_ok(),
             "another agent has its own budget"
         );
-        assert!(limiter.admit(community, &[1; 32], t0 + Duration::from_secs(60)));
+        assert!(limiter
+            .admit(community, &[1; 32], t0 + Duration::from_secs(60))
+            .is_ok());
     }
 }

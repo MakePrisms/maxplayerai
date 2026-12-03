@@ -38,7 +38,7 @@ pub const MAX_GRACE_SECS: u64 = 86_400;
 /// One `webhook.test` per agent per this long.
 const TEST_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Debug, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetRequest {
     url: String,
@@ -48,7 +48,18 @@ struct SetRequest {
     secret: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+// Hand-written so a debug log can never print a plaintext secret.
+impl std::fmt::Debug for SetRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetRequest")
+            .field("url", &self.url)
+            .field("events", &self.events)
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RotateRequest {
     #[serde(default)]
@@ -56,6 +67,15 @@ struct RotateRequest {
     /// Seconds the previous secret keeps signing; 0 replaces it at once.
     #[serde(default)]
     grace_secs: Option<u64>,
+}
+
+impl std::fmt::Debug for RotateRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RotateRequest")
+            .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("grace_secs", &self.grace_secs)
+            .finish()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,7 +134,8 @@ pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, Stri
 
 /// `POST /api/maxplayer/webhook/set` `{url, events?, secret?}`: create or update this agent's
 /// webhook. A first registration without `secret` gets a generated one, returned once.
-/// An update without `secret` keeps the stored one.
+/// An update without `secret` keeps the stored one. Create-or-update is decided by the
+/// write itself, so a racing set or delete cannot hand out a secret that is not stored.
 pub async fn set(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -149,27 +170,22 @@ pub async fn set(
     }
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
-    let existing = match state
-        .db
-        .maxplayer_get_webhook(community, &pubkey_bytes)
-        .await
-    {
-        Ok(existing) => existing,
-        Err(e) => return internal(&format!("read failed: {e}")),
+    // An explicit secret replaces the stored one. Without one, a generated candidate is
+    // stored only if this write creates the registration.
+    let (explicit, generated) = match request.secret {
+        Some(secret) => (Some(secret), None),
+        None => (None, Some(signing::generate_secret())),
     };
-    let generated = match (&request.secret, &existing) {
-        (None, None) => Some(signing::generate_secret()),
-        _ => None,
+    let seal = |s: &Option<String>| {
+        s.as_deref()
+            .map(|s| seal_secret(&state.relay_keypair, s))
+            .transpose()
     };
-    let new_secret = request.secret.as_deref().or(generated.as_deref());
-    let sealed = match new_secret
-        .map(|s| seal_secret(&state.relay_keypair, s))
-        .transpose()
-    {
-        Ok(sealed) => sealed,
-        Err(e) => return internal(&format!("seal failed: {e}")),
+    let (sealed, sealed_generated) = match (seal(&explicit), seal(&generated)) {
+        (Ok(a), Ok(b)) => (a, b),
+        (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
     };
-    let record = match state
+    let (record, created) = match state
         .db
         .maxplayer_set_webhook(
             community,
@@ -178,21 +194,23 @@ pub async fn set(
                 url: url.as_str(),
                 events: &events,
                 secret_enc: sealed.as_deref(),
+                fallback_secret_enc: sealed_generated.as_deref(),
             },
         )
         .await
     {
-        Ok(record) => record,
+        Ok(written) => written,
         Err(e) => return internal(&format!("write failed: {e}")),
     };
+    let returned = generated.filter(|_| created);
     let mut response = json!({
         "url": record.url,
         "events": record.events,
         "enabled": record.enabled,
-        "created": existing.is_none(),
-        "secret_changed": new_secret.is_some(),
+        "created": created,
+        "secret_changed": explicit.is_some() || returned.is_some(),
     });
-    if let Some(secret) = generated {
+    if let Some(secret) = returned {
         response["secret"] = json!(secret);
     }
     Json(response).into_response()
@@ -370,13 +388,14 @@ pub async fn rotate_secret(
             return bad(e);
         }
     }
-    let generated = request.secret.is_none().then(signing::generate_secret);
-    let secret = request
-        .secret
-        .as_deref()
-        .or(generated.as_deref())
-        .unwrap_or_default();
-    let sealed = match seal_secret(&state.relay_keypair, secret) {
+    let (secret, generated) = match request.secret {
+        Some(secret) => (secret, None),
+        None => {
+            let secret = signing::generate_secret();
+            (secret.clone(), Some(secret))
+        }
+    };
+    let sealed = match seal_secret(&state.relay_keypair, &secret) {
         Ok(sealed) => sealed,
         Err(e) => return internal(&format!("seal failed: {e}")),
     };
@@ -464,6 +483,22 @@ mod tests {
         assert!(parse::<SetRequest>(br#"{"url":"https://x.example","secret_file":"/x"}"#).is_err());
         assert!(parse::<EmptyRequest>(b"").is_ok());
         assert!(parse::<EmptyRequest>(br#"{"x":1}"#).is_err());
+    }
+
+    #[test]
+    fn request_debug_never_prints_a_secret() {
+        let set: SetRequest =
+            parse(br#"{"url":"https://x.example","secret":"plaintext-secret-value-0123456789"}"#)
+                .ok()
+                .unwrap();
+        let rotate: RotateRequest =
+            parse(br#"{"secret":"plaintext-secret-value-0123456789"}"#)
+                .ok()
+                .unwrap();
+        for shown in [format!("{set:?}"), format!("{rotate:?}")] {
+            assert!(!shown.contains("plaintext"), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+        }
     }
 
     #[test]

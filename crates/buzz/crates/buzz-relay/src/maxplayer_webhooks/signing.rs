@@ -59,8 +59,11 @@ pub fn signature_header(t: i64, body: &[u8], secrets: &[&[u8]]) -> String {
 /// Why a signature was refused.
 #[derive(Debug, PartialEq, Eq)]
 pub enum VerifyError {
+    /// No `t`, more than one `t`, an unparsable `t`, or no `v1`.
     Malformed,
+    /// `t` is more than [`TOLERANCE_SECS`] away from now.
     Stale,
+    /// No `v1` matches.
     Mismatch,
 }
 
@@ -72,7 +75,12 @@ pub fn verify(secret: &[u8], header: &str, body: &[u8], now: i64) -> Result<(), 
     let mut sigs = Vec::new();
     for part in header.split(',') {
         match part.trim().split_once('=') {
-            Some(("t", v)) => t = Some(v.parse::<i64>().map_err(|_| VerifyError::Malformed)?),
+            Some(("t", v)) => {
+                if t.is_some() {
+                    return Err(VerifyError::Malformed);
+                }
+                t = Some(v.parse::<i64>().map_err(|_| VerifyError::Malformed)?);
+            }
             Some(("v1", v)) => sigs.push(v),
             _ => {}
         }
@@ -81,7 +89,8 @@ pub fn verify(secret: &[u8], header: &str, body: &[u8], now: i64) -> Result<(), 
     if sigs.is_empty() {
         return Err(VerifyError::Malformed);
     }
-    if (now - t).abs() > TOLERANCE_SECS {
+    // abs_diff: no overflow for any i64 `t`.
+    if now.abs_diff(t) > TOLERANCE_SECS.unsigned_abs() {
         return Err(VerifyError::Stale);
     }
     let want = sign(secret, t, body);
@@ -170,6 +179,23 @@ mod tests {
         assert_eq!(
             verify(b"new-secret", "v1=00", body, 1000),
             Err(VerifyError::Malformed)
+        );
+    }
+
+    /// Extreme or repeated `t` values are refused, never overflow. (Advisor L2.)
+    #[test]
+    fn verify_refuses_extreme_and_repeated_timestamps() {
+        let body = b"{}";
+        for t in [i64::MIN, i64::MAX] {
+            let header = format!("t={t},v1={}", sign(b"k", t, body));
+            assert_eq!(verify(b"k", &header, body, 1000), Err(VerifyError::Stale));
+            assert_eq!(verify(b"k", &header, body, i64::MIN), if t == i64::MIN { Ok(()) } else { Err(VerifyError::Stale) });
+        }
+        let good = signature_header(1000, body, &[b"k"]);
+        assert_eq!(
+            verify(b"k", &format!("t=1,{good}"), body, 1000),
+            Err(VerifyError::Malformed),
+            "a second t is refused, not silently overriding the first"
         );
     }
 

@@ -48,6 +48,10 @@ struct Harness {
 }
 
 async fn harness() -> Harness {
+    harness_with(|_| {}).await
+}
+
+async fn harness_with(adjust: impl FnOnce(&mut crate::config::Config)) -> Harness {
     let db_url = std::env::var("PRIVATE_JOB_TEST_DATABASE_URL")
         .expect("explicit disposable database required");
     let redis_url =
@@ -73,6 +77,7 @@ async fn harness() -> Harness {
     // The test's invite key stands in for maxplayer-team's INVITE_PUBKEY.
     config.maxplayer_team_invite_pubkey =
         Keys::parse(&"11".repeat(32)).unwrap().public_key().to_hex();
+    adjust(&mut config);
     let db = buzz_db::Db::from_pool(pool.clone());
     let redis = buzz_pubsub::redis_connection(&redis_url).unwrap();
     let pubsub = Arc::new(
@@ -142,15 +147,21 @@ impl Harness {
     }
 
     async fn private_team(&self, members: &[&Keys]) -> uuid::Uuid {
+        self.channel("stream", members).await
+    }
+
+    /// A private channel of `channel_type` with these members.
+    async fn channel(&self, channel_type: &str, members: &[&Keys]) -> uuid::Uuid {
         let channel = uuid::Uuid::new_v4();
         sqlx::query(
             "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
-             VALUES ($1, $2, $3, 'stream', 'private', $4)",
+             VALUES ($1, $2, $3, $5, 'private', $4)",
         )
         .bind(channel)
         .bind(self.tenant.community().as_uuid())
         .bind(format!("team-{}", channel.simple()))
         .bind(members[0].public_key().to_bytes().as_slice())
+        .bind(channel_type)
         .execute(&self.pool)
         .await
         .unwrap();
@@ -371,8 +382,10 @@ async fn register_fan_out_deliver_rotate_and_delete() {
     let failed_id = verified(&new_secret, &got[5])["id"].clone();
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
-    assert_eq!(shown["consecutive_failures"], 1, "{shown}");
+    // A retried attempt shows, but only a delivery that failed for good counts.
+    assert_eq!(shown["consecutive_failures"], 0, "{shown}");
     assert_eq!(shown["last_status"], 503);
+    assert_eq!(shown["last_error"], "HTTP 503");
     status.store(200, Ordering::SeqCst);
     sqlx::query(
         "UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE state = 'pending'",
@@ -414,4 +427,207 @@ fn verify_with(secret: &str, (headers, body): &(HeaderMap, Bytes)) -> bool {
         chrono::Utc::now().timestamp(),
     )
     .is_ok()
+}
+
+const ROUTES: [&str; 5] = [
+    super::api::PATH_SET,
+    super::api::PATH_SHOW,
+    super::api::PATH_TEST,
+    super::api::PATH_ROTATE,
+    super::api::PATH_DELETE,
+];
+
+/// The body each route accepts, so a refusal is the gate's and not the parser's.
+fn route_body(path: &str) -> Value {
+    if path == super::api::PATH_SET {
+        json!({ "url": "https://hooks.example/x" })
+    } else {
+        json!({})
+    }
+}
+
+/// On a members-only relay a non-member is refused on every route, and admitted once it
+/// is a member; with the feature off every route is 404.
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn routes_require_membership_and_the_feature_flag() {
+    let h = harness_with(|config| config.require_relay_membership = true).await;
+    let stranger = Keys::generate();
+    for path in ROUTES {
+        let (code, body) = h.post(&stranger, path, route_body(path)).await;
+        assert_eq!(code, StatusCode::FORBIDDEN, "{path}: {body}");
+    }
+    sqlx::query(
+        "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .bind(stranger.public_key().to_hex())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let (code, body) = h
+        .post(&stranger, super::api::PATH_SHOW, json!({}))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["registered"], false);
+
+    let off = harness_with(|config| config.maxplayer_webhooks = false).await;
+    let member = Keys::generate();
+    for path in ROUTES {
+        let (code, body) = off.post(&member, path, route_body(path)).await;
+        assert_eq!(code, StatusCode::NOT_FOUND, "{path}: {body}");
+    }
+}
+
+/// A receiver that accepts connections and never answers.
+async fn hanging_receiver() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = listener.accept().await {
+            held.push(socket);
+        }
+    });
+    url
+}
+
+/// A receiver that redirects every request to the given URL.
+async fn redirecting_receiver(to: String) -> String {
+    let app = Router::new().route(
+        "/hook",
+        axum::routing::post(move || {
+            let to = to.clone();
+            async move { (StatusCode::FOUND, [("location", to)]) }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/hook", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    url
+}
+
+async fn set(h: &Harness, keys: &Keys, body: Value) -> Value {
+    let (code, set) = h.post(keys, super::api::PATH_SET, body).await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    set
+}
+
+/// DMs and archived teams wake nobody; an agent only gets the events it subscribed to; a
+/// receiver that never answers does not hold up another agent's ping; a redirect is not
+/// followed; an over-long normalized URL is a 400; a set racing a delete creates afresh.
+/// (Advisor H2, H5, M4, M5 and the missing-test list.)
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn scoping_slow_receivers_redirects_and_validation() {
+    let h = harness().await;
+    let ok = Arc::new(AtomicU16::new(200));
+    let (alice_url, alice_got) = receiver(Arc::clone(&ok)).await;
+    let (carol_url, carol_got) = receiver(Arc::clone(&ok)).await;
+    let (alice, bob, carol, dave, erin) = (
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+        Keys::generate(),
+    );
+    let alice_secret = set(&h, &alice, json!({ "url": alice_url }))
+        .await["secret"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    set(
+        &h,
+        &carol,
+        json!({ "url": carol_url, "events": ["team.member_joined"] }),
+    )
+    .await;
+    set(&h, &dave, json!({ "url": hanging_receiver().await })).await;
+
+    // Queued while the worker is stopped, so the order of the batch is fixed below.
+    let dm = h.channel("dm", &[&alice, &bob]).await;
+    h.message(&bob, dm);
+    let archived = h.private_team(&[&alice, &bob]).await;
+    sqlx::query("UPDATE channels SET archived_at = now() WHERE id = $1")
+        .bind(archived)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    h.message(&bob, archived);
+    let team = h.private_team(&[&alice, &bob, &carol, &dave]).await;
+    h.message(&bob, team);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let queued: Vec<(String, uuid::Uuid)> = sqlx::query_as(
+        "SELECT encode(pubkey, 'hex'), team FROM maxplayer_webhook_outbox \
+         WHERE community_id = $1 ORDER BY 1",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    let mut expected = vec![
+        (alice.public_key().to_hex(), team),
+        (dave.public_key().to_hex(), team),
+    ];
+    expected.sort();
+    assert_eq!(
+        queued, expected,
+        "no DM or archived-team pings; carol did not subscribe to messages"
+    );
+    // Both are due, and Dave's hanging receiver comes first in the batch.
+    sqlx::query(
+        "UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() - CASE \
+             WHEN pubkey = $1 THEN interval '1 minute' ELSE interval '30 seconds' END \
+         WHERE community_id = $2",
+    )
+    .bind(dave.public_key().to_bytes().as_slice())
+    .bind(h.tenant.community().as_uuid())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let started = std::time::Instant::now();
+    let worker = tokio::spawn(super::worker::run(Arc::clone(&h.state)));
+    let got = wait_for(&alice_got, 1).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(6),
+        "alice waited {:?} behind a receiver that never answers",
+        started.elapsed()
+    );
+    assert_eq!(verified(&alice_secret, &got[0])["team"], team.to_string());
+    assert!(carol_got.lock().unwrap().is_empty());
+
+    // A redirect is reported, not followed.
+    set(
+        &h,
+        &erin,
+        json!({ "url": redirecting_receiver(alice_url.clone()).await }),
+    )
+    .await;
+    let (code, tested) = h.post(&erin, super::api::PATH_TEST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    assert_eq!(tested["delivered"], false);
+    assert_eq!(tested["status"], 302);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(alice_got.lock().unwrap().len(), 1, "the redirect target is never hit");
+
+    // Normalization lengthens this URL past the limit: a 400, not a database error.
+    let (code, body) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "url": format!("{alice_url}?{}", " ".repeat(700)) }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{body}");
+
+    // created reflects the write itself: after a delete, a set creates and returns a secret.
+    let again = set(&h, &alice, json!({ "url": alice_url })).await;
+    assert_eq!(again["created"], false);
+    assert!(again.get("secret").is_none());
+    let (_, deleted) = h.post(&alice, super::api::PATH_DELETE, json!({})).await;
+    assert_eq!(deleted["deleted"], true);
+    let fresh = set(&h, &alice, json!({ "url": alice_url })).await;
+    assert_eq!(fresh["created"], true);
+    assert!(fresh["secret"].as_str().unwrap().starts_with("mpwh_"));
+    worker.abort();
 }

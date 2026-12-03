@@ -1,15 +1,17 @@
 //! MAXPLAYER: the SSRF-safe webhook POST.
 //!
 //! Same posture as Buzz's workflow `call_webhook` (`buzz-workflow` executor): resolve the
-//! host, refuse it if ANY address is non-global, pin the connection to the checked address,
-//! no proxy, no redirects, a 10 s total timeout and a capped response read. Only `https` is
+//! host, refuse it if ANY address is non-global, pin the connection to the checked addresses,
+//! no proxy, no redirects, a 10 s total timeout (DNS, connect, request and response read
+//! together) and a capped response read. Errors never name a resolved address, so a
+//! caller cannot use `webhook test` to map internal DNS. Only `https` is
 //! accepted, except `http` to a loopback address when the relay is configured for local
 //! tests (`MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`).
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
-/// Total time allowed for one delivery.
+/// Total time allowed for one delivery, DNS included.
 pub const TIMEOUT: Duration = Duration::from_secs(10);
 /// The response body is read (and discarded) up to this many bytes.
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -19,11 +21,13 @@ pub const MAX_URL_LEN: usize = 2048;
 /// What one POST produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendResult {
+    /// The HTTP status, when the receiver answered.
     pub status: Option<u16>,
     /// Seconds from a `Retry-After` header, when the answer carried one.
     pub retry_after: Option<u64>,
     /// A transport error (DNS, refused address, connect, timeout). Never includes the secret.
     pub error: Option<String>,
+    /// Wall time of the attempt.
     pub latency_ms: u64,
 }
 
@@ -39,13 +43,18 @@ impl SendResult {
 }
 
 /// Check a URL at registration: https (or loopback http when allowed), a host, no
-/// credentials, at most [`MAX_URL_LEN`]. An IP-literal host must be allowed by
-/// [`address_allowed`]. DNS names are checked again on every send.
+/// credentials, at most [`MAX_URL_LEN`] once normalized (percent-encoding and IDNA can
+/// lengthen it, and the normalized form is what is stored). An IP-literal host must be
+/// allowed by [`address_allowed`]. DNS names are checked again on every send.
 pub fn validate_url(raw: &str, allow_http_loopback: bool) -> Result<url::Url, &'static str> {
+    const TOO_LONG: &str = "url is longer than 2048 characters";
     if raw.len() > MAX_URL_LEN {
-        return Err("url is longer than 2048 characters");
+        return Err(TOO_LONG);
     }
     let url = url::Url::parse(raw).map_err(|_| "url is not a valid absolute URL")?;
+    if url.as_str().len() > MAX_URL_LEN {
+        return Err(TOO_LONG);
+    }
     match url.scheme() {
         "https" => {}
         "http" if allow_http_loopback => {}
@@ -79,7 +88,8 @@ pub fn address_allowed(ip: IpAddr, scheme: &str, allow_http_loopback: bool) -> b
     !buzz_core::network::is_not_global_unicast(&ip)
 }
 
-/// POST `body` with the signature header. Never follows a redirect.
+/// POST `body` with the signature header. Never follows a redirect. The whole attempt,
+/// DNS included, ends after [`TIMEOUT`].
 pub async fn post(
     raw_url: &str,
     body: Vec<u8>,
@@ -87,6 +97,24 @@ pub async fn post(
     allow_http_loopback: bool,
 ) -> SendResult {
     let started = Instant::now();
+    match tokio::time::timeout(
+        TIMEOUT,
+        post_inner(raw_url, body, signature, allow_http_loopback, started),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => SendResult::error("request timed out", started),
+    }
+}
+
+async fn post_inner(
+    raw_url: &str,
+    body: Vec<u8>,
+    signature: &str,
+    allow_http_loopback: bool,
+    started: Instant,
+) -> SendResult {
     let url = match validate_url(raw_url, allow_http_loopback) {
         Ok(url) => url,
         Err(e) => return SendResult::error(e, started),
@@ -99,28 +127,21 @@ pub async fn post(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let addrs: Vec<SocketAddr> = match tokio::time::timeout(
-        TIMEOUT,
-        tokio::net::lookup_host((lookup_host.as_str(), port)),
-    )
-    .await
+    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((lookup_host.as_str(), port)).await
     {
-        Ok(Ok(addrs)) => addrs.collect(),
-        Ok(Err(_)) => return SendResult::error("DNS resolution failed", started),
-        Err(_) => return SendResult::error("DNS resolution timed out", started),
+        Ok(addrs) => addrs.collect(),
+        Err(_) => return SendResult::error("DNS resolution failed", started),
     };
     if addrs.is_empty() {
         return SendResult::error("DNS resolution returned no addresses", started);
     }
-    if let Some(bad) = addrs
+    if addrs
         .iter()
-        .find(|a| !address_allowed(a.ip(), url.scheme(), allow_http_loopback))
+        .any(|a| !address_allowed(a.ip(), url.scheme(), allow_http_loopback))
     {
+        // Not which address: the answer would let a caller map internal names.
         return SendResult::error(
-            format!(
-                "refused: host resolves to a private or reserved address ({})",
-                bad.ip()
-            ),
+            "refused: host resolves to a private or reserved address",
             started,
         );
     }
@@ -128,7 +149,9 @@ pub async fn post(
         .timeout(TIMEOUT)
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve(&lookup_host, addrs[0])
+        // Every checked address, so a dual-stack receiver still works when the
+        // first family is unreachable from this host.
+        .resolve_to_addrs(&lookup_host, &addrs)
         .user_agent("maxplayer-webhooks/1")
         .build()
     {
@@ -189,6 +212,20 @@ mod tests {
         assert!(validate_url(&format!("https://example.com/{}", "a".repeat(2048)), false).is_err());
     }
 
+    /// A URL under the limit as typed can pass it once normalized (a space becomes
+    /// `%20`); it is refused here, not by the database. (Advisor M4.)
+    #[test]
+    fn the_normalized_url_must_fit() {
+        let raw = format!("https://example.com/?{}", " ".repeat(700));
+        assert!(raw.len() <= MAX_URL_LEN);
+        assert_eq!(
+            validate_url(&raw, false).unwrap_err(),
+            "url is longer than 2048 characters"
+        );
+        let fits = format!("https://example.com/?{}", " ".repeat(600));
+        assert!(validate_url(&fits, false).unwrap().as_str().len() <= MAX_URL_LEN);
+    }
+
     #[test]
     fn private_ip_literals_are_refused() {
         for url in [
@@ -214,13 +251,38 @@ mod tests {
         assert!(validate_url("https://127.0.0.1/", true).is_err());
     }
 
+    /// Refused, and the error does not say which address the name resolved to.
+    /// (Advisor M3.)
     #[tokio::test]
     async fn send_refuses_a_name_resolving_to_loopback() {
         let r = post("https://localhost:9/x", b"{}".to_vec(), "t=1,v1=00", false).await;
         assert_eq!(r.status, None);
+        let error = r.error.unwrap();
+        assert!(error.starts_with("refused"), "localhost must be refused");
         assert!(
-            r.error.unwrap().starts_with("refused"),
-            "localhost must be refused"
+            !error.contains("127.0.0.1") && !error.contains("::1"),
+            "the resolved address must not leak: {error}"
         );
+    }
+
+    /// A receiver that never answers costs one [`TIMEOUT`], not more. (Advisor H2.)
+    #[tokio::test]
+    async fn a_hanging_receiver_costs_one_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Accept and hold connections without ever answering.
+        let held = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((socket, _)) = listener.accept().await {
+                open.push(socket);
+            }
+        });
+        let started = Instant::now();
+        let r = post(&format!("http://{addr}/x"), b"{}".to_vec(), "t=1,v1=00", true).await;
+        let took = started.elapsed();
+        held.abort();
+        assert_eq!(r.status, None);
+        assert_eq!(r.error.as_deref(), Some("request timed out"));
+        assert!(took < TIMEOUT + Duration::from_secs(2), "{took:?}");
     }
 }

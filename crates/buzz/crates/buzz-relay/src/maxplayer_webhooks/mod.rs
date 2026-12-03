@@ -14,12 +14,14 @@ pub mod worker;
 
 #[cfg(test)]
 mod http_postgres_tests;
+#[cfg(test)]
+mod membership_postgres_tests;
 
 use std::sync::Arc;
 
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::maxplayer_webhooks::NewDelivery;
+use buzz_db::maxplayer_webhooks::{DeliveryAdmission, NewDelivery};
 use chrono::{TimeDelta, Utc};
 use nostr::nips::nip44;
 use nostr::ToBech32 as _;
@@ -106,6 +108,17 @@ pub(crate) fn open_secret(keys: &nostr::Keys, sealed: &str) -> Result<String, St
     nip44::decrypt(keys.secret_key(), &keys.public_key(), sealed).map_err(|e| e.to_string())
 }
 
+/// The relay's connection gate as a delivery rule, as push delivery applies it: a
+/// banned agent (or one whose owner is banned) and, on a members-only relay, an agent
+/// that is no longer a member get no pings.
+pub(crate) fn admission(config: &crate::config::Config) -> DeliveryAdmission {
+    DeliveryAdmission {
+        require_membership: config.require_relay_membership,
+        allow_owner_membership: config.allow_nip_oa_auth,
+        require_allowlist: config.pubkey_allowlist_enabled,
+    }
+}
+
 /// Post-commit hook for a stored event (`handlers::event::dispatch_persistent_event`):
 /// a kind 9 in a channel queues `team.message` pings for the channel's other members.
 pub(crate) fn on_event_persisted(
@@ -124,7 +137,7 @@ pub(crate) fn on_event_persisted(
     let state = Arc::clone(state);
     let author = stored.event.pubkey.to_hex();
     let message_id = stored.event.id.to_hex();
-    let created_at = stored.event.created_at.as_u64() as i64;
+    let created_at = stored.event.created_at.as_secs() as i64;
     tokio::spawn(async move {
         if let Err(e) = fan_out(
             &tenant,
@@ -142,8 +155,10 @@ pub(crate) fn on_event_persisted(
     });
 }
 
-/// Hook for a stored member-added notice (kind 44100): queues `team.member_joined`
-/// pings for the channel's other members. The joiner is the actor.
+/// Hook for a new member of a channel (a kind 9000 add of someone not yet a member,
+/// or a self-join): queues `team.member_joined` pings for the channel's other members.
+/// The joiner is the actor. Not called for re-adds, role changes, unarchive or
+/// channel creation, which re-send member-added notices without anyone joining.
 pub(crate) fn on_member_added(
     tenant: &TenantContext,
     state: &Arc<AppState>,
@@ -172,6 +187,12 @@ pub(crate) fn on_member_added(
             warn!(%channel, "webhook fan-out for a member join failed: {e}");
         }
     });
+}
+
+/// Whether a channel is a Maxplayer team: private and of type `stream`. DMs, forums,
+/// workflow and system channels can be private too, and are not teams.
+pub fn is_team_channel(channel_type: &str, visibility: &str) -> bool {
+    channel_type == "stream" && visibility == "private"
 }
 
 /// Who gets a ping for an event by `actor` in a channel with these members: everyone
@@ -204,8 +225,13 @@ async fn fan_out(
         .get_channel(community, channel)
         .await
         .map_err(|e| anyhow::anyhow!("channel read: {e}"))?;
-    // Teams are private channels; open channels (follows) are out of scope for v1.
-    if record.visibility != "private" || record.deleted_at.is_some() {
+    // A team is a private *stream* channel (`maxplayer team create`). Buzz DMs are also
+    // private channels (channel_type 'dm'), so visibility alone is not enough. Open
+    // channels (follows) are out of scope for v1.
+    if !is_team_channel(&record.channel_type, &record.visibility)
+        || record.deleted_at.is_some()
+        || record.archived_at.is_some()
+    {
         return Ok(());
     }
     let members = state
@@ -223,7 +249,7 @@ async fn fan_out(
     let candidates = candidates(members, &actor_bytes, &invite);
     let recipients = state
         .db
-        .maxplayer_webhook_recipients(community, &candidates, event)
+        .maxplayer_webhook_recipients(community, &candidates, event, admission(&state.config))
         .await
         .map_err(|e| anyhow::anyhow!("recipient read: {e}"))?;
     if recipients.is_empty() {
@@ -262,6 +288,15 @@ async fn fan_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_private_streams_are_teams() {
+        assert!(is_team_channel("stream", "private"));
+        assert!(!is_team_channel("dm", "private"));
+        assert!(!is_team_channel("stream", "open"));
+        assert!(!is_team_channel("forum", "private"));
+        assert!(!is_team_channel("system", "private"));
+    }
 
     #[test]
     fn event_ids_are_ulids_and_unique() {
