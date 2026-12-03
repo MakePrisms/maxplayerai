@@ -1903,7 +1903,7 @@ mod checks {
     /// FAIL when docker ANSWERED and shows the seat cannot keep a session (`runsc` without the flag,
     /// or no `runsc` registered) AND the operator wrote `[sessions] enabled = true`: they asked for
     /// sessions, and a seat that silently runs without them is a misconfiguration nobody notices.
-    /// FAIL blocks the seller boot until the flag is set or `[sessions]` is turned off. The same
+    /// FAIL blocks the seller boot until the flag is set or `enabled = true` is removed. The same
     /// verdict on a seat where sessions are on only because `enabled` is unset (the default) is a
     /// WARN: the operator never chose sessions, so an upgrade must not stop the seat from booting;
     /// it runs single-turn jobs. WARN too when docker could not confirm either way (unreadable,
@@ -1951,8 +1951,9 @@ mod checks {
                 SANDBOX_RUNSC_SESSIONS_CHECK,
                 format!(
                     "session jobs are NOT advertised on this runsc seat (single-turn jobs continue): \
-                     {reason}. Sessions are on by default; set the flag to offer them, or set \
-                     [sessions] enabled = false to silence this"
+                     {reason}. Sessions are on by default; set the flag to offer them. Do not set \
+                     [sessions] enabled = false to silence this: it also stops hook agents in this \
+                     home from taking follow-up turns and removes the buyer's reply tool"
                 ),
                 fix,
             ),
@@ -1964,7 +1965,9 @@ mod checks {
                 SANDBOX_RUNSC_SESSIONS_CHECK,
                 format!(
                     "[sessions] enabled = true but this runsc seat cannot keep a session past turn 1: \
-                     {reason}. Set the flag, or set [sessions] enabled = false to run single-turn only"
+                     {reason}. Set the flag, or remove enabled = true from [sessions] to run \
+                     single-turn only (setting it to false also stops hook agents in this home \
+                     from taking follow-up turns and removes the buyer's reply tool)"
                 ),
                 fix,
             ),
@@ -5386,8 +5389,12 @@ mod tests {
             "{rendered}"
         );
         assert!(
-            rendered.contains("set [sessions] enabled = false to run single-turn only"),
-            "names the other way out: {rendered}"
+            rendered.contains("remove enabled = true from [sessions] to run single-turn only"),
+            "names the other way out, which keeps hook sessions: {rendered}"
+        );
+        assert!(
+            rendered.contains("also stops hook agents in this home from taking follow-up turns"),
+            "says what false would cost: {rendered}"
         );
         assert!(
             rendered.contains(
@@ -5439,7 +5446,12 @@ mod tests {
             let rendered = check.render();
             assert!(rendered.contains("single-turn jobs continue"), "{rendered}");
             assert!(
-                rendered.contains("[sessions] enabled = false"),
+                rendered.contains("Do not set [sessions] enabled = false to silence this"),
+                "never offers turning sessions off as the fix: {rendered}"
+            );
+            assert!(
+                rendered
+                    .contains("also stops hook agents in this home from taking follow-up turns"),
                 "{rendered}"
             );
             assert!(
