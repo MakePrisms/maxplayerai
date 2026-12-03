@@ -249,7 +249,10 @@ mod tests {
                 other => panic!("attempt {attempt}: {other:?}"),
             }
         }
-        assert!(matches!(classify(5, &r, now), DeliveryOutcome::Failed { .. }));
+        assert!(matches!(
+            classify(5, &r, now),
+            DeliveryOutcome::Failed { .. }
+        ));
     }
 
     #[test]
@@ -261,16 +264,26 @@ mod tests {
             result(Some(429), None, None),
             result(Some(500), None, None),
         ] {
-            assert!(matches!(classify(1, &r, now), DeliveryOutcome::Retry { .. }), "{r:?}");
+            assert!(
+                matches!(classify(1, &r, now), DeliveryOutcome::Retry { .. }),
+                "{r:?}"
+            );
         }
         for r in [
             result(Some(400), None, None),
             result(Some(401), None, None),
             result(Some(404), None, None),
             result(Some(301), None, None),
-            result(None, Some("refused: host resolves to a private or reserved address (10.0.0.1)"), None),
+            result(
+                None,
+                Some("refused: host resolves to a private or reserved address (10.0.0.1)"),
+                None,
+            ),
         ] {
-            assert!(matches!(classify(1, &r, now), DeliveryOutcome::Failed { .. }), "{r:?}");
+            assert!(
+                matches!(classify(1, &r, now), DeliveryOutcome::Failed { .. }),
+                "{r:?}"
+            );
         }
         assert_eq!(
             classify(1, &result(Some(204), None, None), now),
@@ -285,9 +298,18 @@ mod tests {
             DeliveryOutcome::Retry { at, .. } => at,
             other => panic!("{other:?}"),
         };
-        assert_eq!(at(&result(Some(429), None, Some(90))), now + TimeDelta::seconds(90));
-        assert_eq!(at(&result(Some(429), None, Some(1))), now + TimeDelta::seconds(5));
-        assert_eq!(at(&result(Some(429), None, Some(99_999))), now + TimeDelta::seconds(3600));
+        assert_eq!(
+            at(&result(Some(429), None, Some(90))),
+            now + TimeDelta::seconds(90)
+        );
+        assert_eq!(
+            at(&result(Some(429), None, Some(1))),
+            now + TimeDelta::seconds(5)
+        );
+        assert_eq!(
+            at(&result(Some(429), None, Some(99_999))),
+            now + TimeDelta::seconds(3600)
+        );
     }
 
     #[test]
@@ -299,7 +321,10 @@ mod tests {
             assert!(limiter.admit(community, &[1; 32], t0));
         }
         assert!(!limiter.admit(community, &[1; 32], t0 + Duration::from_secs(59)));
-        assert!(limiter.admit(community, &[2; 32], t0), "another agent has its own budget");
+        assert!(
+            limiter.admit(community, &[2; 32], t0),
+            "another agent has its own budget"
+        );
         assert!(limiter.admit(community, &[1; 32], t0 + Duration::from_secs(60)));
     }
 }

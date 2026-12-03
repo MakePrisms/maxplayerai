@@ -110,16 +110,43 @@ mod tests {
         let parts: Vec<_> = header.split(',').collect();
         assert_eq!(parts[0], "t=1796228400");
         assert_eq!(parts.len(), 3);
-        assert_eq!(parts[1], format!("v1={}", sign(b"new-secret", 1_796_228_400, b"{}")));
-        assert_eq!(parts[2], format!("v1={}", sign(b"old-secret", 1_796_228_400, b"{}")));
+        assert_eq!(
+            parts[1],
+            format!("v1={}", sign(b"new-secret", 1_796_228_400, b"{}"))
+        );
+        assert_eq!(
+            parts[2],
+            format!("v1={}", sign(b"old-secret", 1_796_228_400, b"{}"))
+        );
     }
 
     #[test]
     fn signature_covers_timestamp_and_raw_body() {
-        let a = sign(VECTOR_SECRET.as_bytes(), 1_796_228_400, VECTOR_BODY.as_bytes());
-        assert_eq!(a, "a56a828ad78ba7782b82cc7b746d19676fe8325173a8fc6d0a2564c4c9c07353");
-        assert_ne!(a, sign(VECTOR_SECRET.as_bytes(), 1_796_228_401, VECTOR_BODY.as_bytes()));
-        assert_ne!(a, sign(VECTOR_SECRET.as_bytes(), 1_796_228_400, br#"{"id":"evt_Y"}"#));
+        let a = sign(
+            VECTOR_SECRET.as_bytes(),
+            1_796_228_400,
+            VECTOR_BODY.as_bytes(),
+        );
+        assert_eq!(
+            a,
+            "a56a828ad78ba7782b82cc7b746d19676fe8325173a8fc6d0a2564c4c9c07353"
+        );
+        assert_ne!(
+            a,
+            sign(
+                VECTOR_SECRET.as_bytes(),
+                1_796_228_401,
+                VECTOR_BODY.as_bytes()
+            )
+        );
+        assert_ne!(
+            a,
+            sign(
+                VECTOR_SECRET.as_bytes(),
+                1_796_228_400,
+                br#"{"id":"evt_Y"}"#
+            )
+        );
     }
 
     #[test]
@@ -128,10 +155,22 @@ mod tests {
         let header = signature_header(1000, body, &[b"new-secret", b"old-secret"]);
         assert_eq!(verify(b"new-secret", &header, body, 1000), Ok(()));
         assert_eq!(verify(b"old-secret", &header, body, 1299), Ok(()));
-        assert_eq!(verify(b"other", &header, body, 1000), Err(VerifyError::Mismatch));
-        assert_eq!(verify(b"new-secret", &header, body, 1301), Err(VerifyError::Stale));
-        assert_eq!(verify(b"new-secret", &header, b"tampered", 1000), Err(VerifyError::Mismatch));
-        assert_eq!(verify(b"new-secret", "v1=00", body, 1000), Err(VerifyError::Malformed));
+        assert_eq!(
+            verify(b"other", &header, body, 1000),
+            Err(VerifyError::Mismatch)
+        );
+        assert_eq!(
+            verify(b"new-secret", &header, body, 1301),
+            Err(VerifyError::Stale)
+        );
+        assert_eq!(
+            verify(b"new-secret", &header, b"tampered", 1000),
+            Err(VerifyError::Mismatch)
+        );
+        assert_eq!(
+            verify(b"new-secret", "v1=00", body, 1000),
+            Err(VerifyError::Malformed)
+        );
     }
 
     #[test]
@@ -139,7 +178,9 @@ mod tests {
         let s = generate_secret();
         assert!(s.starts_with(GENERATED_PREFIX));
         assert_eq!(s.len(), GENERATED_PREFIX.len() + 64);
-        assert!(s[GENERATED_PREFIX.len()..].bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(s[GENERATED_PREFIX.len()..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit()));
         assert_eq!(validate_secret(&s), Ok(()));
         assert_ne!(s, generate_secret());
     }

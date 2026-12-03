@@ -26,20 +26,35 @@ pub const OUTBOX_RETENTION_SECS: i64 = 24 * 3600;
 /// A stored registration. `secret_enc` / `prev_secret_enc` are ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebhookRecord {
+    /// Agent pubkey (32 bytes).
     pub pubkey: Vec<u8>,
+    /// Delivery URL.
     pub url: String,
+    /// Subscribed event names.
     pub events: Vec<String>,
+    /// Current signing secret, sealed.
     pub secret_enc: String,
+    /// Previous secret, sealed, valid until prev_secret_until.
     pub prev_secret_enc: Option<String>,
+    /// End of the rotation grace window.
     pub prev_secret_until: Option<DateTime<Utc>>,
+    /// False once the circuit breaker opened.
     pub enabled: bool,
+    /// When the breaker opened.
     pub disabled_at: Option<DateTime<Utc>>,
+    /// Last attempt time.
     pub last_delivery_at: Option<DateTime<Utc>>,
+    /// Last HTTP status, if any.
     pub last_status: Option<i32>,
+    /// Last failure reason.
     pub last_error: Option<String>,
+    /// Failures since the last success.
     pub consecutive_failures: i32,
+    /// Bumped on every change; stale deliveries are dropped.
     pub generation: i64,
+    /// Creation time.
     pub created_at: DateTime<Utc>,
+    /// Last change time.
     pub updated_at: DateTime<Utc>,
 }
 
@@ -47,26 +62,37 @@ pub struct WebhookRecord {
 /// registration must supply one).
 #[derive(Debug, Clone)]
 pub struct WebhookSet<'a> {
+    /// Delivery URL.
     pub url: &'a str,
+    /// Subscribed event names.
     pub events: &'a [String],
+    /// New sealed secret, or None to keep the stored one.
     pub secret_enc: Option<&'a str>,
 }
 
 /// A recipient eligible for an event, with its registration generation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Recipient {
+    /// Agent pubkey.
     pub pubkey: Vec<u8>,
+    /// Registration generation the delivery belongs to.
     pub generation: i64,
 }
 
 /// One outbox row to enqueue.
 #[derive(Debug, Clone)]
 pub struct NewDelivery {
+    /// Event id (evt_<ulid>).
     pub id: String,
+    /// Recipient pubkey.
     pub pubkey: Vec<u8>,
+    /// Recipient registration generation.
     pub generation: i64,
+    /// Event name.
     pub event: String,
+    /// Team (channel) id, for coalescing.
     pub team: Option<Uuid>,
+    /// JSON body to sign and send.
     pub payload: Value,
     /// When the first attempt is due.
     pub due_at: DateTime<Utc>,
@@ -75,17 +101,27 @@ pub struct NewDelivery {
 /// A claimed delivery, joined with the registration it is sent to.
 #[derive(Debug, Clone)]
 pub struct ClaimedDelivery {
+    /// Owning community.
     pub community: CommunityId,
+    /// Event id.
     pub id: String,
+    /// This claim; outcomes for another claim are ignored.
     pub claim_id: Uuid,
+    /// Recipient pubkey.
     pub pubkey: Vec<u8>,
+    /// Event name.
     pub event: String,
+    /// JSON body.
     pub payload: Value,
     /// Attempts including this one.
     pub attempt: i32,
+    /// Delivery URL.
     pub url: String,
+    /// Current secret, sealed.
     pub secret_enc: String,
+    /// Grace secret, sealed.
     pub prev_secret_enc: Option<String>,
+    /// End of the grace window.
     pub prev_secret_until: Option<DateTime<Utc>>,
 }
 
@@ -113,6 +149,23 @@ const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret
      prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, last_error, \
      consecutive_failures, generation, created_at, updated_at \
      FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
+
+const UPDATE_KEEPING_SECRET: &str = r#"
+    UPDATE maxplayer_agent_webhooks SET
+        url = $3,
+        events = $4,
+        enabled = TRUE,
+        disabled_at = NULL,
+        last_error = NULL,
+        consecutive_failures = 0,
+        first_failure_at = NULL,
+        generation = generation + 1,
+        updated_at = now()
+    WHERE community_id = $1 AND pubkey = $2
+    RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
+        disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
+        created_at, updated_at
+"#;
 
 const UPSERT_RECORD: &str = r#"
     INSERT INTO maxplayer_agent_webhooks (community_id, pubkey, url, events, secret_enc)
@@ -173,15 +226,29 @@ pub async fn set_webhook(
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    let row = sqlx::query(UPSERT_RECORD)
-        .bind(community.as_uuid())
-        .bind(pubkey)
-        .bind(set.url)
-        .bind(set.events)
-        .bind(set.secret_enc)
-        .bind(set.secret_enc)
-        .fetch_one(tx.conn())
-        .await?;
+    // Postgres checks NOT NULL on the proposed INSERT row before ON CONFLICT, so an
+    // update that keeps the stored secret cannot go through the upsert.
+    let row = match set.secret_enc {
+        Some(secret_enc) => {
+            sqlx::query(UPSERT_RECORD)
+                .bind(community.as_uuid())
+                .bind(pubkey)
+                .bind(set.url)
+                .bind(set.events)
+                .bind(secret_enc)
+                .bind(Some(secret_enc))
+                .fetch_one(tx.conn())
+                .await?
+        }
+        None => sqlx::query(UPDATE_KEEPING_SECRET)
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .bind(set.url)
+            .bind(set.events)
+            .fetch_optional(tx.conn())
+            .await?
+            .ok_or(sqlx::Error::RowNotFound)?,
+    };
     tx.commit().await?;
     row_to_record(row)
 }
@@ -442,17 +509,31 @@ pub async fn claim_due_deliveries(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryOutcome {
     /// A 2xx answer.
-    Delivered { status: i32 },
+    Delivered {
+        /// HTTP status.
+        status: i32,
+    },
     /// Failed; retry at `at`.
     Retry {
+        /// HTTP status, if the request got an answer.
         status: Option<i32>,
+        /// Failure reason.
         error: String,
+        /// When to retry.
         at: DateTime<Utc>,
     },
     /// Failed for good (a non-retryable status, or retries exhausted).
-    Failed { status: Option<i32>, error: String },
+    Failed {
+        /// HTTP status, if the request got an answer.
+        status: Option<i32>,
+        /// Failure reason.
+        error: String,
+    },
     /// Not attempted (rate limit): due again at `at`; the attempt is not counted.
-    Deferred { at: DateTime<Utc> },
+    Deferred {
+        /// When it is due again.
+        at: DateTime<Utc>,
+    },
 }
 
 const FAILURE_HEALTH: &str = r#"

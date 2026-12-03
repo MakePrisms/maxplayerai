@@ -1926,6 +1926,9 @@ mod postgres_tests {
             // Maxplayer: our own private-job fence is dropped by the runner right before
             // 0090 (see the pre-0090 hook), so 0090 itself never names it.
             "private_job_repositories",
+            // Maxplayer outgoing webhooks: created after 0090, never universally fenced.
+            "maxplayer_agent_webhooks",
+            "maxplayer_webhook_outbox",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()

@@ -2155,7 +2155,10 @@ mod tests {
             }
         }
         let default = default.unwrap();
-        assert!(!default.maxplayer_webhooks, "webhooks are off unless enabled");
+        assert!(
+            !default.maxplayer_webhooks,
+            "webhooks are off unless enabled"
+        );
         assert!(!default.maxplayer_webhooks_allow_http_loopback);
         assert_eq!(
             default.maxplayer_team_invite_pubkey,

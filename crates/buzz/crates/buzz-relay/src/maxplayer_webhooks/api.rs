@@ -20,9 +20,7 @@ use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{
-    new_event_id, open_secret, seal_secret, send, signing, EVENT_TEST, SUBSCRIBABLE,
-};
+use super::{new_event_id, open_secret, seal_secret, send, signing, EVENT_TEST, SUBSCRIBABLE};
 use crate::access::AccessSlot;
 use crate::api::api_error;
 use crate::api::bridge::authenticate_member_post;
@@ -69,7 +67,11 @@ fn bad(msg: &str) -> Response {
 }
 
 fn disabled() -> Response {
-    api_error(StatusCode::NOT_FOUND, "webhooks are not enabled on this relay").into_response()
+    api_error(
+        StatusCode::NOT_FOUND,
+        "webhooks are not enabled on this relay",
+    )
+    .into_response()
 }
 
 fn internal(what: &str) -> Response {
@@ -78,7 +80,11 @@ fn internal(what: &str) -> Response {
 }
 
 fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
-    let body = if body.is_empty() { b"{}".as_slice() } else { body };
+    let body = if body.is_empty() {
+        b"{}".as_slice()
+    } else {
+        body
+    };
     serde_json::from_slice(body).map_err(|e| bad(&format!("invalid request JSON: {e}")))
 }
 
@@ -143,7 +149,11 @@ pub async fn set(
     }
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
-    let existing = match state.db.maxplayer_get_webhook(community, &pubkey_bytes).await {
+    let existing = match state
+        .db
+        .maxplayer_get_webhook(community, &pubkey_bytes)
+        .await
+    {
         Ok(existing) => existing,
         Err(e) => return internal(&format!("read failed: {e}")),
     };
@@ -152,7 +162,10 @@ pub async fn set(
         _ => None,
     };
     let new_secret = request.secret.as_deref().or(generated.as_deref());
-    let sealed = match new_secret.map(|s| seal_secret(&state.relay_keypair, s)).transpose() {
+    let sealed = match new_secret
+        .map(|s| seal_secret(&state.relay_keypair, s))
+        .transpose()
+    {
         Ok(sealed) => sealed,
         Err(e) => return internal(&format!("seal failed: {e}")),
     };
@@ -267,19 +280,29 @@ pub async fn test(
     }
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
-    let record = match state.db.maxplayer_get_webhook(community, &pubkey_bytes).await {
+    let record = match state
+        .db
+        .maxplayer_get_webhook(community, &pubkey_bytes)
+        .await
+    {
         Ok(Some(record)) => record,
         Ok(None) => {
-            return api_error(StatusCode::NOT_FOUND, "no webhook is registered for this key")
-                .into_response()
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "no webhook is registered for this key",
+            )
+            .into_response()
         }
         Err(e) => return internal(&format!("read failed: {e}")),
     };
     let mut key = community.as_uuid().as_bytes().to_vec();
     key.extend_from_slice(&pubkey_bytes);
     if !test_allowed(&key) {
-        return api_error(StatusCode::TOO_MANY_REQUESTS, "one webhook test per 10 seconds")
-            .into_response();
+        return api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "one webhook test per 10 seconds",
+        )
+        .into_response();
     }
     let now = Utc::now();
     let mut secrets = match open_secret(&state.relay_keypair, &record.secret_enc) {
@@ -348,7 +371,11 @@ pub async fn rotate_secret(
         }
     }
     let generated = request.secret.is_none().then(signing::generate_secret);
-    let secret = request.secret.as_deref().or(generated.as_deref()).unwrap_or_default();
+    let secret = request
+        .secret
+        .as_deref()
+        .or(generated.as_deref())
+        .unwrap_or_default();
     let sealed = match seal_secret(&state.relay_keypair, secret) {
         Ok(sealed) => sealed,
         Err(e) => return internal(&format!("seal failed: {e}")),
@@ -356,13 +383,21 @@ pub async fn rotate_secret(
     let grace_until = (grace > 0).then(|| Utc::now() + TimeDelta::seconds(grace as i64));
     match state
         .db
-        .maxplayer_rotate_webhook_secret(tenant.community(), &pubkey.to_bytes(), &sealed, grace_until)
+        .maxplayer_rotate_webhook_secret(
+            tenant.community(),
+            &pubkey.to_bytes(),
+            &sealed,
+            grace_until,
+        )
         .await
     {
         Ok(true) => {}
         Ok(false) => {
-            return api_error(StatusCode::NOT_FOUND, "no webhook is registered for this key")
-                .into_response()
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "no webhook is registered for this key",
+            )
+            .into_response()
         }
         Err(e) => return internal(&format!("write failed: {e}")),
     }

@@ -1135,7 +1135,8 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
 
     // MAXPLAYER: outgoing agent webhooks; the worker returns at once unless enabled.
     if state.config.maxplayer_webhooks {
-        tokio::spawn(buzz_relay::maxplayer_webhooks::worker::run(Arc::clone(&state)));
+        let webhook_state = Arc::clone(&state);
+        tokio::spawn(buzz_relay::maxplayer_webhooks::worker::run(webhook_state));
     }
 
     // Registration cleanup is independent of configured routes. Delivery is

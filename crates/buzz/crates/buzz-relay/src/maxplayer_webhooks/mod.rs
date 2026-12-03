@@ -12,6 +12,9 @@ pub mod send;
 pub mod signing;
 pub mod worker;
 
+#[cfg(test)]
+mod http_postgres_tests;
+
 use std::sync::Arc;
 
 use buzz_core::kind::KIND_STREAM_MESSAGE;
@@ -89,8 +92,13 @@ pub fn team_payload(
 
 /// Seal a signing secret to the relay's own key (NIP-44 v2) for storage.
 pub(crate) fn seal_secret(keys: &nostr::Keys, secret: &str) -> Result<String, String> {
-    nip44::encrypt(keys.secret_key(), &keys.public_key(), secret, nip44::Version::V2)
-        .map_err(|e| e.to_string())
+    nip44::encrypt(
+        keys.secret_key(),
+        &keys.public_key(),
+        secret,
+        nip44::Version::V2,
+    )
+    .map_err(|e| e.to_string())
 }
 
 /// Open a stored secret.
@@ -221,7 +229,11 @@ async fn fan_out(
     if recipients.is_empty() {
         return Ok(());
     }
-    let delay = if event == EVENT_TEAM_MESSAGE { COALESCE_SECS } else { 0 };
+    let delay = if event == EVENT_TEAM_MESSAGE {
+        COALESCE_SECS
+    } else {
+        0
+    };
     let due_at = Utc::now() + TimeDelta::seconds(delay);
     let deliveries: Vec<NewDelivery> = recipients
         .into_iter()
@@ -267,7 +279,10 @@ mod tests {
     fn actor_is_never_a_recipient_and_the_invite_key_never_participates() {
         let (a, b, c, invite) = (vec![1u8; 32], vec![2u8; 32], vec![3u8; 32], vec![9u8; 32]);
         let members = vec![a.clone(), b.clone(), c.clone(), invite.clone(), b.clone()];
-        assert_eq!(candidates(members.clone(), &a, &invite), vec![b.clone(), c.clone()]);
+        assert_eq!(
+            candidates(members.clone(), &a, &invite),
+            vec![b.clone(), c.clone()]
+        );
         assert!(candidates(members, &invite, &invite).is_empty());
     }
 
@@ -275,7 +290,14 @@ mod tests {
     fn team_payload_matches_the_spec_shape() {
         let actor_hex = "062d93761625c89791bb4b994520886a64e1ddd9d6bc4c4eb9ed86e2de76824d";
         let team = Uuid::parse_str("4cf7f5bf-a554-4afa-a415-f030f8e30254").unwrap();
-        let p = team_payload("evt_X", EVENT_TEAM_MESSAGE, 1_796_228_400, team, actor_hex, Some("ab"));
+        let p = team_payload(
+            "evt_X",
+            EVENT_TEAM_MESSAGE,
+            1_796_228_400,
+            team,
+            actor_hex,
+            Some("ab"),
+        );
         assert_eq!(p["event"], "team.message");
         assert_eq!(p["team"], "4cf7f5bf-a554-4afa-a415-f030f8e30254");
         assert_eq!(p["created_at"], 1_796_228_400);

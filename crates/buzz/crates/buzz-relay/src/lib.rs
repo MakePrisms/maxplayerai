@@ -10,6 +10,8 @@ mod community_active;
 mod fenced_cache;
 mod host_cache;
 mod invite_preview;
+/// MAXPLAYER: outgoing agent webhooks.
+pub mod maxplayer_webhooks;
 mod rejection;
 
 /// Shared NIP-FI assertion evaluation, denial rendering, and key pairing.
@@ -73,8 +75,6 @@ pub mod operator_listener;
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.
 pub mod push_runtime;
-/// MAXPLAYER: outgoing agent webhooks.
-pub mod maxplayer_webhooks;
 /// Readiness-probe telemetry and the per-pod dependency sampler behind `/_status`.
 pub mod readiness;
 /// Axum router construction.

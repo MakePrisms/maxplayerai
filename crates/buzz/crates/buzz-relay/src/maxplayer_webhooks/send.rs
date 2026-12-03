@@ -95,15 +95,20 @@ pub async fn post(
         return SendResult::error("url has no host", started);
     };
     let port = url.port_or_known_default().unwrap_or(443);
-    let lookup_host = host.trim_start_matches('[').trim_end_matches(']').to_owned();
-    let addrs: Vec<SocketAddr> =
-        match tokio::time::timeout(TIMEOUT, tokio::net::lookup_host((lookup_host.as_str(), port)))
-            .await
-        {
-            Ok(Ok(addrs)) => addrs.collect(),
-            Ok(Err(_)) => return SendResult::error("DNS resolution failed", started),
-            Err(_) => return SendResult::error("DNS resolution timed out", started),
-        };
+    let lookup_host = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let addrs: Vec<SocketAddr> = match tokio::time::timeout(
+        TIMEOUT,
+        tokio::net::lookup_host((lookup_host.as_str(), port)),
+    )
+    .await
+    {
+        Ok(Ok(addrs)) => addrs.collect(),
+        Ok(Err(_)) => return SendResult::error("DNS resolution failed", started),
+        Err(_) => return SendResult::error("DNS resolution timed out", started),
+    };
     if addrs.is_empty() {
         return SendResult::error("DNS resolution returned no addresses", started);
     }
@@ -112,7 +117,10 @@ pub async fn post(
         .find(|a| !address_allowed(a.ip(), url.scheme(), allow_http_loopback))
     {
         return SendResult::error(
-            format!("refused: host resolves to a private or reserved address ({})", bad.ip()),
+            format!(
+                "refused: host resolves to a private or reserved address ({})",
+                bad.ip()
+            ),
             started,
         );
     }
@@ -168,8 +176,14 @@ mod tests {
     #[test]
     fn urls_must_be_https_without_credentials() {
         assert!(validate_url("https://example.com/hook", false).is_ok());
-        assert_eq!(validate_url("http://example.com/hook", false).unwrap_err(), "url must use https");
-        assert_eq!(validate_url("ftp://example.com", false).unwrap_err(), "url must use https");
+        assert_eq!(
+            validate_url("http://example.com/hook", false).unwrap_err(),
+            "url must use https"
+        );
+        assert_eq!(
+            validate_url("ftp://example.com", false).unwrap_err(),
+            "url must use https"
+        );
         assert!(validate_url("https://user:pw@example.com/", false).is_err());
         assert!(validate_url("not a url", false).is_err());
         assert!(validate_url(&format!("https://example.com/{}", "a".repeat(2048)), false).is_err());
@@ -204,6 +218,9 @@ mod tests {
     async fn send_refuses_a_name_resolving_to_loopback() {
         let r = post("https://localhost:9/x", b"{}".to_vec(), "t=1,v1=00", false).await;
         assert_eq!(r.status, None);
-        assert!(r.error.unwrap().starts_with("refused"), "localhost must be refused");
+        assert!(
+            r.error.unwrap().starts_with("refused"),
+            "localhost must be refused"
+        );
     }
 }

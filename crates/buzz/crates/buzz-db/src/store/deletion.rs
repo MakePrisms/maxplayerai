@@ -9795,6 +9795,88 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
         assert_eq!(queued(bystander).await, 1);
     }
 
+    /// MAXPLAYER: a fenced community admits no webhook writes, and the purge removes its
+    /// registrations and queued deliveries while another community's stay.
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn maxplayer_webhooks_are_fenced_and_purged() {
+        use crate::maxplayer_webhooks::{NewDelivery, WebhookSet};
+        let (db, store) = store().await;
+        let (request, inventory) = inventoried_request(&db, &store).await;
+        let community = request.community_id;
+        let bystander = db
+            .ensure_configured_community(&format!("bystander-{}.example", Uuid::new_v4().simple()))
+            .await
+            .expect("bystander community")
+            .id;
+        let events = vec!["team.message".to_owned()];
+        let agent = [9u8; 32];
+        for owner in [community, bystander] {
+            let record = db
+                .maxplayer_set_webhook(
+                    owner,
+                    &agent,
+                    WebhookSet {
+                        url: "https://hooks.example/x",
+                        events: &events,
+                        secret_enc: Some("sealed"),
+                    },
+                )
+                .await
+                .expect("set webhook");
+            db.maxplayer_enqueue_webhook_deliveries(
+                owner,
+                &[NewDelivery {
+                    id: "evt_01J9X8K2M4N6P8Q0R2S4T6V8W0".to_owned(),
+                    pubkey: agent.to_vec(),
+                    generation: record.generation,
+                    event: "team.message".to_owned(),
+                    team: Some(Uuid::new_v4()),
+                    payload: serde_json::json!({ "event": "team.message" }),
+                    due_at: chrono::Utc::now() + chrono::TimeDelta::hours(1),
+                }],
+            )
+            .await
+            .expect("enqueue");
+        }
+        let count = |table: &'static str, owner: CommunityId| {
+            let pool = db.pool.clone();
+            async move {
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                    "SELECT count(*) FROM {table} WHERE community_id = $1"
+                )))
+                .bind(owner.as_uuid())
+                .fetch_one(&pool)
+                .await
+                .expect("count rows")
+            }
+        };
+
+        let token = fence_and_drain(&store, &request, &inventory).await;
+        db.maxplayer_set_webhook(
+            community,
+            &[8u8; 32],
+            WebhookSet {
+                url: "https://hooks.example/y",
+                events: &events,
+                secret_enc: Some("sealed"),
+            },
+        )
+        .await
+        .expect_err("a fenced community admits no webhook writes");
+        db.maxplayer_delete_webhook(community, &agent)
+            .await
+            .expect_err("nor deletes outside the purge");
+
+        let deleted = store.purge_postgres(&token).await.expect("purge postgres");
+        assert_eq!(deleted.get("maxplayer_agent_webhooks"), Some(&1));
+        assert_eq!(deleted.get("maxplayer_webhook_outbox"), Some(&1));
+        for table in ["maxplayer_agent_webhooks", "maxplayer_webhook_outbox"] {
+            assert_eq!(count(table, community).await, 0, "{table}");
+            assert_eq!(count(table, bystander).await, 1, "{table}");
+        }
+    }
+
     /// Approve, claim, fence, drain and remove bindings, leaving the request
     /// ready for `purge_postgres`.
     async fn fence_and_drain(
