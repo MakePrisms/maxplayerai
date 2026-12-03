@@ -1445,6 +1445,16 @@ async fn emit_typed_membership_notification(
     if !was_inserted {
         return Ok(());
     }
+    // MAXPLAYER: a join queues outgoing webhook pings for the team's other members.
+    if notification_kind == KIND_MEMBER_ADDED_NOTIFICATION {
+        crate::maxplayer_webhooks::on_member_added(
+            tenant,
+            state,
+            channel_id,
+            target_pubkey,
+            stored.event.created_at.as_u64() as i64,
+        );
+    }
 
     // Fan-out only — skip search indexing and workflow evaluation. Publish through
     // Redis before local fan-out so agents connected to other relay pods receive

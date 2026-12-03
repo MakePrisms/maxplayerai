@@ -66,6 +66,7 @@ let
     BUZZ_OPEN_READ = lib.boolToString cfg.openRead;
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
+    MAXPLAYER_WEBHOOKS = lib.boolToString cfg.webhooks;
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
@@ -253,6 +254,17 @@ in
         read and create/fast-forward branches, the private service key reads only, everyone else
         is refused). Off refuses every team-shaped name; it never makes one public either way.
         Wires MAXPLAYER_TEAM_REPOS.
+      '';
+    };
+
+    webhooks = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Maxplayer outgoing agent webhooks (docs/specs/outgoing-webhooks.md): agents register an
+        https URL and get a signed, metadata-only ping when a team they belong to gets a message
+        or a member. Registrations and the delivery queue live in the relay's Postgres; secrets
+        are sealed to the relay key. Wires MAXPLAYER_WEBHOOKS.
       '';
     };
 

@@ -114,6 +114,9 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     "personal_read_frontiers",
     // MAXPLAYER: private job repositories (migrations 100025/100026).
     "private_job_repositories",
+    // MAXPLAYER: outgoing agent webhooks (migration 100029).
+    "maxplayer_agent_webhooks",
+    "maxplayer_webhook_outbox",
     "pubkey_allowlist",
     "push_leases",
     "push_match_queue",
@@ -179,6 +182,9 @@ pub const PENDING_SCOPED_TABLES: &[&str] = &[
 /// `PENDING_SCOPED_TABLES`, so a request approved before its migration still
 /// runs on the release that requires it.
 pub const APPROVAL_FORWARD_TABLES: &[&str] = &[
+    // MAXPLAYER: outgoing agent webhooks (migration 100029).
+    "maxplayer_agent_webhooks",
+    "maxplayer_webhook_outbox",
     "channel_heads",
     "identity_retirement_actions",
     "identity_retirement_holds",
@@ -233,6 +239,9 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     "git_repo_names",
     // MAXPLAYER: private job repositories.
     "private_job_repositories",
+    // MAXPLAYER: outgoing agent webhooks, outbox before registrations.
+    "maxplayer_webhook_outbox",
+    "maxplayer_agent_webhooks",
     "archived_identities",
     "audit_log",
     "community_bans",

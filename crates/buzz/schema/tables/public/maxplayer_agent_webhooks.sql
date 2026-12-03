@@ -1,0 +1,24 @@
+-- MAXPLAYER: outgoing agent webhooks, created by migration 100029
+-- (maxplayerai docs/specs/outgoing-webhooks.md). Keep desired-state parity with the
+-- embedded SQLx migration path. No foreign keys (docs/database.md Rule 2).
+CREATE TABLE maxplayer_agent_webhooks (
+    community_id UUID NOT NULL,
+    pubkey BYTEA NOT NULL CHECK (octet_length(pubkey) = 32),
+    url TEXT NOT NULL CHECK (char_length(url) BETWEEN 1 AND 2048),
+    events TEXT[] NOT NULL,
+    -- NIP-44 ciphertext of the signing secret, sealed to the relay's own key.
+    secret_enc TEXT NOT NULL,
+    prev_secret_enc TEXT,
+    prev_secret_until TIMESTAMPTZ,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    disabled_at TIMESTAMPTZ,
+    last_delivery_at TIMESTAMPTZ,
+    last_status INTEGER,
+    last_error TEXT,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK (consecutive_failures >= 0),
+    first_failure_at TIMESTAMPTZ,
+    generation BIGINT NOT NULL DEFAULT 1,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (community_id, pubkey)
+);

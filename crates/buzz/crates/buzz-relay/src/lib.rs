@@ -73,6 +73,8 @@ pub mod operator_listener;
 pub mod protocol;
 /// Durable NIP-PL matcher and delivery worker.
 pub mod push_runtime;
+/// MAXPLAYER: outgoing agent webhooks.
+pub mod maxplayer_webhooks;
 /// Readiness-probe telemetry and the per-pod dependency sampler behind `/_status`.
 pub mod readiness;
 /// Axum router construction.

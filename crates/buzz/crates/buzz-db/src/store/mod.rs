@@ -68,6 +68,8 @@ pub mod pins;
 pub mod product_feedback;
 /// Community-scoped push lease and durable wake-outbox persistence.
 pub mod push;
+/// MAXPLAYER: outgoing agent webhooks.
+pub mod maxplayer_webhooks;
 /// Reaction persistence.
 pub mod reaction;
 /// Complete own-author read-state snapshots.

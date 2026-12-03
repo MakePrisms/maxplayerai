@@ -120,6 +120,13 @@ B. Maxplayer
   `MAXPLAYER_PRIVATE_JOB_REPOS`, `MAXPLAYER_PRIVATE_SERVICE_PUBKEY`,
   `MAXPLAYER_TEAM_REPOS` (`config.rs`). See
   `docs/specs/private-offers-implementation.md` in maxplayerai.
+- Outgoing agent webhooks (`maxplayer_webhooks/`, maxplayerai
+  `docs/specs/outgoing-webhooks.md`): the `/api/maxplayer/webhook/*` routes
+  (`router.rs`), post-commit hooks for kind 9 (`handlers/event.rs`) and member
+  joins (`handlers/side_effects.rs`), the delivery worker (`main.rs`), and the
+  store `crates/buzz-db/src/store/maxplayer_webhooks.rs`. Settings:
+  `MAXPLAYER_WEBHOOKS`, `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`,
+  `MAXPLAYER_TEAM_INVITE_PUBKEY` (`config.rs`).
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.
