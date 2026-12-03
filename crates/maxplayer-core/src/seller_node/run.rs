@@ -13104,15 +13104,10 @@ impl SellerNodeRunner {
                 }
             }
             if fresh_mode && marker.is_some() {
-                match orch::read_push_token_request(io_dir, nonce, token_sequence) {
+                // The request is taken (validated and deleted) before its reply is minted, so each
+                // numbered request is answered at most once, under its own reply name.
+                match orch::take_push_token_request(io_dir, nonce, token_sequence) {
                     Ok(Some(sequence)) => {
-                        // Consume the request BEFORE publishing its response. Otherwise a fast
-                        // container can replace it for the next leg before the host removes it.
-                        if let Err(error) =
-                            std::fs::remove_file(io_dir.join(orch::push_token_request_name(sequence)))
-                        {
-                            break Err(Fail::Delivery(format!("token request consume: {error}")));
-                        }
                         let header = match self
                             .mint_push_header(git_remote, push_ref, None)
                             .await
@@ -13125,10 +13120,8 @@ impl SellerNodeRunner {
                                 "container token signing exceeded delivery deadline".into(),
                             ));
                         }
-                        if let Err(error) = orch::write_secret_file(
-                            &io_dir.join(orch::push_token_reply_name(sequence)),
-                            &header,
-                        ) {
+                        if let Err(error) = orch::answer_push_token_request(io_dir, sequence, &header)
+                        {
                             break Err(Fail::Delivery(format!("token refresh hand-off: {error}")));
                         }
                         token_sequence = sequence;

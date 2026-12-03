@@ -1273,7 +1273,7 @@ pub const PUSH_TOKEN_FILE: &str = "push-token";
 /// directory can be a folder shared between a macOS host and a Linux VM (colima), where one side
 /// sees the other's delete late (about 0.6 s measured): with one reused name, the next request
 /// still found the previous one, already consumed by the host, and was refused.
-pub const PUSH_TOKEN_REQUEST: &str = "push-token-request";
+const PUSH_TOKEN_REQUEST: &str = "push-token-request";
 
 /// The file name of wire-leg token request `sequence`.
 pub fn push_token_request_name(sequence: u64) -> String {
@@ -1327,6 +1327,32 @@ pub fn read_push_token_request(
     Ok(Some(request.sequence))
 }
 
+/// Host side of one wire-leg hand-off, step 1: take request `previous + 1` if it is there. The
+/// request is validated ([`read_push_token_request`]) and DELETED before the caller mints, so each
+/// request is answered at most once. `Ok(Some(n))`: answer it with [`answer_push_token_request`].
+pub fn take_push_token_request(
+    out: &Path,
+    nonce: &str,
+    previous: u64,
+) -> Result<Option<u64>, OrchestratorError> {
+    let Some(sequence) = read_push_token_request(out, nonce, previous)? else {
+        return Ok(None);
+    };
+    std::fs::remove_file(out.join(push_token_request_name(sequence)))
+        .map_err(|error| OrchestratorError::Io(format!("token request consume: {error}")))?;
+    Ok(Some(sequence))
+}
+
+/// Host side of one wire-leg hand-off, step 2: write the minted header as the reply to request
+/// `sequence`, under that request's own name (owner-only, atomically, never over an existing entry).
+pub fn answer_push_token_request(
+    out: &Path,
+    sequence: u64,
+    header: &str,
+) -> Result<(), OrchestratorError> {
+    write_secret_file(&out.join(push_token_reply_name(sequence)), header)
+}
+
 pub(crate) fn fresh_push_minter(
     out: PathBuf,
     nonce: String,
@@ -1355,7 +1381,10 @@ pub(crate) fn fresh_push_minter_with_state(
         if !git_transport::same_destination(&remote, destination) {
             return Err("wrong push token destination".into());
         }
-        let mut state = state.lock().map_err(|_| "push token request lock failed")?;
+        let mut state = state.lock().map_err(|_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            "push token request lock failed"
+        })?;
         // A lost response must not be mistaken for the next leg's reply. Leave the channel
         // closed on ANY hand-off failure; a retry may never consume a late token. Keep the
         // failure itself: every later leg reports it, so the cause is not lost behind "closed".
@@ -1629,7 +1658,13 @@ pub fn write_outcome(out_dir: &Path, outcome: &Phase1Outcome) -> Result<(), Orch
 /// copy. Best effort: a file that cannot be removed makes the following write refuse, which fails
 /// the delivery closed rather than silently.
 fn remove_planted_exchange_files(out_dir: &Path) {
-    let remove = |candidate: PathBuf| match std::fs::remove_file(&candidate) {
+    let remove = |candidate: PathBuf| match candidate.symlink_metadata().and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&candidate)
+        } else {
+            std::fs::remove_file(&candidate)
+        }
+    }) {
         Ok(()) => eprintln!(
             "sandbox orchestrator: removed a planted file {} before the hand-off",
             candidate.display()
@@ -1651,16 +1686,22 @@ fn remove_planted_exchange_files(out_dir: &Path) {
         remove(out_dir.join(format!("{name}.tmp")));
     }
     // The numbered wire-leg requests and replies, including any a previous session turn left.
-    if let Ok(entries) = std::fs::read_dir(out_dir) {
-        for entry in entries.flatten() {
-            if entry
-                .file_name()
-                .to_str()
-                .is_some_and(is_numbered_handoff_name)
-            {
-                remove(entry.path());
+    match std::fs::read_dir(out_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_numbered_handoff_name)
+                {
+                    remove(entry.path());
+                }
             }
         }
+        Err(error) => eprintln!(
+            "sandbox orchestrator: could not list {} for planted files: {error}",
+            out_dir.display()
+        ),
     }
 }
 
@@ -1752,7 +1793,7 @@ fn await_push_token(
     let path = out_dir.join(name);
     if !wait_for_file(&path, wait, TOKEN_POLL) {
         return Err(OrchestratorError::TokenUnavailable(format!(
-            "no push token arrived within {}s of the agent-done marker",
+            "no push token arrived at {name} within {}s",
             wait.as_secs()
         )));
     }
@@ -1780,7 +1821,9 @@ fn await_push_token(
 pub fn wait_for_file(path: &Path, timeout: Duration, poll: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if path.exists() {
+        // `symlink_metadata`, not `exists`: a dangling symlink planted at the name must count as
+        // present, so the reader refuses it at once instead of the wait running out.
+        if path.symlink_metadata().is_ok() {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -3033,12 +3076,12 @@ mod tests {
                     Duration::from_millis(5)
                 ));
                 assert_eq!(
-                    read_push_token_request(&out, NONCE, previous).unwrap(),
+                    take_push_token_request(&out, NONCE, previous).unwrap(),
                     Some(previous + 1)
                 );
-                std::fs::remove_file(out.join(push_token_request_name(previous + 1))).unwrap();
-                write_secret_file(
-                    &out.join(push_token_reply_name(previous + 1)),
+                answer_push_token_request(
+                    &out,
+                    previous + 1,
                     &format!("Nostr fresh-{}", previous + 1),
                 )
                 .unwrap();
@@ -3068,15 +3111,25 @@ mod tests {
         host.join().unwrap();
         assert_eq!(result, "delivered");
         assert_eq!(headers, ["Nostr fresh-1", "Nostr fresh-2"]);
-        assert!(!root.join(push_token_reply_name(1)).exists());
-        assert!(!root.join(push_token_reply_name(2)).exists());
+        for sequence in 1..=2 {
+            assert!(
+                !root.join(push_token_reply_name(sequence)).exists(),
+                "reply consumed"
+            );
+            assert!(
+                !root.join(push_token_request_name(sequence)).exists(),
+                "request taken"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
     }
 
-    // The colima race: the host consumed request 1, but the container's side of the shared folder
-    // still shows it for a moment. Simulated by a host that answers and leaves the request in
-    // place. With one reused name the next request found it and was refused ("already exists"),
-    // which closed the channel; with numbered names the next request has a name of its own.
+    // The colima race, both directions. The host took request n, but the container's side of the
+    // shared folder still shows it for a moment: simulated by putting a copy back after the host's
+    // production step took it. The container deleted the readiness token and reply n, but the
+    // host's side still shows them: simulated by copies left in place before every answer. With one
+    // reused name the next request (or reply) found the stale one and was refused ("already
+    // exists"), which closed the channel; with numbered names each leg has names of its own.
     #[test]
     fn a_consumed_request_still_visible_does_not_block_the_next_one() {
         let root = fresh_root("refresh-stale-view");
@@ -3095,12 +3148,20 @@ mod tests {
                     Duration::from_secs(3),
                     Duration::from_millis(5)
                 ));
+                let request = fs::read(out.join(push_token_request_name(previous + 1))).unwrap();
                 assert_eq!(
-                    read_push_token_request(&out, NONCE, previous).unwrap(),
+                    take_push_token_request(&out, NONCE, previous).unwrap(),
                     Some(previous + 1)
                 );
-                write_secret_file(
-                    &out.join(push_token_reply_name(previous + 1)),
+                // The stale views: the taken request, the readiness token, the previous reply.
+                fs::write(out.join(push_token_request_name(previous + 1)), &request).unwrap();
+                let _ = fs::write(out.join(PUSH_TOKEN_FILE), "Nostr stale-readiness");
+                if previous > 0 {
+                    let _ = fs::write(out.join(push_token_reply_name(previous)), "Nostr stale");
+                }
+                answer_push_token_request(
+                    &out,
+                    previous + 1,
                     &format!("Nostr leg-{}", previous + 1),
                 )
                 .unwrap();
@@ -3133,26 +3194,109 @@ mod tests {
     }
 
     // Numbered requests and replies a job planted (or an earlier session turn left) are cleared
-    // before the marker, like the fixed names; other files stay.
+    // before the marker, like the fixed names, whatever their type; other files stay.
+    #[cfg(unix)]
     #[test]
     fn planted_numbered_handoff_files_are_removed_before_the_marker() {
         let root = fresh_root("planted-numbered");
-        let planted = [
+        let files = [
             push_token_request_name(1),
-            push_token_request_name(7),
             push_token_reply_name(2),
             format!("{}.tmp", push_token_reply_name(3)),
+            format!("{}.tmp", push_token_request_name(4)),
         ];
-        for name in &planted {
+        for name in &files {
             fs::write(root.join(name), "planted").unwrap();
         }
+        let dir = push_token_request_name(5);
+        fs::create_dir_all(root.join(&dir).join("nested")).unwrap();
+        fs::write(root.join(&dir).join("nested").join("f"), "x").unwrap();
+        let link = push_token_reply_name(6);
+        std::os::unix::fs::symlink(root.join("keep.txt"), root.join(&link)).unwrap();
+        let dangling = push_token_reply_name(7);
+        std::os::unix::fs::symlink(root.join("missing"), root.join(&dangling)).unwrap();
+        let fifo = push_token_request_name(8);
+        let c = std::ffi::CString::new(root.join(&fifo).as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `mkfifo` reads a NUL-terminated path and a mode, and touches no memory of ours.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         fs::write(root.join("keep.txt"), "x").unwrap();
         remove_planted_exchange_files(&root);
-        for name in &planted {
-            assert!(!root.join(name).exists(), "{name}");
+        for name in files.iter().chain([&dir, &link, &dangling, &fifo]) {
+            assert!(root.join(name).symlink_metadata().is_err(), "{name}");
         }
-        assert!(root.join("keep.txt").exists());
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "x");
         fs::remove_dir_all(root).unwrap();
+    }
+
+    // The host reads only the next request: a request that skips a sequence is not answered (and
+    // not consumed); the container waiting on the skipped one times out and closes the channel.
+    #[test]
+    fn a_skipped_request_is_never_read_or_taken() {
+        let root = fresh_root("refresh-skip");
+        let json = serde_json::to_string(&PushTokenRequest {
+            nonce: NONCE.into(),
+            sequence: 2,
+        })
+        .unwrap();
+        fs::write(root.join(push_token_request_name(2)), json).unwrap();
+        assert_eq!(read_push_token_request(&root, NONCE, 0).unwrap(), None);
+        assert_eq!(take_push_token_request(&root, NONCE, 0).unwrap(), None);
+        assert!(root.join(push_token_request_name(2)).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A dangling symlink planted at a reply name is seen at once and refused as tampering, not
+    // waited on until the hand-off times out.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_reply_is_refused_without_waiting() {
+        let root = fresh_root("refresh-dangling");
+        std::os::unix::fs::symlink(root.join("missing"), root.join(push_token_reply_name(1)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = await_push_token(&root, &push_token_reply_name(1), Duration::from_secs(30))
+            .expect_err("a symlink is never a token");
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // The production push path stops at the first attempt once the hand-off closed, and reports
+    // the hand-off failure itself. Reverting the retry stop (or passing no flag) makes this three
+    // attempts.
+    #[test]
+    fn the_delivery_push_stops_retrying_once_the_handoff_closed() {
+        let (root, workdir, branch, gated) = agent_repo_with_delivery("handoff-stop");
+        let io = root.join("handoff-io");
+        fs::create_dir_all(&io).unwrap();
+        let remote = "https://relay.example/git/owner/job.git";
+        // No host answers: the first leg's hand-off times out at once and closes the channel.
+        let (mint, closed) =
+            fresh_push_minter_with_state(io.clone(), NONCE.into(), remote.into(), Duration::ZERO);
+        let policy = PushRetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let err = git_transport::with_container_push_http(|| {
+            push_delivery_with_minter(
+                &workdir,
+                remote,
+                &branch,
+                Some(mint),
+                Some(&closed),
+                &policy,
+                &gated,
+            )
+        })
+        .expect_err("no token, no push");
+        assert!(
+            matches!(err, OrchestratorError::PushExhausted { attempts: 1, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("push token reply 1"), "{err}");
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&root);
     }
 
     // A failed hand-off closes the channel, flags it so the push stops retrying, and every later

@@ -1926,13 +1926,12 @@ mod tests {
                     Duration::from_millis(5)
                 ));
                 assert_eq!(
-                    orch::read_push_token_request(&host_out, nonce, previous).unwrap(),
+                    orch::take_push_token_request(&host_out, nonce, previous).unwrap(),
                     Some(previous + 1)
                 );
-                std::fs::remove_file(host_out.join(orch::push_token_request_name(previous + 1)))
-                    .unwrap();
-                orch::write_secret_file(
-                    &host_out.join(orch::push_token_reply_name(previous + 1)),
+                orch::answer_push_token_request(
+                    &host_out,
+                    previous + 1,
                     &format!("Nostr wire-{}", previous + 1),
                 )
                 .unwrap();

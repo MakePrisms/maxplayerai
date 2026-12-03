@@ -74,15 +74,10 @@ fn container_entry_refreshes_each_wire_leg_and_delivers_the_gated_commit() {
         let mut previous = 0;
         while !host_stopped.load(Ordering::SeqCst) && Instant::now() < until {
             if let Some(sequence) =
-                orch::read_push_token_request(&host_out, &nonce, previous).unwrap()
+                orch::take_push_token_request(&host_out, &nonce, previous).unwrap()
             {
-                std::fs::remove_file(host_out.join(orch::push_token_request_name(sequence)))
+                orch::answer_push_token_request(&host_out, sequence, &format!("Nostr leg-{sequence}"))
                     .unwrap();
-                orch::write_secret_file(
-                    &host_out.join(orch::push_token_reply_name(sequence)),
-                    &format!("Nostr leg-{sequence}"),
-                )
-                .unwrap();
                 previous = sequence;
             }
             std::thread::sleep(Duration::from_millis(5));
