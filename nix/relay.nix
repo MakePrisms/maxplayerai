@@ -36,7 +36,7 @@ let
     DATABASE_URL = "postgresql:///${cfg.database}?host=/run/postgresql&user=${cfg.user}";
 
     # Schema: buzz applies its OWN, via the embedded sqlx migrator (migrations/: upstream's
-    # 0001..0106 plus Maxplayer's 100025..100028) when this is enabled — main.rs gates db.migrate()
+    # 0001..0106 plus Maxplayer's 100025..100029) when this is enabled — main.rs gates db.migrate()
     # on it, before the relay binds. The migration set is the COMPLETE source of truth (git_* is
     # 0002, the replica fence floor is 0021); schema/ is upstream's desired-state schema, read by
     # tests and deliberately NOT applied. Upgrade notes: crates/buzz/README.md. "1" = on.
