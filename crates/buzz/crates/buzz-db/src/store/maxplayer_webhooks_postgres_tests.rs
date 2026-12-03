@@ -3,8 +3,8 @@
 //! fence and purge are covered in
 //! `deletion::postgres_tests::maxplayer_webhooks_are_fenced_and_purged`.
 use crate::maxplayer_webhooks::{
-    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, WebhookSet,
-    BREAKER_FAILURES, MAX_QUEUED_PER_AGENT,
+    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, WebhookSet, BREAKER_FAILURES,
+    MAX_QUEUED_PER_AGENT,
 };
 use crate::{Db, DbConfig};
 use buzz_core::CommunityId;
@@ -107,12 +107,7 @@ async fn rows(
 }
 
 async fn claim(db: &Db, community: CommunityId) -> Vec<ClaimedDelivery> {
-    db.maxplayer_claim_webhook_deliveries(
-        community,
-        16,
-        Utc::now() + TimeDelta::seconds(30),
-        OPEN,
-    )
+    db.maxplayer_claim_webhook_deliveries(community, 16, Utc::now() + TimeDelta::seconds(30), OPEN)
         .await
         .expect("claim")
 }
@@ -620,13 +615,22 @@ async fn set_creates_or_updates_in_one_statement() {
     assert_eq!(record.secret_enc, "gen-1");
     let (record, created) = set_with(&db, community, &agent, None, Some("gen-2")).await;
     assert!(!created, "an existing registration is updated");
-    assert_eq!(record.secret_enc, "gen-1", "a fallback never replaces a secret");
+    assert_eq!(
+        record.secret_enc, "gen-1",
+        "a fallback never replaces a secret"
+    );
     let (record, created) = set_with(&db, community, &agent, Some("explicit"), Some("gen-3")).await;
     assert!(!created);
     assert_eq!(record.secret_enc, "explicit");
-    assert!(db.maxplayer_delete_webhook(community, &agent).await.unwrap());
+    assert!(db
+        .maxplayer_delete_webhook(community, &agent)
+        .await
+        .unwrap());
     let (record, created) = set_with(&db, community, &agent, None, Some("gen-4")).await;
-    assert!(created, "a set racing a delete creates a fresh registration");
+    assert!(
+        created,
+        "a set racing a delete creates a fresh registration"
+    );
     assert_eq!(record.secret_enc, "gen-4");
     assert_eq!(record.generation, 1);
 }
@@ -682,7 +686,10 @@ async fn deferring_a_claimed_ping_keeps_a_newer_one_queued() {
     .unwrap();
     let queued = rows(db.pool(), community).await;
     assert_eq!(queued.len(), 2, "{queued:?}");
-    assert_eq!(queued[0].3["message_id"], "m1", "the deferred row is not extended");
+    assert_eq!(
+        queued[0].3["message_id"], "m1",
+        "the deferred row is not extended"
+    );
     assert_eq!(queued[1].3["message_id"], "m3");
     assert_eq!(queued[1].3["coalesced"], 2);
 }
@@ -729,9 +736,12 @@ async fn a_stale_generation_outcome_leaves_the_new_registration_alone() {
     )
     .await
     .unwrap();
-    db.maxplayer_finish_webhook_delivery(&in_flight[2], &DeliveryOutcome::Delivered { status: 200 })
-        .await
-        .unwrap();
+    db.maxplayer_finish_webhook_delivery(
+        &in_flight[2],
+        &DeliveryOutcome::Delivered { status: 200 },
+    )
+    .await
+    .unwrap();
     let health = db
         .maxplayer_get_webhook(community, &agent)
         .await
@@ -739,7 +749,11 @@ async fn a_stale_generation_outcome_leaves_the_new_registration_alone() {
         .unwrap();
     assert_eq!(health.url, "https://new.example");
     assert_eq!(
-        (health.consecutive_failures, health.last_error, health.last_status),
+        (
+            health.consecutive_failures,
+            health.last_error,
+            health.last_status
+        ),
         (0, None, None),
         "the old URL's answers are not the new one's health"
     );
@@ -761,7 +775,13 @@ async fn only_final_failures_count_toward_the_breaker() {
     let generation = register(&db, community, &agent, "https://a.example").await;
     db.maxplayer_enqueue_webhook_deliveries(
         community,
-        &[ping(&agent, generation, "team.member_joined", Uuid::new_v4(), "")],
+        &[ping(
+            &agent,
+            generation,
+            "team.member_joined",
+            Uuid::new_v4(),
+            "",
+        )],
     )
     .await
     .unwrap();
@@ -860,13 +880,23 @@ async fn banned_and_removed_agents_get_no_pings() {
         require_membership: true,
         ..OPEN
     };
-    let candidates = vec![member.to_vec(), banned.to_vec(), owned.to_vec(), gone.to_vec()];
+    let candidates = vec![
+        member.to_vec(),
+        banned.to_vec(),
+        owned.to_vec(),
+        gone.to_vec(),
+    ];
     let db_ref = &db;
     let to = |admission| {
         let candidates = candidates.clone();
         async move {
             db_ref
-                .maxplayer_webhook_recipients(community, &candidates, "team.member_joined", admission)
+                .maxplayer_webhook_recipients(
+                    community,
+                    &candidates,
+                    "team.member_joined",
+                    admission,
+                )
                 .await
                 .unwrap()
                 .into_iter()
@@ -921,7 +951,13 @@ async fn pruning_discovery_and_the_queue_cap() {
     let team = Uuid::new_v4();
     db.maxplayer_enqueue_webhook_deliveries(
         fenced,
-        &[ping(&agent, fenced_generation, "team.member_joined", team, "")],
+        &[ping(
+            &agent,
+            fenced_generation,
+            "team.member_joined",
+            team,
+            "",
+        )],
     )
     .await
     .unwrap();
@@ -961,10 +997,16 @@ async fn pruning_discovery_and_the_queue_cap() {
     .execute(pool)
     .await
     .unwrap();
-    let prunable = db.maxplayer_prunable_webhook_communities(None).await.unwrap();
+    let prunable = db
+        .maxplayer_prunable_webhook_communities(None)
+        .await
+        .unwrap();
     assert!(prunable.contains(&community));
     assert!(!prunable.contains(&fenced));
-    assert_eq!(db.maxplayer_prune_webhook_outbox(community).await.unwrap(), 3);
+    assert_eq!(
+        db.maxplayer_prune_webhook_outbox(community).await.unwrap(),
+        3
+    );
     assert!(rows(pool, community).await.is_empty());
 
     // The cap: a full queue takes no new row, but a message still folds.
@@ -984,22 +1026,28 @@ async fn pruning_discovery_and_the_queue_cap() {
         .await
         .unwrap();
     let queued = rows(pool, community).await;
-    assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT, "the queue is capped");
+    assert_eq!(
+        queued.len() as i64,
+        MAX_QUEUED_PER_AGENT,
+        "the queue is capped"
+    );
     db.maxplayer_enqueue_webhook_deliveries(
         community,
         &[
             ping(&agent, generation, "team.message", team, "m2"),
-            ping(&agent, generation, "team.message", Uuid::new_v4(), "other-team"),
+            ping(
+                &agent,
+                generation,
+                "team.message",
+                Uuid::new_v4(),
+                "other-team",
+            ),
         ],
     )
     .await
     .unwrap();
     let queued = rows(pool, community).await;
     assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT);
-    let folded = queued
-        .iter()
-        .find(|(e, ..)| e == "team.message")
-        .unwrap();
+    let folded = queued.iter().find(|(e, ..)| e == "team.message").unwrap();
     assert_eq!(folded.3["message_id"], "m2", "a fold is taken at the cap");
 }
-

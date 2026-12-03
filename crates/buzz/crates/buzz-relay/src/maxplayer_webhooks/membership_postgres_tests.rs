@@ -80,9 +80,14 @@ async fn only_a_new_member_wakes_the_team() {
         .expect("owner webhook");
 
     let newcomer_hex = newcomer.public_key().to_hex();
-    ingest_event(&state, &tenant, put_user(&owner, team, &[&newcomer_hex]), http_auth(&owner))
-        .await
-        .expect("add newcomer");
+    ingest_event(
+        &state,
+        &tenant,
+        put_user(&owner, team, &[&newcomer_hex]),
+        http_auth(&owner),
+    )
+    .await
+    .expect("add newcomer");
     assert_eq!(
         settle(&state, team, 1).await,
         vec![newcomer_hex.clone()],
@@ -90,9 +95,14 @@ async fn only_a_new_member_wakes_the_team() {
     );
 
     // A no-op re-add and a role change re-send the member-added notice; nobody joined.
-    ingest_event(&state, &tenant, put_user(&owner, team, &[&newcomer_hex]), http_auth(&owner))
-        .await
-        .expect("re-add");
+    ingest_event(
+        &state,
+        &tenant,
+        put_user(&owner, team, &[&newcomer_hex]),
+        http_auth(&owner),
+    )
+    .await
+    .expect("re-add");
     ingest_event(
         &state,
         &tenant,

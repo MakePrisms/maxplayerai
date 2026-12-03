@@ -127,8 +127,7 @@ async fn post_inner(
         .trim_start_matches('[')
         .trim_end_matches(']')
         .to_owned();
-    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((lookup_host.as_str(), port)).await
-    {
+    let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((lookup_host.as_str(), port)).await {
         Ok(addrs) => addrs.collect(),
         Err(_) => return SendResult::error("DNS resolution failed", started),
     };
@@ -278,7 +277,13 @@ mod tests {
             }
         });
         let started = Instant::now();
-        let r = post(&format!("http://{addr}/x"), b"{}".to_vec(), "t=1,v1=00", true).await;
+        let r = post(
+            &format!("http://{addr}/x"),
+            b"{}".to_vec(),
+            "t=1,v1=00",
+            true,
+        )
+        .await;
         let took = started.elapsed();
         held.abort();
         assert_eq!(r.status, None);

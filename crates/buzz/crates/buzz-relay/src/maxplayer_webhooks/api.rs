@@ -491,10 +491,9 @@ mod tests {
             parse(br#"{"url":"https://x.example","secret":"plaintext-secret-value-0123456789"}"#)
                 .ok()
                 .unwrap();
-        let rotate: RotateRequest =
-            parse(br#"{"secret":"plaintext-secret-value-0123456789"}"#)
-                .ok()
-                .unwrap();
+        let rotate: RotateRequest = parse(br#"{"secret":"plaintext-secret-value-0123456789"}"#)
+            .ok()
+            .unwrap();
         for shown in [format!("{set:?}"), format!("{rotate:?}")] {
             assert!(!shown.contains("plaintext"), "{shown}");
             assert!(shown.contains("<redacted>"), "{shown}");

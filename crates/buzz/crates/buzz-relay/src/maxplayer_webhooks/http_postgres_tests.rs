@@ -457,17 +457,13 @@ async fn routes_require_membership_and_the_feature_flag() {
         let (code, body) = h.post(&stranger, path, route_body(path)).await;
         assert_eq!(code, StatusCode::FORBIDDEN, "{path}: {body}");
     }
-    sqlx::query(
-        "INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')",
-    )
-    .bind(h.tenant.community().as_uuid())
-    .bind(stranger.public_key().to_hex())
-    .execute(&h.pool)
-    .await
-    .unwrap();
-    let (code, body) = h
-        .post(&stranger, super::api::PATH_SHOW, json!({}))
-        .await;
+    sqlx::query("INSERT INTO relay_members (community_id, pubkey, role) VALUES ($1, $2, 'member')")
+        .bind(h.tenant.community().as_uuid())
+        .bind(stranger.public_key().to_hex())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let (code, body) = h.post(&stranger, super::api::PATH_SHOW, json!({})).await;
     assert_eq!(code, StatusCode::OK, "{body}");
     assert_eq!(body["registered"], false);
 
@@ -531,8 +527,7 @@ async fn scoping_slow_receivers_redirects_and_validation() {
         Keys::generate(),
         Keys::generate(),
     );
-    let alice_secret = set(&h, &alice, json!({ "url": alice_url }))
-        .await["secret"]
+    let alice_secret = set(&h, &alice, json!({ "url": alice_url })).await["secret"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -608,7 +603,11 @@ async fn scoping_slow_receivers_redirects_and_validation() {
     assert_eq!(tested["delivered"], false);
     assert_eq!(tested["status"], 302);
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(alice_got.lock().unwrap().len(), 1, "the redirect target is never hit");
+    assert_eq!(
+        alice_got.lock().unwrap().len(),
+        1,
+        "the redirect target is never hit"
+    );
 
     // Normalization lengthens this URL past the limit: a 400, not a database error.
     let (code, body) = h

@@ -189,7 +189,14 @@ mod tests {
         for t in [i64::MIN, i64::MAX] {
             let header = format!("t={t},v1={}", sign(b"k", t, body));
             assert_eq!(verify(b"k", &header, body, 1000), Err(VerifyError::Stale));
-            assert_eq!(verify(b"k", &header, body, i64::MIN), if t == i64::MIN { Ok(()) } else { Err(VerifyError::Stale) });
+            assert_eq!(
+                verify(b"k", &header, body, i64::MIN),
+                if t == i64::MIN {
+                    Ok(())
+                } else {
+                    Err(VerifyError::Stale)
+                }
+            );
         }
         let good = signature_header(1000, body, &[b"k"]);
         assert_eq!(
