@@ -175,7 +175,9 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
   that job is still running, the directory stays and the next boot retries. One case is never
   removed for you: sessions left parked when the seller restarts with `[sessions] enabled = false`
   ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)). Remove those directories
-  yourself. An agent anywhere else
+  yourself. The daemon also removes only directories of jobs it still has a record of: a
+  `seller-jobs/<job_id>` directory it has none for (left by an older version, or after its state
+  was reset) stays until you delete it. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
   spool folders.
 - `close` is best effort and never reaches an agent behind `spool-file.sh`: delete logs older than a

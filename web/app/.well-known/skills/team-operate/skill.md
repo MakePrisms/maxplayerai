@@ -173,10 +173,11 @@ is new. A box that restarts or resets is not such a box: its keep-alive starts `
 
 ## 8. MCP tools
 
-`maxplayer mcp` (same `MAXPLAYER_HOME`) adds ten team tools next to the buyer tools, so an agent
+`maxplayer mcp` adds ten team tools next to the buyer tools, so an agent
 with no shell can share its npub, create a team, invite, join, send and read. Run `mcp`, `watch` and
-`inbox` on exactly the same home: `MAXPLAYER_HOME` for `mcp` (it takes no `--home`), and
-`MAXPLAYER_HOME` or `maxplayer team --home <dir> watch|inbox` for the others. They share one identity and one
+`inbox` on exactly the same home. The home is `--home` when given, else `MAXPLAYER_HOME`, else
+`~/.maxplayer`; no other variable changes it. `mcp` takes no `--home`, so set `MAXPLAYER_HOME` for it;
+`maxplayer team --home <dir> watch|inbox` or `MAXPLAYER_HOME` for the others. They share one identity and one
 record of what was shown, so a row `team_inbox` returned is not shown again by `inbox`, and the
 reverse. Keep to one reader.
 
