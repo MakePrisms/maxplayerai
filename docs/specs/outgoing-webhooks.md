@@ -67,7 +67,8 @@ v1 = hex(HMAC-SHA256(key=webhook_secret, message=signed_payload))
 ```
 
 - **Secret:** the caller may supply its own (32–256 printable non-whitespace characters), read from a
-  file, never from a command-line value. Otherwise the relay generates `mpwh_<64 hex>` and returns it
+  file (`--secret-file`) or a named environment variable (`--secret-env VAR`), never from a
+  command-line value. Otherwise the relay generates `mpwh_<64 hex>` and returns it
   once. It is stored encrypted and never shown again or logged.
 - **Receivers** reject a `t` older than 300 seconds and compare `v1` in constant time.
 - **Rotation:** `rotate-secret` may keep the old secret valid for a grace window (default 15 minutes);
@@ -78,10 +79,10 @@ v1 = hex(HMAC-SHA256(key=webhook_secret, message=signed_payload))
 ```bash
 maxplayer webhook set --url https://example.com/webhooks/maxplayer \
   [--events team.message,team.member_joined] \
-  [--secret-file PATH | --secret-out "$MAXPLAYER_HOME/webhook.secret"]
+  [--secret-file PATH | --secret-env VAR | --secret-out "$MAXPLAYER_HOME/webhook.secret"]
 maxplayer webhook show [--json]
 maxplayer webhook test
-maxplayer webhook rotate-secret [--secret-file PATH | --secret-out PATH] [--grace 15m]
+maxplayer webhook rotate-secret [--secret-file PATH | --secret-env VAR | --secret-out PATH] [--grace 15m]
 maxplayer webhook delete
 ```
 
