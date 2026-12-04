@@ -1,0 +1,858 @@
+//! `maxplayer webhook …` (docs/specs/outgoing-webhooks.md §5): register an HTTPS URL with the relay so
+//! it POSTs a small signed ping when something happens in one of this key's teams, instead of the
+//! agent polling. The `maxplayer-core` [`webhook`](maxplayer_core::webhook) client does the requests;
+//! this module is argument parsing, the secret file, and output. The `webhook_*` MCP tools call
+//! [`perform`] with the same home. `wallet` builds only, like `maxplayer team`.
+//!
+//! A secret is never read from a command-line value and never printed: `--secret-file` or
+//! `--secret-env` supply one, and a relay-generated one is written to `--secret-out` (default
+//! `<home>/webhook.secret`, mode 0600).
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use maxplayer_core::webhook::{self, Secret, WebhookClient};
+use maxplayer_team::{display_json, display_text};
+use nostr_sdk::prelude::Keys;
+use serde_json::{Value, json};
+
+const SUCCESS: i32 = 0;
+const USAGE_ERROR: i32 = 1;
+const RUNTIME_ERROR: i32 = 2;
+
+const USAGE: &str = "\
+Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
+  set --url <https url> [--events team.message,team.member_joined]
+      [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--json]
+                             register this key's webhook, or update its URL or events.
+                             Without a secret the relay generates one when this creates the
+                             registration and it is written to --secret-out (default
+                             <home>/webhook.secret, mode 0600); an update keeps the secret
+  show [--json]              the registration and its delivery health (never the secret)
+  test [--json]              the relay sends one signed webhook.test now and reports the answer
+                             (exit 2 when the receiver did not answer 2xx)
+  rotate-secret [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--grace <0|90s|15m|2h>] [--json]
+                             replace the secret; the old one keeps signing for --grace
+                             (default 15m, at most 24h). A generated one goes to --secret-out
+  delete [--json]            remove the registration and its pending deliveries
+
+The relay POSTs JSON with X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">;
+the ping carries metadata only, never message text: run `maxplayer team inbox` to read.
+A secret is 32-256 printable characters without spaces, never given on the command line.
+--secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable.
+Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL). The key must be
+linked (`maxplayer account link`) and a member of the relay. `maxplayer mcp` offers webhook_set,
+webhook_show, webhook_test, webhook_rotate_secret and webhook_delete on the same home.
+Exit codes: 0 done, 1 usage error, 2 refused or failed.
+";
+
+/// Where a supplied secret comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SecretSource {
+    File(PathBuf),
+    Env(String),
+}
+
+impl SecretSource {
+    fn read(&self) -> Result<Secret, String> {
+        match self {
+            Self::File(path) => webhook::read_secret_file(path),
+            Self::Env(name) => webhook::secret_from_env(name),
+        }
+        .map_err(|e| e.to_string())
+    }
+    fn describe(&self) -> String {
+        match self {
+            Self::File(path) => format!("from {}", path.display()),
+            Self::Env(name) => format!("from ${name}"),
+        }
+    }
+}
+
+/// One webhook operation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Op {
+    Set {
+        url: String,
+        events: Option<Vec<String>>,
+        secret: Option<SecretSource>,
+        secret_out: Option<PathBuf>,
+    },
+    Show,
+    Test,
+    Rotate {
+        secret: Option<SecretSource>,
+        secret_out: Option<PathBuf>,
+        grace_secs: Option<u64>,
+    },
+    Delete,
+}
+
+/// The home key and relay one operation runs with.
+pub(crate) struct Ctx {
+    pub root: PathBuf,
+    pub relay: String,
+    pub keys: Keys,
+    /// Per-request bound; `None` uses the client default.
+    pub timeout: Option<Duration>,
+}
+
+impl Ctx {
+    /// Open the home (created on first use, like every `maxplayer` command) and pick the relay.
+    pub(crate) fn open(root: Option<PathBuf>, relay: Option<String>) -> Result<Self, String> {
+        let root = match root {
+            Some(root) => root,
+            None => maxplayer_core::home::default_home_dir().map_err(|e| e.to_string())?,
+        };
+        let home = maxplayer_core::home::bootstrap(&root).map_err(|e| e.to_string())?;
+        let secret = maxplayer_core::home::read_secret_key_hex(&home).map_err(|e| e.to_string())?;
+        let keys =
+            Keys::parse(&secret).map_err(|_| "the home key is not a valid key".to_owned())?;
+        let relay = relay.unwrap_or_else(|| home.config.relay_url.clone());
+        Ok(Self {
+            root,
+            relay,
+            keys,
+            timeout: None,
+        })
+    }
+
+    /// The context of an already-open home (the MCP server's): its key and `relay_url`.
+    pub(crate) fn from_home(home: &maxplayer_core::home::MaxplayerHome) -> Result<Self, String> {
+        let secret = maxplayer_core::home::read_secret_key_hex(home).map_err(|e| e.to_string())?;
+        let keys =
+            Keys::parse(&secret).map_err(|_| "the home key is not a valid key".to_owned())?;
+        Ok(Self {
+            root: home.root.clone(),
+            relay: home.config.relay_url.clone(),
+            keys,
+            timeout: None,
+        })
+    }
+
+    fn client(&self) -> Result<WebhookClient, String> {
+        match self.timeout {
+            Some(t) => WebhookClient::with_timeout(&self.relay, self.keys.clone(), t),
+            None => WebhookClient::new(&self.relay, self.keys.clone()),
+        }
+        .map_err(|e| e.to_string())
+    }
+
+    /// Where a relay-generated secret goes: the caller's path, else `<home>/webhook.secret`.
+    fn secret_out(&self, chosen: &Option<PathBuf>) -> PathBuf {
+        chosen
+            .clone()
+            .unwrap_or_else(|| self.root.join(webhook::DEFAULT_SECRET_FILE))
+    }
+}
+
+/// Refuse a secret output path that could not be written, before the relay is asked: a generated
+/// secret is shown once, so it must have somewhere to go.
+fn check_secret_out(path: &Path) -> Result<(), String> {
+    if path.is_dir() {
+        return Err(format!("--secret-out {} is a directory", path.display()));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.is_dir() {
+        return Err(format!(
+            "--secret-out {}: the directory {} does not exist",
+            path.display(),
+            parent.display()
+        ));
+    }
+    Ok(())
+}
+
+/// Save a secret the relay generated, or say how to recover when it cannot be saved (it is never
+/// printed, so the only way back is a rotation).
+fn save_generated(path: &Path, secret: &Secret, what: &str) -> Result<(), String> {
+    webhook::write_secret_file(path, secret).map_err(|e| {
+        format!(
+            "{what}, but its new secret could not be saved to {}: {e}. The secret is not shown; run \
+             `maxplayer webhook rotate-secret --secret-out <path>` to get another one",
+            path.display()
+        )
+    })
+}
+
+/// Run one operation: the relay's JSON (never a secret), plus `secret_file` when a generated secret
+/// was written and `secret_source` when one was supplied.
+pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
+    let client = ctx.client()?;
+    match op {
+        Op::Set {
+            url,
+            events,
+            secret,
+            secret_out,
+        } => {
+            let supplied = secret.as_ref().map(SecretSource::read).transpose()?;
+            let out = ctx.secret_out(secret_out);
+            if supplied.is_none() {
+                check_secret_out(&out)?;
+            }
+            let reply = client
+                .set(url, events.as_deref(), supplied.as_ref())
+                .map_err(|e| e.to_string())?;
+            let mut body = reply.body;
+            if let Some(generated) = reply.secret {
+                save_generated(&out, &generated, "the webhook was registered")?;
+                body["secret_file"] = json!(out.display().to_string());
+            }
+            if let Some(source) = secret {
+                body["secret_source"] = json!(source.describe());
+            }
+            Ok(body)
+        }
+        Op::Show => client.show().map(|r| r.body).map_err(|e| e.to_string()),
+        Op::Test => client.test().map(|r| r.body).map_err(|e| e.to_string()),
+        Op::Rotate {
+            secret,
+            secret_out,
+            grace_secs,
+        } => {
+            let supplied = secret.as_ref().map(SecretSource::read).transpose()?;
+            let out = ctx.secret_out(secret_out);
+            if supplied.is_none() {
+                check_secret_out(&out)?;
+            }
+            let reply = client
+                .rotate(supplied.as_ref(), *grace_secs)
+                .map_err(|e| e.to_string())?;
+            let mut body = reply.body;
+            if let Some(generated) = reply.secret {
+                save_generated(&out, &generated, "the secret was rotated")?;
+                body["secret_file"] = json!(out.display().to_string());
+            }
+            if let Some(source) = secret {
+                body["secret_source"] = json!(source.describe());
+            }
+            Ok(body)
+        }
+        Op::Delete => client.delete().map(|r| r.body).map_err(|e| e.to_string()),
+    }
+}
+
+/// Entry point for `maxplayer webhook …`.
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.is_empty() || crate::cli::is_help_request(args) {
+        let _ = out.write_all(USAGE.as_bytes());
+        return SUCCESS;
+    }
+    let parsed = match parse(args) {
+        Ok(parsed) => parsed,
+        Err(message) => {
+            let _ = writeln!(err, "maxplayer webhook: {message}");
+            let _ = err.write_all(USAGE.as_bytes());
+            return USAGE_ERROR;
+        }
+    };
+    let ctx = match Ctx::open(parsed.home, parsed.relay) {
+        Ok(ctx) => ctx,
+        Err(message) => {
+            let _ = writeln!(err, "maxplayer webhook: {}", display_text(&message));
+            return RUNTIME_ERROR;
+        }
+    };
+    match perform(&ctx, &parsed.op) {
+        Ok(body) if parsed.json => {
+            let _ = writeln!(out, "{}", display_json(body.clone()));
+            exit_for(&parsed.op, &body)
+        }
+        Ok(body) => {
+            for line in readable(&parsed.op, &body) {
+                let _ = writeln!(out, "{}", display_text(&line));
+            }
+            exit_for(&parsed.op, &body)
+        }
+        Err(message) => {
+            let _ = writeln!(err, "maxplayer webhook: {}", display_text(&message));
+            RUNTIME_ERROR
+        }
+    }
+}
+
+/// `test` fails (exit 2) when the receiver did not answer 2xx; everything else that got an
+/// answer succeeds.
+fn exit_for(op: &Op, body: &Value) -> i32 {
+    match op {
+        Op::Test if body["delivered"] != true => RUNTIME_ERROR,
+        _ => SUCCESS,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Parsed {
+    home: Option<PathBuf>,
+    relay: Option<String>,
+    json: bool,
+    op: Op,
+}
+
+fn parse(args: &[String]) -> Result<Parsed, String> {
+    let mut home = None;
+    let mut relay = None;
+    let mut json = false;
+    let mut command: Option<&str> = None;
+    let mut url = None;
+    let mut events = None;
+    let mut secret: Option<SecretSource> = None;
+    let mut secret_out = None;
+    let mut grace = None;
+    let mut seen: Vec<String> = Vec::new();
+    let mut it = args.iter().map(String::as_str);
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
+            _ => (arg, None),
+        };
+        if flag.starts_with("--") && flag != "--json" {
+            if seen.iter().any(|f| f == flag) {
+                return Err(format!("{} given twice", display_text(flag)));
+            }
+            seen.push(flag.to_owned());
+        }
+        let mut value = || -> Result<String, String> {
+            match inline.clone() {
+                Some(v) => Ok(v),
+                None => it
+                    .next()
+                    .map(str::to_owned)
+                    .ok_or_else(|| format!("{flag} needs a value")),
+            }
+        };
+        match flag {
+            "--home" => home = Some(PathBuf::from(value()?)),
+            "--relay" => relay = Some(value()?),
+            "--json" if inline.is_none() => json = true,
+            "--url" => url = Some(value()?),
+            "--events" => {
+                let raw = value()?;
+                events = Some(webhook::parse_events(raw.split(',')).map_err(|e| e.to_string())?);
+            }
+            "--secret-file" | "--secret-env" if secret.is_some() => {
+                return Err("give one of --secret-file and --secret-env".to_owned());
+            }
+            "--secret-file" => secret = Some(SecretSource::File(PathBuf::from(value()?))),
+            "--secret-env" => {
+                let name = value()?;
+                if name.is_empty() || name.contains('=') {
+                    return Err("--secret-env takes the NAME of an environment variable".to_owned());
+                }
+                secret = Some(SecretSource::Env(name));
+            }
+            "--secret-out" => secret_out = Some(PathBuf::from(value()?)),
+            "--grace" => grace = Some(webhook::parse_grace(&value()?).map_err(|e| e.to_string())?),
+            "--secret" => {
+                return Err("a secret is never given on the command line (it would stay in shell \
+                            history and process lists): use --secret-file <path> or --secret-env <VAR>"
+                    .to_owned());
+            }
+            _ if flag.starts_with('-') => {
+                return Err(format!("unknown flag {}", display_text(flag)));
+            }
+            _ if command.is_none() => command = Some(arg),
+            _ => return Err(format!("unexpected argument {}", display_text(arg))),
+        }
+    }
+    let Some(command) = command else {
+        return Err("missing command".to_owned());
+    };
+    if secret.is_some() && secret_out.is_some() {
+        return Err("--secret-out is where a relay-generated secret goes; it cannot go with a supplied secret".to_owned());
+    }
+    let allowed: &[&str] = match command {
+        "set" => &[
+            "--home",
+            "--relay",
+            "--url",
+            "--events",
+            "--secret-file",
+            "--secret-env",
+            "--secret-out",
+        ],
+        "rotate-secret" => &[
+            "--home",
+            "--relay",
+            "--secret-file",
+            "--secret-env",
+            "--secret-out",
+            "--grace",
+        ],
+        "show" | "test" | "delete" => &["--home", "--relay"],
+        other => return Err(format!("unknown command {}", display_text(other))),
+    };
+    if let Some(flag) = seen.iter().find(|f| !allowed.contains(&f.as_str())) {
+        return Err(format!("{command} does not take {flag}"));
+    }
+    let op = match command {
+        "set" => Op::Set {
+            url: url.ok_or("set needs --url <https url>")?,
+            events,
+            secret,
+            secret_out,
+        },
+        "rotate-secret" => Op::Rotate {
+            secret,
+            secret_out,
+            grace_secs: grace,
+        },
+        "show" => Op::Show,
+        "test" => Op::Test,
+        _ => Op::Delete,
+    };
+    Ok(Parsed {
+        home,
+        relay,
+        json,
+        op,
+    })
+}
+
+fn when(value: &Value) -> Option<String> {
+    let secs = value.as_i64()?;
+    chrono::DateTime::from_timestamp(secs, 0).map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+}
+
+fn events_line(body: &Value) -> String {
+    let events: Vec<&str> = body["events"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    format!("events: {}", events.join(", "))
+}
+
+/// The readable lines for one result. Secrets never appear: only where one was written.
+fn readable(op: &Op, body: &Value) -> Vec<String> {
+    let text = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
+    let secret_line = |unchanged: &str| -> String {
+        if let Some(path) = body["secret_file"].as_str() {
+            format!(
+                "secret: generated by the relay and saved to {path} (mode 0600); it is not shown again"
+            )
+        } else if let Some(source) = body["secret_source"].as_str() {
+            format!("secret: set {source}")
+        } else {
+            unchanged.to_owned()
+        }
+    };
+    match op {
+        Op::Set { .. } => {
+            let verb = if body["created"] == true {
+                "registered"
+            } else {
+                "updated"
+            };
+            vec![
+                format!("webhook {verb}: {}", text("url")),
+                events_line(body),
+                secret_line("secret: unchanged"),
+            ]
+        }
+        Op::Show if body["registered"] != true => {
+            vec![
+                "no webhook is registered for this key (`maxplayer webhook set --url <https url>`)"
+                    .to_owned(),
+            ]
+        }
+        Op::Show => {
+            let mut lines = vec![format!("url: {}", text("url")), events_line(body)];
+            lines.push(match when(&body["disabled_at"]) {
+                Some(at) if body["enabled"] != true => format!(
+                    "enabled: no, disabled at {at} after repeated failures; `maxplayer webhook set` re-enables it"
+                ),
+                _ if body["enabled"] != true => "enabled: no".to_owned(),
+                _ => "enabled: yes".to_owned(),
+            });
+            lines.push(
+                match (
+                    when(&body["last_delivery_at"]),
+                    body["last_status"].as_i64(),
+                ) {
+                    (Some(at), Some(status)) => format!("last delivery: {at}, HTTP {status}"),
+                    (Some(at), None) => format!("last delivery: {at}, no HTTP answer"),
+                    (None, _) => "last delivery: none yet".to_owned(),
+                },
+            );
+            lines.push(format!(
+                "consecutive failures: {}",
+                body["consecutive_failures"].as_i64().unwrap_or(0)
+            ));
+            if let Some(error) = body["last_error"].as_str() {
+                lines.push(format!("last error: {error}"));
+            }
+            if let Some(until) = when(&body["previous_secret_valid_until"]) {
+                lines.push(format!("previous secret signs too until {until}"));
+            }
+            lines
+        }
+        Op::Test => {
+            let latency = body["latency_ms"].as_i64().unwrap_or(0);
+            let answer = match (body["status"].as_i64(), body["error"].as_str()) {
+                (Some(status), _) => format!("HTTP {status} in {latency} ms"),
+                (None, Some(error)) => format!("{error} after {latency} ms"),
+                (None, None) => format!("no answer after {latency} ms"),
+            };
+            let verdict = if body["delivered"] == true {
+                "delivered"
+            } else {
+                "not delivered"
+            };
+            vec![format!("{verdict}: {answer} (event {})", text("id"))]
+        }
+        Op::Rotate { .. } => {
+            let first = match when(&body["previous_secret_valid_until"]) {
+                Some(until) => {
+                    format!("secret rotated; the previous secret also signs until {until}")
+                }
+                None => "secret rotated; the previous secret no longer signs".to_owned(),
+            };
+            vec![first, secret_line("secret: set")]
+        }
+        Op::Delete if body["deleted"] == true => vec!["webhook deleted".to_owned()],
+        Op::Delete => vec!["no webhook was registered for this key".to_owned()],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(raw: &str) -> Vec<String> {
+        raw.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn set_and_rotate_parse_their_flags() {
+        let parsed = parse(&args(
+            "--home /h set --url https://a.example/x --events team.message --secret-file /s --json",
+        ))
+        .unwrap();
+        assert_eq!(parsed.home, Some(PathBuf::from("/h")));
+        assert!(parsed.json);
+        assert_eq!(
+            parsed.op,
+            Op::Set {
+                url: "https://a.example/x".to_owned(),
+                events: Some(vec!["team.message".to_owned()]),
+                secret: Some(SecretSource::File(PathBuf::from("/s"))),
+                secret_out: None,
+            }
+        );
+        let parsed = parse(&args("rotate-secret --grace=0 --secret-out /o")).unwrap();
+        assert_eq!(
+            parsed.op,
+            Op::Rotate {
+                secret: None,
+                secret_out: Some(PathBuf::from("/o")),
+                grace_secs: Some(0)
+            }
+        );
+        assert_eq!(parse(&args("show")).unwrap().op, Op::Show);
+        let parsed = parse(&args("delete --relay wss://r.example")).unwrap();
+        assert_eq!(parsed.relay.as_deref(), Some("wss://r.example"));
+    }
+
+    /// A secret never comes from argv; wrong combinations are refused before anything is opened.
+    #[test]
+    fn bad_invocations_are_usage_errors() {
+        for (raw, expected) in [
+            (
+                "set --url https://a.example --secret abc",
+                "never given on the command line",
+            ),
+            (
+                "set --url=https://a.example --secret=abc",
+                "never given on the command line",
+            ),
+            ("set", "set needs --url"),
+            (
+                "set --url https://a --secret-file /a --secret-env B",
+                "one of --secret-file and --secret-env",
+            ),
+            (
+                "set --url https://a --secret-env B --secret-out /o",
+                "cannot go with a supplied secret",
+            ),
+            ("set --url https://a --events team.typing", "unknown event"),
+            (
+                "set --url https://a --grace 1m",
+                "set does not take --grace",
+            ),
+            ("show --url https://a", "show does not take --url"),
+            ("rotate-secret --grace 2d", "grace period"),
+            ("rotate-secret --grace 25h", "at most 24h"),
+            ("frobnicate", "unknown command"),
+            ("show extra", "unexpected argument"),
+            ("set --url https://a --url https://b", "given twice"),
+            (
+                "set --secret-env A=b --url https://a",
+                "NAME of an environment variable",
+            ),
+            ("--json", "missing command"),
+        ] {
+            let error = parse(&args(raw)).unwrap_err();
+            assert!(error.contains(expected), "{raw}: {error}");
+        }
+    }
+
+    #[test]
+    fn readable_output_names_where_a_secret_went_and_never_the_secret() {
+        let set = Op::Set {
+            url: String::new(),
+            events: None,
+            secret: None,
+            secret_out: None,
+        };
+        let body = json!({"url": "https://a.example/x", "events": ["team.message", "team.member_joined"],
+            "enabled": true, "created": true, "secret_changed": true, "secret_file": "/h/webhook.secret"});
+        assert_eq!(
+            readable(&set, &body),
+            [
+                "webhook registered: https://a.example/x",
+                "events: team.message, team.member_joined",
+                "secret: generated by the relay and saved to /h/webhook.secret (mode 0600); it is not shown again",
+            ]
+        );
+        let body =
+            json!({"url": "https://a.example/x", "events": ["team.message"], "created": false});
+        assert_eq!(
+            readable(&set, &body)[0],
+            "webhook updated: https://a.example/x"
+        );
+        assert_eq!(readable(&set, &body)[2], "secret: unchanged");
+
+        let shown = json!({"registered": true, "url": "https://a.example/x", "events": ["team.message"],
+            "enabled": false, "disabled_at": 1_796_300_000, "last_delivery_at": 1_796_299_000, "last_status": 500,
+            "last_error": "HTTP 500", "consecutive_failures": 20, "previous_secret_valid_until": null});
+        let lines = readable(&Op::Show, &shown);
+        assert!(
+            lines[2].starts_with("enabled: no, disabled at 2026-"),
+            "{lines:?}"
+        );
+        assert_eq!(lines[3], "last delivery: 2026-12-03 11:56:40 UTC, HTTP 500");
+        assert_eq!(lines[4], "consecutive failures: 20");
+        assert_eq!(lines[5], "last error: HTTP 500");
+        assert_eq!(lines.len(), 6);
+        assert!(
+            readable(&Op::Show, &json!({"registered": false}))[0]
+                .starts_with("no webhook is registered for this key")
+        );
+
+        let tested = json!({"id": "evt_X", "delivered": false, "status": 503, "latency_ms": 41, "error": null});
+        assert_eq!(
+            readable(&Op::Test, &tested),
+            ["not delivered: HTTP 503 in 41 ms (event evt_X)"]
+        );
+        assert_eq!(exit_for(&Op::Test, &tested), RUNTIME_ERROR);
+        let tested = json!({"id": "evt_X", "delivered": true, "status": 204, "latency_ms": 9});
+        assert_eq!(exit_for(&Op::Test, &tested), SUCCESS);
+        let rotated = json!({"rotated": true, "previous_secret_valid_until": null, "secret_source": "from $S"});
+        let rotate = Op::Rotate {
+            secret: None,
+            secret_out: None,
+            grace_secs: None,
+        };
+        assert_eq!(
+            readable(&rotate, &rotated),
+            [
+                "secret rotated; the previous secret no longer signs",
+                "secret: set from $S"
+            ]
+        );
+        assert_eq!(
+            readable(&Op::Delete, &json!({"deleted": false})),
+            ["no webhook was registered for this key"]
+        );
+    }
+
+    /// A generated secret needs somewhere to go: a missing directory is refused before the relay
+    /// is asked.
+    #[test]
+    fn the_secret_output_is_checked_first() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(check_secret_out(&dir.path().join("webhook.secret")).is_ok());
+        assert!(
+            check_secret_out(dir.path())
+                .unwrap_err()
+                .contains("is a directory")
+        );
+        assert!(
+            check_secret_out(&dir.path().join("no/such"))
+                .unwrap_err()
+                .contains("does not exist")
+        );
+    }
+
+    /// A loopback "relay" answering each request in turn with the next canned JSON; returns its
+    /// ws:// URL and the request bodies it received.
+    fn fake_relay(
+        answers: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, answer) in answers {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push((path, serde_json::from_slice(&body).unwrap()));
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (relay, thread)
+    }
+
+    /// End to end through `run`: a relay-generated secret lands in `<home>/webhook.secret` (0600)
+    /// and in no output; a supplied one is read from its file and sent, and stays out of the output.
+    #[test]
+    fn a_generated_secret_goes_to_the_file_and_never_to_the_output() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let generated = format!("mpwh_{}", "ab".repeat(32));
+        let own = "my-own-secret-my-own-secret-0123456789";
+        let home = tempfile::tempdir().unwrap();
+        let supplied = home.path().join("own.secret");
+        std::fs::write(&supplied, format!("{own}\n")).unwrap();
+        let (relay, server) = fake_relay(vec![
+            ("200 OK", json!({"url": "https://a.example/x", "events": ["team.message", "team.member_joined"],
+                "enabled": true, "created": true, "secret_changed": true, "secret": generated}).to_string()),
+            ("200 OK", json!({"rotated": true, "previous_secret_valid_until": 1_796_300_000}).to_string()),
+            ("400 Bad Request", json!({"error": "url must use https"}).to_string()),
+        ]);
+        let base = |rest: &str| {
+            let mut a = vec![
+                "--home".to_owned(),
+                home.path().display().to_string(),
+                "--relay".to_owned(),
+                relay.clone(),
+            ];
+            a.extend(args(rest));
+            a
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&base("set --url https://a.example/x"), &mut out, &mut err),
+            SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let file = home.path().join("webhook.secret");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), generated);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("webhook registered: https://a.example/x")
+                && printed.contains("webhook.secret"),
+            "{printed}"
+        );
+        assert!(!printed.contains(&generated));
+
+        let mut out = Vec::new();
+        let rotate = format!(
+            "rotate-secret --secret-file {} --grace 0 --json",
+            supplied.display()
+        );
+        assert_eq!(run(&base(&rotate), &mut out, &mut Vec::new()), SUCCESS);
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains(own), "{printed}");
+        let body: Value = serde_json::from_str(&printed).unwrap();
+        assert_eq!(body["rotated"], true);
+        assert!(
+            body["secret_source"]
+                .as_str()
+                .unwrap()
+                .ends_with("own.secret")
+        );
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            generated,
+            "a supplied secret writes no file"
+        );
+
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                &base("set --url http://a.example/x"),
+                &mut Vec::new(),
+                &mut err
+            ),
+            RUNTIME_ERROR
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("HTTP 400") && err.contains("url must use https"),
+            "{err}"
+        );
+
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen[0],
+            (
+                webhook::PATH_SET.to_owned(),
+                json!({"url": "https://a.example/x"})
+            )
+        );
+        assert_eq!(
+            seen[1],
+            (
+                webhook::PATH_ROTATE.to_owned(),
+                json!({"secret": own, "grace_secs": 0})
+            )
+        );
+    }
+
+    #[test]
+    fn help_names_every_command_and_the_mcp_tools() {
+        let mut out = Vec::new();
+        assert_eq!(run(&args("--help"), &mut out, &mut Vec::new()), SUCCESS);
+        let out = String::from_utf8(out).unwrap();
+        for word in [
+            "set --url",
+            "show",
+            "test",
+            "rotate-secret",
+            "delete",
+            "webhook_rotate_secret",
+            "Exit codes",
+        ] {
+            assert!(out.contains(word), "{word}");
+        }
+        let mut err = Vec::new();
+        assert_eq!(
+            run(&args("set --secret x"), &mut Vec::new(), &mut err),
+            USAGE_ERROR
+        );
+        assert!(String::from_utf8(err).unwrap().contains("--secret-file"));
+    }
+}
