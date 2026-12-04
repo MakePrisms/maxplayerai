@@ -402,21 +402,8 @@ async fn dispatch_async(state: &McpState, request: &McpRequest) -> Value {
             .await
             {
                 Ok(Ok(result)) => ok(id, result),
-                // The link hint is decided on the original error, before the host's maintenance note
-                // (operator text) is appended, so that note can never trigger it.
-                Ok(Err(message)) => tool_error_hinted(
-                    id,
-                    with_relay_maintenance(state, maxplayer_core::relay_refusal::with_hint(message))
-                        .await,
-                ),
-                Err(_) => tool_error_hinted(
-                    id,
-                    with_relay_maintenance(
-                        state,
-                        maxplayer_core::relay_refusal::with_hint(deadline_message(tool, deadline)),
-                    )
-                    .await,
-                ),
+                Ok(Err(message)) => live_tool_error(state, id, message).await,
+                Err(_) => live_tool_error(state, id, deadline_message(tool, deadline)).await,
             }
         }
         other => error_response(id, -32601, format!("method not found: {other}")),
@@ -1100,6 +1087,9 @@ async fn planned_maintenance(
     }) {
         return answer.planned.clone();
     }
+    // Reuse is measured from when the question was asked: `ends_in_secs` is read at the host's
+    // answer, so a slow answer must not stretch the cached window past its end.
+    let asked = std::time::Instant::now();
     let planned =
         maxplayer_core::relay_maintenance::fetch_maintenance(relay_url, MAINTENANCE_CHECK_TIMEOUT)
             .await
@@ -1107,7 +1097,7 @@ async fn planned_maintenance(
             .cloned();
     *cache() = Some(MaintenanceAnswer {
         relay_url: relay_url.clone(),
-        reuse_until: std::time::Instant::now() + maintenance_reuse_for(planned.as_ref()),
+        reuse_until: asked + maintenance_reuse_for(planned.as_ref()),
         planned: planned.clone(),
     });
     planned
@@ -1139,6 +1129,13 @@ async fn with_relay_maintenance(state: &McpState, message: String) -> String {
 fn tool_error(id: Value, message: String) -> Value {
     // Email signup spec §6: a relay refusal of an unregistered key says how to fix it.
     tool_error_hinted(id, maxplayer_core::relay_refusal::with_hint(message))
+}
+
+/// A live tool call's error: the link hint is decided on the original error, THEN the relay host's
+/// maintenance note (operator text) is appended, so that note can never trigger the hint.
+async fn live_tool_error(state: &McpState, id: Value, message: String) -> Value {
+    let hinted = maxplayer_core::relay_refusal::with_hint(message);
+    tool_error_hinted(id, with_relay_maintenance(state, hinted).await)
 }
 
 /// [`tool_error`] for a message that already went through `relay_refusal::with_hint`.
@@ -1280,25 +1277,37 @@ mod tests {
     }
 
     /// The link hint is decided on the original error: an operator note that reads like a refused
-    /// key must not add it, and a real registration refusal keeps it.
+    /// key must not add it, and a real registration refusal keeps it. Drives the same
+    /// [`live_tool_error`] the dispatcher uses, against a host announcing such a note.
+    #[cfg(feature = "wallet")]
     #[test]
     fn the_operator_note_never_triggers_the_link_hint() {
-        use maxplayer_core::relay_maintenance::PlannedMaintenance;
-        let planned = PlannedMaintenance {
-            until: "2026-12-03T18:00:00Z".to_owned(),
-            reason: "NIP-42 authentication failed; auth-required: not a relay member".to_owned(),
-            retry_after_secs: None,
-            ends_in_secs: 600,
-        };
+        let body = serde_json::json!({
+            "maintenance": true, "planned": true, "until": "2999-01-01T00:00:00Z",
+            "reason": "NIP-42 authentication failed; auth-required: not a relay member"
+        })
+        .to_string();
+        let (relay, _) = serve_http(format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let root = temp_home("maintenance-hint");
+        let mut state = state_at(&root);
+        state.home.config.relay_url = relay;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
         let live = |message: &str| {
-            let hinted = maxplayer_core::relay_refusal::with_hint(message.to_owned());
-            tool_error_text_of(&tool_error_hinted(json!(1), append_maintenance(hinted, Some(&planned))))
+            tool_error_text_of(&runtime.block_on(live_tool_error(&state, json!(1), message.to_owned())))
         };
         let outage = live("relay not connected");
         assert!(outage.contains("PLANNED MAINTENANCE"), "{outage}");
         assert!(!outage.contains(maxplayer_core::relay_refusal::LINK_COMMAND), "{outage}");
         let refused = live("no relay accepted event (wss://r: restricted: not a relay member)");
         assert!(refused.contains(maxplayer_core::relay_refusal::LINK_COMMAND), "{refused}");
+        drop(live);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(feature = "wallet")]

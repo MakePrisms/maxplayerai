@@ -2483,7 +2483,12 @@ mod relay_maintenance_note_tests {
         let mut note = RelayMaintenanceNote::default();
         note.ask(&silent, Instant::now());
         let stale = note.task.as_ref().expect("asked").abort_handle();
+        let cell_of_the_old_question = std::sync::Arc::clone(&note.next_ask);
         note.reset();
+        assert!(note.next_ask.lock().unwrap().is_none());
+        // A question past its last await when aborted still writes its quiet time, but only to its
+        // own cell: the reset note is not silenced by it.
+        *cell_of_the_old_question.lock().unwrap() = Some(Instant::now() + MAINTENANCE_CHECK_INTERVAL);
         assert!(note.next_ask.lock().unwrap().is_none());
         tokio::time::timeout(Duration::from_secs(2), async {
             while !stale.is_finished() {
@@ -5861,20 +5866,16 @@ impl RelayMaintenanceNote {
             }
         }));
     }
-}
 
-impl RelayMaintenanceNote {
     /// The relay is back: drop a question still in flight (its answer would describe an outage
     /// that is over) and let the next disconnect ask at once, so a second window soon after the
-    /// first is still named.
+    /// first is still named. The quiet-time cell is REPLACED, not cleared: a question already past
+    /// its last await when aborted still writes, but only to the cell it was given.
     fn reset(&mut self) {
         if let Some(task) = self.task.take() {
             task.abort();
         }
-        *self
-            .next_ask
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        self.next_ask = std::sync::Arc::default();
     }
 }
 

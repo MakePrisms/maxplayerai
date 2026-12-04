@@ -146,7 +146,7 @@ pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
         until: until.to_owned(),
         reason,
         retry_after_secs,
-        ends_in_secs: u64::try_from(until_unix - now_unix).unwrap_or_default(),
+        ends_in_secs: until_unix.abs_diff(now_unix),
     })
 }
 
