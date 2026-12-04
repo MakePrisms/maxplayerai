@@ -2611,6 +2611,8 @@ const RESERVED_ENV_VARS: &[&str] = &[
     // `maxplayer account link`: where the website's legal versions manifest is read (tests point it
     // at a fake; empty = this build's terms and privacy versions only).
     "MAXPLAYER_LEGAL_VERSIONS_URL",
+    // `maxplayer webhook --secret-env MAXPLAYER_WEBHOOK_SECRET`: a webhook secret, not config.
+    "MAXPLAYER_WEBHOOK_SECRET",
 ];
 
 /// [`MaxplayerConfig`] fields whose env value is a comma-separated list. The env source must be told
@@ -4327,6 +4329,14 @@ mod tests {
         for name in [crate::hook::HOOK_VERSION_ENV, crate::hook::HOOK_RUN_ENV] {
             assert!(RESERVED_ENV_VARS.contains(&name), "{name} is not reserved");
         }
+    }
+
+    /// `maxplayer webhook --secret-env MAXPLAYER_WEBHOOK_SECRET`: exporting the secret must not make
+    /// the same command refuse it as an unknown config field.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn the_webhook_secret_variable_is_reserved() {
+        assert!(RESERVED_ENV_VARS.contains(&crate::webhook::SECRET_ENV));
     }
 
     #[test]

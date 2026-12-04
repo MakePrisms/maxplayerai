@@ -90,7 +90,17 @@ maxplayer webhook rotate-secret [--secret-file PATH | --secret-env VAR | --secre
 maxplayer webhook delete
 ```
 
-`--secret-out` writes a generated secret to a new mode-0600 file and never prints it.
+A relay-generated secret (on the `set` that creates the registration, or a `rotate-secret` without
+a supplied one) is written to `--secret-out`, default `<home>/webhook.secret`, as a mode-0600 file
+that replaces any file there in one step; it is never printed. Before the relay is asked, the
+output path is checked: the directory must exist and accept a new file, and an existing file there is
+replaced only if it already holds a webhook secret. Secret paths (read or written) may not point into
+the home except `<home>/webhook.secret`, so the home key, config and wallet can be neither sent as a
+secret nor overwritten. `--secret-out` cannot be combined with a supplied secret. `set` on an
+existing registration keeps its secret unless one is supplied. `--secret-env` takes
+`MAXPLAYER_WEBHOOK_SECRET` (reserved, not home config) or a name outside `MAXPLAYER_*`. Every
+command takes `--home`, `--relay` and `--json`; `test` exits 2 when the receiver did not answer
+2xx.
 
 | MCP tool | Arguments | Behavior |
 |---|---|---|
@@ -100,7 +110,10 @@ maxplayer webhook delete
 | `webhook_rotate_secret` | `secret_in_file?`, `secret_file?`, `grace?` | Rotate the secret. |
 | `webhook_delete` | none | Remove the registration and pending retries. |
 
-MCP never returns a secret inline.
+MCP never returns a secret inline. `secret_in_file` and `secret_file` are absolute paths with the
+same rules as the CLI flags; `secret_file` defaults to `<home>/webhook.secret`, and results name
+the file a generated secret went to (`secret_file`) or a supplied one came from
+(`secret_source`).
 
 ## 6. Delivery and security
 

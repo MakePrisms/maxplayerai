@@ -26,6 +26,9 @@ pub(crate) use reexec::RESUME_FD_ARG;
 // The team tools (docs/specs/maxplayer-team.md): `wallet` builds only, like `maxplayer team`.
 #[cfg(feature = "wallet")]
 mod team;
+// The webhook tools (docs/specs/outgoing-webhooks.md §5): `wallet` builds only, like `maxplayer webhook`.
+#[cfg(feature = "wallet")]
+mod webhook;
 
 const SUCCESS: i32 = 0;
 const RUNTIME_ERROR: i32 = 2;
@@ -635,13 +638,14 @@ fn listed_tools(state: &McpState) -> Value {
     ))
 }
 
-/// The team tools (`mcp/team.rs`), then `wallet_pending`, are appended on every `wallet` build;
+/// The team tools (`mcp/team.rs`), the webhook tools (`mcp/webhook.rs`), then `wallet_pending`, are appended on every `wallet` build;
 /// a build without it lists none and compiles no team or wallet code.
 fn with_team_tools(mut list: Value) -> Value {
     #[cfg(feature = "wallet")]
     {
         let tools = list.as_array_mut().expect("tools array");
         tools.extend(team::tools());
+        tools.extend(webhook::tools());
         tools.push(wallet_pending_tool());
     }
     #[cfg(not(feature = "wallet"))]
@@ -743,6 +747,11 @@ async fn call_tool_async(state: &McpState, params: &Value) -> Result<Value, Stri
     #[cfg(feature = "wallet")]
     if team::TEAM_TOOLS.contains(&name) {
         return Ok(team::tool_ok(team::call(&state.home, name, arguments).await?));
+    }
+    // The webhook tools talk to the home's relay over HTTP, never through the daemon (no money).
+    #[cfg(feature = "wallet")]
+    if webhook::WEBHOOK_TOOLS.contains(&name) {
+        return Ok(team::tool_ok(webhook::call(&state.home, name, arguments).await?));
     }
     #[cfg(feature = "wallet")]
     if name == WALLET_PENDING_TOOL {
@@ -1833,9 +1842,15 @@ mod tests {
                 "team_send",
                 "team_inbox",
                 "team_delete",
+                "webhook_set",
+                "webhook_show",
+                "webhook_test",
+                "webhook_rotate_secret",
+                "webhook_delete",
                 "wallet_pending"
             ]
         );
+        assert_eq!(&names[17..22], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
         assert_eq!(&names[7..17], team::TEAM_TOOLS);
         for tool in &tools[7..17] {

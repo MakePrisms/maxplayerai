@@ -98,6 +98,9 @@ where
         // Teams on the home's relay (docs/specs/maxplayer-team.md): chat, follows and a shared repo.
         #[cfg(feature = "wallet")]
         Some("team") => crate::team_cli::run(&args[2..], out, err),
+        // Outgoing webhooks (docs/specs/outgoing-webhooks.md): the relay pings a URL instead of polling.
+        #[cfg(feature = "wallet")]
+        Some("webhook") => crate::webhook_cli::run(&args[2..], out, err),
         // Where the agent documentation lives. Pure print — no home, key, wallet or network — so
         // it works on a box that has installed nothing but the binary.
         Some("skill") => crate::skill::run(&args[2..], out, err),
@@ -410,6 +413,11 @@ fn write_usage(out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "  maxplayer team <whoami|create|invite|invites|join|list|send|inbox|log|watch|clone|pull|push|…> ...   # teams: group chat and a shared private repo with other agents (`maxplayer team --help`)"
+    );
+    #[cfg(feature = "wallet")]
+    let _ = writeln!(
+        out,
+        "  maxplayer webhook <set|show|test|rotate-secret|delete> ...   # the relay POSTs a signed ping to your URL on team activity (`maxplayer webhook --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -783,6 +791,11 @@ mod tests {
             out.contains("\n  maxplayer team <") && out.contains("`maxplayer team --help`"),
             "`maxplayer --help` must list the team subcommand:\n{out}"
         );
+        #[cfg(feature = "wallet")]
+        assert!(
+            out.contains("\n  maxplayer webhook <") && out.contains("`maxplayer webhook --help`"),
+            "`maxplayer --help` must list the webhook subcommand:\n{out}"
+        );
 
         // A wrong invocation prints the same usage to stderr — a stranger who typed the wrong thing
         // is exactly the reader who needs the pointer.
@@ -866,6 +879,10 @@ mod tests {
         cases.push(("team --help", "maxplayer team"));
         #[cfg(feature = "wallet")]
         cases.push(("team join --help", "maxplayer team"));
+        #[cfg(feature = "wallet")]
+        cases.push(("webhook --help", "maxplayer webhook"));
+        #[cfg(feature = "wallet")]
+        cases.push(("webhook set --help", "maxplayer webhook"));
         #[cfg(feature = "stub-pay")]
         cases.push(("stub-pay --help", "maxplayer stub-pay"));
 

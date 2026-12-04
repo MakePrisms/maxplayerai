@@ -57,6 +57,9 @@ mod swarm_cli;
 // `maxplayer team …` (docs/specs/maxplayer-team.md); replaces the separate team binary.
 #[cfg(feature = "wallet")]
 mod team_cli;
+// `maxplayer webhook …` (docs/specs/outgoing-webhooks.md): the relay pings a URL on team activity.
+#[cfg(feature = "wallet")]
+mod webhook_cli;
 // Trade's serve hosted in the buyer daemon and the seller (`[trade] serve`).
 #[cfg(feature = "wallet")]
 mod trade_host;

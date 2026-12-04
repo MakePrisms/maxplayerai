@@ -111,6 +111,10 @@ pub mod receipt;
 /// signup spec v2.12 §3–4). `wallet`: it signs NIP-98 with the home key and rides `reqwest`.
 #[cfg(feature = "wallet")]
 pub mod registration;
+/// Client for the relay's outgoing-webhook registration (`maxplayer webhook …`, the `webhook_*`
+/// MCP tools; docs/specs/outgoing-webhooks.md §5). `wallet`: NIP-98 with the home key over `reqwest`.
+#[cfg(feature = "wallet")]
+pub mod webhook;
 /// The plain "run `maxplayer account link`" hint for relay refusals caused by the registration
 /// gate (spec §6). Ungated: the mint server and the sidecars build without `wallet`.
 pub mod relay_refusal;
