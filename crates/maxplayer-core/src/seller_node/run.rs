@@ -2527,6 +2527,37 @@ mod relay_maintenance_note_tests {
     }
 
     #[test]
+    fn only_a_restart_notice_is_printed_and_it_is_cleaned() {
+        use super::relay_restart_notice_line;
+        assert_eq!(
+            relay_restart_notice_line(
+                "restarting: planned maintenance until 2026-12-04T18:20:00Z (reason: \"relay \
+                 upgrade\"); reconnect after it ends"
+            )
+            .as_deref(),
+            Some(
+                "seller node relay NOTICE: restarting: planned maintenance until \
+                 2026-12-04T18:20:00Z (reason: \"relay upgrade\"); reconnect after it ends"
+            )
+        );
+        for other in [
+            "auth-required: authenticate before subscribing",
+            "error: frame too large (9 bytes, limit 8)",
+            "please restarting: later",
+            "",
+        ] {
+            assert_eq!(relay_restart_notice_line(other), None, "{other:?}");
+        }
+        let hostile = relay_restart_notice_line(&format!(
+            "restarting: x\n\u{1b}[31mfake line\u{202e}{}",
+            "y".repeat(1000)
+        ))
+        .expect("a restart notice");
+        assert!(!hostile.contains('\n') && !hostile.contains('\u{1b}') && !hostile.contains('\u{202e}'));
+        assert!(hostile.chars().count() <= "seller node relay NOTICE: ".len() + 300, "{}", hostile.len());
+    }
+
+    #[test]
     fn the_line_says_planned_and_that_the_node_reconnects() {
         let line = relay_maintenance_line(&PlannedMaintenance {
             until: "2026-12-03T18:00:00Z".to_owned(),
@@ -5823,6 +5854,21 @@ fn maintenance_check_due(next: Option<std::time::Instant>, now: std::time::Insta
     next.is_none_or(|next| now >= next)
 }
 
+/// Prefix of the relay's graceful-shutdown NOTICE (buzz `maxplayer_shutdown_notice::NOTICE_PREFIX`).
+const RELAY_RESTART_NOTICE_PREFIX: &str = "restarting:";
+
+/// Longest relay NOTICE text printed, in characters: room for the window's end and the operator's
+/// reason (itself capped at 120 by the relay).
+const RELAY_RESTART_NOTICE_MAX_CHARS: usize = 300;
+
+/// The log line for a relay NOTICE that announces a restart; `None` for every other NOTICE (those
+/// stay unprinted, as before). The text is the relay's, so it is cleaned and bounded first.
+fn relay_restart_notice_line(notice: &str) -> Option<String> {
+    let text = crate::relay_maintenance::clean_text(notice, RELAY_RESTART_NOTICE_MAX_CHARS);
+    text.starts_with(RELAY_RESTART_NOTICE_PREFIX)
+        .then(|| format!("seller node relay NOTICE: {text}"))
+}
+
 /// The run loop's planned-maintenance question: at most one in flight, spaced by
 /// [`MAINTENANCE_CHECK_INTERVAL`] after a "planned" answer and [`MAINTENANCE_RECHECK_INTERVAL`]
 /// otherwise. Dropping it (the run loop returning) aborts a question still in flight, so no line is
@@ -8431,6 +8477,16 @@ impl SellerNodeRunner {
                             // one paced recovery path so nothing re-dials the relay off-cadence.
                             forced_recovery =
                                 Some(format!("relay CLOSED the {label} subscription: {reason}"));
+                        }
+                        // The relay's graceful-shutdown warning (a `restarting:` NOTICE, sent before
+                        // its 1012 close): one line, so the drop that follows reads as announced.
+                        Ok(RelayPoolNotification::Message {
+                            message: nostr_sdk::RelayMessage::Notice(notice),
+                            ..
+                        }) if relay_restart_notice_line(notice.as_ref()).is_some() => {
+                            if let Some(line) = relay_restart_notice_line(notice.as_ref()) {
+                                opline!("{line}");
+                            }
                         }
                         // An EOSE for the offer subscription while a re-arm attempt is on the wire is
                         // the relay ACCEPTING the grouped REQ. Acceptance is read from this response

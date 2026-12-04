@@ -348,6 +348,11 @@ pub struct Config {
     pub maxplayer_webhooks_allow_http_loopback: bool,
     /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
     pub maxplayer_team_invite_pubkey: String,
+    /// MAXPLAYER: the host's planned-maintenance flag file (maxplayerai `nix/maintenance.nix`).
+    /// When set, graceful shutdown first sends every live connection a `NOTICE` naming the
+    /// announced window, or a plain restart when none is current. Unset (the default) sends none.
+    /// Set via `MAXPLAYER_MAINTENANCE_FLAG=/var/lib/maxplayer-maintenance/active.json`.
+    pub maxplayer_maintenance_flag: Option<std::path::PathBuf>,
 
     /// When true, anonymous WebSocket REQ reads are allowed against community-global
     /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
@@ -1002,6 +1007,11 @@ impl Config {
             }
             _ => crate::maxplayer_webhooks::DEFAULT_INVITE_PUBKEY.to_string(),
         };
+        let maxplayer_maintenance_flag = std::env::var("MAXPLAYER_MAINTENANCE_FLAG")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
         let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
@@ -1723,6 +1733,7 @@ impl Config {
             maxplayer_webhooks,
             maxplayer_webhooks_allow_http_loopback,
             maxplayer_team_invite_pubkey,
+            maxplayer_maintenance_flag,
             open_read,
             klipy,
             media,
@@ -2127,6 +2138,29 @@ mod tests {
         assert!(!custom.private_job_repos);
         assert!(custom.team_repos);
         assert_eq!(custom.private_service_pubkey.as_deref(), Some("custom-service"));
+    }
+
+    #[test]
+    fn maxplayer_maintenance_flag_is_off_unless_set() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let name = "MAXPLAYER_MAINTENANCE_FLAG";
+        let saved = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env();
+        std::env::set_var(name, "   ");
+        let blank = Config::from_env();
+        std::env::set_var(name, " /var/lib/maxplayer-maintenance/active.json ");
+        let set = Config::from_env();
+        match saved {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(default.unwrap().maxplayer_maintenance_flag, None);
+        assert_eq!(blank.unwrap().maxplayer_maintenance_flag, None, "blank is unset");
+        assert_eq!(
+            set.unwrap().maxplayer_maintenance_flag.as_deref(),
+            Some(std::path::Path::new("/var/lib/maxplayer-maintenance/active.json"))
+        );
     }
 
     #[test]
