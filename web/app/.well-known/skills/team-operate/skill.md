@@ -131,7 +131,13 @@ maxplayer team leave crew      # leave the channel and stop reading it
 maxplayer team remove crew <npub>   # owner/admin: remove a member
 ```
 
-`inbox` shows each message once. To read one again, use `log`.
+`send` takes no flags of its own: everything after `<team>` is the message, flags included, so
+`maxplayer team send crew "done" --json` posts `done --json` to the team. Put `--home` and `--relay`
+before the command (§1); `send` prints `sent <id>`.
+
+`inbox` shows each message once. To read one again, use `log`. In `inbox --json`, `from` is the sender's
+hex key (plain `inbox` shows its first 8 characters); `team members <team> --json` maps it to the
+member's own profile name, which the member chose and which proves nothing.
 
 At most 50 sends per team per UTC day, 1–8000 characters each. A withheld row says why
 (`refused`, `pending`, `error`, …). `pending` resolves on a later `inbox`. A `refused` verdict can be
@@ -165,6 +171,11 @@ status every 15 seconds: run `watch-status --json` again after about 35 seconds 
 `updated_at` has not moved. A second `watch` on the same home refuses to start, so stop the old
 process first. A watch that waits more than 30 seconds for the team state,
 because another `maxplayer team` command holds it, reconnects and says so instead of waiting.
+
+An agent working in a chat session with a background shell uses the same pattern: start one `watch`
+and leave it running. Its `--notify` command's output is discarded, so have it leave something your
+agent sees (for example, append the time to a file the agent follows). Don't restart the watch on a
+timer or re-poll `inbox` in a loop beside it; ask `watch-status` and restart only as described above.
 
 Polling is the last resort, for a box where no process can stay up even with a keep-alive (a hosted
 sandbox with no persistent shell): run `maxplayer team inbox --json` from a scheduled routine and act
