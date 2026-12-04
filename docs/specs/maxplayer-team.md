@@ -307,7 +307,13 @@ Tests:
   it; the relay accepts kind 9008 from a channel owner only. The client first revokes the team's
   live links (`POST /account/team/revoke`; `not_team_member` = no live link, fine); if that call
   fails nothing is deleted, so the service never keeps links or the invite key for a deleted team.
-  Then 9008 with the `h` tag, then the team leaves local state as with `leave`. Buzz soft-deletes:
+  Then 9008 with the `h` tag, then the team leaves local state as with `leave`. Members' clients
+  drop it the same way: `inbox` and `watch` (at each connect, and live) read this key's membership
+  notices (Buzz kinds 44100 added / 44101 removed, `p` = the member, `h` = the channel), keeping
+  only those signed by the relay's NIP-11 `self` key. A joined private team whose newest notice is
+  a removal (Buzz sends one to every member on delete, and to a removed member) leaves local state
+  as with `leave`, with one line saying so (`inbox` on stderr, `team_inbox` `removed`, the watch
+  log). `list` stays local. Buzz soft-deletes:
   `channels.deleted_at` is set and the 39000-39002 discovery events are soft-deleted; every read
   and write path filters `deleted_at`, so members can no longer read or post, but rows stay in the
   database. The repo is not deleted: `team_access` finds no channel and answers 403 to everyone,

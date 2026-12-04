@@ -212,6 +212,13 @@ pub struct Stored {
     pub error: Option<String>,
 }
 
+/// What [`Home::sync`] did: the teams it dropped because the relay says this key is no longer in
+/// them, and the catch-up's result (channels with newly delivered messages).
+pub struct Synced {
+    pub removed: Vec<Team>,
+    pub result: Result<usize>,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
     #[serde(default)]
@@ -531,6 +538,13 @@ impl Notifier {
 pub const MEMBER_LIST_KIND: u16 = 39002;
 /// The relay's channel metadata (NIP-29 kind 39000), signed by the relay itself.
 pub const CHANNEL_METADATA_KIND: u16 = 39000;
+/// The relay's membership notices (Buzz kinds 44100 added, 44101 removed): signed by the relay
+/// key, `p` = the member, `h` = the channel, readable only by that member. Buzz sends a removal to
+/// a removed member and to every member of a channel its owner deletes (kind 9008).
+pub const MEMBER_ADDED_NOTICE_KIND: u16 = 44100;
+pub const MEMBER_REMOVED_NOTICE_KIND: u16 = 44101;
+/// Most membership notices read per check, newest first.
+const MEMBER_NOTICES_READ: usize = 1000;
 /// The add/remove kinds read to date the members' joins: put user, remove user, create group (the
 /// creator's add) and leave (a self-removal Buzz handles like a self-9001).
 pub const MEMBER_EVENT_KINDS: [u16; 4] = [9000, 9001, 9007, 9022];
@@ -676,6 +690,40 @@ pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Optio
 
 /// The channel of an add/remove event as Buzz reads it (`extract_h_tag_channel`): the first `h`
 /// tag whose value parses as a UUID.
+/// The channels whose newest membership notice naming `me` and signed by `relay_pubkey` (hex) is a
+/// removal: the relay says `me` is no longer in them (the team was deleted, or `me` was removed).
+/// A notice any other key signed is ignored, so no one else can make a client drop a team; an add
+/// in the same second as a removal keeps the team.
+pub fn removed_channels(events: &[Event], relay_pubkey: &str, me: &str) -> BTreeSet<String> {
+    let mut newest: BTreeMap<String, (Timestamp, bool)> = BTreeMap::new();
+    for e in events {
+        let removed = match e.kind {
+            Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => true,
+            Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => false,
+            _ => continue,
+        };
+        let names_me = e.tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("p") && t.as_slice().get(1).map(String::as_str) == Some(me));
+        if e.pubkey.to_hex() != relay_pubkey || !names_me {
+            continue;
+        }
+        let Some(channel) = tag_value(e, "h") else { continue };
+        let entry = newest.entry(channel).or_insert((e.created_at, removed));
+        if e.created_at > entry.0 || (e.created_at == entry.0 && !removed) {
+            *entry = (e.created_at, removed);
+        }
+    }
+    newest.into_iter().filter(|(_, (_, removed))| *removed).map(|(channel, _)| channel).collect()
+}
+/// The line that tells the reader a team left their list because the relay says they are no
+/// longer in it ([`Home::drop_removed`]).
+pub fn removed_note(team: &Team) -> String {
+    format!(
+        "{} ({}) is no longer in your team list: the relay says you are not in this team any more (it was deleted, or you were removed)",
+        display_text(&team.name),
+        team.channel
+    )
+}
+
 fn event_channel(e: &Event) -> Option<uuid::Uuid> {
     e.tags.iter().find_map(|t| {
         let s = t.as_slice();
@@ -1799,11 +1847,52 @@ impl Home {
         Ok(delivered)
     }
 
-    /// One-shot catch-up (used by `inbox`).
-    pub async fn sync(&self) -> Result<usize> {
-        let client = self.connected().await?;
+    /// Drop the joined private teams the relay says this key is no longer in ([`removed_channels`]:
+    /// the team was deleted, or this key was removed), as `leave` drops a team, and return them.
+    /// Open channels are kept: posting there needs no membership. `relay_key` is the relay's own
+    /// key (NIP-11 `self`). Best effort: without that key, past the deadline or when the read fails,
+    /// nothing is dropped and the catch-up goes on.
+    async fn drop_removed(&self, client: &Client, state: &mut State, relay_key: Option<&str>) -> Vec<Team> {
+        let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) else { return vec![] };
+        if self.past_deadline() || state.teams.values().all(|t| t.open) {
+            return vec![];
+        }
+        let filter = Filter::new()
+            .kinds([Kind::Custom(MEMBER_ADDED_NOTICE_KIND), Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)])
+            .author(author)
+            .pubkey(self.keys.public_key())
+            .limit(MEMBER_NOTICES_READ);
+        let Ok(notices) = client.fetch_events(filter, self.read_wait()).await else { return vec![] };
+        let removed = removed_channels(&notices.into_iter().collect::<Vec<_>>(), &author.to_hex(), &self.me());
+        let gone: Vec<Team> = state.teams.values().filter(|t| !t.open && removed.contains(&t.channel)).cloned().collect();
+        for t in &gone {
+            state.teams.remove(&t.channel);
+            state.cursors.remove(&t.channel);
+        }
+        gone
+    }
+    /// The relay's own key (NIP-11 `self`) and a signed-in connection, read at the same time.
+    async fn connected_with_key(&self) -> Result<(Client, Option<String>)> {
+        let (key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        Ok((client?, key.ok()))
+    }
+
+    /// One-shot catch-up (used by `inbox`), after dropping the teams the relay says this key is no
+    /// longer in ([`Home::drop_removed`]). The dropped teams are returned even when the catch-up
+    /// then fails.
+    pub async fn sync(&self) -> Synced {
+        let mut removed = vec![];
+        let result = self.sync_into(&mut removed).await;
+        Synced { removed, result }
+    }
+    async fn sync_into(&self, removed: &mut Vec<Team>) -> Result<usize> {
+        let (client, relay_key) = self.connected_with_key().await?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
         let result = self.catch_up(&client, &mut state).await;
         self.save(&state)?;
         client.shutdown().await;
@@ -1914,8 +2003,8 @@ impl Home {
     }
     async fn watch_once(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
         // An unreachable relay fails here, before the state lock is taken or any state is touched.
-        let client = self.while_refreshing(status, self.connected()).await?;
-        let result = self.watch_session(&client, notifier, status, stopped).await;
+        let (client, relay_key) = self.while_refreshing(status, self.connected_with_key()).await?;
+        let result = self.watch_session(&client, relay_key.as_deref(), notifier, status, stopped).await;
         // On every exit, bounded: a dropped Client leaves its pool tasks and socket running.
         let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
         result
@@ -1942,6 +2031,7 @@ impl Home {
     async fn watch_session(
         &self,
         client: &Client,
+        relay_key: Option<&str>,
         notifier: &mut Notifier,
         status: &mut WatchStatus,
         stopped: &dyn Fn() -> bool,
@@ -1950,11 +2040,13 @@ impl Home {
         let setup = async {
             let _lock = self.lock_async().await?;
             let mut state = self.load()?;
+            let removed = self.drop_removed(client, &mut state, relay_key).await;
             let caught = self.catch_up(client, &mut state).await;
             self.save(&state)?;
-            Ok((caught?, self.sources(&state)))
+            Ok((removed, caught?, self.sources(&state)))
         };
-        let (caught, sources) = self.while_refreshing(status, setup).await?;
+        let (removed, caught, mut sources) = self.while_refreshing(status, setup).await?;
+        removed.iter().for_each(|t| maxplayer_core::opline!("{}", removed_note(t)));
         caught.into_iter().for_each(|c| notifier.note(c));
         // One filter per source, never merged; at most 10 filters per REQ.
         let filters = sources
@@ -1964,6 +2056,12 @@ impl Home {
         let mut notes = client.notifications();
         for f in filters {
             client.subscribe(f, None).await?;
+        }
+        // The relay's removal notices for this key, live: a team deleted or left by removal while
+        // the watch runs leaves the list at once, not at the next reconnect.
+        if let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) {
+            let removals = Filter::new().kind(Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)).author(author).pubkey(self.keys.public_key()).since(start);
+            client.subscribe(removals, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
         // The pool reads nothing, without an error, from a relay it could not reach: not healthy.
@@ -2006,6 +2104,22 @@ impl Home {
             }
             match tokio::time::timeout(Duration::from_millis(500), notes.recv()).await {
                 Err(_) => {}
+                Ok(Ok(RelayPoolNotification::Event { event, .. })) if event.kind == Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => {
+                    // Decided on the relay's signed notices as read now, never on this event alone.
+                    let dropped = async {
+                        let _lock = self.lock_async().await?;
+                        let mut state = self.load()?;
+                        let removed = self.drop_removed(client, &mut state, relay_key).await;
+                        if !removed.is_empty() {
+                            self.save(&state)?;
+                        }
+                        Ok(removed)
+                    };
+                    for t in self.while_refreshing(status, dropped).await? {
+                        maxplayer_core::opline!("{}", removed_note(&t));
+                        sources.retain(|(c, _)| *c != t.channel);
+                    }
+                }
                 Ok(Ok(RelayPoolNotification::Event { event, .. })) => {
                     let Some(channel) = tag_value(&event, "h") else { continue };
                     let Some((_, owner)) = sources.iter().find(|(c, _)| *c == channel) else { continue };

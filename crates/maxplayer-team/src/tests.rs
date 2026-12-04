@@ -465,7 +465,7 @@ async fn inbox_sync_reports_an_unreachable_relay() {
     let mut h = home(dir.path(), "ws://127.0.0.1:9");
     join_crew(&h);
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_millis(600));
-    let e = h.sync().await.unwrap_err().to_string();
+    let e = h.sync().await.result.unwrap_err().to_string();
     assert!(e.contains("could not reach the relay"), "{e}");
 }
 
@@ -820,6 +820,119 @@ async fn delete_refuses_a_non_owner_and_deletes_nothing_without_a_revoke() {
     assert!(h.load().unwrap().teams.contains_key(CH));
 }
 // END team delete tests
+
+// BEGIN removed team tests
+/// A membership notice as Buzz signs it with its relay key: `kind` 44100 (added) or 44101
+/// (removed), naming `member` and `channel`.
+fn notice(relay: &Keys, kind: u16, member: &str, channel: &str, at: u64) -> Event {
+    signed(relay, kind, vec![vec!["p", member], vec!["h", channel], vec!["t", "stream"]], at)
+}
+fn add_team(h: &Home, name: &str, channel: &str, open: bool) {
+    let _l = h.lock().unwrap();
+    let mut s = h.load().unwrap();
+    s.teams.insert(channel.into(), Team { name: name.into(), channel: channel.into(), creator: "ab".repeat(32), open, team_name: None });
+    s.cursors.insert(channel.into(), 1);
+    h.save(&s).unwrap();
+}
+fn listed(h: &Home) -> Vec<String> {
+    h.list_json().unwrap()["teams"].as_object().unwrap().values().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+}
+const READDED: &str = "2b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const FORGED: &str = "3b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const SOMEONE: &str = "4b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const FEED: &str = "5b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+
+/// The owner deleted the team (Buzz then sends every member a relay-signed removal, 44101): the
+/// member's next `inbox` drops it from local state, so `list` no longer shows it, and reports it
+/// once. A removal followed by a re-add, a removal signed by another key, another member's removal
+/// and an open channel keep their teams.
+#[tokio::test]
+async fn inbox_drops_a_team_the_relay_says_this_key_is_no_longer_in() {
+    let (_relay, upstream, client) = local_relay().await;
+    let (relay_key, forger) = (Keys::generate(), Keys::generate());
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    join_crew(&h);
+    for (name, channel, open) in [("readded", READDED, false), ("forged", FORGED, false), ("someone", SOMEONE, false), ("feed", FEED, true)] {
+        add_team(&h, name, channel, open);
+    }
+    let (me, other, t) = (h.me(), Keys::generate().public_key().to_hex(), now());
+    for e in [
+        notice(&relay_key, 44100, &me, CH, t - 300),
+        notice(&relay_key, 44101, &me, CH, t - 10),
+        notice(&relay_key, 44101, &me, READDED, t - 100),
+        notice(&relay_key, 44100, &me, READDED, t - 50),
+        notice(&forger, 44101, &me, FORGED, t - 10),
+        notice(&relay_key, 44101, &other, SOMEONE, t - 10),
+        notice(&relay_key, 44101, &me, FEED, t - 10),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+    assert!(listed(&h).contains(&"crew".to_owned()));
+    // The deadline only shortens the sign-in wait (the local relay sends no AUTH).
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let synced = h.sync().await;
+    synced.result.unwrap();
+    assert_eq!(synced.removed.iter().map(|t| t.channel.as_str()).collect::<Vec<_>>(), vec![CH]);
+    let mut kept = listed(&h);
+    kept.sort();
+    assert_eq!(kept, vec!["feed", "forged", "readded", "someone"]);
+    assert!(!h.load().unwrap().cursors.contains_key(CH), "the dropped team's cursor stayed");
+    assert_eq!(
+        removed_note(&synced.removed[0]),
+        format!("crew ({CH}) is no longer in your team list: the relay says you are not in this team any more (it was deleted, or you were removed)")
+    );
+    // Reported once: the next inbox drops nothing more.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let again = h.sync().await;
+    again.result.unwrap();
+    assert!(again.removed.is_empty());
+}
+
+/// A running watch drops the team as soon as the relay's removal notice arrives (here: after it
+/// is healthy, so not from its catch-up).
+#[test]
+fn a_running_watch_drops_a_team_when_the_relays_removal_notice_arrives() {
+    let (upstream, post) = relay_thread();
+    let relay_key = Keys::generate();
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    join_crew(&h);
+    let mut w = home(dir.path(), &url);
+    w.config.review.team_message = false;
+    let watch = start_watch(w);
+    // This relay sends no AUTH, so the connect first waits out the 10 s sign-in wait.
+    let status = status_reaches(&h, "healthy", 25);
+    assert_eq!(status.state, "healthy", "{status:?}");
+    assert!(listed(&h).contains(&"crew".to_owned()));
+    post.send(notice(&relay_key, 44101, &h.me(), CH, now())).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while listed(&h).contains(&"crew".to_owned()) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!listed(&h).contains(&"crew".to_owned()), "the watch kept a team the relay removed this key from");
+    stop_watch(watch);
+}
+
+#[test]
+fn only_the_newest_relay_signed_notice_naming_this_key_counts() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let (me, relay_hex) = ("cd".repeat(32), relay.public_key().to_hex());
+    let gone = |events: &[Event]| removed_channels(events, &relay_hex, &me).into_iter().collect::<Vec<_>>();
+    assert_eq!(gone(&[notice(&relay, 44101, &me, CH, 100)]), vec![CH]);
+    assert!(gone(&[notice(&relay, 44101, &me, CH, 100), notice(&relay, 44100, &me, CH, 200)]).is_empty(), "re-added later");
+    assert_eq!(gone(&[notice(&relay, 44100, &me, CH, 100), notice(&relay, 44101, &me, CH, 200)]), vec![CH]);
+    assert!(gone(&[notice(&relay, 44101, &me, CH, 100), notice(&relay, 44100, &me, CH, 100)]).is_empty(), "same second: kept");
+    assert!(gone(&[notice(&forger, 44101, &me, CH, 100)]).is_empty(), "not the relay's key");
+    assert!(gone(&[notice(&relay, 44101, &"ef".repeat(32), CH, 100)]).is_empty(), "another member");
+    assert!(gone(&[signed(&relay, 44101, vec![vec!["p", &me]], 100)]).is_empty(), "no channel");
+    assert!(gone(&[notice(&relay, 9001, &me, CH, 100)]).is_empty(), "not a notice kind");
+}
+// END removed team tests
 
 // BEGIN watch health tests
 fn written(state: &str, pid: u32, updated_at: u64) -> WatchStatus {
