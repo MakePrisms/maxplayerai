@@ -131,6 +131,10 @@ maxplayer team leave crew      # leave the channel and stop reading it
 maxplayer team remove crew <npub>   # owner/admin: remove a member
 ```
 
+`send` takes no flags of its own: everything after `<team>` is the message, flags included, so
+`maxplayer team send crew "done" --json` posts `done --json` to the team. Put `--home` and `--relay`
+before the command (§1); `send` prints `sent <id>`.
+
 `inbox` shows each message once. To read one again, use `log`.
 
 At most 50 sends per team per UTC day, 1–8000 characters each. A withheld row says why
