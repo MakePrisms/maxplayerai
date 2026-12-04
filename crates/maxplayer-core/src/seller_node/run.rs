@@ -2396,20 +2396,105 @@ fn resume_action(
 
 #[cfg(test)]
 mod relay_maintenance_note_tests {
-    use super::{maintenance_check_due, relay_maintenance_line, MAINTENANCE_CHECK_INTERVAL};
+    use super::{
+        maintenance_check_due, relay_maintenance_line, RelayMaintenanceNote,
+        MAINTENANCE_CHECK_INTERVAL, MAINTENANCE_RECHECK_INTERVAL,
+    };
     use crate::relay_maintenance::PlannedMaintenance;
     use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn the_host_is_asked_at_most_once_per_interval() {
+    fn the_host_is_asked_only_once_the_quiet_time_is_over() {
         let now = Instant::now();
         assert!(maintenance_check_due(None, now), "the first disconnect asks");
-        assert!(!maintenance_check_due(Some(now), now + Duration::from_secs(5)));
-        assert!(!maintenance_check_due(
-            Some(now),
-            now + MAINTENANCE_CHECK_INTERVAL - Duration::from_secs(1)
-        ));
-        assert!(maintenance_check_due(Some(now), now + MAINTENANCE_CHECK_INTERVAL));
+        let next = now + MAINTENANCE_RECHECK_INTERVAL;
+        assert!(!maintenance_check_due(Some(next), now + Duration::from_secs(5)));
+        assert!(!maintenance_check_due(Some(next), next - Duration::from_secs(1)));
+        assert!(maintenance_check_due(Some(next), next));
+        const { assert!(MAINTENANCE_RECHECK_INTERVAL.as_secs() < MAINTENANCE_CHECK_INTERVAL.as_secs()) };
+    }
+
+    /// A host answering every request with `body` (200, or 404 for `None`), or never answering.
+    async fn host(body: Option<Option<&str>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = body.map(|body| match body {
+            Some(body) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+            None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        });
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let Some(response) = &response else {
+                    held.push(socket);
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    async fn settle(note: &mut RelayMaintenanceNote) {
+        if let Some(task) = note.task.take() {
+            task.await.unwrap();
+        }
+    }
+
+    fn next_ask(note: &RelayMaintenanceNote) -> Instant {
+        note.next_ask.lock().unwrap().expect("a question was asked")
+    }
+
+    #[tokio::test]
+    async fn a_planned_answer_quiets_for_longer_than_no_answer() {
+        let flag = serde_json::json!({
+            "maintenance": true, "planned": true, "until": "2999-01-01T00:00:00Z"
+        })
+        .to_string();
+        let planned = host(Some(Some(&flag))).await;
+        let mut note = RelayMaintenanceNote::default();
+        let asked = Instant::now();
+        note.ask(&planned, asked);
+        settle(&mut note).await;
+        assert!(next_ask(&note) >= asked + MAINTENANCE_CHECK_INTERVAL);
+
+        let unannounced = host(Some(None)).await;
+        let mut note = RelayMaintenanceNote::default();
+        let asked = Instant::now();
+        note.ask(&unannounced, asked);
+        settle(&mut note).await;
+        assert_eq!(next_ask(&note), asked + MAINTENANCE_RECHECK_INTERVAL);
+        // Within the quiet time a second disconnect does not ask.
+        note.ask(&unannounced, asked + Duration::from_secs(1));
+        assert!(note.task.is_none());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_note_aborts_a_question_in_flight() {
+        let silent = host(None).await;
+        let mut note = RelayMaintenanceNote::default();
+        note.ask(&silent, Instant::now());
+        let handle = note.task.as_ref().expect("asked").abort_handle();
+        // One in flight: another disconnect does not start a second question.
+        *note.next_ask.lock().unwrap() = None;
+        note.ask(&silent, Instant::now());
+        assert!(!handle.is_finished());
+        drop(note);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the question was aborted with the note");
     }
 
     #[test]
@@ -5691,17 +5776,74 @@ impl std::fmt::Display for DrainLeft {
     }
 }
 
-/// Shortest gap between two planned-maintenance questions after relay disconnects. A relay that
-/// stays down makes the SDK reconnect (and disconnect) every few seconds; one line per window is
-/// enough for an operator, and the host is not asked on every retry.
+/// Quiet time after a "planned" line was printed. A relay that stays down makes the SDK reconnect
+/// (and disconnect) every few seconds; one line per window every five minutes is enough.
 const MAINTENANCE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Quiet time after the host announced nothing or could not be asked: short, so a window announced
+/// (or a host that came back) shortly after a first blip is still named.
+const MAINTENANCE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// How long the background maintenance question may take; it never blocks the run loop.
 const MAINTENANCE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Whether a disconnect at `now` should ask the relay host about planned maintenance.
-fn maintenance_check_due(last: Option<std::time::Instant>, now: std::time::Instant) -> bool {
-    last.is_none_or(|last| now.saturating_duration_since(last) >= MAINTENANCE_CHECK_INTERVAL)
+/// Whether a disconnect at `now` may ask the relay host about planned maintenance, given the
+/// earliest time the next question is allowed.
+fn maintenance_check_due(next: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    next.is_none_or(|next| now >= next)
+}
+
+/// The run loop's planned-maintenance question: at most one in flight, spaced by
+/// [`MAINTENANCE_CHECK_INTERVAL`] after a "planned" answer and [`MAINTENANCE_RECHECK_INTERVAL`]
+/// otherwise. Dropping it (the run loop returning) aborts a question still in flight, so no line is
+/// printed after the node stopped.
+#[derive(Default)]
+struct RelayMaintenanceNote {
+    next_ask: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayMaintenanceNote {
+    /// Ask the relay host, off the run loop, whether this disconnect is announced maintenance, and
+    /// print one line when it is. Nothing is printed when no outage is announced or the host cannot
+    /// be asked: the existing reconnect lines already cover an unplanned outage.
+    fn ask(&mut self, relay_url: &str, now: std::time::Instant) {
+        if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        {
+            let mut next = self
+                .next_ask
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !maintenance_check_due(*next, now) {
+                return;
+            }
+            *next = Some(now + MAINTENANCE_RECHECK_INTERVAL);
+        }
+        let next_ask = std::sync::Arc::clone(&self.next_ask);
+        let relay_url = relay_url.to_owned();
+        self.task = Some(tokio::spawn(async move {
+            let status =
+                crate::relay_maintenance::fetch_maintenance(&relay_url, MAINTENANCE_CHECK_TIMEOUT)
+                    .await;
+            if let Some(planned) = status.planned() {
+                *next_ask
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(std::time::Instant::now() + MAINTENANCE_CHECK_INTERVAL);
+                opline!("{}", relay_maintenance_line(planned));
+            }
+        }));
+    }
+}
+
+impl Drop for RelayMaintenanceNote {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
 }
 
 /// The operator line for a disconnect the relay host announced as planned maintenance.
@@ -5712,18 +5854,6 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
     )
 }
 
-/// Ask the relay host, off the run loop, whether this disconnect is announced maintenance, and
-/// print one line when it is. Nothing is printed when no outage is announced or the host cannot be
-/// asked: the existing reconnect lines already cover an unplanned outage.
-fn spawn_relay_maintenance_note(relay_url: String) {
-    tokio::spawn(async move {
-        let status =
-            crate::relay_maintenance::fetch_maintenance(&relay_url, MAINTENANCE_CHECK_TIMEOUT).await;
-        if let Some(planned) = status.planned() {
-            opline!("{}", relay_maintenance_line(planned));
-        }
-    });
-}
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
@@ -7528,9 +7658,9 @@ impl SellerNodeRunner {
         // A boot that signs in lazily (first AUTH after the boot REQs) keeps its replay through that
         // one sign-in; any other Authenticated is a re-challenge or a reconnect and ends it.
         let mut lazy_boot_auth = !matches!(self.boot_auth, AuthWait::Authenticated);
-        // When the relay socket drops, the host is asked (at most once per
-        // [`MAINTENANCE_CHECK_INTERVAL`]) whether the outage is announced maintenance.
-        let mut last_maintenance_check: Option<std::time::Instant> = None;
+        // When the relay socket drops, the host is asked whether the outage is announced
+        // maintenance (spaced; see [`RelayMaintenanceNote`]). Dropped with this frame.
+        let mut maintenance_note = RelayMaintenanceNote::default();
         // Heartbeat supervision (probe + publish + watchdog + recovery), single-flight.
         let mut supervision: Option<SupervisionFuture> = None;
         // Set while a recovery is reconnecting: nothing on the loop may issue a long-lived REQ then
@@ -8378,13 +8508,8 @@ impl SellerNodeRunner {
                                 nostr_sdk::prelude::RelayStatus::Disconnected
                                     | nostr_sdk::prelude::RelayStatus::Terminated
                             ) && !crate::relay_maintenance::is_loopback_relay(&self.relay_url)
-                                && maintenance_check_due(
-                                    last_maintenance_check,
-                                    std::time::Instant::now(),
-                                )
                             {
-                                last_maintenance_check = Some(std::time::Instant::now());
-                                spawn_relay_maintenance_note(self.relay_url.clone());
+                                maintenance_note.ask(&self.relay_url, std::time::Instant::now());
                             }
                             nip42_authed = false;
                             sign_in_known = true;

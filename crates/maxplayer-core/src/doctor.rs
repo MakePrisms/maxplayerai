@@ -19,6 +19,19 @@ pub enum RelayProbe {
     ConnectedNoChallenge,
 }
 
+/// Prefix of a [`probe_relay`] error for a socket that never opened (refused, DNS, TLS, timeout,
+/// or the host's 503 during announced maintenance).
+pub const RELAY_PROBE_UNREACHABLE: &str = "could not connect: ";
+/// [`probe_relay`] error for a socket the relay closed before NIP-42 finished.
+pub const RELAY_PROBE_SHUTDOWN: &str = "relay shut down before NIP-42 authentication";
+
+/// Whether a [`probe_relay`] error means the relay could not be reached at all, as opposed to a
+/// local key/URL problem or a sign-in the relay refused. Only an unreachable relay can be explained
+/// by announced maintenance: a refused sign-in during a window is still this seat's to fix.
+pub fn relay_probe_unreachable(error: &str) -> bool {
+    error.starts_with(RELAY_PROBE_UNREACHABLE) || error == RELAY_PROBE_SHUTDOWN
+}
+
 /// Connect to `relay_url` with the seller key and wait out the NIP-42 auth handshake — the same
 /// connect+auth sequence the seller daemon runs at boot, so a PASS here means the daemon would
 /// authenticate too. Returns `Err` on a bad key, an unreachable relay, or an active auth rejection.
@@ -52,7 +65,7 @@ pub async fn probe_relay(
     relay
         .try_connect(timeout)
         .await
-        .map_err(|error| format!("could not connect: {error}"))?;
+        .map_err(|error| format!("{RELAY_PROBE_UNREACHABLE}{error}"))?;
 
     let auth = tokio::time::timeout(timeout, async {
         let mut sign_in = crate::relay_auth::SignInState::default();
@@ -83,7 +96,7 @@ pub async fn probe_relay(
                     });
                 }
                 Ok(RelayNotification::Shutdown) => {
-                    return Err("relay shut down before NIP-42 authentication".to_string());
+                    return Err(RELAY_PROBE_SHUTDOWN.to_string());
                 }
                 Ok(_) => {}
                 Err(_) => {

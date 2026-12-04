@@ -845,19 +845,38 @@ mod checks {
             Err(error) => return relay_check_verdict(&relay_url, Err(error), None),
         };
         let outcome = runtime.block_on(doctor::probe_relay(&relay_url, &secret, RELAY_TIMEOUT));
-        // Only a FAILED probe asks the host whether the outage is planned: a reachable relay needs
-        // no second request.
-        let maintenance = match &outcome {
-            Ok(_) => None,
-            Err(_) => runtime
+        // Only an UNREACHABLE relay asks the host whether the outage is planned: a reachable relay
+        // needs no second request, and a bad key or a refused sign-in is this seat's to fix even
+        // during an announced window. A loopback relay has no host operator to ask.
+        let maintenance = if asks_about_maintenance(&relay_url, &outcome) {
+            runtime
                 .block_on(maxplayer_core::relay_maintenance::fetch_maintenance(
                     &relay_url,
                     MAINTENANCE_TIMEOUT,
                 ))
                 .planned()
-                .cloned(),
+                .cloned()
+        } else {
+            None
         };
         relay_check_verdict(&relay_url, outcome, maintenance)
+    }
+
+    /// Whether a relay probe outcome is worth asking the host about planned maintenance: only an
+    /// unreachable, non-loopback relay. A reachable relay needs no second request, a bad key or a
+    /// refused sign-in is this seat's to fix even during an announced window, and a loopback relay
+    /// has no host operator to ask.
+    pub(super) fn asks_about_maintenance(
+        relay_url: &str,
+        outcome: &Result<RelayProbe, String>,
+    ) -> bool {
+        match outcome {
+            Ok(_) => false,
+            Err(error) => {
+                doctor::relay_probe_unreachable(error)
+                    && !maxplayer_core::relay_maintenance::is_loopback_relay(relay_url)
+            }
+        }
     }
 
     /// The relay row from the probe outcome and, for a failed probe, the host's planned-maintenance
@@ -867,11 +886,11 @@ mod checks {
         outcome: Result<RelayProbe, String>,
         maintenance: Option<maxplayer_core::relay_maintenance::PlannedMaintenance>,
     ) -> Check {
-        match outcome {
-            Ok(RelayProbe::Authenticated) => {
+        match (outcome, maintenance) {
+            (Ok(RelayProbe::Authenticated), _) => {
                 Check::pass(RELAY_CHECK, format!("{relay_url}: connected + NIP-42 authenticated"))
             }
-            Ok(RelayProbe::ConnectedNoChallenge) => Check::pass(
+            (Ok(RelayProbe::ConnectedNoChallenge), _) => Check::pass(
                 RELAY_CHECK,
                 format!("{relay_url}: connected (relay issued no NIP-42 challenge)"),
             ),
@@ -880,8 +899,7 @@ mod checks {
             // this before refusing, unlike a misconfiguration such as a missing key.
             // Planned: still a transient failure (the seat cannot serve without its relay), but the
             // operator is told it is announced maintenance with an end time, not a misconfiguration.
-            Err(error) if maintenance.is_some() => {
-                let planned = maintenance.expect("checked by the guard");
+            (Err(error), Some(planned)) => {
                 Check::fail_transient(
                     RELAY_CHECK,
                     format!("{relay_url}: {error}; {}", planned.summary()),
@@ -892,7 +910,7 @@ mod checks {
                     ),
                 )
             }
-            Err(error) => Check::fail_transient(
+            (Err(error), None) => Check::fail_transient(
                 RELAY_CHECK,
                 format!("{relay_url}: {error}"),
                 "check relay_url in config.toml and network/relay availability",
@@ -3609,6 +3627,30 @@ mod tests {
         let up = checks::relay_check_verdict(url, Ok(RelayProbe::Authenticated), Some(planned));
         assert_eq!(up.status, Status::Pass);
         assert!(!up.detail.contains("MAINTENANCE"), "{}", up.detail);
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn only_an_unreachable_remote_relay_asks_about_maintenance() {
+        use maxplayer_core::doctor::{RelayProbe, RELAY_PROBE_SHUTDOWN, RELAY_PROBE_UNREACHABLE};
+        let remote = "wss://relay.example";
+        let unreachable = Err(format!("{RELAY_PROBE_UNREACHABLE}HTTP error: 503 Service Unavailable"));
+        assert!(checks::asks_about_maintenance(remote, &unreachable));
+        assert!(checks::asks_about_maintenance(remote, &Err(RELAY_PROBE_SHUTDOWN.to_owned())));
+        assert!(!checks::asks_about_maintenance("ws://127.0.0.1:7777", &unreachable));
+        assert!(!checks::asks_about_maintenance(remote, &Ok(RelayProbe::Authenticated)));
+        for local_or_refused in [
+            "key parse: invalid secret key",
+            "add relay: bad url",
+            "parse relay url: invalid",
+            "NIP-42 sign-in refused: restricted: not a relay member",
+            "NIP-42 authentication failed (required for kind-1059 p-gated receive)",
+        ] {
+            assert!(
+                !checks::asks_about_maintenance(remote, &Err(local_or_refused.to_owned())),
+                "{local_or_refused}"
+            );
+        }
     }
 
     // Issue #107: a missing seller key must BLOCK `maxplayer seller` (Fail, not Warn) and carry a fix hint.

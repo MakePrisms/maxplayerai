@@ -228,8 +228,9 @@ What clients show: the websocket library drops the `503` body, so `maxplayer` as
 `/maintenance.json` itself when the relay is unreachable. `maxplayer doctor` (and the seller's boot
 check) adds "PLANNED MAINTENANCE until …" to the failed relay row; an MCP tool error that may come
 from the relay gets a `Relay status:` line saying the same; and a seller daemon whose relay
-connection drops prints one `seller node relay DOWN (planned)` line (at most every 5 minutes). With
-no flag nothing changes. A reboot window is the exception: nginx is down too, so clients cannot
+connection drops prints one `seller node relay DOWN (planned)` line (at most every 5 minutes). Clients
+read `until` against this host's own `Date` header, so a client with a wrong clock still gets the
+window right. With no flag nothing changes. A reboot window is the exception: nginx is down too, so clients cannot
 read the flag and report an ordinary outage.
 
 Do not deploy with `--build-host root@<relay>`: that is the old flow that compiles on the box. If no

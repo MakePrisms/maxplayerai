@@ -94,6 +94,7 @@ pub fn maintenance_url(relay_url: &str) -> Result<String, String> {
 /// is a local dev or test relay with no host operator to announce maintenance, so the seller daemon
 /// does not ask it: the GET would only land on the relay's own websocket port.
 pub fn is_loopback_relay(relay_url: &str) -> bool {
+    let relay_url = relay_url.trim();
     let rest = relay_url.split_once("://").map_or(relay_url, |(_, rest)| rest);
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
@@ -101,10 +102,13 @@ pub fn is_loopback_relay(relay_url: &str) -> bool {
         Some(bracketed) => bracketed.split(']').next().unwrap_or_default(),
         None => host_port.split(':').next().unwrap_or_default(),
     };
-    host.eq_ignore_ascii_case("localhost")
+    let name = host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase();
+    // RFC 6761: `localhost` and every name under it resolve to loopback.
+    name == "localhost"
+        || name.ends_with(".localhost")
         || host
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback())
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
 }
 
 /// Read a flag document at `now_unix`. Anything but a current, planned window is
@@ -147,7 +151,14 @@ pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
 pub fn clean_reason(raw: &str) -> String {
     let flattened: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .filter(|&c| !invisible_format(c))
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect();
     let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.chars().count() <= REASON_MAX_CHARS {
@@ -156,6 +167,57 @@ pub fn clean_reason(raw: &str) -> String {
     let mut cut: String = collapsed.chars().take(REASON_MAX_CHARS - 1).collect();
     cut.push('…');
     cut
+}
+
+/// Invisible format characters (Unicode `Cf`): bidi controls, zero-width characters, the soft
+/// hyphen, invisible operators and the tag block. Same set as `maxplayer-team`'s display filter.
+/// They are dropped from the reason: they can reorder or hide text, and nothing an operator means to
+/// say needs them.
+fn invisible_format(c: char) -> bool {
+    matches!(c, '\u{ad}' | '\u{600}'..='\u{605}' | '\u{61c}' | '\u{6dd}' | '\u{70f}'
+        | '\u{890}' | '\u{891}' | '\u{8e2}' | '\u{180e}' | '\u{200b}'..='\u{200f}'
+        | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2064}' | '\u{2066}'..='\u{206f}'
+        | '\u{feff}' | '\u{fff9}'..='\u{fffb}' | '\u{110bd}' | '\u{110cd}'
+        | '\u{13430}'..='\u{1343f}' | '\u{1bca0}'..='\u{1bca3}' | '\u{1d173}'..='\u{1d17a}'
+        | '\u{e0000}'..='\u{e007f}')
+}
+
+/// An HTTP `Date` header (IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`, what nginx sends) as unix
+/// seconds. The obsolete RFC 850 and asctime forms are refused.
+pub fn parse_http_date(text: &str) -> Option<i64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() != 29
+        || bytes[3] != b','
+        || bytes[4] != b' '
+        || bytes[7] != b' '
+        || bytes[11] != b' '
+        || bytes[16] != b' '
+        || bytes[19] != b':'
+        || bytes[22] != b':'
+        || &text[25..] != " GMT"
+    {
+        return None;
+    }
+    let month = match &text[8..11] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let day = &text[5..7];
+    let year = &text[12..16];
+    let (hour, minute, second) = (&text[17..19], &text[20..22], &text[23..25]);
+    parse_utc_timestamp(&format!("{year}-{month:02}-{day}T{hour}:{minute}:{second}Z"))
 }
 
 /// `YYYY-MM-DDTHH:MM:SSZ` (the host's format) as unix seconds. Other shapes are refused rather than
@@ -212,41 +274,64 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + day_of_era - 719_468
 }
 
+/// This machine's clock as unix seconds; `None` for a clock set before 1970 (never read as 0, which
+/// would make every flag look current).
 #[cfg(feature = "git-delivery")]
-fn now_unix() -> i64 {
+fn now_unix() -> Option<i64> {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default()
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+}
+
+/// The flag's reference time: the host's own `Date` header when it sent a valid one (`until` and
+/// `Date` come from the same clock, so a skewed client clock neither hides a live window nor keeps
+/// an expired one), else this machine's clock.
+#[cfg(feature = "git-delivery")]
+fn reference_now(server_date: Option<&str>) -> Option<i64> {
+    server_date.and_then(parse_http_date).or_else(now_unix)
+}
+
+/// One shared client: no redirects, certificate checks on, timeouts set per request.
+#[cfg(feature = "git-delivery")]
+fn http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| format!("http client: {error}"))
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
 
 /// Ask the relay host whether a planned outage is announced: one GET to [`maintenance_url`], no
 /// redirects (another host must not answer for this one), at most 4 KiB, certificate checks always
-/// on. `timeout` bounds the whole request.
+/// on. `timeout` bounds the whole request, connect through the last body byte.
 #[cfg(feature = "git-delivery")]
 pub async fn fetch_maintenance(relay_url: &str, timeout: std::time::Duration) -> MaintenanceStatus {
     match fetch_document(relay_url, timeout).await {
-        Ok(Some(document)) => parse_maintenance(&document, now_unix()),
+        Ok(Some((document, server_date))) => match reference_now(server_date.as_deref()) {
+            Some(now) => parse_maintenance(&document, now),
+            None => MaintenanceStatus::Unknown("no usable clock to read the flag against".into()),
+        },
         Ok(None) => MaintenanceStatus::NotAnnounced,
         Err(reason) => MaintenanceStatus::Unknown(reason),
     }
 }
 
-/// The flag document, `None` for a `404`.
+/// The flag document and the host's `Date` header, `None` for a `404`.
 #[cfg(feature = "git-delivery")]
 async fn fetch_document(
     relay_url: &str,
     timeout: std::time::Duration,
-) -> Result<Option<String>, String> {
+) -> Result<Option<(String, Option<String>)>, String> {
     let url = maintenance_url(relay_url)?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| format!("http client: {error}"))?;
-    let mut response = client
+    let mut response = http_client()?
         .get(&url)
+        .timeout(timeout)
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .await
@@ -255,6 +340,11 @@ async fn fetch_document(
     if status == reqwest::StatusCode::NOT_FOUND {
         return Ok(None);
     }
+    let server_date = response
+        .headers()
+        .get(reqwest::header::DATE)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     if !status.is_success() {
         return Err(format!("GET {url} answered HTTP {}", status.as_u16()));
     }
@@ -280,7 +370,7 @@ async fn fetch_document(
         body.extend_from_slice(&chunk);
     }
     String::from_utf8(body)
-        .map(Some)
+        .map(|document| Some((document, server_date)))
         .map_err(|error| format!("GET {url} body is not UTF-8: {error}"))
 }
 
@@ -299,6 +389,44 @@ mod tests {
     }
 
     #[test]
+    fn invisible_format_characters_are_dropped_from_the_reason() {
+        let raw = "up\u{202e}grade\u{200b} now\u{feff}\u{e0041}\u{e0042}\u{2028}done";
+        assert_eq!(clean_reason(raw), "upgrade now done");
+        // A reason made only of format characters is empty, not 120 escaped code points.
+        assert_eq!(clean_reason(&"\u{200b}".repeat(500)), "");
+        let flag = serde_json::json!({
+            "maintenance": true, "planned": true, "until": "2026-12-01T00:00:00Z",
+            "reason": "\u{202e}".repeat(200)
+        })
+        .to_string();
+        let planned = parse_maintenance(&flag, NOW).planned().cloned().unwrap();
+        assert!(!planned.summary().contains("\\u{"), "{}", planned.summary());
+    }
+
+    #[test]
+    fn http_dates_parse_only_in_imf_fixdate() {
+        assert_eq!(
+            parse_http_date("Sun, 06 Nov 1994 08:49:37 GMT"),
+            parse_utc_timestamp("1994-11-06T08:49:37Z")
+        );
+        assert_eq!(
+            parse_http_date("Thu, 03 Dec 2026 22:01:03 GMT"),
+            parse_utc_timestamp("2026-12-03T22:01:03Z")
+        );
+        for bad in [
+            "",
+            "Sunday, 06-Nov-94 08:49:37 GMT",
+            "Sun Nov  6 08:49:37 1994",
+            "Sun, 06 Nov 1994 08:49:37 UTC",
+            "Sun, 06 Foo 1994 08:49:37 GMT",
+            "Sun, 31 Feb 2026 08:49:37 GMT",
+            "Sun, 06 Nov 1994 25:49:37 GMT",
+        ] {
+            assert_eq!(parse_http_date(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
     fn only_local_relays_are_loopback() {
         for url in [
             "ws://127.0.0.1:7777",
@@ -307,6 +435,10 @@ mod tests {
             "ws://[::1]:7777",
             "ws://127.1.2.3",
             "wss://user@127.0.0.1:443/path",
+            " ws://127.0.0.1:7777 ",
+            "ws://localhost.:7777",
+            "ws://relay.localhost:7777",
+            "ws://[::ffff:127.0.0.1]:7777",
         ] {
             assert!(is_loopback_relay(url), "{url}");
         }
@@ -435,19 +567,45 @@ mod tests {
         use std::time::Duration;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+        use std::sync::{Arc, Mutex};
+
         /// An HTTP server answering every request with `response`; returns its ws:// url.
         async fn serve(response: String) -> String {
+            serve_recording(response).await.0
+        }
+
+        /// [`serve`] that also records each request's head (request line and headers).
+        async fn serve_recording(response: String) -> (String, Arc<Mutex<Vec<String>>>) {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
             tokio::spawn(async move {
                 while let Ok((mut socket, _)) = listener.accept().await {
                     let mut buf = [0u8; 2048];
-                    let _ = socket.read(&mut buf).await;
+                    let read = socket.read(&mut buf).await.unwrap_or(0);
+                    seen.lock()
+                        .unwrap()
+                        .push(String::from_utf8_lossy(&buf[..read]).into_owned());
                     let _ = socket.write_all(response.as_bytes()).await;
                     let _ = socket.shutdown().await;
                 }
             });
-            format!("ws://{addr}")
+            (format!("ws://{addr}"), requests)
+        }
+
+        fn planned_body(until: &str) -> String {
+            serde_json::json!({
+                "maintenance": true, "planned": true, "until": until, "reason": "relay upgrade"
+            })
+            .to_string()
+        }
+
+        fn http_dated(date: &str, body: &str) -> String {
+            format!(
+                "HTTP/1.1 200 OK\r\nDate: {date}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
         }
 
         fn http(status: &str, body: &str) -> String {
@@ -464,12 +622,106 @@ mod tests {
                 "reason": "relay upgrade", "retry_after_secs": 30
             })
             .to_string();
-            let relay = serve(http("200 OK", &body)).await;
+            let (relay, requests) = serve_recording(http("200 OK", &body)).await;
             let status = fetch_maintenance(&relay, Duration::from_secs(5)).await;
             assert_eq!(
                 status.planned().map(|p| p.reason.as_str()),
                 Some("relay upgrade")
             );
+            let requests = requests.lock().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(
+                requests[0].starts_with("GET /maintenance.json HTTP/1.1\r\n"),
+                "{}",
+                requests[0]
+            );
+            assert!(
+                requests[0]
+                    .to_ascii_lowercase()
+                    .contains("\r\naccept: application/json\r\n"),
+                "{}",
+                requests[0]
+            );
+        }
+
+        #[tokio::test]
+        async fn the_hosts_date_header_is_the_clock() {
+            // This machine's clock is far past both windows; the host's own Date decides.
+            let live = serve(http_dated(
+                "Sat, 01 Jan 2000 00:00:00 GMT",
+                &planned_body("2000-01-01T00:10:00Z"),
+            ))
+            .await;
+            assert!(
+                fetch_maintenance(&live, Duration::from_secs(5)).await.planned().is_some(),
+                "a window still open on the host's clock is planned"
+            );
+            // A host clock past `until` drops the flag even when this machine's clock is behind.
+            let over = serve(http_dated(
+                "Mon, 01 Jan 2998 00:00:00 GMT",
+                &planned_body("2997-01-01T00:00:00Z"),
+            ))
+            .await;
+            assert_eq!(
+                fetch_maintenance(&over, Duration::from_secs(5)).await,
+                MaintenanceStatus::NotAnnounced
+            );
+            // No (or an unreadable) Date header falls back to this machine's clock.
+            let undated = serve(http_dated("yesterday", &planned_body("2000-01-01T00:10:00Z"))).await;
+            assert_eq!(
+                fetch_maintenance(&undated, Duration::from_secs(5)).await,
+                MaintenanceStatus::NotAnnounced
+            );
+        }
+
+        #[tokio::test]
+        async fn a_redirect_is_not_followed() {
+            let (target, target_requests) =
+                serve_recording(http("200 OK", &planned_body("2999-01-01T00:00:00Z"))).await;
+            let location = format!("{}/maintenance.json", target.replacen("ws://", "http://", 1));
+            let relay = serve(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ))
+            .await;
+            let status = fetch_maintenance(&relay, Duration::from_secs(5)).await;
+            assert!(
+                matches!(&status, MaintenanceStatus::Unknown(reason) if reason.contains("HTTP 302")),
+                "{status:?}"
+            );
+            assert!(target_requests.lock().unwrap().is_empty(), "the redirect target was asked");
+        }
+
+        #[tokio::test]
+        async fn an_oversized_chunked_body_is_refused() {
+            let chunk = "x".repeat(1024);
+            let mut response = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n".to_owned();
+            for _ in 0..5 {
+                response.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            response.push_str("0\r\n\r\n");
+            let relay = serve(response).await;
+            let status = fetch_maintenance(&relay, Duration::from_secs(5)).await;
+            assert!(
+                matches!(&status, MaintenanceStatus::Unknown(reason) if reason.contains("answered more than")),
+                "{status:?}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_stalled_host_is_unknown_within_the_timeout() {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let mut held = Vec::new();
+                while let Ok((socket, _)) = listener.accept().await {
+                    held.push(socket); // accept, never answer
+                }
+            });
+            let started = std::time::Instant::now();
+            let status =
+                fetch_maintenance(&format!("ws://{addr}"), Duration::from_millis(300)).await;
+            assert!(matches!(status, MaintenanceStatus::Unknown(_)), "{status:?}");
+            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
         }
 
         #[tokio::test]
@@ -482,10 +734,9 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn other_statuses_redirects_and_oversized_bodies_are_unknown() {
+        async fn other_statuses_and_oversized_bodies_are_unknown() {
             for response in [
                 http("502 Bad Gateway", "down"),
-                "HTTP/1.1 302 Found\r\nLocation: https://elsewhere.example/maintenance.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned(),
                 http("200 OK", &"x".repeat(MAINTENANCE_MAX_BYTES + 1)),
             ] {
                 let relay = serve(response).await;
