@@ -480,6 +480,8 @@ pub(crate) async fn dispatch_persistent_event(
     threaded_visibility: Option<crate::state::ThreadedChannelVisibility>,
 ) -> usize {
     let event_id_hex = stored_event.event.id.to_hex();
+    // MAXPLAYER: queue outgoing webhook pings (post-commit, best effort).
+    crate::maxplayer_webhooks::on_event_persisted(tenant, state, stored_event, kind_u32);
     enqueue_event_created_audit(
         tenant,
         state,

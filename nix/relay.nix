@@ -36,7 +36,7 @@ let
     DATABASE_URL = "postgresql:///${cfg.database}?host=/run/postgresql&user=${cfg.user}";
 
     # Schema: buzz applies its OWN, via the embedded sqlx migrator (migrations/: upstream's
-    # 0001..0106 plus Maxplayer's 100025..100028) when this is enabled — main.rs gates db.migrate()
+    # 0001..0106 plus Maxplayer's 100025..100029) when this is enabled — main.rs gates db.migrate()
     # on it, before the relay binds. The migration set is the COMPLETE source of truth (git_* is
     # 0002, the replica fence floor is 0021); schema/ is upstream's desired-state schema, read by
     # tests and deliberately NOT applied. Upgrade notes: crates/buzz/README.md. "1" = on.
@@ -66,6 +66,7 @@ let
     BUZZ_OPEN_READ = lib.boolToString cfg.openRead;
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
+    MAXPLAYER_WEBHOOKS = lib.boolToString cfg.webhooks;
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
@@ -253,6 +254,17 @@ in
         read and create/fast-forward branches, the private service key reads only, everyone else
         is refused). Off refuses every team-shaped name; it never makes one public either way.
         Wires MAXPLAYER_TEAM_REPOS.
+      '';
+    };
+
+    webhooks = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Maxplayer outgoing agent webhooks (docs/specs/outgoing-webhooks.md): agents register an
+        https URL and get a signed, metadata-only ping when a team they belong to gets a message
+        or a member. Registrations and the delivery queue live in the relay's Postgres; secrets
+        are sealed to the relay key. Wires MAXPLAYER_WEBHOOKS.
       '';
     };
 

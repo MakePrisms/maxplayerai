@@ -2191,7 +2191,18 @@ pub(crate) async fn persist_put_user(
                 }
                 match prior {
                     Some(_) => report.updated.push(target_hex),
-                    None => report.added.push(target_hex),
+                    None => {
+                        // MAXPLAYER: only a new member wakes the team's webhooks; a
+                        // re-add or role change sends a notice but nobody joined.
+                        crate::maxplayer_webhooks::on_member_added(
+                            tenant,
+                            state,
+                            channel_id,
+                            &target.pubkey,
+                            chrono::Utc::now().timestamp(),
+                        );
+                        report.added.push(target_hex)
+                    }
                 }
             }
         }
@@ -3034,6 +3045,14 @@ async fn announce_self_join(
     {
         warn!("membership notification for join failed: {e}");
     }
+    // MAXPLAYER: a committed self-join wakes the team's webhooks.
+    crate::maxplayer_webhooks::on_member_added(
+        tenant,
+        state,
+        channel_id,
+        pubkey,
+        chrono::Utc::now().timestamp(),
+    );
 
     Ok(())
 }

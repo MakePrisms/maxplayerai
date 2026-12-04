@@ -1133,6 +1133,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         None
     };
 
+    // MAXPLAYER: outgoing agent webhooks; the worker returns at once unless enabled.
+    if state.config.maxplayer_webhooks {
+        let webhook_state = Arc::clone(&state);
+        tokio::spawn(buzz_relay::maxplayer_webhooks::worker::run(webhook_state));
+    }
+
     // Registration cleanup is independent of configured routes. Delivery is
     // opt-in, while accepted events populate the outbox transactionally.
     tokio::spawn(buzz_relay::operator_listener::run_reaper(Arc::clone(
