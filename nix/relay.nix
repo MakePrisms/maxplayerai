@@ -70,7 +70,8 @@ let
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
-  // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; };
+  // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; }
+  // lib.optionalAttrs (cfg.maintenanceFlag != null) { MAXPLAYER_MAINTENANCE_FLAG = cfg.maintenanceFlag; };
 in
 {
   # One dump unit per backup.extraDatabases entry, run as the database's OWN user (peer auth), so no
@@ -254,6 +255,19 @@ in
         read and create/fast-forward branches, the private service key reads only, everyone else
         is refused). Off refuses every team-shaped name; it never makes one public either way.
         Wires MAXPLAYER_TEAM_REPOS.
+      '';
+    };
+
+    maintenanceFlag = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/var/lib/maxplayer-maintenance/active.json";
+      description = ''
+        The planned-maintenance flag file (nix/maintenance.nix). When set, a graceful shutdown first
+        sends every connected client a NIP-01 NOTICE ("restarting: planned maintenance until …" while a
+        window is announced, else "restarting: the relay is restarting; …"), then closes with 1012 as
+        before. The relay only reads it; the file must stay world-readable. Wires
+        MAXPLAYER_MAINTENANCE_FLAG. null sends no notice.
       '';
     };
 

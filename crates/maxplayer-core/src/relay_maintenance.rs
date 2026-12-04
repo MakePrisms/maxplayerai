@@ -153,6 +153,13 @@ pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
 /// The reason as shown: control characters become spaces, runs of whitespace collapse, and the
 /// text is cut to [`REASON_MAX_CHARS`] characters (with "…" when cut).
 pub fn clean_reason(raw: &str) -> String {
+    clean_text(raw, REASON_MAX_CHARS)
+}
+
+/// [`clean_reason`]'s rules with a caller-chosen cap (at least 1): untrusted relay text made safe
+/// to print on one line.
+pub fn clean_text(raw: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
     let flattened: String = raw
         .chars()
         .filter(|&c| !invisible_format(c))
@@ -165,10 +172,10 @@ pub fn clean_reason(raw: &str) -> String {
         })
         .collect();
     let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= REASON_MAX_CHARS {
+    if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
-    let mut cut: String = collapsed.chars().take(REASON_MAX_CHARS - 1).collect();
+    let mut cut: String = collapsed.chars().take(max_chars - 1).collect();
     cut.push('…');
     cut
 }
