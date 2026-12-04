@@ -155,6 +155,20 @@ fn damage_table(path: &Path, table: &str) {
     file.sync_all().unwrap();
 }
 
+/// The `state` of issue `id` in the journal of the database at `path` (cdk's KV store).
+fn issue_state(path: &Path, id: &str) -> Option<String> {
+    let value: Vec<u8> = read_only(path)
+        .query_row(
+            "SELECT value FROM kv_store WHERE primary_namespace = 'maxplayer_mint' \
+             AND secondary_namespace = 'issues' AND key = ?1",
+            [id],
+            |row| row.get(0),
+        )
+        .ok()?;
+    let entry: serde_json::Value = serde_json::from_slice(&value).ok()?;
+    entry["state"].as_str().map(str::to_owned)
+}
+
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
@@ -604,8 +618,16 @@ async fn failed_token_copy_is_retried_while_idle() {
     fs::write(&blocker, b"a file where issued/ should be").unwrap();
     let token = issue::issue(&f.mint, f.home.dir(), &f.url(), 16).await.unwrap();
     wait_for("a failed copy", || task.status().failures >= 1).await;
-    // Several debounce intervals: every commit of the issue is snapshotted by now.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // Every commit of the issue is snapshotted once the newest snapshot holds it as `written`.
+    // (A fixed 500 ms used to stand in for that; on a slow runner the last commit's snapshot came
+    // later, and the token-copy retry below then counted it: "no database change was needed",
+    // left 3, right 2, main CI 2 Dec.)
+    wait_for("the issue's last commit in a snapshot", || {
+        task.status()
+            .last
+            .is_some_and(|last| issue_state(&last, &token.id).as_deref() == Some("written"))
+    })
+    .await;
     let status = task.status();
     assert!(status.last_error.is_some(), "a failed token copy was cleared");
     let snapshots = status.snapshots;
