@@ -462,7 +462,11 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "sent {id}")?;
         }
         ("inbox", []) => {
-            if let Err(e) = home.sync().await {
+            let synced = home.sync().await;
+            for t in &synced.removed {
+                writeln!(err, "{}", maxplayer_team::removed_note(t))?;
+            }
+            if let Err(e) = synced.result {
                 writeln!(
                     err,
                     "warning: could not check the relay: {}",
