@@ -2478,6 +2478,26 @@ mod relay_maintenance_note_tests {
     }
 
     #[tokio::test]
+    async fn a_reconnect_clears_the_quiet_time_and_drops_a_stale_question() {
+        let silent = host(None).await;
+        let mut note = RelayMaintenanceNote::default();
+        note.ask(&silent, Instant::now());
+        let stale = note.task.as_ref().expect("asked").abort_handle();
+        note.reset();
+        assert!(note.next_ask.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !stale.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stale question was aborted");
+        // The next disconnect asks at once, inside what would have been the quiet time.
+        note.ask(&silent, Instant::now());
+        assert!(note.task.is_some());
+    }
+
+    #[tokio::test]
     async fn dropping_the_note_aborts_a_question_in_flight() {
         let silent = host(None).await;
         let mut note = RelayMaintenanceNote::default();
@@ -2486,6 +2506,10 @@ mod relay_maintenance_note_tests {
         // One in flight: another disconnect does not start a second question.
         *note.next_ask.lock().unwrap() = None;
         note.ask(&silent, Instant::now());
+        assert!(
+            note.next_ask.lock().unwrap().is_none(),
+            "the in-flight guard returns before a second question is started"
+        );
         assert!(!handle.is_finished());
         drop(note);
         tokio::time::timeout(Duration::from_secs(2), async {
@@ -2503,6 +2527,7 @@ mod relay_maintenance_note_tests {
             until: "2026-12-03T18:00:00Z".to_owned(),
             reason: "relay upgrade".to_owned(),
             retry_after_secs: Some(30),
+            ends_in_secs: 600,
         });
         assert!(line.starts_with("seller node relay DOWN (planned): "), "{line}");
         assert!(line.contains("PLANNED MAINTENANCE until 2026-12-03T18:00:00Z"), "{line}");
@@ -5838,6 +5863,21 @@ impl RelayMaintenanceNote {
     }
 }
 
+impl RelayMaintenanceNote {
+    /// The relay is back: drop a question still in flight (its answer would describe an outage
+    /// that is over) and let the next disconnect ask at once, so a second window soon after the
+    /// first is still named.
+    fn reset(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        *self
+            .next_ask
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
 impl Drop for RelayMaintenanceNote {
     fn drop(&mut self) {
         if let Some(task) = self.task.take() {
@@ -8433,6 +8473,7 @@ impl SellerNodeRunner {
                             sign_in_known = true;
                             self.private_authenticated.store(true, std::sync::atomic::Ordering::Relaxed);
                             last_authenticated_at = tokio::time::Instant::now();
+                            maintenance_note.reset();
                             // A newly authenticated session earns a fresh retry budget: the budget
                             // exists to bound retries WITHIN a session, not to spend one forever.
                             restricted_retry_used.clear();

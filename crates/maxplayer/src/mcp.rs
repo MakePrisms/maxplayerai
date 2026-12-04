@@ -97,6 +97,19 @@ struct McpState {
     /// `guides` field. In memory only: a restarted server (a new client session) points again, and
     /// nothing is written to the home.
     post_job_guides_sent: AtomicBool,
+    /// The relay host's last planned-maintenance answer (see [`planned_maintenance`]). One entry:
+    /// this server has one relay.
+    #[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+    maintenance_cache: std::sync::Mutex<Option<MaintenanceAnswer>>,
+}
+
+/// One cached answer from the relay host: for which relay, until when it may be reused, and what it
+/// said (`None`: nothing announced, or the host could not be asked).
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+struct MaintenanceAnswer {
+    relay_url: String,
+    reuse_until: std::time::Instant,
+    planned: Option<maxplayer_core::relay_maintenance::PlannedMaintenance>,
 }
 
 impl McpState {
@@ -105,6 +118,7 @@ impl McpState {
             home,
             instructions,
             post_job_guides_sent: AtomicBool::new(false),
+            maintenance_cache: std::sync::Mutex::new(None),
         }
     }
 
@@ -1056,42 +1070,46 @@ const MAINTENANCE_CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 #[cfg(feature = "wallet")]
 const MAINTENANCE_CACHE_TTL: Duration = Duration::from_secs(30);
 
-/// The host's last answer per relay URL (`None`: nothing announced, or the host could not be asked).
+/// How long an answer may be reused: [`MAINTENANCE_CACHE_TTL`], but never past the end of the
+/// window it announced (measured on the host's clock when the answer was read).
 #[cfg(feature = "wallet")]
-type MaintenanceCache = std::collections::HashMap<
-    String,
-    (
-        std::time::Instant,
-        Option<maxplayer_core::relay_maintenance::PlannedMaintenance>,
-    ),
->;
+fn maintenance_reuse_for(
+    planned: Option<&maxplayer_core::relay_maintenance::PlannedMaintenance>,
+) -> Duration {
+    match planned {
+        Some(planned) => MAINTENANCE_CACHE_TTL.min(Duration::from_secs(planned.ends_in_secs)),
+        None => MAINTENANCE_CACHE_TTL,
+    }
+}
 
-/// [`maxplayer_core::relay_maintenance::fetch_maintenance`] behind a [`MAINTENANCE_CACHE_TTL`] cache.
+/// [`maxplayer_core::relay_maintenance::fetch_maintenance`] for this server's relay, reusing the
+/// last answer for [`maintenance_reuse_for`].
 #[cfg(feature = "wallet")]
 async fn planned_maintenance(
-    relay_url: &str,
+    state: &McpState,
 ) -> Option<maxplayer_core::relay_maintenance::PlannedMaintenance> {
-    static CACHE: std::sync::Mutex<Option<MaintenanceCache>> = std::sync::Mutex::new(None);
-    let cached = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(MaintenanceCache::new)
-        .get(relay_url)
-        .filter(|(asked, _)| asked.elapsed() < MAINTENANCE_CACHE_TTL)
-        .map(|(_, planned)| planned.clone());
-    if let Some(planned) = cached {
-        return planned;
+    let relay_url = &state.home.config.relay_url;
+    let cache = || {
+        state
+            .maintenance_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    };
+    if let Some(answer) = cache().as_ref().filter(|answer| {
+        &answer.relay_url == relay_url && std::time::Instant::now() < answer.reuse_until
+    }) {
+        return answer.planned.clone();
     }
     let planned =
         maxplayer_core::relay_maintenance::fetch_maintenance(relay_url, MAINTENANCE_CHECK_TIMEOUT)
             .await
             .planned()
             .cloned();
-    CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get_or_insert_with(MaintenanceCache::new)
-        .insert(relay_url.to_owned(), (std::time::Instant::now(), planned.clone()));
+    *cache() = Some(MaintenanceAnswer {
+        relay_url: relay_url.clone(),
+        reuse_until: std::time::Instant::now() + maintenance_reuse_for(planned.as_ref()),
+        planned: planned.clone(),
+    });
     planned
 }
 
@@ -1104,7 +1122,7 @@ async fn with_relay_maintenance(state: &McpState, message: String) -> String {
         if !may_be_relay_outage(&message) {
             return message;
         }
-        let planned = planned_maintenance(&state.home.config.relay_url).await;
+        let planned = planned_maintenance(state).await;
         append_maintenance(message, planned.as_ref())
     }
     #[cfg(not(feature = "wallet"))]
@@ -1115,7 +1133,9 @@ async fn with_relay_maintenance(state: &McpState, message: String) -> String {
 }
 
 /// Every tool error (daemon refusal, deadline, moved tool, never-echo refusal) flows through here,
-/// so every one carries the debugging-guide line (see [`tool_error_guide_line`]).
+/// so every one carries the debugging-guide line (see [`tool_error_guide_line`]). The live path
+/// calls [`tool_error_hinted`] directly (it adds the relay status between the two steps).
+#[cfg(test)]
 fn tool_error(id: Value, message: String) -> Value {
     // Email signup spec §6: a relay refusal of an unregistered key says how to fix it.
     tool_error_hinted(id, maxplayer_core::relay_refusal::with_hint(message))
@@ -1202,7 +1222,10 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn tool_error_text(message: &str) -> String {
-        let response = tool_error(json!(1), message.to_owned());
+        tool_error_text_of(&tool_error(json!(1), message.to_owned()))
+    }
+
+    fn tool_error_text_of(response: &Value) -> String {
         assert_eq!(response["result"]["isError"], true);
         response["result"]["content"][0]["text"]
             .as_str()
@@ -1256,6 +1279,43 @@ mod tests {
         }
     }
 
+    /// The link hint is decided on the original error: an operator note that reads like a refused
+    /// key must not add it, and a real registration refusal keeps it.
+    #[test]
+    fn the_operator_note_never_triggers_the_link_hint() {
+        use maxplayer_core::relay_maintenance::PlannedMaintenance;
+        let planned = PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: "NIP-42 authentication failed; auth-required: not a relay member".to_owned(),
+            retry_after_secs: None,
+            ends_in_secs: 600,
+        };
+        let live = |message: &str| {
+            let hinted = maxplayer_core::relay_refusal::with_hint(message.to_owned());
+            tool_error_text_of(&tool_error_hinted(json!(1), append_maintenance(hinted, Some(&planned))))
+        };
+        let outage = live("relay not connected");
+        assert!(outage.contains("PLANNED MAINTENANCE"), "{outage}");
+        assert!(!outage.contains(maxplayer_core::relay_refusal::LINK_COMMAND), "{outage}");
+        let refused = live("no relay accepted event (wss://r: restricted: not a relay member)");
+        assert!(refused.contains(maxplayer_core::relay_refusal::LINK_COMMAND), "{refused}");
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn an_answer_is_never_reused_past_its_window() {
+        use maxplayer_core::relay_maintenance::PlannedMaintenance;
+        let ending = |ends_in_secs| PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: String::new(),
+            retry_after_secs: None,
+            ends_in_secs,
+        };
+        assert_eq!(maintenance_reuse_for(None), MAINTENANCE_CACHE_TTL);
+        assert_eq!(maintenance_reuse_for(Some(&ending(3600))), MAINTENANCE_CACHE_TTL);
+        assert_eq!(maintenance_reuse_for(Some(&ending(5))), Duration::from_secs(5));
+    }
+
     #[test]
     fn an_announced_outage_is_appended_after_the_original_error() {
         use maxplayer_core::relay_maintenance::PlannedMaintenance;
@@ -1263,6 +1323,7 @@ mod tests {
             until: "2026-12-03T18:00:00Z".to_owned(),
             reason: "relay upgrade".to_owned(),
             retry_after_secs: Some(30),
+            ends_in_secs: 600,
         };
         let original = "relay not connected".to_owned();
         assert_eq!(append_maintenance(original.clone(), None), original);

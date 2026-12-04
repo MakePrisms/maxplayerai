@@ -33,6 +33,9 @@ pub struct PlannedMaintenance {
     pub reason: String,
     /// The host's retry hint in seconds, when it gave one.
     pub retry_after_secs: Option<u64>,
+    /// Seconds left in the window when the flag was read, on the host's clock when it sent a
+    /// `Date` header. A caller that keeps this answer must not keep it longer.
+    pub ends_in_secs: u64,
 }
 
 impl PlannedMaintenance {
@@ -143,6 +146,7 @@ pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
         until: until.to_owned(),
         reason,
         retry_after_secs,
+        ends_in_secs: u64::try_from(until_unix - now_unix).unwrap_or_default(),
     })
 }
 
@@ -187,7 +191,13 @@ fn invisible_format(c: char) -> bool {
 pub fn parse_http_date(text: &str) -> Option<i64> {
     let text = text.trim();
     let bytes = text.as_bytes();
-    if bytes.len() != 29
+    // ASCII first: every slice below is then on a char boundary.
+    if !text.is_ascii()
+        || bytes.len() != 29
+        || !matches!(
+            &bytes[0..3],
+            b"Mon" | b"Tue" | b"Wed" | b"Thu" | b"Fri" | b"Sat" | b"Sun"
+        )
         || bytes[3] != b','
         || bytes[4] != b' '
         || bytes[7] != b' '
@@ -298,8 +308,11 @@ fn http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> = std::sync::OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            // No idle pool: one GET now and then needs no kept-alive socket, and doctor drops the
+            // runtime that opened it after each check.
             reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
+                .pool_max_idle_per_host(0)
                 .build()
                 .map_err(|error| format!("http client: {error}"))
         })
@@ -421,6 +434,11 @@ mod tests {
             "Sun, 06 Foo 1994 08:49:37 GMT",
             "Sun, 31 Feb 2026 08:49:37 GMT",
             "Sun, 06 Nov 1994 25:49:37 GMT",
+            // Non-ASCII straddling a slice boundary must be refused, not panic.
+            "Sun, 06 Nov 1994 08:49:a\u{e9}GMT",
+            "Sun, 06 Nov 1994 08:4\u{e9}:37 GM",
+            "Foo, 06 Nov 1994 08:49:37 GMT",
+            "999, 06 Nov 1994 08:49:37 GMT",
         ] {
             assert_eq!(parse_http_date(bad), None, "{bad:?}");
         }
@@ -497,6 +515,7 @@ mod tests {
         assert_eq!(planned.until, "2026-11-30T01:13:20Z");
         assert_eq!(planned.reason, "relay upgrade");
         assert_eq!(planned.retry_after_secs, Some(30));
+        assert_eq!(planned.ends_in_secs, 20 * 60, "01:13:20 is 20 minutes after NOW");
         let summary = planned.summary();
         assert!(
             summary.contains("PLANNED MAINTENANCE until 2026-11-30T01:13:20Z"),

@@ -3604,6 +3604,7 @@ mod tests {
             until: "2026-12-03T18:00:00Z".to_owned(),
             reason: "relay upgrade".to_owned(),
             retry_after_secs: Some(30),
+            ends_in_secs: 600,
         };
         let url = "wss://relay.example";
 
