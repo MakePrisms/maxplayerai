@@ -167,3 +167,24 @@ FROM team_days d
 LEFT JOIN sent s ON s.community_id = d.community_id AND s.id = d.id AND s.day_n = d.day_n
 GROUP BY d.cohort_day, d.day_n
 ORDER BY d.cohort_day, d.day_n;
+-- One row per team and UTC day on which the team sent at least one message (days without messages are
+-- left out). Covers live and deleted teams (`live` tells them apart), so per-team daily charts and
+-- "top teams" rankings can be built from it. `messages` counts kind-9 team messages without deleted
+-- messages, as team_messages does; `senders` is the distinct senders in that team that day.
+CREATE VIEW reports.team_daily_messages AS
+SELECT
+    c.id AS team_id,
+    c.name,
+    c.deleted_at IS NULL AS live,
+    (e.created_at AT TIME ZONE 'UTC')::date AS day,
+    count(*) AS messages,
+    count(DISTINCT e.pubkey) AS senders
+FROM public.channels c
+JOIN public.events e
+    ON e.community_id = c.community_id
+   AND e.channel_id = c.id
+   AND e.kind = 9
+   AND e.deleted_at IS NULL
+WHERE c.description LIKE 'maxplayer-team/1 %'
+GROUP BY c.community_id, c.id, c.name, c.deleted_at, (e.created_at AT TIME ZONE 'UTC')::date
+ORDER BY day, messages DESC, c.name;
