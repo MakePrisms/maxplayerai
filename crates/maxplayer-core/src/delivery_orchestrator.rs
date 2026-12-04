@@ -1780,8 +1780,9 @@ pub fn read_agent_done_marker(
     Ok(Some(marker))
 }
 
-/// Wait for the fresh push token (container side, fresh-after-agent mode): poll for
-/// [`PUSH_TOKEN_FILE`] up to `wait`, then read it (through [`read_exchange_file`], like every other
+/// Wait for a fresh push token (container side, fresh-after-agent mode): poll for the exchange file
+/// `name` (the readiness [`PUSH_TOKEN_FILE`], or a leg's [`push_token_reply_name`]) up to `wait`,
+/// then read it (through [`read_exchange_file`], like every other
 /// exchange file) and DELETE it, so the token does not stay on the shared volume. Called only after
 /// the agent and every other process are dead. The returned header goes straight into the push and
 /// is never logged.
@@ -3216,9 +3217,7 @@ mod tests {
         let dangling = push_token_reply_name(7);
         std::os::unix::fs::symlink(root.join("missing"), root.join(&dangling)).unwrap();
         let fifo = push_token_request_name(8);
-        let c = std::ffi::CString::new(root.join(&fifo).as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: `mkfifo` reads a NUL-terminated path and a mode, and touches no memory of ours.
-        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        plant_fifo(&root.join(&fifo));
         fs::write(root.join("keep.txt"), "x").unwrap();
         remove_planted_exchange_files(&root);
         for name in files.iter().chain([&dir, &link, &dangling, &fifo]) {
