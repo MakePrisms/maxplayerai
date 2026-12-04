@@ -40,7 +40,9 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
 The relay POSTs JSON with X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">;
 the ping carries metadata only, never message text: run `maxplayer team inbox` to read.
 A secret is 32-256 printable characters without spaces, never given on the command line.
---secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable.
+--secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable
+(MAXPLAYER_WEBHOOK_SECRET, or any name outside MAXPLAYER_*). Secret paths inside the home may
+only be <home>/webhook.secret, and an existing file is replaced only if it holds a secret.
 Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL). The key must be
 linked (`maxplayer account link`) and a member of the relay. `maxplayer mcp` offers webhook_set,
 webhook_show, webhook_test, webhook_rotate_secret and webhook_delete on the same home.
@@ -55,9 +57,12 @@ pub(crate) enum SecretSource {
 }
 
 impl SecretSource {
-    fn read(&self) -> Result<Secret, String> {
+    fn read(&self, ctx: &Ctx) -> Result<Secret, String> {
         match self {
-            Self::File(path) => webhook::read_secret_file(path),
+            Self::File(path) => {
+                ctx.check_outside_home(path, ctx.surface.secret_in())?;
+                webhook::read_secret_file(path)
+            }
             Self::Env(name) => webhook::secret_from_env(name),
         }
         .map_err(|e| e.to_string())
@@ -89,6 +94,36 @@ pub(crate) enum Op {
     Delete,
 }
 
+/// Who runs an operation, so a message names that caller's flags.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Surface {
+    Cli,
+    Mcp,
+}
+
+impl Surface {
+    fn secret_in(self) -> &'static str {
+        match self {
+            Self::Cli => "--secret-file",
+            Self::Mcp => "secret_in_file",
+        }
+    }
+    fn secret_out(self) -> &'static str {
+        match self {
+            Self::Cli => "--secret-out",
+            Self::Mcp => "secret_file",
+        }
+    }
+    fn rotate_hint(self) -> &'static str {
+        match self {
+            Self::Cli => {
+                "run `maxplayer webhook rotate-secret --secret-out <path>` to get another one"
+            }
+            Self::Mcp => "call webhook_rotate_secret (with secret_file) to get another one",
+        }
+    }
+}
+
 /// The home key and relay one operation runs with.
 pub(crate) struct Ctx {
     pub root: PathBuf,
@@ -96,6 +131,7 @@ pub(crate) struct Ctx {
     pub keys: Keys,
     /// Per-request bound; `None` uses the client default.
     pub timeout: Option<Duration>,
+    pub surface: Surface,
 }
 
 impl Ctx {
@@ -115,6 +151,7 @@ impl Ctx {
             relay,
             keys,
             timeout: None,
+            surface: Surface::Cli,
         })
     }
 
@@ -128,6 +165,7 @@ impl Ctx {
             relay: home.config.relay_url.clone(),
             keys,
             timeout: None,
+            surface: Surface::Mcp,
         })
     }
 
@@ -145,38 +183,70 @@ impl Ctx {
             .clone()
             .unwrap_or_else(|| self.root.join(webhook::DEFAULT_SECRET_FILE))
     }
+
+    /// A secret path may not read or replace the home's own files (its key, config, wallet): the
+    /// home key would pass as a secret and be sent to the relay, or be overwritten by one. Inside
+    /// the home only `<home>/webhook.secret` is allowed. Symlinks are resolved first.
+    fn check_outside_home(&self, path: &Path, label: &str) -> Result<(), String> {
+        let home = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
+        let resolved = resolve(path);
+        if resolved.starts_with(&home) && resolved != home.join(webhook::DEFAULT_SECRET_FILE) {
+            return Err(format!(
+                "{label} {} is inside the maxplayer home {}, which holds its key and wallet; \
+                 only {} may be used there",
+                path.display(),
+                self.root.display(),
+                self.root.join(webhook::DEFAULT_SECRET_FILE).display()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse a secret output path that could not be written, before the relay is asked: a
+    /// generated secret is shown once, so it must have somewhere to go.
+    fn check_secret_out(&self, path: &Path) -> Result<(), String> {
+        let label = self.surface.secret_out();
+        self.check_outside_home(path, label)?;
+        webhook::check_secret_target(path)
+            .map_err(|why| format!("{label} {}: {why}", path.display()))
+    }
+
+    /// Save a secret the relay generated, or say how to recover when it cannot be saved (it is
+    /// never printed, so the only way back is a rotation).
+    fn save_generated(&self, path: &Path, secret: &Secret, what: &str) -> Result<(), String> {
+        webhook::write_secret_file(path, secret).map_err(|e| {
+            format!(
+                "{what}, but its new secret could not be saved to {}: {e}. The secret is not \
+                 shown; {}",
+                path.display(),
+                self.surface.rotate_hint()
+            )
+        })
+    }
 }
 
-/// Refuse a secret output path that could not be written, before the relay is asked: a generated
-/// secret is shown once, so it must have somewhere to go.
-fn check_secret_out(path: &Path) -> Result<(), String> {
-    if path.is_dir() {
-        return Err(format!("--secret-out {} is a directory", path.display()));
+/// `path` with symlinks resolved: the file itself when it exists, else its directory plus name.
+fn resolve(path: &Path) -> PathBuf {
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    if !parent.is_dir() {
-        return Err(format!(
-            "--secret-out {}: the directory {} does not exist",
-            path.display(),
-            parent.display()
-        ));
+    match (std::fs::canonicalize(parent), path.file_name()) {
+        (Ok(parent), Some(name)) => parent.join(name),
+        _ => path.to_path_buf(),
     }
-    Ok(())
 }
 
-/// Save a secret the relay generated, or say how to recover when it cannot be saved (it is never
-/// printed, so the only way back is a rotation).
-fn save_generated(path: &Path, secret: &Secret, what: &str) -> Result<(), String> {
-    webhook::write_secret_file(path, secret).map_err(|e| {
-        format!(
-            "{what}, but its new secret could not be saved to {}: {e}. The secret is not shown; run \
-             `maxplayer webhook rotate-secret --secret-out <path>` to get another one",
-            path.display()
-        )
-    })
+/// The relay's JSON with the keys this client adds removed, so a relay cannot make one appear.
+fn local_fields_removed(mut body: Value) -> Value {
+    if let Some(map) = body.as_object_mut() {
+        map.remove("secret_file");
+        map.remove("secret_source");
+    }
+    body
 }
 
 /// Run one operation: the relay's JSON (never a secret), plus `secret_file` when a generated secret
@@ -190,17 +260,17 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
             secret,
             secret_out,
         } => {
-            let supplied = secret.as_ref().map(SecretSource::read).transpose()?;
+            let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
             let out = ctx.secret_out(secret_out);
             if supplied.is_none() {
-                check_secret_out(&out)?;
+                ctx.check_secret_out(&out)?;
             }
             let reply = client
                 .set(url, events.as_deref(), supplied.as_ref())
                 .map_err(|e| e.to_string())?;
-            let mut body = reply.body;
+            let mut body = local_fields_removed(reply.body);
             if let Some(generated) = reply.secret {
-                save_generated(&out, &generated, "the webhook was registered")?;
+                ctx.save_generated(&out, &generated, "the webhook was registered")?;
                 body["secret_file"] = json!(out.display().to_string());
             }
             if let Some(source) = secret {
@@ -215,17 +285,17 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
             secret_out,
             grace_secs,
         } => {
-            let supplied = secret.as_ref().map(SecretSource::read).transpose()?;
+            let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
             let out = ctx.secret_out(secret_out);
             if supplied.is_none() {
-                check_secret_out(&out)?;
+                ctx.check_secret_out(&out)?;
             }
             let reply = client
                 .rotate(supplied.as_ref(), *grace_secs)
                 .map_err(|e| e.to_string())?;
-            let mut body = reply.body;
+            let mut body = local_fields_removed(reply.body);
             if let Some(generated) = reply.secret {
-                save_generated(&out, &generated, "the secret was rotated")?;
+                ctx.save_generated(&out, &generated, "the secret was rotated")?;
                 body["secret_file"] = json!(out.display().to_string());
             }
             if let Some(source) = secret {
@@ -246,7 +316,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let parsed = match parse(args) {
         Ok(parsed) => parsed,
         Err(message) => {
-            let _ = writeln!(err, "maxplayer webhook: {message}");
+            let _ = writeln!(err, "maxplayer webhook: {}", display_text(&message));
             let _ = err.write_all(USAGE.as_bytes());
             return USAGE_ERROR;
         }
@@ -316,19 +386,20 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             }
             seen.push(flag.to_owned());
         }
+        // An empty value (`--secret-out=` or `--home ""`) is a usage error, not a later failure.
         let mut value = || -> Result<String, String> {
             match inline.clone() {
-                Some(v) => Ok(v),
-                None => it
-                    .next()
-                    .map(str::to_owned)
-                    .ok_or_else(|| format!("{flag} needs a value")),
+                Some(v) => Some(v),
+                None => it.next().map(str::to_owned),
             }
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| format!("{flag} needs a value"))
         };
         match flag {
             "--home" => home = Some(PathBuf::from(value()?)),
             "--relay" => relay = Some(value()?),
             "--json" if inline.is_none() => json = true,
+            "--json" => return Err("--json takes no value".to_owned()),
             "--url" => url = Some(value()?),
             "--events" => {
                 let raw = value()?;
@@ -342,6 +413,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 let name = value()?;
                 if name.is_empty() || name.contains('=') {
                     return Err("--secret-env takes the NAME of an environment variable".to_owned());
+                }
+                // Every other MAXPLAYER_* variable is read as home config, and an unknown one
+                // makes the command refuse before it starts.
+                if name.starts_with("MAXPLAYER_") && name != webhook::SECRET_ENV {
+                    return Err(format!(
+                        "--secret-env: MAXPLAYER_* names are home config; use {} or a name \
+                         outside MAXPLAYER_*",
+                        webhook::SECRET_ENV
+                    ));
                 }
                 secret = Some(SecretSource::Env(name));
             }
@@ -463,7 +543,7 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             let mut lines = vec![format!("url: {}", text("url")), events_line(body)];
             lines.push(match when(&body["disabled_at"]) {
                 Some(at) if body["enabled"] != true => format!(
-                    "enabled: no, disabled at {at} after repeated failures; `maxplayer webhook set` re-enables it"
+                    "enabled: no, disabled at {at} after repeated failures; `maxplayer webhook set --url <https url>` re-enables it"
                 ),
                 _ if body["enabled"] != true => "enabled: no".to_owned(),
                 _ => "enabled: yes".to_owned(),
@@ -518,8 +598,59 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
     }
 }
 
+/// The loopback relay the CLI and MCP webhook tests share.
+#[cfg(test)]
+pub(crate) mod test_relay {
+    use serde_json::Value;
+    use std::io::Write as _;
+
+    /// A loopback "relay" answering each request in turn with the next canned JSON; returns its
+    /// ws:// URL and the request bodies it received.
+    pub(crate) fn fake_relay(
+        answers: Vec<(&'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
+        use std::io::{BufRead as _, BufReader, Read as _};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, answer) in answers {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end().to_ascii_lowercase();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some(v) = header.strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                seen.push((path, serde_json::from_slice(&body).unwrap()));
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+            seen
+        });
+        (relay, thread)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::test_relay::fake_relay;
     use super::*;
 
     fn args(raw: &str) -> Vec<String> {
@@ -594,6 +725,14 @@ mod tests {
                 "NAME of an environment variable",
             ),
             ("--json", "missing command"),
+            ("show --json=true", "--json takes no value"),
+            ("rotate-secret --secret-out=", "--secret-out needs a value"),
+            ("--home= show", "--home needs a value"),
+            ("set --url=", "--url needs a value"),
+            (
+                "set --url https://a --secret-env MAXPLAYER_RELAY_URL",
+                "MAXPLAYER_* names are home config",
+            ),
         ] {
             let error = parse(&args(raw)).unwrap_err();
             assert!(error.contains(expected), "{raw}: {error}");
@@ -670,65 +809,116 @@ mod tests {
         );
     }
 
+    fn ctx_at(root: &Path, surface: Surface) -> Ctx {
+        Ctx {
+            root: root.to_path_buf(),
+            relay: String::new(),
+            keys: Keys::generate(),
+            timeout: None,
+            surface,
+        }
+    }
+
     /// A generated secret needs somewhere to go: a missing directory is refused before the relay
-    /// is asked.
+    /// is asked, in the caller's own terms.
     #[test]
     fn the_secret_output_is_checked_first() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(check_secret_out(&dir.path().join("webhook.secret")).is_ok());
+        let ctx = ctx_at(&dir.path().join("home"), Surface::Cli);
         assert!(
-            check_secret_out(dir.path())
-                .unwrap_err()
-                .contains("is a directory")
+            ctx.check_secret_out(&dir.path().join("webhook.secret"))
+                .is_ok()
+        );
+        let error = ctx.check_secret_out(dir.path()).unwrap_err();
+        assert!(
+            error.starts_with("--secret-out ") && error.contains("is a directory"),
+            "{error}"
         );
         assert!(
-            check_secret_out(&dir.path().join("no/such"))
+            ctx.check_secret_out(&dir.path().join("no/such"))
                 .unwrap_err()
                 .contains("does not exist")
         );
+        let mcp = ctx_at(&dir.path().join("home"), Surface::Mcp);
+        let error = mcp
+            .check_secret_out(&dir.path().join("no/such"))
+            .unwrap_err();
+        assert!(error.starts_with("secret_file "), "{error}");
     }
 
-    /// A loopback "relay" answering each request in turn with the next canned JSON; returns its
-    /// ws:// URL and the request bodies it received.
-    fn fake_relay(
-        answers: Vec<(&'static str, String)>,
-    ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
-        use std::io::{BufRead as _, BufReader, Read as _};
-        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let relay = format!("ws://{}", server.local_addr().unwrap());
-        let thread = std::thread::spawn(move || {
-            let mut seen = Vec::new();
-            for (status, answer) in answers {
-                let (mut socket, _) = server.accept().unwrap();
-                let mut reader = BufReader::new(socket.try_clone().unwrap());
-                let mut line = String::new();
-                reader.read_line(&mut line).unwrap();
-                let path = line.split_whitespace().nth(1).unwrap().to_owned();
-                let mut length = 0usize;
-                loop {
-                    let mut header = String::new();
-                    reader.read_line(&mut header).unwrap();
-                    let header = header.trim_end().to_ascii_lowercase();
-                    if header.is_empty() {
-                        break;
-                    }
-                    if let Some(v) = header.strip_prefix("content-length:") {
-                        length = v.trim().parse().unwrap();
-                    }
-                }
-                let mut body = vec![0; length];
-                reader.read_exact(&mut body).unwrap();
-                seen.push((path, serde_json::from_slice(&body).unwrap()));
-                write!(
-                    socket,
-                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
-                    answer.len()
-                )
-                .unwrap();
-            }
-            seen
-        });
-        (relay, thread)
+    /// Inside the home only `<home>/webhook.secret` may be read or written: the key would pass as
+    /// a secret, and replacing it would destroy the identity and wallet. Symlinks do not get round it.
+    #[test]
+    fn secret_paths_stay_away_from_the_home_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        std::fs::create_dir_all(root.join("wallet")).unwrap();
+        let key = "ab".repeat(32);
+        std::fs::write(root.join("key"), format!("{key}\n")).unwrap();
+        let ctx = ctx_at(&root, Surface::Cli);
+        for path in [
+            root.join("key"),
+            root.join("config.toml"),
+            root.join("wallet/x"),
+        ] {
+            let error = ctx.check_secret_out(&path).unwrap_err();
+            assert!(error.contains("inside the maxplayer home"), "{error}");
+        }
+        assert!(ctx.check_secret_out(&root.join("webhook.secret")).is_ok());
+        let link = dir.path().join("innocent.secret");
+        std::os::unix::fs::symlink(root.join("key"), &link).unwrap();
+        let error = SecretSource::File(link).read(&ctx).unwrap_err();
+        assert!(
+            error.contains("inside the maxplayer home") && !error.contains(&key),
+            "{error}"
+        );
+        let error = SecretSource::File(root.join("key")).read(&ctx).unwrap_err();
+        assert!(error.contains("--secret-file"), "{error}");
+    }
+
+    /// A secret that cannot be saved is not shown; the message says how to get another one, in the
+    /// caller's terms.
+    #[test]
+    fn a_secret_that_cannot_be_saved_is_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let secret = Secret::new(format!("mpwh_{}", "ef".repeat(32))).unwrap();
+        let nowhere = dir.path().join("gone/webhook.secret");
+        let cli = ctx_at(dir.path(), Surface::Cli)
+            .save_generated(&nowhere, &secret, "the secret was rotated")
+            .unwrap_err();
+        assert!(
+            cli.contains("the secret was rotated") && cli.contains("rotate-secret --secret-out"),
+            "{cli}"
+        );
+        let mcp = ctx_at(dir.path(), Surface::Mcp)
+            .save_generated(&nowhere, &secret, "the secret was rotated")
+            .unwrap_err();
+        assert!(
+            mcp.contains("webhook_rotate_secret") && !mcp.contains("--"),
+            "{mcp}"
+        );
+        for message in [cli, mcp] {
+            assert!(!message.contains(secret.expose()), "{message}");
+        }
+    }
+
+    /// `secret_file` and `secret_source` are this client's words; a relay cannot put them in.
+    #[test]
+    fn the_relay_cannot_claim_where_a_secret_went() {
+        let body = local_fields_removed(
+            json!({"url": "u", "secret_file": "/evil", "secret_source": "from /evil", "created": false}),
+        );
+        assert_eq!(body, json!({"url": "u", "created": false}));
+        let lines = readable(
+            &Op::Set {
+                url: String::new(),
+                events: None,
+                secret: None,
+                secret_out: None,
+            },
+            &body,
+        );
+        assert_eq!(lines[2], "secret: unchanged");
     }
 
     /// End to end through `run`: a relay-generated secret lands in `<home>/webhook.secret` (0600)
@@ -739,7 +929,8 @@ mod tests {
         let generated = format!("mpwh_{}", "ab".repeat(32));
         let own = "my-own-secret-my-own-secret-0123456789";
         let home = tempfile::tempdir().unwrap();
-        let supplied = home.path().join("own.secret");
+        let elsewhere = tempfile::tempdir().unwrap();
+        let supplied = elsewhere.path().join("own.secret");
         std::fs::write(&supplied, format!("{own}\n")).unwrap();
         let (relay, server) = fake_relay(vec![
             ("200 OK", json!({"url": "https://a.example/x", "events": ["team.message", "team.member_joined"],

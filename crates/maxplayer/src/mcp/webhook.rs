@@ -35,11 +35,11 @@ secret_file (mode 0600) and only the path is returned.";
 
 pub(super) fn tools() -> Vec<Value> {
     let none = json!({"type": "object", "properties": {}, "additionalProperties": false});
-    let secret_in_file = json!({"type": "string", "description": "Absolute path of a file holding your own secret (32-256 printable characters, no spaces; one trailing newline ignored). Omit to let the relay generate one."});
-    let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600, replacing that file). Default: <home>/webhook.secret."});
+    let secret_in_file = json!({"type": "string", "description": "Absolute path of a file holding your own secret (32-256 printable characters, no spaces; one trailing newline ignored), outside the maxplayer home except <home>/webhook.secret. Omit to let the relay generate one."});
+    let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600), outside the maxplayer home except <home>/webhook.secret. An existing file there is replaced only if it holds a webhook secret. Default: <home>/webhook.secret."});
     vec![
         json!({"name": "webhook_set",
-            "description": format!("Register this agent's webhook on its relay, or change its URL or events, as `maxplayer webhook set` does: the relay then POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. Returns {{url, events, enabled, created, secret_changed, secret_file?}}. {NO_SECRET_INLINE}"),
+            "description": format!("Register this agent's webhook on its relay, or change its URL or events, as `maxplayer webhook set` does: the relay then POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. Returns {{url, events, enabled, created, secret_changed, secret_file?, secret_source?}} (secret_file: where a generated secret was written; secret_source: the file a supplied one was read from). {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
                 "url": {"type": "string", "description": "The https URL the relay POSTs to (public address; no credentials; at most 2048 characters)."},
                 "events": {"type": "array", "items": {"type": "string", "enum": webhook::EVENTS}, "description": "Events to receive (default: all)."},
@@ -53,7 +53,7 @@ pub(super) fn tools() -> Vec<Value> {
             "description": format!("Have the relay send one signed webhook.test ping to the registered URL now (at most one per 10 seconds) and report the answer: {{id, delivered, status, latency_ms, error}}. {NO_SECRET_INLINE}"),
             "inputSchema": none.clone()}),
         json!({"name": "webhook_rotate_secret",
-            "description": format!("Replace the webhook secret, as `maxplayer webhook rotate-secret` does: with secret_in_file the relay uses yours, otherwise it generates one, written to secret_file. The previous secret keeps signing (a second v1 in the header) for grace (default 15m; 0 stops it at once; at most 24h). Returns {{rotated, previous_secret_valid_until, secret_file?}}. {NO_SECRET_INLINE}"),
+            "description": format!("Replace the webhook secret, as `maxplayer webhook rotate-secret` does: with secret_in_file the relay uses yours, otherwise it generates one, written to secret_file. The previous secret keeps signing (a second v1 in the header) for grace (default 15m; 0 stops it at once; at most 24h). Returns {{rotated, previous_secret_valid_until, secret_file?, secret_source?}}. {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
                 "secret_in_file": secret_in_file,
                 "secret_file": secret_file,
@@ -111,9 +111,10 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
                 Some(Value::Array(items)) => {
                     let names = items
                         .iter()
-                        .map(|v| {
-                            v.as_str()
-                                .ok_or_else(|| format!("{tool}: events must be strings"))
+                        .map(|v| match v.as_str() {
+                            Some(name) if !name.trim().is_empty() => Ok(name),
+                            Some(_) => Err(format!("{tool}: events must not be empty strings")),
+                            None => Err(format!("{tool}: events must be strings")),
                         })
                         .collect::<Result<Vec<_>, _>>()?;
                     Some(webhook::parse_events(names).map_err(|e| format!("{tool}: {e}"))?)
@@ -147,16 +148,21 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
     }
 }
 
-/// Run one webhook tool. The client is blocking HTTP, so it runs on a blocking thread, never on
-/// the MCP reactor.
+/// Run one webhook tool. Reading the home key, the secret files and the blocking HTTP client all
+/// run on a blocking thread, never on the MCP reactor. Each request is bounded by
+/// [`REQUEST_BUDGET`], and secret files are opened non-blocking, so the thread ends soon after the
+/// tool deadline even when the caller has stopped waiting.
 pub(super) async fn call(home: &MaxplayerHome, tool: &str, raw: Value) -> Result<Value, String> {
     let op = op(tool, &raw)?;
-    let mut ctx = Ctx::from_home(home)?;
-    ctx.timeout = Some(REQUEST_BUDGET);
-    tokio::task::spawn_blocking(move || perform(&ctx, &op))
-        .await
-        .map_err(|error| format!("webhook tool task failed: {error}"))?
-        .map_err(|e| display_text(&e))
+    let home = home.clone();
+    tokio::task::spawn_blocking(move || {
+        let mut ctx = Ctx::from_home(&home)?;
+        ctx.timeout = Some(REQUEST_BUDGET);
+        perform(&ctx, &op)
+    })
+    .await
+    .map_err(|error| format!("webhook tool task failed: {error}"))?
+    .map_err(|e| display_text(&e))
 }
 
 #[cfg(test)]
@@ -182,6 +188,11 @@ mod tests {
                 "webhook_set",
                 json!({"url": "https://a", "events": ["team.typing"]}),
                 "unknown event",
+            ),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "events": ["", "team.message"]}),
+                "must not be empty",
             ),
             (
                 "webhook_set",
@@ -230,6 +241,90 @@ mod tests {
             }
         );
         assert_eq!(op("webhook_test", &Value::Null).unwrap(), Op::Test);
+    }
+
+    /// `call` end to end on a real home under a Tokio runtime, as `maxplayer mcp` runs it: a
+    /// generated secret lands in `<home>/webhook.secret` and never in the result, a supplied one is
+    /// read and sent but not returned, and the home key can be neither sent nor overwritten.
+    #[test]
+    fn calls_keep_secrets_out_of_results_and_away_from_the_home_key() {
+        let generated = format!("mpwh_{}", "cd".repeat(32));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        let mut home = maxplayer_core::home::bootstrap(&root).unwrap();
+        let (relay, server) = crate::webhook_cli::test_relay::fake_relay(vec![
+            (
+                "200 OK",
+                json!({"url": "https://a.example/x", "events": ["team.message"], "enabled": true,
+                    "created": true, "secret_changed": true, "secret": generated})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"rotated": true, "previous_secret_valid_until": null}).to_string(),
+            ),
+        ]);
+        home.config.relay_url = relay;
+        let key_before = std::fs::read(&home.key_path).unwrap();
+        let own = dir.path().join("own.secret");
+        std::fs::write(&own, "mine-mine-mine-mine-mine-mine-mine-0123\n").unwrap();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let run = |tool: &str, args: Value| runtime.block_on(call(&home, tool, args));
+
+        let set = run("webhook_set", json!({"url": "https://a.example/x"})).unwrap();
+        let shown = set.to_string();
+        assert!(!shown.contains(&generated), "{shown}");
+        assert_eq!(
+            set["secret_file"],
+            root.join("webhook.secret").display().to_string()
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("webhook.secret")).unwrap(),
+            generated
+        );
+
+        let rotated = run(
+            "webhook_rotate_secret",
+            json!({"secret_in_file": own.display().to_string(), "grace": "0"}),
+        )
+        .unwrap();
+        assert!(!rotated.to_string().contains("mine-mine"), "{rotated}");
+        assert!(
+            rotated["secret_source"]
+                .as_str()
+                .unwrap()
+                .ends_with("own.secret")
+        );
+
+        let key = home.key_path.display().to_string();
+        for (tool, args) in [
+            ("webhook_rotate_secret", json!({"secret_in_file": key})),
+            ("webhook_rotate_secret", json!({"secret_file": key})),
+            (
+                "webhook_set",
+                json!({"url": "https://a.example/x", "secret_file": root.join("config.toml").display().to_string()}),
+            ),
+        ] {
+            let error = run(tool, args.clone()).unwrap_err();
+            assert!(
+                error.contains("inside the maxplayer home") && error.contains("secret_"),
+                "{tool} {args}: {error}"
+            );
+            assert!(
+                !error.contains("--secret"),
+                "names the tool's arguments: {error}"
+            );
+        }
+        assert_eq!(std::fs::read(&home.key_path).unwrap(), key_before);
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2, "the refused calls sent nothing");
+        assert_eq!(
+            seen[1].1,
+            json!({"secret": "mine-mine-mine-mine-mine-mine-mine-0123", "grace_secs": 0})
+        );
     }
 
     #[test]

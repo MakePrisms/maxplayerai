@@ -40,6 +40,11 @@ pub const MAX_SECRET_LEN: usize = 256;
 pub const MAX_GRACE_SECS: u64 = 86_400;
 /// A secret file larger than this is not a secret file.
 const MAX_SECRET_FILE_BYTES: u64 = 4096;
+/// Every relay answer is a small JSON object; anything longer is not the relay.
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
+/// The variable `--secret-env` is meant for. It is reserved in the home's `MAXPLAYER_*` config
+/// layer, so exporting it does not make every `maxplayer` command refuse an unknown config field.
+pub const SECRET_ENV: &str = "MAXPLAYER_WEBHOOK_SECRET";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `test` waits for the relay's own 10 s delivery attempt, so the whole call gets more than that.
@@ -83,7 +88,13 @@ pub fn read_secret_file(path: &Path) -> Result<Secret, WebhookError> {
     let unreadable = |e: std::io::Error| {
         WebhookError::Input(format!("cannot read the secret file {shown}: {e}"))
     };
-    let file = fs::File::open(path).map_err(unreadable)?;
+    // Non-blocking open: a FIFO or a terminal would otherwise block `open` until a writer
+    // appears, hanging the CLI or an MCP blocking thread before the regular-file check below.
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+        .map_err(unreadable)?;
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(WebhookError::Input(format!(
@@ -119,37 +130,89 @@ pub fn secret_from_env(name: &str) -> Result<Secret, WebhookError> {
     Secret::new(value).map_err(|e| WebhookError::Input(format!("{e} (in ${name})")))
 }
 
-/// Store `secret` at `path` with mode 0600, replacing any file there in one step (a temporary file
-/// next to it, then a rename), so a reader never sees a half-written secret. The parent directory
-/// must exist. Nothing is printed.
-pub fn write_secret_file(path: &Path, secret: &Secret) -> std::io::Result<()> {
+/// The directory a secret file goes in and its file name; `None` for a path with no file name
+/// (empty, `/`, ending in `..`).
+fn split_secret_path(path: &Path) -> Option<(PathBuf, &std::ffi::OsStr)> {
+    let name = path.file_name()?;
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
         _ => PathBuf::from("."),
     };
+    Some((parent, name))
+}
+
+/// A new, empty mode-0600 temporary file next to `name` in `parent`.
+fn create_temp(parent: &Path, name: &std::ffi::OsStr) -> std::io::Result<(fs::File, PathBuf)> {
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix)
+        .map_err(|e| std::io::Error::other(format!("no randomness for a file name: {e}")))?;
+    let tmp = parent.join(format!(
+        ".{}.{}.tmp",
+        name.to_string_lossy(),
+        hex::encode(suffix)
+    ));
+    let file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    Ok((file, tmp))
+}
+
+fn not_a_file_path() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path")
+}
+
+/// Check, before the relay is asked, that [`write_secret_file`] can store a secret at `path`: a
+/// relay-generated secret is shown once, so a write that fails afterwards loses it. Refuses a path
+/// with no file name, a directory, a special file, an existing file that does not hold a webhook
+/// secret (it would be replaced), and a directory this process cannot create files in (probed by
+/// creating and removing a temporary file there). The error names no secret.
+pub fn check_secret_target(path: &Path) -> Result<(), String> {
+    let (parent, _) = split_secret_path(path).ok_or_else(|| "is not a file path".to_owned())?;
+    if path.is_dir() {
+        return Err("is a directory".to_owned());
+    }
+    match fs::symlink_metadata(path) {
+        // A symlink is replaced, never written through; its target is left alone.
+        Ok(meta) if meta.file_type().is_symlink() => {}
+        Ok(meta) if !meta.is_file() => return Err("is not a regular file".to_owned()),
+        Ok(_) if read_secret_file(path).is_err() => {
+            return Err(
+                "already exists and does not hold a webhook secret, so it is not replaced; \
+                 move it away or choose another path"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    if !parent.is_dir() {
+        return Err(format!("the directory {} does not exist", parent.display()));
+    }
     let name = path
         .file_name()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a file path"))?;
+        .ok_or_else(|| "is not a file path".to_owned())?;
+    let (file, tmp) = create_temp(&parent, name)
+        .map_err(|e| format!("cannot create a file in {}: {e}", parent.display()))?;
+    drop(file);
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Store `secret` at `path` with mode 0600, replacing any file there in one step (a temporary file
+/// next to it, then a rename, then a sync of the directory), so a reader never sees a half-written
+/// secret and a crash does not undo the rename. The parent directory must exist. Nothing is printed.
+pub fn write_secret_file(path: &Path, secret: &Secret) -> std::io::Result<()> {
+    let (parent, name) = split_secret_path(path).ok_or_else(not_a_file_path)?;
     if fs::metadata(path).is_ok_and(|m| m.is_dir()) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "the secret file path is a directory",
         ));
     }
-    let mut suffix = [0u8; 8];
-    let _ = getrandom::fill(&mut suffix);
-    let tmp = parent.join(format!(
-        ".{}.{}.tmp",
-        name.to_string_lossy(),
-        hex::encode(suffix)
-    ));
+    let (mut file, tmp) = create_temp(&parent, name)?;
     let written = (|| {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp)?;
         file.write_all(secret.expose().as_bytes())?;
         file.sync_all()?;
         fs::rename(&tmp, path)
@@ -157,7 +220,8 @@ pub fn write_secret_file(path: &Path, secret: &Secret) -> std::io::Result<()> {
     if written.is_err() {
         let _ = fs::remove_file(&tmp);
     }
-    written
+    written?;
+    fs::File::open(&parent)?.sync_all()
 }
 
 /// `--grace`: `0`, plain seconds, or a number with `s`, `m` or `h`; at most 24 h.
@@ -227,18 +291,11 @@ pub enum WebhookError {
 impl std::fmt::Display for WebhookError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Api {
-                status: 401 | 403,
-                message,
-            } => write!(
-                f,
-                "the relay refused this key ({message}): it must be linked to an email \
-                 (`maxplayer account link`) and a member of the relay"
-            ),
-            Self::Api { status, message } => write!(
-                f,
-                "the relay refused the request (HTTP {status}): {message}"
-            ),
+            // Only a membership refusal gets the link hint: a ban, a NIP-98 signature or clock
+            // failure (401) or an owner mismatch is not fixed by linking.
+            Self::Api { status, message } => f.write_str(&crate::relay_refusal::with_hint(
+                format!("the relay refused the request (HTTP {status}): {message}"),
+            )),
             Self::Network { url, detail } => {
                 write!(f, "could not reach the relay at {url}: {detail}")
             }
@@ -273,22 +330,21 @@ pub struct WebhookClient {
 
 /// The relay's HTTP base for its websocket URL: `wss://h` → `https://h`; `ws://` only for a
 /// loopback host (a local test relay), since requests can carry a secret.
+///
+/// The host is normalised the way the relay names itself when it checks the signed URL
+/// (lowercase, no trailing dot), so `WSS://Relay.Example.` signs for `https://relay.example`.
 pub fn http_base(relay_url: &str) -> Result<String, WebhookError> {
     let relay = relay_url.trim().trim_end_matches('/');
     let bad = |why: &str| WebhookError::Input(format!("relay URL {relay:?} is not usable: {why}"));
-    let base = if let Some(rest) = relay.strip_prefix("wss://") {
-        format!("https://{rest}")
-    } else if let Some(rest) = relay.strip_prefix("ws://") {
-        let base = format!("http://{rest}");
-        if !crate::registration::is_loopback_host(&base) {
-            return Err(bad("ws:// is only allowed for localhost or a loopback IP"));
-        }
-        base
-    } else {
-        return Err(bad("expected wss://…"));
+    let scheme_end = relay.find("://").unwrap_or(0);
+    let (scheme, rest) = match relay[..scheme_end].to_ascii_lowercase().as_str() {
+        "wss" => ("https", &relay[scheme_end + 3..]),
+        "ws" => ("http", &relay[scheme_end + 3..]),
+        _ => return Err(bad("expected wss://…")),
     };
-    let parsed = Url::parse(&base).map_err(|_| bad("not a URL"))?;
-    if parsed.host_str().is_none()
+    let parsed = Url::parse(&format!("{scheme}://{rest}")).map_err(|_| bad("not a URL"))?;
+    let host = parsed.host_str().unwrap_or_default().trim_end_matches('.');
+    if host.is_empty()
         || parsed.path() != "/"
         || parsed.query().is_some()
         || parsed.fragment().is_some()
@@ -298,6 +354,13 @@ pub fn http_base(relay_url: &str) -> Result<String, WebhookError> {
         return Err(bad(
             "expected wss://host[:port] with no path, query or credentials",
         ));
+    }
+    let base = match parsed.port() {
+        Some(port) => format!("{scheme}://{host}:{port}"),
+        None => format!("{scheme}://{host}"),
+    };
+    if scheme == "http" && !crate::registration::is_loopback_host(&base) {
+        return Err(bad("ws:// is only allowed for localhost or a loopback IP"));
     }
     Ok(base)
 }
@@ -423,14 +486,39 @@ impl WebhookClient {
             .send()
             .map_err(network)?;
         let status = response.status();
-        let text = response.text().map_err(network)?;
-        let parsed: Option<Value> = serde_json::from_str(&text).ok();
+        // Bounded: a proxy or a wrong --relay must not stream an unbounded body into memory.
+        let mut raw = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, MAX_RESPONSE_BYTES + 1),
+            &mut raw,
+        )
+        .map_err(|error| WebhookError::Network {
+            url: url.clone(),
+            detail: if error.kind() == std::io::ErrorKind::TimedOut {
+                "timed out".to_owned()
+            } else {
+                error.to_string()
+            },
+        })?;
+        if raw.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(WebhookError::BadResponse {
+                url,
+                status: status.as_u16(),
+            });
+        }
+        let parsed: Option<Value> = serde_json::from_slice(&raw).ok();
         if !status.is_success() {
-            return match parsed
-                .as_ref()
-                .and_then(|v| v.get("error"))
-                .and_then(Value::as_str)
-            {
+            // The relay's API refusals are `{error}` or `{error, message}` (membership: a code
+            // plus a sentence); the sentence is the readable one.
+            let field = |key: &str| {
+                parsed
+                    .as_ref()
+                    .and_then(|v| v.get(key))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            };
+            return match field("message").or_else(|| field("error")) {
                 Some(message) => Err(WebhookError::Api {
                     status: status.as_u16(),
                     message: message.to_owned(),
@@ -482,6 +570,15 @@ mod tests {
         status: &'static str,
         answer: &'static str,
     ) -> (String, std::thread::JoinHandle<Seen>) {
+        serve_with(status, "", answer.to_owned())
+    }
+
+    /// [`serve`] with extra response header lines (each ending in `\r\n`) and any body.
+    fn serve_with(
+        status: &'static str,
+        headers: &'static str,
+        answer: String,
+    ) -> (String, std::thread::JoinHandle<Seen>) {
         let server = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay = format!("ws://{}", server.local_addr().unwrap());
         let thread = std::thread::spawn(move || {
@@ -511,10 +608,12 @@ mod tests {
             reader.read_exact(&mut body).unwrap();
             write!(
                 socket,
-                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{headers}Connection: close\r\n\r\n",
                 answer.len()
             )
             .unwrap();
+            // The client may stop reading early (an oversized body); that is not a server failure.
+            let _ = socket.write_all(answer.as_bytes());
             Seen {
                 method,
                 path,
@@ -595,16 +694,46 @@ mod tests {
         );
     }
 
+    /// A membership refusal points at `maxplayer account link` and shows the relay's sentence; a
+    /// ban or a NIP-98 failure is reported as it is, without the link hint.
     #[test]
     fn membership_refusals_say_what_the_key_needs_and_non_json_is_a_bad_response() {
-        let (relay, server) = serve("403 Forbidden", r#"{"error":"relay membership required"}"#);
-        let error = WebhookClient::new(&relay, Keys::generate())
-            .unwrap()
-            .show()
-            .unwrap_err();
-        server.join().unwrap();
+        let refused = |status: &'static str, answer: &'static str| {
+            let (relay, server) = serve(status, answer);
+            let error = WebhookClient::new(&relay, Keys::generate())
+                .unwrap()
+                .show()
+                .unwrap_err();
+            server.join().unwrap();
+            error.to_string()
+        };
+        let error = refused(
+            "403 Forbidden",
+            r#"{"error":"relay_membership_required","message":"You must be a relay member to access this relay"}"#,
+        );
         assert!(
-            error.to_string().contains("maxplayer account link"),
+            error.contains("maxplayer account link")
+                && error.contains("You must be a relay member"),
+            "{error}"
+        );
+        let error = refused("403 Forbidden", r#"{"error":"relay membership required"}"#);
+        assert!(error.contains("maxplayer account link"), "{error}");
+        let error = refused(
+            "403 Forbidden",
+            r#"{"error":"blocked: you are banned from this community"}"#,
+        );
+        assert!(
+            error.contains("HTTP 403")
+                && error.contains("banned")
+                && !error.contains("account link"),
+            "{error}"
+        );
+        let error = refused(
+            "401 Unauthorized",
+            r#"{"error":"invalid NIP-98 event: timestamp out of range"}"#,
+        );
+        assert!(
+            error.contains("HTTP 401") && !error.contains("account link"),
             "{error}"
         );
         let (relay, server) = serve("502 Bad Gateway", "<html>bad gateway</html>");
@@ -623,17 +752,49 @@ mod tests {
         );
     }
 
-    /// A redirect is not followed: the signed header must not travel to another URL.
+    /// A redirect is not followed: the signed header must not travel to another URL. The redirect
+    /// names a second listener, which must never be contacted.
     #[test]
     fn redirects_are_not_followed() {
-        let (relay, server) = serve("307 Temporary Redirect", "");
+        let elsewhere = TcpListener::bind("127.0.0.1:0").unwrap();
+        let location: &'static str = Box::leak(
+            format!(
+                "Location: http://{}/stolen\r\n",
+                elsewhere.local_addr().unwrap()
+            )
+            .into_boxed_str(),
+        );
+        let (relay, server) = serve_with("307 Temporary Redirect", location, String::new());
+        let result = WebhookClient::with_timeout(&relay, Keys::generate(), Duration::from_secs(3))
+            .unwrap()
+            .test();
+        server.join().unwrap();
+        elsewhere.set_nonblocking(true).unwrap();
+        assert!(
+            elsewhere.accept().is_err(),
+            "the redirect target was contacted"
+        );
+        assert!(
+            matches!(result, Err(WebhookError::BadResponse { status: 307, .. })),
+            "{result:?}"
+        );
+    }
+
+    /// The body is read up to a bound: anything longer is not the relay.
+    #[test]
+    fn an_oversized_answer_is_a_bad_response() {
+        let huge = format!(
+            "{{\"pad\":\"{}\"}}",
+            "x".repeat(MAX_RESPONSE_BYTES as usize)
+        );
+        let (relay, server) = serve_with("200 OK", "", huge);
         let error = WebhookClient::new(&relay, Keys::generate())
             .unwrap()
-            .test()
+            .show()
             .unwrap_err();
         server.join().unwrap();
         assert!(
-            matches!(error, WebhookError::BadResponse { status: 307, .. }),
+            matches!(error, WebhookError::BadResponse { status: 200, .. }),
             "{error:?}"
         );
     }
@@ -652,6 +813,17 @@ mod tests {
         assert!(http_base("https://relay.example").is_err());
         assert!(http_base("wss://relay.example/sub").is_err());
         assert!(http_base("wss://u:p@relay.example").is_err());
+        assert_eq!(
+            http_base("WSS://Relay.Maxplayer.AI./").unwrap(),
+            "https://relay.maxplayer.ai",
+            "named as the relay checks the signed URL"
+        );
+        assert_eq!(
+            http_base("wss://relay.example:8443").unwrap(),
+            "https://relay.example:8443"
+        );
+        assert!(http_base("relay.example").is_err());
+        assert!(http_base("wss://.").is_err());
     }
 
     #[test]
@@ -704,6 +876,65 @@ mod tests {
         assert!(write_secret_file(dir.path(), &Secret::new(SECRET.to_owned()).unwrap()).is_err());
         let missing = dir.path().join("missing/x");
         assert!(write_secret_file(&missing, &Secret::new(SECRET.to_owned()).unwrap()).is_err());
+    }
+
+    /// A FIFO is refused at once instead of blocking `open` until a writer appears.
+    #[test]
+    fn a_fifo_is_not_a_secret_file_and_does_not_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("pipe");
+        let c_path = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        let (done, wait) = std::sync::mpsc::channel();
+        let reader = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(read_secret_file(&reader).map(|_| ()));
+        });
+        let result = wait
+            .recv_timeout(Duration::from_secs(5))
+            .expect("read_secret_file blocked on a FIFO");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("not a regular file"), "{error}");
+        assert!(check_secret_target(&fifo).is_err());
+    }
+
+    /// Everything a write could trip on after the relay has generated a secret is refused first.
+    #[test]
+    fn secret_targets_are_checked_before_the_relay_is_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = dir.path().join("webhook.secret");
+        assert_eq!(check_secret_target(&fresh), Ok(()));
+        assert_eq!(
+            fs::read_dir(dir.path()).unwrap().count(),
+            0,
+            "the probe leaves nothing behind"
+        );
+        for (path, expected) in [
+            (PathBuf::new(), "not a file path"),
+            (PathBuf::from("/"), "not a file path"),
+            (dir.path().join(".."), "not a file path"),
+            (dir.path().to_path_buf(), "is a directory"),
+            (dir.path().join("no/such"), "does not exist"),
+        ] {
+            let error = check_secret_target(&path).unwrap_err();
+            assert!(error.contains(expected), "{}: {error}", path.display());
+        }
+        // An existing secret may be replaced; any other file may not.
+        fs::write(&fresh, format!("{SECRET}\n")).unwrap();
+        assert_eq!(check_secret_target(&fresh), Ok(()));
+        let config = dir.path().join("config.toml");
+        fs::write(&config, "relay_url = \"wss://relay.example\"\n").unwrap();
+        let error = check_secret_target(&config).unwrap_err();
+        assert!(error.contains("not replaced"), "{error}");
+        // A directory this process cannot create files in (root can, so it is not asserted there).
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o500)).unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            let error = check_secret_target(&locked.join("webhook.secret")).unwrap_err();
+            assert!(error.contains("cannot create a file"), "{error}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
