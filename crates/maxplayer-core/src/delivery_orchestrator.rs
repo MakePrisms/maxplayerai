@@ -126,8 +126,14 @@ pub enum OrchestratorError {
     Gate(SellerGitError),
     /// The push failed and its error is not retryable (permission, allowlist, …).
     Push(TransportError),
-    /// Every retry attempt was spent without a successful push.
-    PushExhausted { attempts: u32, last: String },
+    /// Every retry attempt was spent without a successful push. `first` is the first attempt's error
+    /// when it differs from `last`: a later attempt can fail only because of what the first one did
+    /// (a closed token channel), and then the first error is the one that explains the failure.
+    PushExhausted {
+        attempts: u32,
+        last: String,
+        first: Option<String>,
+    },
     /// The agent run failed (spawn, protocol, or a turn that ended non-completed). Carries the detail.
     Agent(String),
     /// The job deadline passed while the agent was still running.
@@ -154,9 +160,21 @@ impl std::fmt::Display for OrchestratorError {
             Self::Provision(error) => write!(f, "delivery workdir provision failed: {error}"),
             Self::Gate(error) => write!(f, "delivery gate refused: {error}"),
             Self::Push(error) => write!(f, "delivery push failed: {error}"),
-            Self::PushExhausted { attempts, last } => write!(
+            Self::PushExhausted {
+                attempts,
+                last,
+                first: None,
+            } => write!(
                 f,
                 "delivery push failed after {attempts} attempts; last error: {last}"
+            ),
+            Self::PushExhausted {
+                attempts,
+                last,
+                first: Some(first),
+            } => write!(
+                f,
+                "delivery push failed after {attempts} attempts; first error: {first}; last error: {last}"
             ),
             Self::Agent(message) => write!(f, "delivery agent run failed: {message}"),
             Self::DeadlineExceeded => write!(f, "job deadline reached while the agent was running"),
@@ -763,18 +781,25 @@ fn deliver_in_container(
     remove_planted_exchange_files(&inputs.out_dir);
     write_agent_done_marker(&inputs.out_dir, &inputs.handoff_nonce, &output.delivery_oid)?;
 
+    let mut handoff_closed = None;
     let mint = match &inputs.push_token {
         PushTokenSource::None => None,
         PushTokenSource::LongLived { header } => Some(git_transport::static_auth(header.clone())),
         PushTokenSource::FreshAfterAgent { wait_secs } => {
             // Initial hand-off proves host readiness. Do not reuse this header after local packing.
-            let _ = await_push_token(&inputs.out_dir, Duration::from_secs(*wait_secs))?;
-            Some(fresh_push_minter(
+            let _ = await_push_token(
+                &inputs.out_dir,
+                PUSH_TOKEN_FILE,
+                Duration::from_secs(*wait_secs),
+            )?;
+            let (mint, closed) = fresh_push_minter_with_state(
                 inputs.out_dir.clone(),
                 inputs.handoff_nonce.clone(),
                 inputs.relay_url.clone(),
                 Duration::from_secs(*wait_secs),
-            ))
+            );
+            handoff_closed = Some(closed);
+            Some(mint)
         }
     };
     let pushed = git_transport::with_container_push_http(|| {
@@ -783,6 +808,7 @@ fn deliver_in_container(
             &inputs.relay_url,
             &inputs.delivery_branch,
             mint,
+            handoff_closed.as_deref(),
             &PushRetryPolicy::default(),
             &output.delivery_oid,
         )
@@ -1039,19 +1065,23 @@ pub fn push_with_retry(
     mut jitter: impl FnMut(Duration) -> Duration,
 ) -> Result<String, OrchestratorError> {
     let mut attempt: u32 = 0;
+    let mut first: Option<String> = None;
     loop {
         attempt += 1;
         match push(attempt) {
             Ok(oid) => return Ok(oid),
             Err(error) if attempt < policy.max_attempts && is_retryable(&error) => {
+                first.get_or_insert_with(|| error.to_string());
                 let wait = jitter(backoff_delay(policy, attempt + 1));
                 sleep(wait);
                 continue;
             }
             Err(error) => {
+                let last = error.to_string();
                 return Err(OrchestratorError::PushExhausted {
                     attempts: attempt,
-                    last: error.to_string(),
+                    first: first.filter(|first| *first != last),
+                    last,
                 });
             }
         }
@@ -1109,9 +1139,21 @@ pub fn push_delivery(
         relay_url,
         branch,
         header.map(git_transport::static_auth),
+        None,
         policy,
         gated_oid,
     )
+}
+
+/// [`default_is_retryable`], except that nothing is retried once the fresh-token hand-off channel
+/// closed: every later attempt would fail at its first leg with the same cause, and the retries
+/// only push the first, informative error further from the operator.
+fn retryable_unless_handoff_closed(
+    error: &TransportError,
+    handoff_closed: Option<&std::sync::atomic::AtomicBool>,
+) -> bool {
+    default_is_retryable(error)
+        && !handoff_closed.is_some_and(|closed| closed.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 fn push_delivery_with_minter(
@@ -1119,6 +1161,7 @@ fn push_delivery_with_minter(
     relay_url: &str,
     branch: &str,
     mint: Option<git_transport::AuthMinter>,
+    handoff_closed: Option<&std::sync::atomic::AtomicBool>,
     policy: &PushRetryPolicy,
     gated_oid: &str,
 ) -> Result<String, OrchestratorError> {
@@ -1145,7 +1188,7 @@ fn push_delivery_with_minter(
                 None,
             )
         },
-        default_is_retryable,
+        |error| retryable_unless_handoff_closed(error, handoff_closed),
         |wait| std::thread::sleep(wait),
         full_jitter,
     )?;
@@ -1224,8 +1267,34 @@ pub const AGENT_DONE_MARKER: &str = "agent-done";
 /// The fresh push token the host writes (mode `0600`) after it verified the marker, in the
 /// fresh-after-agent mode. Read and DELETED by the orchestrator. It never exists while the agent does.
 pub const PUSH_TOKEN_FILE: &str = "push-token";
-/// Nonce-bound request for the next wire-leg token; never accepted before agent-done.
-pub const PUSH_TOKEN_REQUEST: &str = "push-token-request";
+/// Name prefix of the nonce-bound request for a wire-leg token; never accepted before agent-done.
+/// Request `n` is [`push_token_request_name`]`(n)` and the host answers it with
+/// [`push_token_reply_name`]`(n)`, so no name is written twice in one hand-off. The exchange
+/// directory can be a folder shared between a macOS host and a Linux VM (colima), where one side
+/// sees the other's delete late (about 0.6 s measured): with one reused name, the next request
+/// still found the previous one, already consumed by the host, and was refused.
+const PUSH_TOKEN_REQUEST: &str = "push-token-request";
+
+/// The file name of wire-leg token request `sequence`.
+pub fn push_token_request_name(sequence: u64) -> String {
+    format!("{PUSH_TOKEN_REQUEST}-{sequence}")
+}
+
+/// The file name of the host's reply to wire-leg token request `sequence`. Distinct from
+/// [`PUSH_TOKEN_FILE`], the one readiness hand-off right after the marker.
+pub fn push_token_reply_name(sequence: u64) -> String {
+    format!("{PUSH_TOKEN_FILE}-{sequence}")
+}
+
+/// Whether `name` is a numbered wire-leg hand-off file (or its temp file): a request or a reply.
+fn is_numbered_handoff_name(name: &str) -> bool {
+    let name = name.strip_suffix(".tmp").unwrap_or(name);
+    [PUSH_TOKEN_REQUEST, PUSH_TOKEN_FILE].iter().any(|prefix| {
+        name.strip_prefix(prefix)
+            .and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    })
+}
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct PushTokenRequest {
@@ -1233,14 +1302,16 @@ struct PushTokenRequest {
     sequence: u64,
 }
 
-/// Read only a bounded regular file, and refuse replay or a request from an agent that guessed
-/// the hand-off. The destination/ref remain host-owned; requests cannot supply either.
+/// Read request `previous + 1` (only that name), only as a bounded regular file, and refuse replay or
+/// a request from an agent that guessed the hand-off. The destination/ref remain host-owned;
+/// requests cannot supply either.
 pub fn read_push_token_request(
     out: &Path,
     nonce: &str,
     previous: u64,
 ) -> Result<Option<u64>, OrchestratorError> {
-    let Some(raw) = read_exchange_file(out, PUSH_TOKEN_REQUEST, EXCHANGE_MARKER_MAX_BYTES)? else {
+    let name = push_token_request_name(previous.saturating_add(1));
+    let Some(raw) = read_exchange_file(out, &name, EXCHANGE_MARKER_MAX_BYTES)? else {
         return Ok(None);
     };
     let request: PushTokenRequest = serde_json::from_slice(&raw)
@@ -1256,39 +1327,109 @@ pub fn read_push_token_request(
     Ok(Some(request.sequence))
 }
 
+/// Host side of one wire-leg hand-off, step 1: take request `previous + 1` if it is there. The
+/// request is validated ([`read_push_token_request`]) and DELETED before the caller mints, so each
+/// request is answered at most once. `Ok(Some(n))`: answer it with [`answer_push_token_request`].
+pub fn take_push_token_request(
+    out: &Path,
+    nonce: &str,
+    previous: u64,
+) -> Result<Option<u64>, OrchestratorError> {
+    let Some(sequence) = read_push_token_request(out, nonce, previous)? else {
+        return Ok(None);
+    };
+    std::fs::remove_file(out.join(push_token_request_name(sequence)))
+        .map_err(|error| OrchestratorError::Io(format!("token request consume: {error}")))?;
+    Ok(Some(sequence))
+}
+
+/// Host side of one wire-leg hand-off, step 2: write the minted header as the reply to request
+/// `sequence`, under that request's own name (owner-only, atomically, never over an existing entry).
+pub fn answer_push_token_request(
+    out: &Path,
+    sequence: u64,
+    header: &str,
+) -> Result<(), OrchestratorError> {
+    write_secret_file(&out.join(push_token_reply_name(sequence)), header)
+}
+
 pub(crate) fn fresh_push_minter(
     out: PathBuf,
     nonce: String,
     remote: String,
     wait: Duration,
 ) -> git_transport::AuthMinter {
-    let sequence = std::sync::Mutex::new(Some(0u64));
-    std::sync::Arc::new(move |destination| {
+    fresh_push_minter_with_state(out, nonce, remote, wait).0
+}
+
+/// [`fresh_push_minter`], plus a flag that turns true once its hand-off channel closed, so the push
+/// stops retrying ([`retryable_unless_handoff_closed`]).
+pub(crate) fn fresh_push_minter_with_state(
+    out: PathBuf,
+    nonce: String,
+    remote: String,
+    wait: Duration,
+) -> (
+    git_transport::AuthMinter,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    // `Ok(last answered sequence)` while the channel is open, `Err(first failure)` once closed.
+    let state: std::sync::Mutex<Result<u64, String>> = std::sync::Mutex::new(Ok(0));
+    let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = closed.clone();
+    let mint: git_transport::AuthMinter = std::sync::Arc::new(move |destination: &str| {
         if !git_transport::same_destination(&remote, destination) {
             return Err("wrong push token destination".into());
         }
-        let mut sequence = sequence
-            .lock()
-            .map_err(|_| "push token request lock failed")?;
+        let mut state = state.lock().map_err(|_| {
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            "push token request lock failed"
+        })?;
         // A lost response must not be mistaken for the next leg's reply. Leave the channel
-        // closed on ANY hand-off failure; a retry may never consume a late, uncorrelated token.
-        let next = sequence
-            .take()
-            .ok_or("push token channel closed after a failed hand-off")?
-            .checked_add(1)
-            .filter(|n| *n <= 64)
-            .ok_or("push token request limit reached")?;
-        let request = PushTokenRequest {
-            nonce: nonce.clone(),
-            sequence: next,
+        // closed on ANY hand-off failure; a retry may never consume a late token. Keep the
+        // failure itself: every later leg reports it, so the cause is not lost behind "closed".
+        let previous = match &*state {
+            Ok(previous) => *previous,
+            Err(first) => {
+                return Err(format!(
+                    "push token channel closed after a failed hand-off ({first})"
+                ));
+            }
         };
-        let json = serde_json::to_string(&request).map_err(|_| "encode push token request")?;
-        write_file_atomically(&out.join(PUSH_TOKEN_REQUEST), &json, None)
-            .map_err(|e| e.to_string())?;
-        let header = await_push_token(&out, wait).map_err(|e| e.to_string())?;
-        *sequence = Some(next);
-        Ok(header)
-    })
+        let result = request_push_token(&out, &nonce, previous, wait);
+        match &result {
+            Ok(_) => *state = Ok(previous + 1),
+            Err(error) => {
+                *state = Err(error.clone());
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        result
+    });
+    (mint, closed)
+}
+
+/// One wire-leg hand-off (container side): write request `previous + 1` under its own name and wait
+/// for the reply under its own name.
+fn request_push_token(
+    out: &Path,
+    nonce: &str,
+    previous: u64,
+    wait: Duration,
+) -> Result<String, String> {
+    let next = previous
+        .checked_add(1)
+        .filter(|n| *n <= 64)
+        .ok_or("push token request limit reached")?;
+    let request = PushTokenRequest {
+        nonce: nonce.to_owned(),
+        sequence: next,
+    };
+    let json = serde_json::to_string(&request).map_err(|_| "encode push token request")?;
+    write_file_atomically(&out.join(push_token_request_name(next)), &json, None)
+        .map_err(|error| format!("push token request {next}: {error}"))?;
+    await_push_token(out, &push_token_reply_name(next), wait)
+        .map_err(|error| format!("push token reply {next}: {error}"))
 }
 /// The orchestrator's account of the run, written on every exit ([`Phase1Outcome`]).
 pub const OUTCOME_FILE: &str = "outcome.json";
@@ -1517,6 +1658,23 @@ pub fn write_outcome(out_dir: &Path, outcome: &Phase1Outcome) -> Result<(), Orch
 /// copy. Best effort: a file that cannot be removed makes the following write refuse, which fails
 /// the delivery closed rather than silently.
 fn remove_planted_exchange_files(out_dir: &Path) {
+    let remove = |candidate: PathBuf| match candidate.symlink_metadata().and_then(|meta| {
+        if meta.is_dir() {
+            std::fs::remove_dir_all(&candidate)
+        } else {
+            std::fs::remove_file(&candidate)
+        }
+    }) {
+        Ok(()) => eprintln!(
+            "sandbox orchestrator: removed a planted file {} before the hand-off",
+            candidate.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => eprintln!(
+            "sandbox orchestrator: could not remove {}: {error}",
+            candidate.display()
+        ),
+    };
     for name in [
         AGENT_DONE_MARKER,
         PUSH_TOKEN_REQUEST,
@@ -1524,19 +1682,26 @@ fn remove_planted_exchange_files(out_dir: &Path) {
         DELIVERY_OID_FILE,
         OUTCOME_FILE,
     ] {
-        for candidate in [out_dir.join(name), out_dir.join(format!("{name}.tmp"))] {
-            match std::fs::remove_file(&candidate) {
-                Ok(()) => eprintln!(
-                    "sandbox orchestrator: removed a planted file {} before the hand-off",
-                    candidate.display()
-                ),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => eprintln!(
-                    "sandbox orchestrator: could not remove {}: {error}",
-                    candidate.display()
-                ),
+        remove(out_dir.join(name));
+        remove(out_dir.join(format!("{name}.tmp")));
+    }
+    // The numbered wire-leg requests and replies, including any a previous session turn left.
+    match std::fs::read_dir(out_dir) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(is_numbered_handoff_name)
+                {
+                    remove(entry.path());
+                }
             }
         }
+        Err(error) => eprintln!(
+            "sandbox orchestrator: could not list {} for planted files: {error}",
+            out_dir.display()
+        ),
     }
 }
 
@@ -1620,15 +1785,19 @@ pub fn read_agent_done_marker(
 /// exchange file) and DELETE it, so the token does not stay on the shared volume. Called only after
 /// the agent and every other process are dead. The returned header goes straight into the push and
 /// is never logged.
-fn await_push_token(out_dir: &Path, wait: Duration) -> Result<String, OrchestratorError> {
-    let path = out_dir.join(PUSH_TOKEN_FILE);
+fn await_push_token(
+    out_dir: &Path,
+    name: &str,
+    wait: Duration,
+) -> Result<String, OrchestratorError> {
+    let path = out_dir.join(name);
     if !wait_for_file(&path, wait, TOKEN_POLL) {
         return Err(OrchestratorError::TokenUnavailable(format!(
-            "no push token arrived within {}s of the agent-done marker",
+            "no push token arrived at {name} within {}s",
             wait.as_secs()
         )));
     }
-    let raw = read_exchange_file(out_dir, PUSH_TOKEN_FILE, EXCHANGE_TOKEN_MAX_BYTES)
+    let raw = read_exchange_file(out_dir, name, EXCHANGE_TOKEN_MAX_BYTES)
         .map_err(|error| OrchestratorError::TokenUnavailable(format!("read token file: {error}")))?
         .ok_or_else(|| {
             OrchestratorError::TokenUnavailable("token file vanished before it was read".into())
@@ -1652,7 +1821,9 @@ fn await_push_token(out_dir: &Path, wait: Duration) -> Result<String, Orchestrat
 pub fn wait_for_file(path: &Path, timeout: Duration, poll: Duration) -> bool {
     let deadline = std::time::Instant::now() + timeout;
     loop {
-        if path.exists() {
+        // `symlink_metadata`, not `exists`: a dangling symlink planted at the name must count as
+        // present, so the reader refuses it at once instead of the wait running out.
+        if path.symlink_metadata().is_ok() {
             return true;
         }
         if std::time::Instant::now() >= deadline {
@@ -2150,6 +2321,14 @@ mod tests {
     use crate::seller_git::snapshot_delivery_at;
     use std::cell::RefCell;
     use std::fs;
+
+    /// [`push_token_request_name`]`(1)`, as a `&'static str` for the reader tables.
+    const REQUEST_1: &str = "push-token-request-1";
+
+    #[test]
+    fn request_1_is_the_first_numbered_request() {
+        assert_eq!(push_token_request_name(1), REQUEST_1);
+    }
 
     const JOB_HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const DATE: i64 = 1_700_000_000;
@@ -2887,22 +3066,22 @@ mod tests {
             Duration::from_secs(3),
         );
         assert!(minter("https://evil.example/git/job.git").is_err());
-        assert!(!root.join(PUSH_TOKEN_REQUEST).exists());
+        assert!(!root.join(push_token_request_name(1)).exists());
         let out = root.clone();
         let host = std::thread::spawn(move || {
             for previous in 0..2 {
                 assert!(wait_for_file(
-                    &out.join(PUSH_TOKEN_REQUEST),
+                    &out.join(push_token_request_name(previous + 1)),
                     Duration::from_secs(3),
                     Duration::from_millis(5)
                 ));
                 assert_eq!(
-                    read_push_token_request(&out, NONCE, previous).unwrap(),
+                    take_push_token_request(&out, NONCE, previous).unwrap(),
                     Some(previous + 1)
                 );
-                std::fs::remove_file(out.join(PUSH_TOKEN_REQUEST)).unwrap();
-                write_secret_file(
-                    &out.join(PUSH_TOKEN_FILE),
+                answer_push_token_request(
+                    &out,
+                    previous + 1,
                     &format!("Nostr fresh-{}", previous + 1),
                 )
                 .unwrap();
@@ -2932,8 +3111,258 @@ mod tests {
         host.join().unwrap();
         assert_eq!(result, "delivered");
         assert_eq!(headers, ["Nostr fresh-1", "Nostr fresh-2"]);
-        assert!(!root.join(PUSH_TOKEN_FILE).exists());
+        for sequence in 1..=2 {
+            assert!(
+                !root.join(push_token_reply_name(sequence)).exists(),
+                "reply consumed"
+            );
+            assert!(
+                !root.join(push_token_request_name(sequence)).exists(),
+                "request taken"
+            );
+        }
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    // The colima race, both directions. The host took request n, but the container's side of the
+    // shared folder still shows it for a moment: simulated by putting a copy back after the host's
+    // production step took it. The container deleted the readiness token and reply n, but the
+    // host's side still shows them: simulated by copies left in place before every answer. With one
+    // reused name the next request (or reply) found the stale one and was refused ("already
+    // exists"), which closed the channel; with numbered names each leg has names of its own.
+    #[test]
+    fn a_consumed_request_still_visible_does_not_block_the_next_one() {
+        let root = fresh_root("refresh-stale-view");
+        let remote = "https://relay.example/git/owner/job.git";
+        let minter = fresh_push_minter(
+            root.clone(),
+            NONCE.into(),
+            remote.into(),
+            Duration::from_secs(3),
+        );
+        let out = root.clone();
+        let host = std::thread::spawn(move || {
+            for previous in 0..3 {
+                assert!(wait_for_file(
+                    &out.join(push_token_request_name(previous + 1)),
+                    Duration::from_secs(3),
+                    Duration::from_millis(5)
+                ));
+                let request = fs::read(out.join(push_token_request_name(previous + 1))).unwrap();
+                assert_eq!(
+                    take_push_token_request(&out, NONCE, previous).unwrap(),
+                    Some(previous + 1)
+                );
+                // The stale views: the taken request, the readiness token, the previous reply.
+                fs::write(out.join(push_token_request_name(previous + 1)), &request).unwrap();
+                let _ = fs::write(out.join(PUSH_TOKEN_FILE), "Nostr stale-readiness");
+                if previous > 0 {
+                    let _ = fs::write(out.join(push_token_reply_name(previous)), "Nostr stale");
+                }
+                answer_push_token_request(
+                    &out,
+                    previous + 1,
+                    &format!("Nostr leg-{}", previous + 1),
+                )
+                .unwrap();
+            }
+        });
+        let headers: Vec<String> = (0..3).map(|_| minter(remote).expect("leg token")).collect();
+        host.join().unwrap();
+        assert_eq!(headers, ["Nostr leg-1", "Nostr leg-2", "Nostr leg-3"]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn numbered_handoff_names_are_distinct_and_recognised() {
+        assert_eq!(push_token_request_name(1), "push-token-request-1");
+        assert_eq!(push_token_reply_name(1), "push-token-1");
+        assert_ne!(push_token_reply_name(1), PUSH_TOKEN_FILE);
+        for name in ["push-token-request-1", "push-token-12", "push-token-3.tmp"] {
+            assert!(is_numbered_handoff_name(name), "{name}");
+        }
+        for name in [
+            PUSH_TOKEN_FILE,
+            PUSH_TOKEN_REQUEST,
+            "push-token-",
+            "push-token-x",
+            "push-token-request-",
+            "outcome.json",
+        ] {
+            assert!(!is_numbered_handoff_name(name), "{name}");
+        }
+    }
+
+    // Numbered requests and replies a job planted (or an earlier session turn left) are cleared
+    // before the marker, like the fixed names, whatever their type; other files stay.
+    #[cfg(unix)]
+    #[test]
+    fn planted_numbered_handoff_files_are_removed_before_the_marker() {
+        let root = fresh_root("planted-numbered");
+        let files = [
+            push_token_request_name(1),
+            push_token_reply_name(2),
+            format!("{}.tmp", push_token_reply_name(3)),
+            format!("{}.tmp", push_token_request_name(4)),
+        ];
+        for name in &files {
+            fs::write(root.join(name), "planted").unwrap();
+        }
+        let dir = push_token_request_name(5);
+        fs::create_dir_all(root.join(&dir).join("nested")).unwrap();
+        fs::write(root.join(&dir).join("nested").join("f"), "x").unwrap();
+        let link = push_token_reply_name(6);
+        std::os::unix::fs::symlink(root.join("keep.txt"), root.join(&link)).unwrap();
+        let dangling = push_token_reply_name(7);
+        std::os::unix::fs::symlink(root.join("missing"), root.join(&dangling)).unwrap();
+        let fifo = push_token_request_name(8);
+        let c = std::ffi::CString::new(root.join(&fifo).as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `mkfifo` reads a NUL-terminated path and a mode, and touches no memory of ours.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        fs::write(root.join("keep.txt"), "x").unwrap();
+        remove_planted_exchange_files(&root);
+        for name in files.iter().chain([&dir, &link, &dangling, &fifo]) {
+            assert!(root.join(name).symlink_metadata().is_err(), "{name}");
+        }
+        assert_eq!(fs::read_to_string(root.join("keep.txt")).unwrap(), "x");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // The host reads only the next request: a request that skips a sequence is not answered (and
+    // not consumed); the container waiting on the skipped one times out and closes the channel.
+    #[test]
+    fn a_skipped_request_is_never_read_or_taken() {
+        let root = fresh_root("refresh-skip");
+        let json = serde_json::to_string(&PushTokenRequest {
+            nonce: NONCE.into(),
+            sequence: 2,
+        })
+        .unwrap();
+        fs::write(root.join(push_token_request_name(2)), json).unwrap();
+        assert_eq!(read_push_token_request(&root, NONCE, 0).unwrap(), None);
+        assert_eq!(take_push_token_request(&root, NONCE, 0).unwrap(), None);
+        assert!(root.join(push_token_request_name(2)).exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // A dangling symlink planted at a reply name is seen at once and refused as tampering, not
+    // waited on until the hand-off times out.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_reply_is_refused_without_waiting() {
+        let root = fresh_root("refresh-dangling");
+        std::os::unix::fs::symlink(root.join("missing"), root.join(push_token_reply_name(1)))
+            .unwrap();
+        let started = std::time::Instant::now();
+        let error = await_push_token(&root, &push_token_reply_name(1), Duration::from_secs(30))
+            .expect_err("a symlink is never a token");
+        assert!(started.elapsed() < Duration::from_secs(5), "{error}");
+        assert!(error.to_string().contains("symlink"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    // The production push path stops at the first attempt once the hand-off closed, and reports
+    // the hand-off failure itself. Reverting the retry stop (or passing no flag) makes this three
+    // attempts.
+    #[test]
+    fn the_delivery_push_stops_retrying_once_the_handoff_closed() {
+        let (root, workdir, branch, gated) = agent_repo_with_delivery("handoff-stop");
+        let io = root.join("handoff-io");
+        fs::create_dir_all(&io).unwrap();
+        let remote = "https://relay.example/git/owner/job.git";
+        // No host answers: the first leg's hand-off times out at once and closes the channel.
+        let (mint, closed) =
+            fresh_push_minter_with_state(io.clone(), NONCE.into(), remote.into(), Duration::ZERO);
+        let policy = PushRetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let err = git_transport::with_container_push_http(|| {
+            push_delivery_with_minter(
+                &workdir,
+                remote,
+                &branch,
+                Some(mint),
+                Some(&closed),
+                &policy,
+                &gated,
+            )
+        })
+        .expect_err("no token, no push");
+        assert!(
+            matches!(err, OrchestratorError::PushExhausted { attempts: 1, .. }),
+            "{err}"
+        );
+        assert!(err.to_string().contains("push token reply 1"), "{err}");
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // A failed hand-off closes the channel, flags it so the push stops retrying, and every later
+    // leg names the first failure instead of only "channel closed".
+    #[test]
+    fn a_closed_handoff_keeps_its_first_failure_and_stops_retries() {
+        let root = fresh_root("refresh-closed-cause");
+        let remote = "https://relay.example/git/owner/job.git";
+        let (minter, closed) =
+            fresh_push_minter_with_state(root.clone(), NONCE.into(), remote.into(), Duration::ZERO);
+        let io = TransportError::Io("reset".into());
+        assert!(retryable_unless_handoff_closed(&io, Some(&closed)));
+        let first = minter(remote).expect_err("no host response");
+        assert!(first.contains("no push token arrived"), "{first}");
+        assert!(closed.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!retryable_unless_handoff_closed(&io, Some(&closed)));
+        assert!(retryable_unless_handoff_closed(&io, None));
+        let later = minter(remote).expect_err("closed");
+        assert!(later.contains("channel closed"), "{later}");
+        assert!(later.contains(&first), "{later}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn an_exhausted_push_reports_its_first_error_when_it_differs() {
+        let policy = PushRetryPolicy {
+            max_attempts: 3,
+            base_delay: Duration::ZERO,
+            max_delay: Duration::ZERO,
+        };
+        let err = push_with_retry(
+            &policy,
+            |attempt| {
+                Err(TransportError::Io(if attempt == 1 {
+                    "the real cause".into()
+                } else {
+                    "a consequence".into()
+                }))
+            },
+            default_is_retryable,
+            |_| {},
+            |d| d,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(
+            text.contains("first error: io error: the real cause"),
+            "{text}"
+        );
+        assert!(
+            text.contains("last error: io error: a consequence"),
+            "{text}"
+        );
+        let err = push_with_retry(
+            &policy,
+            |_| Err(TransportError::Io("same".into())),
+            default_is_retryable,
+            |_| {},
+            |d| d,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, OrchestratorError::PushExhausted { first: None, .. }),
+            "{err}"
+        );
+        assert!(!err.to_string().contains("first error"), "{err}");
     }
 
     #[test]
@@ -2944,13 +3373,13 @@ mod tests {
         assert!(minter(remote).is_err(), "no host response");
         // The host answers after the wait ended. This must never become authorization for
         // another wire request, even though it has the right header shape and destination.
-        std::fs::remove_file(root.join(PUSH_TOKEN_REQUEST)).unwrap();
-        write_secret_file(&root.join(PUSH_TOKEN_FILE), "Nostr late-reply").unwrap();
+        std::fs::remove_file(root.join(push_token_request_name(1))).unwrap();
+        write_secret_file(&root.join(push_token_reply_name(1)), "Nostr late-reply").unwrap();
         let error = minter(remote).expect_err("the timed-out channel stays closed");
         assert!(error.contains("channel closed"));
-        assert!(!root.join(PUSH_TOKEN_REQUEST).exists());
+        assert!(!root.join(push_token_request_name(2)).exists());
         assert!(
-            root.join(PUSH_TOKEN_FILE).exists(),
+            root.join(push_token_reply_name(1)).exists(),
             "late header was not consumed"
         );
         std::fs::remove_dir_all(root).unwrap();
@@ -2970,11 +3399,11 @@ mod tests {
                 sequence,
             })
             .unwrap();
-            std::fs::write(root.join(PUSH_TOKEN_REQUEST), json).unwrap();
+            std::fs::write(root.join(push_token_request_name(previous + 1)), json).unwrap();
             assert!(read_push_token_request(&root, NONCE, previous).is_err());
         }
         std::fs::write(
-            root.join(PUSH_TOKEN_REQUEST),
+            root.join(push_token_request_name(1)),
             vec![b'x'; EXCHANGE_MARKER_MAX_BYTES + 1],
         )
         .unwrap();
@@ -3483,7 +3912,8 @@ mod tests {
         assert_eq!(
             classify(OrchestratorError::PushExhausted {
                 attempts: 1,
-                last: "x".into()
+                last: "x".into(),
+                first: None,
             }),
             Phase1Status::PushFailed
         );
@@ -3603,7 +4033,7 @@ mod tests {
                 valid_outcome,
             ),
             (
-                PUSH_TOKEN_REQUEST,
+                REQUEST_1,
                 |io| read_push_token_request(io, NONCE, 0).map(|_| ()),
                 serde_json::to_string(&PushTokenRequest {
                     nonce: NONCE.into(),
@@ -3683,7 +4113,7 @@ mod tests {
             (AGENT_DONE_MARKER, EXCHANGE_MARKER_MAX_BYTES),
             (DELIVERY_OID_FILE, EXCHANGE_OID_MAX_BYTES),
             (OUTCOME_FILE, EXCHANGE_OUTCOME_MAX_BYTES),
-            (PUSH_TOKEN_REQUEST, EXCHANGE_MARKER_MAX_BYTES),
+            (REQUEST_1, EXCHANGE_MARKER_MAX_BYTES),
         ];
         for (name, read, _) in host_readers() {
             let cap = caps.iter().find(|(n, _)| *n == name).expect("a cap per file").1;
