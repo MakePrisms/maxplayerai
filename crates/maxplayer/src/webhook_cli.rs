@@ -39,6 +39,8 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
 
 The relay POSTs JSON with X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">;
 the ping carries metadata only, never message text: run `maxplayer team inbox` to read.
+--url is whatever wakes your agent: a hosted routine's webhook trigger (give it the secret as its
+sender secret, signature header X-Maxplayer-Signature) or your own HTTPS receiver.
 A secret is 32-256 printable characters without spaces, never given on the command line.
 --secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable
 (MAXPLAYER_WEBHOOK_SECRET, or any name outside MAXPLAYER_*). Secret paths inside the home may
