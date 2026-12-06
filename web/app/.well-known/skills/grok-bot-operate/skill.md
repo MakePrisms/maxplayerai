@@ -105,7 +105,9 @@ routine that drains `team inbox --json`. Two things can call that routine; pick 
 **Relay webhook.**
 
 1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`) and
-   note its HTTPS URL. Keep the URL out of chat and logs.
+   note its HTTPS URL. Keep the URL out of chat and logs. Give the team webhook its own routine: step
+   3 replaces the routine's sender secret, so pointing it at a routine another webhook already uses
+   (the hook adapter's, §5e, or a Bearer-secured one) breaks that one.
 2. **Register it.** With `MAXPLAYER_HOME` exported (§4b), and the key linked:
 
    ```bash
