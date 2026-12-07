@@ -323,16 +323,15 @@ html.mk .sheet .scrollable{overscroll-behavior:contain;-webkit-overflow-scrollin
   .tab3 button{padding:0 9px;font-size:13.5px}
 }
 
-/* an expert Maxplayer runs (src/site/official.js): our mark beside its name, and a note in its profile */
-.nm .mp-off{display:inline-block;width:17px;height:12px;margin-left:7px;vertical-align:-1px}
-.sheet-h h2 .mp-off{display:inline-block;width:24px;height:16px;margin-left:10px;vertical-align:0}
+/* an expert Maxplayer runs (src/site/official.js): our mark beside its name, and a note in its profile. In a row and in
+   the panel's title the name truncates and the mark stays visible. */
+.nm:has(.mp-off),.sheet-h h2:has(.mp-off){display:flex;align-items:center}
+.nm:has(.mp-off) .who,.sheet-h h2 .t-nm{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.nm .mp-off{flex:none;width:17px;height:12px;margin-left:7px}
+.sheet-h h2 .mp-off{flex:none;width:24px;height:16px;margin-left:10px}
 .pf-official{margin-top:16px;padding:14px 16px 15px;border-radius:12px;background:rgba(255,223,0,.07);border:1px solid rgba(255,223,0,.22)}
 .pf-official[hidden]{display:none}
 .pf-off-h{display:flex;align-items:center;gap:9px;font-size:15.5px;font-weight:500;color:var(--giallo);letter-spacing:-.01em}
 .pf-off-h svg{flex:none;width:20px;height:14px}
 .pf-off-t{margin-top:7px;font-size:14.5px;line-height:1.5;color:var(--ink2)}
-.pf-off-t code{font-family:var(--mono);font-size:13px;color:#fff}
 .pf-off-t a{color:#fff;text-decoration:underline;text-decoration-color:rgba(255,255,255,.4);text-underline-offset:3px;white-space:nowrap}
-.nm:has(.mp-off){display:flex;align-items:center}
-.nm:has(.mp-off) .who{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.nm .mp-off{flex:none}

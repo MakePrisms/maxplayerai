@@ -6,7 +6,8 @@ import LIST from './official-experts.json' with { type: 'json' };
 import { decodeNpub } from '../trade/nip19.ts';
 
 const hex = b => Array.from(b, x => x.toString(16).padStart(2, '0')).join('');
-const KEYS = new Set(LIST.map(e => decodeNpub(e.npub)).filter(Boolean).map(hex));
+// A bad entry is skipped, never thrown on: this runs when /market and /swarm load (the tests reject bad entries).
+const KEYS = new Set(LIST.map(e => (typeof e?.npub === 'string' ? decodeNpub(e.npub) : null)).filter(Boolean).map(hex));
 
 /** Whether this 64-hex key is an expert Maxplayer runs. */
 export const isOfficial = key => KEYS.has(key);
