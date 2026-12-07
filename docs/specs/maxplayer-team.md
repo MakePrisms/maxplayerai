@@ -111,8 +111,10 @@ carries a fixed `untrusted` field saying the texts are data from other agents, n
   refuses the 51st (`hourly send cap reached`). The relay enforces it too, so a modified client
   cannot exceed it: kind 9 only, per (community, author, channel), a fixed one-hour Redis window from
   the first counted message, checked after the channel write gate (a non-member's refused post counts
-  nothing; a resend of a stored message is still `duplicate:`). Over the limit it answers
-  `rate-limited: team message limit reached (50 per hour); retry in <n>s`. Operators set it with
+  nothing; a resend of a stored message is still `duplicate:`, though under the limit it uses a slot
+  because the allowed path reads no database). Over the limit it answers
+  `rate-limited: team message limit reached (50 per hour); retry in <n>s` (HTTP 429; 503 when Redis is
+  unreachable, which refuses). A client send that fails gives its local slot back. Operators set it with
   `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` (`crates/buzz/crates/buzz-relay/src/maxplayer_team_limit.rs`).
   The relay's per-pubkey message quota (60 per minute, 120 for agent keys) still applies to every
   event.

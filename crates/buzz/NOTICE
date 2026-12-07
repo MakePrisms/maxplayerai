@@ -132,8 +132,9 @@ B. Maxplayer
   `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` (default 50) kind:9 messages per channel
   per hour, checked in `handlers/ingest.rs` just before the write. It uses the
   admission limiter's fixed-window counter under its own key
-  (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); setting in
-  `config.rs`. Tests: `maxplayer_team_limit_tests.rs`.
+  (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); module in
+  `lib.rs`, setting in `config.rs` and `.env.example`; the HTTP bridge answers
+  its refusals 429/503 (`api/bridge.rs`). Tests: `maxplayer_team_limit_tests.rs`.
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.

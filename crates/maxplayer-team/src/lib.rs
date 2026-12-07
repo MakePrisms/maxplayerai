@@ -1580,10 +1580,10 @@ impl Home {
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
+        let hour = now() / 3600;
         {
             let _lock = self.lock()?;
             let mut state = self.load()?;
-            let hour = now() / 3600;
             if state.sent_hour != hour {
                 state.sent_hour = hour;
                 state.sent.clear();
@@ -1595,11 +1595,30 @@ impl Home {
             *count += 1;
             self.save(&state)?;
         }
-        let client = self.connect().await?;
-        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
-        client.shutdown().await;
-        let event = result?;
+        let result = match self.connect().await {
+            Ok(client) => {
+                let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
+                client.shutdown().await;
+                result
+            }
+            Err(error) => Err(error),
+        };
         let _lock = self.lock()?;
+        let event = match result {
+            Ok(event) => event,
+            Err(error) => {
+                // Not posted: give the slot back, so a relay refusal or an unreachable relay does
+                // not use up this hour's sends. A failed save keeps the stricter count.
+                let mut state = self.load()?;
+                if state.sent_hour == hour {
+                    if let Some(count) = state.sent.get_mut(&channel) {
+                        *count = count.saturating_sub(1);
+                    }
+                    let _ = self.save(&state);
+                }
+                return Err(error);
+            }
+        };
         self.append(&Stored { channel, event: event.clone(), verdict: None, error: None })?;
         Ok(event.id.to_hex())
     }

@@ -1672,10 +1672,13 @@ async fn submit_event_authed(
             // its fixed prefix code, the response body the full message.
             let reason = reject_code(&msg);
             crate::handlers::ingest::reject_with_transport("http", "invalid");
+            // MAXPLAYER: the per-team message limit answers 429/503, like the admission quotas.
+            let status =
+                crate::maxplayer_team_limit::http_status(&msg).unwrap_or(StatusCode::BAD_REQUEST);
             SubmitOutcome::Rejected {
                 kind: kind_u32,
                 reason,
-                response: api_error(StatusCode::BAD_REQUEST, &msg),
+                response: api_error(status, &msg),
             }
         }
         Err(IngestError::CanvasConflict(msg)) => {

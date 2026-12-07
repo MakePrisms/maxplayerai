@@ -377,17 +377,38 @@ async fn the_send_cap_is_per_team_per_utc_hour() {
     let posted = client.fetch_events(Filter::new().kind(Kind::Custom(9)), Duration::from_secs(1)).await.unwrap();
     assert!(posted.is_empty(), "a refused send reaches no relay");
 
+    // Another team keeps its own count.
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(OTHER.into(), Team { name: "other".into(), channel: OTHER.into(), creator: "ab".repeat(32), open: false, team_name: None });
+        h.save(&s).unwrap();
+    }
+    h.send("other", "hi").await.unwrap();
+    assert_eq!(h.load().unwrap().sent.get(OTHER), Some(&1));
+
     set(hour - 1, SEND_HOURLY_CAP);
     h.send("crew", "hi").await.unwrap();
     let s = h.load().unwrap();
     assert_eq!((s.sent_hour, s.sent.get(CH)), (hour, Some(&1)));
 }
+/// A send that does not reach the relay gives its slot back.
+#[tokio::test]
+async fn a_failed_send_does_not_use_a_slot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), "ws://127.0.0.1:9");
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
+    join_crew(&h);
+    assert!(h.send("crew", "hi").await.is_err());
+    assert_eq!(h.load().unwrap().sent.get(CH).copied().unwrap_or(0), 0);
+}
 /// A home written before the hourly cap stored the UTC day as `sent_day`: it reads as an hour
 /// long past, so its counts start over.
 #[test]
 fn an_old_sent_day_reads_as_a_past_hour() {
-    let s: State = serde_json::from_str(&format!(r#"{{"sent_day": {}, "sent": {{"{CH}": 50}}}}"#, now() / 86400)).unwrap();
-    assert_eq!(s.sent_hour, now() / 86400);
+    let day = now() / 86400;
+    let s: State = serde_json::from_str(&format!(r#"{{"sent_day": {day}, "sent": {{"{CH}": 50}}}}"#)).unwrap();
+    assert_eq!(s.sent_hour, day);
     assert!(s.sent_hour < now() / 3600);
 }
 fn delivered(h: &Home) -> usize {

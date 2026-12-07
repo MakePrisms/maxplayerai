@@ -206,3 +206,94 @@ async fn a_refused_non_member_creates_no_counter() {
     assert_eq!(reason, "restricted: not a channel member");
     assert_eq!(f.counter(&outsider, team).await, None);
 }
+
+#[test]
+fn http_refusals_are_429_and_503_and_others_stay_400() {
+    use axum::http::StatusCode;
+    let quota = format!("rate-limited: team message limit reached ({LIMIT} per hour); retry in 9s");
+    assert_eq!(
+        super::http_status(&quota),
+        Some(StatusCode::TOO_MANY_REQUESTS)
+    );
+    assert_eq!(
+        super::http_status(super::UNAVAILABLE),
+        Some(StatusCode::SERVICE_UNAVAILABLE)
+    );
+    for other in [
+        "restricted: not a channel member",
+        "rate-limited: quota exceeded; retry in 3s",
+        "invalid: channel is archived",
+    ] {
+        assert_eq!(super::http_status(other), None, "{other}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_soft_deleted_message_resent_past_the_limit_is_a_duplicate() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let team = f.team(&owner, &[]).await;
+    let first = message(&owner, team);
+    f.accepted(&owner, first.clone()).await;
+    let deletion = signed(&owner, 5, "", &[&["e", &first.id.to_hex()]]);
+    f.accepted(&owner, deletion).await;
+    let deleted = f
+        .state
+        .db
+        .get_event_by_id(f.tenant.community(), first.id.as_bytes())
+        .await
+        .unwrap();
+    assert!(deleted.is_none(), "the message is soft-deleted");
+    for _ in 1..LIMIT {
+        f.accepted(&owner, message(&owner, team)).await;
+    }
+    retry_secs(&f.refused(&owner, message(&owner, team)).await);
+    assert_eq!(f.accepted(&owner, first).await, "duplicate:");
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn the_limit_reopens_when_its_window_expires() {
+    let f = fixture().await;
+    let owner = Keys::generate();
+    let team = f.team(&owner, &[]).await;
+    for _ in 1..=LIMIT {
+        f.accepted(&owner, message(&owner, team)).await;
+    }
+    retry_secs(&f.refused(&owner, message(&owner, team)).await);
+    let mut redis = f.state.redis_pool.clone();
+    let _: () = redis::cmd("PEXPIRE")
+        .arg(key(&f.tenant, &owner.public_key(), team))
+        .arg(200)
+        .query_async(&mut redis)
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    f.accepted(&owner, message(&owner, team)).await;
+    assert_eq!(f.counter(&owner, team).await, Some(1));
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn an_unreachable_counter_refuses_and_stores_nothing() {
+    let mut f = fixture().await;
+    let owner = Keys::generate();
+    let team = f.team(&owner, &[]).await;
+    let mut state = (*f.state).clone();
+    let dead = buzz_pubsub::redis_connection("redis://127.0.0.1:2").expect("lazy connection");
+    state.admission_rate_limiter = Arc::new(buzz_pubsub::rate_limiter::RedisRateLimiter::new(dead));
+    f.state = Arc::new(state);
+    let sent = message(&owner, team);
+    assert_eq!(
+        f.refused(&owner, sent.clone()).await,
+        "rate-limited: shared admission unavailable"
+    );
+    let stored = f
+        .state
+        .db
+        .get_event_by_id_including_deleted(f.tenant.community(), sent.id.as_bytes())
+        .await
+        .unwrap();
+    assert!(stored.is_none(), "a refused message is not stored");
+}
