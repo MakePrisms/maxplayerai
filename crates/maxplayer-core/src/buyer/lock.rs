@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct HomeLock {
     path: PathBuf,
-    // Held for the RAII lifetime: closing the descriptor releases the flock.
+    // Held for the RAII lifetime: `Drop` unlocks the flock, then the descriptor closes.
     _file: File,
 }
 
@@ -89,6 +89,16 @@ impl HomeLock {
     }
 }
 
+impl Drop for HomeLock {
+    /// Unlock explicitly instead of relying on the close: a child that another thread is spawning
+    /// holds a copy of every descriptor until it execs, and a close alone leaves the flock held
+    /// through that copy. `LOCK_UN` releases it for every copy at once.
+    fn drop(&mut self) {
+        // Safety: plain libc call on the descriptor `_file` still owns.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,6 +127,24 @@ mod tests {
         drop(first);
         let third = HomeLock::acquire(&path).expect("acquire after release");
         drop(third);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Dropping the lock frees it at once even while another copy of its descriptor is open, as in
+    /// a child another thread is spawning. RED ON REVERT: remove `Drop` and the copy keeps it.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_spawning_child_still_holds_a_copy() {
+        let path = temp_lock("inherited-copy");
+        let _ = std::fs::remove_file(&path);
+        let held = HomeLock::acquire(&path).expect("acquire");
+        // Safety: dup of a valid descriptor; the copy shares the open file description.
+        let copy = unsafe { libc::dup(held._file.as_raw_fd()) };
+        assert!(copy >= 0, "dup");
+        drop(held);
+        let again = HomeLock::acquire(&path).expect("a new daemon takes it while the copy is open");
+        drop(again);
+        // Safety: closes the descriptor this test dup'd above.
+        unsafe { libc::close(copy) };
         let _ = std::fs::remove_file(&path);
     }
 }
