@@ -24,26 +24,50 @@ pub const REASON_MAX_CHARS: usize = 120;
 /// The flag is a few hundred bytes; a larger file is not the document we expect.
 const FLAG_MAX_BYTES: u64 = 4 * 1024;
 
-/// Read the maintenance flag at `path`. `None` when there is no flag, or it is not a regular file,
-/// is larger than [`FLAG_MAX_BYTES`], or is not UTF-8. A blocking read of one small local file.
+/// How long shutdown waits for the flag read before sending a plain restart notice.
+const FLAG_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Read the maintenance flag at `path`. `None` when there is no flag, or it is a symlink or not a
+/// regular file, is larger than [`FLAG_MAX_BYTES`], or is not UTF-8 (the maintenance CLI refuses a
+/// symlinked flag too). The file is opened once and the read is bounded, so a file swapped after
+/// the check cannot make it read more. A blocking read of one small local file.
 pub fn read_flag(path: &Path) -> Option<String> {
-    let metadata = std::fs::metadata(path).ok()?;
+    use std::io::Read as _;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > FLAG_MAX_BYTES {
         return None;
     }
-    let text = std::fs::read_to_string(path).ok()?;
+    let mut text = String::new();
+    file.take(FLAG_MAX_BYTES + 1)
+        .read_to_string(&mut text)
+        .ok()?;
     (text.len() as u64 <= FLAG_MAX_BYTES).then_some(text)
 }
 
 /// Send the shutdown notice to every live connection, when the relay is configured with a flag path
 /// (`MAXPLAYER_MAINTENANCE_FLAG`; `None` sends nothing, the upstream behaviour). Returns how many
 /// connections it was queued on and the text.
-pub fn send(
+///
+/// The flag is read off the async runtime and given [`FLAG_READ_TIMEOUT`]; a read that does not
+/// finish in time sends the plain restart notice.
+pub async fn send(
     flag_path: Option<&Path>,
     connections: &crate::state::ConnectionManager,
     now: DateTime<Utc>,
 ) -> Option<(usize, String)> {
-    let flag = read_flag(flag_path?);
+    let path = flag_path?.to_path_buf();
+    let flag = tokio::time::timeout(
+        FLAG_READ_TIMEOUT,
+        tokio::task::spawn_blocking(move || read_flag(&path)),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .flatten();
     let notice = shutdown_notice(flag.as_deref(), now);
     Some((connections.broadcast_notice(&notice), notice))
 }
@@ -55,7 +79,7 @@ pub fn shutdown_notice(flag: Option<&str>, now: DateTime<Utc>) -> String {
             format!("{NOTICE_PREFIX}planned maintenance until {until}; reconnect after it ends")
         }
         Some((until, reason)) => format!(
-            "{NOTICE_PREFIX}planned maintenance until {until} (reason: \"{reason}\"); reconnect \
+            "{NOTICE_PREFIX}planned maintenance until {until} (reason: {reason:?}); reconnect \
              after it ends"
         ),
         None => format!("{NOTICE_PREFIX}the relay is restarting; reconnect in a few seconds"),
@@ -81,9 +105,12 @@ fn planned_window(document: &str, now: DateTime<Utc>) -> Option<(String, String)
         .and_then(serde_json::Value::as_str)
         .map(clean_reason)
         .unwrap_or_default();
-    // `until` is shown as the host wrote it, but only after it parsed as a timestamp, so it can
-    // carry no prose of its own.
-    Some((until.to_owned(), reason))
+    // `until` is re-rendered from the parsed instant (`YYYY-MM-DDTHH:MM:SSZ`), never echoed: RFC 3339
+    // allows long fractions and offsets the client's strict format does not.
+    Some((
+        until_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        reason,
+    ))
 }
 
 /// The reason as shown: invisible format characters dropped, control characters (and the Unicode
@@ -205,6 +232,20 @@ mod tests {
             !notice.contains('\n') && !notice.contains('\u{202e}'),
             "{notice}"
         );
+        // A quote in the reason is escaped, so it cannot close the quoted reason early.
+        assert!(
+            notice.contains(r#"(reason: "line one [\"EVENT\"]")"#),
+            "{notice}"
+        );
+    }
+
+    #[test]
+    fn until_is_rerendered_in_the_canonical_form() {
+        let notice = shutdown_notice(
+            Some(&flag("2026-12-04t19:50:00.123456789123+01:30", "x")),
+            now(),
+        );
+        assert!(notice.contains("until 2026-12-04T18:20:00Z "), "{notice}");
     }
 
     #[tokio::test]
@@ -212,12 +253,13 @@ mod tests {
         use std::sync::atomic::AtomicU8;
         use std::sync::Arc;
         let manager = crate::state::ConnectionManager::new();
-        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        // The notice rides the control channel (`rx` here); the data channel is unused.
+        let (ctrl_tx, mut rx) = tokio::sync::mpsc::channel(8);
         let cancel = tokio_util::sync::CancellationToken::new();
         manager.register(
             uuid::Uuid::new_v4(),
-            tx,
             tokio::sync::mpsc::channel(8).0,
+            ctrl_tx,
             tokio::sync::mpsc::channel(1).0,
             None,
             cancel.clone(),
@@ -229,7 +271,7 @@ mod tests {
         );
 
         assert_eq!(
-            send(None, &manager, now()),
+            send(None, &manager, now()).await,
             None,
             "no flag path: upstream behaviour"
         );
@@ -238,7 +280,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("buzz-shutdown-send-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("active.json");
-        let (sent, notice) = send(Some(&path), &manager, now()).expect("configured");
+        let (sent, notice) = send(Some(&path), &manager, now())
+            .await
+            .expect("configured");
         assert_eq!(sent, 1);
         assert_eq!(
             notice,
@@ -246,7 +290,9 @@ mod tests {
             "no flag file: a plain restart"
         );
         std::fs::write(&path, flag("2026-12-04T18:20:00Z", "relay upgrade")).unwrap();
-        let (_, notice) = send(Some(&path), &manager, now()).expect("configured");
+        let (_, notice) = send(Some(&path), &manager, now())
+            .await
+            .expect("configured");
         assert!(notice.contains("until 2026-12-04T18:20:00Z"), "{notice}");
         let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(frames.len(), 2);
@@ -265,6 +311,10 @@ mod tests {
         std::fs::write(&path, "x".repeat(FLAG_MAX_BYTES as usize + 1)).unwrap();
         assert_eq!(read_flag(&path), None, "oversized");
         assert_eq!(read_flag(&dir), None, "a directory is not a flag");
+        std::fs::write(&path, flag("2026-12-04T18:20:00Z", "relay upgrade")).unwrap();
+        let link = dir.join("link.json");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert_eq!(read_flag(&link), None, "a symlinked flag is refused");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

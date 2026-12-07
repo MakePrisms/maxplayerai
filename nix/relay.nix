@@ -264,7 +264,7 @@ in
       example = "/var/lib/maxplayer-maintenance/active.json";
       description = ''
         The planned-maintenance flag file (nix/maintenance.nix). When set, a graceful shutdown first
-        sends every connected client a NIP-01 NOTICE ("restarting: planned maintenance until …" while a
+        sends every connected Nostr websocket client a NIP-01 NOTICE ("restarting: planned maintenance until …" while a
         window is announced, else "restarting: the relay is restarting; …"), then closes with 1012 as
         before. The relay only reads it; the file must stay world-readable. Wires
         MAXPLAYER_MAINTENANCE_FLAG. null sends no notice.

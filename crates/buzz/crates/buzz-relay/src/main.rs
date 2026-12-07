@@ -2115,7 +2115,9 @@ async fn serve(
             shutdown_state.config.maxplayer_maintenance_flag.as_deref(),
             &drain_conn_manager,
             chrono::Utc::now(),
-        ) {
+        )
+        .await
+        {
             info!(connections = sent, %notice, "Sent shutdown NOTICE to live WebSocket connections");
         }
         // 5s grace: let K8s stop routing new traffic before we close listeners.

@@ -1081,7 +1081,7 @@ async fn nip11_or_ws_handler(
             // still reach here during the pre-drain grace window. Clients
             // treat the refusal as a normal dial failure and retry, landing
             // on a healthy pod.
-            if state.shutting_down.load(Ordering::Relaxed) {
+            if state.shutting_down.load(Ordering::Acquire) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "relay restarting").into_response();
             }
             // Capture the upgrade instant here — before the on_upgrade callback

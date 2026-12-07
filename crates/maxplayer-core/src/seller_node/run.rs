@@ -2527,6 +2527,25 @@ mod relay_maintenance_note_tests {
     }
 
     #[test]
+    fn restart_notices_are_printed_at_most_once_per_cooldown() {
+        use super::{RestartNoticeLog, RELAY_RESTART_NOTICE_COOLDOWN};
+        let t0 = tokio::time::Instant::now();
+        let notice = "restarting: the relay is restarting; reconnect in a few seconds";
+        let mut log = RestartNoticeLog::default();
+        assert_eq!(log.observe("auth-required: nope", t0), None, "other notices print nothing");
+        assert!(log.observe(notice, t0).is_some());
+        assert_eq!(log.observe(notice, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN - Duration::from_millis(1)),
+            None
+        );
+        assert!(log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN).is_some());
+        // Signing in again clears the cooldown: the next restart prints at once.
+        log.reset();
+        assert!(log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
     fn only_a_restart_notice_is_printed_and_it_is_cleaned() {
         use super::relay_restart_notice_line;
         assert_eq!(
@@ -5869,6 +5888,37 @@ fn relay_restart_notice_line(notice: &str) -> Option<String> {
         .then(|| format!("seller node relay NOTICE: {text}"))
 }
 
+/// Shortest gap between two printed restart notices: a relay (or anything able to inject frames)
+/// sending them in a loop gets one line per minute, not a flooded log.
+const RELAY_RESTART_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The run loop's printer for the relay's restart NOTICE: one line per
+/// [`RELAY_RESTART_NOTICE_COOLDOWN`], cleared when the node signs in again so the next restart
+/// is printed at once.
+#[derive(Default)]
+struct RestartNoticeLog {
+    last_printed: Option<tokio::time::Instant>,
+}
+
+impl RestartNoticeLog {
+    /// The line to print for this NOTICE at `now`, if any.
+    fn observe(&mut self, notice: &str, now: tokio::time::Instant) -> Option<String> {
+        if self
+            .last_printed
+            .is_some_and(|last| now.saturating_duration_since(last) < RELAY_RESTART_NOTICE_COOLDOWN)
+        {
+            return None;
+        }
+        let line = relay_restart_notice_line(notice)?;
+        self.last_printed = Some(now);
+        Some(line)
+    }
+
+    fn reset(&mut self) {
+        self.last_printed = None;
+    }
+}
+
 /// The run loop's planned-maintenance question: at most one in flight, spaced by
 /// [`MAINTENANCE_CHECK_INTERVAL`] after a "planned" answer and [`MAINTENANCE_RECHECK_INTERVAL`]
 /// otherwise. Dropping it (the run loop returning) aborts a question still in flight, so no line is
@@ -7748,6 +7798,7 @@ impl SellerNodeRunner {
         // When the relay socket drops, the host is asked whether the outage is announced
         // maintenance (spaced; see [`RelayMaintenanceNote`]). Dropped with this frame.
         let mut maintenance_note = RelayMaintenanceNote::default();
+        let mut restart_notice_log = RestartNoticeLog::default();
         // Heartbeat supervision (probe + publish + watchdog + recovery), single-flight.
         let mut supervision: Option<SupervisionFuture> = None;
         // Set while a recovery is reconnecting: nothing on the loop may issue a long-lived REQ then
@@ -8480,11 +8531,14 @@ impl SellerNodeRunner {
                         }
                         // The relay's graceful-shutdown warning (a `restarting:` NOTICE, sent before
                         // its 1012 close): one line, so the drop that follows reads as announced.
+                        // Only our relay's, at most one line per cooldown (see [`RestartNoticeLog`]).
                         Ok(RelayPoolNotification::Message {
+                            relay_url: notice_relay,
                             message: nostr_sdk::RelayMessage::Notice(notice),
-                            ..
-                        }) if relay_restart_notice_line(notice.as_ref()).is_some() => {
-                            if let Some(line) = relay_restart_notice_line(notice.as_ref()) {
+                        }) if notice_relay == parsed_relay => {
+                            if let Some(line) = restart_notice_log
+                                .observe(notice.as_ref(), tokio::time::Instant::now())
+                            {
                                 opline!("{line}");
                             }
                         }
@@ -8531,6 +8585,7 @@ impl SellerNodeRunner {
                             self.private_authenticated.store(true, std::sync::atomic::Ordering::Relaxed);
                             last_authenticated_at = tokio::time::Instant::now();
                             maintenance_note.reset();
+                            restart_notice_log.reset();
                             // A newly authenticated session earns a fresh retry budget: the budget
                             // exists to bound retries WITHIN a session, not to spend one forever.
                             restricted_retry_used.clear();

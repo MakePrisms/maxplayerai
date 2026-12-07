@@ -224,8 +224,8 @@ Limits: a reboot takes nginx down too, so for that part of the window clients ge
 connection.
 
 Connections that are already open get a warning first: when the relay stops gracefully
-(`systemctl stop`/restart, a switch that restarts it), it sends every connected client a NIP-01
-`NOTICE` at the start of its 5-second grace, then closes with `1012` as before. While a window is
+(`systemctl stop`/restart, a switch that restarts it), it sends every connected Nostr websocket
+client a NIP-01 `NOTICE` (huddle audio sockets speak their own protocol and get none) at the start of its 5-second grace, then closes with `1012` as before. While a window is
 announced the notice reads `restarting: planned maintenance until <until> (reason: "<reason>");
 reconnect after it ends`; otherwise `restarting: the relay is restarting; reconnect in a few seconds`.
 The relay reads the same flag file (`services.maxplayer.relay.maintenanceFlag`, set in
