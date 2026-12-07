@@ -91,9 +91,8 @@ fn reviewer_holds_a_posix_lock_on_the_database_inode() {
     let store = Store::open(&path).unwrap();
     // stat does not open/close a database descriptor and cannot cancel its locks.
     let meta = std::fs::metadata(&path).unwrap();
-    let locks = std::fs::read_to_string("/proc/locks").unwrap();
     let pid = std::process::id().to_string();
-    assert!(
+    let lists_our_lock = |locks: &str| {
         locks.lines().any(|line| {
             let fields: Vec<_> = line.split_whitespace().collect();
             if fields.len() < 6 || fields[1] != "POSIX" || fields[4] != pid {
@@ -106,7 +105,12 @@ fn reviewer_holds_a_posix_lock_on_the_database_inode() {
                 && u64::from_str_radix(dev_inode[1], 16).ok()
                     == Some(libc::minor(meta.dev()) as u64)
                 && dev_inode[2].parse::<u64>().ok() == Some(meta.ino())
-        }),
+        })
+    };
+    // The kernel pages /proc/locks by entry index, so locks other tests release between two pages
+    // can make one read skip our row; a lock held throughout shows up in one of a few reads.
+    assert!(
+        (0..4).any(|_| lists_our_lock(&std::fs::read_to_string("/proc/locks").unwrap())),
         "reviewer must retain a POSIX lock on reviews.sqlite while its store is alive"
     );
     drop(store);
