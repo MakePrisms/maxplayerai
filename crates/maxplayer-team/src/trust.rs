@@ -1,0 +1,433 @@
+//! Who a team message is from, who it is for, and whether this home trusts its sender
+//! (docs/specs/maxplayer-team.md §13). Everything here is computed by the client from signed data
+//! (the message's author key and `p` tags, the relay-signed member list) and the home's own trust
+//! list, so an agent reads the answers as fields instead of inferring them from message text.
+//!
+//! - `from_name` / `from_role`: the sender's member name and role from the last member list this
+//!   home read (`members`, `join`, `trust --members`, `send --to`, or an `inbox` that met a sender it
+//!   did not know). The name is the member's own choice: a label, never proof. `from` (the signing
+//!   key) is the proof.
+//! - `to` / `for_me`: the keys a sender addressed with `send --to` (signed `p` tags). Every member
+//!   still reads every message; `to` says who it is for, not who can see it.
+//! - `trusted` / `trusted_by`: set only by `maxplayer team trust`, which records a key, or the
+//!   members of a team at that moment, in local state. Never set by anything a message says.
+//! - `text_mentions`: member keys, key prefixes, npubs and member names found in the text, each
+//!   marked with whether it is the sender and whether it is this home: text that names a member
+//!   is not that member's message.
+use super::*;
+
+/// Most `send --to` targets on one message.
+pub const MAX_TO: usize = 20;
+/// A cached member list older than this is read again by the next `inbox` that has new messages
+/// in that team.
+pub const ROSTER_MAX_AGE: u64 = 3600;
+/// Shortest hex key prefix that counts as a key mention (`inbox` prints 8 characters).
+const MENTION_HEX_MIN: usize = 8;
+/// Shortest npub prefix that counts as a key mention (`npub1` plus 7 characters).
+const MENTION_NPUB_MIN: usize = 12;
+/// Shortest member name that is looked for in message text.
+const MENTION_NAME_MIN: usize = 3;
+const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+
+/// One member as the last member list this home read lists it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct KnownMember {
+    /// The member's own profile name (account-label rule): a label, not proof.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub role: String,
+}
+
+/// The last member list read for one team, by member key (the invite key left out).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct KnownRoster {
+    /// When it was read (or last tried), Unix seconds.
+    pub read_at: u64,
+    #[serde(default)]
+    pub members: BTreeMap<String, KnownMember>,
+}
+impl KnownRoster {
+    pub fn from_roster(roster: &Roster, at: u64) -> Self {
+        Self {
+            read_at: at,
+            members: roster
+                .members
+                .iter()
+                .filter(|m| !m.invite_key)
+                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone(), role: m.role.clone() }))
+                .collect(),
+        }
+    }
+}
+
+/// `trust <team> --members`: the team's member keys at that moment.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct MemberSnapshot {
+    pub at: u64,
+    #[serde(default)]
+    pub keys: BTreeSet<String>,
+}
+
+/// What this home trusts in one team or follow.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct TeamTrust {
+    /// `trust <team> <key>`: key -> when it was trusted.
+    #[serde(default)]
+    pub keys: BTreeMap<String, u64>,
+    /// `trust <team> --members`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub members: Option<MemberSnapshot>,
+}
+impl TeamTrust {
+    fn is_empty(&self) -> bool {
+        self.keys.is_empty() && self.members.is_none()
+    }
+}
+
+/// Whether this home trusts a message's sender in that channel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trust {
+    /// This home's own message.
+    You,
+    /// Trusted one by one (`trust <team> <key>`).
+    Key,
+    /// In the member snapshot (`trust <team> --members`).
+    Team,
+    /// Not trusted. `joined_after_trust`: the team has a member snapshot and this sender is not in
+    /// it, so it was added after the snapshot.
+    No { joined_after_trust: bool },
+}
+impl Trust {
+    pub fn trusted(&self) -> bool {
+        !matches!(self, Trust::No { .. })
+    }
+    pub fn by(&self) -> Option<&'static str> {
+        match self {
+            Trust::You => Some("you"),
+            Trust::Key => Some("key"),
+            Trust::Team => Some("team"),
+            Trust::No { .. } => None,
+        }
+    }
+}
+
+pub fn trust_of(state: &State, me: &str, channel: &str, author: &str) -> Trust {
+    if author == me {
+        return Trust::You;
+    }
+    let Some(t) = state.trust.get(channel) else {
+        return Trust::No { joined_after_trust: false };
+    };
+    if t.keys.contains_key(author) {
+        return Trust::Key;
+    }
+    match &t.members {
+        Some(s) if s.keys.contains(author) => Trust::Team,
+        Some(_) => Trust::No { joined_after_trust: true },
+        None => Trust::No { joined_after_trust: false },
+    }
+}
+
+/// The keys a message is addressed to: its `p` tags that name a valid key, in order, once each.
+/// Empty means the whole team.
+pub fn addressed_to(event: &Event) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for tag in event.tags.iter() {
+        let s = tag.as_slice();
+        if s.first().map(String::as_str) != Some("p") {
+            continue;
+        }
+        if let Some(key) = s.get(1).filter(|k| is_hex(k, 32) && PublicKey::from_hex(k).is_ok()) {
+            if !out.contains(key) {
+                out.push(key.clone());
+            }
+        }
+    }
+    out
+}
+
+/// One member named in a message's text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Mention {
+    pub pubkey: String,
+    /// The member's own name (a label), when known.
+    pub name: Option<String>,
+    /// How the text names it: `key` (a full key, a key prefix of at least 8 hex characters, or an
+    /// npub or npub prefix) and/or `name`.
+    pub matched: Vec<&'static str>,
+    /// The key is the message's sender.
+    pub sender: bool,
+    /// The key is this home's.
+    pub you: bool,
+}
+
+/// Maximal runs of ASCII hex digits, lowercased.
+fn hex_runs(text: &str) -> Vec<String> {
+    let mut out = vec![];
+    let mut run = String::new();
+    for c in text.chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_hexdigit() {
+            run.push(c.to_ascii_lowercase());
+        } else if !run.is_empty() {
+            out.push(std::mem::take(&mut run));
+        }
+    }
+    out
+}
+/// `npub1…` tokens (bech32 characters after the prefix), lowercased.
+fn npub_tokens(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let mut out = vec![];
+    let mut rest = lower.as_str();
+    while let Some(i) = rest.find("npub1") {
+        let tail = &rest[i + 5..];
+        let n = tail.chars().take_while(|c| BECH32.contains(*c)).count();
+        out.push(format!("npub1{}", &tail[..n]));
+        rest = &tail[n..];
+    }
+    out
+}
+/// `name` occurs in `lower` (both ASCII-lowercased) as a whole word: no ASCII letter or digit
+/// right before or after it.
+fn has_word(lower: &str, name: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    while let Some(i) = lower[from..].find(name) {
+        let start = from + i;
+        let end = start + name.len();
+        let before = start.checked_sub(1).is_some_and(|j| bytes[j].is_ascii_alphanumeric());
+        let after = bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric());
+        if !before && !after {
+            return true;
+        }
+        from = start + 1;
+        while !lower.is_char_boundary(from) {
+            from += 1;
+        }
+    }
+    false
+}
+
+/// The members (`candidates`: key -> name) a message's text names, by key or by name, ordered by
+/// key. `sender` is the message's author and `me` this home's key.
+pub fn text_mentions(text: &str, candidates: &BTreeMap<String, Option<String>>, sender: &str, me: &str) -> Vec<Mention> {
+    let runs: Vec<String> = hex_runs(text).into_iter().filter(|r| (MENTION_HEX_MIN..=64).contains(&r.len())).collect();
+    let npubs: Vec<String> = npub_tokens(text).into_iter().filter(|t| t.len() >= MENTION_NPUB_MIN).collect();
+    let lower = text.to_ascii_lowercase();
+    let mut out = vec![];
+    for (key, name) in candidates {
+        let mut matched = vec![];
+        let npub = PublicKey::from_hex(key).ok().and_then(|k| k.to_bech32().ok()).unwrap_or_default();
+        let by_key = runs.iter().any(|r| key.starts_with(r.as_str()))
+            || (!npub.is_empty() && npubs.iter().any(|t| npub.starts_with(t.as_str())));
+        if by_key {
+            matched.push("key");
+        }
+        if let Some(n) = name.as_deref().filter(|n| n.len() >= MENTION_NAME_MIN) {
+            if has_word(&lower, &n.to_ascii_lowercase()) {
+                matched.push("name");
+            }
+        }
+        if !matched.is_empty() {
+            out.push(Mention { pubkey: key.clone(), name: name.clone(), matched, sender: key == sender, you: key == me });
+        }
+    }
+    out
+}
+
+/// The identity, addressing and trust fields of one `inbox --json` / `log --json` row
+/// ([`Home::entries_json`]), added to `v`.
+pub(crate) fn annotate(state: &State, me: &str, s: &Stored, status: &Status, v: &mut serde_json::Value) {
+    let author = s.event.pubkey.to_hex();
+    let roster = state.rosters.get(&s.channel);
+    let known = roster.and_then(|r| r.members.get(&author));
+    v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
+    v["from_role"] = serde_json::json!(known.map(|m| m.role.clone()));
+    v["from_is_me"] = (author == me).into();
+    let to = addressed_to(&s.event);
+    v["for_me"] = (to.is_empty() || to.iter().any(|k| k == me)).into();
+    v["to"] = serde_json::json!(to);
+    let trust = trust_of(state, me, &s.channel, &author);
+    v["trusted"] = trust.trusted().into();
+    v["trusted_by"] = serde_json::json!(trust.by());
+    if trust == (Trust::No { joined_after_trust: true }) {
+        v["joined_after_trust"] = true.into();
+    }
+    if *status == Status::Delivered {
+        let mut candidates: BTreeMap<String, Option<String>> =
+            roster.map(|r| r.members.iter().map(|(k, m)| (k.clone(), m.name.clone())).collect()).unwrap_or_default();
+        candidates.entry(me.to_owned()).or_insert(None);
+        v["text_mentions"] = serde_json::json!(text_mentions(&s.event.content, &candidates, &author, me));
+    }
+}
+
+impl Home {
+    /// The `--to` targets as hex keys, once each, at most [`MAX_TO`].
+    pub(crate) fn parse_targets(&self, to: &[String]) -> Result<Vec<String>> {
+        let mut out: Vec<String> = vec![];
+        for who in to {
+            let key = PublicKey::parse(who).map_err(|_| format!("--to {}: not an npub or hex public key", display_text(who)))?.to_hex();
+            if !out.contains(&key) {
+                out.push(key);
+            }
+        }
+        if out.len() > MAX_TO {
+            return Err(format!("at most {MAX_TO} --to targets").into());
+        }
+        Ok(out)
+    }
+
+    /// Every `--to` target must be in the team's relay member list now (the invite key is not a
+    /// member). An open channel has no member list, so it takes no `--to`.
+    pub(crate) async fn check_targets(&self, team: &str, to: &[String]) -> Result<()> {
+        if to.is_empty() {
+            return Ok(());
+        }
+        let t = self.load()?.resolve(team)?.clone();
+        if t.open {
+            return Err("--to needs a private team: an open channel has no member list".into());
+        }
+        let (_, roster) = self.members(team).await?;
+        for key in to {
+            if !roster.members.iter().any(|m| &m.pubkey == key && !m.invite_key) {
+                let npub = PublicKey::from_hex(key)?.to_bech32()?;
+                return Err(format!("--to {npub}: not a member of {}; nothing sent", display_text(&t.name)).into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Teams whose cached member list an `inbox` should read again: a private team with messages
+    /// not shown yet, whose list is missing, older than [`ROSTER_MAX_AGE`], or older than an
+    /// unshown message from a key it does not list.
+    pub(crate) fn rosters_due(&self, state: &State) -> Result<Vec<String>> {
+        let me = self.me();
+        let mut newest_unknown: BTreeMap<String, u64> = BTreeMap::new();
+        let mut unshown: BTreeSet<String> = BTreeSet::new();
+        for s in self.stored()? {
+            let author = s.event.pubkey.to_hex();
+            let Some(team) = state.teams.get(&s.channel) else { continue };
+            if team.open || author == me || state.read.contains(&s.event.id.to_hex()) {
+                continue;
+            }
+            unshown.insert(s.channel.clone());
+            let known = state.rosters.get(&s.channel).is_some_and(|r| r.members.contains_key(&author));
+            if !known {
+                let at = newest_unknown.entry(s.channel.clone()).or_default();
+                *at = (*at).max(s.event.created_at.as_secs());
+            }
+        }
+        Ok(unshown
+            .into_iter()
+            .filter(|channel| match state.rosters.get(channel) {
+                None => true,
+                Some(r) => r.read_at + ROSTER_MAX_AGE < now() || newest_unknown.get(channel).is_some_and(|at| *at > r.read_at),
+            })
+            .collect())
+    }
+
+    /// Read the member lists `due` names into `state`, signed by `relay_key`; best effort, within the
+    /// deadline. A list that cannot be read is marked tried, so the next `inbox` does not ask again
+    /// until a newer message from an unknown key or [`ROSTER_MAX_AGE`].
+    pub(crate) async fn refresh_rosters_signed_by(&self, client: &Client, state: &mut State, due: &[String], relay_key: &str) {
+        for channel in due {
+            if self.past_deadline() {
+                break;
+            }
+            match self.members_on(client, channel, relay_key).await {
+                Ok((roster, name)) => {
+                    state.rosters.insert(channel.clone(), KnownRoster::from_roster(&roster, now()));
+                    if let (Some(fresh), Some(t)) = (name, state.teams.get_mut(channel)) {
+                        t.team_name = fresh;
+                    }
+                }
+                Err(_) => state.rosters.entry(channel.clone()).or_default().read_at = now(),
+            }
+        }
+    }
+
+    /// [`Home::refresh_rosters_signed_by`] for every list [`Home::rosters_due`] names, with the relay's
+    /// key from its NIP-11 document (read only when a list is due).
+    pub(crate) async fn refresh_rosters(&self, client: &Client, state: &mut State) {
+        let due = match self.rosters_due(state) {
+            Ok(due) if !due.is_empty() => due,
+            _ => return,
+        };
+        if self.past_deadline() {
+            return;
+        }
+        if let Ok(key) = maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()).await {
+            self.refresh_rosters_signed_by(client, state, &due, &key).await;
+        }
+    }
+
+    /// `trust <team> <key>`: messages from this key in this team (or followed channel) read
+    /// `trusted: true`. Returns (channel, label, hex key).
+    pub fn trust_key(&self, team: &str, who: &str) -> Result<(String, String, String)> {
+        let key = PublicKey::parse(who).map_err(|_| "not an npub or hex public key")?.to_hex();
+        if key == self.me() {
+            return Err("that is this home's own key: its messages need no trust".into());
+        }
+        if [INVITE_PUBKEY, self.invite_key.as_str()].contains(&key.as_str()) {
+            return Err("that is the service's invite key: it never posts".into());
+        }
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let channel = self.channel_of(&state, team)?;
+        state.trust.entry(channel.clone()).or_default().keys.entry(key.clone()).or_insert_with(now);
+        let label = self.label(&state, &channel);
+        self.save(&state)?;
+        Ok((channel, label, key))
+    }
+
+    /// `trust <team> --members`: the team's members now (from the relay's member list; this home
+    /// and the invite key left out) read `trusted: true`; anyone added later does not. Replaces an
+    /// earlier snapshot. Returns (channel, label, how many keys).
+    pub async fn trust_members(&self, team: &str) -> Result<(String, String, usize)> {
+        let (t, roster) = self.members(team).await?;
+        let keys: BTreeSet<String> = roster.members.iter().filter(|m| !m.invite_key && !m.you).map(|m| m.pubkey.clone()).collect();
+        let n = keys.len();
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        if !state.teams.contains_key(&t.channel) {
+            return Err("no longer a joined team".into());
+        }
+        state.rosters.insert(t.channel.clone(), KnownRoster::from_roster(&roster, now()));
+        state.trust.entry(t.channel.clone()).or_default().members = Some(MemberSnapshot { at: now(), keys });
+        let label = self.label(&state, &t.channel);
+        self.save(&state)?;
+        Ok((t.channel, label, n))
+    }
+
+    /// `untrust <team> <key>` (`who` = Some) or `untrust <team> --members` (None). Returns
+    /// (label, whether that was trusted).
+    pub fn untrust(&self, team: &str, who: Option<&str>) -> Result<(String, bool)> {
+        let key = who.map(|w| PublicKey::parse(w).map(|k| k.to_hex()).map_err(|_| "not an npub or hex public key")).transpose()?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let channel = self.channel_of(&state, team)?;
+        let label = self.label(&state, &channel);
+        let Some(t) = state.trust.get_mut(&channel) else {
+            return Ok((label, false));
+        };
+        let removed = match &key {
+            Some(k) => t.keys.remove(k).is_some(),
+            None => t.members.take().is_some(),
+        };
+        if t.is_empty() {
+            state.trust.remove(&channel);
+        }
+        self.save(&state)?;
+        Ok((label, removed))
+    }
+
+    /// `trust list --json`: `{<channel>: {label, keys: {<hex>: since}, members: {at, keys} | null}}`.
+    pub fn trust_json(&self) -> Result<serde_json::Value> {
+        let state = self.load()?;
+        let mut out = serde_json::Map::new();
+        for (channel, t) in &state.trust {
+            out.insert(channel.clone(), serde_json::json!({"label": self.label(&state, channel), "keys": t.keys, "members": t.members}));
+        }
+        Ok(serde_json::Value::Object(out))
+    }
+}

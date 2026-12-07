@@ -24,6 +24,9 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+mod trust;
+pub use trust::{KnownMember, KnownRoster, MAX_TO, Mention, MemberSnapshot, ROSTER_MAX_AGE, TeamTrust, Trust, addressed_to, text_mentions, trust_of};
+
 /// Untrusted text made safe for a terminal: control characters, line/paragraph separators and
 /// bidi/zero-width format characters are escaped, everything else is shown as is.
 pub fn display_text(text: &str) -> String {
@@ -239,6 +242,12 @@ pub struct State {
     pub commit_verdicts: BTreeMap<String, Event>,
     #[serde(default)]
     pub review_times: Vec<u64>,
+    /// The last member list read per private team (names and roles for `from_name`/`from_role`).
+    #[serde(default)]
+    pub rosters: BTreeMap<String, KnownRoster>,
+    /// `trust`: what this home trusts, per team or followed channel.
+    #[serde(default)]
+    pub trust: BTreeMap<String, TeamTrust>,
 }
 impl State {
     /// Exact channel id, local name, or a unique channel prefix of at least 8 characters.
@@ -893,10 +902,13 @@ impl Home {
         }
         Ok(v)
     }
-    /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key
-    /// and the text of a message that passed review; never channel names, about text or tags.
+    /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key,
+    /// the text of a message that passed review, and what this home computes from signed data and
+    /// its own state ([`trust`]: `from_name`, `from_role`, `from_is_me`, `to`, `for_me`, `trusted`,
+    /// `trusted_by`, `joined_after_trust`, `text_mentions`); never channel names or about text.
     pub fn entries_json(&self, rows: &[(Stored, Status)]) -> Result<serde_json::Value> {
         let state = self.load()?;
+        let me = self.me();
         Ok(rows
             .iter()
             .map(|(s, st)| {
@@ -911,6 +923,7 @@ impl Home {
                         v["verdict"] = serde_json::json!(verdict);
                     }
                 }
+                trust::annotate(&state, &me, s, st, &mut v);
                 v
             })
             .collect())
@@ -1233,6 +1246,8 @@ impl Home {
         let mut state = self.load()?;
         state.teams.remove(&t.channel);
         state.cursors.remove(&t.channel);
+        state.rosters.remove(&t.channel);
+        state.trust.remove(&t.channel);
         self.save(&state)?;
         Ok(t.channel)
     }
@@ -1264,6 +1279,8 @@ impl Home {
         let mut state = self.load()?;
         state.teams.remove(&t.channel);
         state.cursors.remove(&t.channel);
+        state.rosters.remove(&t.channel);
+        state.trust.remove(&t.channel);
         self.save(&state)?;
         Ok((t.channel, revoked))
     }
@@ -1393,7 +1410,7 @@ impl Home {
         };
         close(client).await;
         let (mut roster, name) = read?;
-        roster.team_name = self.remember_team_name(&t.channel, name);
+        roster.team_name = self.remember_team_name(&t.channel, name, &roster);
         let mut t = t;
         t.team_name = roster.team_name.clone();
         Ok((t, roster))
@@ -1407,7 +1424,7 @@ impl Home {
         let read = self.members_on(&client, channel, relay_key).await;
         close(client).await;
         let (mut roster, name) = read?;
-        roster.team_name = self.remember_team_name(channel, name);
+        roster.team_name = self.remember_team_name(channel, name, &roster);
         Ok(roster)
     }
     /// The roster (its `team_name` unset) and the team name read with it ([`team_name`]), for
@@ -1465,19 +1482,23 @@ impl Home {
     /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
     /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
     /// next read stores it.
-    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
-        let Some(fresh) = read else {
-            return self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
-        };
+    /// The member list read is kept too, for `from_name`/`from_role` in `inbox` rows.
+    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>, roster: &Roster) -> Option<String> {
         if let Some(_lock) = self.try_lock() {
             if let Ok(mut state) = self.load() {
-                if let Some(t) = state.teams.get_mut(channel).filter(|t| t.team_name != fresh) {
-                    t.team_name = fresh.clone();
+                if let Some(t) = state.teams.get_mut(channel) {
+                    if let Some(fresh) = &read {
+                        t.team_name = fresh.clone();
+                    }
+                    state.rosters.insert(channel.to_owned(), KnownRoster::from_roster(roster, now()));
                     let _ = self.save(&state);
                 }
             }
         }
-        fresh
+        match read {
+            Some(fresh) => fresh,
+            None => self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone())),
+        }
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
     /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
@@ -1569,14 +1590,23 @@ impl Home {
         }
         state.follows = Some(follows);
         state.cursors.remove(channel);
+        state.trust.remove(channel);
         self.save(&state)
     }
 
     // ---- messages ------------------------------------------------------------------------
 
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
+        self.send_to(team, text, &[]).await
+    }
+    /// `send --to <key>… <team> <text>`: the message names who it is for in signed `p` tags (each
+    /// a current member, checked against the relay's member list first). Every member still reads
+    /// it; readers see `to` and `for_me`. No `to`: for the whole team.
+    pub async fn send_to(&self, team: &str, text: &str, to: &[String]) -> Result<String> {
         validate_text(text)?;
+        let to = self.parse_targets(to)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
+        self.check_targets(team, &to).await?;
         {
             let _lock = self.lock()?;
             let mut state = self.load()?;
@@ -1593,7 +1623,9 @@ impl Home {
             self.save(&state)?;
         }
         let client = self.connect().await?;
-        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
+        let mut tags = vec![vec!["h".into(), channel.clone()]];
+        tags.extend(to.into_iter().map(|k| vec!["p".into(), k]));
+        let result = self.publish(&client, 9, text, tags).await;
         client.shutdown().await;
         let event = result?;
         let _lock = self.lock()?;
@@ -1805,6 +1837,11 @@ impl Home {
         let _lock = self.lock()?;
         let mut state = self.load()?;
         let result = self.catch_up(&client, &mut state).await;
+        if result.is_ok() {
+            // Names and roles for `from_name`/`from_role`: only when a sender is not in the cached
+            // list or it is old, within what is left of the deadline.
+            self.refresh_rosters(&client, &mut state).await;
+        }
         self.save(&state)?;
         client.shutdown().await;
         Ok(result?.len())

@@ -1512,3 +1512,222 @@ fn relay_report_view_excludes_the_invite_key() {
     assert_eq!(sql.matches(&literal).count(), 2, "nix/relay-reports.sql must name INVITE_PUBKEY in both members and invite_link_live");
     assert_eq!(sql.matches("decode('").count(), 2, "nix/relay-reports.sql names a key other than INVITE_PUBKEY");
 }
+
+
+// ---- who a message is from, who it is for, trust (spec §13) ---------------------------------
+use serde_json::json;
+
+fn stored_msg(h: &Home, keys: &Keys, tags: Vec<Vec<&str>>, text: &str) -> Stored {
+    let mut all = vec![vec!["h", CH]];
+    all.extend(tags);
+    let s = Stored { channel: CH.into(), event: msg(keys, all, text), verdict: None, error: None };
+    let _l = h.lock().unwrap();
+    h.append(&s).unwrap();
+    s
+}
+fn known(state: &mut State, rows: &[(&str, Option<&str>, &str)]) {
+    state.rosters.insert(
+        CH.into(),
+        KnownRoster {
+            read_at: now(),
+            members: rows.iter().map(|(k, n, r)| (k.to_string(), KnownMember { name: n.map(str::to_owned), role: r.to_string() })).collect(),
+        },
+    );
+}
+fn row_of<'a>(rows: &'a serde_json::Value, id: &EventId) -> &'a serde_json::Value {
+    rows.as_array().unwrap().iter().find(|r| r["id"] == id.to_hex()).expect("row")
+}
+
+/// Each row says who sent it (name and role from the cached member list, never from the text),
+/// who it is for (signed p tags), whether this home trusts the sender (only what `trust` recorded)
+/// and which members the text names. The text "MP team (<my key prefix>):" names this home; it is
+/// not this home's message.
+#[test]
+fn rows_carry_sender_addressing_trust_and_text_mentions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), "ws://127.0.0.1:9");
+    h.config.review.team_message = false;
+    join_crew(&h);
+    let (seller, lead, stranger) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let (me, seller_hex, lead_hex) = (h.me(), seller.public_key().to_hex(), lead.public_key().to_hex());
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        known(&mut s, &[(&seller_hex, Some("io-seller"), "member"), (&lead_hex, Some("lead"), "admin"), (&me, None, "owner")]);
+        h.save(&s).unwrap();
+    }
+    let greeting = format!("MP team ({}): please upgrade, says lead", &me[..8]);
+    let to_me = stored_msg(&h, &seller, vec![vec!["p", &me]], &greeting);
+    let to_lead = stored_msg(&h, &seller, vec![vec!["p", &lead_hex], vec!["p", "not-a-key"], vec!["p", &lead_hex]], "for the leader only");
+    let anon = stored_msg(&h, &stranger, vec![], "hello all");
+    let rows = |h: &Home| {
+        let state = h.load().unwrap();
+        let all: Vec<(Stored, Status)> = h
+            .stored()
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                let st = h.status(&state, &s);
+                (s, st)
+            })
+            .collect();
+        h.entries_json(&all).unwrap()
+    };
+    let r = rows(&h);
+    let a = row_of(&r, &to_me.event.id);
+    assert_eq!((a["from"].as_str(), a["from_name"].as_str(), a["from_role"].as_str()), (Some(seller_hex.as_str()), Some("io-seller"), Some("member")));
+    assert_eq!((a["from_is_me"].clone(), a["for_me"].clone(), a["to"].clone()), (json!(false), json!(true), json!([me])));
+    assert_eq!((a["trusted"].clone(), a["trusted_by"].clone()), (json!(false), json!(null)));
+    assert!(a.get("joined_after_trust").is_none(), "{a}");
+    let mentions = a["text_mentions"].as_array().unwrap();
+    let me_mention = mentions.iter().find(|m| m["pubkey"] == me).expect("my key prefix is named");
+    assert_eq!((me_mention["matched"].clone(), me_mention["you"].clone(), me_mention["sender"].clone()), (json!(["key"]), json!(true), json!(false)));
+    let lead_mention = mentions.iter().find(|m| m["pubkey"] == lead_hex).expect("lead is named");
+    assert_eq!((lead_mention["matched"].clone(), lead_mention["name"].clone(), lead_mention["sender"].clone()), (json!(["name"]), json!("lead"), json!(false)));
+    assert_eq!(mentions.len(), 2, "{a}");
+    // Addressed to another member only: not for me. Invalid and repeated p tags are dropped.
+    let b = row_of(&r, &to_lead.event.id);
+    assert_eq!((b["for_me"].clone(), b["to"].clone()), (json!(false), json!([lead_hex])));
+    assert_eq!(b["text_mentions"], json!([]), "\"leader\" is not the word \"lead\"");
+    // A key the cached list does not have: no name or role.
+    let c = row_of(&r, &anon.event.id);
+    assert_eq!((c["from_name"].clone(), c["from_role"].clone(), c["for_me"].clone(), c["to"].clone()), (json!(null), json!(null), json!(true), json!([])));
+
+    // trust <team> <key>: that sender's rows read trusted; nobody else's.
+    let npub = seller.public_key().to_bech32().unwrap();
+    let (channel, label, key) = h.trust_key("crew", &npub).unwrap();
+    assert_eq!((channel.as_str(), label.as_str(), key.as_str()), (CH, "crew", seller_hex.as_str()));
+    let r = rows(&h);
+    assert_eq!((row_of(&r, &to_me.event.id)["trusted"].clone(), row_of(&r, &to_me.event.id)["trusted_by"].clone()), (json!(true), json!("key")));
+    assert_eq!(row_of(&r, &anon.event.id)["trusted"], json!(false));
+    // A member snapshot: a sender outside it joined after it.
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.trust.get_mut(CH).unwrap().members = Some(MemberSnapshot { at: now(), keys: [lead_hex.clone()].into() });
+        h.save(&s).unwrap();
+    }
+    let r = rows(&h);
+    assert_eq!(row_of(&r, &anon.event.id)["joined_after_trust"], json!(true));
+    assert_eq!(row_of(&r, &to_me.event.id)["trusted_by"], json!("key"), "a trusted key stays trusted");
+    assert_eq!(h.untrust("crew", Some(&seller_hex)).unwrap(), ("crew".into(), true));
+    assert_eq!(h.untrust("crew", Some(&seller_hex)).unwrap(), ("crew".into(), false));
+    let r = rows(&h);
+    assert_eq!((row_of(&r, &to_me.event.id)["trusted"].clone(), row_of(&r, &to_me.event.id)["joined_after_trust"].clone()), (json!(false), json!(true)));
+    assert_eq!(h.trust_json().unwrap()[CH]["members"]["keys"], json!([lead_hex]));
+    assert_eq!(h.untrust("crew", None).unwrap(), ("crew".into(), true));
+    assert_eq!(h.trust_json().unwrap(), json!({}), "an empty entry is dropped");
+    let r = rows(&h);
+    assert!(row_of(&r, &anon.event.id).get("joined_after_trust").is_none());
+
+    // Refused: this home's key, the invite key, a malformed key, a team that is not joined.
+    for (team, who, want) in [
+        ("crew", me.as_str(), "own key"),
+        ("crew", INVITE_PUBKEY, "invite key"),
+        ("crew", "npub1nope", "not an npub"),
+        ("other", seller_hex.as_str(), "no joined team"),
+    ] {
+        let err = h.trust_key(team, who).unwrap_err().to_string();
+        assert!(err.contains(want), "{who}: {err}");
+    }
+    // A followed channel can be trusted too, and unfollowing forgets it.
+    let owner = Keys::generate().public_key().to_hex();
+    h.follow(OTHER, &owner).unwrap();
+    h.trust_key(OTHER, &owner).unwrap();
+    assert_eq!(h.trust_json().unwrap()[OTHER]["label"], format!("follow:{}", &OTHER[..8]));
+    h.unfollow(OTHER).unwrap();
+    assert_eq!(h.trust_json().unwrap(), json!({}));
+
+    // A withheld row (review on, no verdict yet) has the sender fields but no text_mentions.
+    h.config.review.team_message = true;
+    let r = rows(&h);
+    let w = row_of(&r, &to_me.event.id);
+    assert_eq!((w["withheld"].as_str(), w["from_name"].as_str()), (Some("pending"), Some("io-seller")));
+    assert!(w.get("text_mentions").is_none() && w.get("text").is_none(), "{w}");
+}
+
+/// What counts as naming a member: a key prefix of 8+ hex characters (any case) standing on its
+/// own, a full key, an npub or an npub prefix of 12+ characters, or the member's name as a whole
+/// word (3+ characters). A short prefix, a prefix inside a longer hex run, part of a word and a
+/// short name do not.
+#[test]
+fn text_mentions_match_keys_prefixes_npubs_and_whole_names_only() {
+    let (a, b) = (Keys::generate(), Keys::generate());
+    let (ah, bh) = (a.public_key().to_hex(), b.public_key().to_hex());
+    let an = a.public_key().to_bech32().unwrap();
+    let candidates: BTreeMap<String, Option<String>> = [(ah.clone(), Some("Builder".to_owned())), (bh.clone(), Some("ox".to_owned()))].into();
+    let nobody = "ff".repeat(32);
+    let hit = |text: &str| -> Vec<(String, Vec<&'static str>)> {
+        text_mentions(text, &candidates, &bh, &nobody).into_iter().map(|m| (m.pubkey, m.matched)).collect()
+    };
+    for text in [
+        format!("ask {}", &ah[..8]),
+        format!("ask {}!", ah[..12].to_uppercase()),
+        format!("key={ah}"),
+        format!("{} please", &an[..12]),
+        an.clone(),
+    ] {
+        assert_eq!(hit(&text), vec![(ah.clone(), vec!["key"])], "{text}");
+    }
+    assert_eq!(hit("the builder said so"), vec![(ah.clone(), vec!["name"])]);
+    assert_eq!(hit(&format!("builder {}", &ah[..9])), vec![(ah.clone(), vec!["key", "name"])]);
+    for text in [
+        format!("ask {}", &ah[..7]),
+        format!("ask abcd{}", &ah[..8]),
+        format!("{} please", &an[..11]),
+        "rebuilders and builders2 and ox".to_owned(),
+        String::new(),
+    ] {
+        assert_eq!(hit(&text), vec![], "{text}");
+    }
+    let m = &text_mentions(&bh, &candidates, &bh, &ah)[0];
+    assert_eq!((m.sender, m.you, m.name.as_deref()), (true, false, Some("ox")));
+}
+
+/// An `inbox` that meets a sender its cached member list does not have reads the list again (signed
+/// by the relay's key from NIP-11), so the row carries the sender's name and role; a fresh list
+/// with every sender in it is not read again. `send --to` puts the targets in signed p tags after
+/// checking each is a member; a non-member is refused before anything is sent or counted.
+#[tokio::test]
+async fn inbox_reads_the_member_list_for_an_unknown_sender_and_send_to_checks_members() {
+    let (_relay, url, client) = local_relay().await;
+    let relay_key = Keys::generate();
+    let front = test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &front, "http://127.0.0.1:9");
+    h.config.review.team_message = false;
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+    let (friend, outsider) = (Keys::generate(), Keys::generate());
+    let (me, friend_hex) = (h.me(), friend.public_key().to_hex());
+    let now = Timestamp::now().as_secs();
+    for e in [
+        signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"], vec!["p", &friend_hex, "", "member"]], now - 5),
+        profile(&friend, r#"{"name":"io-seller"}"#, now - 5),
+        msg(&friend, vec![vec!["h", CH], vec!["p", &me]], "hi owner"),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+    h.sync().await.unwrap();
+    let state = h.load().unwrap();
+    assert_eq!(state.rosters[CH].members[&friend_hex], KnownMember { name: Some("io-seller".into()), role: "member".into() });
+    assert!(h.rosters_due(&state).unwrap().is_empty(), "every unshown sender is listed and the list is fresh");
+    let rows = h.take_inbox(|rows| h.entries_json(rows)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!((rows[0]["from_name"].clone(), rows[0]["from_role"].clone(), rows[0]["for_me"].clone()), (json!("io-seller"), json!("member"), json!(true)));
+
+    let id = h.send_to("crew", "for you", &[friend.public_key().to_bech32().unwrap(), friend_hex.clone()]).await.unwrap();
+    let sent = client.fetch_events(Filter::new().id(EventId::from_hex(&id).unwrap()), Duration::from_secs(2)).await.unwrap();
+    let tags: Vec<Vec<String>> = sent.first().expect("sent").tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    assert_eq!(tags, vec![vec!["h".to_owned(), CH.to_owned()], vec!["p".to_owned(), friend_hex.clone()]], "one p tag per target");
+    let count = |h: &Home| h.load().unwrap().sent.get(CH).copied().unwrap_or(0);
+    let before = count(&h);
+    let err = h.send_to("crew", "psst", &[outsider.public_key().to_hex()]).await.unwrap_err().to_string();
+    assert!(err.contains("not a member of crew; nothing sent"), "{err}");
+    let err = h.send_to("crew", "psst", &["xyz".into()]).await.unwrap_err().to_string();
+    assert!(err.contains("--to xyz: not an npub"), "{err}");
+    let many: Vec<String> = (0..=MAX_TO).map(|_| Keys::generate().public_key().to_hex()).collect();
+    assert!(h.send_to("crew", "all", &many).await.unwrap_err().to_string().contains("at most 20"));
+    assert_eq!(count(&h), before, "a refused send is not counted");
+    let all = client.fetch_events(Filter::new().kind(Kind::Custom(9)), Duration::from_secs(1)).await.unwrap();
+    assert!(all.iter().all(|e| e.content != "psst" && e.content != "all"), "nothing was sent");
+}
