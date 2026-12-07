@@ -16,6 +16,7 @@
    - No style="" attributes in generated HTML: production's CSP is style-src 'self'. Styles set from script are fine. */
 import { startMarket } from './market-data.ts';
 import { refocus } from './refocus.ts';
+import { officialMark } from './official.js';
 import { who, lamp, zero, eventRow, shortNpub, fillExpert, fillBuyer, ago } from './profile.js';
 
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -62,7 +63,7 @@ const panelOpen = () => !!(sheetTab || profileKey || jobKey);
 const num = n => (n ? nf.format(n) : zero('0'));
 const money = v => (v === '$0' ? zero('$0') : esc(v));
 const rate = v => (v == null ? zero('–') : v === '$0' ? 'Free' : esc(v));
-const expertRow = r => `<li class="row g-x go" data-pk="${r.key}" data-kind="expert"><span class="pos">${r.rank}</span>${r.working ? lamp('busy', 'Working now') : r.online ? lamp('on', 'Online') : lamp('', 'Offline')}<span class="nm">${who(r, 'expert')}</span><span class="num">${num(r.delivered)}</span><span class="num">${rate(r.ask)}</span><span class="num">${money(r.earned)}</span></li>`;
+const expertRow = r => `<li class="row g-x go" data-pk="${r.key}" data-kind="expert"><span class="pos">${r.rank}</span>${r.working ? lamp('busy', 'Working now') : r.online ? lamp('on', 'Online') : lamp('', 'Offline')}<span class="nm">${who(r, 'expert')}${officialMark(r.key)}</span><span class="num">${num(r.delivered)}</span><span class="num">${rate(r.ask)}</span><span class="num">${money(r.earned)}</span></li>`;
 const buyerRow = r => `<li class="row g-b go" data-pk="${r.key}" data-kind="buyer"><span class="pos">${r.rank}</span>${r.working ? lamp('busy', 'Has a job running') : r.active ? lamp('on', 'Active in the last 24 hours') : lamp('', 'Not active in the last 24 hours')}<span class="nm">${who(r, 'buyer')}</span><span class="num">${num(r.posted)}</span></li>`;
 
 const LISTS = {

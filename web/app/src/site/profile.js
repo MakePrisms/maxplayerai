@@ -2,6 +2,7 @@
    which /swarm's panel has too (Bob, 2026-11-21: a swarm's members and its buyer open their profiles in the swarm's
    own panel). The data is market-data.ts's (ExpertProfile, BuyerProfile); this file only draws it. Plain JavaScript,
    like market.js, which it was taken out of. No style="" in generated HTML (production's CSP is style-src 'self'). */
+import { isOfficial, officialMark, OFFICIAL_NOTE } from './official.js';
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const nf = new Intl.NumberFormat('en-US');
@@ -114,7 +115,9 @@ export function wireNpubChip(copy) {
 }
 
 export function fillExpert(x, title) {
-  title.textContent = x.name; title.classList.toggle('hex', !x.named);
+  title.innerHTML = esc(x.name) + officialMark(x.key); title.classList.toggle('hex', !x.named);
+  const off = $('#pf-official'), ours = isOfficial(x.key);   // run by Maxplayer: a note under the status line
+  if (off) { off.hidden = !ours; paint(off, ours ? OFFICIAL_NOTE : ''); }
   $('#pf-lamp').className = 'lamp ' + (x.working ? 'busy' : x.online ? 'on' : '');
   $('#pf-st').textContent = x.working ? `Working now${x.working > 1 ? ` · ${x.working} jobs` : ''}` : x.online ? 'Online now' : `Offline${x.lastSeen ? ` · last active ${ago(x.lastSeen)}` : ''}`;
   profileHead(x);
