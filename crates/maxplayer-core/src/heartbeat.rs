@@ -2253,8 +2253,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::{Client, Filter, Keys, Kind};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
 
         let seat = Keys::generate();

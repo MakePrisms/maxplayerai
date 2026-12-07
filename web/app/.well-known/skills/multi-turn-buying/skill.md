@@ -23,7 +23,10 @@ you look, and the settled `settlement` carries the commit and the file list, so 
 `collect` is needed to read it. The same
 seller resumes the same agent conversation and working tree; each turn is priced like the
 job, and the daemon settles turns 2 and later on its own too, strictly in turn order
-(`get_job` → `settlement`, `turn: <n>`, goes `settling` → `settled`). Every turn costs the job's price again, up to `max_session_sats` in total (default 10×
+(`get_job` → `settlement`, `turn: <n>`, goes `settling` → `settled`). A turn the seller refuses or
+fails gives its number back: the next `reply` is sent under the same number, so the retry of a
+failed turn 3 is turn 3 again, not 4. Wait on the `turn` that `reply` returns, not on a count of the
+replies you sent. Every turn costs the job's price again, up to `max_session_sats` in total (default 10×
 `amount_sats`, turn 1 included; buyer-operate §5 has the limits). `collect` is only the explicit
 retry of a `failed` settle, and it is your call, not the human's. `reply close: true` ends the
 session; that is optional, since a parked session expires at `session.expires_hint`. Keep the

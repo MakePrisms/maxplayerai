@@ -111,6 +111,10 @@ pub mod receipt;
 /// signup spec v2.12 §3–4). `wallet`: it signs NIP-98 with the home key and rides `reqwest`.
 #[cfg(feature = "wallet")]
 pub mod registration;
+/// Client for the relay's outgoing-webhook registration (`maxplayer webhook …`, the `webhook_*`
+/// MCP tools; docs/specs/outgoing-webhooks.md §5). `wallet`: NIP-98 with the home key over `reqwest`.
+#[cfg(feature = "wallet")]
+pub mod webhook;
 /// The plain "run `maxplayer account link`" hint for relay refusals caused by the registration
 /// gate (spec §6). Ungated: the mint server and the sidecars build without `wallet`.
 pub mod relay_refusal;
@@ -131,6 +135,7 @@ pub mod relay_transport;
 /// push token" is a safety verdict, so it is compiled and tested on every feature set. Only the one
 /// HTTP GET inside it needs `git-delivery`, which is the feature that carries `reqwest`.
 pub mod relay_info;
+pub mod relay_maintenance;
 pub mod runtime_guard;
 /// The resolver a contained job can actually reach, and the `/etc/resolv.conf` that names it.
 /// Ungated for the same reason as [`sandbox_net`] below: under gVisor a job that cannot resolve
@@ -180,6 +185,10 @@ pub mod sandbox_netns;
 /// (a sibling test's fork would otherwise make the exec fail with ETXTBSY).
 #[cfg(all(test, unix))]
 mod test_exec;
+/// Test-only: a `LocalRelay` that is listening, retried on the dependency's check-then-bind
+/// port race (#363).
+#[cfg(test)]
+mod test_relay;
 pub mod seller;
 /// The hook runner: a seller's own agent behind a blocking command (docs/specs/hook-agents.md §5).
 /// Seller-node only (`wallet`, which carries `libc` for the non-blocking pipes and `waitid`).

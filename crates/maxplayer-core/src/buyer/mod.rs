@@ -389,6 +389,7 @@ pub async fn run_with_ready(
     // freed within the hour rather than at the next restart.
     spawn_reconcile_loop(context.clone());
     spawn_private_content_worker(context.clone());
+    spawn_late_reason_worker(context.clone());
     // `[swarm] enabled` only (default off): with it off no engine task exists.
     swarm::spawn(context.clone());
     let listener = bind_socket(&socket_path)?;
@@ -408,6 +409,27 @@ fn spawn_name_backfill(context: &Arc<BuyerContext>) {
         }) = crate::profile::backfill_name_from_link_async(&mut home).await
         {
             crate::opline!("buyer: public name set from the account label: {name}");
+        }
+    });
+}
+
+/// A refused or failed job's reason text that the release could not read yet (a private job's
+/// content lags it): read it again in the background, so the log, `get_job` and a swarm task's
+/// outcome name it without anyone calling `get_job` (`seller_failure::read_late_reasons`).
+fn spawn_late_reason_worker(context: Arc<BuyerContext>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut reads = seller_failure::LateReads::default();
+        loop {
+            ticker.tick().await;
+            for (job_id, key) in
+                seller_failure::read_late_reasons(&context, &mut reads, now_unix()).await
+            {
+                if let Some(line) = seller_failure::late_line(&context, &job_id, &key) {
+                    crate::opline!("{line}");
+                }
+            }
         }
     });
 }
@@ -927,7 +949,11 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // here, never content. An accept-bind already present also counts as delivered.
             let delivered = awarded_delivery_pending || view.accepted.is_some();
             // A failure kept without its text (the private read missed it): this view has it.
-            seller_failure::backfill(context, &view);
+            for key in seller_failure::backfill(context, &view) {
+                if let Some(line) = seller_failure::late_line(context, &view.job_id, &key) {
+                    crate::opline!("{line}");
+                }
+            }
             // Release overdue session turns BEFORE `settlement` is built, so it and `session` below
             // read the same turn state, and before `protect_job_view` may withhold a result.
             session_reply::sweep_overdue_turns(context, &view, read_from as i64).await;
@@ -4114,8 +4140,7 @@ mod tests {
     async fn blocked_sellers_manual_refuses_before_reservation_or_publication() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         for paid in [false, true] {
             for self_trade in [false, true] {
                 let root = tempfile::tempdir().unwrap();
@@ -4191,8 +4216,7 @@ mod tests {
     async fn blocked_sellers_do_not_revoke_a_pinned_award_attempt() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let root = tempfile::tempdir().unwrap();
         let mut home = bootstrap_home(root.path()).unwrap();
         std::fs::write(&home.key_path, format!("{:064x}", 1)).unwrap();
@@ -4256,8 +4280,7 @@ mod tests {
         use crate::{gateway, private_content::public_v2};
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         for automatic in [true, false] {
             let root = tempfile::tempdir().unwrap();
             let mut home = bootstrap_home(root.path()).unwrap();
@@ -5137,8 +5160,7 @@ mod tests {
         let root = temp_home("reconcile-skips-attempts");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -5195,8 +5217,7 @@ mod tests {
         let root = temp_home("expired-award-rpc");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -5248,8 +5269,7 @@ mod tests {
         let root = temp_home("junk-delivery");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -5340,8 +5360,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(RefuseFirstClaimRead(reads.clone())));
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(RefuseFirstClaimRead(reads.clone()))).await;
         let root = tempfile::tempdir().unwrap();
         let mut home = bootstrap_home(root.path()).unwrap();
         std::fs::write(&home.key_path, format!("{:064x}", 1)).unwrap();
@@ -5406,8 +5425,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
         let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(QuotaRefusesPrepareRead(reads.clone())));
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(QuotaRefusesPrepareRead(reads.clone()))).await;
         let root = tempfile::tempdir().unwrap();
         let mut home = bootstrap_home(root.path()).unwrap();
         std::fs::write(&home.key_path, format!("{:064x}", 1)).unwrap();
@@ -5447,8 +5465,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::Client;
         let refused = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(RefuseV2ClaimReads(refused.clone())));
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(RefuseV2ClaimReads(refused.clone()))).await;
         let root = tempfile::tempdir().unwrap();
         let mut home = bootstrap_home(root.path()).unwrap();
         std::fs::write(&home.key_path, format!("{:064x}", 1)).unwrap();
@@ -5495,8 +5512,7 @@ mod tests {
         let root = temp_home("offer-602-asymmetric");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
 
@@ -5551,8 +5567,7 @@ mod tests {
         let root = temp_home("offer-602-present");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
         let keys = buyer_keys(&context.home).expect("buyer keys");
@@ -5640,8 +5655,7 @@ mod tests {
         let root = temp_home("offer-602-refused");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(RefuseOfferReads));
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(RefuseOfferReads)).await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
 
@@ -5706,8 +5720,7 @@ mod tests {
         let root = temp_home("offer-602-no-park");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(RefuseOfferReads));
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(RefuseOfferReads)).await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
 
@@ -6298,8 +6311,7 @@ mod tests {
         let root = temp_home("deadline-toctou");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6368,8 +6380,7 @@ mod tests {
         let root = temp_home("unrepairable-heal-parks");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6422,8 +6433,7 @@ mod tests {
         let root = temp_home("seller-delivery-holds");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6495,8 +6505,7 @@ mod tests {
         let root = temp_home("sweep-deadline-toctou");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6649,8 +6658,7 @@ mod tests {
         let root = temp_home("sweep-wiring");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6858,8 +6866,7 @@ mod tests {
         // A relay that serves NO claims, so the classification genuinely reaches `Dead` — with an
         // unreachable relay every job is conservatively treated as still-payable and the reconcile
         // would never try to release anything, which would make this test vacuous.
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
 
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
@@ -6930,8 +6937,7 @@ mod tests {
         let root = temp_home("invalidate-reconcile");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
 
@@ -6985,8 +6991,7 @@ mod tests {
         let root = temp_home("get-job-settlement");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
         let job = "a".repeat(64);
@@ -7067,8 +7072,7 @@ mod tests {
         let root = temp_home(label);
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
         let keys = buyer_keys(&context.home).expect("buyer keys");
@@ -7243,8 +7247,7 @@ mod tests {
         let root = temp_home("get-job-awarded");
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         home.config.relay_url = relay.url().await.to_string();
         let (_lock, context, _socket) = bootstrap(home).await.expect("buyer bootstrap");
 
@@ -8056,8 +8059,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let mut home = bootstrap_home(&root).expect("bootstrap home");
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         home.config.relay_url = relay_url.clone();
         // Isolate the existing payment-signature refusal from reviewer availability.
@@ -8848,8 +8850,7 @@ mod review_verdict_settle_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_refused_verdict_holds_auto_settle_until_an_explicit_verdict_bound_collect() {
         use crate::gateway::{self, ClaimPayment, OfferDraft, PaymentMode};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let root = tempfile::tempdir().expect("tempdir");
         let reviewer = Keys::generate();
@@ -9071,8 +9072,7 @@ mod review_throttle_settle_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_watcher_re_requests_a_throttled_turn_one_review_and_settles_on_a_pass() {
         use crate::gateway::{self, ClaimPayment, OfferDraft, PaymentMode};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let root = tempfile::tempdir().expect("tempdir");
         let reviewer = Keys::generate();

@@ -72,6 +72,9 @@
     # relay member, kind 1059 stays enabled, and
     # `SELECT count(*) FROM private_job_repositories WHERE job_id ~ '0{32}$'` returns 0.
     teamRepos = true;
+    webhooks = true;
+    # Graceful shutdown tells connected clients first, naming an announced maintenance window.
+    maintenanceFlag = "${config.services.maxplayer.maintenance.stateDir}/active.json";
 
     # Relay identity key. Referenced by PATH only — gudnuf places a file here containing
     #   BUZZ_RELAY_PRIVATE_KEY=<64-hex>
@@ -209,6 +212,14 @@
         '';
       };
     };
+  };
+
+  # Planned-maintenance signal (nix/maintenance.nix): `maxplayer-maintenance on <minutes> "<reason>"` before
+  # a switch or reboot makes a failed upstream answer 503 + Retry-After + JSON instead of a bare 502, and
+  # serves the flag at https://relay.maxplayer.ai/maintenance.json. Runbook: docs/DEPLOYMENT.md.
+  services.maxplayer.maintenance = {
+    enable = true;
+    virtualHost = "relay.maxplayer.ai";
   };
 
   security.acme = {

@@ -1133,6 +1133,12 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         None
     };
 
+    // MAXPLAYER: outgoing agent webhooks; the worker returns at once unless enabled.
+    if state.config.maxplayer_webhooks {
+        let webhook_state = Arc::clone(&state);
+        tokio::spawn(buzz_relay::maxplayer_webhooks::worker::run(webhook_state));
+    }
+
     // Registration cleanup is independent of configured routes. Delivery is
     // opt-in, while accepted events populate the outbox transactionally.
     tokio::spawn(buzz_relay::operator_listener::run_reaper(Arc::clone(
@@ -2104,6 +2110,16 @@ async fn serve(
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
         info!("Shutdown signal received — readiness now returns 503");
+        // MAXPLAYER: warn live clients at the start of the grace, before the 1012 close below.
+        if let Some((sent, notice)) = buzz_relay::maxplayer_shutdown_notice::send(
+            shutdown_state.config.maxplayer_maintenance_flag.as_deref(),
+            &drain_conn_manager,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            info!(connections = sent, %notice, "Sent shutdown NOTICE to live WebSocket connections");
+        }
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         info!("Starting graceful drain (30s timeout)");

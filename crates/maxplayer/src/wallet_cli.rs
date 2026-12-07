@@ -638,7 +638,7 @@ fn setup_needs_payment_summary(quote: &wallet_ops::MintQuote) -> String {
 
 /// One `wallet balance` row: mint URL, role, balance. A play-money marker trails the row only for a
 /// dev play mint; ordinary mints carry no class label — the URL is the mint's identity (#577).
-/// `name="…"` follows the URL only when the mint named itself (self-chosen, like a seller's kind-0
+/// `mint_name="…"` follows the URL only when the mint named itself (self-chosen, like a seller's kind-0
 /// name; `display_mint_name` keeps it from forging another field), so unnamed rows keep the old grammar.
 #[cfg(feature = "wallet")]
 fn balance_row_line(row: &wallet_ops::MintBalance) -> String {
@@ -652,7 +652,7 @@ fn balance_row_line(row: &wallet_ops::MintBalance) -> String {
         .name
         .as_deref()
         .and_then(|name| maxplayer_core::mint_wire::display_mint_name(Some(name)))
-        .map(|name| format!(" name=\"{name}\""))
+        .map(|name| format!(" mint_name=\"{name}\""))
         .unwrap_or_default();
     format!(
         "mint={}{name} role={} balance_sats={}{reserved}{}",
@@ -1810,7 +1810,7 @@ fn cmd_mints(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     // Best effort: the add itself already succeeded.
                     match wallet_ops::refresh_mint_name(&home, &normalized) {
                         Ok(Some(name)) => {
-                            let _ = writeln!(out, "name=\"{name}\"");
+                            let _ = writeln!(out, "mint_name=\"{name}\"");
                         }
                         Ok(None) => {}
                         Err(error) => {
@@ -3231,7 +3231,7 @@ mod tests {
         };
         assert_eq!(
             balance_row_line(&row(Some("io-seller"))),
-            "mint=nostr://npub1example name=\"io-seller\" role=extra balance_sats=1400"
+            "mint=nostr://npub1example mint_name=\"io-seller\" role=extra balance_sats=1400"
         );
         assert_eq!(
             balance_row_line(&row(None)),

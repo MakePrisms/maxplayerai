@@ -33,6 +33,57 @@ fn alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
 
+/// A FIFO at `path` (see [`witness_the_answer`]).
+#[cfg(target_os = "linux")]
+fn make_fifo(path: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).expect("fifo path has no NUL");
+    // SAFETY: `c` is a valid NUL-terminated C string for the duration of the call.
+    let made = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+    assert_eq!(
+        made,
+        0,
+        "mkfifo {}: {}",
+        path.display(),
+        std::io::Error::last_os_error()
+    );
+}
+
+/// Read the first line the parent writes to a child's stdin AFTER the child's request, from outside
+/// the child's process group, so a child killed before it reads is still a child whose answer is
+/// known. Waits for the child's pid, opens its stdin pipe through `/proc/<pid>/fd/0`, and only then
+/// releases the child (one line into `go`), which asks to mint once released. Opening `go` for
+/// writing blocks until the child opens it, which it does only after reading its request, so the
+/// request is never taken from it. Returns "" if the parent closes the pipe without answering.
+#[cfg(target_os = "linux")]
+fn witness_the_answer(
+    pidfile: PathBuf,
+    go: PathBuf,
+) -> std::thread::JoinHandle<std::io::Result<String>> {
+    std::thread::spawn(move || {
+        use std::io::{BufRead, Write};
+        let started = Instant::now();
+        let pid = loop {
+            let recorded = std::fs::read_to_string(&pidfile).ok();
+            if let Some(pid) = recorded.and_then(|text| text.trim().parse::<i32>().ok()) {
+                break pid;
+            }
+            if started.elapsed() > Duration::from_secs(10) {
+                return Err(std::io::Error::other("the child never recorded its pid"));
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        let stdin = std::fs::File::open(format!("/proc/{pid}/fd/0"))?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&go)?
+            .write_all(b"go\n")?;
+        let mut line = String::new();
+        std::io::BufReader::new(stdin).read_line(&mut line)?;
+        Ok(line)
+    })
+}
+
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 
 fn scratch(label: &str) -> PathBuf {
@@ -719,20 +770,30 @@ async fn a_child_that_reports_an_oid_nobody_gated_is_a_protocol_fault() {
 /// is withheld, the delivery ends as a REVOCATION (not as a deadline breach, and not successfully),
 /// and it ends promptly rather than at the deadline. The child is a process that will not stop on
 /// its own, so "the delivery ended" is checked against the process actually being gone.
+#[cfg(target_os = "linux")] // the answer is witnessed through /proc/<pid>/fd/0
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn authority_that_ends_at_the_mint_and_stays_ended_stops_the_delivery_not_just_the_leg() {
     let dir = scratch("late-revoke-persistent");
     let hold = wedge::wedge(&dir);
-    let answer = dir.join("answer.json");
     let pidfile = dir.join("child.pid");
+    // The parent kills this child at its next authority ask after answering the mint, so a child
+    // that recorded the answer itself raced its own kill: under load it was killed with the answer
+    // still unread in its stdin pipe, and the test failed reading a file nobody wrote ("the child
+    // recorded the parent's answer: ... NotFound"). The witness is outside the child's process
+    // group instead: this test opens the child's stdin pipe through /proc/<pid>/fd/0 before the
+    // child asks to mint (the child waits on `go` for that) and reads the parent's answer from it,
+    // dead child or not. The child itself never reads stdin after the request.
+    let go = dir.join("go.fifo");
+    make_fifo(&go);
     let program = fixture(
         &dir,
         &format!(
-            "trap '' TERM\necho $$ > {}\n{HELLO}\nIFS= read -r _request\nprintf '{{\"t\":\"Mint\",\"destination\":\"https://relay.example.invalid/seller.git\"}}\\n'\nIFS= read -r line\nprintf '%s' \"$line\" > {}\n{hold}",
+            "trap '' TERM\necho $$ > {}\n{HELLO}\nIFS= read -r _request\nIFS= read -r _go < '{}'\nprintf '{{\"t\":\"Mint\",\"destination\":\"https://relay.example.invalid/seller.git\"}}\\n'\n{hold}",
             pidfile.display(),
-            answer.display()
+            go.display()
         ),
     );
+    let witness = witness_the_answer(pidfile.clone(), go);
 
     // Ends when the mint returns, and STAYS ended. No count, no one-shot: the owner is gone.
     let has_minted = Arc::new(AtomicBool::new(false));
@@ -776,13 +837,20 @@ async fn authority_that_ends_at_the_mint_and_stays_ended_stops_the_delivery_not_
         Err(error) => error.to_string(),
     };
     // WITHHELD. The header the minter produced never reached the child.
-    let handed = std::fs::read_to_string(&answer).expect("the child recorded the parent's answer");
+    let handed = witness
+        .join()
+        .expect("the witness thread")
+        .expect("the parent's answer, read from the child's stdin pipe");
     assert!(
         !handed.contains("SENTINEL-HEADER-VALUE"),
         "a token minted for a revoked delivery crossed the pipe: {handed}"
     );
+    // Told, unless the parent's own poll saw the owner gone while the mint was still outstanding:
+    // then the executor kills without answering ("whatever it eventually produces is dropped on
+    // this side of the pipe") and the pipe closes empty. Seen under load (2 in 300). Anything
+    // that IS written must be the refusal, naming why.
     assert!(
-        handed.contains("refused") && handed.contains("cancelled"),
+        handed.is_empty() || (handed.contains("refused") && handed.contains("cancelled")),
         "the child must be told the leg was refused, and why: {handed}"
     );
     // ENDED, AND ENDED AS A REVOCATION. This is the half the narrowed test stopped proving.

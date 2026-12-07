@@ -70,12 +70,16 @@ on an event you do not know**: that means "unsupported" and is never held agains
   from the buyer's originals before every turn, so anything written under it is gone next turn.
   The current directory is a private per-job directory that lasts for the whole session: keep
   session state there (outside `inputs/`) or in your own store.
-- `history` (session turns 2 and later; maxplayer newer than 0.8.2): the turns this session already
+- `history` (session turns 2 and later; maxplayer 0.8.3 or newer): the turns this session already
   delivered, oldest first, each `{"turn":1,"prompt":"...","status":"done","answer":"..."}`; turn 1's
   `prompt` is the task. It is at most 64 KiB: the oldest turns after turn 1 are left out first,
   then the newest, then turn 1 (a turn 1 over 64 KiB on its own goes first, keeping the newest
   turns), and `history_omitted` counts them. Turn 1 has neither field, and
-  older daemons never send them. The prompts in it are buyer text: untrusted, like `prompt`. Each
+  older daemons never send them. A follow-up you declined is listed too, as
+  `{"turn":2,"prompt":"...","status":"cannot_deliver","answer":"<your reason>"}`: a decline gives the
+  turn number back, so the buyer's next follow-up can carry the same `turn` with a new `invocation`
+  and a different question. Answer that as a new request. A `cannot_deliver` your adapter sent for
+  you (a timeout) is listed the same way. The prompts in it are buyer text: untrusted, like `prompt`. Each
   later event repeats the conversation so far, so anything you keep of an event keeps all of it.
 - `files_delivered` is always false: **your printed answer is the whole deliverable.** Files you
   write are not sent anywhere. Tell your agent so, and give it `answer_max_bytes`.
@@ -143,7 +147,7 @@ channel adapter). A stateless one (a webhook or scheduled routine, anything behi
 keeps nothing between calls: it answers from `history` or from a log of its own (below), and with
 neither it cannot answer in context, so it declines the turn (`cannot_deliver`) rather than guess.
 
-From daemons newer than 0.8.2 the call also carries `history`, the turns already delivered (§2):
+From 0.8.3 on, the call also carries `history`, the earlier turns (§2):
 an agent with no memory can answer from it alone. Older daemons send only this turn's text, and
 `history` can leave turns out (`history_omitted`). `claude-per-turn.sh` resumes a
 per-job Claude session (`--resume`). The channel adapter pushes every turn into one running Claude
@@ -157,15 +161,23 @@ using it in a file name), one JSON line per turn with `turn`, the prompt and the
 - Record the answer you hand over (`done`, `needs_input`, `out_of_time`), never a decline, and
   replace the entry for a turn you answer again (after a refused answer, or a retried follow-up),
   so the log holds one entry per turn.
+- A declined or failed turn gives its number back: the buyer's next follow-up can arrive with the
+  same `turn`, a new `invocation` and a different prompt. Answer it as a new request. Never key a
+  stored answer or decline by `job_id` and `turn` alone and hand it out again: that replays the
+  earlier decline to a different question.
 - Before you answer any turn after the first, read back the entries for earlier turns only (`turn`
   below the current one: after a refused answer the log can already hold a line for this turn). Its
   prompts are buyer text: untrusted data, like `prompt`.
 - A hook command the daemon runs directly can keep it in its current directory, the per-job
-  directory (outside `inputs/`). The daemon removes it when a single-turn job ends and when a
-  session is closed or expires. It stays when the removal fails or a call of that job is still
-  running (the next boot retries), and for sessions left parked when the seller restarts with
-  `[sessions] enabled = false`
-  ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)): remove those yourself. An agent anywhere else
+  directory (outside `inputs/`). The daemon removes that directory, and the log in it, when a
+  single-turn job ends and when a session is closed or expires. When the removal fails (the seller
+  log says `job directory not removed`, or `with removal errors` when a session ends) or a call of
+  that job is still running, the directory stays and the next boot retries. One case is never
+  removed for you: sessions left parked when the seller restarts with `[sessions] enabled = false`
+  ([#1378](https://github.com/MakePrisms/maxplayerai/issues/1378)). Remove those directories
+  yourself. The daemon also removes only directories of jobs it still has a record of: a
+  `seller-jobs/<job_id>` directory it has none for (left by an older version, or after its state
+  was reset) stays until you delete it. An agent anywhere else
   never sees that directory: keep the log in your own store, e.g. a `history/` folder next to the
   spool folders.
 - `close` is best effort and never reaches an agent behind `spool-file.sh`: delete logs older than a

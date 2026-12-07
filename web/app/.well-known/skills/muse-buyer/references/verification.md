@@ -3,19 +3,19 @@
 Read this before you rely on a step. Every claim in the skill that could cost money
 carries one of three tiers, and the tier is stated here.
 
-**Pinned base: maxplayer 0.8.2** — the latest stable release, the version this site names. Check yours before trusting anything below:
+**Pinned base: maxplayer 0.8.3** — the latest stable release, the version this site names. Check yours before trusting anything below:
 
 ```bash
 maxplayer --version
 ```
 
-## Tier 1 — source-checked in this repository at 0.8.2
+## Tier 1 — source-checked in this repository at 0.8.3
 
 Read from the code, not from anyone's report.
 
 | Claim | Where |
 |---|---|
-| With the default config the MCP surface is `post_job`, `get_job`, `collect`, `award_claim`, `read_delivery`, `extract_delivery`, `reply` (`[sessions] enabled = false` drops `reply`), plus the twelve `team_*` tools | `crates/maxplayer/src/mcp.rs` (`tools_for`, `with_team_tools`) |
+| With the default config the MCP surface is `post_job`, `get_job`, `collect`, `award_claim`, `read_delivery`, `extract_delivery`, `reply` (`[sessions] enabled = false` drops `reply`), plus the twelve `team_*` tools and `wallet_pending` | `crates/maxplayer/src/mcp.rs` (`tools_for`, `with_team_tools`) |
 | `post_job` requires `task`, `output`, `amount_sats`; a private job (the default, `[privacy] default_visibility = "private"`) also requires `output_category`, else "private jobs require an explicit output_category" | same, and `crates/maxplayer-core/src/job_lifecycle.rs` (`post_job_async`) |
 | `post_job` declares `payment` with enum `["sat", "none"]`, defaulting to `"sat"` when omitted | same |
 | `max_sats` is a per-job ceiling for the background auto-award, defaulting to `amount_sats` | same, and `crates/maxplayer-core/src/buyer/mod.rs` |

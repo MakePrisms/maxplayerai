@@ -547,7 +547,7 @@ pub fn authorization(
     ))
 }
 
-fn random_nonce() -> String {
+pub(crate) fn random_nonce() -> String {
     let mut bytes = [0u8; 16];
     // A failed OS RNG only weakens replay uniqueness; the timestamp still varies per second.
     let _ = getrandom::fill(&mut bytes);
@@ -585,7 +585,7 @@ pub fn validate_base_url(base: &str) -> Result<String, RegistrationError> {
     Ok(base.trim().trim_end_matches('/').to_owned())
 }
 
-fn is_loopback_host(base: &str) -> bool {
+pub(crate) fn is_loopback_host(base: &str) -> bool {
     Url::parse(base)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))

@@ -682,5 +682,5 @@ test("follow.js only fills in the follow line and copies it", () => {
   for (const call of ["fetch(", "sendBeacon", "XMLHttpRequest", "WebSocket", "_vercel/insights", "localStorage", "indexedDB"]) {
     assert.ok(!js.includes(call), `follow.js has no ${call}`);
   }
-  assert.ok(js.includes("follow this Wave for me"), "it builds the line for the agent");
+  assert.ok(js.includes("follow this Broadcast for me"), "it builds the line for the agent");
 });

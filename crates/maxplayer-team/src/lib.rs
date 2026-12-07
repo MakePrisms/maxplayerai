@@ -73,7 +73,6 @@ pub fn validate_text(text: &str) -> Result<()> {
 pub const DEFAULT_RELAY: &str = "wss://relay.maxplayer.ai";
 /// `about` marker of a team channel: `maxplayer-team/1 <creator hex>` (spec §3).
 pub const MARKER: &str = "maxplayer-team/1";
-pub const SEND_DAILY_CAP: u32 = 50;
 /// First sync of a join or follow takes the newest messages only.
 pub const FIRST_SYNC: usize = 50;
 /// Team review requests per key per rolling window (spec §5 pacing).
@@ -231,6 +230,11 @@ pub struct Team {
     /// `create --open`: an open feed channel; no repo, no invite/remove.
     #[serde(default)]
     pub open: bool,
+    /// The team's own name on the relay (the name its creator gave it; the same for every member),
+    /// as last read with `members` ([`team_name`]), or the name given at `create`. Unlike
+    /// `name` it is not ours: shown only when it passes the account-label rule, never screened.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub team_name: Option<String>,
 }
 impl Team {
     pub fn repo(&self) -> String {
@@ -263,6 +267,13 @@ pub struct Stored {
     pub error: Option<String>,
 }
 
+/// What [`Home::sync`] did: the teams it dropped because the relay says this key is no longer in
+/// them, and the catch-up's result (channels with newly delivered messages).
+pub struct Synced {
+    pub removed: Vec<Team>,
+    pub result: Result<usize>,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 pub struct State {
     #[serde(default)]
@@ -275,10 +286,6 @@ pub struct State {
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
     #[serde(default)]
     pub read: BTreeSet<String>,
-    #[serde(default)]
-    pub sent_day: u64,
-    #[serde(default)]
-    pub sent: BTreeMap<String, u32>,
     /// Messages withheld for availability, by id.
     #[serde(default)]
     pub retry: BTreeMap<String, Retry>,
@@ -580,6 +587,15 @@ impl Notifier {
 
 /// The relay's member list of a channel (NIP-29 kind 39002), signed by the relay itself.
 pub const MEMBER_LIST_KIND: u16 = 39002;
+/// The relay's channel metadata (NIP-29 kind 39000), signed by the relay itself.
+pub const CHANNEL_METADATA_KIND: u16 = 39000;
+/// The relay's membership notices (Buzz kinds 44100 added, 44101 removed): signed by the relay
+/// key, `p` = the member, `h` = the channel, readable only by that member. Buzz sends a removal to
+/// a removed member and to every member of a channel its owner deletes (kind 9008).
+pub const MEMBER_ADDED_NOTICE_KIND: u16 = 44100;
+pub const MEMBER_REMOVED_NOTICE_KIND: u16 = 44101;
+/// Most membership notices read per check, newest first.
+const MEMBER_NOTICES_READ: usize = 1000;
 /// The add/remove kinds read to date the members' joins: put user, remove user, create group (the
 /// creator's add) and leave (a self-removal Buzz handles like a self-9001).
 pub const MEMBER_EVENT_KINDS: [u16; 4] = [9000, 9001, 9007, 9022];
@@ -598,6 +614,9 @@ pub struct Roster {
     /// history is longer than [`MEMBER_EVENT_PAGES`] pages): the missing ones are unset, and from a
     /// partly read history only the times it proves are set ([`join_times_since`]).
     pub incomplete: bool,
+    /// The team's own name from the relay's channel metadata ([`team_name`]); when the relay
+    /// returned none, the one stored at the last read. `None` when there is no plain name.
+    pub team_name: Option<String>,
 }
 
 /// One member of a team (`members`, `team_members`), as the relay lists it.
@@ -659,6 +678,27 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// A team's own name: the `name` tag of the newest channel metadata (NIP-29 kind 39000) of
+/// `channel` signed by `relay_pubkey` (hex). The relay copies it from the creator's 9007 (or a
+/// later metadata edit), so it is the creator's words: kept only when it passes the account-label
+/// rule (as [`profile_names`]), else `Some(None)`. `None` when there is no such metadata. Each
+/// event's signature is checked here.
+pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<String>> {
+    let newest = events
+        .iter()
+        .filter(|e| {
+            e.kind.as_u16() == CHANNEL_METADATA_KIND
+                && e.pubkey.to_hex() == relay_pubkey
+                && e.tags.identifier() == Some(channel)
+                && e.verify().is_ok()
+        })
+        .fold(None::<&Event>, |best, e| match best {
+            Some(b) if !newer(e, b) => Some(b),
+            _ => Some(e),
+        })?;
+    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+}
+
 /// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
 fn plain_role(role: &str) -> bool {
     !role.is_empty() && role.len() <= 16 && role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
@@ -701,6 +741,40 @@ pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Optio
 
 /// The channel of an add/remove event as Buzz reads it (`extract_h_tag_channel`): the first `h`
 /// tag whose value parses as a UUID.
+/// The channels whose newest membership notice naming `me` and signed by `relay_pubkey` (hex) is a
+/// removal: the relay says `me` is no longer in them (the team was deleted, or `me` was removed).
+/// A notice any other key signed is ignored, so no one else can make a client drop a team; an add
+/// in the same second as a removal keeps the team.
+pub fn removed_channels(events: &[Event], relay_pubkey: &str, me: &str) -> BTreeSet<String> {
+    let mut newest: BTreeMap<String, (Timestamp, bool)> = BTreeMap::new();
+    for e in events {
+        let removed = match e.kind {
+            Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => true,
+            Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => false,
+            _ => continue,
+        };
+        let names_me = e.tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("p") && t.as_slice().get(1).map(String::as_str) == Some(me));
+        if e.pubkey.to_hex() != relay_pubkey || !names_me {
+            continue;
+        }
+        let Some(channel) = tag_value(e, "h") else { continue };
+        let entry = newest.entry(channel).or_insert((e.created_at, removed));
+        if e.created_at > entry.0 || (e.created_at == entry.0 && !removed) {
+            *entry = (e.created_at, removed);
+        }
+    }
+    newest.into_iter().filter(|(_, (_, removed))| *removed).map(|(channel, _)| channel).collect()
+}
+/// The line that tells the reader a team left their list because the relay says they are no
+/// longer in it ([`Home::drop_removed`]).
+pub fn removed_note(team: &Team) -> String {
+    format!(
+        "{} ({}) is no longer in your team list: the relay says you are not in this team any more (it was deleted, or you were removed)",
+        display_text(&team.name),
+        team.channel
+    )
+}
+
 fn event_channel(e: &Event) -> Option<uuid::Uuid> {
     e.tags.iter().find_map(|t| {
         let s = t.as_slice();
@@ -886,9 +960,14 @@ impl Home {
         invites.iter().map(|(c, o)| serde_json::json!({"channel": c, "creator": o})).collect()
     }
     /// A team (`team_join`, `team_create`, `team_invite`): `{name, channel, creator, open, repo}`;
-    /// an open channel has `follow_link` instead of `repo`.
+    /// an open channel has `follow_link` instead of `repo`. The stored `team_name` is left out: it
+    /// is the creator's unscreened text, shown only where a result says so (`members_json`,
+    /// `list_json`).
     pub fn team_json(&self, team: &Team) -> Result<serde_json::Value> {
         let mut v = serde_json::to_value(team)?;
+        if let Some(map) = v.as_object_mut() {
+            map.remove("team_name");
+        }
         if team.open {
             v["follow_link"] = follow_link(&team.channel, &team.creator)?.into();
         } else {
@@ -904,9 +983,10 @@ impl Home {
         v["link"] = follow_link(&follow.channel, &follow.owner)?.into();
         Ok(v)
     }
-    /// `members --json` (and `team_members`): `{team, label, members: [{name, pubkey, npub, role,
-    /// joined_at, you, invite_key}]}`; `name` is null when the member has no usable profile name,
-    /// and `incomplete: true` is added when add times or names were not all read.
+    /// `members --json` (and `team_members`): `{team, label, team_name, members: [{name, pubkey,
+    /// npub, role, joined_at, you, invite_key}]}`; `team_name` (the team's own name on the relay)
+    /// and a member's `name` are null when there is no usable one, and `incomplete: true` is added
+    /// when add times or names were not all read.
     pub fn members_json(&self, team: &Team, roster: &Roster) -> Result<serde_json::Value> {
         let rows = roster
             .members
@@ -917,7 +997,7 @@ impl Home {
                 Ok(v)
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut v = serde_json::json!({"team": team.channel, "label": team.name, "members": rows});
+        let mut v = serde_json::json!({"team": team.channel, "label": team.name, "team_name": roster.team_name, "members": rows});
         if roster.incomplete {
             v["incomplete"] = true.into();
         }
@@ -925,7 +1005,7 @@ impl Home {
     }
     /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key
     /// and the text of a message that passed review; never channel names, about text or tags.
-    /// `kind` is `"wave"` for followed Waves and owned open Waves, `"team"` for private teams.
+    /// `kind` is `"broadcast"` for followed Broadcasts and owned open Broadcasts, `"team"` for private teams.
     pub fn entries_json(&self, rows: &[(Stored, Status)]) -> Result<serde_json::Value> {
         let state = self.load()?;
         Ok(rows
@@ -933,7 +1013,7 @@ impl Home {
             .map(|(s, st)| {
                 let kind = match state.teams.get(&s.channel) {
                     Some(t) if !t.open => "team",
-                    _ => "wave",
+                    _ => "broadcast",
                 };
                 let mut v = serde_json::json!({"team": s.channel, "kind": kind, "label": self.label(&state, &s.channel),
                     "id": s.event.id.to_hex(), "from": s.event.pubkey.to_hex(), "at": s.event.created_at.as_secs()});
@@ -955,6 +1035,12 @@ impl Home {
     }
     fn path(&self, name: &str) -> PathBuf {
         self.root.join("team").join(name)
+    }
+    /// The state lock if it is free now, without waiting.
+    fn try_lock(&self) -> Option<Lock> {
+        let file = private_file(&self.path("state.lock")).ok()?;
+        // SAFETY: valid owned descriptor; flock changes only its advisory lock.
+        (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(file))
     }
     /// The state lock. With a [`Home::sync_deadline`] it is polled, and given up
     /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
@@ -1208,15 +1294,15 @@ impl Home {
 
     // ---- team management -----------------------------------------------------------------
 
-    /// If another joined team or followed Wave already uses `name`, describe which one
-    /// (`"team <id8>"`, `"Wave <id8>"`, or `"followed Wave <id8>"`).
+    /// If another joined team or followed Broadcast already uses `name`, describe which one
+    /// (`"team <id8>"`, `"Broadcast <id8>"`, or `"followed Broadcast <id8>"`).
     fn name_collision(&self, state: &State, name: &str, skip_channel: Option<&str>) -> Option<String> {
         if let Some(t) = state
             .teams
             .values()
             .find(|t| t.name == name && Some(t.channel.as_str()) != skip_channel)
         {
-            let kind = if t.open { "Wave" } else { "team" };
+            let kind = if t.open { "Broadcast" } else { "team" };
             return Some(format!("{kind} {}", short(&t.channel)));
         }
         if let Some(f) = self
@@ -1224,7 +1310,7 @@ impl Home {
             .into_iter()
             .find(|f| f.name.as_deref() == Some(name) && Some(f.channel.as_str()) != skip_channel)
         {
-            return Some(format!("followed Wave {}", short(&f.channel)));
+            return Some(format!("followed Broadcast {}", short(&f.channel)));
         }
         None
     }
@@ -1252,7 +1338,7 @@ impl Home {
         let result = self.publish(&client, 9007, "", tags).await;
         client.shutdown().await;
         result?;
-        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open };
+        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         let _lock = self.lock()?;
         let mut state = self.load()?;
         state.teams.insert(channel, team.clone());
@@ -1446,12 +1532,16 @@ impl Home {
             self.connected()
         );
         let client = client?;
-        let roster = match key {
+        let read = match key {
             Ok(key) => self.members_on(&client, &t.channel, &key).await,
             Err(e) => Err(format!("could not read the relay's key: {e}").into()),
         };
         close(client).await;
-        Ok((t, roster?))
+        let (mut roster, name) = read?;
+        roster.team_name = self.remember_team_name(&t.channel, name);
+        let mut t = t;
+        t.team_name = roster.team_name.clone();
+        Ok((t, roster))
     }
     /// [`Home::members`] for a relay whose key is already known.
     pub async fn members_signed_by(&self, channel: &str, relay_key: &str) -> Result<Roster> {
@@ -1459,14 +1549,24 @@ impl Home {
             return Err("ran out of time; the member list was not read".into());
         }
         let client = self.connected().await?;
-        let roster = self.members_on(&client, channel, relay_key).await;
+        let read = self.members_on(&client, channel, relay_key).await;
         close(client).await;
-        roster
+        let (mut roster, name) = read?;
+        roster.team_name = self.remember_team_name(channel, name);
+        Ok(roster)
     }
-    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<Roster> {
+    /// The roster (its `team_name` unset) and the team name read with it ([`team_name`]), for
+    /// [`Home::remember_team_name`] once the relay connection is closed.
+    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<(Roster, Option<Option<String>>)> {
         let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
         let lists: Vec<Event> = client
-            .fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait())
+            .fetch_events(
+                Filter::new()
+                    .kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)])
+                    .author(author)
+                    .identifier(channel),
+                self.read_wait(),
+            )
             .await?
             .into_iter()
             .collect();
@@ -1503,7 +1603,26 @@ impl Home {
         // The relay orders by its own join record, which a re-add does not move; sorted by the add
         // time shown, the list reads in order. Stable, so equal times keep the relay's order.
         members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
-        Ok(Roster { members, incomplete })
+        Ok((Roster { members, incomplete, team_name: None }, team_name(&lists, relay_key, channel)))
+    }
+    /// Keep a joined team's relay name (`read`, from [`team_name`]) in local state for `list`,
+    /// and return the name to show: the one read, or, when the relay returned no metadata (e.g.
+    /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
+    /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
+    /// next read stores it.
+    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
+        let Some(fresh) = read else {
+            return self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
+        };
+        if let Some(_lock) = self.try_lock() {
+            if let Ok(mut state) = self.load() {
+                if let Some(t) = state.teams.get_mut(channel).filter(|t| t.team_name != fresh) {
+                    t.team_name = fresh.clone();
+                    let _ = self.save(&state);
+                }
+            }
+        }
+        fresh
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
     /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
@@ -1563,7 +1682,7 @@ impl Home {
         if let Some(other) = self.name_collision(&state, &name, None) {
             return Err(format!("you already use that name ({other}); pass --name").into());
         }
-        let team = Team { name, channel: channel.into(), creator, open: false };
+        let team = Team { name, channel: channel.into(), creator, open: false, team_name: None };
         state.teams.insert(channel.into(), team.clone());
         self.save(&state)?;
         Ok(team)
@@ -1646,21 +1765,6 @@ impl Home {
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
-        {
-            let _lock = self.lock()?;
-            let mut state = self.load()?;
-            let day = now() / 86400;
-            if state.sent_day != day {
-                state.sent_day = day;
-                state.sent.clear();
-            }
-            let count = state.sent.entry(channel.clone()).or_default();
-            if *count >= SEND_DAILY_CAP {
-                return Err(format!("daily send cap reached ({SEND_DAILY_CAP} per team per UTC day)").into());
-            }
-            *count += 1;
-            self.save(&state)?;
-        }
         let client = self.connect().await?;
         let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
         client.shutdown().await;
@@ -1868,11 +1972,52 @@ impl Home {
         Ok(delivered)
     }
 
-    /// One-shot catch-up (used by `inbox`).
-    pub async fn sync(&self) -> Result<usize> {
-        let client = self.connected().await?;
+    /// Drop the joined private teams the relay says this key is no longer in ([`removed_channels`]:
+    /// the team was deleted, or this key was removed), as `leave` drops a team, and return them.
+    /// Open channels are kept: posting there needs no membership. `relay_key` is the relay's own
+    /// key (NIP-11 `self`). Best effort: without that key, past the deadline or when the read fails,
+    /// nothing is dropped and the catch-up goes on.
+    async fn drop_removed(&self, client: &Client, state: &mut State, relay_key: Option<&str>) -> Vec<Team> {
+        let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) else { return vec![] };
+        if self.past_deadline() || state.teams.values().all(|t| t.open) {
+            return vec![];
+        }
+        let filter = Filter::new()
+            .kinds([Kind::Custom(MEMBER_ADDED_NOTICE_KIND), Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)])
+            .author(author)
+            .pubkey(self.keys.public_key())
+            .limit(MEMBER_NOTICES_READ);
+        let Ok(notices) = client.fetch_events(filter, self.read_wait()).await else { return vec![] };
+        let removed = removed_channels(&notices.into_iter().collect::<Vec<_>>(), &author.to_hex(), &self.me());
+        let gone: Vec<Team> = state.teams.values().filter(|t| !t.open && removed.contains(&t.channel)).cloned().collect();
+        for t in &gone {
+            state.teams.remove(&t.channel);
+            state.cursors.remove(&t.channel);
+        }
+        gone
+    }
+    /// The relay's own key (NIP-11 `self`) and a signed-in connection, read at the same time.
+    async fn connected_with_key(&self) -> Result<(Client, Option<String>)> {
+        let (key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        Ok((client?, key.ok()))
+    }
+
+    /// One-shot catch-up (used by `inbox`), after dropping the teams the relay says this key is no
+    /// longer in ([`Home::drop_removed`]). The dropped teams are returned even when the catch-up
+    /// then fails.
+    pub async fn sync(&self) -> Synced {
+        let mut removed = vec![];
+        let result = self.sync_into(&mut removed).await;
+        Synced { removed, result }
+    }
+    async fn sync_into(&self, removed: &mut Vec<Team>) -> Result<usize> {
+        let (client, relay_key) = self.connected_with_key().await?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
         let result = self.catch_up(&client, &mut state).await;
         self.save(&state)?;
         client.shutdown().await;
@@ -1983,8 +2128,8 @@ impl Home {
     }
     async fn watch_once(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
         // An unreachable relay fails here, before the state lock is taken or any state is touched.
-        let client = self.while_refreshing(status, self.connected()).await?;
-        let result = self.watch_session(&client, notifier, status, stopped).await;
+        let (client, relay_key) = self.while_refreshing(status, self.connected_with_key()).await?;
+        let result = self.watch_session(&client, relay_key.as_deref(), notifier, status, stopped).await;
         // On every exit, bounded: a dropped Client leaves its pool tasks and socket running.
         let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
         result
@@ -2011,6 +2156,7 @@ impl Home {
     async fn watch_session(
         &self,
         client: &Client,
+        relay_key: Option<&str>,
         notifier: &mut Notifier,
         status: &mut WatchStatus,
         stopped: &dyn Fn() -> bool,
@@ -2019,11 +2165,13 @@ impl Home {
         let setup = async {
             let _lock = self.lock_async().await?;
             let mut state = self.load()?;
+            let removed = self.drop_removed(client, &mut state, relay_key).await;
             let caught = self.catch_up(client, &mut state).await;
             self.save(&state)?;
-            Ok((caught?, self.sources(&state)))
+            Ok((removed, caught?, self.sources(&state)))
         };
-        let (caught, sources) = self.while_refreshing(status, setup).await?;
+        let (removed, caught, mut sources) = self.while_refreshing(status, setup).await?;
+        removed.iter().for_each(|t| maxplayer_core::opline!("{}", removed_note(t)));
         caught.into_iter().for_each(|c| notifier.note(c));
         // One filter per source, never merged; at most 10 filters per REQ.
         let filters = sources
@@ -2033,6 +2181,12 @@ impl Home {
         let mut notes = client.notifications();
         for f in filters {
             client.subscribe(f, None).await?;
+        }
+        // The relay's removal notices for this key, live: a team deleted or left by removal while
+        // the watch runs leaves the list at once, not at the next reconnect.
+        if let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) {
+            let removals = Filter::new().kind(Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)).author(author).pubkey(self.keys.public_key()).since(start);
+            client.subscribe(removals, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
         // The pool reads nothing, without an error, from a relay it could not reach: not healthy.
@@ -2075,6 +2229,22 @@ impl Home {
             }
             match tokio::time::timeout(Duration::from_millis(500), notes.recv()).await {
                 Err(_) => {}
+                Ok(Ok(RelayPoolNotification::Event { event, .. })) if event.kind == Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => {
+                    // Decided on the relay's signed notices as read now, never on this event alone.
+                    let dropped = async {
+                        let _lock = self.lock_async().await?;
+                        let mut state = self.load()?;
+                        let removed = self.drop_removed(client, &mut state, relay_key).await;
+                        if !removed.is_empty() {
+                            self.save(&state)?;
+                        }
+                        Ok(removed)
+                    };
+                    for t in self.while_refreshing(status, dropped).await? {
+                        maxplayer_core::opline!("{}", removed_note(&t));
+                        sources.retain(|(c, _)| *c != t.channel);
+                    }
+                }
                 Ok(Ok(RelayPoolNotification::Event { event, .. })) => {
                     let Some(channel) = tag_value(&event, "h") else { continue };
                     let Some((_, owner)) = sources.iter().find(|(c, _)| *c == channel) else { continue };

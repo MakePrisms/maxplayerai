@@ -4769,8 +4769,7 @@ mod tests {
         use cdk::wallet::types::ProofInfo;
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::*;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let dir = tempfile::tempdir().unwrap();
         let mut home = home::bootstrap(dir.path()).unwrap();
         home.config.relay_url = relay.url().await.to_string();
@@ -7204,8 +7203,7 @@ mod tests {
     async fn a_wait_resolves_on_arrival_rather_than_on_the_safety_recheck() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let (root, mut home) = temp_job_home("wait-on-arrival");
         home.config.relay_url = relay.url().await.to_string();
         let (evidence, buyer) = crate::private_content::public_v2::tests::fixture(false, false);
@@ -7365,11 +7363,10 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
         let control = QueryControl::default();
-        let relay = LocalRelay::new(RelayBuilder::default().query_policy(SlowQueries {
+        let relay = crate::test_relay::start(|| RelayBuilder::default().query_policy(SlowQueries {
             delay,
             control: control.clone(),
-        }));
-        relay.run().await.expect("relay run");
+        })).await;
         let (root, mut home) = temp_job_home(label);
         home.config.relay_url = relay.url().await.to_string();
         let (evidence, buyer) = crate::private_content::public_v2::tests::fixture(false, false);
@@ -7557,8 +7554,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::JsonUtil;
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let (root, mut home) = temp_job_home("private-sync-stall");
         home.config.relay_url = relay.url().await.to_string();
         let buyer = nostr_sdk::Keys::generate();
@@ -7604,11 +7600,10 @@ mod tests {
 
         let metadata_queries =
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = LocalRelay::new(
+        let relay = crate::test_relay::start(|| 
             RelayBuilder::default()
                 .query_policy(CountMetadataQueries(std::sync::Arc::clone(&metadata_queries))),
-        );
-        relay.run().await.expect("relay run");
+        ).await;
 
         let (root, mut home) = temp_job_home("display-name-opt-in");
         home.config.relay_url = relay.url().await.to_string();
@@ -9739,8 +9734,7 @@ mod private_flow_tests {
         use nostr_sdk::prelude::*;
         use std::sync::{Arc, atomic::{AtomicU16, Ordering}};
         let refused = Arc::new(AtomicU16::new(0));
-        let fixture = LocalRelay::new(RelayBuilder::default().query_policy(RefuseDependency(refused.clone())));
-        fixture.run().await.unwrap();
+        let fixture = crate::test_relay::start(|| RelayBuilder::default().query_policy(RefuseDependency(refused.clone()))).await;
         let temp = tempfile::tempdir().unwrap();
         let mut home = home::bootstrap(temp.path()).unwrap();
         home.config.relay_url = fixture.url().await.to_string();

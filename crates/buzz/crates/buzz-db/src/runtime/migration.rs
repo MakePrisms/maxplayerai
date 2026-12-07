@@ -51,9 +51,11 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// retirement (0090). Append each new one here.
 /// MAXPLAYER: our private-job table (100025, 100027 session column, 100028 FK drop)
 /// sorts after upstream's four-digit sequence, so a run stopped at 0089 never has
-/// it, although production databases already did before upgrading.
+/// it, although production databases already did before upgrading. 100029 adds the
+/// outgoing-webhook tables.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 4] = [106, 100_025, 100_027, 100_028];
+const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 5] =
+    [106, 100_025, 100_027, 100_028, 100_029];
 
 /// Create the tenant tables added since the fence retirement, without
 /// recording their migrations. For tests that stop before the retirement but
@@ -1220,9 +1222,12 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // MAXPLAYER: upstream's 106 plus the four private-job migrations, which
-        // sort after every upstream version.
-        assert_eq!(migrations.len(), 110);
+        // MAXPLAYER: upstream's 106 plus the four private-job migrations and the
+        // outgoing-webhook one, which sort after every upstream version.
+        assert_eq!(migrations.len(), 111);
+        assert_eq!(migrations[110].version, PRIVATE_JOB_REPOSITORIES_VERSION + 4);
+        assert!(strip_sql_comments(migrations[110].sql.as_str())
+            .contains("CREATE TABLE maxplayer_agent_webhooks"));
         assert_eq!(migrations[106].version, PRIVATE_JOB_REPOSITORIES_VERSION);
         assert_eq!(migrations[107].version, PRIVATE_JOB_WRITE_FENCE_VERSION);
         assert!(!strip_sql_comments(migrations[107].sql.as_str())
@@ -1923,6 +1928,9 @@ mod postgres_tests {
             // Maxplayer: our own private-job fence is dropped by the runner right before
             // 0090 (see the pre-0090 hook), so 0090 itself never names it.
             "private_job_repositories",
+            // Maxplayer outgoing webhooks: created after 0090, never universally fenced.
+            "maxplayer_agent_webhooks",
+            "maxplayer_webhook_outbox",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -4731,7 +4739,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=private_job_repositories,search_outbox, unknown=)"), // MAXPLAYER: run_to(0089) also stops before our 100025 table
+            drift.contains(
+                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox, unknown=)"
+            ), // MAXPLAYER: run_to(0089) also stops before our 100025 and 100029 tables
             "deletion must accept the pre-retirement fences: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");
@@ -4818,7 +4828,9 @@ mod postgres_tests {
             .expect_err("deletion refuses a catalog missing later tenant tables")
             .to_string();
         assert!(
-            drift.contains("(missing=private_job_repositories,search_outbox, unknown=)"), // MAXPLAYER: run_to(0089) also stops before our 100025 table
+            drift.contains(
+                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox, unknown=)"
+            ), // MAXPLAYER: run_to(0089) also stops before our 100025 and 100029 tables
             "deletion must accept the catalog before the drop: {drift}"
         );
         run_migrations(&pool).await.expect("apply all migrations");

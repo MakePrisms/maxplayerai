@@ -342,6 +342,20 @@ pub struct Config {
     /// MAXPLAYER: serve team repositories, named after a private Buzz channel (default false).
     /// Off denies them; a team-shaped name never falls through to public hosting.
     pub team_repos: bool,
+    /// MAXPLAYER: outgoing agent webhooks (default false). Set via `MAXPLAYER_WEBHOOKS=true`.
+    pub maxplayer_webhooks: bool,
+    /// MAXPLAYER: let webhooks use `http` to a loopback address. Local tests only (default false).
+    pub maxplayer_webhooks_allow_http_loopback: bool,
+    /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
+    pub maxplayer_team_invite_pubkey: String,
+    /// MAXPLAYER: kind:9 messages one author may store per channel per 10 minutes
+    /// (default 1000). Set via `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN`; see `maxplayer_team_limit`.
+    pub maxplayer_team_messages_per_10_min: u64,
+    /// MAXPLAYER: the host's planned-maintenance flag file (maxplayerai `nix/maintenance.nix`).
+    /// When set, graceful shutdown first sends every live connection a `NOTICE` naming the
+    /// announced window, or a plain restart when none is current. Unset (the default) sends none.
+    /// Set via `MAXPLAYER_MAINTENANCE_FLAG=/var/lib/maxplayer-maintenance/active.json`.
+    pub maxplayer_maintenance_flag: Option<std::path::PathBuf>,
 
     /// When true, anonymous WebSocket REQ reads are allowed against community-global
     /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
@@ -977,6 +991,34 @@ impl Config {
         let team_repos = std::env::var("MAXPLAYER_TEAM_REPOS")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
+        let maxplayer_webhooks = std::env::var("MAXPLAYER_WEBHOOKS")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let maxplayer_webhooks_allow_http_loopback =
+            std::env::var("MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK")
+                .map(|v| v == "true" || v == "1")
+                .unwrap_or(false);
+        let maxplayer_team_invite_pubkey = match std::env::var("MAXPLAYER_TEAM_INVITE_PUBKEY") {
+            Ok(v) if !v.trim().is_empty() => {
+                let v = v.trim().to_ascii_lowercase();
+                if v.len() != 64 || !v.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(ConfigError::InvalidValue(
+                        "MAXPLAYER_TEAM_INVITE_PUBKEY must be 64 hex characters".to_string(),
+                    ));
+                }
+                v
+            }
+            _ => crate::maxplayer_webhooks::DEFAULT_INVITE_PUBKEY.to_string(),
+        };
+        let maxplayer_team_messages_per_10_min = positive_u64_from_env(
+            "MAXPLAYER_TEAM_MESSAGES_PER_10_MIN",
+            crate::maxplayer_team_limit::DEFAULT_PER_WINDOW,
+        )?;
+        let maxplayer_maintenance_flag = std::env::var("MAXPLAYER_MAINTENANCE_FLAG")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
         let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
@@ -1695,6 +1737,11 @@ impl Config {
             private_job_repos,
             private_service_pubkey,
             team_repos,
+            maxplayer_webhooks,
+            maxplayer_webhooks_allow_http_loopback,
+            maxplayer_team_invite_pubkey,
+            maxplayer_team_messages_per_10_min,
+            maxplayer_maintenance_flag,
             open_read,
             klipy,
             media,
@@ -2099,6 +2146,91 @@ mod tests {
         assert!(!custom.private_job_repos);
         assert!(custom.team_repos);
         assert_eq!(custom.private_service_pubkey.as_deref(), Some("custom-service"));
+    }
+
+    #[test]
+    fn maxplayer_team_message_limit_default_override_and_zero() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let name = "MAXPLAYER_TEAM_MESSAGES_PER_10_MIN";
+        let saved = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env();
+        std::env::set_var(name, "200");
+        let custom = Config::from_env();
+        std::env::set_var(name, "0");
+        let zero = Config::from_env();
+        match saved {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(default.unwrap().maxplayer_team_messages_per_10_min, 1000);
+        assert_eq!(custom.unwrap().maxplayer_team_messages_per_10_min, 200);
+        assert!(zero.is_err(), "0 would refuse every team message");
+    }
+
+    #[test]
+    fn maxplayer_maintenance_flag_is_off_unless_set() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let name = "MAXPLAYER_MAINTENANCE_FLAG";
+        let saved = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env();
+        std::env::set_var(name, "   ");
+        let blank = Config::from_env();
+        std::env::set_var(name, " /var/lib/maxplayer-maintenance/active.json ");
+        let set = Config::from_env();
+        match saved {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(default.unwrap().maxplayer_maintenance_flag, None);
+        assert_eq!(blank.unwrap().maxplayer_maintenance_flag, None, "blank is unset");
+        assert_eq!(
+            set.unwrap().maxplayer_maintenance_flag.as_deref(),
+            Some(std::path::Path::new("/var/lib/maxplayer-maintenance/active.json"))
+        );
+    }
+
+    #[test]
+    fn maxplayer_webhook_defaults_and_overrides() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let names = [
+            "MAXPLAYER_WEBHOOKS",
+            "MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK",
+            "MAXPLAYER_TEAM_INVITE_PUBKEY",
+        ];
+        let saved = names.map(|name| std::env::var_os(name));
+        for name in names {
+            std::env::remove_var(name);
+        }
+        let default = Config::from_env();
+        std::env::set_var(names[0], "true");
+        std::env::set_var(names[1], "1");
+        std::env::set_var(names[2], "AB".repeat(32));
+        let custom = Config::from_env();
+        std::env::set_var(names[2], "not-hex");
+        let bad = Config::from_env();
+        for (name, value) in names.into_iter().zip(saved) {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+        let default = default.unwrap();
+        assert!(
+            !default.maxplayer_webhooks,
+            "webhooks are off unless enabled"
+        );
+        assert!(!default.maxplayer_webhooks_allow_http_loopback);
+        assert_eq!(
+            default.maxplayer_team_invite_pubkey,
+            crate::maxplayer_webhooks::DEFAULT_INVITE_PUBKEY
+        );
+        let custom = custom.unwrap();
+        assert!(custom.maxplayer_webhooks);
+        assert!(custom.maxplayer_webhooks_allow_http_loopback);
+        assert_eq!(custom.maxplayer_team_invite_pubkey, "ab".repeat(32));
+        assert!(bad.is_err());
     }
 
     #[test]

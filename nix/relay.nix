@@ -36,7 +36,7 @@ let
     DATABASE_URL = "postgresql:///${cfg.database}?host=/run/postgresql&user=${cfg.user}";
 
     # Schema: buzz applies its OWN, via the embedded sqlx migrator (migrations/: upstream's
-    # 0001..0106 plus Maxplayer's 100025..100028) when this is enabled — main.rs gates db.migrate()
+    # 0001..0106 plus Maxplayer's 100025..100029) when this is enabled — main.rs gates db.migrate()
     # on it, before the relay binds. The migration set is the COMPLETE source of truth (git_* is
     # 0002, the replica fence floor is 0021); schema/ is upstream's desired-state schema, read by
     # tests and deliberately NOT applied. Upgrade notes: crates/buzz/README.md. "1" = on.
@@ -66,10 +66,12 @@ let
     BUZZ_OPEN_READ = lib.boolToString cfg.openRead;
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
+    MAXPLAYER_WEBHOOKS = lib.boolToString cfg.webhooks;
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
-  // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; };
+  // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; }
+  // lib.optionalAttrs (cfg.maintenanceFlag != null) { MAXPLAYER_MAINTENANCE_FLAG = cfg.maintenanceFlag; };
 in
 {
   # One dump unit per backup.extraDatabases entry, run as the database's OWN user (peer auth), so no
@@ -91,6 +93,8 @@ in
                 User = d.user;
                 Group = d.user;
                 RuntimeDirectory = "buzz-relay-backup-${d.database}";
+                # The dump goes to disk, not the RAM-backed /run (see buzz-relay-backup below).
+                CacheDirectory = "buzz-relay-backup-${d.database}";
               }
               // lib.optionalAttrs (cfg.backup.environmentFile != null) {
                 EnvironmentFile = cfg.backup.environmentFile;
@@ -110,7 +114,9 @@ in
                 set -euo pipefail
                 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
                 export DESTINATION STAMP
-                DUMP="$RUNTIME_DIRECTORY/${d.database}-$STAMP.sql.gz"
+                rm -f "$CACHE_DIRECTORY"/*.sql.gz
+                DUMP="$CACHE_DIRECTORY/${d.database}-$STAMP.sql.gz"
+                trap 'rm -f "$DUMP"' EXIT
                 PGHOST=/run/postgresql pg_dump ${lib.escapeShellArg d.database} | gzip > "$DUMP"
                 echo "pg dump ok (${d.database}): $(wc -c < "$DUMP") bytes"
                 FILE="$DUMP"
@@ -249,6 +255,30 @@ in
         read and create/fast-forward branches, the private service key reads only, everyone else
         is refused). Off refuses every team-shaped name; it never makes one public either way.
         Wires MAXPLAYER_TEAM_REPOS.
+      '';
+    };
+
+    maintenanceFlag = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "/var/lib/maxplayer-maintenance/active.json";
+      description = ''
+        The planned-maintenance flag file (nix/maintenance.nix). When set, a graceful shutdown first
+        sends every connected Nostr websocket client a NIP-01 NOTICE ("restarting: planned maintenance until …" while a
+        window is announced, else "restarting: the relay is restarting; …"), then closes with 1012 as
+        before. The relay only reads it; the file must stay world-readable. Wires
+        MAXPLAYER_MAINTENANCE_FLAG. null sends no notice.
+      '';
+    };
+
+    webhooks = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Maxplayer outgoing agent webhooks (docs/specs/outgoing-webhooks.md): agents register an
+        https URL and get a signed, metadata-only ping when a team they belong to gets a message
+        or a member. Registrations and the delivery queue live in the relay's Postgres; secrets
+        are sealed to the relay key. Wires MAXPLAYER_WEBHOOKS.
       '';
     };
 
@@ -529,6 +559,10 @@ in
         User = cfg.user;
         Group = cfg.group;
         RuntimeDirectory = "buzz-relay-backup";
+        # Write the dump to disk (/var/cache/buzz-relay-backup), not the RAM-backed /run tmpfs: on a
+        # small host /run is ~10% of RAM (484M on prod) and the dump outgrew it on 2026-11-30, so
+        # every nightly backup failed with "No space left on device" until this moved.
+        CacheDirectory = "buzz-relay-backup";
       }
       // lib.optionalAttrs (cfg.backup.environmentFile != null) {
         EnvironmentFile = cfg.backup.environmentFile;
@@ -549,7 +583,10 @@ in
         export DESTINATION STAMP
 
         # Postgres event log — the only durable state not already in S3.
-        DUMP="$RUNTIME_DIRECTORY/buzz-$STAMP.sql.gz"
+        # Drop any leftover from a run that was killed before its EXIT trap ran.
+        rm -f "$CACHE_DIRECTORY"/*.sql.gz
+        DUMP="$CACHE_DIRECTORY/buzz-$STAMP.sql.gz"
+        trap 'rm -f "$DUMP"' EXIT
         PGHOST=/run/postgresql pg_dump ${lib.escapeShellArg cfg.database} | gzip > "$DUMP"
         echo "pg dump ok: $(wc -c < "$DUMP") bytes"
         # $FILE/$KEY set + exported on their OWN lines BEFORE the upload. A `FILE=.. KEY=.. cmd` prefix

@@ -285,8 +285,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_complete_read_returns_stored_events_this_client_has_already_seen() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let fixture = LocalRelay::new(RelayBuilder::default());
-        fixture.run().await.expect("relay run");
+        let fixture = crate::test_relay::start_default().await;
         let url = fixture.url().await.to_string();
         let (client, relay) = connected(&url).await;
         let keys = Keys::generate();

@@ -2223,10 +2223,10 @@ impl SellerNodeRunner {
             );
             return Err(HookTurnEnd::Deferred);
         }
-        // §5.1 `history`: the earlier delivered turns, so an agent with no memory of its own
-        // (a webhook or scheduled routine) can answer a follow-up that refers back. Read before
-        // the attempt is journaled, so an unreadable history leaves no attempt row behind.
-        let history = hook_turn_history(store, job_id, n, &offer.task).map_err(|error| {
+        // §5.1 `history`: the earlier delivered (or declined) turns, so an agent with no memory of
+        // its own (a webhook or scheduled routine) can answer a follow-up that refers back. Read
+        // before the attempt is journaled, so an unreadable history leaves no attempt row behind.
+        let history = hook_turn_history(store, job_id, n, fid, &offer.task).map_err(|error| {
             HookTurnEnd::refused(
                 ReasonCode::ExecutionFailed,
                 format!("session history unreadable ({error})"),
@@ -2313,7 +2313,19 @@ impl SellerNodeRunner {
                     ..reply_too_long().on_hook_seat()
                 }))
             }
-            JobOutcome::CannotDeliver(reason) => Err(HookTurnEnd::Refused(hook_declined(&reason))),
+            JobOutcome::CannotDeliver(reason) => {
+                // A declined follow-up gives its turn number back: the buyer's next follow-up may
+                // come under the same number, and evicts this one's `session_turns` row. Keep what
+                // was asked and why it was declined, so the next turn's `history` shows it.
+                if let Err(error) =
+                    store.record_hook_decline(fid, job_id, n, text, &reason, now_unix())
+                {
+                    opline!(
+                        "seller node session job_id={job_id}: turn {n}: decline not kept for history ({error})"
+                    );
+                }
+                Err(HookTurnEnd::Refused(hook_declined(&reason)))
+            }
             JobOutcome::Interrupted => {
                 opline!(
                     "seller node session job_id={job_id}: turn {n} interrupted by daemon shutdown; re-driven at the next start"
@@ -2498,16 +2510,18 @@ enum TurnDelivery {
     },
 }
 
-/// The `history` of hook turn `n` (§5.1): every delivered turn before it, oldest first, turn 1's
-/// prompt being the offer's task, trimmed to [`crate::hook::HISTORY_MAX_BYTES`].
+/// The `history` of hook turn `n` (follow-up `fid`, §5.1): every delivered turn before it and every
+/// other declined follow-up, oldest first, turn 1's prompt being the offer's task, trimmed to
+/// [`crate::hook::HISTORY_MAX_BYTES`].
 pub(super) fn hook_turn_history(
     store: &crate::seller_node::store::SellerStore,
     job_id: &str,
     n: u32,
+    fid: &str,
     task: &str,
 ) -> Result<crate::hook::History, crate::seller_node::store::StoreError> {
     let turns = store
-        .hook_history(job_id, n)?
+        .hook_history(job_id, n, fid)?
         .into_iter()
         .filter_map(|row| {
             let prompt = if row.turn == 1 { Some(task.to_owned()) } else { row.text }?;

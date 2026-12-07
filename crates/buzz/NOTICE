@@ -120,6 +120,26 @@ B. Maxplayer
   `MAXPLAYER_PRIVATE_JOB_REPOS`, `MAXPLAYER_PRIVATE_SERVICE_PUBKEY`,
   `MAXPLAYER_TEAM_REPOS` (`config.rs`). See
   `docs/specs/private-offers-implementation.md` in maxplayerai.
+- Outgoing agent webhooks (`maxplayer_webhooks/`, maxplayerai
+  `docs/specs/outgoing-webhooks.md`): the `/api/maxplayer/webhook/*` routes
+  (`router.rs`), post-commit hooks for kind 9 (`handlers/event.rs`) and member
+  joins (`handlers/side_effects.rs`), the delivery worker (`main.rs`), and the
+  store `crates/buzz-db/src/store/maxplayer_webhooks.rs`. Settings:
+  `MAXPLAYER_WEBHOOKS`, `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`,
+  `MAXPLAYER_TEAM_INVITE_PUBKEY` (`config.rs`).
+- Per-team message limit (`maxplayer_team_limit.rs`, maxplayerai
+  `docs/specs/maxplayer-team.md` §3): one author may store at most
+  `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN` (default 1000) kind:9 messages per channel
+  per 10 minutes, checked in `handlers/ingest.rs` just before the write. It uses the
+  admission limiter's fixed-window counter under its own key
+  (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); module in
+  `lib.rs`, setting in `config.rs` and `.env.example`; the HTTP bridge answers
+  its refusals 429/503 (`api/bridge.rs`). Tests: `maxplayer_team_limit_tests.rs`.
+- Shutdown notice (`maxplayer_shutdown_notice.rs`): when
+  `MAXPLAYER_MAINTENANCE_FLAG` (`config.rs`) names the host's maintenance flag,
+  graceful shutdown (`main.rs`) first queues a `NOTICE` on every live
+  connection (`ConnectionManager::broadcast_notice`, `state.rs`), naming a
+  current planned window, before the unchanged 1012 drain.
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.

@@ -30,6 +30,8 @@ const TABLES: &[&str] = &[
     "pubkey_allowlist",
     "personal_read_frontiers",
     "personal_read_accounts",
+    "maxplayer_agent_webhooks",
+    "maxplayer_webhook_outbox",
     "archived_identities",
     "parameterized_event_watermarks",
     "users",
@@ -110,7 +112,9 @@ impl Fixture {
                 "channel_members"
                 | "join_policy_acceptances"
                 | "relay_members"
-                | "pubkey_allowlist" => Some("pubkey"),
+                | "pubkey_allowlist"
+                | "maxplayer_agent_webhooks"
+                | "maxplayer_webhook_outbox" => Some("pubkey"),
                 "personal_read_frontiers" | "personal_read_accounts" => Some("actor"),
                 _ => None,
             };
@@ -187,8 +191,9 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
     let summary = f.run(ExecutionMode::ReadOnly, &mut output).await.unwrap();
     assert!(summary.read_only && summary.supported_scope_exhausted);
     assert!(!summary.account_erasure_complete);
-    // 24 owned rows plus 11 nullable attribution operations.
-    assert_eq!(summary.items, 35);
+    // 28 owned rows (including a webhook and its 3 queued pings) plus 11
+    // nullable attribution operations.
+    assert_eq!(summary.items, 39);
     let mut keys = BTreeSet::new();
     let mut actions = BTreeSet::new();
     for record in records(&output)
@@ -206,11 +211,11 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
             )));
         }
     }
-    assert_eq!(keys.len(), 35);
-    assert_eq!(actions.len(), 14);
+    assert_eq!(keys.len(), 39);
+    assert_eq!(actions.len(), 16);
     assert_eq!(f.snapshot().await, before);
     let summary = f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
-    assert_eq!(summary.items, 35);
+    assert_eq!(summary.items, 39);
     assert!(
         !summary.read_only
             && summary.supported_scope_exhausted
@@ -232,7 +237,7 @@ async fn all_operations_preview_paginate_delete_and_preserve_other_scopes() {
             .await
             .unwrap()
             .items,
-        35
+        39
     );
     f.assert_cleaned(&before, &[first, f.other]).await;
 }
@@ -268,9 +273,9 @@ async fn cap_is_global_and_resumes_in_the_middle_of_an_operation() {
         .retain(|r| !(r["community_id"] == f.options.community.to_string() && r["id"] == first));
     assert_eq!(f.snapshot().await, expected);
     // Exact remaining cap is complete, not an off-by-one incomplete result.
-    f.options.max_items = 34;
+    f.options.max_items = 38;
     let rest = f.run(ExecutionMode::Delete, &mut Vec::new()).await.unwrap();
-    assert_eq!(rest.items, 34);
+    assert_eq!(rest.items, 38);
     assert!(rest.supported_scope_exhausted);
     f.assert_cleaned(&before, &[f.options.community]).await;
 }

@@ -36,5 +36,5 @@ test("followOwnerNpub resolves canonical npub from hex or npub paths and rejects
 
 test("followAgentLine puts the link in the copyable instruction", () => {
   const link = `https://www.maxplayer.ai/follow/${UUID}/${OWNER_HEX}`;
-  assert.equal(followAgentLine(link), `Read ${link} and follow this Wave for me`);
+  assert.equal(followAgentLine(link), `Read ${link} and follow this Broadcast for me`);
 });

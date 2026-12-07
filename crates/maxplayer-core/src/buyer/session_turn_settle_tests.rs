@@ -25,8 +25,7 @@ struct Daemon {
 
 impl Daemon {
     async fn start(buyer_review: bool) -> Self {
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let root = tempfile::tempdir().expect("tempdir");
         let mut home = bootstrap_home(root.path()).expect("bootstrap home");
@@ -1107,8 +1106,7 @@ async fn reply_to(context: &Arc<BuyerContext>, job_id: &str) -> Result<Value, St
 /// disabled text.
 #[tokio::test]
 async fn sessions_off_refuses_reply_and_turn_two_collect() {
-    let relay = LocalRelay::new(RelayBuilder::default());
-    relay.run().await.expect("relay run");
+    let relay = crate::test_relay::start_default().await;
     let root = tempfile::tempdir().expect("tempdir");
     let mut home = bootstrap_home(root.path()).expect("bootstrap home");
     home.config.relay_url = relay.url().await.to_string();
@@ -2743,4 +2741,211 @@ async fn a_refused_turn_keeps_its_session_only_while_the_session_row_is_open() {
         .unwrap();
     context.store.open_session(&job_g, 100, now).unwrap();
     assert!(!open(&job_g, &fid_g).await, "no_response: ended");
+}
+
+/// PR #1485 r1 M1/M2/L1/L2/L3: the daemon's late-reason worker reads a failure kept without its text
+/// from the relay, fills only the failures the view names (a second failure of the same job with
+/// no matching feedback stays missing and is not reported), backs off per job, stops after
+/// `LATE_REASON_MAX_TRIES` reads, and forgets a job once its failures leave the window.
+/// Red-on-revert: a flat 30 s backoff reads again at +60 s; keying tries by job alone leaves
+/// f-third unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_late_reason_worker_fills_only_what_the_relay_names_and_backs_off() {
+    use crate::gateway::{self, ClaimPayment, OfferDraft, ReasonCode};
+    use seller_failure::{LATE_REASON_MAX_TRIES, LATE_REASON_WINDOW_SECS, LateReads};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let buyer = daemon.buyer();
+    let buyer_hex = buyer.public_key().to_hex();
+    let seller = Keys::generate();
+    let seller_hex = seller.public_key().to_hex();
+    let amount = 1_000;
+    let deadline = now_unix() as u64 + 3_600;
+    let offer = OfferDraft::new("a job", "text/plain", amount, deadline, &seller_hex)
+        .accepting_delivery(["inline"])
+        .to_event_draft();
+    let job_id = daemon.publish(&buyer, &offer).await.id.to_hex();
+    let creq = gateway::creq::build_seller_creq(
+        &job_id,
+        amount,
+        "sat",
+        &[crate::home::DEFAULT_MINT_URL.to_string()],
+        &seller_hex,
+    )
+    .expect("creq");
+    let claim = gateway::claim_draft(
+        &job_id,
+        &buyer_hex,
+        &seller_hex,
+        ClaimPayment::Sat(&creq),
+        &[],
+        &Default::default(),
+    );
+    let claim_id = daemon.publish(&seller, &claim).await.id.to_hex();
+    let award = gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+    daemon.publish(&buyer, &award).await;
+    let why = "answer is 6307 bytes, over the 4076-byte inline cap";
+    let event = daemon
+        .publish(
+            &seller,
+            &gateway::error_draft(
+                &job_id,
+                &buyer_hex,
+                &seller_hex,
+                ReasonCode::DeliveryFailed,
+                why,
+            ),
+        )
+        .await;
+    let now = now_unix();
+    // Both kept by the release without their text: the turn-1 failure (its feedback is on the
+    // relay) and another failure of the same job whose feedback the view does not have.
+    for (key, feedback) in [
+        (job_id.as_str(), event.id.to_hex()),
+        ("f-other", "e-missing".to_string()),
+    ] {
+        context
+            .store
+            .record_seller_failure(
+                key,
+                &job_id,
+                &store::SellerFailure {
+                    reason_code: "delivery_failed".into(),
+                    reason: None,
+                    feedback_id: feedback,
+                },
+                now,
+            )
+            .unwrap();
+    }
+    let mut reads = LateReads::default();
+    let mut filled = Vec::new();
+    for _ in 0..50 {
+        filled = seller_failure::read_late_reasons(context, &mut reads, now).await;
+        if !filled.is_empty() {
+            break;
+        }
+        // The relay may not serve the feedback yet: read again, as a later pass would.
+        reads = LateReads::default();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(
+        filled,
+        vec![(job_id.clone(), job_id.clone())],
+        "only the one it filled"
+    );
+    assert_eq!(
+        context
+            .store
+            .seller_failure(&job_id)
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some(why)
+    );
+    assert_eq!(
+        context
+            .store
+            .seller_failure("f-other")
+            .unwrap()
+            .unwrap()
+            .reason,
+        None
+    );
+    let line = format!(
+        "buyer: job {job_id} failed; the seller's reason, read late: delivery_failed: {why}"
+    );
+    assert_eq!(
+        seller_failure::late_line(context, &job_id, &job_id).as_deref(),
+        Some(line.as_str())
+    );
+    // f-other keeps the job a candidate. Stepping on the worker's 30 s cadence: reads at +0, +30,
+    // +90, +210 and +450 (30/60/120/240 s apart), never more than LATE_REASON_MAX_TRIES.
+    assert_eq!(reads.tries(&job_id), 1);
+    let mut seen = Vec::new();
+    for step in 1..(LATE_REASON_WINDOW_SECS / 30) {
+        assert!(
+            seller_failure::read_late_reasons(context, &mut reads, now + step * 30)
+                .await
+                .is_empty()
+        );
+        seen.push(reads.tries(&job_id));
+    }
+    assert_eq!(
+        (seen[0], seen[1], seen[2], seen[6], seen[13], seen[14]),
+        (2, 2, 3, 4, 4, 5),
+        "doubling backoff: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|&t| t <= LATE_REASON_MAX_TRIES),
+        "bounded: {seen:?}"
+    );
+    // r2 M1: another turn of the same session fails without its text: the job starts again at
+    // once, it does not inherit the spent tries or backoff of the earlier failure.
+    let late = now + 580;
+    context
+        .store
+        .record_seller_failure(
+            "f-third",
+            &job_id,
+            &store::SellerFailure {
+                reason_code: "delivery_failed".into(),
+                reason: None,
+                feedback_id: "e-third-missing".into(),
+            },
+            late,
+        )
+        .unwrap();
+    assert!(
+        seller_failure::read_late_reasons(context, &mut reads, late)
+            .await
+            .is_empty()
+    );
+    assert_eq!(reads.tries(&job_id), 1, "a new failure is read at once");
+    // Out of the window: the job is no longer a candidate and its entry is pruned.
+    assert!(
+        seller_failure::read_late_reasons(context, &mut reads, late + LATE_REASON_WINDOW_SECS + 1)
+            .await
+            .is_empty()
+    );
+    assert_eq!(reads.len(), 0, "pruned");
+}
+
+/// PR #1485 advisor r2 L1: with more jobs due than one pass reads, jobs never read go ahead of
+/// retries, so a burst does not leave its tail waiting minutes for a first read.
+/// Red-on-revert: drop the sort by reads and the second pass retries j0 and j1 instead of j4, j5.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_late_reason_worker_reads_never_read_jobs_before_retries() {
+    use seller_failure::{LATE_REASON_JOBS_PER_PASS, LateReads};
+    let daemon = Daemon::start(false).await;
+    let context = &daemon.context;
+    let now = now_unix();
+    let jobs: Vec<String> = (0..6).map(|i| format!("{:064x}", 0xabc0 + i)).collect();
+    for (i, job) in jobs.iter().enumerate() {
+        context
+            .store
+            .record_seller_failure(
+                job,
+                job,
+                &store::SellerFailure {
+                    reason_code: "delivery_failed".into(),
+                    reason: None,
+                    feedback_id: format!("e{i}"),
+                },
+                now + i as i64,
+            )
+            .unwrap();
+    }
+    let mut reads = LateReads::default();
+    let tries = |reads: &LateReads| jobs.iter().map(|j| reads.tries(j)).collect::<Vec<_>>();
+    seller_failure::read_late_reasons(context, &mut reads, now + 10).await;
+    assert_eq!(LATE_REASON_JOBS_PER_PASS, 4);
+    assert_eq!(tries(&reads), vec![1, 1, 1, 1, 0, 0], "oldest four first");
+    seller_failure::read_late_reasons(context, &mut reads, now + 40).await;
+    assert_eq!(
+        tries(&reads),
+        vec![2, 2, 1, 1, 1, 1],
+        "the two never read go first, then the oldest retries"
+    );
 }

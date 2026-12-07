@@ -1921,17 +1921,17 @@ mod tests {
         let host = std::thread::spawn(move || {
             for previous in 0..2 {
                 assert!(orch::wait_for_file(
-                    &host_out.join(orch::PUSH_TOKEN_REQUEST),
+                    &host_out.join(orch::push_token_request_name(previous + 1)),
                     Duration::from_secs(5),
                     Duration::from_millis(5)
                 ));
                 assert_eq!(
-                    orch::read_push_token_request(&host_out, nonce, previous).unwrap(),
+                    orch::take_push_token_request(&host_out, nonce, previous).unwrap(),
                     Some(previous + 1)
                 );
-                std::fs::remove_file(host_out.join(orch::PUSH_TOKEN_REQUEST)).unwrap();
-                orch::write_secret_file(
-                    &host_out.join(orch::PUSH_TOKEN_FILE),
+                orch::answer_push_token_request(
+                    &host_out,
+                    previous + 1,
                     &format!("Nostr wire-{}", previous + 1),
                 )
                 .unwrap();

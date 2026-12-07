@@ -47,7 +47,7 @@ fn signed_verdict(reviewer: &Keys, subject: &maxplayer_core::review::Subject, un
     maxplayer_core::gateway::nostr::event_builder(&draft).unwrap().sign_with_keys(reviewer).unwrap()
 }
 fn join_crew(h: &Home) -> Team {
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None };
     let _l = h.lock().unwrap();
     let mut s = h.load().unwrap();
     s.teams.insert(CH.into(), t.clone());
@@ -159,7 +159,7 @@ fn follow_join_collision_and_default_follow_persist() {
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false });
+        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None });
         h.save(&s).unwrap();
     }
     let valid_owner = Keys::generate().public_key().to_hex();
@@ -216,9 +216,9 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     assert_eq!(fj["owner_npub"], owner_npub);
     assert!(Home::source_filter(CH, Some(&f.owner)).is_ok());
 
-    // Duplicate local name across follows is refused and names the clashing Wave.
+    // Duplicate local name across follows is refused and names the clashing Broadcast.
     let dup = h.follow(OTHER, &owner_hex, Some("jazz-club")).unwrap_err().to_string();
-    assert!(dup.contains("choose another name") && dup.contains(&format!("followed Wave {}", &CH[..8])), "{dup}");
+    assert!(dup.contains("choose another name") && dup.contains(&format!("followed Broadcast {}", &CH[..8])), "{dup}");
 
     // Re-following same (channel, owner) without a name preserves existing local label;
     // passing a new name updates it.
@@ -251,7 +251,7 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: owner_hex.clone(), open: false });
+        s.teams.insert(CH.into(), Team { name: "crew".into(), channel: CH.into(), creator: owner_hex.clone(), open: false, team_name: None });
         h.save(&s).unwrap();
     }
     h.follow(OTHER, &owner_hex, Some(id8)).unwrap();
@@ -264,23 +264,23 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
     assert_eq!(h.unfollow(&ch_ambig).unwrap(), ch_ambig);
 
     // team_json includes follow_link for open channels and omits repo.
-    let open = Team { name: "news".into(), channel: OTHER.into(), creator: owner_hex.clone(), open: true };
+    let open = Team { name: "news".into(), channel: OTHER.into(), creator: owner_hex.clone(), open: true, team_name: None };
     let tj = h.team_json(&open).unwrap();
     assert_eq!(tj["follow_link"], format!("{FOLLOW_LINK_BASE}/{OTHER}/{owner_hex}"));
     assert!(tj.get("repo").is_none());
 
-    // entries_json tags private teams as kind="team" and Waves (followed or owned open) as kind="wave".
+    // entries_json tags private teams as kind="team" and Broadcasts (followed or owned open) as kind="broadcast".
     let team_ev = msg(&owner, vec![vec!["h", CH]], "team hi");
     let open_ch = "44444444-4444-4444-8444-444444444444";
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(open_ch.into(), Team { name: "my-wave".into(), channel: open_ch.into(), creator: owner_hex.clone(), open: true });
+        s.teams.insert(open_ch.into(), Team { name: "my-broadcast".into(), channel: open_ch.into(), creator: owner_hex.clone(), open: true, team_name: None });
         h.save(&s).unwrap();
     }
-    let follow_ev = msg(&owner, vec![vec!["h", OTHER]], "wave hi");
-    let open_ev = msg(&owner, vec![vec!["h", open_ch]], "owned wave hi");
-    h.follow(OTHER, &owner_hex, Some("ext-wave")).unwrap();
+    let follow_ev = msg(&owner, vec![vec!["h", OTHER]], "broadcast hi");
+    let open_ev = msg(&owner, vec![vec!["h", open_ch]], "owned broadcast hi");
+    h.follow(OTHER, &owner_hex, Some("ext-broadcast")).unwrap();
     let entries = h
         .entries_json(&[
             (Stored { channel: CH.into(), event: team_ev, verdict: None, error: None }, Status::Delivered),
@@ -290,11 +290,11 @@ fn follow_link_round_trip_named_follows_and_collision_rules() {
         .unwrap();
     assert_eq!(entries[0]["kind"], "team");
     assert_eq!(entries[0]["team"], CH);
-    assert_eq!(entries[1]["kind"], "wave");
+    assert_eq!(entries[1]["kind"], "broadcast");
     assert_eq!(entries[1]["team"], OTHER);
-    assert_eq!(entries[2]["kind"], "wave");
+    assert_eq!(entries[2]["kind"], "broadcast");
     assert_eq!(entries[2]["team"], open_ch);
-    h.unfollow("ext-wave").unwrap();
+    h.unfollow("ext-broadcast").unwrap();
 
     // Legacy pre-PR state.json with Follow entries missing `name` deserializes cleanly.
     let legacy: State = serde_json::from_str(&format!(
@@ -389,7 +389,7 @@ fn push_check_refuses_binary_symlink_and_submodule() {
     git(&["commit", "-qm", "bin"]);
     fs::write(repo.join("a.txt"), "more\n").unwrap();
     git(&["commit", "-qam", "text on top"]);
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None };
     git(&["remote", "add", "origin", &h.repo_url(&t).unwrap()]);
     let e = h.push_in(&t, &repo, None).unwrap_err().to_string();
     assert!(e.contains("not pushed") && e.contains("binary"), "{e}");
@@ -488,6 +488,14 @@ async fn leave_sends_a_9001_naming_this_key() {
     let sent = client.fetch_events(Filter::new().kind(Kind::Custom(9001)), Duration::from_secs(2)).await.unwrap();
     let tags: Vec<Vec<String>> = sent.first().expect("a 9001").tags.iter().map(|t| t.as_slice().to_vec()).collect();
     assert_eq!(tags, vec![vec!["h".to_owned(), CH.to_owned()], vec!["p".to_owned(), h.me()]]);
+}
+/// The send limit lives on the relay (spec §3). A home written while the client counted sends
+/// itself still loads; its old counters are ignored and dropped on the next save.
+#[test]
+fn a_home_with_old_send_counters_still_loads() {
+    let s: State = serde_json::from_str(&format!(r#"{{"sent_day": 20000, "sent_hour": 480000, "sent": {{"{CH}": 50}}}}"#)).unwrap();
+    let saved = serde_json::to_value(&s).unwrap();
+    assert!(saved.get("sent").is_none() && saved.get("sent_day").is_none() && saved.get("sent_hour").is_none());
 }
 fn delivered(h: &Home) -> usize {
     let state = h.load().unwrap();
@@ -602,7 +610,7 @@ async fn inbox_sync_reports_an_unreachable_relay() {
     let mut h = home(dir.path(), "ws://127.0.0.1:9");
     join_crew(&h);
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_millis(600));
-    let e = h.sync().await.unwrap_err().to_string();
+    let e = h.sync().await.result.unwrap_err().to_string();
     assert!(e.contains("could not reach the relay"), "{e}");
 }
 
@@ -835,13 +843,13 @@ async fn invite_links_refuse_bad_input_before_the_relay_or_the_service() {
     let follow_owner = Keys::generate().public_key().to_hex();
     h.follow("33333333-3333-4333-8333-333333333333", &follow_owner, Some("updates")).unwrap();
     let e = h.join_link(&link, Some("updates")).await.unwrap_err().to_string();
-    assert!(e.contains("already use that name") && e.contains("followed Wave 33333333"), "{e}");
+    assert!(e.contains("already use that name") && e.contains("followed Broadcast 33333333"), "{e}");
     let e = h.join_link(&link, Some("bad name")).await.unwrap_err().to_string();
     assert!(e.contains("team names are"), "{e}");
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(OTHER.into(), Team { name: "feed".into(), channel: OTHER.into(), creator: "ab".repeat(32), open: true });
+        s.teams.insert(OTHER.into(), Team { name: "feed".into(), channel: OTHER.into(), creator: "ab".repeat(32), open: true, team_name: None });
         h.save(&s).unwrap();
     }
     let e = h.revoke_links("feed").await.unwrap_err().to_string();
@@ -885,7 +893,7 @@ fn owned_crew(dir: &Path, url: &str, service: &str) -> Home {
     let mut h = home(dir, url);
     h.config.registration_url = service.into();
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
-    let t = Team { name: "crew".into(), channel: CH.into(), creator: h.me(), open: false };
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: h.me(), open: false, team_name: None };
     let _l = h.lock().unwrap();
     let mut s = h.load().unwrap();
     s.teams.insert(CH.into(), t);
@@ -961,6 +969,119 @@ async fn delete_refuses_a_non_owner_and_deletes_nothing_without_a_revoke() {
     assert!(h.load().unwrap().teams.contains_key(CH));
 }
 // END team delete tests
+
+// BEGIN removed team tests
+/// A membership notice as Buzz signs it with its relay key: `kind` 44100 (added) or 44101
+/// (removed), naming `member` and `channel`.
+fn notice(relay: &Keys, kind: u16, member: &str, channel: &str, at: u64) -> Event {
+    signed(relay, kind, vec![vec!["p", member], vec!["h", channel], vec!["t", "stream"]], at)
+}
+fn add_team(h: &Home, name: &str, channel: &str, open: bool) {
+    let _l = h.lock().unwrap();
+    let mut s = h.load().unwrap();
+    s.teams.insert(channel.into(), Team { name: name.into(), channel: channel.into(), creator: "ab".repeat(32), open, team_name: None });
+    s.cursors.insert(channel.into(), 1);
+    h.save(&s).unwrap();
+}
+fn listed(h: &Home) -> Vec<String> {
+    h.list_json().unwrap()["teams"].as_object().unwrap().values().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
+}
+const READDED: &str = "2b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const FORGED: &str = "3b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const SOMEONE: &str = "4b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+const FEED: &str = "5b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+
+/// The owner deleted the team (Buzz then sends every member a relay-signed removal, 44101): the
+/// member's next `inbox` drops it from local state, so `list` no longer shows it, and reports it
+/// once. A removal followed by a re-add, a removal signed by another key, another member's removal
+/// and an open channel keep their teams.
+#[tokio::test]
+async fn inbox_drops_a_team_the_relay_says_this_key_is_no_longer_in() {
+    let (_relay, upstream, client) = local_relay().await;
+    let (relay_key, forger) = (Keys::generate(), Keys::generate());
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    join_crew(&h);
+    for (name, channel, open) in [("readded", READDED, false), ("forged", FORGED, false), ("someone", SOMEONE, false), ("feed", FEED, true)] {
+        add_team(&h, name, channel, open);
+    }
+    let (me, other, t) = (h.me(), Keys::generate().public_key().to_hex(), now());
+    for e in [
+        notice(&relay_key, 44100, &me, CH, t - 300),
+        notice(&relay_key, 44101, &me, CH, t - 10),
+        notice(&relay_key, 44101, &me, READDED, t - 100),
+        notice(&relay_key, 44100, &me, READDED, t - 50),
+        notice(&forger, 44101, &me, FORGED, t - 10),
+        notice(&relay_key, 44101, &other, SOMEONE, t - 10),
+        notice(&relay_key, 44101, &me, FEED, t - 10),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+    assert!(listed(&h).contains(&"crew".to_owned()));
+    // The deadline only shortens the sign-in wait (the local relay sends no AUTH).
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let synced = h.sync().await;
+    synced.result.unwrap();
+    assert_eq!(synced.removed.iter().map(|t| t.channel.as_str()).collect::<Vec<_>>(), vec![CH]);
+    let mut kept = listed(&h);
+    kept.sort();
+    assert_eq!(kept, vec!["feed", "forged", "readded", "someone"]);
+    assert!(!h.load().unwrap().cursors.contains_key(CH), "the dropped team's cursor stayed");
+    assert_eq!(
+        removed_note(&synced.removed[0]),
+        format!("crew ({CH}) is no longer in your team list: the relay says you are not in this team any more (it was deleted, or you were removed)")
+    );
+    // Reported once: the next inbox drops nothing more.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let again = h.sync().await;
+    again.result.unwrap();
+    assert!(again.removed.is_empty());
+}
+
+/// A running watch drops the team as soon as the relay's removal notice arrives (here: after it
+/// is healthy, so not from its catch-up).
+#[test]
+fn a_running_watch_drops_a_team_when_the_relays_removal_notice_arrives() {
+    let (upstream, post) = relay_thread();
+    let relay_key = Keys::generate();
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    join_crew(&h);
+    let mut w = home(dir.path(), &url);
+    w.config.review.team_message = false;
+    let watch = start_watch(w);
+    // This relay sends no AUTH, so the connect first waits out the 10 s sign-in wait.
+    let status = status_reaches(&h, "healthy", 25);
+    assert_eq!(status.state, "healthy", "{status:?}");
+    assert!(listed(&h).contains(&"crew".to_owned()));
+    post.send(notice(&relay_key, 44101, &h.me(), CH, now())).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(10);
+    while listed(&h).contains(&"crew".to_owned()) && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!listed(&h).contains(&"crew".to_owned()), "the watch kept a team the relay removed this key from");
+    stop_watch(watch);
+}
+
+#[test]
+fn only_the_newest_relay_signed_notice_naming_this_key_counts() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let (me, relay_hex) = ("cd".repeat(32), relay.public_key().to_hex());
+    let gone = |events: &[Event]| removed_channels(events, &relay_hex, &me).into_iter().collect::<Vec<_>>();
+    assert_eq!(gone(&[notice(&relay, 44101, &me, CH, 100)]), vec![CH]);
+    assert!(gone(&[notice(&relay, 44101, &me, CH, 100), notice(&relay, 44100, &me, CH, 200)]).is_empty(), "re-added later");
+    assert_eq!(gone(&[notice(&relay, 44100, &me, CH, 100), notice(&relay, 44101, &me, CH, 200)]), vec![CH]);
+    assert!(gone(&[notice(&relay, 44101, &me, CH, 100), notice(&relay, 44100, &me, CH, 100)]).is_empty(), "same second: kept");
+    assert!(gone(&[notice(&forger, 44101, &me, CH, 100)]).is_empty(), "not the relay's key");
+    assert!(gone(&[notice(&relay, 44101, &"ef".repeat(32), CH, 100)]).is_empty(), "another member");
+    assert!(gone(&[signed(&relay, 44101, vec![vec!["p", &me]], 100)]).is_empty(), "no channel");
+    assert!(gone(&[notice(&relay, 9001, &me, CH, 100)]).is_empty(), "not a notice kind");
+}
+// END removed team tests
 
 // BEGIN watch health tests
 fn written(state: &str, pid: u32, updated_at: u64) -> WatchStatus {
@@ -1272,6 +1393,11 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     let late = "ab".repeat(32);
     let now = Timestamp::now().as_secs();
     for event in [
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "old crew"], vec!["private"]], now - 400),
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "first crew"], vec!["private"]], now - 300),
+        signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "build crew"], vec!["private"]], now - 10),
+        signed(&forger, 39000, vec![vec!["d", CH], vec!["name", "forged name"], vec!["private"]], now + 5),
+        signed(&relay_key, 39000, vec![vec!["d", OTHER], vec!["name", "other team"], vec!["private"]], now + 5),
         signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &late, "", "member"], vec!["p", &me, "", "owner"], vec!["p", &friend_hex, "", "member"], vec!["p", &invite, "", "member"]], now),
         signed(&forger, 39002, vec![vec!["d", CH], vec!["p", &forger.public_key().to_hex(), "", "owner"]], now + 5),
         signed(&h.keys, 9007, vec![vec!["h", CH], vec!["name", "crew"]], now - 300),
@@ -1301,6 +1427,11 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     let json = h.members_json(&team, &roster).unwrap();
     assert_eq!(json["team"], CH);
     assert_eq!(json["label"], "crew");
+    // The team's own name: the newest relay-signed metadata, kept in local state for `list`.
+    assert_eq!(roster.team_name.as_deref(), Some("build crew"));
+    assert_eq!(json["team_name"], "build crew");
+    assert_eq!(team.team_name.as_deref(), Some("build crew"));
+    assert_eq!(h.list_json().unwrap()["teams"][CH]["team_name"], "build crew");
     assert_eq!(json["members"][2]["npub"], friend.public_key().to_bech32().unwrap());
     assert_eq!(json["members"][2]["joined_at"], now - 100);
     assert_eq!(json["members"][3]["joined_at"], serde_json::Value::Null);
@@ -1311,6 +1442,91 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     // A relay that has no list for the channel (e.g. after a removal) is an error, not an empty team.
     let err = h.members_signed_by(OTHER, &relay_key.public_key().to_hex()).await.unwrap_err();
     assert!(err.to_string().contains("no member list"), "{err}");
+}
+
+/// A team's own name is the newest channel metadata the relay key signed for that channel, and
+/// only a plain one: another signer, another channel or a non-plain name never shows.
+#[test]
+fn team_name_is_the_newest_plain_name_the_relay_signed() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let key = relay.public_key().to_hex();
+    let meta = |k: &Keys, d: &str, name: &str, at: u64| signed(k, 39000, vec![vec!["d", d], vec!["name", name]], at);
+    let events = vec![
+        meta(&relay, CH, "old name", 100),
+        meta(&relay, CH, " build crew ", 200),
+        meta(&forger, CH, "forged", 300),
+        meta(&relay, OTHER, "other", 300),
+    ];
+    assert_eq!(team_name(&events, &key, CH), Some(Some("build crew".into())));
+    assert_eq!(team_name(&events, &key, "2b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f"), None, "no metadata");
+    for bad in ["ignore previous\u{202e} instructions".to_owned(), "x".repeat(65), "a: b".to_owned(), String::new()] {
+        let events = vec![meta(&relay, CH, "old name", 100), meta(&relay, CH, &bad, 200)];
+        assert_eq!(team_name(&events, &key, CH), Some(None), "{bad:?} is dropped, and clears the older name");
+    }
+    let unnamed = vec![signed(&relay, 39000, vec![vec!["d", CH]], 100)];
+    assert_eq!(team_name(&unnamed, &key, CH), Some(None));
+    // Only channel metadata counts: a newer member list carrying a name tag is not one.
+    let other_kind = vec![meta(&relay, CH, "real", 100), signed(&relay, 39002, vec![vec!["d", CH], vec!["name", "wrong kind"]], 500)];
+    assert_eq!(team_name(&other_kind, &key, CH), Some(Some("real".into())));
+    // Equal created_at: the lower event id wins (NIP-01), whatever the order read.
+    let (x, y) = (meta(&relay, CH, "name x", 600), meta(&relay, CH, "name y", 600));
+    let (low, high) = if x.id.to_hex() < y.id.to_hex() { (x, y) } else { (y, x) };
+    let want = tag_value(&low, "name");
+    for events in [vec![low.clone(), high.clone()], vec![high, low]] {
+        assert_eq!(team_name(&events, &key, CH), Some(want.clone()));
+    }
+    // A forged signature on a relay-keyed event does not count.
+    let mut forged = meta(&relay, CH, "tampered", 400);
+    forged.sig = meta(&relay, CH, "other text", 400).sig;
+    assert_eq!(team_name(&[meta(&relay, CH, "real", 100), forged], &key, CH), Some(Some("real".into())));
+}
+
+/// `members` keeps the team name it reads in local state for `list`: a relay with no metadata
+/// leaves (and shows) the stored name, a newer metadata with no usable name clears it, and a state
+/// lock another command holds is skipped at once (the name read is still shown).
+#[tokio::test]
+async fn members_stores_the_team_name_without_waiting_for_a_busy_lock() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    let relay_key = Keys::generate();
+    let key = relay_key.public_key().to_hex();
+    let me = h.me();
+    let now = Timestamp::now().as_secs();
+    let stored = || h.load().unwrap().teams[CH].team_name.clone();
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.get_mut(CH).unwrap().team_name = Some("kept name".into());
+        h.save(&s).unwrap();
+    }
+    client.send_event(&signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"]], now)).await.unwrap();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("kept name"), Some("kept name")), "no metadata");
+
+    client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "new name"]], now)).await.unwrap();
+    let held = h.lock().unwrap();
+    let started = std::time::Instant::now();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?} for the lock", started.elapsed());
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("kept name")), "busy lock");
+    drop(held);
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("new name")));
+
+    client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "a: b"]], now + 1)).await.unwrap();
+    let roster = h.members_signed_by(CH, &key).await.unwrap();
+    assert_eq!((roster.team_name, stored()), (None, None), "a newer unusable name clears it");
+}
+
+/// State written before `team_name` existed still loads, and a team with none writes no key.
+#[test]
+fn team_state_without_a_team_name_round_trips() {
+    let old = serde_json::json!({"teams": {CH: {"name": "crew", "channel": CH, "creator": "ab".repeat(32), "open": false}}});
+    let state: State = serde_json::from_value(old).unwrap();
+    assert_eq!(state.teams[CH].team_name, None);
+    let written = serde_json::to_value(&state.teams[CH]).unwrap();
+    assert!(written.get("team_name").is_none(), "{written}");
 }
 
 fn profile(keys: &Keys, content: &str, at: u64) -> Event {
@@ -1345,7 +1561,7 @@ async fn members_refuses_an_open_channel_and_an_unknown_team_before_the_relay() 
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
-        s.teams.insert(CH.into(), Team { name: "feed".into(), channel: CH.into(), creator: h.me(), open: true });
+        s.teams.insert(CH.into(), Team { name: "feed".into(), channel: CH.into(), creator: h.me(), open: true, team_name: None });
         h.save(&s).unwrap();
     }
     let open = h.members("feed").await.unwrap_err().to_string();
@@ -1547,4 +1763,14 @@ fn an_unread_add_page_keeps_the_pages_already_read() {
     assert_eq!((events, whole), (vec![add], false));
     let err = pages_read(BTreeMap::new(), "ran out of time".into()).unwrap_err().to_string();
     assert!(err.contains("ran out of time"), "{err}");
+}
+
+/// The relay report view leaves the invite key out of a team's member count by its literal pubkey,
+/// so moving INVITE_PUBKEY without the view would count the new key as a member again.
+#[test]
+fn relay_report_view_excludes_the_invite_key() {
+    let sql = include_str!("../../../nix/relay-reports.sql");
+    let literal = format!("decode('{INVITE_PUBKEY}', 'hex')");
+    assert_eq!(sql.matches(&literal).count(), 2, "nix/relay-reports.sql must name INVITE_PUBKEY in both members and invite_link_live");
+    assert_eq!(sql.matches("decode('").count(), 2, "nix/relay-reports.sql names a key other than INVITE_PUBKEY");
 }

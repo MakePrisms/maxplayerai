@@ -151,8 +151,9 @@ only downloads and activates.
    git fetch origin --tags && git merge-base --is-ancestor relay-vN origin/main && echo on-main
    ```
    No `on-main`, no deploy.
-4. On the relay, as root, back up and switch to the tag:
+4. On the relay, as root, announce the outage, then back up and switch to the tag:
    ```sh
+   maxplayer-maintenance on 20 "relay upgrade"   # minutes, reason
    systemctl start buzz-relay-backup.service
    export NIX_CONFIG="experimental-features = nix-command flakes"
    nixos-rebuild switch --flake "github:MakePrisms/maxplayerai/relay-vN#relay"
@@ -165,8 +166,80 @@ only downloads and activates.
    ```sh
    readlink -f /run/current-system; readlink -f /nix/var/nix/profiles/system   # must match
    systemctl is-active buzz-relay.service maxplayer-reviewer.service maxplayer-registration.service nginx.service
+   maxplayer-maintenance off
    ```
    `nixos-rebuild switch --rollback` undoes a bad deploy.
+
+#### Before an upgrade that adds migrations
+
+The relay applies new migrations when it starts. If one fails, the relay restart-loops and stays
+down until the database is repaired; there are no down-migrations, so rolling back means restoring
+the backup. Production's schema is known to differ from one the migrator builds (see
+`docs/incidents/2026-12-01-relay-v15-upgrade.md`), so a rehearsal on a fresh database is not
+enough. Rehearse the new migrations against production's own schema:
+
+1. On the relay, dump the schema and the migration history only (no user data):
+   ```sh
+   sudo -u postgres pg_dump -d buzz --schema-only --no-owner --no-privileges > /var/tmp/buzz-schema.sql
+   sudo -u postgres pg_dump -d buzz --data-only --table=_sqlx_migrations > /var/tmp/buzz-migrations.sql
+   ```
+2. Somewhere other than the relay box, load both into an empty database on the same Postgres major
+   version and start the new relay build against it with `BUZZ_AUTO_MIGRATE=1`. It must reach the
+   newest migration (`SELECT max(version), count(*) FROM _sqlx_migrations`) with no
+   `Failed to run database migrations` in its log.
+3. Any migration that fails there needs a repair script, run before the switch.
+
+This checks schema only: it does not exercise data volume, lock timeouts or data-dependent checks,
+so keep the upgrade's own prechecks and prebuilds (listed in its PR) as well.
+
+#### Planned maintenance signal
+
+`maxplayer-maintenance` (`nix/maintenance.nix`, on the relay box since the deploy that added it)
+tells clients that an outage is planned rather than a crash. Run it as root before anything that
+stops the relay (a switch, a restart or a reboot), and turn it off once the checks pass:
+
+```sh
+maxplayer-maintenance on <minutes> "<reason>"   # 1..240; again while on replaces it
+maxplayer-maintenance status
+maxplayer-maintenance off
+```
+
+The flag does not block traffic: the relay keeps serving until it actually goes down. While the
+flag is on and the relay (or the registration service behind `/account/`) is unreachable or times
+out, nginx answers `503` with `Retry-After: 30` and the flag as JSON instead of a bare `502`/`504`:
+
+```json
+{"maintenance":true,"planned":true,"since":"2026-12-02T11:40:00Z","until":"2026-12-02T12:00:00Z","reason":"relay upgrade","retry_after_secs":30}
+```
+
+`GET https://relay.maxplayer.ai/maintenance.json` returns the same JSON (`200`) at any time while
+the flag is on, and `404` when it is off. The reason is public (no authentication), so keep
+internal hostnames, addresses and vulnerability details out of it. The flag is removed once `until`
+has passed (checked every minute, and at boot before nginx starts), so a forgotten flag cannot make
+a later real crash look planned. With the flag off, a failed upstream is still a plain `502`, and a
+timeout a plain `504`. Errors the relay itself returns (its own `502`/`503`/`504`) are never
+rewritten.
+
+Limits: a reboot takes nginx down too, so for that part of the window clients get a refused
+connection.
+
+Connections that are already open get a warning first: when the relay stops gracefully
+(`systemctl stop`/restart, a switch that restarts it), it sends every connected Nostr websocket
+client a NIP-01 `NOTICE` (huddle audio sockets speak their own protocol and get none) at the start of its 5-second grace, then closes with `1012` as before. While a window is
+announced the notice reads `restarting: planned maintenance until <until> (reason: "<reason>");
+reconnect after it ends`; otherwise `restarting: the relay is restarting; reconnect in a few seconds`.
+The relay reads the same flag file (`services.maxplayer.relay.maintenanceFlag`, set in
+`relay-host.nix`), so turn the flag on *before* stopping the relay. A crash or a `kill -9` sends no
+notice. A seller daemon prints the notice as `seller node relay NOTICE: …`.
+
+What clients show: the websocket library drops the `503` body, so `maxplayer` asks
+`/maintenance.json` itself when the relay is unreachable. `maxplayer doctor` (and the seller's boot
+check) adds "PLANNED MAINTENANCE until …" to the failed relay row; an MCP tool error that may come
+from the relay gets a `Relay status:` line saying the same; and a seller daemon whose relay
+connection drops prints one `seller node relay DOWN (planned)` line (at most every 5 minutes). Clients
+read `until` against this host's own `Date` header, so a client with a wrong clock still gets the
+window right. With no flag nothing changes. A reboot window is the exception: nginx is down too, so clients cannot
+read the flag and report an ordinary outage.
 
 Do not deploy with `--build-host root@<relay>`: that is the old flow that compiles on the box. If no
 CI build is available, build on another x86_64-linux machine with Nix and copy the result over

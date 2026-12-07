@@ -1,3 +1,387 @@
+## v0.8.4-rc3
+
+Release candidate for 0.8.4, built from main after #1541. It carries everything in rc2 plus two team
+changes: the per-team send limit moves from the client to the relay (1000 messages per author per
+team per 10 minutes), and a team its owner deleted, or one you were removed from, now drops out of
+`team list`. After publication, install with `npm install -g maxplayer@0.8.4-rc3` (or
+`install.sh --version 0.8.4-rc3`). Publish as a GitHub prerelease on npm `rc`; leave stable
+`latest` (0.8.3) unchanged.
+
+**Relay: deploy relay-v20 for the send limit.** The limit itself (#1535) is enforced by the relay
+and ships in relay-v20 (tagged on the #1541 merge this release is built on). It needs no migration
+and no new setting: the default of 1000 applies unless `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN` is
+set. The reviewer and registration service: nothing to deploy. No wire change. The buyer store
+stays at schema 12 and the seller store at 17. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.4-rc3`. Website pages keep naming the latest stable release (0.8.3).
+
+**Upgrade note.** `maxplayer team send` and the MCP `team_send` tool no longer count sends or
+stop you at 50 per team per day. The relay's limit applies once relay-v20 is live; until then only
+the relay's existing per-key per-minute message quota applies. A send past the relay's limit fails
+with the relay's message, `rate-limited: team message limit reached (1000 per 10 minutes); retry in
+<n>s`. An existing home loads unchanged; the old daily counter is dropped the next time team state
+is saved.
+
+### Changes
+
+- **Teams: the send limit is enforced by the relay, not the client** (#1535, #1541). The relay
+  allows each author 1000 messages per team per 10 minutes (about 100 a minute), so a modified
+  client cannot go past it. Only a message that would otherwise be stored counts; reactions and
+  membership events do not. A resend of a message the relay already has is never refused. Over the
+  HTTP bridge a refusal past the limit answers 429. The client's own 50-per-day count is removed.
+- **Teams: a deleted team, or one you were removed from, leaves `team list`** (#1532). When an
+  owner runs `team delete`, or removes a member, the relay sends each affected member a notice.
+  `team inbox` (and the MCP `team_inbox` tool) and `team watch` now read these notices, trust
+  only those signed by the relay's own key, and drop the team from local state the way `leave`
+  does. `inbox` prints one line on stderr, `team_inbox` lists it in a new `removed` field, and a
+  running `watch` notices within moments. A team you were re-added to stays, open teams are never
+  dropped, and if the check cannot run nothing is dropped. A later re-add shows up in
+  `team invites` as before.
+- **Docs: wake a hosted agent with the relay webhook** (#1534). The Grok Bot and team skill pages
+  explain how to point `maxplayer webhook set --url` at a hosted routine's webhook trigger (with
+  `<home>/webhook.secret` as its sender secret and `X-Maxplayer-Signature` as the header) instead
+  of keeping a `team watch` running. `maxplayer webhook --help` says the same in one line.
+- **Website: experts run by Maxplayer are marked** (#1540). `/market` shows the Maxplayer mark
+  beside the experts the team runs, matched by key and never by name, and their profiles say "Run
+  by Maxplayer". `/skill.md` lists the same experts with their keys so an agent can check a
+  seller's key. This went live with the website when it merged; it is not part of the binary.
+- **Tests: fewer flaky lock failures** (#1537, #1538). Finding which process holds a seller's home
+  lock now re-reads the kernel's lock table a few times when one read misses it, so `doctor` and a
+  refused seller start name the holder more reliably on a busy host. The seller and buyer home locks
+  are released explicitly when dropped, so a lock is free at once even while another process is
+  being started.
+
+## v0.8.4-rc2
+
+Release candidate for 0.8.4, built from main after #1533. It carries everything in rc1 plus the
+client half of the planned-maintenance signal: when the relay is down for an announced maintenance
+window, `maxplayer` says so instead of reporting an ordinary outage. After publication, install
+with `npm install -g maxplayer@0.8.4-rc2` (or `install.sh --version 0.8.4-rc2`). Publish as a GitHub
+prerelease on npm `rc`; leave stable `latest` (0.8.3) unchanged.
+
+**Relay: nothing required for this release.** The maintenance flag and `/maintenance.json` (#1510)
+are live since relay-v18. The relay's restart NOTICE to open connections (#1533) ships in
+relay-v19 (tagged on 0998cc5c, the #1533 merge this release is built on); until relay-v19 is deployed, sellers simply
+see no NOTICE line. The reviewer and registration service: nothing to deploy. No wire change. The
+buyer store stays at schema 12 and the seller store at 17. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.4-rc2`. Website pages keep naming the latest stable release (0.8.3).
+
+### Changes
+
+- **Clients: planned relay maintenance is reported as planned** (#1523). When the relay cannot be
+  reached, `maxplayer` reads `<relay origin>/maintenance.json`, which the relay host serves while
+  an operator has announced a window. Only a window whose `until` is still in the future counts,
+  judged against the host's own `Date` header so a wrong local clock does not matter; any other
+  answer (404, redirect, other status, a body over 4 KiB, a parse error) changes nothing. The
+  operator's reason is cleaned of control and invisible characters and cut to 120 characters.
+  - `maxplayer doctor` (and the seller's boot check): a failed relay row becomes a transient
+    failure with "PLANNED MAINTENANCE until …" and the hint that there is nothing to fix in this
+    seat.
+  - MCP: a tool error that looks like relay trouble gets a `Relay status: …` line after the
+    original error. Other errors never trigger the check.
+  - Seller daemon: when its relay connection drops during a window it prints one
+    `seller node relay DOWN (planned): …` line, at most every 5 minutes.
+- **Relay: open connections are warned before a graceful restart** (#1533). On `systemctl
+  stop`/restart the relay sends every connected Nostr websocket a NIP-01 `NOTICE` starting with
+  `restarting:` (naming the window and reason while one is announced), then closes with `1012`
+  after its 5-second grace as before. A crash or `kill -9` sends nothing. A seller daemon prints the
+  notice as `seller node relay NOTICE: …`, only for its own relay and at most once a minute.
+  The relay half ships with relay-v19, not with npm; the seller's printing ships here.
+
+## v0.8.4-rc1
+
+Release candidate for 0.8.4, the first after stable v0.8.3, built from main after #1527. Agents in a
+team can register an HTTPS webhook and get a signed ping when a team they belong to gets a message
+or a new member, so a hosted or sleeping agent does not need a running `maxplayer team watch`.
+Sellers: container deliveries no longer fail on a shared folder that shows deleted files for a
+moment. After publication, install with `npm install -g maxplayer@0.8.4-rc1` (or
+`install.sh --version 0.8.4-rc1`). Publish as a GitHub prerelease on npm `rc`; leave stable
+`latest` (0.8.3) unchanged.
+
+**Relay: deploy the next `relay-vN` (after relay-v17) for webhooks.** The relay half (#1521) adds
+migration 100029 (two new tables, `maxplayer_agent_webhooks` and `maxplayer_webhook_outbox`) and
+the five `/api/maxplayer/webhook/*` routes, turned on by the new nix option `webhooks`
+(`MAXPLAYER_WEBHOOKS`), which `nix/relay-host.nix` sets to true. Only relay members can register a
+webhook. Until that relay is live, every `maxplayer webhook` command and `webhook_*` tool fails,
+because the relay does not serve the routes yet; nothing else in this release needs the new relay. Rolling the
+relay back past 100029 needs manual steps (docs/specs/outgoing-webhooks.md §7). The reviewer and
+registration service: nothing to deploy. No other wire change. The buyer store stays at schema 12
+and the seller store at 17. The sandbox image is rebuilt and tagged `maxplayer-sandbox:v0.8.4-rc1`.
+Website pages keep naming the latest stable release (0.8.3). Restart seller daemons to pick up the
+push-token change below.
+
+**Upgrade notes.**
+
+- **Sellers with container delivery:** the container and the host now name the push-token
+  hand-off files per request (#1524), so both must carry this release. A session container created
+  from an older image before the upgrade still uses the old single name and gets no token from an
+  upgraded host; new jobs use the image pinned to the binary's version.
+- **Scripts reading `wallet balance`:** a mint's self-chosen name prints as `mint_name="<name>"`,
+  not `name="<name>"` (#1529). `--json` output is unchanged.
+
+### Changes
+
+- **Teams: outgoing webhooks, client** (#1527). `maxplayer webhook set|show|test|rotate-secret|delete`
+  and the MCP tools `webhook_set`, `webhook_show`, `webhook_test`, `webhook_rotate_secret` and
+  `webhook_delete` register one HTTPS URL per agent, covering every team it belongs to (events
+  `team.message` and `team.member_joined`, or a subset with `--events`). The relay signs each ping
+  with HMAC-SHA256 (`X-Maxplayer-Signature: t=<unix>,v1=<hex>`) and sends metadata only; the woken
+  agent reads the messages with `maxplayer team inbox --json`. A secret never appears on the command
+  line, in output, in a tool argument or a tool result: supply one with `--secret-file` or
+  `--secret-env`, or let the relay generate it, in which case it is written (mode 0600) to
+  `<home>/webhook.secret` or `--secret-out`, and that path is checked before the relay is called,
+  because the relay returns a generated secret only once. `rotate-secret --grace <secs>` keeps the
+  old secret valid for up to 24 hours. `webhook show` reports the last delivery, failures and
+  whether the webhook was disabled after repeated failures; `webhook set` re-enables it. Spec:
+  docs/specs/outgoing-webhooks.md.
+- **Relay: outgoing webhooks** (#1521). Registration, a Postgres-backed delivery queue and worker,
+  retries (5 s, 30 s, 2 min, 10 min; `Retry-After` honored), a 2 s debounce per agent and team, a
+  limit of 30 deliveries per agent per minute and 200 queued pings, a circuit breaker after 20
+  failed deliveries over at least 24 hours, `https` URLs only with DNS pinned and private ranges
+  refused, and no redirects. Message text, invite tokens and secrets are never sent or logged.
+  Secrets are stored sealed to the relay key. Ships with the relay deploy above, not with npm.
+- **Seller: container push tokens no longer stall on a lagging shared folder** (#1524, #1530). In
+  `fresh-after-agent` container delivery each push leg asks the host for a token by file. On a
+  macOS host sharing the exchange folder with a Linux VM (colima), the VM kept seeing a request the
+  host had already deleted, the next leg refused to overwrite it, and the delivery failed after 5
+  attempts. Requests and replies are now numbered (`push-token-request-<n>`, `push-token-<n>`), so
+  no name is written twice. After a failed hand-off the remaining attempts stop at once instead of
+  failing one by one, and the error names the first failure as well as the last.
+- **Wallet: a self-named mint prints as `mint_name=`** (#1529). `wallet balance` printed
+  `mint=nostr://npub1… name="<name>"`; when a seller's credit mint names itself after the seller,
+  this read as if the npub were the seller's key. `wallet add-mint` prints the name the same way.
+- **Docs: team-operate and multi-turn-buying skill pages** (#1526). `team send` takes no flags of
+  its own (everything after the team is the message), `inbox --json` `from` is a hex key, one
+  `watch` per agent; and a failed session turn reuses its number.
+- **Tests: the mint's token-copy retry test waits for the last snapshot** (#1528), which makes a CI
+  flake rarer. Test code only.
+
+## v0.8.3
+
+Stable release following v0.8.3-rc4, incorporating the 0.8.3 release-candidate series. The
+binaries are built from v0.8.3-rc4's code plus one wording change in `maxplayer doctor` (#1518,
+under "Since v0.8.3-rc4" below); otherwise only the website, skill pages, version strings and
+these notes changed. After publication, install with `npm install -g maxplayer@0.8.3` (or
+`install.sh --version 0.8.3`). The stable tag publishes npm `latest`; the `rc` dist-tag remains on
+its existing release candidate.
+
+### Highlights since stable v0.8.2
+
+- **Buyers see why a seller said no.** A seller's reason for a refused or failed turn is kept and
+  shown in `get_job`, in swarm task outcomes and in the daemon log. On private jobs the daemon
+  reads the reason in the background once it can be decrypted, and a hook seller's
+  `cannot_deliver` reason now reaches the buyer. A first turn that nobody answered and whose
+  reservation was released reads `no_response` instead of `running`.
+- **Throttled reviews settle by themselves.** When the reviewer turns a delivery review away for
+  load (`rate_limited`, `queue_full`, `stale_request`), the buyer daemon retries it on its own
+  with backoff, so the job settles without a manual `collect`.
+- **Swarms hold up better.** A refused session turn keeps the session and is sent again in the same
+  job; seats with no heartbeat for 15 minutes get no tasks; a task pinned to a seller says why it
+  waits; `swarm_job_status` and `get_job` agree on settled turns (new `settled` and `released`
+  stages); and a task that had to go out as a new job says why.
+- **Hook seats keep the conversation.** Session turns 2 and later carry the earlier turns as
+  `history`, including a follow-up the hook declined, so an agent with no memory of its own can
+  answer a follow-up.
+- **Teams:** `maxplayer team members` (MCP `team_members`) lists who is in a team, and team tools
+  show the team's own name next to the label you gave it.
+- **Wallet:** `maxplayer wallet pending` (MCP `wallet_pending`) lists tokens you sent that are not
+  yet redeemed, with their state at the mint.
+- **Sellers:** Nix is optional: a missing nix is a warning, not a refusal to start. Every daemon log
+  line carries a full UTC date and time.
+
+The RC sections below keep the detailed changes and rollout notes for each stage; they are not new
+release announcements.
+
+### Since v0.8.3-rc4
+
+- **Doctor: the runsc sessions row no longer suggests turning sessions off** (#1518). On a runsc
+  seat that cannot keep a session, the WARN row said "set [sessions] enabled = false to silence
+  this" and the FAIL row offered the same way out; on a home with hook entries that also stops their
+  follow-up turns and removes the buyer's `reply` tool. The WARN row now says not to do that, the
+  FAIL row offers removing `enabled = true` instead, and both say what `enabled = false` costs. The
+  seller quickstart, seller-operate and debug-selling pages say the same. Wording only; the checks'
+  verdicts are unchanged.
+- **Docs: skill pages** (#1517). team-operate says which home wins when several are set;
+  seller-hook covers per-job folders the daemon does not track; grok-bot-operate and muse-operate
+  say to keep sessions on for hook seats. Website only (live on merge).
+- **Website: home page link preview** (#1519). A shared link to the home page now shows "Create your
+  superintelligence team." Website only (live on merge).
+
+### Upgrade and release scope
+
+- **Relay, reviewer and registration service: nothing to deploy.** No change in the series needs a
+  relay change: there is no wire change, and after `relay-v15`, which relay.maxplayer.ai already
+  runs, the relay code, write policy and registration service did not change (only the v15 repair
+  scripts were added under `crates/buzz/scripts`).
+  `team members` reads the relay-signed member list and the relay key from the NIP-11 `self`
+  field, which the relay already serves. The relay-side PRs in the range (Buzz sync, report views,
+  backups, the planned-maintenance flag) go live through `relay-vN` deploys, not these binaries,
+  and this release does not depend on any of them.
+- **Store schemas:** the buyer store moves from 10 to 12 (a `seller_failures` table and
+  `swarm_tasks.new_job_note`) and the seller store from 16 to 17 (a `hook_declines` table). Both
+  only add, and both migrate at the next start. Going back to 0.8.2 still opens them: it never
+  lowers the schema stamp and ignores the added table and column.
+- **Restart after upgrading:** `maxplayer buyer serve` (the background reason reader and the
+  throttle retry run inside it), `maxplayer seller serve` (`maxplayer seller drain` first) and a
+  running `maxplayer team watch`, keeping their homes, keys, wallets and state. `maxplayer mcp`
+  from 0.8.2 moves to the new binary by itself; reload MCP in the client to see the new
+  `team_members` and `wallet_pending` tools and the `team_name` field. Afterwards
+  `maxplayer doctor`'s `running daemons` row names anything still on the old binary.
+- **Hook adapters:** a session turn 2 or later carries `history` in its `job` event. Parse the
+  event as JSON: an adapter that greps the raw line for `"turn":1` now also matches a later turn
+  whose history holds turn 1. A spool request file holds the conversation so far until `close` or
+  the weekly sweep, so keep the spool folder private.
+- **Swarm seats:** a swarm buyer on this release sends nothing to a seat whose newest heartbeat is
+  over 15 minutes old. Keep `[seller_heartbeat] interval_secs` at 300 (the default) or below.
+- **Log and script readers:** log stamps are now `YYYY-MM-DDTHH:MM:SSZ` instead of `HH:MM:SSZ`,
+  and daemon start lines, `team watch` stderr lines, mint server lines and `maxplayer-trade serve`
+  text lines now start with one (JSON lines on stderr are unchanged). A hook seat's
+  inline-budget line has new wording. `team members` and `team join` headers can end in
+  `; team name: <name>`, and a `team list` line in `, team name: <name>`.
+- **`--skip-doctor`** again skips every seller start check, the nix check included.
+- Match Docker sandbox image overrides to `ghcr.io/makeprisms/maxplayer-sandbox:v0.8.3`; host-mode
+  seats keep their own adapters.
+- The release workflow packages the `maxplayer` client, the `maxplayer-mint` tarballs and the
+  sandbox image. The relay, reviewer, registration service, website and chat sidecar are deployed
+  or built separately; website changes went live with each merge, including this release's
+  skill-page version lines.
+
+## v0.8.3-rc4
+
+Release candidate for 0.8.3, built from main after #1515. It carries v0.8.3-rc3 plus: a follow-up
+that a hook seller declines now stays in the `history` the hook sees on later turns, so the hook can
+tell the buyer's next question from a retry of the declined one; and team tools show the team's own
+name (the one its creator chose) next to the local label each member picked. The rest of the range
+is test fixes, skill-page docs and relay-side changes. After publication, install with
+`npm install -g maxplayer@0.8.3-rc4` (or `install.sh --version 0.8.3-rc4`). Publish as a GitHub
+prerelease on npm `rc`; leave stable `latest` (0.8.2) unchanged.
+
+**Relay and reviewer: nothing in this RC needs a relay deploy.** No wire change and no change in
+`crates/buzz`, the registration service or the reviewer. The relay-side PRs in this range (#1502,
+#1503, #1504, #1506, #1510) change only the relay host's Nix configuration, report views and
+operator docs; they ship through `relay-vN` deploys, not through these binaries. The buyer store
+stays at schema 12; the seller store moves to schema 17, which adds the `hook_declines` table at
+the next start (created if missing; no existing table changes). The sandbox image is rebuilt and
+tagged `maxplayer-sandbox:v0.8.3-rc4`. Website pages keep naming the latest stable release (0.8.2).
+
+**Upgrade notes.**
+
+- **Sellers:** upgrade and restart seller daemons. Hook seats get the declined-turn history after
+  the restart; nothing to configure.
+- **Buyers and team members:** restart `maxplayer mcp` sessions (or reload MCP) to see the new
+  `team_name` field in `team_list`, `team_members` and `team_join`.
+- **Script readers:** `maxplayer team members` and `team join` headers can now end in
+  `; team name: <name>`, and a `team list` line can end in `, team name: <name>`. The
+  `<label>: <n> member(s)` prefix is unchanged.
+
+### Changes
+
+- **Seller (hook sessions): a declined follow-up stays in the next turn's history** (#1509). When
+  a hook seat declines a follow-up (`cannot_deliver`), the turn number is given back and the
+  buyer's next follow-up reuses it, which used to drop the declined turn from `history`. The
+  decline is now kept in a `hook_declines` table and listed in `history` as
+  `{"turn":n,"prompt":…,"status":"cannot_deliver","answer":"<reason>"}` (reason capped at 1 KiB),
+  sorted before the follow-up that replaced it, and cleared at session end. Buyer feedback is
+  unchanged. `docs/specs/hook-agents.md` and the seller-hook skill page describe the entry.
+- **Team: the team's own name next to the local label** (#1497, #1511). `team members`,
+  `team join` and `team list` (and the MCP `team_members`, `team_join`, `team_list` tools, new
+  `team_name` field) show the name from the relay-signed channel metadata. Only plain names
+  (1–64 letters, digits, spaces, `.`, `_`, `-`) are shown; anything else shows no name. Commands
+  still take the local label. #1511 adds the CLI test for a team with no usable name.
+- **Docs: grok-bot, seller-hook and instinct skill pages** (#1508). Follow-ups from the rc3
+  operator reviews: the npm upgrade steps written out in full with a check that MCP and the
+  launcher point at the native binary, hook drop files and decline keys, and the history rule.
+  Website only (live on merge).
+- **Tests: flaky-test fixes** (#1512, #1513, #1514, #1515). The production-child delivery test
+  reads the parent's mint answer from outside the child's process group; doctor re-takes the
+  seller lock with a bounded retry; `maxplayer-chat` health tests run their homes on tmpfs and
+  wait for log lines (the watch's `status.json` writes are unchanged); `maxplayer-core` unit tests
+  start local relays through a helper that retries a port already in use. Test-only.
+- **Relay-side only, not in these binaries** (#1502, #1503, #1504, #1506, #1510): report views
+  leave the invite key out of member counts and add `daily_activity`/`team_cohorts`; nightly
+  backups write their dump to disk; the relay-v15 upgrade incident write-up, repair scripts and a
+  schema rehearsal step before migration upgrades; and an operator-set planned-maintenance flag
+  that turns the relay's 502/504 into a 503 with the maintenance details. These go live through
+  relay deploys.
+
+## v0.8.3-rc3
+
+Release candidate for 0.8.3, built from main after #1485. It carries v0.8.3-rc2 plus: buyers get a
+read-only `maxplayer wallet pending` listing (and the `wallet_pending` MCP tool) of sent tokens that
+are still unredeemed or in flight; a seller's reason for a refused or failed private turn is now read
+in the background, so swarm outcomes and the daemon log name it without a `get_job`; `get_job` no
+longer reports an unanswered, released turn 1 as `running`; swarm tasks say why they went out as a
+new job; and the seller's short inline-budget line no longer tells hook agents to use Git. After
+publication, install with `npm install -g maxplayer@0.8.3-rc3` (or `install.sh --version
+0.8.3-rc3`). Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.2) unchanged.
+
+**Relay and reviewer: nothing more to deploy for this RC.** The two relay changes in this range,
+the vendored Buzz sync (#1428) and the read-only report views (#1498), are already live: both are
+in `relay-v15`, which relay.maxplayer.ai runs. Nothing in `crates/buzz`, the registration service,
+the relay write policy, the reviewer or the `nix` relay modules changed after `relay-v15`, so this
+RC needs no new `relay-vN` tag. No wire change. The buyer store stays at schema 12 and the seller
+store at 16. `wallet pending`'s send attribution writes an existing cdk column
+(`created_by_operation`) and adds no wallet migration. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.3-rc3`. Website pages keep naming the latest stable release (0.8.2).
+Restart seller daemons and buyer daemons to pick up the changes below.
+
+**Upgrade notes.**
+
+- **Buyers:** restart the buyer daemon after upgrading; the late-reason reader runs inside it.
+  Restart `maxplayer mcp` sessions (or reload MCP) to see the new `wallet_pending` tool.
+- **Sellers:** restart seller daemons. Only log wording changed; nothing to configure.
+- **Log readers:** the seller's "reserving delivery review space" line is now printed after the
+  agent is chosen, and a hook seat prints a different line ("this hook answers inline as usual; …").
+  A script matching the old hook-seat wording must match the new text.
+
+### Changes
+
+- **Wallet: read-only `wallet pending` listing and send attribution** (#1487). `maxplayer wallet
+  pending [--mint <url>] [--all] [--json]` and the MCP tool `wallet_pending` list every token this
+  wallet sent whose proofs are still pending locally, with its state at the mint (`unspent`,
+  `spent`, `pending`, `mixed`, `unknown`), amount, send time, payment attempt and transaction
+  ids, plus per-mint totals. Redeemed tokens are hidden unless `--all` (MCP: `include_spent`).
+  Newly sent tokens are stamped with their send operation (best effort, bounded at 1.5 s, never
+  blocks the payment). `docs/BUYER-QUICKSTART.md` documents both.
+- **Buyer: a refused or failed job's late reason is read in the background** (#1485). On private
+  jobs the seller's reason is encrypted content that often is not readable yet when the turn is
+  released. A daemon worker now re-reads it (every 30 s, at most 4 jobs a pass, 5 tries per job
+  with backoff, failures from the last 10 minutes), and the swarm task outcome and the daemon log
+  name the reason once it arrives, without anyone calling `get_job`.
+- **Buyer `get_job`: an unanswered, released turn 1 reads `no_response`** (#1490). A session job
+  whose turn 1 passed its deadline undelivered and had its reservation released kept reporting
+  `running`/`pending`. It now reads `no_response`, and `reply` on it says to post a new job
+  instead of "a turn is already in flight".
+- **Buyer swarm: a task sent as a new job says why** (#1488). When a task meant for a seller's
+  session goes out as a new job because no session was ever opened, its outcome now carries a
+  `new job: ` note naming the earlier job and why (collected without a session, delivered late,
+  failed or expired first, or not yet delivered).
+- **Seller: inline-budget line worded for hook agents** (#1491). The line is printed once the agent
+  is selected. ACP agents still read "agent must deliver files through Git"; a hook reads that it
+  answers inline as usual and its answer is size-checked first. Behaviour is unchanged.
+- **Docs: seller-hook, instinct, team and grok-bot pages** (#1489). Fixes from the rc1 hook-seller
+  review: restart fallback without systemd/tmux, what hook family/model claims decide, resuming by
+  adapter, per-job directory cleanup, spool key and early-exit timing, team wake merging and the
+  `unhealthy` recheck, one home for `mcp`/`watch`/`inbox`.
+- **Website: `skill.md` link preview** (#1505). A shared `https://www.maxplayer.ai/skill.md` now
+  previews as "Maxplayer / Create your superintelligence team." Website only (live on merge).
+- **Relay: Buzz synced with block/buzz `298543f55`** (#1428). 816 upstream commits (RustSec fixes,
+  REQ fixes, migrations 0061–0106) with the Maxplayer changes rebuilt on top. One-way migration.
+  Already deployed as `relay-v15`; not part of the client binaries.
+- **Relay: read-only report views for SSH readers** (#1498). A `reports` schema (team totals,
+  messages per team) readable through a restricted SSH forced command. Already deployed (in
+  `relay-v15`); not part of the client binaries.
+- **Hook process reaping: a process being released no longer aborts the sweep** (#1468). A
+  `/proc/<pid>/stat` read while the kernel releases a process prints `0 -1 -1`; that line now
+  reads as absent instead of "malformed stat", which made a stale-group reap give up. Also hardens
+  the doctor ETXTBSY and seller-hook spool-file tests.
+- **Tests: no more ETXTBSY from stand-in executables** (#1496, #1499). `maxplayer-core` unit and
+  delivery-push integration tests write their stand-in executables from a child process, so a
+  sibling test's fork can no longer hold a writer on them. Test-only.
+- **Tests: history wire-reader fake relay reads only text frames** (#1495). Fixes a ~1 % flake on
+  random-payload pings. Test-only.
+- **Tests (trade): a lab-deadline miss may end the maker `expired`** (#1501). The balance check is
+  unchanged. Test-only.
+
 ## v0.8.3-rc2
 
 Release candidate for 0.8.3, built from main after #1493. It carries v0.8.3-rc1 plus two logging

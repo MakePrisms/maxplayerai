@@ -2395,6 +2395,203 @@ fn resume_action(
 }
 
 #[cfg(test)]
+mod relay_maintenance_note_tests {
+    use super::{
+        maintenance_check_due, relay_maintenance_line, RelayMaintenanceNote,
+        MAINTENANCE_CHECK_INTERVAL, MAINTENANCE_RECHECK_INTERVAL,
+    };
+    use crate::relay_maintenance::PlannedMaintenance;
+    use std::time::{Duration, Instant};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn the_host_is_asked_only_once_the_quiet_time_is_over() {
+        let now = Instant::now();
+        assert!(maintenance_check_due(None, now), "the first disconnect asks");
+        let next = now + MAINTENANCE_RECHECK_INTERVAL;
+        assert!(!maintenance_check_due(Some(next), now + Duration::from_secs(5)));
+        assert!(!maintenance_check_due(Some(next), next - Duration::from_secs(1)));
+        assert!(maintenance_check_due(Some(next), next));
+        const { assert!(MAINTENANCE_RECHECK_INTERVAL.as_secs() < MAINTENANCE_CHECK_INTERVAL.as_secs()) };
+    }
+
+    /// A host answering every request with `body` (200, or 404 for `None`), or never answering.
+    async fn host(body: Option<Option<&str>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let response = body.map(|body| match body {
+            Some(body) => format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            ),
+            None => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_owned(),
+        });
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let Some(response) = &response else {
+                    held.push(socket);
+                    continue;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        format!("ws://{addr}")
+    }
+
+    async fn settle(note: &mut RelayMaintenanceNote) {
+        if let Some(task) = note.task.take() {
+            task.await.unwrap();
+        }
+    }
+
+    fn next_ask(note: &RelayMaintenanceNote) -> Instant {
+        note.next_ask.lock().unwrap().expect("a question was asked")
+    }
+
+    #[tokio::test]
+    async fn a_planned_answer_quiets_for_longer_than_no_answer() {
+        let flag = serde_json::json!({
+            "maintenance": true, "planned": true, "until": "2999-01-01T00:00:00Z"
+        })
+        .to_string();
+        let planned = host(Some(Some(&flag))).await;
+        let mut note = RelayMaintenanceNote::default();
+        let asked = Instant::now();
+        note.ask(&planned, asked);
+        settle(&mut note).await;
+        assert!(next_ask(&note) >= asked + MAINTENANCE_CHECK_INTERVAL);
+
+        let unannounced = host(Some(None)).await;
+        let mut note = RelayMaintenanceNote::default();
+        let asked = Instant::now();
+        note.ask(&unannounced, asked);
+        settle(&mut note).await;
+        assert_eq!(next_ask(&note), asked + MAINTENANCE_RECHECK_INTERVAL);
+        // Within the quiet time a second disconnect does not ask.
+        note.ask(&unannounced, asked + Duration::from_secs(1));
+        assert!(note.task.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_reconnect_clears_the_quiet_time_and_drops_a_stale_question() {
+        let silent = host(None).await;
+        let mut note = RelayMaintenanceNote::default();
+        note.ask(&silent, Instant::now());
+        let stale = note.task.as_ref().expect("asked").abort_handle();
+        let cell_of_the_old_question = std::sync::Arc::clone(&note.next_ask);
+        note.reset();
+        assert!(note.next_ask.lock().unwrap().is_none());
+        // A question past its last await when aborted still writes its quiet time, but only to its
+        // own cell: the reset note is not silenced by it.
+        *cell_of_the_old_question.lock().unwrap() = Some(Instant::now() + MAINTENANCE_CHECK_INTERVAL);
+        assert!(note.next_ask.lock().unwrap().is_none());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !stale.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stale question was aborted");
+        // The next disconnect asks at once, inside what would have been the quiet time.
+        note.ask(&silent, Instant::now());
+        assert!(note.task.is_some());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_note_aborts_a_question_in_flight() {
+        let silent = host(None).await;
+        let mut note = RelayMaintenanceNote::default();
+        note.ask(&silent, Instant::now());
+        let handle = note.task.as_ref().expect("asked").abort_handle();
+        // One in flight: another disconnect does not start a second question.
+        *note.next_ask.lock().unwrap() = None;
+        note.ask(&silent, Instant::now());
+        assert!(
+            note.next_ask.lock().unwrap().is_none(),
+            "the in-flight guard returns before a second question is started"
+        );
+        assert!(!handle.is_finished());
+        drop(note);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the question was aborted with the note");
+    }
+
+    #[test]
+    fn restart_notices_are_printed_at_most_once_per_cooldown() {
+        use super::{RestartNoticeLog, RELAY_RESTART_NOTICE_COOLDOWN};
+        let t0 = tokio::time::Instant::now();
+        let notice = "restarting: the relay is restarting; reconnect in a few seconds";
+        let mut log = RestartNoticeLog::default();
+        assert_eq!(log.observe("auth-required: nope", t0), None, "other notices print nothing");
+        assert!(log.observe(notice, t0).is_some());
+        assert_eq!(log.observe(notice, t0 + Duration::from_secs(1)), None);
+        assert_eq!(
+            log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN - Duration::from_millis(1)),
+            None
+        );
+        assert!(log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN).is_some());
+        // Signing in again clears the cooldown: the next restart prints at once.
+        log.reset();
+        assert!(log.observe(notice, t0 + RELAY_RESTART_NOTICE_COOLDOWN + Duration::from_secs(1)).is_some());
+    }
+
+    #[test]
+    fn only_a_restart_notice_is_printed_and_it_is_cleaned() {
+        use super::relay_restart_notice_line;
+        assert_eq!(
+            relay_restart_notice_line(
+                "restarting: planned maintenance until 2026-12-04T18:20:00Z (reason: \"relay \
+                 upgrade\"); reconnect after it ends"
+            )
+            .as_deref(),
+            Some(
+                "seller node relay NOTICE: restarting: planned maintenance until \
+                 2026-12-04T18:20:00Z (reason: \"relay upgrade\"); reconnect after it ends"
+            )
+        );
+        for other in [
+            "auth-required: authenticate before subscribing",
+            "error: frame too large (9 bytes, limit 8)",
+            "please restarting: later",
+            "",
+        ] {
+            assert_eq!(relay_restart_notice_line(other), None, "{other:?}");
+        }
+        let hostile = relay_restart_notice_line(&format!(
+            "restarting: x\n\u{1b}[31mfake line\u{202e}{}",
+            "y".repeat(1000)
+        ))
+        .expect("a restart notice");
+        assert!(!hostile.contains('\n') && !hostile.contains('\u{1b}') && !hostile.contains('\u{202e}'));
+        assert!(hostile.chars().count() <= "seller node relay NOTICE: ".len() + 300, "{}", hostile.len());
+    }
+
+    #[test]
+    fn the_line_says_planned_and_that_the_node_reconnects() {
+        let line = relay_maintenance_line(&PlannedMaintenance {
+            until: "2026-12-03T18:00:00Z".to_owned(),
+            reason: "relay upgrade".to_owned(),
+            retry_after_secs: Some(30),
+            ends_in_secs: 600,
+        });
+        assert!(line.starts_with("seller node relay DOWN (planned): "), "{line}");
+        assert!(line.contains("PLANNED MAINTENANCE until 2026-12-03T18:00:00Z"), "{line}");
+        assert!(line.contains("reconnecting on its own"), "{line}");
+        assert!(!line.contains('\n'), "{line}");
+    }
+}
+
+#[cfg(test)]
 mod resume_action_tests {
     use super::{resume_action, ResumeAction};
     use crate::seller_node::store::JobState;
@@ -5659,6 +5856,142 @@ impl std::fmt::Display for DrainLeft {
     }
 }
 
+/// Quiet time after a "planned" line was printed. A relay that stays down makes the SDK reconnect
+/// (and disconnect) every few seconds; one line per window every five minutes is enough.
+const MAINTENANCE_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// Quiet time after the host announced nothing or could not be asked: short, so a window announced
+/// (or a host that came back) shortly after a first blip is still named.
+const MAINTENANCE_RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How long the background maintenance question may take; it never blocks the run loop.
+const MAINTENANCE_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether a disconnect at `now` may ask the relay host about planned maintenance, given the
+/// earliest time the next question is allowed.
+fn maintenance_check_due(next: Option<std::time::Instant>, now: std::time::Instant) -> bool {
+    next.is_none_or(|next| now >= next)
+}
+
+/// Prefix of the relay's graceful-shutdown NOTICE (buzz `maxplayer_shutdown_notice::NOTICE_PREFIX`).
+const RELAY_RESTART_NOTICE_PREFIX: &str = "restarting:";
+
+/// Longest relay NOTICE text printed, in characters: room for the window's end and the operator's
+/// reason (itself capped at 120 by the relay).
+const RELAY_RESTART_NOTICE_MAX_CHARS: usize = 300;
+
+/// The log line for a relay NOTICE that announces a restart; `None` for every other NOTICE (those
+/// stay unprinted, as before). The text is the relay's, so it is cleaned and bounded first.
+fn relay_restart_notice_line(notice: &str) -> Option<String> {
+    let text = crate::relay_maintenance::clean_text(notice, RELAY_RESTART_NOTICE_MAX_CHARS);
+    text.starts_with(RELAY_RESTART_NOTICE_PREFIX)
+        .then(|| format!("seller node relay NOTICE: {text}"))
+}
+
+/// Shortest gap between two printed restart notices: a relay (or anything able to inject frames)
+/// sending them in a loop gets one line per minute, not a flooded log.
+const RELAY_RESTART_NOTICE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The run loop's printer for the relay's restart NOTICE: one line per
+/// [`RELAY_RESTART_NOTICE_COOLDOWN`], cleared when the node signs in again so the next restart
+/// is printed at once.
+#[derive(Default)]
+struct RestartNoticeLog {
+    last_printed: Option<tokio::time::Instant>,
+}
+
+impl RestartNoticeLog {
+    /// The line to print for this NOTICE at `now`, if any.
+    fn observe(&mut self, notice: &str, now: tokio::time::Instant) -> Option<String> {
+        if self
+            .last_printed
+            .is_some_and(|last| now.saturating_duration_since(last) < RELAY_RESTART_NOTICE_COOLDOWN)
+        {
+            return None;
+        }
+        let line = relay_restart_notice_line(notice)?;
+        self.last_printed = Some(now);
+        Some(line)
+    }
+
+    fn reset(&mut self) {
+        self.last_printed = None;
+    }
+}
+
+/// The run loop's planned-maintenance question: at most one in flight, spaced by
+/// [`MAINTENANCE_CHECK_INTERVAL`] after a "planned" answer and [`MAINTENANCE_RECHECK_INTERVAL`]
+/// otherwise. Dropping it (the run loop returning) aborts a question still in flight, so no line is
+/// printed after the node stopped.
+#[derive(Default)]
+struct RelayMaintenanceNote {
+    next_ask: std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RelayMaintenanceNote {
+    /// Ask the relay host, off the run loop, whether this disconnect is announced maintenance, and
+    /// print one line when it is. Nothing is printed when no outage is announced or the host cannot
+    /// be asked: the existing reconnect lines already cover an unplanned outage.
+    fn ask(&mut self, relay_url: &str, now: std::time::Instant) {
+        if self.task.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        {
+            let mut next = self
+                .next_ask
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if !maintenance_check_due(*next, now) {
+                return;
+            }
+            *next = Some(now + MAINTENANCE_RECHECK_INTERVAL);
+        }
+        let next_ask = std::sync::Arc::clone(&self.next_ask);
+        let relay_url = relay_url.to_owned();
+        self.task = Some(tokio::spawn(async move {
+            let status =
+                crate::relay_maintenance::fetch_maintenance(&relay_url, MAINTENANCE_CHECK_TIMEOUT)
+                    .await;
+            if let Some(planned) = status.planned() {
+                *next_ask
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(std::time::Instant::now() + MAINTENANCE_CHECK_INTERVAL);
+                opline!("{}", relay_maintenance_line(planned));
+            }
+        }));
+    }
+
+    /// The relay is back: drop a question still in flight (its answer would describe an outage
+    /// that is over) and let the next disconnect ask at once, so a second window soon after the
+    /// first is still named. The quiet-time cell is REPLACED, not cleared: a question already past
+    /// its last await when aborted still writes, but only to the cell it was given.
+    fn reset(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+        self.next_ask = std::sync::Arc::default();
+    }
+}
+
+impl Drop for RelayMaintenanceNote {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
+    }
+}
+
+/// The operator line for a disconnect the relay host announced as planned maintenance.
+fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance) -> String {
+    format!(
+        "seller node relay DOWN (planned): {}; the node keeps reconnecting on its own and resumes when the relay is back",
+        planned.summary()
+    )
+}
+
+
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
     node: SellerNode,
@@ -7462,6 +7795,10 @@ impl SellerNodeRunner {
         // A boot that signs in lazily (first AUTH after the boot REQs) keeps its replay through that
         // one sign-in; any other Authenticated is a re-challenge or a reconnect and ends it.
         let mut lazy_boot_auth = !matches!(self.boot_auth, AuthWait::Authenticated);
+        // When the relay socket drops, the host is asked whether the outage is announced
+        // maintenance (spaced; see [`RelayMaintenanceNote`]). Dropped with this frame.
+        let mut maintenance_note = RelayMaintenanceNote::default();
+        let mut restart_notice_log = RestartNoticeLog::default();
         // Heartbeat supervision (probe + publish + watchdog + recovery), single-flight.
         let mut supervision: Option<SupervisionFuture> = None;
         // Set while a recovery is reconnecting: nothing on the loop may issue a long-lived REQ then
@@ -8192,6 +8529,19 @@ impl SellerNodeRunner {
                             forced_recovery =
                                 Some(format!("relay CLOSED the {label} subscription: {reason}"));
                         }
+                        // The relay's graceful-shutdown warning (a `restarting:` NOTICE, sent before
+                        // its 1012 close): one line, so the drop that follows reads as announced.
+                        // Only our relay's, at most one line per cooldown (see [`RestartNoticeLog`]).
+                        Ok(RelayPoolNotification::Message {
+                            relay_url: notice_relay,
+                            message: nostr_sdk::RelayMessage::Notice(notice),
+                        }) if notice_relay == parsed_relay => {
+                            if let Some(line) = restart_notice_log
+                                .observe(notice.as_ref(), tokio::time::Instant::now())
+                            {
+                                opline!("{line}");
+                            }
+                        }
                         // An EOSE for the offer subscription while a re-arm attempt is on the wire is
                         // the relay ACCEPTING the grouped REQ. Acceptance is read from this response
                         // — which NIP-01 owes us — and never from our own send having succeeded: a
@@ -8234,6 +8584,8 @@ impl SellerNodeRunner {
                             sign_in_known = true;
                             self.private_authenticated.store(true, std::sync::atomic::Ordering::Relaxed);
                             last_authenticated_at = tokio::time::Instant::now();
+                            maintenance_note.reset();
+                            restart_notice_log.reset();
                             // A newly authenticated session earns a fresh retry budget: the budget
                             // exists to bound retries WITHIN a session, not to spend one forever.
                             restricted_retry_used.clear();
@@ -8304,6 +8656,14 @@ impl SellerNodeRunner {
                         {
                             // A reconnect follows: its resubscribe is not the boot replay.
                             queue_full.end_boot_replay();
+                            if matches!(
+                                status,
+                                nostr_sdk::prelude::RelayStatus::Disconnected
+                                    | nostr_sdk::prelude::RelayStatus::Terminated
+                            ) && !crate::relay_maintenance::is_loopback_relay(&self.relay_url)
+                            {
+                                maintenance_note.ask(&self.relay_url, std::time::Instant::now());
+                            }
                             nip42_authed = false;
                             sign_in_known = true;
                             self.private_authenticated.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -13104,15 +13464,10 @@ impl SellerNodeRunner {
                 }
             }
             if fresh_mode && marker.is_some() {
-                match orch::read_push_token_request(io_dir, nonce, token_sequence) {
+                // The request is taken (validated and deleted) before its reply is minted, so each
+                // numbered request is answered at most once, under its own reply name.
+                match orch::take_push_token_request(io_dir, nonce, token_sequence) {
                     Ok(Some(sequence)) => {
-                        // Consume the request BEFORE publishing its response. Otherwise a fast
-                        // container can replace it for the next leg before the host removes it.
-                        if let Err(error) =
-                            std::fs::remove_file(io_dir.join(orch::PUSH_TOKEN_REQUEST))
-                        {
-                            break Err(Fail::Delivery(format!("token request consume: {error}")));
-                        }
                         let header = match self
                             .mint_push_header(git_remote, push_ref, None)
                             .await
@@ -13125,8 +13480,7 @@ impl SellerNodeRunner {
                                 "container token signing exceeded delivery deadline".into(),
                             ));
                         }
-                        if let Err(error) =
-                            orch::write_secret_file(&io_dir.join(orch::PUSH_TOKEN_FILE), &header)
+                        if let Err(error) = orch::answer_push_token_request(io_dir, sequence, &header)
                         {
                             break Err(Fail::Delivery(format!("token refresh hand-off: {error}")));
                         }
@@ -16919,8 +17273,7 @@ mod tests {
     impl ReclaimFixture {
         async fn new(label: &str) -> Self {
             use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-            let relay = LocalRelay::new(RelayBuilder::default());
-            relay.run().await.expect("relay run");
+            let relay = crate::test_relay::start_default().await;
             let relay_url = relay.url().await.to_string();
             let (runner, root) = boot_capacity_skip_seller(label, &relay_url, true, 0, Some(3600)).await;
             let runner = Arc::new(runner);
@@ -18589,10 +18942,9 @@ mod tests {
 
         // Auth-enforcing fixture: it will not serve a REQ (nor accept an EVENT) until the session
         // has completed NIP-42.
-        let relay_fixture = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
+        let relay_fixture = crate::test_relay::start(|| RelayBuilder::default().nip42(RelayBuilderNip42 {
             mode: RelayBuilderNip42Mode::Both,
-        }));
-        relay_fixture.run().await.expect("fixture relay run");
+        })).await;
         let relay_url = relay_fixture.url().await.to_string();
 
         let seller = Keys::generate();
@@ -18791,10 +19143,9 @@ mod tests {
         use nostr_sdk::prelude::{Client, Keys, RelayOptions};
 
         let wait = std::time::Duration::from_secs(10);
-        let relay_fixture = LocalRelay::new(RelayBuilder::default().nip42(RelayBuilderNip42 {
+        let relay_fixture = crate::test_relay::start(|| RelayBuilder::default().nip42(RelayBuilderNip42 {
             mode: RelayBuilderNip42Mode::Both,
-        }));
-        relay_fixture.run().await.expect("fixture relay run");
+        })).await;
         let relay_url = relay_fixture.url().await.to_string();
 
         // POSITIVE: an authenticated session. Auto-auth answers the fixture's challenge (raised on the
@@ -18890,11 +19241,10 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
         let wrap_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = LocalRelay::new(
+        let relay = crate::test_relay::start(|| 
             RelayBuilder::default()
                 .query_policy(CountWrapQueries(std::sync::Arc::clone(&wrap_queries))),
-        );
-        relay.run().await.expect("relay run");
+        ).await;
         let relay_url = relay.url().await.to_string();
 
         let root = temp_dir("backfill-empty");
@@ -18966,11 +19316,10 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
         let offer_queries = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let relay = LocalRelay::new(
+        let relay = crate::test_relay::start(|| 
             RelayBuilder::default()
                 .query_policy(CountOfferQueries(std::sync::Arc::clone(&offer_queries))),
-        );
-        relay.run().await.expect("relay run");
+        ).await;
         let relay_url = relay.url().await.to_string();
 
         // A real (targeted) seller seat: boot registers the live offer REQ, so only the delta across
@@ -19046,8 +19395,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn execution_review_blocks_claim_until_trusted_result_and_rejects_unsafe() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
         let root = temp_dir("execution-review-gate");
         let mut home = crate::home::bootstrap(&root).unwrap();
@@ -19127,8 +19475,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn terminal_review_outcome_is_not_redriven_by_the_reconsider_tick() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
         let root = temp_dir("review-terminal-1057");
         let _ = std::fs::remove_dir_all(&root);
@@ -19321,8 +19668,7 @@ mod tests {
         Keys,
     ) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
         let root = temp_dir(label);
         let _ = std::fs::remove_dir_all(&root);
@@ -20072,8 +20418,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn review_before_run_sends_a_private_offer_only_over_the_encrypted_lane() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.unwrap();
+        let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
         let (evidence, _, _, policy) = crate::private_content::evidence::inline_fixture_for(true);
         let root = temp_dir("review-before-run-private");
@@ -20300,8 +20645,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn host_seat_does_not_claim_an_offer_declaring_a_checks_env() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_capacity_skip_seller("checks-env-skip", &relay_url, true, 0, Some(0)).await;
@@ -20343,8 +20687,7 @@ mod tests {
     async fn a_settled_offer_won_by_another_seat_is_not_claimed() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         // A 1-slot OPEN-POOL seller — the pool that claims an untargeted offer it can lose.
         let (runner, root) =
@@ -20552,8 +20895,7 @@ mod tests {
     async fn an_authentic_award_to_another_seller_is_not_claimed_when_capacity_frees() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root, buyer, skipped_id) =
             boot_at_capacity_with_a_skipped_offer("814-award-repro", &relay_url).await;
@@ -20625,8 +20967,7 @@ mod tests {
     async fn an_authentic_acceptance_is_the_backup_suppression() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root, buyer, skipped_id) =
             boot_at_capacity_with_a_skipped_offer("814-accept-backup", &relay_url).await;
@@ -20667,8 +21008,7 @@ mod tests {
     async fn a_forged_or_misbound_decision_never_suppresses() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root, buyer, skipped_id) =
             boot_at_capacity_with_a_skipped_offer("814-forged", &relay_url).await;
@@ -20740,8 +21080,7 @@ mod tests {
     async fn a_same_id_swapped_offer_is_never_recorded_even_off_the_backfill_path() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::JsonUtil;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_capacity_skip_seller("rc3-02-offer", &relay_url, true, 0, Some(0)).await;
@@ -20839,8 +21178,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverifiable_award_naming_our_claim_never_runs_the_agent() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let local = tokio::task::LocalSet::new();
         local
@@ -20872,8 +21210,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverifiable_award_naming_another_claim_never_releases_ours() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let local = tokio::task::LocalSet::new();
         local
@@ -20906,8 +21243,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverifiable_decision_never_suppresses_even_called_directly() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root, buyer, skipped_id) =
             boot_at_capacity_with_a_skipped_offer("rc3-02-suppress", &relay_url).await;
@@ -20934,8 +21270,7 @@ mod tests {
     async fn an_unverifiable_turn_accept_never_settles_a_free_turn() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use crate::session::TurnState;
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let root = temp_dir("rc3-02-turn-accept");
         let _ = std::fs::remove_dir_all(&root);
@@ -21010,8 +21345,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverifiable_accept_naming_our_claim_never_binds() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let local = tokio::task::LocalSet::new();
         local
@@ -21041,8 +21375,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unverifiable_receipt_never_makes_an_offer_terminal() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_capacity_skip_seller("rc3-02-receipt", &relay_url, true, 0, Some(0)).await;
@@ -21091,8 +21424,7 @@ mod tests {
     async fn a_receipt_stays_terminal_against_an_award_in_either_order() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_capacity_skip_seller("814-receipt-order", &relay_url, true, 0, Some(0)).await;
@@ -21175,8 +21507,7 @@ mod tests {
     async fn a_job_we_hold_a_claim_for_is_never_suppressed() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         // A LONG lapse timeout: the parked claim must still be ours when the award lands.
         let (runner, root) =
@@ -21244,8 +21575,7 @@ mod tests {
     async fn the_suppression_survives_a_restart_off_the_store_alone() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root, buyer, skipped_id) =
             boot_at_capacity_with_a_skipped_offer("814-restart", &relay_url).await;
@@ -21349,8 +21679,7 @@ mod tests {
     async fn the_receipt_sub_backfills_the_terminal_cache_on_boot() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         // A buyer publishes an offer and its co-signed settlement receipt to the relay BEFORE any
@@ -21434,8 +21763,7 @@ mod tests {
     async fn drive_capacity_skip_backfill(label: &str, open_pool: bool, backfill_secs: u64) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (runner, root) =
@@ -21639,8 +21967,7 @@ mod tests {
     async fn backfill_refuses_aged_historical_but_still_admits_a_fresh_offer() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         // 1-slot open-pool seller with immediate claim-lapse (`Some(0)`) so a parked claim frees its
@@ -21725,8 +22052,7 @@ mod tests {
     async fn drive_loser_release_on_award(publish_award: bool) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         // Two DISTINCT-key one-slot open-pool sellers (distinct labels ⇒ distinct homes ⇒ distinct
@@ -21953,8 +22279,7 @@ mod tests {
     async fn an_accept_naming_another_seats_claim_never_binds_the_loser() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (winner_runner, winner_root) =
@@ -22157,8 +22482,7 @@ mod tests {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
         use nostr_sdk::prelude::{Client, Keys};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         // A targeted 1-slot seller. `offer_backfill_secs = 0` proves recovery does not depend on a
@@ -22620,8 +22944,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_turn_without_its_own_text_never_runs_on_an_earlier_message() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller("hook-session-own-text", &relay_url, "done", 0).await;
@@ -22679,8 +23002,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_turn_waits_for_every_unresolved_group_of_its_session() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller("hook-session-other-group", &relay_url, "done", 0).await;
@@ -22745,8 +23067,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_session_parks_after_turn_one_and_turn_two_runs_the_hook() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller("hook-session-e2e", &relay_url, "done", 0).await;
@@ -22884,8 +23205,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn needs_input_on_a_hook_session_turn_one_is_delivered_as_its_turn_status() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller("hook-session-needs-input", &relay_url, "needs_input", 0)
@@ -22927,8 +23247,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closing_a_hook_session_sends_close_after_its_state_is_gone_and_holds_no_slot() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         // The hook sleeps 20 s on `close`: the end must not wait for it.
         let (runner, root) =
@@ -22997,8 +23316,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_parked_hook_session_expires_on_the_hook_tick_without_a_sandbox() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller("hook-session-expire", &relay_url, "done", 0).await;
@@ -23055,8 +23373,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_awarded_job_reuses_its_claim_time_review_pass() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) = boot_hook_session_seller_tweaked(
             "pre-run-review-reuse",
@@ -23098,8 +23415,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_awarded_job_whose_pre_run_review_cannot_pass_in_time_fails() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         // A reviewer key that never answers: the request goes out and times out on the relay
         // (without one the review stops at "configure a reviewer key" before any request).
@@ -23221,8 +23537,7 @@ esac"#,
         String,
     ) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let buyer_hex = Keys::generate().public_key().to_hex();
         let skipped = buyer_hex.clone();
@@ -23607,8 +23922,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_turn_whose_review_refuses_runs_nothing() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller_with("hook-session-review", &relay_url, "done", 0, true, true)
@@ -23742,8 +24056,7 @@ esac"#,
         String,
     ) {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, root) =
             boot_hook_session_seller_tweaked(label, &relay_url, "done", 0, true, true, tweak).await;
@@ -23892,8 +24205,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_turn_it_declined_tells_the_buyer_the_hooks_reason() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let long_tail = "x".repeat(400);
         let (runner, root) = boot_hook_session_seller_tweaked(
@@ -23972,6 +24284,127 @@ esac"#
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// rc3 swarm: answer, decline, answer. A hook declines turn 2; the buyer's next follow-up reuses
+    /// number 2 with a different question. That follow-up's `history` shows the declined one (what was
+    /// asked, `cannot_deliver`, the hook's reason) after turn 1, and turn 3's shows it before the
+    /// delivered turn 2. Before, the decline vanished from history and a hook keyed by turn number
+    /// could not tell the new question from a retry of the declined one.
+    /// Red-on-revert: drop `record_hook_decline` from `call_hook_turn`'s `CannotDeliver` arm.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_declined_hook_turn_stays_in_the_next_turns_history() {
+        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let (runner, root) = boot_hook_session_seller_tweaked(
+            "hook-session-decline-history",
+            &relay_url,
+            "done",
+            0,
+            true,
+            false,
+            |home| {
+                let events = home.root.join("events");
+                let declined = home.root.join("declined-once");
+                let script = format!(
+                    r#"line=$(cat); printf '%s\n' "$line" >> '{events}'
+case "$line" in
+  *'"event":"close"'*|*'"event":"ping"'*) exit 0;;
+  *'"history":'*) ;;
+  *) printf '%s' '{{"status":"done","answer":"first"}}'; exit 0;;
+esac
+if [ -e '{declined}' ]; then printf '%s' '{{"status":"done","answer":"later"}}'
+else : > '{declined}'; printf '%s' '{{"status":"cannot_deliver","reason":"NO-TEST: not today"}}'
+fi"#,
+                    events = events.display(),
+                    declined = declined.display()
+                );
+                let mut preset =
+                    crate::home::AgentPresetConfig::hook(vec!["sh".into(), "-c".into(), script]);
+                preset.model = Some("my-model".into());
+                home.config.agents.insert("my-hook".to_owned(), preset);
+            },
+        )
+        .await;
+        let runner = Arc::new(runner);
+        let buyer_hex = Keys::generate().public_key().to_hex();
+        let job_id = "8".repeat(64);
+        seed_awarded_hook_session_job(&runner, &job_id, &buyer_hex);
+        runner.execute_job(&job_id, None, false).await;
+        let store = runner.node.store();
+        let run = |fid: String| {
+            let runner = Arc::clone(&runner);
+            async move {
+                tokio::task::LocalSet::new()
+                    .run_until(runner.run_turn(&fid))
+                    .await
+            }
+        };
+
+        let asked = "a".repeat(64);
+        record_hook_followup(&runner, &asked, &job_id, 2, "please decline");
+        run(asked.clone()).await;
+        assert_eq!(
+            store.turn(&asked).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Refused),
+            "the hook declined turn 2"
+        );
+
+        let first = serde_json::json!({"turn": 1, "prompt": "answer me", "status": "done", "answer": "first"});
+        let declined = serde_json::json!({
+            "turn": 2, "prompt": "please decline", "status": "cannot_deliver", "answer": "NO-TEST: not today"
+        });
+        let next = "b".repeat(64);
+        record_hook_followup(&runner, &next, &job_id, 2, "the code word?");
+        run(next.clone()).await;
+        assert_eq!(
+            store.turn(&next).expect("read").map(|t| t.state),
+            Some(crate::session::TurnState::Delivered),
+            "the next follow-up, under the same number, was answered"
+        );
+        let events = hook_events(&root);
+        assert_eq!(
+            events.len(),
+            3,
+            "turn 1, the decline, the next follow-up: {events:?}"
+        );
+        assert_eq!(
+            (events[2]["turn"].as_u64(), events[2]["prompt"].as_str()),
+            (Some(2), Some("the code word?"))
+        );
+        assert_eq!(
+            events[2]["history"],
+            serde_json::json!([first.clone(), declined.clone()]),
+            "the reused turn number's history shows the declined follow-up"
+        );
+
+        // One unpaid turn at most (session-jobs §8.3): the buyer pays turn 2 before turn 3 runs.
+        store
+            .set_turn_state(
+                &next,
+                crate::session::TurnState::Paid,
+                None,
+                None,
+                now_secs_for_test(),
+            )
+            .expect("pay turn 2");
+        let third = "c".repeat(64);
+        record_hook_followup(&runner, &third, &job_id, 3, "and one more");
+        run(third.clone()).await;
+        let events = hook_events(&root);
+        assert_eq!(
+            events[3]["history"],
+            serde_json::json!([
+                first,
+                declined,
+                {"turn": 2, "prompt": "the code word?", "status": "done", "answer": "later"}
+            ]),
+            "later turns see the decline before the turn that replaced it"
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #1473 review (advisor-2 r1) M2: a hook's over-long answer on a FOLLOW-UP names its size to the
     /// buyer too (after the limit text, before the follow-up id); the turn is refused and the session
     /// stays parked for a shorter reply. Red-on-revert: drop `said` from `call_hook_turn`'s
@@ -23979,8 +24412,7 @@ esac"#
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_turn_that_overran_tells_the_buyer_the_answers_size() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let over = "y".repeat(INLINE_ANSWER_MAX_BYTES + 10);
         let (runner, root) = boot_hook_session_seller_tweaked(
@@ -24069,8 +24501,7 @@ esac"#
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_job_it_declined_or_overran_tells_the_buyer_why() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let over = "y".repeat(INLINE_ANSWER_MAX_BYTES + 10);
         for (label, output, expect) in [
@@ -24182,8 +24613,7 @@ esac"#
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_claim_advertises_a_session_iff_sessions_are_enabled() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         for (enabled, label) in [
             (true, "hook-claim-session-on"),
@@ -24501,8 +24931,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_on_a_long_private_task_delivers_only_an_answer_its_review_can_hold() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let task_len = long_private_hook_task().await;
         let (evidence, policy) = private_hook_fixture(task_len);
@@ -24578,8 +25007,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_turn_status_tag_counts_toward_a_long_private_hook_answer() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let task_len = long_private_hook_task().await;
         let (evidence, policy) = private_hook_fixture(task_len);
@@ -24662,8 +25090,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_private_hook_turn_two_is_size_checked_with_its_reply_tags() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let task_len = long_private_hook_task().await;
         let (evidence, policy) = private_hook_fixture(task_len);
@@ -24753,8 +25180,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_job_runs_once_and_its_exact_answer_is_the_signed_result() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, seller_keys, root) = boot_hook_seller("hook-e2e", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -24809,8 +25235,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_staged_hook_answer_is_redelivered_without_rerunning_the_hook() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, _keys, root) = boot_hook_seller("hook-staged", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -24852,8 +25277,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_hook_job_failed_before_dispatch_still_loses_its_hook_state() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, _keys, root) = boot_hook_seller("hook-fail-cleanup", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -24880,8 +25304,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_partial_claim_pin_defers_the_job() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, _keys, root) = boot_hook_seller("hook-partial-pin", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -24913,8 +25336,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_staged_hook_answer_is_delivered_even_after_the_hook_changed() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, _keys, root) = boot_hook_seller("hook-staged-changed", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -24958,8 +25380,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claim_whose_pin_does_not_match_or_is_absent_never_reaches_the_hook() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
         let (runner, _keys, root) = boot_hook_seller("hook-pin", &relay_url).await;
         let buyer_hex = Keys::generate().public_key().to_hex();
@@ -25006,8 +25427,7 @@ esac"#,
     async fn belt_skips_a_live_residual_when_our_result_is_on_the_relay() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (runner, seller_keys, root) = boot_seller_with_keys("belt-our-result", &relay_url).await;
@@ -25076,8 +25496,7 @@ esac"#,
     async fn belt_skips_a_live_residual_when_a_buyer_receipt_settled_elsewhere() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (runner, root) = boot_capacity_skip_seller("belt-buyer-receipt", &relay_url, true, 0, Some(0)).await;
@@ -25141,8 +25560,7 @@ esac"#,
     async fn belt_runs_the_agent_when_the_relay_holds_no_settlement_the_foil() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (runner, root) = boot_capacity_skip_seller("belt-foil", &relay_url, true, 0, Some(0)).await;
@@ -25555,17 +25973,7 @@ esac"#,
     /// parallel test can take it in between: retry only that AddrInUse, with a fresh relay (the same
     /// recovery as `profile.rs`'s `start_relay`).
     async fn start_quiet_test_relay() -> nostr_relay_builder::prelude::LocalRelay {
-        use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        for attempt in 1..=8 {
-            let relay = LocalRelay::new(RelayBuilder::default());
-            match relay.run().await {
-                Ok(()) => return relay,
-                Err(nostr_relay_builder::Error::IO(error))
-                    if error.kind() == std::io::ErrorKind::AddrInUse && attempt < 8 => {}
-                Err(error) => panic!("relay run: {error}"),
-            }
-        }
-        unreachable!("the last attempt returns or panics")
+        crate::test_relay::start_default().await
     }
 
     /// Only a recent offer aimed at this seat is worth a default-output line when it lapses.
@@ -25833,8 +26241,7 @@ esac"#,
     async fn under_rate_feedback_emitted_once_across_backfill_re_ingest() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         // Rate floor 100 sat ⇒ a 10-sat TARGETED offer is under-rate (the RateGate skip that earns
@@ -25882,8 +26289,7 @@ esac"#,
     async fn distinct_under_rate_offers_each_get_their_own_feedback() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
 
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let relay_url = relay.url().await.to_string();
 
         let (runner, root) = boot_seller_with_rate("under-rate-per-offer", &relay_url, 100).await;
@@ -30193,8 +30599,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_review_that_failed_while_the_relay_was_down_is_retried_when_it_is_back() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let root = throwaway_root("review-retry-reconnect");
         let mut home = crate::home::bootstrap(&root).expect("bootstrap home");
         home.config.relay_url = relay.url().await.to_string();
@@ -30288,8 +30693,7 @@ esac"#,
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_raced_review_rearms_the_redrive() {
         use nostr_relay_builder::prelude::{LocalRelay, RelayBuilder};
-        let relay = LocalRelay::new(RelayBuilder::default());
-        relay.run().await.expect("relay run");
+        let relay = crate::test_relay::start_default().await;
         let root = throwaway_root("review-raced-reconnect");
         let mut home = crate::home::bootstrap(&root).expect("bootstrap home");
         home.config.relay_url = relay.url().await.to_string();

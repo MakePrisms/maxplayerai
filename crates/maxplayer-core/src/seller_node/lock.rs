@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct HomeLock {
     path: PathBuf,
-    // Held for the RAII lifetime: closing the descriptor releases the flock.
+    // Held for the RAII lifetime: `Drop` unlocks the flock, then the descriptor closes.
     _file: File,
 }
 
@@ -195,8 +195,14 @@ impl HomeLock {
 impl Drop for HomeLock {
     /// #1299: clear the recorded pid while the lock is still ours, so a stale pid never outlives the
     /// node (an older binary that takes the lock next would otherwise leave it readable).
+    ///
+    /// Then unlock explicitly instead of relying on the close: a child that another thread is
+    /// spawning holds a copy of every descriptor until it execs, and a close alone leaves the flock
+    /// held through that copy. `LOCK_UN` releases it for every copy at once.
     fn drop(&mut self) {
         let _ = self._file.set_len(0);
+        // Safety: plain libc call on the descriptor `_file` still owns.
+        unsafe { libc::flock(self._file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -208,10 +214,38 @@ impl Drop for HomeLock {
 /// its pid is confirmed the same way. `None` when neither identifies a holder visible from here.
 fn identify_holder(path: &Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
-    let table = std::fs::read_to_string("/proc/locks").ok();
+    {
+        identify_holder_reading(path, || std::fs::read_to_string("/proc/locks").ok())
+    }
     #[cfg(not(target_os = "linux"))]
-    let table: Option<String> = None;
-    identify_holder_with(path, table.as_deref())
+    {
+        identify_holder_with(path, None)
+    }
+}
+
+/// How many times [`identify_holder`] reads `/proc/locks` before it gives up on the table. The
+/// kernel serves that file a page per `read` and starts each page by entry index, so when other
+/// locks on the host are released between two pages, one read can skip a lock held the whole time.
+/// A read that finds no confirmed holder is therefore taken again; a holder that is really not
+/// visible from here costs only these few reads, on the refusal path.
+#[cfg(target_os = "linux")]
+const PROC_LOCKS_READS: usize = 4;
+
+/// [`identify_holder`] with the `/proc/locks` reader passed in, so tests can hand it a table that
+/// skipped the holder's row. An unreadable table is not read again.
+#[cfg(target_os = "linux")]
+fn identify_holder_reading(
+    path: &Path,
+    mut read_table: impl FnMut() -> Option<String>,
+) -> Option<u32> {
+    for _ in 0..PROC_LOCKS_READS {
+        let table = read_table();
+        if let Some(pid) = identify_holder_with(path, table.as_deref()) {
+            return Some(pid);
+        }
+        table.as_ref()?;
+    }
+    None
 }
 
 /// The live process holding the seller lock at `path`, confirmed as [`identify_holder`] does, for a
@@ -300,7 +334,11 @@ pub fn holder(path: impl AsRef<Path>) -> Result<LockHolder, LockError> {
     // Safety: plain libc call on a valid descriptor owned by `file` for the whole call.
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
     if rc == 0 {
-        return Ok(LockHolder::Free); // our shared lock is released when `file` drops
+        // Unlock explicitly, as `HomeLock`'s drop does: a child another thread is spawning may
+        // hold a copy of this descriptor, and the close alone would leave our shared lock in place.
+        // Safety: plain libc call on a valid descriptor owned by `file`.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
+        return Ok(LockHolder::Free);
     }
     let error = std::io::Error::last_os_error();
     if error.raw_os_error() != Some(libc::EWOULDBLOCK) {
@@ -622,6 +660,76 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
+    /// A `/proc/locks` read that skipped the holder's row (the kernel pages the table by entry
+    /// index, so rows released elsewhere between two pages shift the rest past the reader) is read
+    /// again rather than reported as "no holder". RED ON REVERT: set `PROC_LOCKS_READS` to 1 and
+    /// the first, row-less table ends the search with `None`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_table_read_that_skipped_the_holder_is_read_again() {
+        use std::os::unix::fs::MetadataExt;
+        let path = temp_lock("skipped-row");
+        let _ = std::fs::remove_file(&path);
+        let held = HomeLock::acquire(&path).expect("acquire"); // no pid recorded: table only
+        // Fixed tables, not live reads: a live /proc/locks read can itself skip our row under the
+        // parallel lock churn this guards against. The row is real (our pid, this file's device
+        // and inode), so parsing and the `/proc/<pid>/fd` confirmation still run for real.
+        let meta = std::fs::metadata(&path).expect("stat");
+        let our_row = format!(
+            "1: FLOCK  ADVISORY  WRITE {} {:02x}:{:02x}:{} 0 EOF",
+            std::process::id(),
+            libc::major(meta.dev()),
+            libc::minor(meta.dev()),
+            meta.ino()
+        );
+        let other_row = "2: POSIX  ADVISORY  WRITE 4242 fd:01:1 0 EOF".to_string();
+
+        let mut reads = 0;
+        let found = identify_holder_reading(&path, || {
+            reads += 1;
+            Some(if reads == 1 { other_row.clone() } else { format!("{other_row}\n{our_row}") })
+        });
+        assert_eq!(found, Some(std::process::id()), "the second read finds the holder");
+        assert_eq!(reads, 2, "stops at the first read that names the holder");
+
+        // Bounded: a table that never lists the holder is read PROC_LOCKS_READS times, then None.
+        let mut reads = 0;
+        let missing = identify_holder_reading(&path, || {
+            reads += 1;
+            Some(other_row.clone())
+        });
+        assert_eq!((missing, reads), (None, PROC_LOCKS_READS));
+
+        // An unreadable table is not read again.
+        let mut reads = 0;
+        let unreadable = identify_holder_reading(&path, || {
+            reads += 1;
+            None
+        });
+        assert_eq!((unreadable, reads), (None, 1));
+
+        drop(held);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Dropping the lock frees it at once even while another copy of its descriptor is open, as in
+    /// a child another thread is spawning (it holds copies until it execs). RED ON REVERT: drop
+    /// the `LOCK_UN` in `Drop` and the copy keeps the lock.
+    #[test]
+    fn a_dropped_lock_is_free_while_a_spawning_child_still_holds_a_copy() {
+        let path = temp_lock("inherited-copy");
+        let _ = std::fs::remove_file(&path);
+        let held = HomeLock::acquire(&path).expect("acquire");
+        // The copy shares the open file description, as a spawned child's inherited copy does.
+        let copy = held._file.try_clone().expect("dup");
+        drop(held);
+        assert_eq!(holder(&path).unwrap(), LockHolder::Free, "free while the copy is open");
+        let again = HomeLock::acquire(&path).expect("a starter takes it while the copy is open");
+        drop(again);
+        drop(copy);
+        let _ = std::fs::remove_file(&path);
+    }
+
     /// dot-bot review of #1431: a home path with a space or a quote is shell-quoted in the copied
     /// commands, so pasting them works. RED ON REVERT: print `home.display()` raw.
     #[test]
@@ -734,20 +842,45 @@ mod tests {
     /// refuse its own home. RED ON REVERT: drop the retry in `acquire` and it reports `Held`.
     #[test]
     fn a_probe_holding_the_shared_lock_briefly_does_not_refuse_a_starter() {
-        let path = temp_lock("probe-race");
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, "").unwrap();
-        let probe = OpenOptions::new().read(true).open(&path).unwrap();
-        // Safety: plain libc call on a valid descriptor.
-        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            drop(probe);
-        });
-        let held = HomeLock::acquire(&path).expect("a momentary probe is not an owner");
-        release.join().unwrap();
-        drop(held);
-        let _ = std::fs::remove_file(&path);
+        // The probe is released 3 ms after the starter begins, inside its ~8 ms retry window. On a
+        // loaded host the releasing thread can wake later than that, so a `Held` refusal is tried
+        // again with a fresh lock (up to three times); any other error fails at once. Without the
+        // retry in `acquire` every attempt is refused: its first try lands while the probe holds.
+        let mut last = None;
+        for _ in 0..3 {
+            let path = temp_lock("probe-race");
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, "").unwrap();
+            let probe = OpenOptions::new().read(true).open(&path).unwrap();
+            // Safety: plain libc call on a valid descriptor.
+            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+            let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let release = std::thread::spawn({
+                let ready = ready.clone();
+                move || {
+                    ready.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    // Released as `holder` releases its probe: explicitly, so a copy of the
+                    // descriptor in a child another test is spawning cannot keep it.
+                    // Safety: plain libc call on a valid descriptor.
+                    unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+                    drop(probe);
+                }
+            });
+            ready.wait();
+            let attempt = HomeLock::acquire(&path);
+            release.join().unwrap();
+            let _ = std::fs::remove_file(&path);
+            match attempt {
+                Ok(held) => {
+                    drop(held);
+                    return;
+                }
+                Err(refused @ LockError::Held { .. }) => last = Some(refused),
+                Err(other) => panic!("a momentary probe is not an owner: {other:?}"),
+            }
+        }
+        panic!("a momentary probe is not an owner: refused three times, last {last:?}");
     }
 
     const DRAIN_CHILD_ENV: &str = "MAXPLAYER_TEST_DRAIN_CHILD_LOCK";

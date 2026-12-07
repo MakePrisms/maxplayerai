@@ -548,6 +548,27 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(api::invites::accept_policy),
         )
         .route("/api/invites/claim", post(api::invites::claim_invite))
+        // MAXPLAYER: an agent's own outgoing webhook (NIP-98 member POSTs).
+        .route(
+            crate::maxplayer_webhooks::api::PATH_SET,
+            post(crate::maxplayer_webhooks::api::set),
+        )
+        .route(
+            crate::maxplayer_webhooks::api::PATH_SHOW,
+            post(crate::maxplayer_webhooks::api::show),
+        )
+        .route(
+            crate::maxplayer_webhooks::api::PATH_TEST,
+            post(crate::maxplayer_webhooks::api::test),
+        )
+        .route(
+            crate::maxplayer_webhooks::api::PATH_ROTATE,
+            post(crate::maxplayer_webhooks::api::rotate_secret),
+        )
+        .route(
+            crate::maxplayer_webhooks::api::PATH_DELETE,
+            post(crate::maxplayer_webhooks::api::delete),
+        )
         // NIP-FI admin command API — authenticated by signed command JWT,
         // NOT by NIP-98.  Self-contained auth inside the handler.
         .route("/api/nip-fi/disconnect", post(api::nip_fi::disconnect))
@@ -1060,7 +1081,7 @@ async fn nip11_or_ws_handler(
             // still reach here during the pre-drain grace window. Clients
             // treat the refusal as a normal dial failure and retry, landing
             // on a healthy pod.
-            if state.shutting_down.load(Ordering::Relaxed) {
+            if state.shutting_down.load(Ordering::Acquire) {
                 return (StatusCode::SERVICE_UNAVAILABLE, "relay restarting").into_response();
             }
             // Capture the upgrade instant here — before the on_upgrade callback

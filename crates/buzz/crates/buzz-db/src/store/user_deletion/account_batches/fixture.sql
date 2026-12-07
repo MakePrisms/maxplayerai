@@ -42,6 +42,14 @@ INSERT INTO archived_identities(community_id,pubkey,actor,consent_path,replaced_
 SELECT community,pubkey,pubkey,'self',actor,'fixture' FROM account_fixture_keys;
 INSERT INTO parameterized_event_watermarks(community_id,pubkey,kind,d_tag,created_at,event_id)
 SELECT community,decode(pubkey,'hex'),30078,'fixture',now(),decode(pubkey,'hex') FROM account_fixture_keys;
+INSERT INTO maxplayer_agent_webhooks(community_id,pubkey,url,events,secret_enc,created_at,updated_at)
+SELECT community,decode(pubkey,'hex'),'https://hooks.example/'||pubkey,ARRAY['team.message'],'sealed',
+       '2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'
+FROM account_fixture_keys;
+INSERT INTO maxplayer_webhook_outbox(community_id,id,pubkey,generation,event,payload,created_at,next_attempt_at)
+SELECT community,'evt_'||upper(substr(md5(pubkey||n),1,26)),decode(pubkey,'hex'),1,'team.member_joined','{}',
+       '2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'
+FROM account_fixture_keys CROSS JOIN generate_series(1,3) n;
 UPDATE relay_members SET updated_at='2000-01-01T00:00:00Z'
 WHERE community_id IN ('__COMMUNITY__','__OTHER__');
 UPDATE channel_members SET sync_modified_at='2000-01-01T00:00:00Z'

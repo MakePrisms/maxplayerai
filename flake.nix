@@ -205,6 +205,7 @@
       nixosModules.relay = import ./nix/relay.nix;
       nixosModules.reviewer = import ./nix/reviewer.nix;
       nixosModules.registration = import ./nix/registration.nix;
+      nixosModules.maintenance = import ./nix/maintenance.nix;
 
       # The launch relay as a deployable box: EC2 t3.small (x86_64) built from `nixosModules.relay`.
       # Deploy from a CI-built tag (.github/workflows/relay-build.yml pushes it to maxplayer.cachix.org,
@@ -226,6 +227,7 @@
           self.nixosModules.relay
           self.nixosModules.reviewer
           self.nixosModules.registration
+          self.nixosModules.maintenance
           ./nix/relay-host.nix
           {
             services.maxplayer.relay.package = self.packages.x86_64-linux.maxplayer-relay;
@@ -234,6 +236,29 @@
           }
         ];
       };
+
+      # Planned-maintenance signal (nix/maintenance.nix): the relay box's real generated nginx.conf and
+      # the maxplayer-maintenance CLI, exercised in the build sandbox by nix/tests/maintenance.sh.
+      # Builds only nginx.conf and the CLI, never the relay packages. CI: the relay-maintenance job.
+      checks.x86_64-linux.relay-maintenance =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          relay = self.nixosConfigurations.relay.config;
+        in
+        pkgs.runCommand "relay-maintenance-check"
+          {
+            nativeBuildInputs = [
+              relay.services.nginx.package
+              relay.services.maxplayer.maintenance.package
+              pkgs.curl
+              pkgs.jq
+              pkgs.python3
+            ];
+          }
+          ''
+            bash ${./nix/tests/maintenance.sh} ${pkgs.lib.escapeShellArg relay.systemd.services.nginx.serviceConfig.ExecStart}
+            touch $out
+          '';
 
       apps = forAllSystems (system: {
         default = {
