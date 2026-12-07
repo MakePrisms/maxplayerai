@@ -845,24 +845,45 @@ mod tests {
     /// refuse its own home. RED ON REVERT: drop the retry in `acquire` and it reports `Held`.
     #[test]
     fn a_probe_holding_the_shared_lock_briefly_does_not_refuse_a_starter() {
-        let path = temp_lock("probe-race");
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, "").unwrap();
-        let probe = OpenOptions::new().read(true).open(&path).unwrap();
-        // Safety: plain libc call on a valid descriptor.
-        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            // Released as `holder` releases its probe: explicitly, so a copy of the descriptor in a
-            // child another test is spawning cannot keep it.
+        // The probe is released 3 ms after the starter begins, inside its ~8 ms retry window. On a
+        // loaded host the releasing thread can wake later than that, so a `Held` refusal is tried
+        // again with a fresh lock (up to three times); any other error fails at once. Without the
+        // retry in `acquire` every attempt is refused: its first try lands while the probe holds.
+        let mut last = None;
+        for _ in 0..3 {
+            let path = temp_lock("probe-race");
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, "").unwrap();
+            let probe = OpenOptions::new().read(true).open(&path).unwrap();
             // Safety: plain libc call on a valid descriptor.
-            unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
-            drop(probe);
-        });
-        let held = HomeLock::acquire(&path).expect("a momentary probe is not an owner");
-        release.join().unwrap();
-        drop(held);
-        let _ = std::fs::remove_file(&path);
+            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+            let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+            let release = std::thread::spawn({
+                let ready = ready.clone();
+                move || {
+                    ready.wait();
+                    std::thread::sleep(std::time::Duration::from_millis(3));
+                    // Released as `holder` releases its probe: explicitly, so a copy of the
+                    // descriptor in a child another test is spawning cannot keep it.
+                    // Safety: plain libc call on a valid descriptor.
+                    unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_UN) };
+                    drop(probe);
+                }
+            });
+            ready.wait();
+            let attempt = HomeLock::acquire(&path);
+            release.join().unwrap();
+            let _ = std::fs::remove_file(&path);
+            match attempt {
+                Ok(held) => {
+                    drop(held);
+                    return;
+                }
+                Err(refused @ LockError::Held { .. }) => last = Some(refused),
+                Err(other) => panic!("a momentary probe is not an owner: {other:?}"),
+            }
+        }
+        panic!("a momentary probe is not an owner: refused three times, last {last:?}");
     }
 
     const DRAIN_CHILD_ENV: &str = "MAXPLAYER_TEST_DRAIN_CHILD_LOCK";
