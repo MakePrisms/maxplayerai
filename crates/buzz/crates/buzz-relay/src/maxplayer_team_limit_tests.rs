@@ -144,7 +144,7 @@ fn keys_separate_authors_channels_and_communities() {
 }
 
 #[test]
-fn the_default_is_30_per_10_minutes() {
+fn the_default_is_1000_per_10_minutes() {
     assert_eq!((super::DEFAULT_PER_WINDOW, WINDOW_SECS), (1000, 600));
 }
 
