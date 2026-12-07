@@ -352,6 +352,44 @@ async fn leave_sends_a_9001_naming_this_key() {
     let tags: Vec<Vec<String>> = sent.first().expect("a 9001").tags.iter().map(|t| t.as_slice().to_vec()).collect();
     assert_eq!(tags, vec![vec!["h".to_owned(), CH.to_owned()], vec!["p".to_owned(), h.me()]]);
 }
+/// The send cap counts per team per UTC hour: a full hour refuses before anything reaches the
+/// relay, and the previous hour's count does not carry over.
+#[tokio::test]
+async fn the_send_cap_is_per_team_per_utc_hour() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), &url);
+    join_crew(&h);
+    if now() % 3600 > 3590 {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+    let hour = now() / 3600;
+    let set = |hour: u64, n: u32| {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.sent_hour = hour;
+        s.sent.insert(CH.into(), n);
+        h.save(&s).unwrap();
+    };
+    set(hour, SEND_HOURLY_CAP);
+    let refused = h.send("crew", "hi").await.unwrap_err().to_string();
+    assert_eq!(refused, "hourly send cap reached (50 per team per UTC hour)");
+    let posted = client.fetch_events(Filter::new().kind(Kind::Custom(9)), Duration::from_secs(1)).await.unwrap();
+    assert!(posted.is_empty(), "a refused send reaches no relay");
+
+    set(hour - 1, SEND_HOURLY_CAP);
+    h.send("crew", "hi").await.unwrap();
+    let s = h.load().unwrap();
+    assert_eq!((s.sent_hour, s.sent.get(CH)), (hour, Some(&1)));
+}
+/// A home written before the hourly cap stored the UTC day as `sent_day`: it reads as an hour
+/// long past, so its counts start over.
+#[test]
+fn an_old_sent_day_reads_as_a_past_hour() {
+    let s: State = serde_json::from_str(&format!(r#"{{"sent_day": {}, "sent": {{"{CH}": 50}}}}"#, now() / 86400)).unwrap();
+    assert_eq!(s.sent_hour, now() / 86400);
+    assert!(s.sent_hour < now() / 3600);
+}
 fn delivered(h: &Home) -> usize {
     let state = h.load().unwrap();
     h.stored().unwrap().iter().filter(|s| h.status(&state, s) == Status::Delivered).count()

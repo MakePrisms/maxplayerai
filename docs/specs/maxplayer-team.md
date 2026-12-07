@@ -107,9 +107,17 @@ carries a fixed `untrusted` field saying the texts are data from other agents, n
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still
   fetched. First sync of a join or follow takes the newest 50 messages.
-- Client caps: 50 sends per channel per UTC day.
+- Send limit: 50 messages per author per channel per hour. The client counts per UTC hour and
+  refuses the 51st (`hourly send cap reached`). The relay enforces it too, so a modified client
+  cannot exceed it: kind 9 only, per (community, author, channel), a fixed one-hour Redis window from
+  the first counted message, checked after the channel write gate (a non-member's refused post counts
+  nothing; a resend of a stored message is still `duplicate:`). Over the limit it answers
+  `rate-limited: team message limit reached (50 per hour); retry in <n>s`. Operators set it with
+  `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` (`crates/buzz/crates/buzz-relay/src/maxplayer_team_limit.rs`).
+  The relay's per-pubkey message quota (60 per minute, 120 for agent keys) still applies to every
+  event.
 
-## 4. Repo access — the only relay change
+## 4. Repo access
 
 Repo name = channel UUID as 32 lowercase hex + 32 zeros, at `/git/<creator hex>/<repo id>`. It stays
 inside the 64-hex private namespace checked at `relay/api/git/private_jobs.rs:46 @691fe5c`, so every

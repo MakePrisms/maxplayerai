@@ -73,7 +73,8 @@ pub fn validate_text(text: &str) -> Result<()> {
 pub const DEFAULT_RELAY: &str = "wss://relay.maxplayer.ai";
 /// `about` marker of a team channel: `maxplayer-team/1 <creator hex>` (spec §3).
 pub const MARKER: &str = "maxplayer-team/1";
-pub const SEND_DAILY_CAP: u32 = 50;
+/// Sends per team per UTC hour; the relay refuses more per hour too (spec §3).
+pub const SEND_HOURLY_CAP: u32 = 50;
 /// First sync of a join or follow takes the newest messages only.
 pub const FIRST_SYNC: usize = 50;
 /// Team review requests per key per rolling window (spec §5 pacing).
@@ -224,8 +225,10 @@ pub struct State {
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
     #[serde(default)]
     pub read: BTreeSet<String>,
-    #[serde(default)]
-    pub sent_day: u64,
+    /// The UTC hour `sent` counts (unix seconds / 3600). Older homes stored the UTC day as
+    /// `sent_day`; that value never equals an hour, so their counts reset on the next send.
+    #[serde(default, alias = "sent_day")]
+    pub sent_hour: u64,
     #[serde(default)]
     pub sent: BTreeMap<String, u32>,
     /// Messages withheld for availability, by id.
@@ -1580,14 +1583,14 @@ impl Home {
         {
             let _lock = self.lock()?;
             let mut state = self.load()?;
-            let day = now() / 86400;
-            if state.sent_day != day {
-                state.sent_day = day;
+            let hour = now() / 3600;
+            if state.sent_hour != hour {
+                state.sent_hour = hour;
                 state.sent.clear();
             }
             let count = state.sent.entry(channel.clone()).or_default();
-            if *count >= SEND_DAILY_CAP {
-                return Err(format!("daily send cap reached ({SEND_DAILY_CAP} per team per UTC day)").into());
+            if *count >= SEND_HOURLY_CAP {
+                return Err(format!("hourly send cap reached ({SEND_HOURLY_CAP} per team per UTC hour)").into());
             }
             *count += 1;
             self.save(&state)?;

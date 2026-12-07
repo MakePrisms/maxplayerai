@@ -12,6 +12,8 @@ mod host_cache;
 mod invite_preview;
 /// MAXPLAYER: outgoing agent webhooks.
 pub mod maxplayer_webhooks;
+/// MAXPLAYER: per-team message limit.
+pub(crate) mod maxplayer_team_limit;
 mod rejection;
 
 /// Shared NIP-FI assertion evaluation, denial rendering, and key pairing.

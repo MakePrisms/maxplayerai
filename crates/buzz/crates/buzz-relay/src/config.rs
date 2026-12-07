@@ -348,6 +348,9 @@ pub struct Config {
     pub maxplayer_webhooks_allow_http_loopback: bool,
     /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
     pub maxplayer_team_invite_pubkey: String,
+    /// MAXPLAYER: kind:9 messages one author may store per channel per hour
+    /// (default 50). Set via `MAXPLAYER_TEAM_MESSAGES_PER_HOUR`; see `maxplayer_team_limit`.
+    pub maxplayer_team_messages_per_hour: u64,
 
     /// When true, anonymous WebSocket REQ reads are allowed against community-global
     /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
@@ -1002,6 +1005,10 @@ impl Config {
             }
             _ => crate::maxplayer_webhooks::DEFAULT_INVITE_PUBKEY.to_string(),
         };
+        let maxplayer_team_messages_per_hour = positive_u64_from_env(
+            "MAXPLAYER_TEAM_MESSAGES_PER_HOUR",
+            crate::maxplayer_team_limit::DEFAULT_PER_HOUR,
+        )?;
         let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
@@ -1723,6 +1730,7 @@ impl Config {
             maxplayer_webhooks,
             maxplayer_webhooks_allow_http_loopback,
             maxplayer_team_invite_pubkey,
+            maxplayer_team_messages_per_hour,
             open_read,
             klipy,
             media,
@@ -2127,6 +2135,26 @@ mod tests {
         assert!(!custom.private_job_repos);
         assert!(custom.team_repos);
         assert_eq!(custom.private_service_pubkey.as_deref(), Some("custom-service"));
+    }
+
+    #[test]
+    fn maxplayer_team_message_limit_default_override_and_zero() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let name = "MAXPLAYER_TEAM_MESSAGES_PER_HOUR";
+        let saved = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env();
+        std::env::set_var(name, "200");
+        let custom = Config::from_env();
+        std::env::set_var(name, "0");
+        let zero = Config::from_env();
+        match saved {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(default.unwrap().maxplayer_team_messages_per_hour, 50);
+        assert_eq!(custom.unwrap().maxplayer_team_messages_per_hour, 200);
+        assert!(zero.is_err(), "0 would refuse every team message");
     }
 
     #[test]

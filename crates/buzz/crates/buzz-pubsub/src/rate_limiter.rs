@@ -94,6 +94,18 @@ impl RedisRateLimiter {
     pub fn new(pool: crate::RedisConnection) -> Self {
         Self { pool }
     }
+
+    /// MAXPLAYER: the same fixed-window counter under a caller-built key, for
+    /// limits keyed on more than (community, pubkey, type), such as the
+    /// per-team message limit in `buzz-relay`'s `maxplayer_team_limit`.
+    pub async fn check_and_increment_key(
+        &self,
+        key: &str,
+        window_secs: u64,
+        limit: u64,
+    ) -> Result<RateLimitResult, AuthError> {
+        run_rate_limit(&self.pool, key, window_secs, limit).await
+    }
 }
 
 impl RateLimiter for RedisRateLimiter {

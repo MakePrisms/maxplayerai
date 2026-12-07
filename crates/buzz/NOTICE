@@ -127,6 +127,13 @@ B. Maxplayer
   store `crates/buzz-db/src/store/maxplayer_webhooks.rs`. Settings:
   `MAXPLAYER_WEBHOOKS`, `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`,
   `MAXPLAYER_TEAM_INVITE_PUBKEY` (`config.rs`).
+- Per-team message limit (`maxplayer_team_limit.rs`, maxplayerai
+  `docs/specs/maxplayer-team.md` §3): one author may store at most
+  `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` (default 50) kind:9 messages per channel
+  per hour, checked in `handlers/ingest.rs` just before the write. It uses the
+  admission limiter's fixed-window counter under its own key
+  (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); setting in
+  `config.rs`. Tests: `maxplayer_team_limit_tests.rs`.
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.
