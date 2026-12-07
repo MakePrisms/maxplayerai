@@ -79,17 +79,23 @@ pub(crate) struct RosterRead {
     /// (key, role), the invite key left out.
     pub list: Vec<(String, String)>,
     pub names: BTreeMap<String, String>,
+    /// Members whose profile came back (with or without a usable name). A read that times out
+    /// returns what arrived, so a profile that did not arrive says nothing about the name.
+    pub seen: BTreeSet<String>,
     /// Every profile request ran and answered.
     pub names_complete: bool,
     pub team_name: Option<Option<String>>,
 }
 impl RosterRead {
-    /// The list to save, merged with `prev` (the saved list now). After a complete profile read
-    /// the read names are the truth; otherwise a name not read keeps the saved one, and if a member
-    /// is still nameless the list is saved as stale (`read_at` 0), so the next `inbox` with a
-    /// new message reads it again instead of waiting [`ROSTER_MAX_AGE`].
+    /// The list to save, merged with `prev` (the saved list now). A member whose profile came back
+    /// in a complete profile read has the name read (none if it has no usable name); any other
+    /// member keeps the saved name. After an incomplete profile read with a member still nameless
+    /// the list is saved as stale (`read_at` 0), so the next `inbox` with a new message reads it
+    /// again instead of waiting [`ROSTER_MAX_AGE`].
     pub(crate) fn known(&self, prev: Option<&KnownRoster>, at: u64) -> KnownRoster {
-        let kept = |key: &str| if self.names_complete { None } else { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) };
+        let kept = |key: &str| {
+            if self.names_complete && self.seen.contains(key) { None } else { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) }
+        };
         let members: BTreeMap<String, KnownMember> =
             self.list.iter().map(|(key, role)| (key.clone(), KnownMember { name: self.names.get(key).cloned().or_else(|| kept(key)), role: role.clone() })).collect();
         let stale = !self.names_complete && members.values().any(|m| m.name.is_none());
@@ -432,6 +438,7 @@ impl Home {
         let list: Vec<(String, String)> = list.into_iter().filter(|(k, _)| k != &self.invite_key && k != INVITE_PUBKEY).collect();
         let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
         let mut names = BTreeMap::new();
+        let mut seen = BTreeSet::new();
         let mut names_complete = true;
         for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
             let Some(wait) = self.roster_wait() else {
@@ -439,11 +446,15 @@ impl Home {
                 break;
             };
             match client.fetch_events(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len()), wait).await {
-                Ok(profiles) => names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>())),
+                Ok(profiles) => {
+                    let profiles: Vec<Event> = profiles.into_iter().collect();
+                    seen.extend(profiles.iter().map(|e| e.pubkey.to_hex()));
+                    names.extend(profile_names(&profiles));
+                }
                 Err(_) => names_complete = false,
             }
         }
-        Ok(RosterRead { list, names, names_complete, team_name: team_name(&lists, relay_key, channel) })
+        Ok(RosterRead { list, names, seen, names_complete, team_name: team_name(&lists, relay_key, channel) })
     }
 
     /// After `inbox`'s catch-up, with the state lock released: read the lists [`Home::rosters_due`]

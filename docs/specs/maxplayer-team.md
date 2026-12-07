@@ -402,8 +402,9 @@ under a deadline starts a request only while 2 s are left and ends it a second b
 `incomplete` is decided when the catch-up ends, before this read. The result is merged with the
 list saved at that moment, only if the state lock is free (a `watch` holding it skips the merge),
 and a list another command saved meanwhile is kept. A read that fails (no relay key, no list) is
-marked tried. After a complete profile read the names read are the truth; when profile requests
-ran out of time or failed, a name not read back keeps the cached one, and a member still without a
+marked tried. After a complete profile read a member whose profile came back has the name read
+(none if it has no usable one); a profile that did not arrive (a read that times out returns what
+arrived) or requests that ran out of time or failed keep the cached name, and a member still without a
 name leaves the list stale so the next `inbox` with a new message reads it again. Follows have no member list: their rows have null names.
 
 **Addressing.** `send [--to <npub|hex>]… <team> <text>` (flags before `<team>`, so `send crew "x" --to y`

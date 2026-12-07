@@ -1831,7 +1831,9 @@ fn an_incomplete_roster_keeps_known_names() {
 }
 
 /// An `inbox` roster read is merged with the list saved when it is merged: after a complete profile
-/// read the names read are the truth; after an incomplete one a name not read keeps the saved one,
+/// read a member whose profile came back has the name read, one whose profile did not arrive (a
+/// timed-out read returns what arrived) keeps the saved name; after an incomplete one a name not
+/// read keeps the saved one,
 /// and a member still nameless leaves the list stale (read again by the next `inbox`). A list saved
 /// by another command while the read ran is kept; a failed read marks the list tried; a team left
 /// meanwhile is not brought back.
@@ -1843,11 +1845,15 @@ fn inbox_roster_reads_merge_with_the_list_saved_now() {
     let read = |complete: bool, names: &[(&str, &str)]| trust::RosterRead {
         list: vec![(a.clone(), "member".into()), (b.clone(), "member".into())],
         names: names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect(),
+        seen: names.iter().map(|(k, _)| k.to_string()).collect(),
         names_complete: complete,
         team_name: Some(Some("Crew".into())),
     };
     let k = read(true, &[(&b, "dots")]).known(Some(&prev), 50);
-    assert_eq!((k.read_at, k.members[&a].name.clone(), k.members[&b].name.clone()), (50, None, Some("dots".into())), "complete: the truth");
+    assert_eq!((k.read_at, k.members[&a].name.clone(), k.members[&b].name.clone()), (50, Some("io-seller".into()), Some("dots".into())), "a profile that did not arrive keeps the name");
+    let mut cleared = read(true, &[(&b, "dots")]);
+    cleared.seen.insert(a.clone());
+    assert_eq!(cleared.known(Some(&prev), 50).members[&a].name, None, "complete, and the profile came back without a name: the truth");
     let k = read(false, &[(&b, "dots")]).known(Some(&prev), 50);
     assert_eq!((k.read_at, k.members[&a].name.clone()), (50, Some("io-seller".into())), "incomplete: a known name is kept");
     let k = read(false, &[]).known(Some(&prev), 50);
