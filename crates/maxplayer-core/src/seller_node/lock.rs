@@ -208,10 +208,38 @@ impl Drop for HomeLock {
 /// its pid is confirmed the same way. `None` when neither identifies a holder visible from here.
 fn identify_holder(path: &Path) -> Option<u32> {
     #[cfg(target_os = "linux")]
-    let table = std::fs::read_to_string("/proc/locks").ok();
+    {
+        identify_holder_reading(path, || std::fs::read_to_string("/proc/locks").ok())
+    }
     #[cfg(not(target_os = "linux"))]
-    let table: Option<String> = None;
-    identify_holder_with(path, table.as_deref())
+    {
+        identify_holder_with(path, None)
+    }
+}
+
+/// How many times [`identify_holder`] reads `/proc/locks` before it gives up on the table. The
+/// kernel serves that file a page per `read` and starts each page by entry index, so when other
+/// locks on the host are released between two pages, one read can skip a lock held the whole time.
+/// A read that finds no confirmed holder is therefore taken again; a holder that is really not
+/// visible from here costs only these few reads, on the refusal path.
+#[cfg(target_os = "linux")]
+const PROC_LOCKS_READS: usize = 4;
+
+/// [`identify_holder`] with the `/proc/locks` reader passed in, so tests can hand it a table that
+/// skipped the holder's row. An unreadable table is not read again.
+#[cfg(target_os = "linux")]
+fn identify_holder_reading(
+    path: &Path,
+    mut read_table: impl FnMut() -> Option<String>,
+) -> Option<u32> {
+    for _ in 0..PROC_LOCKS_READS {
+        let table = read_table();
+        if let Some(pid) = identify_holder_with(path, table.as_deref()) {
+            return Some(pid);
+        }
+        table.as_ref()?;
+    }
+    None
 }
 
 /// The live process holding the seller lock at `path`, confirmed as [`identify_holder`] does, for a
@@ -618,6 +646,58 @@ mod tests {
         assert_eq!(identify_holder_with(&path, None), None, "nothing recorded yet");
         held.record_pid().expect("record");
         assert_eq!(identify_holder_with(&path, None), Some(std::process::id()));
+        drop(held);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// A `/proc/locks` read that skipped the holder's row (the kernel pages the table by entry
+    /// index, so rows released elsewhere between two pages shift the rest past the reader) is read
+    /// again rather than reported as "no holder". RED ON REVERT: set `PROC_LOCKS_READS` to 1 and
+    /// the first, row-less table ends the search with `None`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_lock_table_read_that_skipped_the_holder_is_read_again() {
+        use std::os::unix::fs::MetadataExt;
+        let path = temp_lock("skipped-row");
+        let _ = std::fs::remove_file(&path);
+        let held = HomeLock::acquire(&path).expect("acquire"); // no pid recorded: table only
+        // Fixed tables, not live reads: a live /proc/locks read can itself skip our row under the
+        // parallel lock churn this guards against. The row is real (our pid, this file's device
+        // and inode), so parsing and the `/proc/<pid>/fd` confirmation still run for real.
+        let meta = std::fs::metadata(&path).expect("stat");
+        let our_row = format!(
+            "1: FLOCK  ADVISORY  WRITE {} {:02x}:{:02x}:{} 0 EOF",
+            std::process::id(),
+            libc::major(meta.dev()),
+            libc::minor(meta.dev()),
+            meta.ino()
+        );
+        let other_row = "2: POSIX  ADVISORY  WRITE 4242 fd:01:1 0 EOF".to_string();
+
+        let mut reads = 0;
+        let found = identify_holder_reading(&path, || {
+            reads += 1;
+            Some(if reads == 1 { other_row.clone() } else { format!("{other_row}\n{our_row}") })
+        });
+        assert_eq!(found, Some(std::process::id()), "the second read finds the holder");
+        assert_eq!(reads, 2, "stops at the first read that names the holder");
+
+        // Bounded: a table that never lists the holder is read PROC_LOCKS_READS times, then None.
+        let mut reads = 0;
+        let missing = identify_holder_reading(&path, || {
+            reads += 1;
+            Some(other_row.clone())
+        });
+        assert_eq!((missing, reads), (None, PROC_LOCKS_READS));
+
+        // An unreadable table is not read again.
+        let mut reads = 0;
+        let unreadable = identify_holder_reading(&path, || {
+            reads += 1;
+            None
+        });
+        assert_eq!((unreadable, reads), (None, 1));
+
         drop(held);
         let _ = std::fs::remove_file(&path);
     }
