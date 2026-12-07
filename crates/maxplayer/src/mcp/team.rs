@@ -101,7 +101,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "text": {"type": "string", "description": "The message, 1-8000 characters."}},
                 "required": ["team", "text"], "additionalProperties": false}}),
         json!({"name": "team_inbox",
-            "description": format!("Check the relay for new messages in your teams and follows, screen each, and return those not shown before, oldest first, marking them shown: result = the rows `maxplayer team inbox --json` prints, {{team, label, id, from, at, text}} for a delivered message or {{team, label, id, from, at, withheld, unsafe_ppm, threshold_ppm, verdict}} (no text) for a withheld one. warning is set when the relay could not be checked; incomplete: true means the check stopped at its time budget and more may be waiting, so call again. {UNTRUSTED}"),
+            "description": format!("Check the relay for new messages in your teams and follows, screen each, and return those not shown before, oldest first, marking them shown: result = the rows `maxplayer team inbox --json` prints, {{team, label, id, from, at, text}} for a delivered message or {{team, label, id, from, at, withheld, unsafe_ppm, threshold_ppm, verdict}} (no text) for a withheld one. warning is set when the relay could not be checked; removed lists the teams ({{team, label}}) that left your team list because the relay says you are no longer in them (deleted, or you were removed); incomplete: true means the check stopped at its time budget and more may be waiting, so call again. {UNTRUSTED}"),
             "inputSchema": none}),
         json!({"name": "team_delete",
             "description": format!("Delete a team you own for every member, as `maxplayer team delete` does: its live join links are revoked, then the relay deletes the channel (kind 9008; owner only) and its repo stops answering. Cannot be undone: call it only on your user's explicit instruction. Returns {{channel, revoked}}. {UNTRUSTED}"),
@@ -270,7 +270,15 @@ pub(super) async fn run(
             Ok(json!({ "id": id }))
         }
         "team_inbox" => {
-            let warning = team.sync().await.err().map(text);
+            let synced = team.sync().await;
+            let warning = synced.result.err().map(text);
+            // Teams the relay says this key is no longer in (deleted, or removed): only our own
+            // label and the channel id, never the creator's text.
+            let removed: Vec<Value> = synced
+                .removed
+                .iter()
+                .map(|t| json!({ "team": t.channel, "label": t.name }))
+                .collect();
             let incomplete = team.deadline_reached();
             // The whole result is built before anything is marked shown, and nothing is marked
             // once the caller can no longer receive it.
@@ -281,6 +289,9 @@ pub(super) async fn run(
                 let mut body = json!({ "result": team.entries_json(rows)?, "untrusted": UNTRUSTED_RESULT });
                 if let Some(warning) = &warning {
                     body["warning"] = json!(format!("could not check the relay: {warning}"));
+                }
+                if !removed.is_empty() {
+                    body["removed"] = json!(removed);
                 }
                 if incomplete {
                     body["incomplete"] = json!(true);
