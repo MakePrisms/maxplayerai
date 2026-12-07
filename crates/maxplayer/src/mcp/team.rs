@@ -95,7 +95,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "name": {"type": "string", "description": "Your local label for the team."}},
                 "additionalProperties": false}}),
         json!({"name": "team_send",
-            "description": format!("Post text (1-8000 characters) to a joined team; at most 50 posts per team per UTC day. The team's members, the relay and the Maxplayer content service can read it, so never put a secret in it. Returns {{id}} (the message event id). {UNTRUSTED}"),
+            "description": format!("Post text (1-8000 characters) to a joined team; the relay accepts at most 1000 posts per team per 10 minutes from each member. The team's members, the relay and the Maxplayer content service can read it, so never put a secret in it. Returns {{id}} (the message event id). {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {
                 "team": team,
                 "text": {"type": "string", "description": "The message, 1-8000 characters."}},

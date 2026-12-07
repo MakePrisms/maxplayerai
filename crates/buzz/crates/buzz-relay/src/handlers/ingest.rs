@@ -3808,6 +3808,19 @@ async fn ingest_event_inner(
         None
     };
 
+    // MAXPLAYER: per-team message limit. Past every gate and validation above,
+    // so only a message this request would otherwise store is counted.
+    if let (KIND_STREAM_MESSAGE, Some(ch_id)) = (kind_u32, channel_id) {
+        crate::maxplayer_team_limit::check(
+            state,
+            tenant,
+            auth.pubkey(),
+            ch_id,
+            event.id.as_bytes(),
+        )
+        .await?;
+    }
+
     let workflow_deletion = crate::handlers::side_effects::is_workflow_deletion(&event);
     let atomic_deletion = crate::handlers::side_effects::is_atomic_deletion(kind_u32, &event);
     // A new message in a DM resurfaces it for members who hid it.

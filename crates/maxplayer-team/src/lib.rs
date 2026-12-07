@@ -73,7 +73,6 @@ pub fn validate_text(text: &str) -> Result<()> {
 pub const DEFAULT_RELAY: &str = "wss://relay.maxplayer.ai";
 /// `about` marker of a team channel: `maxplayer-team/1 <creator hex>` (spec §3).
 pub const MARKER: &str = "maxplayer-team/1";
-pub const SEND_DAILY_CAP: u32 = 50;
 /// First sync of a join or follow takes the newest messages only.
 pub const FIRST_SYNC: usize = 50;
 /// Team review requests per key per rolling window (spec §5 pacing).
@@ -231,10 +230,6 @@ pub struct State {
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
     #[serde(default)]
     pub read: BTreeSet<String>,
-    #[serde(default)]
-    pub sent_day: u64,
-    #[serde(default)]
-    pub sent: BTreeMap<String, u32>,
     /// Messages withheld for availability, by id.
     #[serde(default)]
     pub retry: BTreeMap<String, Retry>,
@@ -1625,21 +1620,6 @@ impl Home {
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
-        {
-            let _lock = self.lock()?;
-            let mut state = self.load()?;
-            let day = now() / 86400;
-            if state.sent_day != day {
-                state.sent_day = day;
-                state.sent.clear();
-            }
-            let count = state.sent.entry(channel.clone()).or_default();
-            if *count >= SEND_DAILY_CAP {
-                return Err(format!("daily send cap reached ({SEND_DAILY_CAP} per team per UTC day)").into());
-            }
-            *count += 1;
-            self.save(&state)?;
-        }
         let client = self.connect().await?;
         let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
         client.shutdown().await;

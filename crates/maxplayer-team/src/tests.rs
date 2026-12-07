@@ -352,6 +352,14 @@ async fn leave_sends_a_9001_naming_this_key() {
     let tags: Vec<Vec<String>> = sent.first().expect("a 9001").tags.iter().map(|t| t.as_slice().to_vec()).collect();
     assert_eq!(tags, vec![vec!["h".to_owned(), CH.to_owned()], vec!["p".to_owned(), h.me()]]);
 }
+/// The send limit lives on the relay (spec §3). A home written while the client counted sends
+/// itself still loads; its old counters are ignored and dropped on the next save.
+#[test]
+fn a_home_with_old_send_counters_still_loads() {
+    let s: State = serde_json::from_str(&format!(r#"{{"sent_day": 20000, "sent_hour": 480000, "sent": {{"{CH}": 50}}}}"#)).unwrap();
+    let saved = serde_json::to_value(&s).unwrap();
+    assert!(saved.get("sent").is_none() && saved.get("sent_day").is_none() && saved.get("sent_hour").is_none());
+}
 fn delivered(h: &Home) -> usize {
     let state = h.load().unwrap();
     h.stored().unwrap().iter().filter(|s| h.status(&state, s) == Status::Delivered).count()
