@@ -2177,6 +2177,8 @@ mod tests {
                 "team_members",
                 "team_invites",
                 "team_join",
+                "team_follow",
+                "team_unfollow",
                 "team_send",
                 "team_inbox",
                 "team_delete",
@@ -2188,10 +2190,11 @@ mod tests {
                 "wallet_pending"
             ]
         );
-        assert_eq!(&names[17..22], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..17], team::TEAM_TOOLS);
-        for tool in &tools[7..17] {
+        let team_end = 7 + team::TEAM_TOOLS.len();
+        assert_eq!(&names[7..team_end], team::TEAM_TOOLS);
+        assert_eq!(&names[team_end..team_end + webhook::WEBHOOK_TOOLS.len()], webhook::WEBHOOK_TOOLS);
+        for tool in &tools[7..team_end] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();
@@ -2206,6 +2209,12 @@ mod tests {
         assert_eq!(schema("team_join")["required"], Value::Null, "uuid or link");
         assert!(schema("team_join")["properties"]["name"].is_object());
         assert_eq!(schema("team_join")["properties"]["link"]["type"], "string");
+        assert_eq!(schema("team_follow")["required"], Value::Null, "link or uuid+owner");
+        assert_eq!(schema("team_follow")["properties"]["link"]["type"], "string");
+        assert_eq!(schema("team_follow")["properties"]["uuid"]["type"], "string");
+        assert_eq!(schema("team_follow")["properties"]["owner"]["type"], "string");
+        assert_eq!(schema("team_follow")["properties"]["name"]["type"], "string");
+        assert_eq!(schema("team_unfollow")["required"], json!(["channel"]));
         assert_eq!(schema("team_invite")["properties"]["link"]["type"], "boolean");
         assert_eq!(schema("team_send")["required"], json!(["team", "text"]));
         assert_eq!(schema("team_create")["required"], json!(["name"]));
@@ -2251,6 +2260,13 @@ mod tests {
             ("team_invite", json!({"team": "crew", "npub": "x", "link": true}), "team_invite: give npub or link, not both"),
             ("team_join", json!({"uuid": 7}), "team_join: uuid must be a string"),
             ("team_join", json!({"uuid": "x", "label": "y"}), "team_join: unknown argument label"),
+            ("team_follow", json!({}), "team_follow: missing link or uuid and owner"),
+            ("team_follow", json!({"uuid": "x"}), "team_follow: uuid and owner must be given together"),
+            ("team_follow", json!({"owner": "y"}), "team_follow: uuid and owner must be given together"),
+            ("team_follow", json!({"link": "a", "uuid": "x"}), "team_follow: give link or uuid and owner, not both"),
+            ("team_follow", json!({"link": true}), "team_follow: link must be a string"),
+            ("team_unfollow", json!({}), "team_unfollow: missing channel"),
+            ("team_unfollow", json!({"channel": 7}), "team_unfollow: channel must be a string"),
             ("team_send", json!({"team": "crew"}), "team_send: missing text"),
             ("team_send", json!({"text": "hi"}), "team_send: missing team"),
             ("team_send", json!(["crew", "hi"]), "team_send: arguments must be an object"),
@@ -2287,6 +2303,59 @@ mod tests {
         assert_eq!(body["teams"], json!({}));
         assert!(body["follows"].is_array());
         assert!(response["result"].get("structuredContent").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn team_follow_and_unfollow_manage_local_named_follows_through_mcp() {
+        let root = temp_home("team-follow-mcp");
+        let _ = std::fs::remove_dir_all(&root);
+        let state = state_at(&root);
+        use nostr_sdk::ToBech32;
+        let owner_keys = nostr_sdk::prelude::Keys::generate();
+        let owner = owner_keys.public_key().to_hex();
+        let owner_npub = owner_keys.public_key().to_bech32().unwrap();
+        let ch = "11111111-1111-4111-8111-111111111111";
+        let link = format!("https://www.maxplayer.ai/follow/{ch}/{owner}");
+        let call = |name: &str, arguments: Value| {
+            let response = dispatch(
+                &state,
+                &McpRequest {
+                    id: Some(json!(1)),
+                    method: "tools/call".into(),
+                    params: json!({"name": name, "arguments": arguments}),
+                },
+            );
+            assert_eq!(response["result"]["isError"], false, "{name}: {response}");
+            serde_json::from_str::<Value>(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+        };
+        let followed = call("team_follow", json!({"link": link, "name": "jazz"}));
+        assert_eq!(followed["channel"], ch);
+        assert_eq!(followed["owner"], owner);
+        assert_eq!(followed["owner_npub"], owner_npub);
+        assert_eq!(followed["name"], "jazz");
+        assert_eq!(followed["link"], link);
+        let list = call("team_list", json!({}));
+        assert!(
+            list["follows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["channel"] == ch && f["name"] == "jazz"),
+            "{list}"
+        );
+        let unfollowed = call("team_unfollow", json!({"channel": "jazz"}));
+        assert_eq!(unfollowed["channel"], ch);
+        let list = call("team_list", json!({}));
+        assert!(
+            !list["follows"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["channel"] == ch),
+            "{list}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
