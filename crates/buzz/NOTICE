@@ -129,8 +129,8 @@ B. Maxplayer
   `MAXPLAYER_TEAM_INVITE_PUBKEY` (`config.rs`).
 - Per-team message limit (`maxplayer_team_limit.rs`, maxplayerai
   `docs/specs/maxplayer-team.md` §3): one author may store at most
-  `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` (default 50) kind:9 messages per channel
-  per hour, checked in `handlers/ingest.rs` just before the write. It uses the
+  `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN` (default 30) kind:9 messages per channel
+  per 10 minutes, checked in `handlers/ingest.rs` just before the write. It uses the
   admission limiter's fixed-window counter under its own key
   (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); module in
   `lib.rs`, setting in `config.rs` and `.env.example`; the HTTP bridge answers

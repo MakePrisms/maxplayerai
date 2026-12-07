@@ -73,8 +73,6 @@ pub fn validate_text(text: &str) -> Result<()> {
 pub const DEFAULT_RELAY: &str = "wss://relay.maxplayer.ai";
 /// `about` marker of a team channel: `maxplayer-team/1 <creator hex>` (spec §3).
 pub const MARKER: &str = "maxplayer-team/1";
-/// Sends per team per UTC hour; the relay refuses more per hour too (spec §3).
-pub const SEND_HOURLY_CAP: u32 = 50;
 /// First sync of a join or follow takes the newest messages only.
 pub const FIRST_SYNC: usize = 50;
 /// Team review requests per key per rolling window (spec §5 pacing).
@@ -225,12 +223,6 @@ pub struct State {
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
     #[serde(default)]
     pub read: BTreeSet<String>,
-    /// The UTC hour `sent` counts (unix seconds / 3600). Older homes stored the UTC day as
-    /// `sent_day`; that value never equals an hour, so their counts reset on the next send.
-    #[serde(default, alias = "sent_day")]
-    pub sent_hour: u64,
-    #[serde(default)]
-    pub sent: BTreeMap<String, u32>,
     /// Messages withheld for availability, by id.
     #[serde(default)]
     pub retry: BTreeMap<String, Retry>,
@@ -1580,45 +1572,11 @@ impl Home {
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
-        let hour = now() / 3600;
-        {
-            let _lock = self.lock()?;
-            let mut state = self.load()?;
-            if state.sent_hour != hour {
-                state.sent_hour = hour;
-                state.sent.clear();
-            }
-            let count = state.sent.entry(channel.clone()).or_default();
-            if *count >= SEND_HOURLY_CAP {
-                return Err(format!("hourly send cap reached ({SEND_HOURLY_CAP} per team per UTC hour)").into());
-            }
-            *count += 1;
-            self.save(&state)?;
-        }
-        let result = match self.connect().await {
-            Ok(client) => {
-                let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
-                client.shutdown().await;
-                result
-            }
-            Err(error) => Err(error),
-        };
+        let client = self.connect().await?;
+        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
+        client.shutdown().await;
+        let event = result?;
         let _lock = self.lock()?;
-        let event = match result {
-            Ok(event) => event,
-            Err(error) => {
-                // Not posted: give the slot back, so a relay refusal or an unreachable relay does
-                // not use up this hour's sends. A failed save keeps the stricter count.
-                let mut state = self.load()?;
-                if state.sent_hour == hour {
-                    if let Some(count) = state.sent.get_mut(&channel) {
-                        *count = count.saturating_sub(1);
-                    }
-                    let _ = self.save(&state);
-                }
-                return Err(error);
-            }
-        };
         self.append(&Stored { channel, event: event.clone(), verdict: None, error: None })?;
         Ok(event.id.to_hex())
     }

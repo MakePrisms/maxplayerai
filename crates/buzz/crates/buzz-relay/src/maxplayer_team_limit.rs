@@ -1,10 +1,11 @@
 //! MAXPLAYER: per-team message limit (maxplayerai `docs/specs/maxplayer-team.md` §3).
 //!
-//! One author may store at most `MAXPLAYER_TEAM_MESSAGES_PER_HOUR` kind:9
-//! messages (default [`DEFAULT_PER_HOUR`]) in one channel per hour. A Maxplayer
+//! One author may store at most `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN` kind:9
+//! messages (default [`DEFAULT_PER_WINDOW`]) in one channel per 10 minutes
+//! ([`WINDOW_SECS`]). A Maxplayer
 //! team is a channel, so this is the per-team send limit (a DM channel is
 //! counted the same way). It is the same fixed-window Redis counter as the
-//! admission quotas: the hour starts at the author's first counted message in
+//! admission quotas: the window starts at the author's first counted message in
 //! that channel.
 //!
 //! Ingest checks it after the channel write gate and every other validation,
@@ -26,11 +27,11 @@ use uuid::Uuid;
 use crate::handlers::ingest::IngestError;
 use crate::state::AppState;
 
-/// Default messages per author per channel per hour.
-pub(crate) const DEFAULT_PER_HOUR: u64 = 50;
+/// Default messages per author per channel per window.
+pub(crate) const DEFAULT_PER_WINDOW: u64 = 30;
 
-/// The counter window.
-pub(crate) const WINDOW_SECS: u64 = 3600;
+/// The counter window: 10 minutes.
+pub(crate) const WINDOW_SECS: u64 = 600;
 
 /// Refusal when the counter cannot be read; matches the admission quotas.
 const UNAVAILABLE: &str = "rate-limited: shared admission unavailable";
@@ -83,7 +84,7 @@ pub(crate) async fn check(
     if state.config.redis_url == TEST_STATE_PLACEHOLDER_REDIS_URL {
         return Ok(());
     }
-    let limit = state.config.maxplayer_team_messages_per_hour;
+    let limit = state.config.maxplayer_team_messages_per_10_min;
     let result = state
         .admission_rate_limiter
         .check_and_increment_key(&key(tenant, pubkey, channel), WINDOW_SECS, limit)
@@ -112,7 +113,7 @@ pub(crate) async fn check(
     metrics::counter!("maxplayer_team_message_limit_rejections_total", "reason" => "quota")
         .increment(1);
     Err(IngestError::Rejected(format!(
-        "rate-limited: team message limit reached ({limit} per hour); retry in {reset_in_secs}s"
+        "rate-limited: team message limit reached ({limit} per 10 minutes); retry in {reset_in_secs}s"
     )))
 }
 

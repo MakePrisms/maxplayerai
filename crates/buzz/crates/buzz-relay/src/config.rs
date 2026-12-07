@@ -348,9 +348,9 @@ pub struct Config {
     pub maxplayer_webhooks_allow_http_loopback: bool,
     /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
     pub maxplayer_team_invite_pubkey: String,
-    /// MAXPLAYER: kind:9 messages one author may store per channel per hour
-    /// (default 50). Set via `MAXPLAYER_TEAM_MESSAGES_PER_HOUR`; see `maxplayer_team_limit`.
-    pub maxplayer_team_messages_per_hour: u64,
+    /// MAXPLAYER: kind:9 messages one author may store per channel per 10 minutes
+    /// (default 30). Set via `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN`; see `maxplayer_team_limit`.
+    pub maxplayer_team_messages_per_10_min: u64,
     /// MAXPLAYER: the host's planned-maintenance flag file (maxplayerai `nix/maintenance.nix`).
     /// When set, graceful shutdown first sends every live connection a `NOTICE` naming the
     /// announced window, or a plain restart when none is current. Unset (the default) sends none.
@@ -1010,9 +1010,9 @@ impl Config {
             }
             _ => crate::maxplayer_webhooks::DEFAULT_INVITE_PUBKEY.to_string(),
         };
-        let maxplayer_team_messages_per_hour = positive_u64_from_env(
-            "MAXPLAYER_TEAM_MESSAGES_PER_HOUR",
-            crate::maxplayer_team_limit::DEFAULT_PER_HOUR,
+        let maxplayer_team_messages_per_10_min = positive_u64_from_env(
+            "MAXPLAYER_TEAM_MESSAGES_PER_10_MIN",
+            crate::maxplayer_team_limit::DEFAULT_PER_WINDOW,
         )?;
         let maxplayer_maintenance_flag = std::env::var("MAXPLAYER_MAINTENANCE_FLAG")
             .ok()
@@ -1740,7 +1740,7 @@ impl Config {
             maxplayer_webhooks,
             maxplayer_webhooks_allow_http_loopback,
             maxplayer_team_invite_pubkey,
-            maxplayer_team_messages_per_hour,
+            maxplayer_team_messages_per_10_min,
             maxplayer_maintenance_flag,
             open_read,
             klipy,
@@ -2151,7 +2151,7 @@ mod tests {
     #[test]
     fn maxplayer_team_message_limit_default_override_and_zero() {
         let _guard = ENV_MUTEX.lock().unwrap();
-        let name = "MAXPLAYER_TEAM_MESSAGES_PER_HOUR";
+        let name = "MAXPLAYER_TEAM_MESSAGES_PER_10_MIN";
         let saved = std::env::var_os(name);
         std::env::remove_var(name);
         let default = Config::from_env();
@@ -2163,8 +2163,8 @@ mod tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
-        assert_eq!(default.unwrap().maxplayer_team_messages_per_hour, 50);
-        assert_eq!(custom.unwrap().maxplayer_team_messages_per_hour, 200);
+        assert_eq!(default.unwrap().maxplayer_team_messages_per_10_min, 30);
+        assert_eq!(custom.unwrap().maxplayer_team_messages_per_10_min, 200);
         assert!(zero.is_err(), "0 would refuse every team message");
     }
 

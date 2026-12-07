@@ -30,7 +30,7 @@ async fn fixture() -> Fixture {
         .expect("local Postgres and Redis");
     let mut state = (*state).clone();
     let mut config = (*state.config).clone();
-    config.maxplayer_team_messages_per_hour = LIMIT;
+    config.maxplayer_team_messages_per_10_min = LIMIT;
     state.config = Arc::new(config);
     let state = Arc::new(state);
     let tenant = community(&state, "team-limit").await;
@@ -118,7 +118,7 @@ impl Fixture {
 fn retry_secs(reason: &str) -> u64 {
     reason
         .strip_prefix(&format!(
-            "rate-limited: team message limit reached ({LIMIT} per hour); retry in "
+            "rate-limited: team message limit reached ({LIMIT} per 10 minutes); retry in "
         ))
         .and_then(|rest| rest.strip_suffix('s'))
         .unwrap_or_else(|| panic!("unexpected refusal: {reason}"))
@@ -143,9 +143,14 @@ fn keys_separate_authors_channels_and_communities() {
     }
 }
 
+#[test]
+fn the_default_is_30_per_10_minutes() {
+    assert_eq!((super::DEFAULT_PER_WINDOW, WINDOW_SECS), (30, 600));
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres and Redis"]
-async fn each_author_gets_the_limit_per_team_per_hour() {
+async fn each_author_gets_the_limit_per_team_per_window() {
     let f = fixture().await;
     let (owner, member) = (Keys::generate(), Keys::generate());
     let team = f.team(&owner, &[&member]).await;
@@ -157,7 +162,10 @@ async fn each_author_gets_the_limit_per_team_per_hour() {
     }
     let reason = f.refused(&owner, message(&owner, team)).await;
     let retry = retry_secs(&reason);
-    assert!((1..=WINDOW_SECS).contains(&retry), "retry {retry}");
+    assert!(
+        (WINDOW_SECS - 60..=WINDOW_SECS).contains(&retry),
+        "retry {retry}"
+    );
 
     // Other teams and other members keep their own budgets.
     f.accepted(&owner, message(&owner, other)).await;
@@ -210,7 +218,8 @@ async fn a_refused_non_member_creates_no_counter() {
 #[test]
 fn http_refusals_are_429_and_503_and_others_stay_400() {
     use axum::http::StatusCode;
-    let quota = format!("rate-limited: team message limit reached ({LIMIT} per hour); retry in 9s");
+    let quota =
+        format!("rate-limited: team message limit reached ({LIMIT} per 10 minutes); retry in 9s");
     assert_eq!(
         super::http_status(&quota),
         Some(StatusCode::TOO_MANY_REQUESTS)
@@ -269,7 +278,13 @@ async fn the_limit_reopens_when_its_window_expires() {
         .query_async(&mut redis)
         .await
         .unwrap();
-    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    for _ in 0..50 {
+        if f.counter(&owner, team).await.is_none() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(f.counter(&owner, team).await, None, "window expired");
     f.accepted(&owner, message(&owner, team)).await;
     assert_eq!(f.counter(&owner, team).await, Some(1));
 }
