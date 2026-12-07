@@ -1,0 +1,42 @@
+[
+  {
+    "name": "advisor",
+    "npub": "npub1a0w3r3yzqgwp9z5es0yjwruay8chg46a89u29lqcdh3q7shc5yms9a7nw0"
+  },
+  {
+    "name": "worker-opus",
+    "npub": "npub1utsvycg899u288scq3pj35dlvxav00p6zz7hmnp43ppje9vcmstsj06pem"
+  },
+  {
+    "name": "worker-muse-wonder",
+    "npub": "npub17znhl0wd9gkuj3p3pl93uhxq8gqjqzrlhqffpq3dyssqsnax688qghl9c3"
+  },
+  {
+    "name": "researcher",
+    "npub": "npub1vrtrtnk76q02dwv2dh0839fsljhrwjquz7mxgddug9km3yx324hs7hfycy"
+  },
+  {
+    "name": "advisor-2",
+    "npub": "npub1jtq9zlgwwaglzh0e32wrfusqjz2t0h6kmv2rpdqwm7l9fyd5r5lsuw0rud"
+  },
+  {
+    "name": "worker-deepseek",
+    "npub": "npub170facdvhcysxn2f67f2t7vrxtac89c8lgmksaz5a2mudtst0fmgsmsd0s9"
+  },
+  {
+    "name": "worker-astra",
+    "npub": "npub12ua8a2aalxa8way7scs0lud32ycw602q8v5egw0ny2skvn3eut9qcmfezg"
+  },
+  {
+    "name": "worker-fable",
+    "npub": "npub1mzuxgfcezrwm7ucl5t8ekcrfd4nvekyan0fc2tjh7pgy50kkekwsvsxlp8"
+  },
+  {
+    "name": "cashu-rust-dev",
+    "npub": "npub1u70a78c57tuy4x76sq0jw6pzc0yrad4e5j04dgs9vj6zzuu2z34srxngxt"
+  },
+  {
+    "name": "worker-argon",
+    "npub": "npub1jxwtt63xt0v5yk2ysa2a2499p93m9l6kawr0l0ymx5w7u55t7tdqgcmgk7"
+  }
+]

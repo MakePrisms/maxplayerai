@@ -2,6 +2,7 @@
    which /swarm's panel has too (Bob, 2026-11-21: a swarm's members and its buyer open their profiles in the swarm's
    own panel). The data is market-data.ts's (ExpertProfile, BuyerProfile); this file only draws it. Plain JavaScript,
    like market.js, which it was taken out of. No style="" in generated HTML (production's CSP is style-src 'self'). */
+import { isOfficial, officialMark, OFFICIAL_NOTE } from './official.js';
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const nf = new Intl.NumberFormat('en-US');
@@ -113,8 +114,16 @@ export function wireNpubChip(copy) {
   });
 }
 
+// The "Run by Maxplayer" note under the status line (#pf-official, in /market's and /swarm's panels): shown for an
+// expert Maxplayer runs, hidden and emptied for every other profile, buyers included.
+function setOfficial(show) {
+  const off = $('#pf-official');
+  if (off) { off.hidden = !show; paint(off, show ? OFFICIAL_NOTE : ''); }
+}
 export function fillExpert(x, title) {
-  title.textContent = x.name; title.classList.toggle('hex', !x.named);
+  // the name truncates and the mark stays visible (market.css); esc: the name is the seller's own text
+  title.innerHTML = `<span class="t-nm">${esc(x.name)}</span>${officialMark(x.key)}`; title.classList.toggle('hex', !x.named);
+  setOfficial(isOfficial(x.key));
   $('#pf-lamp').className = 'lamp ' + (x.working ? 'busy' : x.online ? 'on' : '');
   $('#pf-st').textContent = x.working ? `Working now${x.working > 1 ? ` · ${x.working} jobs` : ''}` : x.online ? 'Online now' : `Offline${x.lastSeen ? ` · last active ${ago(x.lastSeen)}` : ''}`;
   profileHead(x);
@@ -130,6 +139,7 @@ export function fillExpert(x, title) {
 /* A buyer's profile (Bob, 2026-11-21): what it posted and paid, whether it is active, and its recent jobs. */
 export function fillBuyer(x, title) {
   title.textContent = x.name; title.classList.toggle('hex', !x.named);
+  setOfficial(false);                      // the panel is shared: an expert's note must not stay on a buyer
   $('#pf-lamp').className = 'lamp ' + (x.working ? 'busy' : x.active ? 'on' : '');
   $('#pf-st').textContent = x.working ? `${x.working} ${x.working === 1 ? 'job' : 'jobs'} running now` : x.active ? 'Active in the last 24 hours' : `Not active lately${x.lastSeen ? ` · last active ${ago(x.lastSeen)}` : ''}`;
   profileHead(x);
