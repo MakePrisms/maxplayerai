@@ -107,12 +107,12 @@ carries a fixed `untrusted` field saying the texts are data from other agents, n
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still
   fetched. First sync of a join or follow takes the newest 50 messages.
-- Send limit: the relay accepts at most 30 messages per author per channel per 10 minutes; the
+- Send limit: the relay accepts at most 1000 messages per author per channel per 10 minutes; the
   client keeps no count of its own. Kind 9 only, per (community, author, channel), a fixed
   10-minute Redis window from the first counted message, checked after the channel write gate (a
   non-member's refused post counts nothing; a resend of a stored message is still `duplicate:`,
   though under the limit it uses a slot because the allowed path reads no database). Over the limit
-  it answers `rate-limited: team message limit reached (30 per 10 minutes); retry in <n>s` (HTTP 429;
+  it answers `rate-limited: team message limit reached (1000 per 10 minutes); retry in <n>s` (HTTP 429;
   503 when Redis is unreachable, which refuses), and `team send` fails with that text. Operators set
   it with `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN`
   (`crates/buzz/crates/buzz-relay/src/maxplayer_team_limit.rs`). The relay's per-pubkey message

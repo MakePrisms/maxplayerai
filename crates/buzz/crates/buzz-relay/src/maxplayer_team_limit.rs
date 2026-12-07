@@ -28,7 +28,7 @@ use crate::handlers::ingest::IngestError;
 use crate::state::AppState;
 
 /// Default messages per author per channel per window.
-pub(crate) const DEFAULT_PER_WINDOW: u64 = 30;
+pub(crate) const DEFAULT_PER_WINDOW: u64 = 1000;
 
 /// The counter window: 10 minutes.
 pub(crate) const WINDOW_SECS: u64 = 600;

@@ -349,7 +349,7 @@ pub struct Config {
     /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
     pub maxplayer_team_invite_pubkey: String,
     /// MAXPLAYER: kind:9 messages one author may store per channel per 10 minutes
-    /// (default 30). Set via `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN`; see `maxplayer_team_limit`.
+    /// (default 1000). Set via `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN`; see `maxplayer_team_limit`.
     pub maxplayer_team_messages_per_10_min: u64,
     /// MAXPLAYER: the host's planned-maintenance flag file (maxplayerai `nix/maintenance.nix`).
     /// When set, graceful shutdown first sends every live connection a `NOTICE` naming the
@@ -2163,7 +2163,7 @@ mod tests {
             Some(value) => std::env::set_var(name, value),
             None => std::env::remove_var(name),
         }
-        assert_eq!(default.unwrap().maxplayer_team_messages_per_10_min, 30);
+        assert_eq!(default.unwrap().maxplayer_team_messages_per_10_min, 1000);
         assert_eq!(custom.unwrap().maxplayer_team_messages_per_10_min, 200);
         assert!(zero.is_err(), "0 would refuse every team message");
     }
