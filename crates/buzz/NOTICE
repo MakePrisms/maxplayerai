@@ -127,6 +127,11 @@ B. Maxplayer
   store `crates/buzz-db/src/store/maxplayer_webhooks.rs`. Settings:
   `MAXPLAYER_WEBHOOKS`, `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`,
   `MAXPLAYER_TEAM_INVITE_PUBKEY` (`config.rs`).
+- Shutdown notice (`maxplayer_shutdown_notice.rs`): when
+  `MAXPLAYER_MAINTENANCE_FLAG` (`config.rs`) names the host's maintenance flag,
+  graceful shutdown (`main.rs`) first queues a `NOTICE` on every live
+  connection (`ConnectionManager::broadcast_notice`, `state.rs`), naming a
+  current planned window, before the unchanged 1012 drain.
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.

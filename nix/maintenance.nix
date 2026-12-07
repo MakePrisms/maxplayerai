@@ -17,8 +17,9 @@
 # boot before nginx starts), so a forgotten flag cannot mask a later real crash. A whole-box reboot takes nginx down too: for that
 # part of the window clients see a refused connection, not this 503.
 #
-# Already-open websocket connections are not covered: they drop when the relay restarts and see the
-# 503 on reconnect.
+# Already-open Nostr websockets get a "restarting:" NOTICE on a graceful stop when
+# services.maxplayer.relay.maintenanceFlag points at this flag (relay-host.nix sets it), then the
+# 1012 close; they see this 503 if they reconnect during the window.
 {
   config,
   lib,

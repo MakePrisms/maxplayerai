@@ -10,6 +10,8 @@ mod community_active;
 mod fenced_cache;
 mod host_cache;
 mod invite_preview;
+/// MAXPLAYER: the NOTICE sent to live connections when graceful shutdown starts.
+pub mod maxplayer_shutdown_notice;
 /// MAXPLAYER: outgoing agent webhooks.
 pub mod maxplayer_webhooks;
 mod rejection;

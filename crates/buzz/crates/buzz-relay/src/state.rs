@@ -840,6 +840,10 @@ pub struct ConnectionManager {
     /// after the drain snapshot self-signal, so no upgrade-vs-shutdown
     /// interleaving can produce a connection that misses the restart close.
     draining: AtomicBool,
+    /// MAXPLAYER: the shutdown NOTICE frame, set once by [`Self::broadcast_notice`]. Registrations
+    /// that land after the broadcast snapshot queue it themselves (the same insert-then-check
+    /// pairing as [`Self::draining`]), so an upgrade in flight at shutdown still gets the warning.
+    shutdown_notice: std::sync::OnceLock<WsUtf8Bytes>,
 }
 
 impl ConnectionManager {
@@ -849,6 +853,7 @@ impl ConnectionManager {
             connections: DashMap::new(),
             admitted_by_pubkey: DashMap::new(),
             draining: AtomicBool::new(false),
+            shutdown_notice: std::sync::OnceLock::new(),
         }
     }
 
@@ -901,6 +906,12 @@ impl ConnectionManager {
         // always uses the immediate control-frame + cancel path regardless of
         // whether jittered drain is enabled — jitter smears the sockets that
         // were already established, not late arrivals.
+        // MAXPLAYER: the same pairing for the shutdown NOTICE, queued ahead of any 1012 below. The
+        // fence pairs with the one in `broadcast_notice`: insert-then-check against set-then-iterate.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if let Some(frame) = self.shutdown_notice.get() {
+            let _ = drain_ctrl_tx.try_send(WsMessage::Text(frame.clone()));
+        }
         if self.draining.load(Ordering::SeqCst) {
             let _ = drain_ctrl_tx.try_send(Self::restart_close_frame());
             drain_cancel.cancel();
@@ -1258,6 +1269,31 @@ impl ConnectionManager {
         let count = pending.len();
         join_all(pending).await;
         count
+    }
+
+    /// MAXPLAYER: queue one NIP-01 `NOTICE` with `text` on every live connection's CONTROL channel
+    /// (see [`crate::maxplayer_shutdown_notice`]). Sent when graceful shutdown starts. The control
+    /// channel is written ahead of data and flushed in order on close, so the notice is not stuck
+    /// behind an event backlog and always precedes the 1012 that [`Self::drain_all`] queues on the
+    /// same channel after the grace. Connections registered after this call get it in
+    /// [`Self::register`]; one that registers during the iteration may get it twice. Best-effort:
+    /// a full control channel is skipped, not waited on, and nothing is cancelled. Only the first
+    /// call's text is kept for late registrations; live connections always get this call's text.
+    ///
+    /// Returns the number of connections the notice was queued on.
+    pub fn broadcast_notice(&self, text: &str) -> usize {
+        let frame = WsUtf8Bytes::from(crate::protocol::RelayMessage::notice(text));
+        let _ = self.shutdown_notice.set(frame.clone());
+        std::sync::atomic::fence(Ordering::SeqCst);
+        self.connections
+            .iter()
+            .filter(|entry| {
+                entry
+                    .ctrl_tx
+                    .try_send(WsMessage::Text(frame.clone()))
+                    .is_ok()
+            })
+            .count()
     }
 
     /// The WS close frame announcing a graceful restart: 1012 Service Restart.
@@ -6208,6 +6244,101 @@ pub(crate) mod tests {
                 other => panic!("expected a restart close frame, got {other:?}"),
             }
         }
+    }
+
+    #[tokio::test]
+    async fn broadcast_notice_rides_the_control_channel_ahead_of_the_restart_close() {
+        let mgr = ConnectionManager::new();
+        let register = |community, ctrl_capacity| {
+            let conn_id = Uuid::new_v4();
+            let (tx, rx) = mpsc::channel(8);
+            let (ctrl_tx, ctrl_rx) = mpsc::channel(ctrl_capacity);
+            let probe_ctrl = ctrl_tx.clone();
+            let cancel = CancellationToken::new();
+            mgr.register(
+                conn_id,
+                tx,
+                ctrl_tx,
+                tokio::sync::mpsc::channel(1).0,
+                None,
+                cancel.clone(),
+                community,
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(Mutex::new(HashMap::new())),
+                3,
+                crate::state::CommunityConnectionControl::new(cancel.clone()),
+            );
+            (rx, ctrl_rx, cancel, probe_ctrl)
+        };
+        let community = |n| buzz_core::tenant::CommunityId::from_uuid(Uuid::from_u128(n));
+        let notice_of = |frame: WsMessage| match frame {
+            WsMessage::Text(text) => {
+                serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap()
+            }
+            other => panic!("expected a NOTICE text frame, got {other:?}"),
+        };
+        let (mut rx_a, mut ctrl_a, cancel_a, _) = register(community(0xa), 8);
+        let (mut rx_b, mut ctrl_b, cancel_b, _) = register(community(0xb), 8);
+        // A connection whose control channel is already full is skipped, not waited on.
+        let (_rx_full, mut ctrl_full, cancel_full, full_ctrl) = register(community(0xa), 1);
+        full_ctrl
+            .try_send(WsMessage::Ping(Default::default()))
+            .unwrap();
+
+        let text = "restarting: the relay is restarting; reconnect in a few seconds";
+        assert_eq!(
+            mgr.broadcast_notice(text),
+            2,
+            "the full connection is skipped"
+        );
+        for ctrl in [&mut ctrl_a, &mut ctrl_b] {
+            let frame = ctrl
+                .try_recv()
+                .expect("notice queued on the control channel");
+            assert_eq!(notice_of(frame), serde_json::json!(["NOTICE", text]));
+        }
+        for rx in [&mut rx_a, &mut rx_b] {
+            assert!(
+                rx.try_recv().is_err(),
+                "the data channel (event backlog) is not used"
+            );
+        }
+        assert!(matches!(ctrl_full.try_recv(), Ok(WsMessage::Ping(_))));
+        assert!(
+            ctrl_full.try_recv().is_err(),
+            "nothing was forced into the full channel"
+        );
+        for cancel in [&cancel_a, &cancel_b, &cancel_full] {
+            assert!(!cancel.is_cancelled(), "a notice closes nothing");
+        }
+        assert!(
+            !mgr.draining.load(Ordering::SeqCst),
+            "a notice does not start the drain"
+        );
+
+        // An upgrade that registers after the broadcast (in flight at shutdown) still gets it.
+        let (_rx_late, mut ctrl_late, _cancel_late, _) = register(community(0xc), 8);
+        let frame = ctrl_late
+            .try_recv()
+            .expect("late registration gets the notice");
+        assert_eq!(notice_of(frame), serde_json::json!(["NOTICE", text]));
+
+        // After the grace the 1012 lands on the same channel, so it comes after the notice.
+        let (_rx_d, mut ctrl_d, _cancel_d, _) = register(community(0xd), 8);
+        mgr.drain_all();
+        assert!(
+            matches!(ctrl_d.try_recv(), Ok(WsMessage::Text(_))),
+            "notice first"
+        );
+        assert!(
+            matches!(ctrl_d.try_recv(), Ok(WsMessage::Close(Some(close))) if close.code == axum::extract::ws::close_code::RESTART),
+            "then the 1012 restart close"
+        );
+        // A registration after the drain gets the notice and then the close, in that order.
+        let (_rx_e, mut ctrl_e, cancel_e, _) = register(community(0xe), 8);
+        assert!(matches!(ctrl_e.try_recv(), Ok(WsMessage::Text(_))));
+        assert!(matches!(ctrl_e.try_recv(), Ok(WsMessage::Close(_))));
+        assert!(cancel_e.is_cancelled());
     }
 
     #[tokio::test]

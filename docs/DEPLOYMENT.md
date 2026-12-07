@@ -221,8 +221,16 @@ timeout a plain `504`. Errors the relay itself returns (its own `502`/`503`/`504
 rewritten.
 
 Limits: a reboot takes nginx down too, so for that part of the window clients get a refused
-connection. Already-open websocket connections drop when the relay restarts and only see the `503`
-when they reconnect.
+connection.
+
+Connections that are already open get a warning first: when the relay stops gracefully
+(`systemctl stop`/restart, a switch that restarts it), it sends every connected Nostr websocket
+client a NIP-01 `NOTICE` (huddle audio sockets speak their own protocol and get none) at the start of its 5-second grace, then closes with `1012` as before. While a window is
+announced the notice reads `restarting: planned maintenance until <until> (reason: "<reason>");
+reconnect after it ends`; otherwise `restarting: the relay is restarting; reconnect in a few seconds`.
+The relay reads the same flag file (`services.maxplayer.relay.maintenanceFlag`, set in
+`relay-host.nix`), so turn the flag on *before* stopping the relay. A crash or a `kill -9` sends no
+notice. A seller daemon prints the notice as `seller node relay NOTICE: …`.
 
 What clients show: the websocket library drops the `503` body, so `maxplayer` asks
 `/maintenance.json` itself when the relay is unreachable. `maxplayer doctor` (and the seller's boot

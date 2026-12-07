@@ -153,22 +153,38 @@ pub fn parse_maintenance(document: &str, now_unix: i64) -> MaintenanceStatus {
 /// The reason as shown: control characters become spaces, runs of whitespace collapse, and the
 /// text is cut to [`REASON_MAX_CHARS`] characters (with "…" when cut).
 pub fn clean_reason(raw: &str) -> String {
-    let flattened: String = raw
-        .chars()
-        .filter(|&c| !invisible_format(c))
-        .map(|c| {
-            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect();
-    let collapsed = flattened.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.chars().count() <= REASON_MAX_CHARS {
-        return collapsed;
+    clean_text(raw, REASON_MAX_CHARS)
+}
+
+/// [`clean_reason`]'s rules with a caller-chosen cap (at least 1): untrusted relay text made safe
+/// to print on one line.
+///
+/// Works in one pass and stops reading once the cap is passed, so an oversized input costs no more
+/// than the cap.
+pub fn clean_text(raw: &str, max_chars: usize) -> String {
+    let max_chars = max_chars.max(1);
+    let mut out = String::new();
+    let mut written = 0usize;
+    let mut space_pending = false;
+    for c in raw.chars().filter(|&c| !invisible_format(c)) {
+        if c.is_whitespace() || c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            space_pending = written > 0;
+            continue;
+        }
+        if std::mem::take(&mut space_pending) {
+            out.push(' ');
+            written += 1;
+        }
+        out.push(c);
+        written += 1;
+        if written > max_chars {
+            break;
+        }
     }
-    let mut cut: String = collapsed.chars().take(REASON_MAX_CHARS - 1).collect();
+    if written <= max_chars {
+        return out;
+    }
+    let mut cut: String = out.chars().take(max_chars - 1).collect();
     cut.push('…');
     cut
 }
@@ -414,6 +430,25 @@ mod tests {
         .to_string();
         let planned = parse_maintenance(&flag, NOW).planned().cloned().unwrap();
         assert!(!planned.summary().contains("\\u{"), "{}", planned.summary());
+    }
+
+    #[test]
+    fn clean_text_edges() {
+        assert_eq!(clean_text("", 10), "");
+        assert_eq!(clean_text("  \t\n ", 10), "");
+        assert_eq!(clean_text("abc", 0), "…", "a zero cap acts as 1");
+        assert_eq!(clean_text("a", 1), "a");
+        assert_eq!(clean_text("ab", 1), "…");
+        assert_eq!(clean_text("  a \u{200b} b  ", 10), "a b", "trimmed, collapsed, Cf dropped");
+        assert_eq!(clean_text("abcde", 5), "abcde", "exactly the cap is not cut");
+        assert_eq!(clean_text("abcdef", 5), "abcd…");
+        assert_eq!(clean_text("ab cd", 3), "ab…", "the cut may land on a space");
+        assert_eq!(clean_text("日本語テキスト", 4), "日本語…", "counted in characters");
+        // A huge input is cut, and matches the reference result on a short prefix.
+        let huge = format!("lead {}", "x ".repeat(1_000_000));
+        let cut = clean_text(&huge, 20);
+        assert_eq!(cut.chars().count(), 20);
+        assert_eq!(cut, clean_text(&huge[..64], 20));
     }
 
     #[test]
