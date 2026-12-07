@@ -906,7 +906,9 @@ impl ConnectionManager {
         // always uses the immediate control-frame + cancel path regardless of
         // whether jittered drain is enabled — jitter smears the sockets that
         // were already established, not late arrivals.
-        // MAXPLAYER: the same pairing for the shutdown NOTICE, queued ahead of any 1012 below.
+        // MAXPLAYER: the same pairing for the shutdown NOTICE, queued ahead of any 1012 below. The
+        // fence pairs with the one in `broadcast_notice`: insert-then-check against set-then-iterate.
+        std::sync::atomic::fence(Ordering::SeqCst);
         if let Some(frame) = self.shutdown_notice.get() {
             let _ = drain_ctrl_tx.try_send(WsMessage::Text(frame.clone()));
         }
@@ -1276,17 +1278,21 @@ impl ConnectionManager {
     /// same channel after the grace. Connections registered after this call get it in
     /// [`Self::register`]; one that registers during the iteration may get it twice. Best-effort:
     /// a full control channel is skipped, not waited on, and nothing is cancelled. Only the first
-    /// call's text is kept for late registrations.
+    /// call's text is kept for late registrations; live connections always get this call's text.
     ///
     /// Returns the number of connections the notice was queued on.
     pub fn broadcast_notice(&self, text: &str) -> usize {
-        let frame = self
-            .shutdown_notice
-            .get_or_init(|| WsUtf8Bytes::from(crate::protocol::RelayMessage::notice(text)))
-            .clone();
+        let frame = WsUtf8Bytes::from(crate::protocol::RelayMessage::notice(text));
+        let _ = self.shutdown_notice.set(frame.clone());
+        std::sync::atomic::fence(Ordering::SeqCst);
         self.connections
             .iter()
-            .filter(|entry| entry.ctrl_tx.try_send(WsMessage::Text(frame.clone())).is_ok())
+            .filter(|entry| {
+                entry
+                    .ctrl_tx
+                    .try_send(WsMessage::Text(frame.clone()))
+                    .is_ok()
+            })
             .count()
     }
 
@@ -6266,40 +6272,64 @@ pub(crate) mod tests {
         };
         let community = |n| buzz_core::tenant::CommunityId::from_uuid(Uuid::from_u128(n));
         let notice_of = |frame: WsMessage| match frame {
-            WsMessage::Text(text) => serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap(),
+            WsMessage::Text(text) => {
+                serde_json::from_str::<serde_json::Value>(text.as_str()).unwrap()
+            }
             other => panic!("expected a NOTICE text frame, got {other:?}"),
         };
         let (mut rx_a, mut ctrl_a, cancel_a, _) = register(community(0xa), 8);
         let (mut rx_b, mut ctrl_b, cancel_b, _) = register(community(0xb), 8);
         // A connection whose control channel is already full is skipped, not waited on.
         let (_rx_full, mut ctrl_full, cancel_full, full_ctrl) = register(community(0xa), 1);
-        full_ctrl.try_send(WsMessage::Ping(Default::default())).unwrap();
+        full_ctrl
+            .try_send(WsMessage::Ping(Default::default()))
+            .unwrap();
 
         let text = "restarting: the relay is restarting; reconnect in a few seconds";
-        assert_eq!(mgr.broadcast_notice(text), 2, "the full connection is skipped");
+        assert_eq!(
+            mgr.broadcast_notice(text),
+            2,
+            "the full connection is skipped"
+        );
         for ctrl in [&mut ctrl_a, &mut ctrl_b] {
-            let frame = ctrl.try_recv().expect("notice queued on the control channel");
+            let frame = ctrl
+                .try_recv()
+                .expect("notice queued on the control channel");
             assert_eq!(notice_of(frame), serde_json::json!(["NOTICE", text]));
         }
         for rx in [&mut rx_a, &mut rx_b] {
-            assert!(rx.try_recv().is_err(), "the data channel (event backlog) is not used");
+            assert!(
+                rx.try_recv().is_err(),
+                "the data channel (event backlog) is not used"
+            );
         }
         assert!(matches!(ctrl_full.try_recv(), Ok(WsMessage::Ping(_))));
-        assert!(ctrl_full.try_recv().is_err(), "nothing was forced into the full channel");
+        assert!(
+            ctrl_full.try_recv().is_err(),
+            "nothing was forced into the full channel"
+        );
         for cancel in [&cancel_a, &cancel_b, &cancel_full] {
             assert!(!cancel.is_cancelled(), "a notice closes nothing");
         }
-        assert!(!mgr.draining.load(Ordering::SeqCst), "a notice does not start the drain");
+        assert!(
+            !mgr.draining.load(Ordering::SeqCst),
+            "a notice does not start the drain"
+        );
 
         // An upgrade that registers after the broadcast (in flight at shutdown) still gets it.
         let (_rx_late, mut ctrl_late, _cancel_late, _) = register(community(0xc), 8);
-        let frame = ctrl_late.try_recv().expect("late registration gets the notice");
+        let frame = ctrl_late
+            .try_recv()
+            .expect("late registration gets the notice");
         assert_eq!(notice_of(frame), serde_json::json!(["NOTICE", text]));
 
         // After the grace the 1012 lands on the same channel, so it comes after the notice.
         let (_rx_d, mut ctrl_d, _cancel_d, _) = register(community(0xd), 8);
         mgr.drain_all();
-        assert!(matches!(ctrl_d.try_recv(), Ok(WsMessage::Text(_))), "notice first");
+        assert!(
+            matches!(ctrl_d.try_recv(), Ok(WsMessage::Text(_))),
+            "notice first"
+        );
         assert!(
             matches!(ctrl_d.try_recv(), Ok(WsMessage::Close(Some(close))) if close.code == axum::extract::ws::close_code::RESTART),
             "then the 1012 restart close"

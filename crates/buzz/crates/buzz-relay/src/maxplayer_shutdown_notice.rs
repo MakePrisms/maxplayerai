@@ -296,6 +296,11 @@ mod tests {
         assert!(notice.contains("until 2026-12-04T18:20:00Z"), "{notice}");
         let frames: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
         assert_eq!(frames.len(), 2);
+        // Each call queues its own text: the plain restart first, then the planned window.
+        let first = format!("{:?}", frames[0]);
+        let second = format!("{:?}", frames[1]);
+        assert!(!first.contains("until"), "{first}");
+        assert!(second.contains("until 2026-12-04T18:20:00Z"), "{second}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
