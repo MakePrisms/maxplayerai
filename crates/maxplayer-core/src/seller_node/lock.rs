@@ -480,6 +480,21 @@ mod tests {
 
     static NEXT: AtomicU64 = AtomicU64::new(0);
 
+    /// Waits for a lock this test released to read as released. A sibling test's `Command::spawn`
+    /// forks this process, and until that child execs (closing its close-on-exec copies) its copy
+    /// of our descriptor keeps the flock, so a single read right after `drop` can still see it
+    /// held. A lock that is never released fails after 5 s.
+    fn once_released<T>(what: &str, mut attempt: impl FnMut() -> Option<T>) -> T {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if let Some(value) = attempt() {
+                return value;
+            }
+            assert!(std::time::Instant::now() < deadline, "{what}: still held 5 s after release");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
     fn temp_lock(label: &str) -> PathBuf {
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!(
@@ -502,7 +517,7 @@ mod tests {
 
         // Releasing the first lets a fresh acquire succeed — the lock is not stale.
         drop(first);
-        let third = HomeLock::acquire(&path).expect("acquire after release");
+        let third = once_released("acquire after release", || HomeLock::acquire(&path).ok());
         drop(third);
         let _ = std::fs::remove_file(&path);
     }
@@ -546,7 +561,7 @@ mod tests {
         );
 
         drop(held);
-        HomeLock::acquire(&path).expect("free again once the holder releases it");
+        once_released("free again once the holder releases it", || HomeLock::acquire(&path).ok());
         let _ = std::fs::remove_file(&path);
     }
 
@@ -764,7 +779,9 @@ mod tests {
         assert_eq!(holder(&path).unwrap(), LockHolder::Pid(std::process::id()));
         drop(held);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "", "the pid is cleared on release");
-        assert_eq!(holder(&path).unwrap(), LockHolder::Free, "released: free");
+        once_released("released: free", || {
+            (holder(&path).unwrap() == LockHolder::Free).then_some(())
+        });
         // A pid file left behind is not a holder.
         assert!(matches!(request_drain(&path), Err(DrainRefusal::NotRunning)));
         let _ = std::fs::remove_file(&path);
@@ -814,20 +831,28 @@ mod tests {
     /// refuse its own home. RED ON REVERT: drop the retry in `acquire` and it reports `Held`.
     #[test]
     fn a_probe_holding_the_shared_lock_briefly_does_not_refuse_a_starter() {
-        let path = temp_lock("probe-race");
-        let _ = std::fs::remove_file(&path);
-        std::fs::write(&path, "").unwrap();
-        let probe = OpenOptions::new().read(true).open(&path).unwrap();
-        // Safety: plain libc call on a valid descriptor.
-        assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
-        let release = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(3));
-            drop(probe);
+        // A sibling test forking while the probe is open copies its descriptor and keeps the shared
+        // lock until that child execs, which can outlast the starter's retry window. Up to three
+        // fresh attempts absorb that; a starter without the retry fails every one of them.
+        let acquired = (0..3).any(|_| {
+            let path = temp_lock("probe-race");
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, "").unwrap();
+            let probe = OpenOptions::new().read(true).open(&path).unwrap();
+            // Safety: plain libc call on a valid descriptor.
+            assert_eq!(unsafe { libc::flock(probe.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) }, 0);
+            let release = std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(3));
+                drop(probe);
+            });
+            let held = HomeLock::acquire(&path);
+            release.join().unwrap();
+            let held_ok = held.is_ok();
+            drop(held);
+            let _ = std::fs::remove_file(&path);
+            held_ok
         });
-        let held = HomeLock::acquire(&path).expect("a momentary probe is not an owner");
-        release.join().unwrap();
-        drop(held);
-        let _ = std::fs::remove_file(&path);
+        assert!(acquired, "a momentary probe is not an owner");
     }
 
     const DRAIN_CHILD_ENV: &str = "MAXPLAYER_TEST_DRAIN_CHILD_LOCK";
