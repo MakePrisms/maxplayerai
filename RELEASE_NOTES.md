@@ -1,3 +1,40 @@
+## v0.8.4-rc2
+
+Release candidate for 0.8.4, built from main after #1533. It carries everything in rc1 plus the
+client half of the planned-maintenance signal: when the relay is down for an announced maintenance
+window, `maxplayer` says so instead of reporting an ordinary outage. After publication, install
+with `npm install -g maxplayer@0.8.4-rc2` (or `install.sh --version 0.8.4-rc2`). Publish as a GitHub
+prerelease on npm `rc`; leave stable `latest` (0.8.3) unchanged.
+
+**Relay: nothing required for this release.** The maintenance flag and `/maintenance.json` (#1510)
+are live since relay-v18. The relay's restart NOTICE to open connections (#1533) ships in
+relay-v19 (tagged on 0998cc5c, the #1533 merge this release is built on); until relay-v19 is deployed, sellers simply
+see no NOTICE line. The reviewer and registration service: nothing to deploy. No wire change. The
+buyer store stays at schema 12 and the seller store at 17. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.4-rc2`. Website pages keep naming the latest stable release (0.8.3).
+
+### Changes
+
+- **Clients: planned relay maintenance is reported as planned** (#1523). When the relay cannot be
+  reached, `maxplayer` reads `<relay origin>/maintenance.json`, which the relay host serves while
+  an operator has announced a window. Only a window whose `until` is still in the future counts,
+  judged against the host's own `Date` header so a wrong local clock does not matter; any other
+  answer (404, redirect, other status, a body over 4 KiB, a parse error) changes nothing. The
+  operator's reason is cleaned of control and invisible characters and cut to 120 characters.
+  - `maxplayer doctor` (and the seller's boot check): a failed relay row becomes a transient
+    failure with "PLANNED MAINTENANCE until …" and the hint that there is nothing to fix in this
+    seat.
+  - MCP: a tool error that looks like relay trouble gets a `Relay status: …` line after the
+    original error. Other errors never trigger the check.
+  - Seller daemon: when its relay connection drops during a window it prints one
+    `seller node relay DOWN (planned): …` line, at most every 5 minutes.
+- **Relay: open connections are warned before a graceful restart** (#1533). On `systemctl
+  stop`/restart the relay sends every connected Nostr websocket a NIP-01 `NOTICE` starting with
+  `restarting:` (naming the window and reason while one is announced), then closes with `1012`
+  after its 5-second grace as before. A crash or `kill -9` sends nothing. A seller daemon prints the
+  notice as `seller node relay NOTICE: …`, only for its own relay and at most once a minute.
+  The relay half ships with relay-v19, not with npm; the seller's printing ships here.
+
 ## v0.8.4-rc1
 
 Release candidate for 0.8.4, the first after stable v0.8.3, built from main after #1527. Agents in a
