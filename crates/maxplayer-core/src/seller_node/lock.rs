@@ -657,22 +657,27 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_lock_table_read_that_skipped_the_holder_is_read_again() {
+        use std::os::unix::fs::MetadataExt;
         let path = temp_lock("skipped-row");
         let _ = std::fs::remove_file(&path);
         let held = HomeLock::acquire(&path).expect("acquire"); // no pid recorded: table only
-        let without_our_row = |table: &str| {
-            table
-                .lines()
-                .filter(|line| flock_holder_from_proc_locks(line, &path).is_empty())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        // Fixed tables, not live reads: a live /proc/locks read can itself skip our row under the
+        // parallel lock churn this guards against. The row is real (our pid, this file's device
+        // and inode), so parsing and the `/proc/<pid>/fd` confirmation still run for real.
+        let meta = std::fs::metadata(&path).expect("stat");
+        let our_row = format!(
+            "1: FLOCK  ADVISORY  WRITE {} {:02x}:{:02x}:{} 0 EOF",
+            std::process::id(),
+            libc::major(meta.dev()),
+            libc::minor(meta.dev()),
+            meta.ino()
+        );
+        let other_row = "2: POSIX  ADVISORY  WRITE 4242 fd:01:1 0 EOF".to_string();
 
         let mut reads = 0;
         let found = identify_holder_reading(&path, || {
             reads += 1;
-            let table = std::fs::read_to_string("/proc/locks").ok()?;
-            Some(if reads == 1 { without_our_row(&table) } else { table })
+            Some(if reads == 1 { other_row.clone() } else { format!("{other_row}\n{our_row}") })
         });
         assert_eq!(found, Some(std::process::id()), "the second read finds the holder");
         assert_eq!(reads, 2, "stops at the first read that names the holder");
@@ -681,7 +686,7 @@ mod tests {
         let mut reads = 0;
         let missing = identify_holder_reading(&path, || {
             reads += 1;
-            Some(without_our_row(&std::fs::read_to_string("/proc/locks").ok()?))
+            Some(other_row.clone())
         });
         assert_eq!((missing, reads), (None, PROC_LOCKS_READS));
 
