@@ -28,6 +28,14 @@ const MENTION_NPUB_MIN: usize = 12;
 /// Shortest member name that is looked for in message text.
 const MENTION_NAME_MIN: usize = 3;
 const BECH32: &str = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+/// Bech32 characters after `npub1` in a full npub.
+const NPUB_DATA_LEN: usize = 58;
+/// Longest wait for one roster read made by `inbox` (NIP-11, member list, profiles): a slow relay
+/// costs `inbox` at most a few seconds, never its whole deadline.
+const ROSTER_READ_WAIT: Duration = Duration::from_secs(3);
+/// `inbox` starts a roster read only with at least this much of its deadline left, so the read
+/// ends before the deadline and never makes the catch-up look `incomplete`.
+const ROSTER_MIN_LEFT: Duration = Duration::from_secs(4);
 
 /// One member as the last member list this home read lists it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -47,14 +55,17 @@ pub struct KnownRoster {
     pub members: BTreeMap<String, KnownMember>,
 }
 impl KnownRoster {
-    pub fn from_roster(roster: &Roster, at: u64) -> Self {
+    /// From a [`Roster`] read at `at`. When the roster is incomplete (names not all read), a name it
+    /// lacks keeps the one in `prev`.
+    pub fn from_roster(roster: &Roster, at: u64, prev: Option<&KnownRoster>) -> Self {
+        let kept = |key: &str| if roster.incomplete { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) } else { None };
         Self {
             read_at: at,
             members: roster
                 .members
                 .iter()
                 .filter(|m| !m.invite_key)
-                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone(), role: m.role.clone() }))
+                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone().or_else(|| kept(&m.pubkey)), role: m.role.clone() }))
                 .collect(),
         }
     }
@@ -130,7 +141,9 @@ pub fn trust_of(state: &State, me: &str, channel: &str, author: &str) -> Trust {
 
 /// The keys a message is addressed to: its `p` tags that name a valid key, in order, once each.
 /// Empty means the whole team.
+/// (A team message event is at most 32 KiB, so this is bounded; rows show at most [`MAX_TO`].)
 pub fn addressed_to(event: &Event) -> Vec<String> {
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     let mut out: Vec<String> = Vec::new();
     for tag in event.tags.iter() {
         let s = tag.as_slice();
@@ -138,7 +151,7 @@ pub fn addressed_to(event: &Event) -> Vec<String> {
             continue;
         }
         if let Some(key) = s.get(1).filter(|k| is_hex(k, 32) && PublicKey::from_hex(k).is_ok()) {
-            if !out.contains(key) {
+            if seen.insert(key.as_str()) {
                 out.push(key.clone());
             }
         }
@@ -182,21 +195,21 @@ fn npub_tokens(text: &str) -> Vec<String> {
     while let Some(i) = rest.find("npub1") {
         let tail = &rest[i + 5..];
         let n = tail.chars().take_while(|c| BECH32.contains(*c)).count();
-        out.push(format!("npub1{}", &tail[..n]));
+        // A full npub is followed by any letter: only its 58 data characters count.
+        out.push(format!("npub1{}", &tail[..n.min(NPUB_DATA_LEN)]));
         rest = &tail[n..];
     }
     out
 }
-/// `name` occurs in `lower` (both ASCII-lowercased) as a whole word: no ASCII letter or digit
-/// right before or after it.
+/// `name` occurs in `lower` (both ASCII-lowercased) as a whole word: no letter or digit (in any
+/// script) right before or after it.
 fn has_word(lower: &str, name: &str) -> bool {
-    let bytes = lower.as_bytes();
     let mut from = 0;
     while let Some(i) = lower[from..].find(name) {
         let start = from + i;
         let end = start + name.len();
-        let before = start.checked_sub(1).is_some_and(|j| bytes[j].is_ascii_alphanumeric());
-        let after = bytes.get(end).is_some_and(|b| b.is_ascii_alphanumeric());
+        let before = lower[..start].chars().next_back().is_some_and(char::is_alphanumeric);
+        let after = lower[end..].chars().next().is_some_and(char::is_alphanumeric);
         if !before && !after {
             return true;
         }
@@ -211,15 +224,19 @@ fn has_word(lower: &str, name: &str) -> bool {
 /// The members (`candidates`: key -> name) a message's text names, by key or by name, ordered by
 /// key. `sender` is the message's author and `me` this home's key.
 pub fn text_mentions(text: &str, candidates: &BTreeMap<String, Option<String>>, sender: &str, me: &str) -> Vec<Mention> {
-    let runs: Vec<String> = hex_runs(text).into_iter().filter(|r| (MENTION_HEX_MIN..=64).contains(&r.len())).collect();
-    let npubs: Vec<String> = npub_tokens(text).into_iter().filter(|t| t.len() >= MENTION_NPUB_MIN).collect();
+    // Messages shown with text are at most 8000 characters; each distinct token is tried once.
+    let runs: BTreeSet<String> = hex_runs(text).into_iter().filter(|r| (MENTION_HEX_MIN..=64).contains(&r.len())).collect();
+    let npubs: BTreeSet<String> = npub_tokens(text).into_iter().filter(|t| t.len() >= MENTION_NPUB_MIN).collect();
     let lower = text.to_ascii_lowercase();
     let mut out = vec![];
     for (key, name) in candidates {
         let mut matched = vec![];
-        let npub = PublicKey::from_hex(key).ok().and_then(|k| k.to_bech32().ok()).unwrap_or_default();
         let by_key = runs.iter().any(|r| key.starts_with(r.as_str()))
-            || (!npub.is_empty() && npubs.iter().any(|t| npub.starts_with(t.as_str())));
+            || (!npubs.is_empty()
+                && PublicKey::from_hex(key)
+                    .ok()
+                    .and_then(|k| k.to_bech32().ok())
+                    .is_some_and(|npub| npubs.iter().any(|t| npub.starts_with(t.as_str()))));
         if by_key {
             matched.push("key");
         }
@@ -246,7 +263,10 @@ pub(crate) fn annotate(state: &State, me: &str, s: &Stored, status: &Status, v: 
     v["from_is_me"] = (author == me).into();
     let to = addressed_to(&s.event);
     v["for_me"] = (to.is_empty() || to.iter().any(|k| k == me)).into();
-    v["to"] = serde_json::json!(to);
+    if to.len() > MAX_TO {
+        v["to_truncated"] = true.into();
+    }
+    v["to"] = serde_json::json!(to.iter().take(MAX_TO).collect::<Vec<_>>());
     let trust = trust_of(state, me, &s.channel, &author);
     v["trusted"] = trust.trusted().into();
     v["trusted_by"] = serde_json::json!(trust.by());
@@ -268,11 +288,11 @@ impl Home {
         for who in to {
             let key = PublicKey::parse(who).map_err(|_| format!("--to {}: not an npub or hex public key", display_text(who)))?.to_hex();
             if !out.contains(&key) {
+                if out.len() == MAX_TO {
+                    return Err(format!("at most {MAX_TO} --to targets").into());
+                }
                 out.push(key);
             }
-        }
-        if out.len() > MAX_TO {
-            return Err(format!("at most {MAX_TO} --to targets").into());
         }
         Ok(out)
     }
@@ -287,9 +307,9 @@ impl Home {
         if t.open {
             return Err("--to needs a private team: an open channel has no member list".into());
         }
-        let (_, roster) = self.members(team).await?;
+        let listed = self.member_keys(&t.channel).await?;
         for key in to {
-            if !roster.members.iter().any(|m| &m.pubkey == key && !m.invite_key) {
+            if !listed.contains(key) {
                 let npub = PublicKey::from_hex(key)?.to_bech32()?;
                 return Err(format!("--to {npub}: not a member of {}; nothing sent", display_text(&t.name)).into());
             }
@@ -297,9 +317,9 @@ impl Home {
         Ok(())
     }
 
-    /// Teams whose cached member list an `inbox` should read again: a private team with messages
-    /// not shown yet, whose list is missing, older than [`ROSTER_MAX_AGE`], or older than an
-    /// unshown message from a key it does not list.
+    /// Teams whose cached member list an `inbox` should read again: a private team with a message not
+    /// shown yet (by the same read key `take_inbox` uses), whose list is missing, older than
+    /// [`ROSTER_MAX_AGE`], or older than an unshown message from a key it does not list.
     pub(crate) fn rosters_due(&self, state: &State) -> Result<Vec<String>> {
         let me = self.me();
         let mut newest_unknown: BTreeMap<String, u64> = BTreeMap::new();
@@ -307,14 +327,23 @@ impl Home {
         for s in self.stored()? {
             let author = s.event.pubkey.to_hex();
             let Some(team) = state.teams.get(&s.channel) else { continue };
-            if team.open || author == me || state.read.contains(&s.event.id.to_hex()) {
+            if team.open || author == me {
+                continue;
+            }
+            let shown_as = match self.status(state, &s) {
+                Status::Delivered => s.event.id.to_hex(),
+                Status::Withheld { state: st, .. } => format!("{}:{st}", s.event.id),
+            };
+            if state.read.contains(&shown_as) {
                 continue;
             }
             unshown.insert(s.channel.clone());
             let known = state.rosters.get(&s.channel).is_some_and(|r| r.members.contains_key(&author));
             if !known {
+                // A stamp ahead of this clock (the relay accepts some skew) counts as now, so a
+                // fresh read always covers it.
                 let at = newest_unknown.entry(s.channel.clone()).or_default();
-                *at = (*at).max(s.event.created_at.as_secs());
+                *at = (*at).max(s.event.created_at.as_secs().min(now()));
             }
         }
         Ok(unshown
@@ -326,39 +355,115 @@ impl Home {
             .collect())
     }
 
-    /// Read the member lists `due` names into `state`, signed by `relay_key`; best effort, within the
-    /// deadline. A list that cannot be read is marked tried, so the next `inbox` does not ask again
-    /// until a newer message from an unknown key or [`ROSTER_MAX_AGE`].
-    pub(crate) async fn refresh_rosters_signed_by(&self, client: &Client, state: &mut State, due: &[String], relay_key: &str) {
-        for channel in due {
-            if self.past_deadline() {
-                break;
-            }
-            match self.members_on(client, channel, relay_key).await {
-                Ok((roster, name)) => {
-                    state.rosters.insert(channel.clone(), KnownRoster::from_roster(&roster, now()));
-                    if let (Some(fresh), Some(t)) = (name, state.teams.get_mut(channel)) {
-                        t.team_name = fresh;
-                    }
-                }
-                Err(_) => state.rosters.entry(channel.clone()).or_default().read_at = now(),
+    /// The wait for one roster read made by `inbox`: [`ROSTER_READ_WAIT`], and with a deadline only
+    /// while at least [`ROSTER_MIN_LEFT`] of it is left (None: start no read).
+    fn roster_wait(&self) -> Option<Duration> {
+        match self.sync_deadline {
+            None => Some(ROSTER_READ_WAIT),
+            Some(d) => {
+                let left = d.saturating_duration_since(std::time::Instant::now());
+                (left >= ROSTER_MIN_LEFT).then(|| ROSTER_READ_WAIT.min(left - Duration::from_secs(1)))
             }
         }
     }
 
-    /// [`Home::refresh_rosters_signed_by`] for every list [`Home::rosters_due`] names, with the relay's
-    /// key from its NIP-11 document (read only when a list is due).
-    pub(crate) async fn refresh_rosters(&self, client: &Client, state: &mut State) {
-        let due = match self.rosters_due(state) {
+    /// One team's relay-signed member list (39002), team name (39000) and member profile names,
+    /// each request bounded by [`Home::roster_wait`]; no add history (`inbox` keeps no add times). A
+    /// name that is not read back keeps the one in `prev`.
+    async fn roster_names_on(&self, client: &Client, channel: &str, relay_key: &str, prev: Option<&KnownRoster>) -> Result<(KnownRoster, Option<Option<String>>)> {
+        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+        let wait = self.roster_wait().ok_or("ran out of time")?;
+        let lists: Vec<Event> = client
+            .fetch_events(
+                Filter::new().kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)]).author(author).identifier(channel),
+                wait,
+            )
+            .await?
+            .into_iter()
+            .collect();
+        let list = member_list(&lists, relay_key, channel).ok_or("the relay returned no member list for this team")?;
+        let list: Vec<(String, String)> = list.into_iter().filter(|(k, _)| k != &self.invite_key && k != INVITE_PUBKEY).collect();
+        let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
+        let mut names = BTreeMap::new();
+        for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
+            let Some(wait) = self.roster_wait() else { break };
+            if let Ok(profiles) = client.fetch_events(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len()), wait).await {
+                names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>()));
+            }
+        }
+        let members = list
+            .into_iter()
+            .map(|(key, role)| {
+                let name = names.get(&key).cloned().or_else(|| prev.and_then(|p| p.members.get(&key)).and_then(|m| m.name.clone()));
+                (key, KnownMember { name, role })
+            })
+            .collect();
+        Ok((KnownRoster { read_at: now(), members }, team_name(&lists, relay_key, channel)))
+    }
+
+    /// After `inbox`'s catch-up, with the state lock released: read the lists [`Home::rosters_due`]
+    /// names (the relay's key from NIP-11), then merge them under a short lock. Best effort: a list
+    /// that could not be read (no relay key, no list, a failed read) is marked tried, so the next
+    /// `inbox` does not ask again until a newer message from an unknown key or [`ROSTER_MAX_AGE`]; a
+    /// list not started for lack of time is left for the next `inbox`.
+    pub(crate) async fn refresh_rosters(&self, client: &Client) {
+        let Ok(state) = self.load() else { return };
+        let due = match self.rosters_due(&state) {
             Ok(due) if !due.is_empty() => due,
             _ => return,
         };
+        let Some(wait) = self.roster_wait() else { return };
+        let key = maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, wait).await.ok();
+        let mut read: BTreeMap<String, Option<(KnownRoster, Option<Option<String>>)>> = BTreeMap::new();
+        for channel in &due {
+            match &key {
+                None => {
+                    read.insert(channel.clone(), None);
+                }
+                Some(key) => {
+                    if self.roster_wait().is_none() {
+                        break;
+                    }
+                    read.insert(channel.clone(), self.roster_names_on(client, channel, key, state.rosters.get(channel)).await.ok());
+                }
+            }
+        }
+        let Ok(_lock) = self.lock() else { return };
+        let Ok(mut state) = self.load() else { return };
+        for (channel, got) in read {
+            if !state.teams.contains_key(&channel) {
+                continue;
+            }
+            match got {
+                Some((roster, name)) => {
+                    state.rosters.insert(channel.clone(), roster);
+                    if let (Some(fresh), Some(t)) = (name, state.teams.get_mut(&channel)) {
+                        t.team_name = fresh;
+                    }
+                }
+                None => state.rosters.entry(channel).or_default().read_at = now(),
+            }
+        }
+        let _ = self.save(&state);
+    }
+
+    /// The keys in a team's relay-signed member list now (the invite key left out), for `send --to`.
+    async fn member_keys(&self, channel: &str) -> Result<BTreeSet<String>> {
         if self.past_deadline() {
-            return;
+            return Err("ran out of time; the member list was not read".into());
         }
-        if let Ok(key) = maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()).await {
-            self.refresh_rosters_signed_by(client, state, &due, &key).await;
+        let (key, client) = tokio::join!(maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()), self.connected());
+        let client = client?;
+        let read: Result<Vec<(String, String)>> = async {
+            let key = key.map_err(|e| format!("could not read the relay's key: {e}"))?;
+            let author = PublicKey::from_hex(&key).map_err(|_| "the relay's key is not a public key")?;
+            let lists: Vec<Event> =
+                client.fetch_events(Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel), self.read_wait()).await?.into_iter().collect();
+            Ok(member_list(&lists, &key, channel).ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?)
         }
+        .await;
+        close(client).await;
+        Ok(read?.into_iter().map(|(k, _)| k).filter(|k| k != &self.invite_key && k != INVITE_PUBKEY).collect())
     }
 
     /// `trust <team> <key>`: messages from this key in this team (or followed channel) read
@@ -392,7 +497,8 @@ impl Home {
         if !state.teams.contains_key(&t.channel) {
             return Err("no longer a joined team".into());
         }
-        state.rosters.insert(t.channel.clone(), KnownRoster::from_roster(&roster, now()));
+        let known = KnownRoster::from_roster(&roster, now(), state.rosters.get(&t.channel));
+        state.rosters.insert(t.channel.clone(), known);
         state.trust.entry(t.channel.clone()).or_default().members = Some(MemberSnapshot { at: now(), keys });
         let label = self.label(&state, &t.channel);
         self.save(&state)?;

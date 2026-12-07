@@ -1265,6 +1265,8 @@ fn team_state_without_a_team_name_round_trips() {
     assert_eq!(state.teams[CH].team_name, None);
     let written = serde_json::to_value(&state.teams[CH]).unwrap();
     assert!(written.get("team_name").is_none(), "{written}");
+    // Older state has no member lists or trust either: both read as empty.
+    assert!(state.rosters.is_empty() && state.trust.is_empty());
 }
 
 fn profile(keys: &Keys, content: &str, at: u64) -> Event {
@@ -1600,6 +1602,12 @@ fn rows_carry_sender_addressing_trust_and_text_mentions() {
     let r = rows(&h);
     assert_eq!((row_of(&r, &to_me.event.id)["trusted"].clone(), row_of(&r, &to_me.event.id)["trusted_by"].clone()), (json!(true), json!("key")));
     assert_eq!(row_of(&r, &anon.event.id)["trusted"], json!(false));
+    // Trust is per channel: the stranger trusted in another channel is still untrusted here.
+    let owner_elsewhere = Keys::generate().public_key().to_hex();
+    h.follow(OTHER, &owner_elsewhere).unwrap();
+    h.trust_key(OTHER, &stranger.public_key().to_hex()).unwrap();
+    assert_eq!(row_of(&rows(&h), &anon.event.id)["trusted"], json!(false));
+    h.unfollow(OTHER).unwrap();
     // A member snapshot: a sender outside it joined after it.
     {
         let _l = h.lock().unwrap();
@@ -1638,6 +1646,17 @@ fn rows_carry_sender_addressing_trust_and_text_mentions() {
     h.unfollow(OTHER).unwrap();
     assert_eq!(h.trust_json().unwrap(), json!({}));
 
+    // At most MAX_TO keys are shown; for_me counts every p tag, so a sender cannot hide this home
+    // past the cut.
+    let many: Vec<String> = (0..MAX_TO).map(|_| Keys::generate().public_key().to_hex()).collect();
+    let mut tags: Vec<Vec<&str>> = many.iter().map(|k| vec!["p", k.as_str()]).collect();
+    tags.push(vec!["p", &me]);
+    let crowd = stored_msg(&h, &seller, tags, "for everyone listed");
+    let r = rows(&h);
+    let w = row_of(&r, &crowd.event.id);
+    assert_eq!((w["to"].as_array().unwrap().len(), w["to_truncated"].clone(), w["for_me"].clone()), (MAX_TO, json!(true), json!(true)));
+    assert!(row_of(&r, &to_me.event.id).get("to_truncated").is_none());
+
     // A withheld row (review on, no verdict yet) has the sender fields but no text_mentions.
     h.config.review.team_message = true;
     let r = rows(&h);
@@ -1670,12 +1689,15 @@ fn text_mentions_match_keys_prefixes_npubs_and_whole_names_only() {
         assert_eq!(hit(&text), vec![(ah.clone(), vec!["key"])], "{text}");
     }
     assert_eq!(hit("the builder said so"), vec![(ah.clone(), vec!["name"])]);
+    assert_eq!(hit(&format!("{an}s and more")), vec![(ah.clone(), vec!["key"])], "a full npub followed by a letter");
+    assert_eq!(hit("(Builder), é builder ü"), vec![(ah.clone(), vec!["name"])], "punctuation and spaces are boundaries");
     assert_eq!(hit(&format!("builder {}", &ah[..9])), vec![(ah.clone(), vec!["key", "name"])]);
     for text in [
         format!("ask {}", &ah[..7]),
         format!("ask abcd{}", &ah[..8]),
         format!("{} please", &an[..11]),
         "rebuilders and builders2 and ox".to_owned(),
+        "überbuilder and builderé".to_owned(),
         String::new(),
     ] {
         assert_eq!(hit(&text), vec![], "{text}");
@@ -1696,7 +1718,9 @@ async fn inbox_reads_the_member_list_for_an_unknown_sender_and_send_to_checks_me
     let dir = tempfile::tempdir().unwrap();
     let mut h = owned_crew(dir.path(), &front, "http://127.0.0.1:9");
     h.config.review.team_message = false;
-    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+    // A local relay asks no NIP-42 sign-in, so connecting waits half the deadline; the roster read
+    // after the catch-up needs 4 s of what is left.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(10));
     let (friend, outsider) = (Keys::generate(), Keys::generate());
     let (me, friend_hex) = (h.me(), friend.public_key().to_hex());
     let now = Timestamp::now().as_secs();
@@ -1730,4 +1754,78 @@ async fn inbox_reads_the_member_list_for_an_unknown_sender_and_send_to_checks_me
     assert_eq!(count(&h), before, "a refused send is not counted");
     let all = client.fetch_events(Filter::new().kind(Kind::Custom(9)), Duration::from_secs(1)).await.unwrap();
     assert!(all.iter().all(|e| e.content != "psst" && e.content != "all"), "nothing was sent");
+
+    // trust --members: the relay's list now, this home left out; rows read trusted_by team, and
+    // this home's own message (log) reads from_is_me / trusted_by you.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(8));
+    let (channel, label, n) = h.trust_members("crew").await.unwrap();
+    assert_eq!((channel.as_str(), label.as_str(), n), (CH, "crew", 1));
+    assert_eq!(h.trust_json().unwrap()[CH]["members"]["keys"], json!([friend_hex]));
+    let log = h.entries_json(&h.log("crew").unwrap()).unwrap();
+    let theirs = log.as_array().unwrap().iter().find(|r| r["from"] == friend_hex).unwrap();
+    assert_eq!((theirs["trusted"].clone(), theirs["trusted_by"].clone()), (json!(true), json!("team")));
+    let mine = log.as_array().unwrap().iter().find(|r| r["id"] == id).unwrap();
+    assert_eq!((mine["from_is_me"].clone(), mine["trusted_by"].clone(), mine["to"].clone()), (json!(true), json!("you"), json!([friend_hex])));
+
+    // An open channel has no member list: no --to.
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(OTHER.into(), Team { name: "feed".into(), channel: OTHER.into(), creator: me.clone(), open: true, team_name: None });
+        h.save(&s).unwrap();
+    }
+    let err = h.send_to("feed", "hi", &[friend_hex.clone()]).await.unwrap_err().to_string();
+    assert!(err.contains("--to needs a private team"), "{err}");
+
+    // Leaving drops the team's trust and member list.
+    h.leave("crew").await.unwrap();
+    let state = h.load().unwrap();
+    assert!(!state.trust.contains_key(CH) && !state.rosters.contains_key(CH));
+}
+
+/// An `inbox` member-list read is best effort and never repeats for nothing: a relay with no NIP-11
+/// key marks the list tried (also for a message stamped ahead of the clock), a message already shown
+/// as withheld is not "unshown", and with too little deadline left no read starts.
+#[tokio::test]
+async fn inbox_roster_reads_are_marked_tried_and_skip_shown_withheld_messages() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    h.config.review.team_message = false;
+    let friend = Keys::generate();
+    let ahead = Timestamp::now().as_secs() + 600;
+    client.send_event(&msg_at(&friend, "from the future", ahead)).await.unwrap();
+    // Too little deadline left: the catch-up runs, no roster read starts, nothing is marked.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+    h.sync().await.unwrap();
+    assert!(h.load().unwrap().rosters.is_empty(), "no read started");
+    // Enough time (connecting to this relay waits half the deadline: it asks no sign-in), but the
+    // plain local relay serves no NIP-11 key: marked tried, not due again.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(10));
+    h.sync().await.unwrap();
+    let state = h.load().unwrap();
+    let tried = state.rosters.get(CH).expect("marked tried");
+    assert!(tried.members.is_empty() && tried.read_at > 0);
+    assert!(h.rosters_due(&state).unwrap().is_empty(), "a future stamp counts as now");
+
+    // Review on: a message withheld (pending) and shown as such is not unshown.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut h2 = home(dir2.path(), "ws://127.0.0.1:9");
+    h2.config.review.team_message = true;
+    join_crew(&h2);
+    stored_msg(&h2, &friend, vec![], "waiting for review");
+    assert_eq!(h2.rosters_due(&h2.load().unwrap()).unwrap(), vec![CH.to_owned()], "unshown and no list");
+    let shown = h2.take_inbox(|rows| Ok(rows.len())).unwrap();
+    assert_eq!(shown, 1);
+    assert!(h2.rosters_due(&h2.load().unwrap()).unwrap().is_empty(), "shown as withheld");
+}
+
+/// A member list read with names missing keeps the names already known.
+#[test]
+fn an_incomplete_roster_keeps_known_names() {
+    let prev = KnownRoster { read_at: 1, members: [("aa".repeat(32), KnownMember { name: Some("io-seller".into()), role: "member".into() })].into() };
+    let member = |name: Option<&str>| Member { pubkey: "aa".repeat(32), name: name.map(str::to_owned), role: "admin".into(), joined_at: None, you: false, invite_key: false };
+    let roster = |incomplete| Roster { members: vec![member(None)], incomplete, team_name: None };
+    assert_eq!(KnownRoster::from_roster(&roster(true), 5, Some(&prev)).members[&"aa".repeat(32)], KnownMember { name: Some("io-seller".into()), role: "admin".into() });
+    assert_eq!(KnownRoster::from_roster(&roster(false), 5, Some(&prev)).members[&"aa".repeat(32)].name, None, "a complete read is the truth");
 }

@@ -1490,7 +1490,8 @@ impl Home {
                     if let Some(fresh) = &read {
                         t.team_name = fresh.clone();
                     }
-                    state.rosters.insert(channel.to_owned(), KnownRoster::from_roster(roster, now()));
+                    let known = KnownRoster::from_roster(roster, now(), state.rosters.get(channel));
+                    state.rosters.insert(channel.to_owned(), known);
                     let _ = self.save(&state);
                 }
             }
@@ -1834,15 +1835,19 @@ impl Home {
     /// One-shot catch-up (used by `inbox`).
     pub async fn sync(&self) -> Result<usize> {
         let client = self.connected().await?;
-        let _lock = self.lock()?;
-        let mut state = self.load()?;
-        let result = self.catch_up(&client, &mut state).await;
+        let result = {
+            let _lock = self.lock()?;
+            let mut state = self.load()?;
+            let result = self.catch_up(&client, &mut state).await;
+            self.save(&state)?;
+            result
+        };
         if result.is_ok() {
-            // Names and roles for `from_name`/`from_role`: only when a sender is not in the cached
-            // list or it is old, within what is left of the deadline.
-            self.refresh_rosters(&client, &mut state).await;
+            // Names and roles for `from_name`/`from_role`, with the state lock released: only when
+            // a sender is not in the cached list or it is old, and only reads that end before the
+            // deadline.
+            self.refresh_rosters(&client).await;
         }
-        self.save(&state)?;
         client.shutdown().await;
         Ok(result?.len())
     }

@@ -2210,6 +2210,7 @@ mod tests {
         assert_eq!(schema("team_join")["properties"]["link"]["type"], "string");
         assert_eq!(schema("team_invite")["properties"]["link"]["type"], "boolean");
         assert_eq!(schema("team_send")["required"], json!(["team", "text"]));
+        assert_eq!(schema("team_send")["properties"]["to"]["items"]["type"], "string");
         assert_eq!(schema("team_create")["required"], json!(["name"]));
         assert_eq!(
             schema("team_create")["properties"]["open"]["type"],
@@ -2258,6 +2259,7 @@ mod tests {
             ("team_send", json!(["crew", "hi"]), "team_send: arguments must be an object"),
             ("team_send", json!({"team": "crew", "text": "hi", "to": "npub1x"}), "team_send: to must be an array of strings"),
             ("team_send", json!({"team": "crew", "text": "hi", "to": [7]}), "team_send: to must be an array of strings"),
+            ("team_send", json!({"team": "crew", "text": "hi", "to": null}), "team_send: to must be an array of strings"),
             ("team_list", json!({"all": true}), "team_list: unknown argument all"),
             ("team_inbox", json!({"since": "x"}), "team_inbox: unknown argument since"),
             ("team_create", json!({"open": true}), "team_create: missing name"),

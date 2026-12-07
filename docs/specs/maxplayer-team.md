@@ -208,8 +208,9 @@ inline; the reviewer fetches nothing for it.
   against current config and the overrides in `team/state.json`, so a threshold or key change
   applies to old messages. A cached commit verdict that no longer verifies is requested again; a
   message stored while review was off is reviewed once it is on.
-- Display never prints channel name, about, kind 0 or tags, except `members` (and `team_name` in
-  `list`/`join`): the channel's 39000 `name` under the same account-label rule, and a member's kind-0
+- Display never prints channel name, about, kind 0 or tags, except `members`, the §13 row fields
+  (`from_name`, `text_mentions[].name`: kind-0 names under the same rule; `to`: valid `p` keys) (and
+  `team_name` in `list`/`join`): the channel's 39000 `name` under the same account-label rule, and a member's kind-0
   `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
   spaces, '.', '_', '-'), else no name. `team_members`, `team_join` and `team_list` results carry
   a fixed `untrusted` field saying names are unscreened labels. Add times come from the channel's
@@ -382,8 +383,8 @@ computed from signed data and the home's own state, never from the text:
 |---|---|
 | `from_name`, `from_role` | the sender's member name (its own label, account-label rule) and role from the last member list this home read; null when unknown |
 | `from_is_me` | the row is this home's own message (`log` only; `inbox` never shows them) |
-| `to` | the keys the sender addressed (signed `p` tags, valid keys, in order, once each); empty = the whole team |
-| `for_me` | `to` is empty or contains this home's key |
+| `to` | the keys the sender addressed (signed `p` tags, valid keys, in order, once each, at most 20 shown; `to_truncated: true` when there were more); empty = the whole team |
+| `for_me` | the message has no valid `p` tag, or one names this home's key (all tags count, shown or not) |
 | `trusted`, `trusted_by` | set only by `maxplayer team trust`: `key` (trusted one by one), `team` (in the member snapshot), `you` (own message); otherwise false / null |
 | `joined_after_trust` | present (true) when the team has a trusted member snapshot and the sender is not in it |
 | `text_mentions` | delivered rows only: `[{pubkey, name, matched, sender, you}]`, members the text names by a full key, a key prefix of 8+ hex characters, an npub or npub prefix of 12+ characters (`matched: key`) or a whole-word name of 3+ characters (`matched: name`) |
@@ -394,8 +395,12 @@ follows `text`; the fields are flat so a script reads them directly.
 **Member names.** `members`, `join`, `send --to` and `trust --members` keep the member list they read in
 team state (`rosters`, the invite key left out). `inbox` reads a team's list again when that team has
 an unshown message and the cached list is missing, older than an hour, or older than an unshown
-message from a key it does not list; it runs after the catch-up, inside the same deadline, and a
-read that fails is marked tried. Follows have no member list: their rows have null names.
+message from a key it does not list (by the same read key `inbox` marks shown with, and a stamp
+ahead of the clock counts as now). It runs after the catch-up with the state lock released, reads
+only the member list, team name and profiles (no add history), waits at most 3 s per request, and
+under a deadline starts only while 4 s are left, so it never makes the catch-up `incomplete`; the
+result is merged under a short lock. A read that fails (no relay key, no list) is marked tried; a
+name not read back keeps the cached one. Follows have no member list: their rows have null names.
 
 **Addressing.** `send [--to <npub|hex>]… <team> <text>` (flags before `<team>`, so `send crew "x" --to y`
 still posts the words `--to y`) adds one `["p", <hex>]` per target, at most 20; each must be in the

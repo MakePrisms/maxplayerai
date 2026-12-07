@@ -107,7 +107,8 @@ fn short(hex: &str) -> &str {
 }
 
 /// Never prints channel names, about text, profiles or tags: only the local label, the author
-/// key, and the text of a message that passed review.
+/// key, and the text of a message that passed review. (`--json` rows add the spec §13 fields:
+/// `from_name` is a kind-0 name under the account-label rule, `to` the keys of valid `p` tags.)
 fn print_entries(
     home: &Home,
     rows: &[(Stored, Status)],
@@ -723,6 +724,10 @@ mod tests {
             assert_eq!(code, USAGE_ERROR, "{args:?}: {err}");
             assert!(err.contains(want), "{err}");
         }
+        // After <team>, --to is part of the message: this reaches the team lookup, not the --to parser.
+        let (code, _, err) = captured(&["--home", &h, "send", "crew", "hi", "--to", "bob"]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(err.contains("no joined team named crew") && !err.contains("--to"), "{err}");
         let (code, _, err) = captured(&["--home", &h, "send", "--to", "bob", "crew", "hi"]);
         assert_eq!(code, RUNTIME_ERROR);
         assert!(err.contains("--to bob: not an npub or hex public key"), "{err}");

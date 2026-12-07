@@ -136,7 +136,7 @@ maxplayer team leave crew      # leave the channel and stop reading it
 maxplayer team remove crew <npub>   # owner/admin: remove a member
 ```
 
-`send` takes no flags of its own: everything after `<team>` is the message, flags included, so
+`send` takes only `--to`, before `<team>`: everything after `<team>` is the message, flags included, so
 `maxplayer team send crew "done" --json` posts `done --json` to the team. Put `--home` and `--relay`
 before the command (§1); `send` prints `sent <id>`.
 
