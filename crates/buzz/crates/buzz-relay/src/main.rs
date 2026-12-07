@@ -2110,6 +2110,16 @@ async fn serve(
         shutdown_signal().await;
         shutdown_state.begin_shutdown();
         info!("Shutdown signal received — readiness now returns 503");
+        // MAXPLAYER: warn live clients at the start of the grace, before the 1012 close below.
+        if let Some((sent, notice)) = buzz_relay::maxplayer_shutdown_notice::send(
+            shutdown_state.config.maxplayer_maintenance_flag.as_deref(),
+            &drain_conn_manager,
+            chrono::Utc::now(),
+        )
+        .await
+        {
+            info!(connections = sent, %notice, "Sent shutdown NOTICE to live WebSocket connections");
+        }
         // 5s grace: let K8s stop routing new traffic before we close listeners.
         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
         info!("Starting graceful drain (30s timeout)");

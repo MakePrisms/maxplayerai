@@ -135,6 +135,11 @@ B. Maxplayer
   (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); module in
   `lib.rs`, setting in `config.rs` and `.env.example`; the HTTP bridge answers
   its refusals 429/503 (`api/bridge.rs`). Tests: `maxplayer_team_limit_tests.rs`.
+- Shutdown notice (`maxplayer_shutdown_notice.rs`): when
+  `MAXPLAYER_MAINTENANCE_FLAG` (`config.rs`) names the host's maintenance flag,
+  graceful shutdown (`main.rs`) first queues a `NOTICE` on every live
+  connection (`ConnectionManager::broadcast_notice`, `state.rs`), naming a
+  current planned window, before the unchanged 1012 drain.
 - Incomplete history is never reported complete: a row that cannot be decoded
   fails the query (`crates/buzz-db/src/store/event.rs`). Upstream's REQ handler
   now ends a subscription whose history read failed with `CLOSED` itself.

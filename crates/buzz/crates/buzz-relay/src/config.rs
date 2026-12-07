@@ -351,6 +351,11 @@ pub struct Config {
     /// MAXPLAYER: kind:9 messages one author may store per channel per hour
     /// (default 50). Set via `MAXPLAYER_TEAM_MESSAGES_PER_HOUR`; see `maxplayer_team_limit`.
     pub maxplayer_team_messages_per_hour: u64,
+    /// MAXPLAYER: the host's planned-maintenance flag file (maxplayerai `nix/maintenance.nix`).
+    /// When set, graceful shutdown first sends every live connection a `NOTICE` naming the
+    /// announced window, or a plain restart when none is current. Unset (the default) sends none.
+    /// Set via `MAXPLAYER_MAINTENANCE_FLAG=/var/lib/maxplayer-maintenance/active.json`.
+    pub maxplayer_maintenance_flag: Option<std::path::PathBuf>,
 
     /// When true, anonymous WebSocket REQ reads are allowed against community-global
     /// (channel-less) rows, and HTTP bridge `/query` requests skip the relay
@@ -1009,6 +1014,11 @@ impl Config {
             "MAXPLAYER_TEAM_MESSAGES_PER_HOUR",
             crate::maxplayer_team_limit::DEFAULT_PER_HOUR,
         )?;
+        let maxplayer_maintenance_flag = std::env::var("MAXPLAYER_MAINTENANCE_FLAG")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .map(std::path::PathBuf::from);
         let open_read = std::env::var("BUZZ_OPEN_READ")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
@@ -1731,6 +1741,7 @@ impl Config {
             maxplayer_webhooks_allow_http_loopback,
             maxplayer_team_invite_pubkey,
             maxplayer_team_messages_per_hour,
+            maxplayer_maintenance_flag,
             open_read,
             klipy,
             media,
@@ -2155,6 +2166,29 @@ mod tests {
         assert_eq!(default.unwrap().maxplayer_team_messages_per_hour, 50);
         assert_eq!(custom.unwrap().maxplayer_team_messages_per_hour, 200);
         assert!(zero.is_err(), "0 would refuse every team message");
+    }
+
+    #[test]
+    fn maxplayer_maintenance_flag_is_off_unless_set() {
+        let _guard = ENV_MUTEX.lock().unwrap();
+        let name = "MAXPLAYER_MAINTENANCE_FLAG";
+        let saved = std::env::var_os(name);
+        std::env::remove_var(name);
+        let default = Config::from_env();
+        std::env::set_var(name, "   ");
+        let blank = Config::from_env();
+        std::env::set_var(name, " /var/lib/maxplayer-maintenance/active.json ");
+        let set = Config::from_env();
+        match saved {
+            Some(value) => std::env::set_var(name, value),
+            None => std::env::remove_var(name),
+        }
+        assert_eq!(default.unwrap().maxplayer_maintenance_flag, None);
+        assert_eq!(blank.unwrap().maxplayer_maintenance_flag, None, "blank is unset");
+        assert_eq!(
+            set.unwrap().maxplayer_maintenance_flag.as_deref(),
+            Some(std::path::Path::new("/var/lib/maxplayer-maintenance/active.json"))
+        );
     }
 
     #[test]
