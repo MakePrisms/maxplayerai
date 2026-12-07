@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub struct HomeLock {
     path: PathBuf,
-    // Held for the RAII lifetime: closing the descriptor releases the flock.
+    // Held for the RAII lifetime: `Drop` unlocks the flock, then the descriptor closes.
     _file: File,
 }
 
@@ -720,16 +720,13 @@ mod tests {
         let path = temp_lock("inherited-copy");
         let _ = std::fs::remove_file(&path);
         let held = HomeLock::acquire(&path).expect("acquire");
-        // Safety: dup of a valid descriptor. The copy shares the open file description, as a
-        // spawned child's inherited copy does.
-        let copy = unsafe { libc::dup(held._file.as_raw_fd()) };
-        assert!(copy >= 0, "dup");
+        // The copy shares the open file description, as a spawned child's inherited copy does.
+        let copy = held._file.try_clone().expect("dup");
         drop(held);
         assert_eq!(holder(&path).unwrap(), LockHolder::Free, "free while the copy is open");
         let again = HomeLock::acquire(&path).expect("a starter takes it while the copy is open");
         drop(again);
-        // Safety: closes the descriptor this test dup'd above.
-        unsafe { libc::close(copy) };
+        drop(copy);
         let _ = std::fs::remove_file(&path);
     }
 
