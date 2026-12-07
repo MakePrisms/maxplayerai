@@ -1697,7 +1697,7 @@ fn text_mentions_match_keys_prefixes_npubs_and_whole_names_only() {
         format!("ask abcd{}", &ah[..8]),
         format!("{} please", &an[..11]),
         "rebuilders and builders2 and ox".to_owned(),
-        "überbuilder and builderé".to_owned(),
+        "überbuilder, ébuilder and builderé".to_owned(),
         String::new(),
     ] {
         assert_eq!(hit(&text), vec![], "{text}");
