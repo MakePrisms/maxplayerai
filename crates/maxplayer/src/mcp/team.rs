@@ -286,8 +286,8 @@ pub(super) async fn run(
             Ok(json!({ "id": id }))
         }
         "team_inbox" => {
-            let warning = team.sync().await.err().map(text);
-            let incomplete = team.deadline_reached();
+            let (synced, incomplete) = team.sync_report().await;
+            let warning = synced.err().map(text);
             // The whole result is built before anything is marked shown, and nothing is marked
             // once the caller can no longer receive it.
             team.take_inbox(|rows| {

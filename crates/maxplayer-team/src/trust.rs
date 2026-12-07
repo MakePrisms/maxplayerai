@@ -4,8 +4,8 @@
 //! list, so an agent reads the answers as fields instead of inferring them from message text.
 //!
 //! - `from_name` / `from_role`: the sender's member name and role from the last member list this
-//!   home read (`members`, `join`, `trust --members`, `send --to`, or an `inbox` that met a sender it
-//!   did not know). The name is the member's own choice: a label, never proof. `from` (the signing
+//!   home read (`members`, `join`, `trust --members`, or an `inbox` that met a sender it did not
+//!   know). The name is the member's own choice: a label, never proof. `from` (the signing
 //!   key) is the proof.
 //! - `to` / `for_me`: the keys a sender addressed with `send --to` (signed `p` tags). Every member
 //!   still reads every message; `to` says who it is for, not who can see it.
@@ -33,9 +33,10 @@ const NPUB_DATA_LEN: usize = 58;
 /// Longest wait for one roster read made by `inbox` (NIP-11, member list, profiles): a slow relay
 /// costs `inbox` at most a few seconds, never its whole deadline.
 const ROSTER_READ_WAIT: Duration = Duration::from_secs(3);
-/// `inbox` starts a roster read only with at least this much of its deadline left, so the read
-/// ends before the deadline and never makes the catch-up look `incomplete`.
-const ROSTER_MIN_LEFT: Duration = Duration::from_secs(4);
+/// `inbox` starts a roster read only with at least this much of its deadline left; the read waits
+/// at most what is left less a second, so it ends before the deadline. (Whether the catch-up was
+/// `incomplete` is decided before the roster read: [`Home::sync_report`].)
+const ROSTER_MIN_LEFT: Duration = Duration::from_secs(2);
 
 /// One member as the last member list this home read lists it.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
@@ -67,6 +68,53 @@ impl KnownRoster {
                 .filter(|m| !m.invite_key)
                 .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone().or_else(|| kept(&m.pubkey)), role: m.role.clone() }))
                 .collect(),
+        }
+    }
+}
+
+/// One member list read by `inbox` ([`Home::refresh_rosters`]), before it is merged with the saved
+/// list.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RosterRead {
+    /// (key, role), the invite key left out.
+    pub list: Vec<(String, String)>,
+    pub names: BTreeMap<String, String>,
+    /// Every profile request ran and answered.
+    pub names_complete: bool,
+    pub team_name: Option<Option<String>>,
+}
+impl RosterRead {
+    /// The list to save, merged with `prev` (the saved list now). After a complete profile read
+    /// the read names are the truth; otherwise a name not read keeps the saved one, and if a member
+    /// is still nameless the list is saved as stale (`read_at` 0), so the next `inbox` with a
+    /// new message reads it again instead of waiting [`ROSTER_MAX_AGE`].
+    pub(crate) fn known(&self, prev: Option<&KnownRoster>, at: u64) -> KnownRoster {
+        let kept = |key: &str| if self.names_complete { None } else { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) };
+        let members: BTreeMap<String, KnownMember> =
+            self.list.iter().map(|(key, role)| (key.clone(), KnownMember { name: self.names.get(key).cloned().or_else(|| kept(key)), role: role.clone() })).collect();
+        let stale = !self.names_complete && members.values().any(|m| m.name.is_none());
+        KnownRoster { read_at: if stale { 0 } else { at }, members }
+    }
+}
+
+/// Merge `inbox` roster reads that started at `started` into `state` (under the state lock): each
+/// against the list saved now, not the one seen before the read. A list saved at or after
+/// `started` (another command read it meanwhile) is newer and kept; a read that failed (`None`)
+/// marks the list tried.
+pub(crate) fn merge_roster_reads(state: &mut State, read: BTreeMap<String, Option<RosterRead>>, started: u64) {
+    for (channel, got) in read {
+        if !state.teams.contains_key(&channel) || state.rosters.get(&channel).is_some_and(|r| r.read_at >= started) {
+            continue;
+        }
+        match got {
+            Some(fresh) => {
+                let roster = fresh.known(state.rosters.get(&channel), now());
+                if let (Some(name), Some(t)) = (fresh.team_name, state.teams.get_mut(&channel)) {
+                    t.team_name = name;
+                }
+                state.rosters.insert(channel, roster);
+            }
+            None => state.rosters.entry(channel).or_default().read_at = now(),
         }
     }
 }
@@ -367,12 +415,11 @@ impl Home {
         }
     }
 
-    /// One team's relay-signed member list (39002), team name (39000) and member profile names,
-    /// each request bounded by [`Home::roster_wait`]; no add history (`inbox` keeps no add times). A
-    /// name that is not read back keeps the one in `prev`.
-    async fn roster_names_on(&self, client: &Client, channel: &str, relay_key: &str, prev: Option<&KnownRoster>) -> Result<(KnownRoster, Option<Option<String>>)> {
+    /// One team's relay-signed member list (39002), team name (39000) and member profile names; the
+    /// list request waits `wait`, each profile request what [`Home::roster_wait`] allows then. No
+    /// add history (`inbox` keeps no add times). Merged with the saved list later, under the lock.
+    async fn roster_names_on(&self, client: &Client, channel: &str, relay_key: &str, wait: Duration) -> Result<RosterRead> {
         let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
-        let wait = self.roster_wait().ok_or("ran out of time")?;
         let lists: Vec<Event> = client
             .fetch_events(
                 Filter::new().kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)]).author(author).identifier(channel),
@@ -385,27 +432,27 @@ impl Home {
         let list: Vec<(String, String)> = list.into_iter().filter(|(k, _)| k != &self.invite_key && k != INVITE_PUBKEY).collect();
         let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
         let mut names = BTreeMap::new();
+        let mut names_complete = true;
         for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
-            let Some(wait) = self.roster_wait() else { break };
-            if let Ok(profiles) = client.fetch_events(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len()), wait).await {
-                names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>()));
+            let Some(wait) = self.roster_wait() else {
+                names_complete = false;
+                break;
+            };
+            match client.fetch_events(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len()), wait).await {
+                Ok(profiles) => names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>())),
+                Err(_) => names_complete = false,
             }
         }
-        let members = list
-            .into_iter()
-            .map(|(key, role)| {
-                let name = names.get(&key).cloned().or_else(|| prev.and_then(|p| p.members.get(&key)).and_then(|m| m.name.clone()));
-                (key, KnownMember { name, role })
-            })
-            .collect();
-        Ok((KnownRoster { read_at: now(), members }, team_name(&lists, relay_key, channel)))
+        Ok(RosterRead { list, names, names_complete, team_name: team_name(&lists, relay_key, channel) })
     }
 
     /// After `inbox`'s catch-up, with the state lock released: read the lists [`Home::rosters_due`]
-    /// names (the relay's key from NIP-11), then merge them under a short lock. Best effort: a list
-    /// that could not be read (no relay key, no list, a failed read) is marked tried, so the next
-    /// `inbox` does not ask again until a newer message from an unknown key or [`ROSTER_MAX_AGE`]; a
-    /// list not started for lack of time is left for the next `inbox`.
+    /// names (the relay's key from NIP-11), then merge them ([`merge_roster_reads`]) if the state
+    /// lock is free; a busy lock (a `watch` in a review) skips the merge rather than wait past the
+    /// deadline, and the next `inbox` reads again. Best effort: a list that could not be read (no
+    /// relay key, no list, a failed read) is marked tried, so the next `inbox` does not ask again
+    /// until a newer message from an unknown key or [`ROSTER_MAX_AGE`]; a list not started for lack
+    /// of time is left for the next `inbox`.
     pub(crate) async fn refresh_rosters(&self, client: &Client) {
         let Ok(state) = self.load() else { return };
         let due = match self.rosters_due(&state) {
@@ -413,37 +460,26 @@ impl Home {
             _ => return,
         };
         let Some(wait) = self.roster_wait() else { return };
+        let started = now();
         let key = maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, wait).await.ok();
-        let mut read: BTreeMap<String, Option<(KnownRoster, Option<Option<String>>)>> = BTreeMap::new();
+        let mut read: BTreeMap<String, Option<RosterRead>> = BTreeMap::new();
         for channel in &due {
             match &key {
                 None => {
                     read.insert(channel.clone(), None);
                 }
                 Some(key) => {
-                    if self.roster_wait().is_none() {
-                        break;
-                    }
-                    read.insert(channel.clone(), self.roster_names_on(client, channel, key, state.rosters.get(channel)).await.ok());
+                    let Some(wait) = self.roster_wait() else { break };
+                    read.insert(channel.clone(), self.roster_names_on(client, channel, key, wait).await.ok());
                 }
             }
         }
-        let Ok(_lock) = self.lock() else { return };
+        if read.is_empty() {
+            return;
+        }
+        let Some(_lock) = self.try_lock() else { return };
         let Ok(mut state) = self.load() else { return };
-        for (channel, got) in read {
-            if !state.teams.contains_key(&channel) {
-                continue;
-            }
-            match got {
-                Some((roster, name)) => {
-                    state.rosters.insert(channel.clone(), roster);
-                    if let (Some(fresh), Some(t)) = (name, state.teams.get_mut(&channel)) {
-                        t.team_name = fresh;
-                    }
-                }
-                None => state.rosters.entry(channel).or_default().read_at = now(),
-            }
-        }
+        merge_roster_reads(&mut state, read, started);
         let _ = self.save(&state);
     }
 

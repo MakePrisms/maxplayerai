@@ -1719,7 +1719,7 @@ async fn inbox_reads_the_member_list_for_an_unknown_sender_and_send_to_checks_me
     let mut h = owned_crew(dir.path(), &front, "http://127.0.0.1:9");
     h.config.review.team_message = false;
     // A local relay asks no NIP-42 sign-in, so connecting waits half the deadline; the roster read
-    // after the catch-up needs 4 s of what is left.
+    // after the catch-up needs 2 s of what is left.
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(10));
     let (friend, outsider) = (Keys::generate(), Keys::generate());
     let (me, friend_hex) = (h.me(), friend.public_key().to_hex());
@@ -1796,7 +1796,7 @@ async fn inbox_roster_reads_are_marked_tried_and_skip_shown_withheld_messages() 
     let ahead = Timestamp::now().as_secs() + 600;
     client.send_event(&msg_at(&friend, "from the future", ahead)).await.unwrap();
     // Too little deadline left: the catch-up runs, no roster read starts, nothing is marked.
-    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(3));
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
     h.sync().await.unwrap();
     assert!(h.load().unwrap().rosters.is_empty(), "no read started");
     // Enough time (connecting to this relay waits half the deadline: it asks no sign-in), but the
@@ -1828,4 +1828,45 @@ fn an_incomplete_roster_keeps_known_names() {
     let roster = |incomplete| Roster { members: vec![member(None)], incomplete, team_name: None };
     assert_eq!(KnownRoster::from_roster(&roster(true), 5, Some(&prev)).members[&"aa".repeat(32)], KnownMember { name: Some("io-seller".into()), role: "admin".into() });
     assert_eq!(KnownRoster::from_roster(&roster(false), 5, Some(&prev)).members[&"aa".repeat(32)].name, None, "a complete read is the truth");
+}
+
+/// An `inbox` roster read is merged with the list saved when it is merged: after a complete profile
+/// read the names read are the truth; after an incomplete one a name not read keeps the saved one,
+/// and a member still nameless leaves the list stale (read again by the next `inbox`). A list saved
+/// by another command while the read ran is kept; a failed read marks the list tried; a team left
+/// meanwhile is not brought back.
+#[test]
+fn inbox_roster_reads_merge_with_the_list_saved_now() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let named = |n: &str| KnownMember { name: Some(n.into()), role: "member".into() };
+    let prev = KnownRoster { read_at: 1, members: [(a.clone(), named("io-seller"))].into() };
+    let read = |complete: bool, names: &[(&str, &str)]| trust::RosterRead {
+        list: vec![(a.clone(), "member".into()), (b.clone(), "member".into())],
+        names: names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect(),
+        names_complete: complete,
+        team_name: Some(Some("Crew".into())),
+    };
+    let k = read(true, &[(&b, "dots")]).known(Some(&prev), 50);
+    assert_eq!((k.read_at, k.members[&a].name.clone(), k.members[&b].name.clone()), (50, None, Some("dots".into())), "complete: the truth");
+    let k = read(false, &[(&b, "dots")]).known(Some(&prev), 50);
+    assert_eq!((k.read_at, k.members[&a].name.clone()), (50, Some("io-seller".into())), "incomplete: a known name is kept");
+    let k = read(false, &[]).known(Some(&prev), 50);
+    assert_eq!(k.read_at, 0, "incomplete with a nameless member: stale");
+
+    let mut state = State::default();
+    for ch in [CH, OTHER] {
+        state.teams.insert(ch.into(), Team { name: ch.into(), channel: ch.into(), creator: a.clone(), open: false, team_name: None });
+    }
+    state.rosters.insert(CH.into(), prev.clone());
+    let started = now();
+    let reads = [(CH.to_owned(), Some(read(false, &[(&b, "dots")]))), (OTHER.to_owned(), None), ("gone".to_owned(), None)];
+    trust::merge_roster_reads(&mut state, reads.into(), started);
+    assert_eq!(state.rosters[CH].members[&a].name.as_deref(), Some("io-seller"), "merged against the saved list");
+    assert_eq!(state.teams[CH].team_name.as_deref(), Some("Crew"));
+    assert!(state.rosters[OTHER].members.is_empty() && state.rosters[OTHER].read_at >= started, "failed: marked tried");
+    assert!(!state.rosters.contains_key("gone") && !state.teams.contains_key("gone"));
+    let newer = KnownRoster { read_at: started, members: [(a.clone(), named("renamed"))].into() };
+    state.rosters.insert(CH.into(), newer.clone());
+    trust::merge_roster_reads(&mut state, [(CH.to_owned(), Some(read(true, &[])))].into(), started);
+    assert_eq!(state.rosters[CH], newer, "a list saved while the read ran is newer: kept");
 }

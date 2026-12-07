@@ -991,11 +991,6 @@ impl Home {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }
-    /// True once a [`Home::sync_deadline`] has passed: a catch-up that ran into it stopped early
-    /// and more messages may be waiting on the relay.
-    pub fn deadline_reached(&self) -> bool {
-        self.past_deadline()
-    }
     pub fn load(&self) -> Result<State> {
         match fs::read_to_string(self.path("state.json")) {
             Ok(s) => Ok(serde_json::from_str(&s)?),
@@ -1834,14 +1829,25 @@ impl Home {
 
     /// One-shot catch-up (used by `inbox`).
     pub async fn sync(&self) -> Result<usize> {
-        let client = self.connected().await?;
-        let result = {
+        self.sync_report().await.0
+    }
+    /// [`Home::sync`], and whether the catch-up ran into [`Home::sync_deadline`] (more messages may
+    /// be waiting). That is decided when the catch-up ends: the member-list read that follows it is
+    /// not part of it and cannot make it `incomplete`.
+    pub async fn sync_report(&self) -> (Result<usize>, bool) {
+        let client = match self.connected().await {
+            Ok(client) => client,
+            Err(e) => return (Err(e), self.past_deadline()),
+        };
+        let result: Result<Vec<String>> = async {
             let _lock = self.lock()?;
             let mut state = self.load()?;
             let result = self.catch_up(&client, &mut state).await;
             self.save(&state)?;
             result
-        };
+        }
+        .await;
+        let incomplete = self.past_deadline();
         if result.is_ok() {
             // Names and roles for `from_name`/`from_role`, with the state lock released: only when
             // a sender is not in the cached list or it is old, and only reads that end before the
@@ -1849,7 +1855,7 @@ impl Home {
             self.refresh_rosters(&client).await;
         }
         client.shutdown().await;
-        Ok(result?.len())
+        (result.map(|r| r.len()), incomplete)
     }
 
     /// Stay connected; reconnect fresh every five minutes. Never returns except on a fatal error.

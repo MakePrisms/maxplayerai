@@ -392,15 +392,19 @@ computed from signed data and the home's own state, never from the text:
 JSON keys are emitted in alphabetical order (`serde_json` without `preserve_order`), so `trusted`
 follows `text`; the fields are flat so a script reads them directly.
 
-**Member names.** `members`, `join`, `send --to` and `trust --members` keep the member list they read in
-team state (`rosters`, the invite key left out). `inbox` reads a team's list again when that team has
+**Member names.** `members`, `join` and `trust --members` keep the member list they read in team
+state (`rosters`, the invite key left out). `inbox` reads a team's list again when that team has
 an unshown message and the cached list is missing, older than an hour, or older than an unshown
 message from a key it does not list (by the same read key `inbox` marks shown with, and a stamp
 ahead of the clock counts as now). It runs after the catch-up with the state lock released, reads
 only the member list, team name and profiles (no add history), waits at most 3 s per request, and
-under a deadline starts only while 4 s are left, so it never makes the catch-up `incomplete`; the
-result is merged under a short lock. A read that fails (no relay key, no list) is marked tried; a
-name not read back keeps the cached one. Follows have no member list: their rows have null names.
+under a deadline starts a request only while 2 s are left and ends it a second before the deadline;
+`incomplete` is decided when the catch-up ends, before this read. The result is merged with the
+list saved at that moment, only if the state lock is free (a `watch` holding it skips the merge),
+and a list another command saved meanwhile is kept. A read that fails (no relay key, no list) is
+marked tried. After a complete profile read the names read are the truth; when profile requests
+ran out of time or failed, a name not read back keeps the cached one, and a member still without a
+name leaves the list stale so the next `inbox` with a new message reads it again. Follows have no member list: their rows have null names.
 
 **Addressing.** `send [--to <npub|hex>]… <team> <text>` (flags before `<team>`, so `send crew "x" --to y`
 still posts the words `--to y`) adds one `["p", <hex>]` per target, at most 20; each must be in the
