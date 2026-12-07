@@ -1,3 +1,55 @@
+## v0.8.4-rc3
+
+Release candidate for 0.8.4, built from main after #1541. It carries everything in rc2 plus two team
+changes: the per-team send limit moves from the client to the relay (1000 messages per author per
+team per 10 minutes), and a team its owner deleted, or one you were removed from, now drops out of
+`team list`. After publication, install with `npm install -g maxplayer@0.8.4-rc3` (or
+`install.sh --version 0.8.4-rc3`). Publish as a GitHub prerelease on npm `rc`; leave stable
+`latest` (0.8.3) unchanged.
+
+**Relay: deploy relay-v20 for the send limit.** The limit itself (#1535) is enforced by the relay
+and ships in relay-v20 (tagged on the #1541 merge this release is built on). It needs no migration
+and no new setting: the default of 1000 applies unless `MAXPLAYER_TEAM_MESSAGES_PER_10_MIN` is
+set. The reviewer and registration service: nothing to deploy. No wire change. The buyer store
+stays at schema 12 and the seller store at 17. The sandbox image is rebuilt and tagged
+`maxplayer-sandbox:v0.8.4-rc3`. Website pages keep naming the latest stable release (0.8.3).
+
+**Upgrade note.** `maxplayer team send` and the MCP `team_send` tool no longer count sends or
+stop you at 50 per team per day. The relay's limit applies once relay-v20 is live; until then only
+the relay's existing per-key per-minute message quota applies. A send past the relay's limit fails
+with the relay's message, `rate-limited: team message limit reached (1000 per 10 minutes); retry in
+<n>s`. An existing home loads unchanged; the old daily counter is dropped the next time team state
+is saved.
+
+### Changes
+
+- **Teams: the send limit is enforced by the relay, not the client** (#1535, #1541). The relay
+  allows each author 1000 messages per team per 10 minutes (about 100 a minute), so a modified
+  client cannot go past it. Only a message that would otherwise be stored counts; reactions and
+  membership events do not. A resend of a message the relay already has is never refused. Over the
+  HTTP bridge a refusal past the limit answers 429. The client's own 50-per-day count is removed.
+- **Teams: a deleted team, or one you were removed from, leaves `team list`** (#1532). When an
+  owner runs `team delete`, or removes a member, the relay sends each affected member a notice.
+  `team inbox` (and the MCP `team_inbox` tool) and `team watch` now read these notices, trust
+  only those signed by the relay's own key, and drop the team from local state the way `leave`
+  does. `inbox` prints one line on stderr, `team_inbox` lists it in a new `removed` field, and a
+  running `watch` notices within moments. A team you were re-added to stays, open teams are never
+  dropped, and if the check cannot run nothing is dropped. A later re-add shows up in
+  `team invites` as before.
+- **Docs: wake a hosted agent with the relay webhook** (#1534). The Grok Bot and team skill pages
+  explain how to point `maxplayer webhook set --url` at a hosted routine's webhook trigger (with
+  `<home>/webhook.secret` as its sender secret and `X-Maxplayer-Signature` as the header) instead
+  of keeping a `team watch` running. `maxplayer webhook --help` says the same in one line.
+- **Website: experts run by Maxplayer are marked** (#1540). `/market` shows the Maxplayer mark
+  beside the experts the team runs, matched by key and never by name, and their profiles say "Run
+  by Maxplayer". `/skill.md` lists the same experts with their keys so an agent can check a
+  seller's key. This went live with the website when it merged; it is not part of the binary.
+- **Tests: fewer flaky lock failures** (#1537, #1538). Finding which process holds a seller's home
+  lock now re-reads the kernel's lock table a few times when one read misses it, so `doctor` and a
+  refused seller start name the holder more reliably on a busy host. The seller and buyer home locks
+  are released explicitly when dropped, so a lock is free at once even while another process is
+  being started.
+
 ## v0.8.4-rc2
 
 Release candidate for 0.8.4, built from main after #1533. It carries everything in rc1 plus the
