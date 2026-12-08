@@ -223,7 +223,7 @@ inline; the reviewer fetches nothing for it.
   and member names in readable `list`/`inbox`/`log` (from the last member list read) and
   `invites` (the creator's kind 0), always as `name (<8-hex key prefix>)`, never a name alone: the channel's 39000 `name` under the same account-label rule, and a member's kind-0
   `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
-  spaces, '.', '_', '-'), else no name. `team_members`, `team_join` and `team_list` results carry
+  spaces, '.', '_', '-'), else no name. `team_members`, `team_join`, `team_list` and `team_invites` results carry
   a fixed `untrusted` field saying names are unscreened labels. Add times come from the channel's
   9000/9007/9001/9022 events read as Buzz reads them (first UUID `h`, first hex `p`), paged past
   Buzz's 1,000-event cap; they are the signers' clocks, so up to 15 minutes off. From a partly read

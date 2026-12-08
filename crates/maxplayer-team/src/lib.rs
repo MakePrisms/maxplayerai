@@ -270,6 +270,15 @@ impl State {
     pub fn member_name(&self, channel: &str, key: &str) -> Option<&str> {
         self.rosters.get(channel)?.members.get(key)?.name.as_deref()
     }
+    /// Whether `label` can name the team `channel` without making [`State::resolve`] ambiguous: no
+    /// other team uses it as its label, and (8+ characters) no other team's channel id starts with it.
+    pub fn label_is_free(&self, channel: &str, label: &str) -> bool {
+        !self
+            .teams
+            .values()
+            .filter(|o| o.channel != channel)
+            .any(|o| o.name == label || (label.len() >= 8 && o.channel.starts_with(label)))
+    }
     pub fn resolve(&self, query: &str) -> Result<&Team> {
         if let Some(t) = self.teams.get(query) {
             return Ok(t);
@@ -1427,7 +1436,7 @@ impl Home {
         let adds = match adds {
             Ok(adds) => adds,
             Err(e) => {
-                client.shutdown().await;
+                close(client).await;
                 return Err(e.into());
             }
         };
@@ -1467,7 +1476,7 @@ impl Home {
         for invite in &mut out {
             invite.creator_name = names.get(&invite.creator).cloned();
         }
-        client.shutdown().await;
+        close(client).await;
         Ok(out)
     }
     /// `members <team>`: who is in a joined private team now, from the relay's own member list
@@ -1586,7 +1595,7 @@ impl Home {
                     let adopt = (t.name == default_label(channel))
                         .then(|| t.team_name.as_deref().and_then(label_from_team_name))
                         .flatten();
-                    if let Some(label) = adopt.filter(|l| !state.teams.values().any(|o| o.name == *l)) {
+                    if let Some(label) = adopt.filter(|l| state.label_is_free(channel, l)) {
                         if let Some(t) = state.teams.get_mut(channel) {
                             t.name = label;
                         }

@@ -957,6 +957,9 @@ mod tests {
         let (code, inbox, err) = captured(&["--home", &b_home, "inbox"]);
         assert_eq!(code, SUCCESS, "{err}");
         assert!(inbox.contains(&format!("[launch-crew] alice-agent ({a8}): hello from a\n")), "{inbox}");
+        let (code, log, err) = captured(&["--home", &b_home, "log", "launch-crew"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(log.contains(&format!("[launch-crew] alice-agent ({a8}): hello from a\n")) && log.contains("[launch-crew] me: hello from b\n"), "{log}");
         // A's side: its own key is "me"; B's profile name breaks the account-label rule, so B is
         // its key prefix alone.
         let (code, _, err) = captured(&["--home", &a_home, "members", "crew"]);

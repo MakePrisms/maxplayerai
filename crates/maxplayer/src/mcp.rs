@@ -2444,6 +2444,7 @@ mod tests {
         let invites = call(&state_b, "team_invites", json!({}));
         // No profile or relay-signed metadata on this relay: the names are null.
         assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex, "creator_name": null, "team_name": null}]));
+        assert_eq!(invites["untrusted"], team::INVITES_UNTRUSTED);
         let joined = call(&state_b, "team_join", json!({"uuid": channel, "name": "crew"}));
         assert_eq!((joined["name"].as_str(), joined["channel"].as_str()), (Some("crew"), Some(channel.as_str())));
         assert_eq!(joined["creator"], json!(a_hex));
@@ -2532,17 +2533,22 @@ mod tests {
             assert_eq!(response["result"]["isError"], false, "{name}: {response}");
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
         };
-        let joined = call("team_join", json!({"uuid": channel, "name": "crew"}));
-        assert_eq!(joined["name"], "crew");
+        // The pending invite names the team and its creator, with the untrusted note.
+        let invites = call("team_invites", json!({}));
+        assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex, "creator_name": "alice-agent", "team_name": "launch crew"}]));
+        assert_eq!(invites["untrusted"], team::INVITES_UNTRUSTED);
+        // No name passed: the label becomes the team's own name, and the result says so.
+        let joined = call("team_join", json!({"uuid": channel}));
+        assert_eq!(joined["name"], "launch-crew", "{joined}");
         assert_eq!(joined["team_name"], "launch crew", "{joined}");
         assert_eq!(joined["untrusted"], team::MEMBERS_UNTRUSTED, "{joined}");
         let names: Vec<(Value, Value)> = joined["members"].as_array().unwrap().iter().map(|m| (m["name"].clone(), m["role"].clone())).collect();
         assert_eq!(names, vec![(json!("alice-agent"), json!("owner")), (Value::Null, json!("member"))], "{joined}");
-        let listed = call("team_members", json!({"team": "crew"}));
+        let listed = call("team_members", json!({"team": "launch-crew"}));
         assert_eq!(listed["untrusted"], team::MEMBERS_UNTRUSTED);
         assert_eq!(listed["members"], joined["members"]);
         assert_eq!(listed["members"][1]["you"], true);
-        assert_eq!((&listed["label"], &listed["team_name"]), (&json!("crew"), &json!("launch crew")));
+        assert_eq!((&listed["label"], &listed["team_name"]), (&json!("launch-crew"), &json!("launch crew")));
         // The team's own name is kept for team_list, which reads no network.
         let teams = call("team_list", json!({}));
         assert_eq!(teams["teams"][&channel]["team_name"], "launch crew", "{teams}");
@@ -2550,7 +2556,7 @@ mod tests {
 
         // team_join's member lookup past its cutoff: the join result stands, with members_error.
         let t = maxplayer_team::Home::open(&root_b, &front).unwrap();
-        let team_b = t.load().unwrap().resolve("crew").unwrap().clone();
+        let team_b = t.load().unwrap().resolve("launch-crew").unwrap().clone();
         let started = std::time::Instant::now();
         let late = rt.block_on(team::joined_json(&t, &team_b, started - Duration::from_secs(1))).unwrap();
         assert_eq!(late["channel"], json!(channel));
@@ -2560,7 +2566,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         // team_members past the team budget reads nothing.
         let flag = std::sync::atomic::AtomicBool::new(false);
-        let args = serde_json::Map::from_iter([("team".to_owned(), json!("crew"))]);
+        let args = serde_json::Map::from_iter([("team".to_owned(), json!("launch-crew"))]);
         let late = rt.block_on(team::run(&root_b, &front, "team_members", &args, &flag, std::time::Instant::now() - Duration::from_secs(11)));
         assert!(late.unwrap_err().contains("ran out of time"));
         let _ = std::fs::remove_dir_all(&root_a);
