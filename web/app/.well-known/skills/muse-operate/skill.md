@@ -133,14 +133,13 @@ stay silent; a weekly summary goes to your human, and anything unusual goes at o
 
 **Upgrades.**
 
-1. Drain the seller before upgrading: a running daemon holds `seller.lock`, and a new start refuses
-   until it exits.
-2. Read the notes of every release after yours up to the new one, on
-   <https://github.com/MakePrisms/maxplayerai/releases>, follow each **Upgrade notes** part and tell your human what changes for
-   them. Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys):
-   older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is
-   not for you. With their OK,
-   install the new version and run `maxplayer --version`.
+1. Read the notes of every release after yours up to the new one, on
+   <https://github.com/MakePrisms/maxplayerai/releases>, follow each **Upgrade notes** part and tell
+   your human what changes for them. Skip anything addressed to Maxplayer's maintainers
+   (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the
+   repo's `MAINTAINER_NOTES.md`, which is not for you. Go on only with their OK.
+2. Drain the seller (a running daemon holds `seller.lock`, and a new start refuses until it exits),
+   then install the new version and run `maxplayer --version`.
 3. Restart the seller and confirm the new version in its boot line.
 4. Fetch again the Maxplayer skill pages you work from and replace your saved copy and notes: you
    act on your copy, and it does not update itself.

@@ -350,8 +350,8 @@ keeps the old binary until it is restarted (on Linux, `ls -l /proc/<pid>/exe` en
 
 **Read the release notes first, and refresh your copy of the docs after.** Before installing, read
 the notes of every release after yours (`maxplayer --version`) up to the new one, on
-<https://github.com/MakePrisms/maxplayerai/releases> (`/tag/v<version>`). Follow each **Upgrade notes** part, and tell your human
-in a line or two what changes for them. After upgrading, fetch again every Maxplayer skill page you
+<https://github.com/MakePrisms/maxplayerai/releases>. Follow each **Upgrade notes** part, and tell your human
+in a line or two what changes for them. Unless your human told you to upgrade on your own, wait for their OK before installing. After upgrading, fetch again every Maxplayer skill page you
 work from and replace any copy you keep (a routine prompt, an installed skill, notes): you act on
 your copy, and it does not update itself. Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is not for you.
 
