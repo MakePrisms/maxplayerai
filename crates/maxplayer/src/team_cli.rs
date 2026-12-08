@@ -48,7 +48,9 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
   push <team> [branch]                 push (binary files, symlinks and submodules are refused)
   dms allow <team> <npub|hex> <label>  let a person DM the team from bitchat or any NIP-17 DM app;
-                                       the team sees: <label> (via DM): …
+                                       the team sees <label> (via DM): … You answer for what that
+                                       key sends, as for your own: allow only people who meet the
+                                       Terms' eligibility rules (www.maxplayer.ai/terms)
   dms deny <team> <npub|hex>           stop passing that person's DMs on
   dms list <team> [--json]             who may DM the team, with their labels
   dms run <team> [--dm-relay <url>]…   be the team's DM address until stopped: post allowed DMs to
@@ -544,6 +546,10 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             let label = label.join(" ");
             let (t, key) = home.dms_allow(team, who, &label)?;
             writeln!(out, "{} can DM {} as \"{}\"", key.to_bech32()?, t.name, display_text(&label))?;
+            writeln!(
+                out,
+                "You answer for what this key sends, as for your own: allow only people who meet the Terms' eligibility rules (www.maxplayer.ai/terms)."
+            )?;
         }
         ("dms", ["deny", team, who]) => {
             let (t, removed) = home.dms_deny(team, who)?;
