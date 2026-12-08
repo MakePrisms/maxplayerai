@@ -2471,7 +2471,7 @@ mod tests {
         assert_eq!(rows[0]["text"], words);
         // The sender fields the client adds from signed data, never from the text.
         assert_eq!(rows[0]["from_is_me"], json!(false), "{inbox}");
-        assert!(rows[0].get("from_name").is_some() && rows[0].get("from_role").is_some(), "{inbox}");
+        assert!(rows[0].get("from_name").is_some() && rows[0].get("from_role").is_none(), "{inbox}");
         // Shown once: the next inbox is empty.
         assert_eq!(call(&state_b, "team_inbox", json!({}))["result"], json!([]));
         let _ = std::fs::remove_dir_all(&root_a);

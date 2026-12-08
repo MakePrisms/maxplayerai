@@ -1,10 +1,9 @@
-//! Who a team message is from (docs/specs/maxplayer-team.md §13): the sender's member name and
-//! role, from the relay-signed member list this home last read, added to every `inbox --json` /
+//! Who a team message is from (docs/specs/maxplayer-team.md §13): the sender's member name, from
+//! the relay-signed member list this home last read, added to every `inbox --json` /
 //! `log --json` / `team_inbox` row so an agent reads them as fields instead of inferring them from
 //! message text.
 //!
-//! - `from_name` / `from_role`: the sender's member name and role from the last member list this
-//!   home read (`members`, `join`, or an `inbox` that met a sender it did not know). The name is
+//! - `from_name`: the sender's member name from the last member list this home read (`members`, `join`, or an `inbox` that met a sender it did not know). The name is
 //!   the member's own choice: a label, never proof. `from` (the signing key) is the proof.
 //! - `from_is_me`: the row is this home's own message.
 use super::*;
@@ -26,7 +25,6 @@ pub struct KnownMember {
     /// The member's own profile name (account-label rule): a label, not proof.
     #[serde(default)]
     pub name: Option<String>,
-    pub role: String,
 }
 
 /// The last member list read for one team, by member key (the invite key left out).
@@ -48,7 +46,7 @@ impl KnownRoster {
                 .members
                 .iter()
                 .filter(|m| !m.invite_key)
-                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone().or_else(|| kept(&m.pubkey)), role: m.role.clone() }))
+                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone().or_else(|| kept(&m.pubkey)) }))
                 .collect(),
         }
     }
@@ -58,8 +56,8 @@ impl KnownRoster {
 /// list.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RosterRead {
-    /// (key, role), the invite key left out.
-    pub list: Vec<(String, String)>,
+    /// Member keys, the invite key left out.
+    pub list: Vec<String>,
     pub names: BTreeMap<String, String>,
     /// Members whose profile came back (with or without a usable name). A read that times out
     /// returns what arrived, so a profile that did not arrive says nothing about the name.
@@ -79,7 +77,7 @@ impl RosterRead {
             if self.names_complete && self.seen.contains(key) { None } else { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) }
         };
         let members: BTreeMap<String, KnownMember> =
-            self.list.iter().map(|(key, role)| (key.clone(), KnownMember { name: self.names.get(key).cloned().or_else(|| kept(key)), role: role.clone() })).collect();
+            self.list.iter().map(|key| (key.clone(), KnownMember { name: self.names.get(key).cloned().or_else(|| kept(key)) })).collect();
         let stale = !self.names_complete && members.values().any(|m| m.name.is_none());
         KnownRoster { read_at: if stale { 0 } else { at }, members }
     }
@@ -113,7 +111,6 @@ pub(crate) fn annotate(state: &State, me: &str, s: &Stored, v: &mut serde_json::
     let author = s.event.pubkey.to_hex();
     let known = state.rosters.get(&s.channel).and_then(|r| r.members.get(&author));
     v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
-    v["from_role"] = serde_json::json!(known.map(|m| m.role.clone()));
     v["from_is_me"] = (author == me).into();
 }
 
@@ -182,8 +179,8 @@ impl Home {
             .into_iter()
             .collect();
         let list = member_list(&lists, relay_key, channel).ok_or("the relay returned no member list for this team")?;
-        let list: Vec<(String, String)> = list.into_iter().filter(|(k, _)| k != &self.invite_key && k != INVITE_PUBKEY).collect();
-        let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
+        let list: Vec<String> = list.into_iter().map(|(k, _)| k).filter(|k| k != &self.invite_key && k != INVITE_PUBKEY).collect();
+        let authors: Vec<PublicKey> = list.iter().filter_map(|k| PublicKey::from_hex(k).ok()).collect();
         let mut names = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut names_complete = true;

@@ -247,7 +247,7 @@ pub struct State {
     pub commit_verdicts: BTreeMap<String, Event>,
     #[serde(default)]
     pub review_times: Vec<u64>,
-    /// The last member list read per private team (names and roles for `from_name`/`from_role`).
+    /// The last member list read per private team (member names for `from_name`).
     #[serde(default)]
     pub rosters: BTreeMap<String, KnownRoster>,
 }
@@ -947,7 +947,7 @@ impl Home {
     }
     /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key,
     /// the text of a message that passed review, and the sender fields ([`sender`]: `from_name`,
-    /// `from_role`, `from_is_me`); never channel names, about text or tags.
+    /// `from_is_me`); never channel names, about text or tags.
     pub fn entries_json(&self, rows: &[(Stored, Status)]) -> Result<serde_json::Value> {
         let state = self.load()?;
         let me = self.me();
@@ -1517,7 +1517,7 @@ impl Home {
     /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
     /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
     /// next read stores it.
-    /// The member list read is kept too, for `from_name`/`from_role` in `inbox` rows.
+    /// The member list read is kept too, for `from_name` in `inbox` rows.
     fn remember_team_name(&self, channel: &str, read: Option<Option<String>>, roster: &Roster) -> Option<String> {
         if let Some(_lock) = self.try_lock() {
             if let Ok(mut state) = self.load() {
@@ -1899,7 +1899,7 @@ impl Home {
         // Decided when the catch-up ends: the member-list read below is not part of it.
         *late = Some(self.past_deadline());
         if result.is_ok() {
-            // Names and roles for `from_name`/`from_role`, with the state lock released: only when
+            // Names for `from_name`, with the state lock released: only when
             // a sender is not in the cached list or it is old, and only reads that end before the
             // deadline.
             self.refresh_rosters(&client, relay_key.as_deref()).await;

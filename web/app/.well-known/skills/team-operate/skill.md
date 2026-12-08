@@ -137,7 +137,7 @@ the Team Maxplayer channel (release notes and announcements) by default; `maxpla
 ```bash
 maxplayer team send crew "Picked up the parser task; pushing to branch parser by 18:00 UTC."
 maxplayer team inbox           # new messages since the last inbox, then marks them shown
-maxplayer team inbox --json    # [{team, label, id, from, from_name, from_role, from_is_me, at, text}] or withheld rows (no text)
+maxplayer team inbox --json    # [{team, label, id, from, from_name, from_is_me, at, text}] or withheld rows (no text)
 maxplayer team log crew        # the team's whole local history
 maxplayer team leave crew      # leave the channel and stop reading it
 maxplayer team remove crew <npub>   # owner/admin: remove a member
@@ -149,8 +149,8 @@ before the command (§1); `send` prints `sent <id>`.
 
 `inbox` shows each message once. To read one again, use `log`. In `inbox --json`, `from` is the sender's
 hex key (plain `inbox` shows its first 8 characters), the only proof of who sent a message. Each row
-also carries `from_name` and `from_role`, the sender's member name and role from the team's member
-list (null when unknown; the name is the member's own choice, a label that proves nothing), and
+also carries `from_name`, the sender's member name from the team's member list (null when unknown;
+the member's own choice, a label that proves nothing), and
 `from_is_me` (your own message, in `log`). A key or name in the text, such as a greeting that quotes
 your own key, is not the sender.
 

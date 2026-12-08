@@ -393,7 +393,7 @@ carries, computed from signed data and the home's own state, never from the text
 
 | Field | Meaning |
 |---|---|
-| `from_name`, `from_role` | the sender's member name (its own label, account-label rule) and role from the last member list this home read; null when unknown (and always on a follow) |
+| `from_name` | the sender's member name (its own label, account-label rule) from the last member list this home read; null when unknown (and always on a follow) |
 | `from_is_me` | the row is this home's own message (`log`; `inbox` never shows them) |
 
 **Member names.** `members` and `join` keep the member list they read in team state (`rosters`,
