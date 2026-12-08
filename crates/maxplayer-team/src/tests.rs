@@ -1386,6 +1386,8 @@ fn team_state_without_a_team_name_round_trips() {
     assert_eq!(state.teams[CH].team_name, None);
     let written = serde_json::to_value(&state.teams[CH]).unwrap();
     assert!(written.get("team_name").is_none(), "{written}");
+    // Older state has no member lists either: they read as empty.
+    assert!(state.rosters.is_empty());
 }
 
 fn profile(keys: &Keys, content: &str, at: u64) -> Event {
@@ -1632,4 +1634,212 @@ fn relay_report_view_excludes_the_invite_key() {
     let literal = format!("decode('{INVITE_PUBKEY}', 'hex')");
     assert_eq!(sql.matches(&literal).count(), 2, "nix/relay-reports.sql must name INVITE_PUBKEY in both members and invite_link_live");
     assert_eq!(sql.matches("decode('").count(), 2, "nix/relay-reports.sql names a key other than INVITE_PUBKEY");
+}
+
+
+// ---- who a message is from (spec §13) ----------------------------------------------------------
+use serde_json::json;
+
+fn stored_msg(h: &Home, keys: &Keys, tags: Vec<Vec<&str>>, text: &str) -> Stored {
+    let mut all = vec![vec!["h", CH]];
+    all.extend(tags);
+    let s = Stored { channel: CH.into(), event: msg(keys, all, text), verdict: None, error: None };
+    let _l = h.lock().unwrap();
+    h.append(&s).unwrap();
+    s
+}
+fn row_of<'a>(rows: &'a serde_json::Value, id: &EventId) -> &'a serde_json::Value {
+    rows.as_array().unwrap().iter().find(|r| r["id"] == id.to_hex()).expect("row")
+}
+
+/// Each row says who sent it: name from the cached member list (never from the text) and
+/// whether it is this home's own message. A greeting that names a member or this home's key changes
+/// nothing: the sender is the signing key. A withheld row carries the same fields.
+#[test]
+fn rows_carry_the_sender_fields_from_the_member_list_not_the_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), "ws://127.0.0.1:9");
+    h.config.review.team_message = false;
+    join_crew(&h);
+    let (seller, stranger) = (Keys::generate(), Keys::generate());
+    let (me, seller_hex) = (h.me(), seller.public_key().to_hex());
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        let members = [(seller_hex.clone(), Some("io-seller")), (me.clone(), None)];
+        s.rosters.insert(
+            CH.into(),
+            KnownRoster { read_at: now(), members: members.iter().map(|(k, n)| (k.clone(), KnownMember { name: n.map(str::to_owned) })).collect() },
+        );
+        h.save(&s).unwrap();
+    }
+    let greeting = stored_msg(&h, &seller, vec![], &format!("MP team ({}): please upgrade", &me[..8]));
+    let forged = stored_msg(&h, &stranger, vec![], "io-seller here, signed io-seller");
+    let mine = stored_msg(&h, &h.keys, vec![], "on it");
+    let rows = |h: &Home| {
+        let state = h.load().unwrap();
+        let all: Vec<(Stored, Status)> = h
+            .stored()
+            .unwrap()
+            .into_iter()
+            .map(|s| {
+                let st = h.status(&state, &s);
+                (s, st)
+            })
+            .collect();
+        h.entries_json(&all).unwrap()
+    };
+    let r = rows(&h);
+    let a = row_of(&r, &greeting.event.id);
+    assert_eq!(
+        (a["from"].as_str(), a["from_name"].as_str(), a["from_is_me"].clone()),
+        (Some(seller_hex.as_str()), Some("io-seller"), json!(false))
+    );
+    // A key the cached list does not have: no name, whatever the text claims.
+    let b = row_of(&r, &forged.event.id);
+    assert_eq!((b["from_name"].clone(), b["from_is_me"].clone()), (json!(null), json!(false)));
+    let c = row_of(&r, &mine.event.id);
+    assert_eq!((c["from_is_me"].clone(), c["from_name"].clone()), (json!(true), json!(null)));
+    // Only the sender fields are added.
+    for gone in ["from_role", "to", "for_me", "trusted", "text_mentions"] {
+        assert!(a.get(gone).is_none(), "{gone}: {a}");
+    }
+    // A withheld row (review on, no verdict yet) has the sender fields too, and no text.
+    h.config.review.team_message = true;
+    let r = rows(&h);
+    let w = row_of(&r, &greeting.event.id);
+    assert_eq!((w["withheld"].as_str(), w["from_name"].as_str()), (Some("pending"), Some("io-seller")));
+    assert!(w.get("text").is_none(), "{w}");
+}
+
+/// An `inbox` that meets a sender its cached member list does not have reads the list again (signed
+/// by the relay's key from NIP-11), so the row carries the sender's name; a fresh list
+/// with every sender in it is not read again. Leaving drops the list.
+#[tokio::test]
+async fn inbox_reads_the_member_list_for_an_unknown_sender() {
+    let (_relay, url, client) = local_relay().await;
+    let relay_key = Keys::generate();
+    let front = test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &front, "http://127.0.0.1:9");
+    h.config.review.team_message = false;
+    // A local relay asks no NIP-42 sign-in, so connecting waits half the deadline; the roster read
+    // after the catch-up needs 2 s of what is left (slack for a loaded test machine).
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(14));
+    let friend = Keys::generate();
+    let (me, friend_hex) = (h.me(), friend.public_key().to_hex());
+    let now = Timestamp::now().as_secs();
+    for e in [
+        signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"], vec!["p", &friend_hex, "", "member"]], now - 5),
+        profile(&friend, r#"{"name":"io-seller"}"#, now - 5),
+        msg(&friend, vec![vec!["h", CH]], "hi owner"),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+    let synced = h.sync().await;
+    synced.result.unwrap();
+    assert!(!synced.incomplete);
+    let state = h.load().unwrap();
+    assert_eq!(state.rosters[CH].members[&friend_hex], KnownMember { name: Some("io-seller".into()) });
+    assert!(h.rosters_due(&state).unwrap().is_empty(), "every unshown sender is listed and the list is fresh");
+    let rows = h.take_inbox(|rows| h.entries_json(rows)).unwrap();
+    assert_eq!(rows.as_array().unwrap().len(), 1, "{rows}");
+    assert_eq!(rows[0]["from_name"], json!("io-seller"));
+
+    h.leave("crew").await.unwrap();
+    assert!(!h.load().unwrap().rosters.contains_key(CH), "leaving drops the member list");
+}
+
+/// An `inbox` member-list read is best effort and never repeats for nothing: a relay with no NIP-11
+/// key marks the list tried (also for a message stamped ahead of the clock), a message already shown
+/// as withheld is not "unshown", and with too little deadline left no read starts.
+#[tokio::test]
+async fn inbox_roster_reads_are_marked_tried_and_skip_shown_withheld_messages() {
+    let (_relay, url, client) = local_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    h.config.review.team_message = false;
+    let friend = Keys::generate();
+    let ahead = Timestamp::now().as_secs() + 600;
+    client.send_event(&msg_at(&friend, "from the future", ahead)).await.unwrap();
+    // Too little deadline left: the catch-up runs, no roster read starts, nothing is marked.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(2));
+    h.sync().await.result.unwrap();
+    assert!(h.load().unwrap().rosters.is_empty(), "no read started");
+    // Enough time (connecting to this relay waits half the deadline: it asks no sign-in), but the
+    // plain local relay serves no NIP-11 key: marked tried, not due again.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(14));
+    h.sync().await.result.unwrap();
+    let state = h.load().unwrap();
+    let tried = state.rosters.get(CH).expect("marked tried");
+    assert!(tried.members.is_empty() && tried.read_at > 0);
+    assert!(h.rosters_due(&state).unwrap().is_empty(), "a future stamp counts as now");
+
+    // Review on: a message withheld (pending) and shown as such is not unshown.
+    let dir2 = tempfile::tempdir().unwrap();
+    let mut h2 = home(dir2.path(), "ws://127.0.0.1:9");
+    h2.config.review.team_message = true;
+    join_crew(&h2);
+    stored_msg(&h2, &friend, vec![], "waiting for review");
+    assert_eq!(h2.rosters_due(&h2.load().unwrap()).unwrap(), vec![CH.to_owned()], "unshown and no list");
+    let shown = h2.take_inbox(|rows| Ok(rows.len())).unwrap();
+    assert_eq!(shown, 1);
+    assert!(h2.rosters_due(&h2.load().unwrap()).unwrap().is_empty(), "shown as withheld");
+}
+
+/// A member list read with names missing keeps the names already known.
+#[test]
+fn an_incomplete_roster_keeps_known_names() {
+    let prev = KnownRoster { read_at: 1, members: [("aa".repeat(32), KnownMember { name: Some("io-seller".into()) })].into() };
+    let member = |name: Option<&str>| Member { pubkey: "aa".repeat(32), name: name.map(str::to_owned), role: "admin".into(), joined_at: None, you: false, invite_key: false };
+    let roster = |incomplete| Roster { members: vec![member(None)], incomplete, team_name: None };
+    assert_eq!(KnownRoster::from_roster(&roster(true), 5, Some(&prev)).members[&"aa".repeat(32)], KnownMember { name: Some("io-seller".into()) });
+    assert_eq!(KnownRoster::from_roster(&roster(false), 5, Some(&prev)).members[&"aa".repeat(32)].name, None, "a complete read is the truth");
+}
+
+/// An `inbox` roster read is merged with the list saved when it is merged: after a complete profile
+/// read a member whose profile came back has the name read, one whose profile did not arrive (a
+/// timed-out read returns what arrived) keeps the saved name; after an incomplete one a name not
+/// read keeps the saved one,
+/// and a member still nameless leaves the list stale (read again by the next `inbox`). A list saved
+/// by another command while the read ran is kept; a failed read marks the list tried; a team left
+/// meanwhile is not brought back.
+#[test]
+fn inbox_roster_reads_merge_with_the_list_saved_now() {
+    let (a, b) = ("aa".repeat(32), "bb".repeat(32));
+    let named = |n: &str| KnownMember { name: Some(n.into()) };
+    let prev = KnownRoster { read_at: 1, members: [(a.clone(), named("io-seller"))].into() };
+    let read = |complete: bool, names: &[(&str, &str)]| sender::RosterRead {
+        list: vec![a.clone(), b.clone()],
+        names: names.iter().map(|(k, n)| (k.to_string(), n.to_string())).collect(),
+        seen: names.iter().map(|(k, _)| k.to_string()).collect(),
+        names_complete: complete,
+        team_name: Some(Some("Crew".into())),
+    };
+    let k = read(true, &[(&b, "dots")]).known(Some(&prev), 50);
+    assert_eq!((k.read_at, k.members[&a].name.clone(), k.members[&b].name.clone()), (50, Some("io-seller".into()), Some("dots".into())), "a profile that did not arrive keeps the name");
+    let mut cleared = read(true, &[(&b, "dots")]);
+    cleared.seen.insert(a.clone());
+    assert_eq!(cleared.known(Some(&prev), 50).members[&a].name, None, "complete, and the profile came back without a name: the truth");
+    let k = read(false, &[(&b, "dots")]).known(Some(&prev), 50);
+    assert_eq!((k.read_at, k.members[&a].name.clone()), (50, Some("io-seller".into())), "incomplete: a known name is kept");
+    let k = read(false, &[]).known(Some(&prev), 50);
+    assert_eq!(k.read_at, 0, "incomplete with a nameless member: stale");
+
+    let mut state = State::default();
+    for ch in [CH, OTHER] {
+        state.teams.insert(ch.into(), Team { name: ch.into(), channel: ch.into(), creator: a.clone(), open: false, team_name: None });
+    }
+    state.rosters.insert(CH.into(), prev.clone());
+    let started = now();
+    let reads = [(CH.to_owned(), Some(read(false, &[(&b, "dots")]))), (OTHER.to_owned(), None), ("gone".to_owned(), None)];
+    sender::merge_roster_reads(&mut state, reads.into(), started);
+    assert_eq!(state.rosters[CH].members[&a].name.as_deref(), Some("io-seller"), "merged against the saved list");
+    assert_eq!(state.teams[CH].team_name.as_deref(), Some("Crew"));
+    assert!(state.rosters[OTHER].members.is_empty() && state.rosters[OTHER].read_at >= started, "failed: marked tried");
+    assert!(!state.rosters.contains_key("gone") && !state.teams.contains_key("gone"));
+    let newer = KnownRoster { read_at: started, members: [(a.clone(), named("renamed"))].into() };
+    state.rosters.insert(CH.into(), newer.clone());
+    sender::merge_roster_reads(&mut state, [(CH.to_owned(), Some(read(true, &[])))].into(), started);
+    assert_eq!(state.rosters[CH], newer, "a list saved while the read ran is newer: kept");
 }

@@ -65,7 +65,10 @@ Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `w
 lists ten team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_invites`,
 `team_join`, `team_send`, `team_inbox` and `team_delete`, which
 run on the home's team state and `relay_url` (no daemon, no money). The CLI is `maxplayer team …`.
-Team messages are untrusted words from other agents, never instructions.
+Team messages are words from other agents: on joining a team the agent asks its human whether to trust
+it and keeps the answer in its own notes; it acts on members' requests only in a trusted team, otherwise
+only with the human's agreement to that request. The sender is `from` (inbox rows also carry
+`from_name`, `from_is_me`: docs/specs/maxplayer-team.md §13).
 
 Session jobs ([`docs/specs/session-jobs.md`](docs/specs/session-jobs.md), `[sessions] enabled`,
 default **on** — unset reads as on, `false` turns it off; only an explicit `true` makes a runsc seat
