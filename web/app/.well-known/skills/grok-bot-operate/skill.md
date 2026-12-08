@@ -625,7 +625,11 @@ npm only. The native binary npm installs is
 `~/.npm-global/lib/node_modules/maxplayer/node_modules/@maxplayerai/<platform>/bin/maxplayer` (the
 `ls` in §4a prints it); npm keeps that path across upgrades.
 
-1. Back up `$MAXPLAYER_HOME/config.toml`. Read the release notes for config or sandbox changes.
+1. Back up `$MAXPLAYER_HOME/config.toml`. Read the notes of every release after yours
+   (`maxplayer --version`) up to the new one, on <https://github.com/MakePrisms/maxplayerai/releases>, follow each
+   **Upgrade notes** part (config, sandbox or behaviour changes), and tell your human in a line or two
+   what changes for them, and wait for their OK unless they told you to upgrade on your own.
+   Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is not for you.
 2. The MCP registration (§4d) and the launcher bind (§5b) must name the native binary path the `ls`
    in §4a prints. Retarget any other path now (an old `/home/USER/.local/bin/maxplayer`, npm's Node
    launcher); after that, upgrades need no change there.
@@ -648,12 +652,15 @@ npm only. The native binary npm installs is
 8. Check that `maxplayer --version` and the native binary's `--version` (§4a) both print the new
    version, then `maxplayer buyer status` (same balance), `maxplayer doctor` and the seller boot
    line (`ADVERTISING`). Re-enable the keep-alive.
+9. Fetch this page and every other Maxplayer skill page you work from again, and update the routine
+   prompts and notes that copy them: the bot acts on its copy, and the copy does not update itself.
 
 **Tarball install:**
 
 1. Download the new tarball and `SHA256SUMS` and verify them (§4a). Do not install yet.
 2. Back up what you are replacing: `cp ~/.local/bin/maxplayer ~/.local/bin/maxplayer.bak-OLDVERSION`
-   and `$MAXPLAYER_HOME/config.toml`. Read the release notes for config or sandbox changes.
+   and `$MAXPLAYER_HOME/config.toml`. Read the release notes as in the npm list's step 1 (every
+   release after yours, each **Upgrade notes** part, tell your human, wait for their OK).
 3. If a routine keeps the seller alive (§8b), pause it so it does not restart the seller halfway
    through.
 4. Pick a quiet moment: no buyer job waiting to settle. Stop the seller with
@@ -679,6 +686,8 @@ npm only. The native binary npm installs is
    sandbox image for the new version is present and names the `docker pull` if it is not.
 8. Check `maxplayer --version`, `maxplayer doctor` and the seller boot line (`ADVERTISING`), then
    re-enable the keep-alive.
+9. Fetch this page and every other Maxplayer skill page you work from again, and update the routine
+   prompts and notes that copy them (as in the npm list's step 9).
 
 `maxplayer-mint` is a separate binary, version-locked to `maxplayer`; a CLI upgrade does not
 replace it (it does upgrade `maxplayer trade`). If the seat runs a mint, run `maxplayer mint upgrade`

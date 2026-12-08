@@ -289,13 +289,17 @@ deadline. On 0.8.1 a failure there leaves the job `awarded` with nothing run unt
 
 The key, the wallet, the job store and team state live under the home. There is no other copy.
 
+0. Read the notes of every release after yours (`$MP --version`) up to the new one, on
+   <https://github.com/MakePrisms/maxplayerai/releases>, follow each **Upgrade notes** part and tell your human what changes for
+   them. Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is not for you.
 1. `$MP buyer status` shows `pending_award_attempts: []`; note the balance.
 2. Stop the daemon by its `pid`. `pgrep -af 'buyer serve'` should then show nothing (the npm
    launcher process exits with it).
 3. Back up (§10).
 4. With your human's OK: `npm install --prefix PROJECT_DIR maxplayer@NEWVERSION`.
 5. Restart detached. Check `$MP --version`, `$MP buyer status` (new `version`, same balance),
-   `$MP account status` and `$MP team list`.
+   `$MP account status` and `$MP team list`. Then fetch again the Maxplayer skill pages you work
+   from and replace your saved copy: you act on it, and it does not update itself.
 6. Refresh the backup. Keep a copy of the old home until the new version has run one full
    scheduled cycle, so you can roll back. Upgrade only by installing a released npm version, never a
    local build.

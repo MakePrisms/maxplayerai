@@ -126,6 +126,15 @@ grep -qE "(^|[^0-9.])${VERSION_RE}([^0-9]|$)" RELEASE_NOTES.md \
     || die "RELEASE_NOTES.md does not name $VERSION — rewrite it for this release; it still describes the previous one"
 echo "ok: RELEASE_NOTES.md names $VERSION"
 
+# The release notes are read by agents upgrading maxplayer, so what only maintainers act on
+# (publishing, relay deploys, schema and image tags) lives in MAINTAINER_NOTES.md, which no release
+# job reads. A bump that forgets it would put those lines back into RELEASE_NOTES.md or lose them.
+[ -f MAINTAINER_NOTES.md ] \
+    || die "MAINTAINER_NOTES.md is missing — maintainer-only release notes (deploys, publishing, schema) go there"
+grep -qxF "## v$VERSION" MAINTAINER_NOTES.md \
+    || die "MAINTAINER_NOTES.md has no '## v$VERSION' section — add this release's maintainer notes (publishing, relay/reviewer deploys, schema, images)"
+echo "ok: MAINTAINER_NOTES.md has a v$VERSION section"
+
 # ── The built binary ────────────────────────────────────────────────────────────────────────────
 # The only check that looks at the artifact instead of the tree. It catches the case the others
 # structurally cannot: an asset carried over from an earlier build.

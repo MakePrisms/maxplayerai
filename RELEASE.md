@@ -102,6 +102,15 @@ fails outright.
    remove its heading: line 1 must read `## v<version>`. Only the `release` job checks line 1, and it
    runs after `publish-images`, so a leftover `## Unreleased` fails the release with the sandbox
    images already pushed.
+
+   **Two notes files.** `RELEASE_NOTES.md`'s top section becomes the GitHub Release body, and agents
+   read it when they upgrade (the operate skills tell them to), so it holds only what an agent or its
+   human needs: a short summary and install line, then `### Upgrade notes` (what to do after
+   upgrading, written as instructions an agent can follow; omit when there is nothing) and
+   `### Changes`. Everything only maintainers act on (prerelease/stable and npm dist-tags, relay and
+   reviewer deploys and `relay-vN` tags, store schema versions, sandbox image tags, website pins)
+   goes in a `## v<version>` section of `MAINTAINER_NOTES.md`, which no release job reads.
+   `scripts/verify-release-version.sh` fails a bump without that section.
 2. **Open a PR from the bump branch to `main` and squash-merge it.** `main` rejects direct pushes, so
    the bump reaches `main` through a PR, and pr-feedback gates the merge:
 
