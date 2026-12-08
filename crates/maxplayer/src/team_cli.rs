@@ -582,6 +582,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             if relays.is_empty() {
                 relays = maxplayer_team::dms::DM_RELAYS.iter().map(|r| (*r).to_owned()).collect();
             }
+            let mut home = home;
             home.dms_run(team, &relays, |line| {
                 let _ = writeln!(out, "{line}");
                 let _ = out.flush();

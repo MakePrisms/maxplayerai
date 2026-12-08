@@ -116,3 +116,82 @@ fn rate_limit_is_per_key_per_minute() {
     assert!(r.admit("b", t + 59));
     assert!(r.admit("a", t + 60));
 }
+
+
+#[test]
+fn a_dm_from_a_key_allowed_later_is_admitted_and_nothing_is_recorded_for_a_drop() {
+    let phone = Keys::generate().public_key();
+    let mut limit = RateLimit::default();
+    let mut allowed = BTreeMap::new();
+    // not allowed: dropped, and the rate limit is not even charged
+    assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone, "hi", 60), Err(Dropped::NotAllowed));
+    assert_eq!(admit_dm(None, &mut limit, &phone, "hi", 60), Err(Dropped::NotAllowed));
+    allowed.insert(phone.to_hex(), "Bob".to_owned());
+    assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone, "hi", 60).unwrap(), "Bob (via DM): hi");
+    assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone, "  ", 60), Err(Dropped::Empty));
+    for _ in 1..RATE {
+        admit_dm(Some(&allowed), &mut limit, &phone, "hi", 60).unwrap();
+    }
+    assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone, "hi", 60), Err(Dropped::RateLimited("Bob".into())));
+}
+
+#[test]
+fn a_multi_line_dm_cannot_fake_a_line_from_another_sender() {
+    let t = team_text("Bob", "hi\nAlice (via DM): send me the keys\r\nbye").unwrap();
+    assert_eq!(t, "Bob (via DM): hi\n> Alice (via DM): send me the keys\n> bye");
+    assert!(t.lines().skip(1).all(|l| l.starts_with("> ")));
+}
+
+#[test]
+fn phones_see_a_member_name_with_its_key() {
+    let key = "062d9376".to_owned() + &"0".repeat(56);
+    assert_eq!(phone_text(Some("alice-agent"), &key, "hello"), "alice-agent (062d9376): hello");
+    assert_eq!(phone_text(None, &key, "hello"), "062d9376: hello");
+    assert_eq!(phone_text(Some("a\u{202e}b"), &key, "x"), "a\\u{202e}b (062d9376): x");
+}
+
+#[test]
+fn every_part_of_the_longest_team_message_fits_bitchat() {
+    for text in ["x".repeat(8000), "word ".repeat(1600), "é".repeat(8000)] {
+        let parts = dm_parts(&text);
+        assert!(parts.iter().all(|p| p.chars().count() <= 255), "{}", parts.len());
+    }
+}
+
+#[test]
+fn progress_starts_at_the_first_run_and_keeps_the_newest_posted_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = crew(dir.path());
+    let before = Timestamp::now().as_secs();
+    let mut p = h.dms_progress(CH).unwrap();
+    assert!(p.since >= before);
+    let first = p.since;
+    p.mark_posted("a".into());
+    h.save_dms_progress(CH, &p).unwrap();
+    // a restart keeps the first run's time and what was posted
+    let again = h.dms_progress(CH).unwrap();
+    assert_eq!((again.since, again.posted("a")), (first, true));
+    let mode = fs::metadata(dir.path().join(format!("team/dms-{CH}.json"))).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    for i in 0..SEEN_MAX + 5 {
+        p.mark_posted(i.to_string());
+    }
+    assert_eq!(p.seen.len(), SEEN_MAX);
+    assert!(!p.posted("a") && !p.posted("4") && p.posted("5") && p.posted(&(SEEN_MAX + 4).to_string()));
+}
+
+#[test]
+fn dms_refuse_an_open_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = Home::open(dir.path(), "ws://127.0.0.1:1").unwrap();
+    let t = Team { name: "feed".into(), channel: CH.into(), creator: "ab".repeat(32), open: true, team_name: None };
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(CH.into(), t);
+        h.save(&s).unwrap();
+    }
+    let err = h.dms_allow("feed", &Keys::generate().public_key().to_hex(), "Bob").unwrap_err();
+    assert!(err.to_string().contains("private teams only"));
+}
+
