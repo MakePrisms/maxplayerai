@@ -31,7 +31,8 @@ const PUBLISH_WAIT: Duration = Duration::from_secs(10);
 const SEEN_MAX: usize = 20_000;
 /// Gift wraps already looked at in this run (one wrap arrives once per relay).
 const WRAPS_SEEN_MAX: usize = 50_000;
-/// DMs waiting in memory between the relay listener and the loop; more are dropped and logged.
+/// Gift wraps waiting between the relay listener and the loop, and DMs waiting for the team relay;
+/// more are dropped and counted in the log.
 const QUEUE: usize = 1024;
 
 /// `team/dms.json`: per team channel, allowed keys (hex) and their labels.
@@ -46,21 +47,38 @@ pub struct Allowed {
 pub struct Progress {
     /// Messages (either way) created before the first run are never sent.
     pub since: u64,
-    /// Rumor ids posted to the team, oldest first.
+    /// No DM created before this is posted: one second past the newest rumor time ever dropped
+    /// from `seen`, so a forgotten id can never be posted again.
     #[serde(default)]
-    pub seen: Vec<String>,
+    pub floor: u64,
+    /// Rumor ids posted to the team with their rumor times, oldest first.
+    #[serde(default)]
+    pub seen: Vec<(String, u64)>,
+    #[serde(skip)]
+    ids: BTreeSet<String>,
 }
 impl Progress {
     pub fn posted(&self, id: &str) -> bool {
-        self.seen.iter().any(|s| s == id)
+        self.ids.contains(id)
     }
-    /// Record a posted rumor id, keeping the newest [`SEEN_MAX`].
-    pub fn mark_posted(&mut self, id: String) {
-        self.seen.push(id);
+    /// Record a posted rumor id and its rumor time, keeping the newest [`SEEN_MAX`].
+    pub fn mark_posted(&mut self, id: String, at: u64) {
+        self.ids.insert(id.clone());
+        self.seen.push((id, at));
         if self.seen.len() > SEEN_MAX {
             let drop = self.seen.len() - SEEN_MAX;
-            self.seen.drain(..drop);
+            for (old, old_at) in self.seen.drain(..drop) {
+                self.ids.remove(&old);
+                self.floor = self.floor.max(old_at + 1);
+            }
         }
+    }
+    /// The oldest rumor time a DM may have: after the first run, after every forgotten id, and
+    /// at most [`WRAP_LOOKBACK`] before the newest DM posted, so a restart re-reads days, not the
+    /// whole history.
+    pub fn dm_floor(&self) -> u64 {
+        let newest = self.seen.iter().map(|(_, at)| *at).max().unwrap_or(0);
+        self.since.max(self.floor).max(newest.saturating_sub(WRAP_LOOKBACK))
     }
 }
 
@@ -144,8 +162,9 @@ impl RateLimit {
 }
 
 /// Open one gift wrap addressed to `keys`: the sender, rumor id and text of a NIP-17 DM (kind 14)
-/// whose rumor author is the key that signed the seal, created at or after `since`.
-pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<(PublicKey, EventId, String), Dropped> {
+/// whose rumor author is the key that signed the seal, created at or after `since`, with the
+/// rumor's time.
+pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<(PublicKey, EventId, u64, String), Dropped> {
     use nostr_sdk::nostr::nips::nip59::{Error as WrapError, UnwrappedGift};
     let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
         WrapError::SenderMismatch => Dropped::Forged,
@@ -163,7 +182,7 @@ pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Resu
         return Err(Dropped::Old);
     }
     let id = rumor.id();
-    Ok((gift.sender, id, rumor.content))
+    Ok((gift.sender, id, rumor.created_at.as_secs(), rumor.content))
 }
 
 /// Whether one opened DM goes to the team, and as what: allowed sender, under the rate limit,
@@ -216,6 +235,7 @@ fn read_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Resul
 /// A DM accepted for the team but not posted yet (the team relay refused or was unreachable).
 struct Pending {
     id: String,
+    at: u64,
     label: String,
     body: String,
 }
@@ -264,6 +284,7 @@ impl Home {
     /// `team/dms-<channel>.json`, with `since` set on the first run.
     pub fn dms_progress(&self, channel: &str) -> Result<Progress> {
         let mut p: Progress = read_or_default(&self.path(&format!("dms-{channel}.json")))?;
+        p.ids = p.seen.iter().map(|(id, _)| id.clone()).collect();
         if p.since == 0 {
             p.since = now();
             self.save_dms_progress(channel, &p)?;
@@ -286,6 +307,7 @@ impl Home {
         self.lock_wait = Some(WATCH_LOCK_WAIT);
         let mut progress = self.dms_progress(&t.channel)?;
         let since = progress.since;
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
 
         let client = Client::builder().signer(self.keys.clone()).build();
         for r in relays {
@@ -309,9 +331,11 @@ impl Home {
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(QUEUE);
         let mut notes = client.notifications();
+        let lost_in_listener = lost.clone();
         let listener = tokio::spawn(async move {
+            use std::sync::atomic::Ordering::Relaxed;
+            let lost = lost_in_listener;
             let mut wraps_seen: BTreeSet<EventId> = BTreeSet::new();
-            let mut lost = 0u64;
             loop {
                 match notes.recv().await {
                     Ok(RelayPoolNotification::Event { event, .. }) if event.kind == Kind::GiftWrap => {
@@ -319,17 +343,19 @@ impl Home {
                             wraps_seen.clear();
                         }
                         if wraps_seen.insert(event.id) && tx.try_send(*event).is_err() {
-                            lost += 1;
+                            lost.fetch_add(1, Relaxed);
                         }
                     }
-                    Ok(RelayPoolNotification::Shutdown) => return lost,
+                    Ok(RelayPoolNotification::Shutdown) => return,
                     Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => lost += n,
-                    Err(_) => return lost,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                        lost.fetch_add(n, Relaxed);
+                    }
+                    Err(_) => return,
                 }
             }
         });
-        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me).since(Timestamp::from(since.saturating_sub(WRAP_LOOKBACK)));
+        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me).since(Timestamp::from(progress.dm_floor().saturating_sub(WRAP_LOOKBACK)));
         client.subscribe(filter, None).await?;
 
         let mut limit = RateLimit::default();
@@ -339,7 +365,7 @@ impl Home {
             tokio::select! {
                 wrap = rx.recv() => {
                     let Some(wrap) = wrap else { break Err("the DM relay listener stopped".into()) };
-                    let (sender, id, text) = match open_dm(&self.keys, &wrap, since).await {
+                    let (sender, id, at, text) = match open_dm(&self.keys, &wrap, progress.dm_floor()).await {
                         Ok(dm) => dm,
                         Err(Dropped::Forged) => { log("dropped a DM whose seal and rumor authors differ"); continue }
                         Err(_) => continue,
@@ -350,9 +376,12 @@ impl Home {
                     }
                     let allowed = self.dms_allowed()?;
                     match admit_dm(allowed.teams.get(&t.channel), &mut limit, &sender, &text, now()) {
+                        Ok(_) if pending.len() >= QUEUE => {
+                            lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
                         Ok(body) => {
                             let label = allowed.teams[&t.channel][&sender.to_hex()].clone();
-                            pending.push(Pending { id, label, body });
+                            pending.push(Pending { id, at, label, body });
                         }
                         Err(Dropped::NotAllowed) => log(&format!("dropped a DM from {} (not allowed)", short(&sender.to_hex()))),
                         Err(Dropped::RateLimited(l)) => log(&format!("dropped a DM from {} (over {RATE} a minute)", display_text(&l))),
@@ -361,6 +390,10 @@ impl Home {
                     self.post_pending(&t.channel, &mut pending, &mut progress, &mut log).await?;
                 }
                 _ = tick.tick() => {
+                    let dropped = lost.swap(0, std::sync::atomic::Ordering::Relaxed);
+                    if dropped > 0 {
+                        log(&format!("dropped {dropped} DM(s): the queue was full (the team relay is slow or down)"));
+                    }
                     self.post_pending(&t.channel, &mut pending, &mut progress, &mut log).await?;
                     let synced = self.sync().await;
                     if let Err(e) = synced.result {
@@ -406,7 +439,7 @@ impl Home {
             match self.send(channel, &p.body).await {
                 Ok(_) => {
                     log(&format!("team <- {}", display_text(&p.label)));
-                    progress.mark_posted(p.id.clone());
+                    progress.mark_posted(p.id.clone(), p.at);
                     done += 1;
                 }
                 Err(e) => {

@@ -44,8 +44,9 @@ async fn a_dm_opens_to_its_sender_and_text_and_forged_old_or_foreign_ones_do_not
     let phone = Keys::generate();
     let now = Timestamp::now().as_secs();
     let wrap = EventBuilder::private_msg(&phone, address.public_key(), "hi team", Vec::<Tag>::new()).await.unwrap();
-    let (sender, _, text) = open_dm(&address, &wrap, now - 60).await.unwrap();
+    let (sender, _, at, text) = open_dm(&address, &wrap, now - 60).await.unwrap();
     assert_eq!((sender, text.as_str()), (phone.public_key(), "hi team"));
+    assert!(at >= now - 1);
 
     // created before the first run: not sent
     assert_eq!(open_dm(&address, &wrap, now + 60).await.unwrap_err(), Dropped::Old);
@@ -177,18 +178,26 @@ fn progress_starts_at_the_first_run_and_keeps_the_newest_posted_ids() {
     let mut p = h.dms_progress(CH).unwrap();
     assert!(p.since >= before);
     let first = p.since;
-    p.mark_posted("a".into());
+    p.mark_posted("a".into(), first + 1);
     h.save_dms_progress(CH, &p).unwrap();
     // a restart keeps the first run's time and what was posted
     let again = h.dms_progress(CH).unwrap();
     assert_eq!((again.since, again.posted("a")), (first, true));
+    assert_eq!(again.dm_floor(), first);
     let mode = fs::metadata(dir.path().join(format!("team/dms-{CH}.json"))).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o600);
     for i in 0..SEEN_MAX + 5 {
-        p.mark_posted(i.to_string());
+        p.mark_posted(i.to_string(), first + 10 + i as u64);
     }
     assert_eq!(p.seen.len(), SEEN_MAX);
     assert!(!p.posted("a") && !p.posted("4") && p.posted("5") && p.posted(&(SEEN_MAX + 4).to_string()));
+    // a forgotten id can never come back: the floor passes the newest time dropped ("4" at +14)
+    assert_eq!(p.floor, first + 15);
+    assert!(p.dm_floor() >= first + 15);
+    // and a restart re-reads days, not the whole history
+    let mut old = Progress { since: 1_000, ..Default::default() };
+    old.mark_posted("x".into(), 1_000 + 30 * 86400);
+    assert_eq!(old.dm_floor(), 1_000 + 27 * 86400);
 }
 
 #[test]
