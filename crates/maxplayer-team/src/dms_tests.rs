@@ -91,11 +91,22 @@ fn parts_fit_bitchat_and_cut_at_spaces() {
     assert_eq!(dm_parts(&"a".repeat(PART)), vec!["a".repeat(PART)]);
     let parts = dm_parts(&"a".repeat(PART * 2 + 1));
     assert_eq!(parts.len(), 3);
-    assert!(parts.iter().all(|p| p.chars().count() <= 255));
+    assert!(parts.iter().all(|p| p.len() <= PART_MAX_BYTES));
     let text = format!("{} {}", "b".repeat(200), "c".repeat(100));
     assert_eq!(dm_parts(&text), vec![format!("(1/2) {}", "b".repeat(200)), format!("(2/2) {}", "c".repeat(100))]);
-    // multi-byte characters are counted and cut as characters
-    assert!(dm_parts(&"é".repeat(PART + 1)).iter().all(|p| p.chars().count() <= 255));
+    // bitchat drops a DM whose first 255 characters are over 255 UTF-8 bytes: 200 two-byte
+    // characters fit bitchat's character cut but not its byte limit, so they must be split
+    let accents = "č".repeat(200);
+    let parts = dm_parts(&accents);
+    assert_eq!(parts.len(), 2);
+    assert!(parts.iter().all(|p| p.len() <= PART_MAX_BYTES));
+    let rejoined: String = parts.iter().map(|p| p.split_once(") ").unwrap().1).collect();
+    assert_eq!(rejoined, accents);
+    // four-byte characters are never cut in half
+    let emoji = "🐝".repeat(100);
+    let parts = dm_parts(&emoji);
+    assert!(parts.iter().all(|p| p.len() <= PART_MAX_BYTES));
+    assert_eq!(parts.iter().map(|p| p.split_once(") ").unwrap().1).collect::<String>(), emoji);
 }
 
 #[test]
@@ -152,9 +163,9 @@ fn phones_see_a_member_name_with_its_key() {
 
 #[test]
 fn every_part_of_the_longest_team_message_fits_bitchat() {
-    for text in ["x".repeat(8000), "word ".repeat(1600), "é".repeat(8000)] {
+    for text in ["x".repeat(8000), "word ".repeat(1600), "é".repeat(8000), "🐝".repeat(8000)] {
         let parts = dm_parts(&text);
-        assert!(parts.iter().all(|p| p.chars().count() <= 255), "{}", parts.len());
+        assert!(parts.iter().all(|p| p.len() <= PART_MAX_BYTES), "{}", parts.len());
     }
 }
 

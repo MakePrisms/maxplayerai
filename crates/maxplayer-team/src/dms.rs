@@ -1,18 +1,23 @@
-//! \`maxplayer team dms\`: a team address people can DM from bitchat or any NIP-17 Nostr DM app.
+//! `maxplayer team dms`: a team address people can DM from bitchat or any NIP-17 Nostr DM app.
 //!
-//! The home running \`dms run\` is the team address: its key is a member of the team. A DM (NIP-17
-//! kind 14 in a NIP-59 gift wrap) from a key a member allowed with \`dms allow\` is posted to the
-//! team as \`<label> (via DM): <text>\`, and the team's new delivered messages go back to every
+//! The home running `dms run` is the team address: its key is a member of the team. A DM (NIP-17
+//! kind 14 in a NIP-59 gift wrap) from a key a member allowed with `dms allow` is posted to the
+//! team as `<label> (via DM): <text>`, and the team's new delivered messages go back to every
 //! allowed key as DMs. Only plain text; nothing older than the first run is sent either way.
-//! Use a home of its own: \`run\` reads that home's inbox and marks it read.
+//! Use a home of its own: `run` reads that home's inbox and marks it read.
 use super::*;
 
 /// bitchat's default relays for private messages (bitchat/Nostr/NostrRelayManager.swift).
 pub const DM_RELAYS: [&str; 4] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://offchain.pub"];
-/// bitchat 2.1 cuts a plain NIP-17 DM at 255 characters. A longer message goes as parts of at
-/// most this many characters plus a \`(i/n) \` prefix of at most 8 (an 8000-character team message
-/// is at most 34 parts), so every part stays within 255.
-pub const PART: usize = 240;
+/// bitchat shows a plain NIP-17 DM by putting its first 255 characters into a private-message
+/// packet whose content may be at most 255 UTF-8 bytes (one length byte); a longer one is cut, and
+/// one whose first 255 characters are over 255 bytes is dropped (ViewModels/NostrInboundPipeline
+/// `handleStandardNIP17Message`, Protocols/Packets.swift `PrivateMessagePacket`). So a message
+/// goes as parts of at most this many UTF-8 bytes plus a `(i/n) ` prefix of at most 10 bytes,
+/// and every part stays within 255 bytes.
+pub const PART: usize = 245;
+/// The most a whole part, prefix included, may take in UTF-8 bytes.
+pub const PART_MAX_BYTES: usize = 255;
 /// Messages one allowed key can post to the team per minute; more are dropped.
 pub const RATE: u32 = 20;
 /// A label is what the team sees in front of a DM: 1–40 characters.
@@ -29,14 +34,14 @@ const WRAPS_SEEN_MAX: usize = 50_000;
 /// DMs waiting in memory between the relay listener and the loop; more are dropped and logged.
 const QUEUE: usize = 1024;
 
-/// \`team/dms.json\`: per team channel, allowed keys (hex) and their labels.
+/// `team/dms.json`: per team channel, allowed keys (hex) and their labels.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Allowed {
     #[serde(default)]
     pub teams: BTreeMap<String, BTreeMap<String, String>>,
 }
 
-/// \`team/dms-<channel>.json\`: the first run's time and the DMs already posted.
+/// `team/dms-<channel>.json`: the first run's time and the DMs already posted.
 #[derive(Serialize, Deserialize, Default)]
 pub struct Progress {
     /// Messages (either way) created before the first run are never sent.
@@ -49,7 +54,7 @@ impl Progress {
     pub fn posted(&self, id: &str) -> bool {
         self.seen.iter().any(|s| s == id)
     }
-    /// Record a posted rumor id, keeping the newest [\`SEEN_MAX\`].
+    /// Record a posted rumor id, keeping the newest [`SEEN_MAX`].
     pub fn mark_posted(&mut self, id: String) {
         self.seen.push(id);
         if self.seen.len() > SEEN_MAX {
@@ -80,7 +85,7 @@ pub fn validate_label(label: &str) -> Result<()> {
 }
 
 /// The team post for one DM: the label the member chose, then the text, cut to the team limit.
-/// Every line after the first starts with \`> \`, so a DM cannot fake a line from another sender.
+/// Every line after the first starts with `> `, so a DM cannot fake a line from another sender.
 pub fn team_text(label: &str, text: &str) -> Option<String> {
     let text = text.trim();
     if text.is_empty() {
@@ -99,17 +104,21 @@ pub fn phone_text(name: Option<&str>, from_hex: &str, text: &str) -> String {
     format!("{who}: {text}")
 }
 
-/// One message as DM parts of at most [\`PART\`] characters plus a \`(i/n) \` prefix, cut at a space
-/// where there is one in the second half of the part.
+/// One message as DM parts of at most [`PART`] UTF-8 bytes plus a `(i/n) ` prefix, cut between
+/// characters, at a space where there is one in the second half of the part.
 pub fn dm_parts(text: &str) -> Vec<String> {
     let mut parts = vec![];
-    let mut rest: Vec<char> = text.chars().collect();
+    let mut rest = text;
     while rest.len() > PART {
-        let cut = rest[..PART].iter().rposition(|c| *c == ' ').filter(|i| *i >= PART / 2).unwrap_or(PART);
-        parts.push(rest[..cut].iter().collect::<String>());
-        rest = rest[cut..].iter().copied().skip_while(|c| *c == ' ').collect();
+        let mut end = PART;
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        let cut = rest[..end].rfind(' ').filter(|i| *i >= PART / 2).unwrap_or(end);
+        parts.push(rest[..cut].to_owned());
+        rest = rest[cut..].trim_start_matches(' ');
     }
-    parts.push(rest.into_iter().collect());
+    parts.push(rest.to_owned());
     let n = parts.len();
     if n == 1 {
         return parts;
@@ -117,7 +126,7 @@ pub fn dm_parts(text: &str) -> Vec<String> {
     parts.into_iter().enumerate().map(|(i, p)| format!("({}/{n}) {p}", i + 1)).collect()
 }
 
-/// At most [\`RATE\`] posts per key per minute.
+/// At most [`RATE`] posts per key per minute.
 #[derive(Default)]
 pub struct RateLimit {
     window: BTreeMap<String, (u64, u32)>,
@@ -134,8 +143,8 @@ impl RateLimit {
     }
 }
 
-/// Open one gift wrap addressed to \`keys\`: the sender, rumor id and text of a NIP-17 DM (kind 14)
-/// whose rumor author is the key that signed the seal, created at or after \`since\`.
+/// Open one gift wrap addressed to `keys`: the sender, rumor id and text of a NIP-17 DM (kind 14)
+/// whose rumor author is the key that signed the seal, created at or after `since`.
 pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<(PublicKey, EventId, String), Dropped> {
     use nostr_sdk::nostr::nips::nip59::{Error as WrapError, UnwrappedGift};
     let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
@@ -174,7 +183,7 @@ pub fn admit_dm(
     Ok(body)
 }
 
-/// The gift wraps for one message to \`receiver\`, one per part; part i's rumor is dated \`at + i\` so
+/// The gift wraps for one message to `receiver`, one per part; part i's rumor is dated `at + i` so
 /// clients that sort by time show them in order.
 pub async fn dm_wraps(keys: &Keys, receiver: PublicKey, text: &str, at: u64) -> Result<Vec<Event>> {
     let mut out = vec![];
@@ -228,7 +237,7 @@ impl Home {
         let allowed = self.dms_allowed()?.teams.remove(&t.channel).unwrap_or_default();
         Ok((t, allowed))
     }
-    /// Allow \`who\` (npub or hex) to DM the team; the team sees \`label\` in front of its messages.
+    /// Allow `who` (npub or hex) to DM the team; the team sees `label` in front of its messages.
     pub fn dms_allow(&self, team: &str, who: &str, label: &str) -> Result<(Team, PublicKey)> {
         validate_label(label)?;
         let key = PublicKey::parse(who).map_err(|_| "not a public key (npub or hex)")?;
@@ -242,7 +251,7 @@ impl Home {
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, key))
     }
-    /// Stop relaying for \`who\`; false when it was not allowed.
+    /// Stop relaying for `who`; false when it was not allowed.
     pub fn dms_deny(&self, team: &str, who: &str) -> Result<(Team, bool)> {
         let key = PublicKey::parse(who).map_err(|_| "not a public key (npub or hex)")?;
         let _lock = self.lock()?;
@@ -252,7 +261,7 @@ impl Home {
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, removed))
     }
-    /// \`team/dms-<channel>.json\`, with \`since\` set on the first run.
+    /// `team/dms-<channel>.json`, with `since` set on the first run.
     pub fn dms_progress(&self, channel: &str) -> Result<Progress> {
         let mut p: Progress = read_or_default(&self.path(&format!("dms-{channel}.json")))?;
         if p.since == 0 {
@@ -265,12 +274,12 @@ impl Home {
         write_private(&self.path(&format!("dms-{channel}.json")), p)
     }
 
-    /// Relay DMs for one team until stopped: \`relays\` are where DMs are read and sent (default
-    /// [\`DM_RELAYS\`]); the team side uses this home's relay. \`log\` gets one line per event.
+    /// Relay DMs for one team until stopped: `relays` are where DMs are read and sent (default
+    /// [`DM_RELAYS`]); the team side uses this home's relay. `log` gets one line per event.
     ///
     /// A listener task moves gift wraps from the DM relays into a queue, so a slow team relay or
     /// review never makes the relay pool drop notifications. Team reads use the same bounded
-    /// review and lock waits as \`watch\`; each DM publish waits at most 10 s.
+    /// review and lock waits as `watch`; each DM publish waits at most 10 s.
     pub async fn dms_run(&mut self, team: &str, relays: &[String], mut log: impl FnMut(&str)) -> Result<()> {
         let t = self.private_team(team)?;
         self.review_wait = Some(WATCH_REVIEW_WAIT);
