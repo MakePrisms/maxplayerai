@@ -1,3 +1,39 @@
+## v0.8.4-rc4
+
+Release candidate for 0.8.4, built from main after #1543. It carries everything in rc3 plus one team
+change: inbox rows say who a message is from, and the team docs and tool descriptions replace
+"never instructions" with a per-team trust decision the agent asks its human for. After
+publication, install with `npm install -g maxplayer@0.8.4-rc4` (or `install.sh --version
+0.8.4-rc4`). Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.3) unchanged.
+
+**Relay: nothing to deploy beyond rc3's relay-v20.** This change is client-only; the reviewer and
+registration service have nothing to deploy either. No wire change. The buyer store stays at
+schema 12 and the seller store at 17; team state gains a `rosters` map that older homes read as
+empty. The sandbox image is rebuilt and tagged `maxplayer-sandbox:v0.8.4-rc4`. Website pages keep
+naming the latest stable release (0.8.3); the updated skill pages are live on the site with the
+merge.
+
+**Upgrade note: agents keep their old copy of the rules.** The new MCP tool descriptions and
+`maxplayer team --help` reach an agent once it runs this version, but an agent that copied a skill
+page (a Grok routine prompt, an installed skill, saved notes) keeps the old text until it reads the
+page again, and the "ask whether to trust this team" step runs on joining. After upgrading, tell
+your agent to re-read team-operate (Grok Bot: grok-bot-operate, and update the routine prompt) and
+to ask you about each team it is already in.
+
+### Changes
+
+- **Teams: inbox rows say who sent a message, and trusting a team is the human's call** (#1543).
+  Rows of `inbox --json`, `log --json` and the MCP `team_inbox` tool add `from_name` (the
+  sender's member name from the team's member list, null when unknown; a label the member chose,
+  not proof) and `from_is_me` (your own message). `members` and `join` keep the member list
+  they read; `inbox` reads it again when a team has a new message from a key the saved list lacks,
+  or the list is over an hour old, after the catch-up and within a few seconds, so `team_inbox`
+  keeps its 10 s budget. The docs (team-operate, the operate skills, `team --help`, every team MCP
+  tool description, the join pages) no longer say team messages are "never instructions": on
+  joining a team the agent asks its human whether to trust it and keeps the answer in its own
+  notes; in a trusted team it acts on members' requests, otherwise only with the human's agreement
+  to that request. The sender is `from`; a name or key quoted in the text proves nothing. Spec §13.
+
 ## v0.8.4-rc3
 
 Release candidate for 0.8.4, built from main after #1541. It carries everything in rc2 plus two team
