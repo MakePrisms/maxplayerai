@@ -211,6 +211,10 @@ pub struct Dm {
 /// and a zlib-compressed payload are read; padding after the payload is ignored.
 pub fn bitchat_payload(packet: &str) -> Option<Vec<u8>> {
     use base64::Engine;
+    // a packet is a little over its payload: anything far larger is not decoded at all
+    if packet.len() > PACKET_MAX * 2 {
+        return None;
+    }
     let packet = packet.trim_end_matches('=').replace('+', "-").replace('/', "_");
     let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(packet).ok()?;
     let number = |b: &[u8]| b.iter().fold(0usize, |n, x| n << 8 | *x as usize);
@@ -251,6 +255,8 @@ pub fn bitchat_message(payload: &[u8]) -> Option<(String, String)> {
         return None;
     }
     let (mut mid, mut text) = (None, None);
+    // a single byte left after the last entry is ignored, as bitchat's reader does
+    // (`allowTrailingHeaderRemainder`)
     while rest.len() >= 2 {
         let len = rest[1] as usize;
         let value = String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()?;

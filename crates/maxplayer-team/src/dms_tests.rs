@@ -377,7 +377,8 @@ async fn bitchat_messages_open_with_their_ids_and_receipts_are_packets() {
     assert_eq!(&bytes[22..], b"\x03m-1");
     assert_eq!(bitchat_payload(receipt.strip_prefix("bitchat1:").unwrap()).unwrap(), b"\x03m-1");
     // a receipt (or any packet that is not a private message, or garbage) is not text for the team
-    for content in [receipt, "bitchat1:AQEAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), "bitchat1:!!".into()] {
+    let huge = format!("bitchat1:{}", "A".repeat(PACKET_MAX * 2 + 1));
+    for content in [receipt, "bitchat1:AQEAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), "bitchat1:!!".into(), huge] {
         assert_eq!(open_dm(&address, &wrap_of(content, vec![]).await.unwrap(), 0).await.unwrap_err(), Dropped::Packet);
     }
 }
