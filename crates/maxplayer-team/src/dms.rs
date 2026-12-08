@@ -585,14 +585,18 @@ impl Home {
                             continue;
                         }
                     };
-                    let mut sent = 0;
+                    let mut accepted = vec![];
                     for w in &wraps {
-                        let publish = client.send_event_to(relays.iter().map(String::as_str), w);
-                        if matches!(tokio::time::timeout(PUBLISH_WAIT, publish).await, Ok(Ok(_))) {
-                            sent += 1;
-                        }
+                        accepted.push(publish_dm(client, relays, w).await);
                     }
-                    maxplayer_core::opline!("team dms: DM -> {} ({sent}/{} part(s) sent)", short(&key), wraps.len());
+                    let sent = accepted.iter().filter(|n| **n > 0).count();
+                    let fewest = accepted.iter().min().copied().unwrap_or(0);
+                    maxplayer_core::opline!(
+                        "team dms: DM -> {} ({sent}/{} part(s) sent; each on at least {fewest} of {} relays)",
+                        short(&key),
+                        wraps.len(),
+                        relays.len()
+                    );
                 }
             }
             if changed {
@@ -629,6 +633,26 @@ impl Home {
         pending.drain(..done);
         Ok(())
     }
+}
+
+/// Publish one gift wrap to every DM relay at once, each waiting at most [`PUBLISH_WAIT`], so an
+/// unreachable relay neither delays the others nor hides that they took it; how many accepted it.
+async fn publish_dm(client: &Client, relays: &[String], wrap: &Event) -> usize {
+    let mut tries = tokio::task::JoinSet::new();
+    for r in relays {
+        let (client, relay, wrap) = (client.clone(), r.clone(), wrap.clone());
+        tries.spawn(async move {
+            matches!(
+                tokio::time::timeout(PUBLISH_WAIT, client.send_event_to([relay.as_str()], &wrap)).await,
+                Ok(Ok(out)) if !out.success.is_empty()
+            )
+        });
+    }
+    let mut accepted = 0;
+    while let Some(ok) = tries.join_next().await {
+        accepted += usize::from(ok.unwrap_or(false));
+    }
+    accepted
 }
 
 #[cfg(test)]
