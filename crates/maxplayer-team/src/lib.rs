@@ -196,6 +196,17 @@ pub struct Follow {
     pub channel: String,
     pub owner: String,
 }
+/// A pending invite (`invites`): a private team channel this key was added to and has not joined.
+/// `team_name` (the team's relay-signed name) and `creator_name` (the creator's profile name) are
+/// the creator's own words, kept only under the account-label rule; None when there is no usable
+/// one or it could not be read.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Invite {
+    pub channel: String,
+    pub creator: String,
+    pub creator_name: Option<String>,
+    pub team_name: Option<String>,
+}
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct Retry {
     pub next: u64,
@@ -253,6 +264,21 @@ pub struct State {
 }
 impl State {
     /// Exact channel id, local name, or a unique channel prefix of at least 8 characters.
+    /// A key's member name in a joined team, from the last member list this home read (`members`,
+    /// `join`, or an `inbox` that met a sender it did not know): the member's own label under the
+    /// account-label rule, not proof of who it is. None when unknown.
+    pub fn member_name(&self, channel: &str, key: &str) -> Option<&str> {
+        self.rosters.get(channel)?.members.get(key)?.name.as_deref()
+    }
+    /// Whether `label` can name the team `channel` without making [`State::resolve`] ambiguous: no
+    /// other team uses it as its label, and (8+ characters) no other team's channel id starts with it.
+    pub fn label_is_free(&self, channel: &str, label: &str) -> bool {
+        !self
+            .teams
+            .values()
+            .filter(|o| o.channel != channel)
+            .any(|o| o.name == label || (label.len() >= 8 && o.channel.starts_with(label)))
+    }
     pub fn resolve(&self, query: &str) -> Result<&Team> {
         if let Some(t) = self.teams.get(query) {
             return Ok(t);
@@ -908,9 +934,10 @@ impl Home {
         let follows = self.follows(&state);
         Ok(serde_json::json!({"teams": state.teams, "follows": follows}))
     }
-    /// `invites --json` (and `team_invites`): `[{channel, creator}]`.
-    pub fn invites_json(invites: &[(String, String)]) -> serde_json::Value {
-        invites.iter().map(|(c, o)| serde_json::json!({"channel": c, "creator": o})).collect()
+    /// `invites --json` (and `team_invites`): `[{channel, creator, creator_name, team_name}]`; the
+    /// names are null when there is no usable one ([`Invite`]).
+    pub fn invites_json(invites: &[Invite]) -> serde_json::Value {
+        serde_json::to_value(invites).unwrap_or_default()
     }
     /// A team (`team_join`, `team_create`, `team_invite`): `{name, channel, creator, open, repo}`;
     /// an open channel has no `repo`. The stored `team_name` is left out: it is the creator's
@@ -1212,12 +1239,14 @@ impl Home {
     }
     /// Channel metadata (39000): (private, creator from the strict marker).
     async fn metadata(&self, client: &Client, channel: &str) -> Result<(bool, Option<String>)> {
-        let events = client
-            .fetch_events(Filter::new().kind(Kind::Custom(39000)).identifier(channel), self.read_wait())
-            .await?;
-        let event = events.into_iter().max_by_key(|e| e.created_at).ok_or("channel not found")?;
-        let private = event.tags.iter().any(|t| t.as_slice() == ["private"]);
-        Ok((private, tag_value(&event, "about").as_deref().and_then(parse_marker)))
+        channel_marker(&self.metadata_events(client, channel).await?)
+    }
+    async fn metadata_events(&self, client: &Client, channel: &str) -> Result<Vec<Event>> {
+        Ok(client
+            .fetch_events(Filter::new().kind(Kind::Custom(CHANNEL_METADATA_KIND)).identifier(channel), self.read_wait())
+            .await?
+            .into_iter()
+            .collect())
     }
 
     // ---- team management -----------------------------------------------------------------
@@ -1388,17 +1417,26 @@ impl Home {
         let joined = self.registration(move |c| c.team_join(&token)).await?;
         self.join(&joined.channel, name).await
     }
-    /// Private team channels this key was added to and has not joined: (channel, creator).
-    pub async fn invites(&self) -> Result<Vec<(String, String)>> {
+    /// Private team channels this key was added to and has not joined, with the team's
+    /// relay-signed name and the creator's profile name when they pass the account-label rule.
+    /// The names are best effort: a relay key or profile read that fails or runs out of time leaves
+    /// them None.
+    pub async fn invites(&self) -> Result<Vec<Invite>> {
         let state = self.load()?;
-        let client = self.connected().await?;
+        // The relay's key (for the signed team name) and the signed-in connection: both at once.
+        let (relay_key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        let client = client?;
+        let relay_key = relay_key.ok();
         let adds = client
             .fetch_events(Filter::new().kind(Kind::Custom(9000)).pubkey(self.keys.public_key()).limit(500), self.read_wait())
             .await;
         let adds = match adds {
             Ok(adds) => adds,
             Err(e) => {
-                client.shutdown().await;
+                close(client).await;
                 return Err(e.into());
             }
         };
@@ -1412,11 +1450,33 @@ impl Home {
             if review::repo_id(&channel).is_none() || state.teams.contains_key(&channel) || !seen.insert(channel.clone()) {
                 continue;
             }
-            if let Ok((true, Some(creator))) = self.metadata(&client, &channel).await {
-                out.push((channel, creator));
+            let Ok(events) = self.metadata_events(&client, &channel).await else { continue };
+            if let Ok((true, Some(creator))) = channel_marker(&events) {
+                let team_name = relay_key.as_deref().and_then(|key| team_name(&events, key, &channel)).flatten();
+                out.push(Invite { channel, creator, creator_name: None, team_name });
             }
         }
-        client.shutdown().await;
+        let creators: Vec<PublicKey> = out
+            .iter()
+            .map(|i| i.creator.as_str())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .filter_map(|k| PublicKey::from_hex(k).ok())
+            .collect();
+        let mut names = BTreeMap::new();
+        for chunk in creators.chunks(PROFILE_AUTHORS_PER_READ) {
+            if self.past_deadline() {
+                break;
+            }
+            let filter = Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len());
+            if let Ok(profiles) = client.fetch_events(filter, self.read_wait()).await {
+                names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>()));
+            }
+        }
+        for invite in &mut out {
+            invite.creator_name = names.get(&invite.creator).cloned();
+        }
+        close(client).await;
         Ok(out)
     }
     /// `members <team>`: who is in a joined private team now, from the relay's own member list
@@ -1448,6 +1508,10 @@ impl Home {
         roster.team_name = self.remember_team_name(&t.channel, name, &roster);
         let mut t = t;
         t.team_name = roster.team_name.clone();
+        // The label may have just become the team's name (`remember_team_name`).
+        if let Some(saved) = self.load().ok().and_then(|s| s.teams.get(&t.channel).map(|s| s.name.clone())) {
+            t.name = saved;
+        }
         Ok((t, roster))
     }
     /// [`Home::members`] for a relay whose key is already known.
@@ -1517,13 +1581,24 @@ impl Home {
     /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
     /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
     /// next read stores it.
-    /// The member list read is kept too, for `from_name` in `inbox` rows.
+    /// The member list read is kept too, for `from_name` in `inbox` rows and member names in the
+    /// readable output. A team still under the default label ([`default_label`]) takes its name
+    /// as the label ([`label_from_team_name`]) when that is free; the channel id prefix still
+    /// resolves it.
     fn remember_team_name(&self, channel: &str, read: Option<Option<String>>, roster: &Roster) -> Option<String> {
         if let Some(_lock) = self.try_lock() {
             if let Ok(mut state) = self.load() {
                 if let Some(t) = state.teams.get_mut(channel) {
                     if let Some(fresh) = &read {
                         t.team_name = fresh.clone();
+                    }
+                    let adopt = (t.name == default_label(channel))
+                        .then(|| t.team_name.as_deref().and_then(label_from_team_name))
+                        .flatten();
+                    if let Some(label) = adopt.filter(|l| state.label_is_free(channel, l)) {
+                        if let Some(t) = state.teams.get_mut(channel) {
+                            t.name = label;
+                        }
                     }
                     let known = KnownRoster::from_roster(roster, now(), state.rosters.get(channel));
                     state.rosters.insert(channel.to_owned(), known);
@@ -1587,7 +1662,7 @@ impl Home {
             (false, _) => return Err("not a private channel; use `follow` for an open channel".into()),
             (true, None) => return Err("not a Maxplayer team channel".into()),
         };
-        let name = name.map(str::to_owned).unwrap_or_else(|| channel[..8].to_owned());
+        let name = name.map(str::to_owned).unwrap_or_else(|| default_label(channel).to_owned());
         validate_name(&name)?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
@@ -2489,6 +2564,26 @@ impl Home {
         }
         Ok(())
     }
+}
+
+/// The local label `join` gives when none is passed: the channel id's first 8 characters, until the
+/// team's own name is read ([`label_from_team_name`]).
+pub fn default_label(channel: &str) -> &str {
+    &channel[..channel.len().min(8)]
+}
+
+/// A local label from a team's own name (already under the account-label rule): runs of spaces
+/// become one '-'; None unless [`validate_name`] accepts the result.
+pub fn label_from_team_name(name: &str) -> Option<String> {
+    let label = name.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    validate_name(&label).ok().map(|()| label)
+}
+
+/// Private flag and creator (the team marker in `about`) of the newest channel metadata in `events`.
+fn channel_marker(events: &[Event]) -> Result<(bool, Option<String>)> {
+    let event = events.iter().max_by_key(|e| e.created_at).ok_or("channel not found")?;
+    let private = event.tags.iter().any(|t| t.as_slice() == ["private"]);
+    Ok((private, tag_value(event, "about").as_deref().and_then(parse_marker)))
 }
 
 pub fn validate_name(name: &str) -> Result<()> {

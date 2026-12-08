@@ -1843,3 +1843,33 @@ fn inbox_roster_reads_merge_with_the_list_saved_now() {
     sender::merge_roster_reads(&mut state, [(CH.to_owned(), Some(read(true, &[])))].into(), started);
     assert_eq!(state.rosters[CH], newer, "a list saved while the read ran is newer: kept");
 }
+/// A team's own name as a local label: spaces become one '-'; a name that is still not a valid
+/// label (leading '.', too long) gives none, so the default label stays.
+#[test]
+fn label_from_team_name_makes_a_valid_label_or_none() {
+    assert_eq!(label_from_team_name("launch crew").as_deref(), Some("launch-crew"));
+    assert_eq!(label_from_team_name("  a   b ").as_deref(), Some("a-b"));
+    assert_eq!(label_from_team_name("crew_1.x").as_deref(), Some("crew_1.x"));
+    assert_eq!(label_from_team_name(".hidden"), None);
+    assert_eq!(label_from_team_name(&"x".repeat(65)), None);
+    assert_eq!(label_from_team_name(" "), None);
+    assert_eq!(default_label("53ecd822-2b10-49d8-8109-23b076c90dce"), "53ecd822");
+}
+
+/// A label is free for a team only when no other team uses it and (8+ characters) no other team's
+/// channel id starts with it, so `resolve` never turns ambiguous; the team's own id never counts.
+#[test]
+fn label_is_free_refuses_another_teams_label_or_id_prefix() {
+    let team = |name: &str, channel: &str| Team { name: name.into(), channel: channel.into(), creator: "a".repeat(64), open: false, team_name: None };
+    let (mine, other) = ("11111111-0000-4000-8000-000000000000", "12345678-0000-4000-8000-000000000000");
+    let mut state = State::default();
+    state.teams.insert(mine.into(), team("11111111", mine));
+    state.teams.insert(other.into(), team("crew", other));
+    assert!(state.label_is_free(mine, "launch-crew"));
+    assert!(!state.label_is_free(mine, "crew"), "another team's label");
+    assert!(!state.label_is_free(mine, "12345678"), "another team's id prefix");
+    assert!(!state.label_is_free(mine, "12345678-0000"), "a longer id prefix");
+    assert!(state.label_is_free(mine, "1234567"), "under 8 characters resolve never reads it as a prefix");
+    assert!(state.label_is_free(mine, "11111111-0000"), "this team's own id");
+    assert_eq!(state.resolve("12345678").unwrap().channel, other);
+}
