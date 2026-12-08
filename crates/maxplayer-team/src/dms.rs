@@ -29,6 +29,8 @@ const WRAP_LOOKBACK: u64 = 3 * 86400;
 const POLL: Duration = Duration::from_secs(4);
 /// Longest wait for one DM relay publish.
 const PUBLISH_WAIT: Duration = Duration::from_secs(10);
+/// After the first relay takes a DM, how long the others get to answer before the next step.
+const PUBLISH_GRACE: Duration = Duration::from_millis(500);
 /// Posted rumor ids kept for dedupe across restarts (the subscription re-reads three days).
 const SEEN_MAX: usize = 20_000;
 /// Gift wraps already looked at in this run (one wrap arrives once per relay).
@@ -732,7 +734,7 @@ impl Home {
                     let sent = accepted.iter().filter(|n| **n > 0).count();
                     let fewest = accepted.iter().min().copied().unwrap_or(0);
                     maxplayer_core::opline!(
-                        "team dms: DM -> {} ({sent}/{} part(s) sent; each on at least {fewest} of {} relays)",
+                        "team dms: DM -> {} ({sent}/{} part(s) sent; each on at least {fewest} of {} relays so far)",
                         short(&key),
                         wraps.len(),
                         relays.len()
@@ -791,31 +793,46 @@ impl Home {
         match EventBuilder::gift_wrap(&self.keys, &to, rumor, Vec::<Tag>::new()).await {
             Ok(wrap) => {
                 let n = publish_dm(client, relays, &wrap).await;
-                maxplayer_core::opline!("team dms: delivered receipt -> {} (on {n} of {} relays)", short(&to.to_hex()), relays.len());
+                maxplayer_core::opline!("team dms: delivered receipt -> {} (on {n} of {} relays so far)", short(&to.to_hex()), relays.len());
             }
             Err(e) => maxplayer_core::opline!("team dms: could not wrap a receipt for {}: {e}", short(&to.to_hex())),
         }
     }
 }
 
-/// Publish one gift wrap to every DM relay at once, each waiting at most [`PUBLISH_WAIT`], so an
-/// unreachable relay neither delays the others nor hides that they took it; how many accepted it.
-async fn publish_dm(client: &Client, relays: &[String], wrap: &Event) -> usize {
-    let mut tries = tokio::task::JoinSet::new();
+/// Publish one gift wrap to every DM relay at once and return as soon as one took it (after
+/// [`PUBLISH_GRACE`] for the others to answer), or when all failed: an unreachable relay delays
+/// nothing. Relays still trying finish in the background, each within [`PUBLISH_WAIT`]. How many
+/// had taken it on return.
+pub(crate) async fn publish_dm(client: &Client, relays: &[String], wrap: &Event) -> usize {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     for r in relays {
-        let (client, relay, wrap) = (client.clone(), r.clone(), wrap.clone());
-        tries.spawn(async move {
-            matches!(
+        let (client, relay, wrap, tx) = (client.clone(), r.clone(), wrap.clone(), tx.clone());
+        tokio::spawn(async move {
+            let ok = matches!(
                 tokio::time::timeout(PUBLISH_WAIT, client.send_event_to([relay.as_str()], &wrap)).await,
                 Ok(Ok(out)) if !out.success.is_empty()
-            )
+            );
+            let _ = tx.send(ok);
         });
     }
+    drop(tx);
     let mut accepted = 0;
-    while let Some(ok) = tries.join_next().await {
-        accepted += usize::from(ok.unwrap_or(false));
+    let mut until: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match until {
+            None => rx.recv().await,
+            Some(t) => tokio::time::timeout_at(t, rx.recv()).await.ok().flatten(),
+        };
+        match next {
+            Some(true) => {
+                accepted += 1;
+                until.get_or_insert_with(|| tokio::time::Instant::now() + PUBLISH_GRACE);
+            }
+            Some(false) => {}
+            None => return accepted,
+        }
     }
-    accepted
 }
 
 #[cfg(test)]

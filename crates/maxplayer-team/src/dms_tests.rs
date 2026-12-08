@@ -381,3 +381,26 @@ async fn bitchat_messages_open_with_their_ids_and_receipts_are_packets() {
         assert_eq!(open_dm(&address, &wrap_of(content, vec![]).await.unwrap(), 0).await.unwrap_err(), Dropped::Packet);
     }
 }
+
+/// A relay that takes the connection and never answers must not hold up a DM: `publish_dm`
+/// returns once the working relay took it.
+#[tokio::test]
+async fn a_silent_relay_does_not_delay_a_dm() {
+    let relay = nostr_relay_builder::LocalRelay::new(nostr_relay_builder::RelayBuilder::default());
+    relay.run().await.unwrap();
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent_url = format!("ws://{}", silent.local_addr().unwrap());
+    let held = std::thread::spawn(move || silent.incoming().take(4).filter_map(|c| c.ok()).collect::<Vec<_>>());
+    let relays = vec![relay.url().await.to_string(), silent_url];
+    let keys = Keys::generate();
+    let client = Client::builder().signer(keys.clone()).build();
+    for r in &relays {
+        client.add_relay(r.as_str()).await.unwrap();
+    }
+    client.connect().await;
+    let wrap = dm_wraps(&keys, Keys::generate().public_key(), "hi", 1).await.unwrap().remove(0);
+    let started = std::time::Instant::now();
+    assert_eq!(publish_dm(&client, &relays, &wrap).await, 1);
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    drop(held);
+}
