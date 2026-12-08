@@ -1093,7 +1093,7 @@ fn start_watch(
     let flag = stop.clone();
     let thread = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(w.watch_with(vec![], Some(flag)))
+        rt.block_on(w.watch_with(vec![], vec![], Some(flag)))
     });
     (stop, thread)
 }
@@ -1132,7 +1132,7 @@ fn a_watch_gives_up_a_held_state_lock_reports_it_and_recovers() {
     assert_eq!(delivered(&h), 1, "the message posted while the lock was held");
     // A second watch on the same home is refused while the first runs.
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-    let second = rt.block_on(home(dir.path(), &url).watch_with(vec![], None)).unwrap_err();
+    let second = rt.block_on(home(dir.path(), &url).watch_with(vec![], vec![], None)).unwrap_err();
     assert!(second.to_string().contains("already running"), "{second}");
     stop_watch(watch);
     assert_eq!(h.watch_status().unwrap().state, "not_running", "a stopped watch releases its lock");
@@ -1872,4 +1872,78 @@ fn label_is_free_refuses_another_teams_label_or_id_prefix() {
     assert!(state.label_is_free(mine, "1234567"), "under 8 characters resolve never reads it as a prefix");
     assert!(state.label_is_free(mine, "11111111-0000"), "this team's own id");
     assert_eq!(state.resolve("12345678").unwrap().channel, other);
+}
+
+
+/// `team watch` on a home where someone is allowed is the team's DM address: their DM is posted to the
+/// team with its label, a member's message goes back to them as a DM, the post made from their DM
+/// is not sent back to them, and a DM from a key nobody allowed is not posted.
+#[test]
+fn a_watch_with_someone_allowed_relays_dms_both_ways() {
+    let (url, post) = relay_thread();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    join_crew(&h);
+    let (phone, stranger, member) = (Keys::generate(), Keys::generate(), Keys::generate());
+    h.dms_allow("crew", &phone.public_key().to_hex(), "Phone").unwrap();
+    let mut w = home(dir.path(), &url);
+    w.config.review.team_message = false;
+    w.review_wait = Some(Duration::from_millis(200));
+    w.lock_wait = Some(Duration::from_millis(300));
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
+    let relays = vec![url.clone()];
+    let watch = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(w.watch_with(vec![], relays, Some(flag)))
+    });
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let address = h.keys.public_key();
+    // after the DM side's first run (its start time is the floor for DMs)
+    let until = std::time::Instant::now() + Duration::from_secs(20);
+    while !dir.path().join(format!("team/dms-{CH}.json")).exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    for (keys, text) in [(&stranger, "stranger here"), (&phone, "hello team")] {
+        for wrap in rt.block_on(dms::dm_wraps(keys, address, text, now() + 1)).unwrap() {
+            post.send(wrap).unwrap();
+        }
+    }
+    let me = h.me();
+    let posted = |h: &Home| h.stored().unwrap().into_iter().filter(|s| s.event.pubkey.to_hex() == me).map(|s| s.event.content).collect::<Vec<_>>();
+    // the address posts through the relay, which first waits out the 10 s sign-in wait
+    let until = std::time::Instant::now() + Duration::from_secs(45);
+    while posted(&h).is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(posted(&h), vec!["Phone (via DM): hello team".to_owned()]);
+    post.send(msg_at(&member, "hi phone", now())).unwrap();
+    let inbox = |rt: &tokio::runtime::Runtime| -> Vec<String> {
+        rt.block_on(async {
+            let c = Client::builder().signer(phone.clone()).build();
+            c.add_relay(&url).await.unwrap();
+            c.connect().await;
+            let wraps = c.fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(phone.public_key()), Duration::from_secs(3)).await.unwrap();
+            let mut out = vec![];
+            for w in wraps.iter() {
+                if let Ok((_, _, _, text)) = dms::open_dm(&phone, w, 0).await {
+                    out.push(text);
+                }
+            }
+            c.shutdown().await;
+            out
+        })
+    };
+    let until = std::time::Instant::now() + Duration::from_secs(60);
+    let mut got = inbox(&rt);
+    while got.is_empty() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(500));
+        got = inbox(&rt);
+    }
+    let from = member.public_key().to_hex();
+    assert_eq!(got, vec![format!("{}: hi phone", &from[..8])], "only the member's message, not the phone's own DM");
+    assert_eq!(posted(&h).len(), 1, "the stranger's DM was not posted");
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    watch.join().unwrap().unwrap();
 }

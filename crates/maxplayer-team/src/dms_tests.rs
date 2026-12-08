@@ -215,3 +215,99 @@ fn dms_refuse_an_open_team() {
     assert!(err.to_string().contains("private teams only"));
 }
 
+
+fn row(id: &str, author: &str, at: u64, text: &str, delivered: bool, name: Option<&str>) -> TeamRow {
+    TeamRow {
+        channel: CH.into(),
+        id: id.into(),
+        author: author.into(),
+        at,
+        text: text.into(),
+        delivered,
+        name: name.map(str::to_owned),
+    }
+}
+
+#[test]
+fn phones_get_new_delivered_team_messages_but_not_their_own_dm_back() {
+    let now = 1_000_000;
+    let (me, member) = ("aa".repeat(32), "bb".repeat(32));
+    let (phone, other_phone) = ("cc".repeat(32), "dd".repeat(32));
+    let allowed: BTreeMap<String, String> = [(phone.clone(), "Phone".to_owned()), (other_phone.clone(), "Other".to_owned())].into();
+    let mut p = Progress { since: now - 500, ..Default::default() };
+    p.relayed.insert("relayed".into(), (phone.clone(), now - 10));
+    p.forwarded.insert("sent".into(), now - 20);
+    let rows = [
+        row("member", &member, now - 30, "hi", true, Some("alice-agent")),
+        row("relayed", &me, now - 10, "Phone (via DM): yo", true, Some("me")),
+        row("mine", &me, now - 5, "on it", true, Some("me")),
+        row("withheld", &member, now - 4, "nope", false, None),
+        row("before-first-run", &member, now - 600, "old", true, None),
+        row("sent", &member, now - 20, "again", true, None),
+    ];
+    let refs: Vec<&TeamRow> = rows.iter().collect();
+    let out = outgoing(&refs, &me, &allowed, &p, now);
+    let both = vec![phone.clone(), other_phone.clone()];
+    assert_eq!(
+        out,
+        vec![
+            Outgoing { id: "member".into(), at: now - 30, to: both.clone(), text: format!("alice-agent ({}): hi", &member[..8]) },
+            // a post made from a DM goes as it is, and not back to the key that sent the DM
+            Outgoing { id: "relayed".into(), at: now - 10, to: vec![other_phone.clone()], text: "Phone (via DM): yo".into() },
+            // this home's own messages go out too: here the agent is the team's DM address
+            Outgoing { id: "mine".into(), at: now - 5, to: both, text: format!("me ({}): on it", &me[..8]) },
+        ]
+    );
+    // a "relayed" id on someone else's message does not hide it from anyone
+    let forged = [row("relayed", &member, now - 10, "x", true, None)];
+    assert_eq!(outgoing(&forged.iter().collect::<Vec<_>>(), &me, &allowed, &p, now)[0].to.len(), 2);
+    // nothing older than OUT_WINDOW, even after a long stop
+    let late = Progress { since: 1, ..Default::default() };
+    let stale = [row("stale", &member, now - OUT_WINDOW - 1, "x", true, None)];
+    assert!(outgoing(&stale.iter().collect::<Vec<_>>(), &me, &allowed, &late, now).is_empty());
+}
+
+#[test]
+fn sent_and_relayed_ids_are_forgotten_after_two_windows() {
+    let now = 10 * OUT_WINDOW;
+    let mut p = Progress::default();
+    p.forwarded.insert("old".into(), now - 2 * OUT_WINDOW - 1);
+    p.forwarded.insert("new".into(), now - OUT_WINDOW);
+    p.relayed.insert("old".into(), ("k".into(), now - 2 * OUT_WINDOW - 1));
+    assert!(p.prune(now));
+    assert_eq!((p.forwarded.keys().map(String::as_str).collect::<Vec<_>>(), p.relayed.len()), (vec!["new"], 0));
+    assert!(!p.prune(now));
+}
+
+#[test]
+fn on_one_home_a_key_can_dm_one_team() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = crew(dir.path());
+    let second = "1b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.insert(second.into(), Team { name: "ops".into(), channel: second.into(), creator: "ab".repeat(32), open: false, team_name: None });
+        h.save(&s).unwrap();
+    }
+    let phone = Keys::generate().public_key().to_hex();
+    h.dms_allow("crew", &phone, "Bob").unwrap();
+    let err = h.dms_allow("ops", &phone, "Bob").unwrap_err().to_string();
+    assert!(err.contains("may already DM crew"), "{err}");
+    // the same team again only changes the label
+    h.dms_allow("crew", &phone, "Bob 2").unwrap();
+    h.dms_deny("crew", &phone).unwrap();
+    h.dms_allow("ops", &phone, "Bob").unwrap();
+    assert_eq!(h.dms_active().unwrap().into_iter().map(|(t, _)| t.name).collect::<Vec<_>>(), vec!["ops"]);
+}
+
+#[test]
+fn bitchat_packets_are_not_posted_as_text() {
+    let phone = Keys::generate();
+    let allowed: BTreeMap<String, String> = [(phone.public_key().to_hex(), "Bob".to_owned())].into();
+    let mut limit = RateLimit::default();
+    // a delivery or read receipt, or a "favorited" notice, from bitchat
+    let packet = "bitchat1:AQEAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone.public_key(), packet, 1), Err(Dropped::Packet));
+    assert!(admit_dm(Some(&allowed), &mut limit, &phone.public_key(), "bitchat1 is a word here", 1).is_ok());
+}

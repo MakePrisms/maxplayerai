@@ -1,10 +1,10 @@
-//! `maxplayer team dms`: a team address people can DM from bitchat or any NIP-17 Nostr DM app.
+//! `maxplayer team dms`: people DM a team from bitchat or any NIP-17 Nostr DM app.
 //!
-//! The home running `dms run` is the team address: its key is a member of the team. A DM (NIP-17
-//! kind 14 in a NIP-59 gift wrap) from a key a member allowed with `dms allow` is posted to the
-//! team as `<label> (via DM): <text>`, and the team's new delivered messages go back to every
-//! allowed key as DMs. Only plain text; nothing older than the first run is sent either way.
-//! Use a home of its own: `run` reads that home's inbox and marks it read.
+//! The team's DM address is a member's own key. `team watch` on a home where `dms allow` allowed
+//! someone posts each DM from an allowed key (NIP-17 kind 14 in a NIP-59 gift wrap) to that team
+//! as `<label> (via DM): <text>`, and sends the team's new delivered messages, this home's own
+//! included, to every allowed key as DMs. Only plain text; nothing older than the first watch with
+//! an allowed key is sent either way. On one home a key can DM one team.
 use super::*;
 
 /// bitchat's default relays for private messages (bitchat/Nostr/NostrRelayManager.swift).
@@ -34,6 +34,10 @@ const WRAPS_SEEN_MAX: usize = 50_000;
 /// Gift wraps waiting between the relay listener and the loop, and DMs waiting for the team relay;
 /// more are dropped and counted in the log.
 const QUEUE: usize = 1024;
+/// Team messages older than this are not sent to phones; sent and relayed ids are kept twice as long.
+pub const OUT_WINDOW: u64 = 86400;
+/// With nobody allowed, how often the watch checks again (without connecting to the DM relays).
+const IDLE_CHECK: Duration = Duration::from_secs(30);
 
 /// `team/dms.json`: per team channel, allowed keys (hex) and their labels.
 #[derive(Serialize, Deserialize, Default)]
@@ -56,6 +60,13 @@ pub struct Progress {
     pub seen: Vec<(String, u64)>,
     #[serde(skip)]
     ids: BTreeSet<String>,
+    /// Team messages already sent to phones, with their times.
+    #[serde(default)]
+    pub forwarded: BTreeMap<String, u64>,
+    /// Team posts this home made from a DM: the key that sent the DM and when, so it is not sent
+    /// back to them.
+    #[serde(default)]
+    pub relayed: BTreeMap<String, (String, u64)>,
 }
 impl Progress {
     pub fn posted(&self, id: &str) -> bool {
@@ -76,6 +87,14 @@ impl Progress {
     /// The oldest rumor time a DM may have: after the first run, after every forgotten id, and
     /// at most [`WRAP_LOOKBACK`] before the newest DM posted, so a restart re-reads days, not the
     /// whole history.
+    /// Forget sent and relayed ids older than twice [`OUT_WINDOW`]; true when any went.
+    pub fn prune(&mut self, now_secs: u64) -> bool {
+        let keep = now_secs.saturating_sub(2 * OUT_WINDOW);
+        let before = self.forwarded.len() + self.relayed.len();
+        self.forwarded.retain(|_, at| *at >= keep);
+        self.relayed.retain(|_, (_, at)| *at >= keep);
+        before != self.forwarded.len() + self.relayed.len()
+    }
     pub fn dm_floor(&self) -> u64 {
         let newest = self.seen.iter().map(|(_, at)| *at).max().unwrap_or(0);
         self.since.max(self.floor).max(newest.saturating_sub(WRAP_LOOKBACK))
@@ -91,6 +110,8 @@ pub enum Dropped {
     Empty,
     NotAllowed,
     RateLimited(String),
+    /// A bitchat packet (delivery or read receipt, "favorited" notice): not text for the team.
+    Packet,
 }
 
 /// A label shown to the team: 1–40 characters, no controls or invisible format characters.
@@ -195,6 +216,9 @@ pub fn admit_dm(
     now_secs: u64,
 ) -> std::result::Result<String, Dropped> {
     let label = allowed.and_then(|m| m.get(&sender.to_hex())).ok_or(Dropped::NotAllowed)?;
+    if text.starts_with("bitchat1:") {
+        return Err(Dropped::Packet);
+    }
     let body = team_text(label, text).ok_or(Dropped::Empty)?;
     if !limit.admit(&sender.to_hex(), now_secs) {
         return Err(Dropped::RateLimited(label.clone()));
@@ -232,12 +256,58 @@ fn read_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Resul
     }
 }
 
-/// A DM accepted for the team but not posted yet (the team relay refused or was unreachable).
+/// A DM accepted for a team but not posted yet (the team relay refused or was unreachable).
 struct Pending {
+    channel: String,
     id: String,
     at: u64,
+    sender: String,
     label: String,
     body: String,
+}
+
+/// One stored team message, as the DM side sees it.
+pub struct TeamRow {
+    pub channel: String,
+    pub id: String,
+    pub author: String,
+    pub at: u64,
+    pub text: String,
+    pub delivered: bool,
+    /// The author's member name, when known.
+    pub name: Option<String>,
+}
+
+/// One team message for phones: who gets it and as what.
+#[derive(Debug, PartialEq)]
+pub struct Outgoing {
+    pub id: String,
+    pub at: u64,
+    pub to: Vec<String>,
+    pub text: String,
+}
+
+/// What goes to phones for one team: each delivered message not sent before, from the first run on
+/// and at most [`OUT_WINDOW`] old, to every allowed key but the one whose DM it relays. A post this
+/// home made from a DM is labelled already and goes as it is; any other carries its sender's name
+/// and key. One nobody gets (only its own sender is allowed) is still returned, so it is recorded.
+pub fn outgoing(rows: &[&TeamRow], me: &str, allowed: &BTreeMap<String, String>, p: &Progress, now_secs: u64) -> Vec<Outgoing> {
+    let from = p.since.max(now_secs.saturating_sub(OUT_WINDOW));
+    rows.iter()
+        .filter(|r| r.delivered && r.at >= from && !p.forwarded.contains_key(&r.id))
+        .map(|r| {
+            let origin = p.relayed.get(&r.id).filter(|_| r.author == me).map(|(k, _)| k.as_str());
+            Outgoing {
+                id: r.id.clone(),
+                at: r.at,
+                to: allowed.keys().filter(|k| Some(k.as_str()) != origin).cloned().collect(),
+                text: match origin {
+                    Some(_) => r.text.clone(),
+                    None => phone_text(r.name.as_deref(), &r.author, &r.text),
+                },
+            }
+        })
+        .collect()
 }
 
 impl Home {
@@ -267,6 +337,10 @@ impl Home {
             return Err("that is this home's own key".into());
         }
         let mut a = self.dms_allowed()?;
+        if let Some((other, _)) = a.teams.iter().find(|(c, keys)| **c != t.channel && keys.contains_key(&key.to_hex())) {
+            let name = self.load()?.teams.get(other).map(|o| o.name.clone()).unwrap_or_else(|| other.clone());
+            return Err(format!("that key may already DM {}; on one home a key can DM one team (dms deny it there first)", display_text(&name)).into());
+        }
         a.teams.entry(t.channel.clone()).or_default().insert(key.to_hex(), label.to_owned());
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, key))
@@ -295,40 +369,88 @@ impl Home {
         write_private(&self.path(&format!("dms-{channel}.json")), p)
     }
 
-    /// Relay DMs for one team until stopped: `relays` are where DMs are read and sent (default
-    /// [`DM_RELAYS`]); the team side uses this home's relay. `log` gets one line per event.
-    ///
-    /// A listener task moves gift wraps from the DM relays into a queue, so a slow team relay or
-    /// review never makes the relay pool drop notifications. Team reads use the same bounded
-    /// review and lock waits as `watch`; each DM publish waits at most 10 s.
-    pub async fn dms_run(&mut self, team: &str, relays: &[String], mut log: impl FnMut(&str)) -> Result<()> {
-        let t = self.private_team(team)?;
-        self.review_wait = Some(WATCH_REVIEW_WAIT);
-        self.lock_wait = Some(WATCH_LOCK_WAIT);
-        let mut progress = self.dms_progress(&t.channel)?;
-        let since = progress.since;
-        let lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+    /// Joined private teams on this home with at least one allowed key, and those keys' labels.
+    fn dms_active(&self) -> Result<Vec<(Team, BTreeMap<String, String>)>> {
+        let state = self.load()?;
+        let allowed = self.dms_allowed()?;
+        Ok(allowed
+            .teams
+            .into_iter()
+            .filter(|(_, keys)| !keys.is_empty())
+            .filter_map(|(channel, keys)| state.teams.get(&channel).filter(|t| !t.open).map(|t| (t.clone(), keys)))
+            .collect())
+    }
+    fn progress_for<'a>(&self, progress: &'a mut BTreeMap<String, Progress>, channel: &str) -> Result<&'a mut Progress> {
+        if !progress.contains_key(channel) {
+            progress.insert(channel.to_owned(), self.dms_progress(channel)?);
+        }
+        Ok(progress.get_mut(channel).expect("inserted above"))
+    }
 
+    /// The DM side of `team watch`: while a joined private team on this home has allowed keys,
+    /// a DM to this home's key from an allowed key is posted to that team, and the team's new
+    /// delivered messages go to its allowed keys as DMs, through `relays`. Returns only once
+    /// `stopped`; errors are logged and retried with back-off, never ending the watch.
+    pub(crate) async fn dms_serve(&self, relays: &[String], stopped: &dyn Fn() -> bool) {
+        let mut failures = 0u32;
+        while !stopped() {
+            let wait = match self.dms_session(relays, stopped).await {
+                Ok(()) => {
+                    failures = 0;
+                    Duration::from_secs(1)
+                }
+                Err(e) => {
+                    failures += 1;
+                    maxplayer_core::opline!("team dms: {}", display_text(&e.to_string()));
+                    Duration::from_secs((2u64 << failures.min(5)).min(60))
+                }
+            };
+            let until = tokio::time::Instant::now() + wait;
+            while tokio::time::Instant::now() < until && !stopped() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+
+    /// One connection to the DM relays, for as long as some team has allowed keys. With none, it
+    /// waits [`IDLE_CHECK`] without connecting and returns.
+    async fn dms_session(&self, relays: &[String], stopped: &dyn Fn() -> bool) -> Result<()> {
+        if self.dms_active()?.is_empty() {
+            let until = tokio::time::Instant::now() + IDLE_CHECK;
+            while tokio::time::Instant::now() < until && !stopped() {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            return Ok(());
+        }
         let client = Client::builder().signer(self.keys.clone()).build();
         for r in relays {
             client.add_relay(r.as_str()).await?;
         }
         client.connect().await;
-        let name = t.team_name.clone().unwrap_or_else(|| t.name.clone());
-        let profile = Metadata::new()
-            .name(format!("{name} (Maxplayer team)"))
-            .about(format!("Team address of the Maxplayer team \"{name}\". DM it to talk to the team; replies come back here. Only people a member allowed can post."));
-        let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()));
-        for builder in [EventBuilder::metadata(&profile), inbox] {
-            match tokio::time::timeout(PUBLISH_WAIT, client.send_event_builder_to(relays.iter().map(String::as_str), builder)).await {
-                Ok(Ok(_)) => {}
-                Ok(Err(e)) => log(&format!("profile not published: {e}")),
-                Err(_) => log("profile not published: timed out"),
-            }
-        }
-        let me = self.keys.public_key();
-        log(&format!("team address {} for {} on {} relay(s)", me.to_bech32()?, display_text(&name), relays.len()));
+        let result = self.dms_connected(&client, relays, stopped).await;
+        let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
+        result
+    }
 
+    /// A listener task moves gift wraps from the DM relays into a queue, so a slow team relay or
+    /// review never makes the relay pool drop notifications; each DM publish waits at most 10 s.
+    async fn dms_connected(&self, client: &Client, relays: &[String], stopped: &dyn Fn() -> bool) -> Result<()> {
+        let me = self.keys.public_key();
+        let mut progress: BTreeMap<String, Progress> = BTreeMap::new();
+        let mut floor = u64::MAX;
+        for (t, _) in self.dms_active()? {
+            floor = floor.min(self.progress_for(&mut progress, &t.channel)?.dm_floor());
+        }
+        // NIP-17 inbox relays, so DM apps that read them know where to send.
+        let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()));
+        match tokio::time::timeout(PUBLISH_WAIT, client.send_event_builder_to(relays.iter().map(String::as_str), inbox)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => maxplayer_core::opline!("team dms: DM relay list not published: {e}"),
+            Err(_) => maxplayer_core::opline!("team dms: DM relay list not published: timed out"),
+        }
+        maxplayer_core::opline!("team dms: DM address {} on {} relay(s)", me.to_bech32()?, relays.len());
+
+        let lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(QUEUE);
         let mut notes = client.notifications();
         let lost_in_listener = lost.clone();
@@ -355,104 +477,156 @@ impl Home {
                 }
             }
         });
-        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me).since(Timestamp::from(progress.dm_floor().saturating_sub(WRAP_LOOKBACK)));
-        client.subscribe(filter, None).await?;
-
-        let mut limit = RateLimit::default();
-        let mut pending: Vec<Pending> = vec![];
-        let mut tick = tokio::time::interval(POLL);
-        let result: Result<()> = loop {
-            tokio::select! {
-                wrap = rx.recv() => {
-                    let Some(wrap) = wrap else { break Err("the DM relay listener stopped".into()) };
-                    let (sender, id, at, text) = match open_dm(&self.keys, &wrap, progress.dm_floor()).await {
-                        Ok(dm) => dm,
-                        Err(Dropped::Forged) => { log("dropped a DM whose seal and rumor authors differ"); continue }
-                        Err(_) => continue,
-                    };
-                    let id = id.to_hex();
-                    if progress.posted(&id) || pending.iter().any(|p| p.id == id) {
-                        continue;
-                    }
-                    let allowed = self.dms_allowed()?;
-                    match admit_dm(allowed.teams.get(&t.channel), &mut limit, &sender, &text, now()) {
-                        Ok(_) if pending.len() >= QUEUE => {
-                            lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        }
-                        Ok(body) => {
-                            let label = allowed.teams[&t.channel][&sender.to_hex()].clone();
-                            pending.push(Pending { id, at, label, body });
-                        }
-                        Err(Dropped::NotAllowed) => log(&format!("dropped a DM from {} (not allowed)", short(&sender.to_hex()))),
-                        Err(Dropped::RateLimited(l)) => log(&format!("dropped a DM from {} (over {RATE} a minute)", display_text(&l))),
-                        Err(_) => {}
-                    }
-                    self.post_pending(&t.channel, &mut pending, &mut progress, &mut log).await?;
-                }
-                _ = tick.tick() => {
-                    let dropped = lost.swap(0, std::sync::atomic::Ordering::Relaxed);
-                    if dropped > 0 {
-                        log(&format!("dropped {dropped} DM(s): the queue was full (the team relay is slow or down)"));
-                    }
-                    self.post_pending(&t.channel, &mut pending, &mut progress, &mut log).await?;
-                    let synced = self.sync().await;
-                    if let Err(e) = synced.result {
-                        log(&format!("could not check the team relay: {}", display_text(&e.to_string())));
-                    }
-                    let state = self.load()?;
-                    let rows = self.take_inbox(|rows| Ok(rows.to_vec()))?;
-                    let allowed: Vec<String> = self.dms_allowed()?.teams.get(&t.channel).map(|m| m.keys().cloned().collect()).unwrap_or_default();
-                    for (s, status) in rows {
-                        if s.channel != t.channel || status != Status::Delivered || s.event.created_at.as_secs() < since {
+        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me).since(Timestamp::from(floor.saturating_sub(WRAP_LOOKBACK)));
+        let result = async {
+            client.subscribe(filter, None).await?;
+            let mut limit = RateLimit::default();
+            let mut pending: Vec<Pending> = vec![];
+            let mut tick = tokio::time::interval(POLL);
+            loop {
+                tokio::select! {
+                    wrap = rx.recv() => {
+                        let Some(wrap) = wrap else { return Err("the DM relay listener stopped".into()) };
+                        let (sender, id, at, text) = match open_dm(&self.keys, &wrap, 0).await {
+                            Ok(dm) => dm,
+                            Err(Dropped::Forged) => {
+                                maxplayer_core::opline!("team dms: dropped a DM whose seal and rumor authors differ");
+                                continue;
+                            }
+                            Err(_) => continue,
+                        };
+                        let from = sender.to_hex();
+                        let active = self.dms_active()?;
+                        let Some((t, labels)) = active.iter().find(|(_, keys)| keys.contains_key(&from)) else {
+                            maxplayer_core::opline!("team dms: dropped a DM from {} (not allowed)", short(&from));
+                            continue;
+                        };
+                        let p = self.progress_for(&mut progress, &t.channel)?;
+                        let id = id.to_hex();
+                        if at < p.dm_floor() || p.posted(&id) || pending.iter().any(|q| q.id == id) {
                             continue;
                         }
-                        let from = s.event.pubkey.to_hex();
-                        let text = phone_text(state.member_name(&t.channel, &from), &from, &s.event.content);
-                        for key in &allowed {
-                            let Ok(receiver) = PublicKey::from_hex(key) else { continue };
-                            let wraps = match dm_wraps(&self.keys, receiver, &text, now()).await {
-                                Ok(w) => w,
-                                Err(e) => { log(&format!("could not wrap a DM for {}: {e}", short(key))); continue }
-                            };
-                            let mut sent = 0;
-                            for w in &wraps {
-                                let publish = client.send_event_to(relays.iter().map(String::as_str), w);
-                                if matches!(tokio::time::timeout(PUBLISH_WAIT, publish).await, Ok(Ok(_))) {
-                                    sent += 1;
-                                }
+                        match admit_dm(Some(labels), &mut limit, &sender, &text, now()) {
+                            Ok(_) if pending.len() >= QUEUE => {
+                                lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            log(&format!("DM -> {} ({sent}/{} part(s) sent)", short(key), wraps.len()));
+                            Ok(body) => pending.push(Pending { channel: t.channel.clone(), id, at, sender: from.clone(), label: labels[&from].clone(), body }),
+                            Err(Dropped::RateLimited(l)) => maxplayer_core::opline!("team dms: dropped a DM from {} (over {RATE} a minute)", display_text(&l)),
+                            Err(_) => {}
                         }
+                        self.post_pending(&mut pending, &mut progress).await?;
+                    }
+                    _ = tick.tick() => {
+                        if stopped() {
+                            return Ok(());
+                        }
+                        let dropped = lost.swap(0, std::sync::atomic::Ordering::Relaxed);
+                        if dropped > 0 {
+                            maxplayer_core::opline!("team dms: dropped {dropped} DM(s): the queue was full (the team relay is slow or down)");
+                        }
+                        self.post_pending(&mut pending, &mut progress).await?;
+                        let active = self.dms_active()?;
+                        if active.is_empty() && pending.is_empty() {
+                            return Ok(());
+                        }
+                        self.dms_forward(client, relays, &active, &mut progress).await?;
                     }
                 }
             }
-        };
+        }
+        .await;
         listener.abort();
-        client.shutdown().await;
         result
     }
 
-    /// Post queued DMs to the team in order; stop at the first failure and keep the rest queued.
-    async fn post_pending(&self, channel: &str, pending: &mut Vec<Pending>, progress: &mut Progress, log: &mut impl FnMut(&str)) -> Result<()> {
+    /// Send each team's new delivered messages to its allowed keys (see [`outgoing`]). A message is
+    /// recorded as sent before its DMs go out: a relay that refuses one is logged, not retried.
+    async fn dms_forward(
+        &self,
+        client: &Client,
+        relays: &[String],
+        active: &[(Team, BTreeMap<String, String>)],
+        progress: &mut BTreeMap<String, Progress>,
+    ) -> Result<()> {
+        let me = self.me();
+        let rows: Vec<TeamRow> = {
+            let _lock = self.lock_async().await?;
+            let state = self.load()?;
+            self.stored()?
+                .into_iter()
+                .filter(|s| active.iter().any(|(t, _)| t.channel == s.channel))
+                .map(|s| {
+                    let author = s.event.pubkey.to_hex();
+                    TeamRow {
+                        delivered: self.status(&state, &s) == Status::Delivered,
+                        name: state.member_name(&s.channel, &author).map(str::to_owned),
+                        id: s.event.id.to_hex(),
+                        at: s.event.created_at.as_secs(),
+                        text: s.event.content.clone(),
+                        channel: s.channel,
+                        author,
+                    }
+                })
+                .collect()
+        };
+        for (t, allowed) in active {
+            let p = self.progress_for(progress, &t.channel)?;
+            let team_rows: Vec<&TeamRow> = rows.iter().filter(|r| r.channel == t.channel).collect();
+            let out = outgoing(&team_rows, &me, allowed, p, now());
+            let changed = !out.is_empty() || p.prune(now());
+            for o in out {
+                p.forwarded.insert(o.id, o.at);
+                for key in o.to {
+                    let Ok(receiver) = PublicKey::from_hex(&key) else { continue };
+                    let wraps = match dm_wraps(&self.keys, receiver, &o.text, now()).await {
+                        Ok(w) => w,
+                        Err(e) => {
+                            maxplayer_core::opline!("team dms: could not wrap a DM for {}: {e}", short(&key));
+                            continue;
+                        }
+                    };
+                    let mut sent = 0;
+                    for w in &wraps {
+                        let publish = client.send_event_to(relays.iter().map(String::as_str), w);
+                        if matches!(tokio::time::timeout(PUBLISH_WAIT, publish).await, Ok(Ok(_))) {
+                            sent += 1;
+                        }
+                    }
+                    maxplayer_core::opline!("team dms: DM -> {} ({sent}/{} part(s) sent)", short(&key), wraps.len());
+                }
+            }
+            if changed {
+                self.save_dms_progress(&t.channel, p)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Post queued DMs to their teams in order; stop at the first failure and keep the rest queued.
+    async fn post_pending(&self, pending: &mut Vec<Pending>, progress: &mut BTreeMap<String, Progress>) -> Result<()> {
         let mut done = 0;
-        for p in pending.iter() {
-            match self.send(channel, &p.body).await {
-                Ok(_) => {
-                    log(&format!("team <- {}", display_text(&p.label)));
+        for q in pending.iter() {
+            match self.send(&q.channel, &q.body).await {
+                Ok(event_id) => {
+                    maxplayer_core::opline!("team dms: team <- {}", display_text(&q.label));
+                    let p = self.progress_for(progress, &q.channel)?;
                     // a phone clock in the future must not move the floor past real time
-                    progress.mark_posted(p.id.clone(), p.at.min(now()));
+                    p.mark_posted(q.id.clone(), q.at.min(now()));
+                    p.relayed.insert(event_id, (q.sender.clone(), now()));
+                    self.save_dms_progress(&q.channel, p)?;
                     done += 1;
                 }
                 Err(e) => {
-                    log(&format!("could not post a DM from {} to the team (will retry): {}", display_text(&p.label), display_text(&e.to_string())));
+                    maxplayer_core::opline!(
+                        "team dms: could not post a DM from {} to the team (will retry): {}",
+                        display_text(&q.label),
+                        display_text(&e.to_string())
+                    );
                     break;
                 }
             }
         }
-        if done > 0 {
-            pending.drain(..done);
-            self.save_dms_progress(channel, progress)?;
-        }
+        pending.drain(..done);
         Ok(())
     }
 }

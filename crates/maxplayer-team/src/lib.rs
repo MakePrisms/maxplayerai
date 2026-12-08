@@ -1986,14 +1986,21 @@ impl Home {
 
     /// Stay connected; reconnect fresh every five minutes. Never returns except on a fatal error.
     /// Its health is kept in `team/watch-status.json` ([`Home::watch_status`]).
-    pub async fn watch(mut self, notify: Vec<String>) -> Result<()> {
+    /// It is also this home's DM address ([`dms`]): DMs go through `dm_relays` (empty: bitchat's).
+    pub async fn watch(mut self, notify: Vec<String>, dm_relays: Vec<String>) -> Result<()> {
         self.review_wait = Some(WATCH_REVIEW_WAIT);
         self.lock_wait = Some(WATCH_LOCK_WAIT);
-        self.watch_with(notify, None).await
+        let dm_relays = if dm_relays.is_empty() { dms::DM_RELAYS.iter().map(|r| (*r).to_owned()).collect() } else { dm_relays };
+        self.watch_with(notify, dm_relays, None).await
     }
     /// [`Home::watch`] with this home's waits as they are set (tests shorten them). `stop` ends it
     /// (tests only; `watch` passes `None` and never returns but on a fatal error).
-    async fn watch_with(self, notify: Vec<String>, stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<()> {
+    async fn watch_with(
+        self,
+        notify: Vec<String>,
+        dm_relays: Vec<String>,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
         let stopped = || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
         // One watch per home, held for its lifetime: `watch-status` reads a watch as running only
         // while this lock is held, so a reused pid or a zombie never reads as a live watch.
@@ -2009,12 +2016,19 @@ impl Home {
             updated_at: 0,
         };
         self.save_watch_status(&mut status)?;
+        // The DM side runs beside the team side and never ends the watch (it logs and retries).
+        tokio::select! {
+            result = self.watch_team(&mut notifier, &mut status, &stopped) => result,
+            () = self.dms_serve(&dm_relays, &stopped) => Ok(()),
+        }
+    }
+    async fn watch_team(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
         let mut failures = 0u32;
         loop {
             if stopped() {
                 return Ok(());
             }
-            match self.watch_once(&mut notifier, &mut status, &stopped).await {
+            match self.watch_once(notifier, status, stopped).await {
                 Ok(()) => failures = 0,
                 Err(e) => {
                     failures += 1;
@@ -2023,14 +2037,14 @@ impl Home {
                     status.state = "retrying".into();
                     status.consecutive_failures = failures;
                     status.last_error = Some(error);
-                    let _ = self.save_watch_status(&mut status);
+                    let _ = self.save_watch_status(status);
                     let until = tokio::time::Instant::now() + Duration::from_secs((2u64 << failures.min(5)).min(60));
                     let mut status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
                     while tokio::time::Instant::now() < until && !stopped() {
                         notifier.tick();
                         if tokio::time::Instant::now() >= status_due {
                             status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
-                            let _ = self.save_watch_status(&mut status);
+                            let _ = self.save_watch_status(status);
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }

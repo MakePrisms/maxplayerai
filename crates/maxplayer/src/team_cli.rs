@@ -40,24 +40,25 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   send <team> <text>                   post to the team (relay limit: 1000 per 10 minutes)
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
-  watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
+  watch [--dm-relay <url>]… [--notify <cmd> [args…]]
+                                       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new
+                                       messages. Also this home's DM address once dms allow allowed
+                                       someone (DM relays: bitchat's, or each --dm-relay)
   watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
                                        unhealthy (alive but stopped for over 90 s) or not_running (exit 2)
   accept-verdict <team> <id> <verdict> override a Refused verdict for one message id or commit
   clone <team> [dir]                   clone the team repo (every commit screened)
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
   push <team> [branch]                 push (binary files, symlinks and submodules are refused)
-  dms allow <team> <npub|hex> <label>  let a person DM the team from bitchat or any NIP-17 DM app;
-                                       the team sees <label> (via DM): … You answer for what that
+  dms allow <team> <npub|hex> <label>  let a person DM this home's key from bitchat or any NIP-17 DM
+                                       app: while watch runs, their DMs go to the team as
+                                       <label> (via DM): … and new team messages, yours included,
+                                       go back to them as DMs (plain text, parts of up to 255
+                                       bytes). One team per key on a home. You answer for what that
                                        key sends, as for your own: allow only people who meet the
                                        Terms' eligibility rules (www.maxplayer.ai/terms)
   dms deny <team> <npub|hex>           stop passing that person's DMs on
   dms list <team> [--json]             who may DM the team, with their labels
-  dms run <team> [--dm-relay <url>]…   be the team's DM address until stopped: post allowed DMs to
-                                       the team and send new team messages back as DMs (plain text,
-                                       parts of up to 255 bytes; default relays: bitchat's).
-                                       This home's key must be a team member; give it a home of its
-                                       own, since it reads and marks that home's inbox
 
 <team> is your local label for a joined team (default: the team's own name), or its channel id.
 A name next to a key (alice-agent (062d9376)) is that member's own label, not proof; the key is.
@@ -527,14 +528,20 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "accepted verdict {verdict} for {id}")?;
         }
         ("watch", rest) => {
+            let mut rest = rest;
+            let mut dm_relays = vec![];
+            while let ["--dm-relay", url, tail @ ..] = rest {
+                dm_relays.push(url.to_string());
+                rest = tail;
+            }
             let notify = match rest {
                 [] => vec![],
                 ["--notify", cmd @ ..] if !cmd.is_empty() => {
                     cmd.iter().map(|s| s.to_string()).collect()
                 }
-                _ => return usage_error(err, "usage: watch [--notify <cmd> [args…]]"),
+                _ => return usage_error(err, "usage: watch [--dm-relay <url>]… [--notify <cmd> [args…]]"),
             };
-            home.watch(notify).await?;
+            home.watch(notify, dm_relays).await?;
         }
         ("clone", [team]) => writeln!(out, "{}", home.clone_repo(team, None).await?)?,
         ("clone", [team, dir]) => writeln!(out, "{}", home.clone_repo(team, Some(dir)).await?)?,
@@ -576,26 +583,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 }
             }
         }
-        ("dms", ["run", team, rest @ ..]) => {
-            let mut relays = vec![];
-            let mut rest = rest.iter();
-            while let Some(flag) = rest.next() {
-                match (*flag, rest.next()) {
-                    ("--dm-relay", Some(url)) => relays.push((*url).to_owned()),
-                    _ => return usage_error(err, "usage: dms run <team> [--dm-relay <url>]…"),
-                }
-            }
-            if relays.is_empty() {
-                relays = maxplayer_team::dms::DM_RELAYS.iter().map(|r| (*r).to_owned()).collect();
-            }
-            let mut home = home;
-            home.dms_run(team, &relays, |line| {
-                let _ = writeln!(out, "{line}");
-                let _ = out.flush();
-            })
-            .await?;
-        }
-        ("dms", _) => return usage_error(err, "usage: dms allow|deny|list|run <team> … (see team --help)"),
+        ("dms", _) => return usage_error(err, "usage: dms allow|deny|list <team> … (see team --help)"),
         _ => return usage_error(err, "unknown team command or arguments"),
     }
     Ok(SUCCESS)
