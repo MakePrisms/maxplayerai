@@ -2442,7 +2442,8 @@ mod tests {
         assert!(invited.get("team_name").is_none(), "{invited}");
 
         let invites = call(&state_b, "team_invites", json!({}));
-        assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex}]));
+        // No profile or relay-signed metadata on this relay: the names are null.
+        assert_eq!(invites["result"], json!([{"channel": channel, "creator": a_hex, "creator_name": null, "team_name": null}]));
         let joined = call(&state_b, "team_join", json!({"uuid": channel, "name": "crew"}));
         assert_eq!((joined["name"].as_str(), joined["channel"].as_str()), (Some("crew"), Some(channel.as_str())));
         assert_eq!(joined["creator"], json!(a_hex));
