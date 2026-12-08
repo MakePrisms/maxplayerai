@@ -133,7 +133,7 @@ fn named(name: Option<&str>, key: &str) -> String {
 /// Never prints channel names, about text, profiles or tags: only the local label, the author
 /// key (after the author's member name from the last member list read, account-label rule), and
 /// the text of a message that passed review. (`--json` rows add the spec §13 sender fields:
-/// `from_name` is the same name.)
+/// `from_name` is the same name; `via_dm` the npub whose DM a post relays.)
 fn print_entries(
     home: &Home,
     rows: &[(Stored, Status)],

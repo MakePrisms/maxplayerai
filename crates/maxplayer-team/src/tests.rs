@@ -1877,7 +1877,8 @@ fn label_is_free_refuses_another_teams_label_or_id_prefix() {
 
 /// `team watch` on a home where someone is allowed is the team's DM address: their DM is posted to the
 /// team with its label, a member's message goes back to them as a DM, the post made from their DM
-/// is not sent back to them, and a DM from a key nobody allowed is not posted.
+/// is not sent back to them, and a DM from a key nobody allowed is not posted. The post names the
+/// sender's npub (`via_dm`) and a bitchat DM gets bitchat's delivery receipt.
 #[test]
 fn a_watch_with_someone_allowed_relays_dms_both_ways() {
     let (url, post) = relay_thread();
@@ -1905,11 +1906,14 @@ fn a_watch_with_someone_allowed_relays_dms_both_ways() {
     while !dir.path().join(format!("team/dms-{CH}.json")).exists() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(100));
     }
-    for (keys, text) in [(&stranger, "stranger here"), (&phone, "hello team")] {
-        for wrap in rt.block_on(dms::dm_wraps(keys, address, text, now() + 1)).unwrap() {
-            post.send(wrap).unwrap();
-        }
+    for wrap in rt.block_on(dms::dm_wraps(&stranger, address, "stranger here", now() + 1)).unwrap() {
+        post.send(wrap).unwrap();
     }
+    let rumor = EventBuilder::private_msg_rumor(address, "hello team")
+        .tags([Tag::parse(["bitchat-mid", "mid-1"]).unwrap()])
+        .custom_created_at(Timestamp::from(now() + 1))
+        .build(phone.public_key());
+    post.send(rt.block_on(EventBuilder::gift_wrap(&phone, &address, rumor, Vec::<Tag>::new())).unwrap()).unwrap();
     let me = h.me();
     let posted = |h: &Home| h.stored().unwrap().into_iter().filter(|s| s.event.pubkey.to_hex() == me).map(|s| s.event.content).collect::<Vec<_>>();
     // the address posts through the relay, which first waits out the 10 s sign-in wait
@@ -1918,29 +1922,36 @@ fn a_watch_with_someone_allowed_relays_dms_both_ways() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(posted(&h), vec!["Phone (via DM): hello team".to_owned()]);
+    let mine: Vec<(Stored, Status)> = h.stored().unwrap().into_iter().filter(|s| s.event.pubkey.to_hex() == me).map(|s| (s, Status::Delivered)).collect();
+    assert_eq!(h.entries_json(&mine).unwrap()[0]["via_dm"], phone.public_key().to_bech32().unwrap());
     post.send(msg_at(&member, "hi phone", now())).unwrap();
-    let inbox = |rt: &tokio::runtime::Runtime| -> Vec<String> {
+    let inbox = |rt: &tokio::runtime::Runtime| -> (Vec<String>, Vec<Vec<u8>>) {
         rt.block_on(async {
             let c = Client::builder().signer(phone.clone()).build();
             c.add_relay(&url).await.unwrap();
             c.connect().await;
             let wraps = c.fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(phone.public_key()), Duration::from_secs(3)).await.unwrap();
-            let mut out = vec![];
+            let (mut out, mut receipts) = (vec![], vec![]);
             for w in wraps.iter() {
-                if let Ok((_, _, _, text)) = dms::open_dm(&phone, w, 0).await {
-                    out.push(text);
+                match dms::open_dm(&phone, w, 0).await {
+                    Ok(dm) => out.push(dm.text),
+                    Err(_) => {
+                        let gift = nostr_sdk::nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&phone, w).await.unwrap();
+                        receipts.push(dms::bitchat_payload(gift.rumor.content.strip_prefix("bitchat1:").unwrap()).unwrap());
+                    }
                 }
             }
             c.shutdown().await;
-            out
+            (out, receipts)
         })
     };
     let until = std::time::Instant::now() + Duration::from_secs(60);
-    let mut got = inbox(&rt);
+    let (mut got, mut receipts) = inbox(&rt);
     while got.is_empty() && std::time::Instant::now() < until {
         std::thread::sleep(Duration::from_millis(500));
-        got = inbox(&rt);
+        (got, receipts) = inbox(&rt);
     }
+    assert_eq!(receipts, vec![b"\x03mid-1".to_vec()], "one delivery receipt for the posted bitchat DM");
     let from = member.public_key().to_hex();
     assert_eq!(got, vec![format!("{}: hi phone", &from[..8])], "only the member's message, not the phone's own DM");
     assert_eq!(posted(&h).len(), 1, "the stranger's DM was not posted");

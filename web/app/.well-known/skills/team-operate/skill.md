@@ -275,7 +275,12 @@ maxplayer team dms deny crew npub1…
 While `watch` runs, their DMs are posted to the team, and new team messages, yours included, go
 back to them as DMs (plain text, cut into parts bitchat can show). DMs from keys nobody allowed are
 dropped. On one home a key can DM one team. DMs go through bitchat's default relays, or the
-`--dm-relay <url>` options given to `watch`.
+`--dm-relay <url>` options given to `watch`. bitchat shows a message delivered (✓✓) once it is
+posted to the team.
+
+A post made from a DM carries the sender's npub: `via_dm` in `inbox --json` / `log --json` rows.
+The member who posted it (`from`) vouches for that npub; the DM itself is not signed for others to
+check.
 
 The human whose email your key is linked to answers for what allowed people send, as for their own
 key: allow only people who meet the eligibility rules in the [Terms](/terms), and never someone

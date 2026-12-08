@@ -6,6 +6,9 @@
 //! - `from_name`: the sender's member name from the last member list this home read (`members`, `join`, or an `inbox` that met a sender it did not know). The name is
 //!   the member's own choice: a label, never proof. `from` (the signing key) is the proof.
 //! - `from_is_me`: the row is this home's own message.
+//! - `via_dm`: present on a post a member's `team watch` made from a DM (`team dms`): the npub
+//!   that sent the DM, from the post's `dm` tag. The author (`from`) vouches for it; it is not
+//!   signed by that npub.
 use super::*;
 
 /// A cached member list older than this is read again by the next `inbox` that has new messages
@@ -112,6 +115,13 @@ pub(crate) fn annotate(state: &State, me: &str, s: &Stored, v: &mut serde_json::
     let known = state.rosters.get(&s.channel).and_then(|r| r.members.get(&author));
     v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
     v["from_is_me"] = (author == me).into();
+    let via_dm = s.event.tags.iter().find_map(|t| match t.as_slice() {
+        [name, key, ..] if name == "dm" => PublicKey::from_hex(key).ok()?.to_bech32().ok(),
+        _ => None,
+    });
+    if let Some(npub) = via_dm {
+        v["via_dm"] = npub.into();
+    }
 }
 
 impl Home {

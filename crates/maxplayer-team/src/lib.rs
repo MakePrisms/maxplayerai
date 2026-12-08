@@ -1708,10 +1708,15 @@ impl Home {
     // ---- messages ------------------------------------------------------------------------
 
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
+        self.send_tagged(team, text, vec![]).await
+    }
+    /// [`Home::send`] with more tags after the channel's `h` tag.
+    pub(crate) async fn send_tagged(&self, team: &str, text: &str, tags: Vec<Vec<String>>) -> Result<String> {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
         let client = self.connect().await?;
-        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
+        let tags = std::iter::once(vec!["h".into(), channel.clone()]).chain(tags).collect();
+        let result = self.publish(&client, 9, text, tags).await;
         client.shutdown().await;
         let event = result?;
         let _lock = self.lock()?;

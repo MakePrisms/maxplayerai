@@ -2,9 +2,11 @@
 //!
 //! The team's DM address is a member's own key. `team watch` on a home where `dms allow` allowed
 //! someone posts each DM from an allowed key (NIP-17 kind 14 in a NIP-59 gift wrap) to that team
-//! as `<label> (via DM): <text>`, and sends the team's new delivered messages, this home's own
-//! included, to every allowed key as DMs. Only plain text; nothing older than the first watch with
-//! an allowed key is sent either way. On one home a key can DM one team.
+//! as `<label> (via DM): <text>` with the sender's key in a `dm` tag, and sends the team's new
+//! delivered messages, this home's own included, to every allowed key as DMs. Only text; nothing
+//! older than the first watch with an allowed key is sent either way. On one home a key can DM one
+//! team. A bitchat message (plain, with its `bitchat-mid` tag, or a `bitchat1:` private-message
+//! packet) gets bitchat's delivery receipt once it is posted, so bitchat shows it delivered.
 use super::*;
 
 /// bitchat's default relays for private messages (bitchat/Nostr/NostrRelayManager.swift).
@@ -38,6 +40,12 @@ const QUEUE: usize = 1024;
 pub const OUT_WINDOW: u64 = 86400;
 /// With nobody allowed, how often the watch checks again (without connecting to the DM relays).
 const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// How often the DM side reads a team's member list at most, for the names phones see.
+const ROSTER_RETRY: u64 = 60;
+/// The longest bitchat message id that gets a delivery receipt (bitchat's are UUIDs).
+const MID_MAX: usize = 64;
+/// The largest bitchat packet payload this side unpacks (a private message is under 600 bytes).
+const PACKET_MAX: usize = 4096;
 
 /// `team/dms.json`: per team channel, allowed keys (hex) and their labels.
 #[derive(Serialize, Deserialize, Default)]
@@ -182,10 +190,97 @@ impl RateLimit {
     }
 }
 
-/// Open one gift wrap addressed to `keys`: the sender, rumor id and text of a NIP-17 DM (kind 14)
-/// whose rumor author is the key that signed the seal, created at or after `since`, with the
-/// rumor's time.
-pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<(PublicKey, EventId, u64, String), Dropped> {
+/// One opened DM.
+#[derive(Debug, PartialEq)]
+pub struct Dm {
+    pub sender: PublicKey,
+    /// The rumor id.
+    pub id: EventId,
+    /// The rumor time.
+    pub at: u64,
+    pub text: String,
+    /// bitchat's id for the message, to which its delivery receipt refers.
+    pub mid: Option<String>,
+}
+
+/// A bitchat packet in a `bitchat1:` DM (base64url, BitFoundation/BinaryProtocol.swift): an
+/// encrypted-type (0x11) packet's payload. v1 and v2 headers, an optional recipient, a v2 route
+/// and a zlib-compressed payload are read; padding after the payload is ignored.
+pub fn bitchat_payload(packet: &str) -> Option<Vec<u8>> {
+    use base64::Engine;
+    let packet = packet.trim_end_matches('=').replace('+', "-").replace('/', "_");
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(packet).ok()?;
+    let number = |b: &[u8]| b.iter().fold(0usize, |n, x| n << 8 | *x as usize);
+    let (width, mut at) = match data.first()? {
+        1 => (2, 14),
+        2 => (4, 16),
+        _ => return None,
+    };
+    if *data.get(1)? != 0x11 {
+        return None;
+    }
+    let flags = *data.get(11)?;
+    let len = number(data.get(12..12 + width)?);
+    at += 8 + if flags & 0x01 != 0 { 8 } else { 0 };
+    if width == 4 && flags & 0x08 != 0 {
+        at += 1 + 8 * *data.get(at)? as usize;
+    }
+    let body = data.get(at..at.checked_add(len)?)?;
+    if flags & 0x04 == 0 {
+        return (body.len() <= PACKET_MAX).then(|| body.to_vec());
+    }
+    let size = number(body.get(..width)?);
+    if size > PACKET_MAX {
+        return None;
+    }
+    // Apple's COMPRESSION_ZLIB is raw deflate
+    use std::io::Read;
+    let mut out = vec![];
+    flate2::read::DeflateDecoder::new(&body[width..]).take(size as u64 + 1).read_to_end(&mut out).ok()?;
+    (out.len() == size).then_some(out)
+}
+
+/// A bitchat private message (noise payload 0x01, Protocols/Packets.swift `PrivateMessagePacket`:
+/// one-byte-length TLVs, 0x00 its id and 0x01 its text): (id, text).
+pub fn bitchat_message(payload: &[u8]) -> Option<(String, String)> {
+    let (&kind, mut rest) = payload.split_first()?;
+    if kind != 0x01 {
+        return None;
+    }
+    let (mut mid, mut text) = (None, None);
+    while rest.len() >= 2 {
+        let len = rest[1] as usize;
+        let value = String::from_utf8(rest.get(2..2 + len)?.to_vec()).ok()?;
+        match rest[0] {
+            0x00 => mid = Some(value),
+            0x01 => text = Some(value),
+            _ => return None,
+        }
+        rest = &rest[2 + len..];
+    }
+    Some((mid?, text?))
+}
+
+/// bitchat's delivery receipt for its message `mid`, sent as a DM's text: a `bitchat1:` packet
+/// (v1, type 0x11, no recipient) whose payload is 0x03 and the id, as bitchat's
+/// `NostrEmbeddedBitChat.encodeAckForNostrNoRecipient` builds it. bitchat then shows ✓✓.
+pub fn bitchat_delivered(mid: &str, sender: &PublicKey, now_ms: u64) -> String {
+    use base64::Engine;
+    let payload_len = 1 + mid.len() as u16;
+    let mut p = vec![1u8, 0x11, 7];
+    p.extend(now_ms.to_be_bytes());
+    p.push(0);
+    p.extend(payload_len.to_be_bytes());
+    p.extend(&sender.to_bytes()[..8]);
+    p.push(0x03);
+    p.extend(mid.as_bytes());
+    format!("bitchat1:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(p))
+}
+
+/// Open one gift wrap addressed to `keys`: a NIP-17 DM (kind 14) whose rumor author is the key that
+/// signed the seal, created at or after `since`. A bitchat private-message packet opens to its
+/// text; any other bitchat packet (a receipt) is [`Dropped::Packet`].
+pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<Dm, Dropped> {
     use nostr_sdk::nostr::nips::nip59::{Error as WrapError, UnwrappedGift};
     let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
         WrapError::SenderMismatch => Dropped::Forged,
@@ -203,7 +298,17 @@ pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Resu
         return Err(Dropped::Old);
     }
     let id = rumor.id();
-    Ok((gift.sender, id, rumor.created_at.as_secs(), rumor.content))
+    let mut mid = rumor.tags.iter().find_map(|t| match t.as_slice() {
+        [name, mid, ..] if name == "bitchat-mid" => Some(mid.clone()),
+        _ => None,
+    });
+    let mut text = rumor.content;
+    if let Some(packet) = text.strip_prefix("bitchat1:") {
+        let (m, t) = bitchat_payload(packet).and_then(|p| bitchat_message(&p)).ok_or(Dropped::Packet)?;
+        (mid, text) = (Some(m), t);
+    }
+    let mid = mid.filter(|m| !m.is_empty() && m.len() <= MID_MAX);
+    Ok(Dm { sender: gift.sender, id, at: rumor.created_at.as_secs(), text, mid })
 }
 
 /// Whether one opened DM goes to the team, and as what: allowed sender, under the rate limit,
@@ -264,6 +369,8 @@ struct Pending {
     sender: String,
     label: String,
     body: String,
+    /// bitchat's id for it: a delivery receipt goes back once it is posted.
+    mid: Option<String>,
 }
 
 /// One stored team message, as the DM side sees it.
@@ -488,11 +595,12 @@ impl Home {
             let mut tick = tokio::time::interval(POLL);
             // The store as last scanned: the team side is only read again once it changed.
             let mut scanned = None;
+            let mut roster_tried = 0;
             loop {
                 tokio::select! {
                     wrap = rx.recv() => {
                         let Some(wrap) = wrap else { return Err("the DM relay listener stopped".into()) };
-                        let (sender, id, at, text) = match open_dm(&self.keys, &wrap, 0).await {
+                        let Dm { sender, id, at, text, mid } = match open_dm(&self.keys, &wrap, 0).await {
                             Ok(dm) => dm,
                             Err(Dropped::Forged) => {
                                 maxplayer_core::opline!("team dms: dropped a DM whose seal and rumor authors differ");
@@ -515,11 +623,11 @@ impl Home {
                             Ok(_) if pending.len() >= QUEUE => {
                                 lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Ok(body) => pending.push(Pending { channel: t.channel.clone(), id, at, sender: from.clone(), label: labels[&from].clone(), body }),
+                            Ok(body) => pending.push(Pending { channel: t.channel.clone(), id, at, sender: from.clone(), label: labels[&from].clone(), body, mid }),
                             Err(Dropped::RateLimited(l)) => maxplayer_core::opline!("team dms: dropped a DM from {} (over {RATE} a minute)", display_text(&l)),
                             Err(_) => {}
                         }
-                        self.post_pending(&mut pending, &mut progress).await?;
+                        self.post_pending(client, relays, &mut pending, &mut progress).await?;
                     }
                     _ = tick.tick() => {
                         if stopped() {
@@ -529,7 +637,7 @@ impl Home {
                         if dropped > 0 {
                             maxplayer_core::opline!("team dms: dropped {dropped} DM(s): the queue was full (the team relay is slow or down)");
                         }
-                        self.post_pending(&mut pending, &mut progress).await?;
+                        self.post_pending(client, relays, &mut pending, &mut progress).await?;
                         let active = self.dms_active()?;
                         if pending.is_empty() && active.iter().map(|(t, _)| &t.channel).ne(teams.iter()) {
                             // A team gained or lost its allowed keys; its DMs may be older than
@@ -538,7 +646,7 @@ impl Home {
                         }
                         let now_store = self.store_signature();
                         if now_store != scanned {
-                            self.dms_forward(client, relays, &active, &mut progress).await?;
+                            self.dms_forward(client, relays, &active, &mut progress, &mut roster_tried).await?;
                             scanned = now_store;
                         }
                     }
@@ -558,8 +666,24 @@ impl Home {
         relays: &[String],
         active: &[(Team, BTreeMap<String, String>)],
         progress: &mut BTreeMap<String, Progress>,
+        roster_tried: &mut u64,
     ) -> Result<()> {
         let me = self.me();
+        // Senders' member names for phones: the member list is read as `inbox` reads it (a sender
+        // it does not list, or a list older than a day), at most once a minute.
+        if now() >= *roster_tried + ROSTER_RETRY {
+            let due = self.rosters_due(&self.load()?)?;
+            if due.iter().any(|c| active.iter().any(|(t, _)| &t.channel == c)) {
+                *roster_tried = now();
+                match self.connected_with_key().await {
+                    Ok((team_client, key)) => {
+                        self.refresh_rosters(&team_client, key.as_deref()).await;
+                        let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, team_client.shutdown()).await;
+                    }
+                    Err(e) => maxplayer_core::opline!("team dms: member names not read: {}", display_text(&e.to_string())),
+                }
+            }
+        }
         let rows: Vec<TeamRow> = {
             let _lock = self.lock_async().await?;
             let state = self.load()?;
@@ -626,11 +750,13 @@ impl Home {
             .collect()
     }
 
-    /// Post queued DMs to their teams in order; stop at the first failure and keep the rest queued.
-    async fn post_pending(&self, pending: &mut Vec<Pending>, progress: &mut BTreeMap<String, Progress>) -> Result<()> {
+    /// Post queued DMs to their teams in order, each with its sender's key in a `dm` tag, and send
+    /// bitchat's delivery receipt for each posted one; stop at the first failure and keep the rest
+    /// queued.
+    async fn post_pending(&self, client: &Client, relays: &[String], pending: &mut Vec<Pending>, progress: &mut BTreeMap<String, Progress>) -> Result<()> {
         let mut done = 0;
         for q in pending.iter() {
-            match self.send(&q.channel, &q.body).await {
+            match self.send_tagged(&q.channel, &q.body, vec![vec!["dm".into(), q.sender.clone()]]).await {
                 Ok(event_id) => {
                     maxplayer_core::opline!("team dms: team <- {}", display_text(&q.label));
                     let p = self.progress_for(progress, &q.channel)?;
@@ -639,6 +765,9 @@ impl Home {
                     p.relayed.insert(event_id, (q.sender.clone(), now()));
                     self.save_dms_progress(&q.channel, p)?;
                     done += 1;
+                    if let (Some(mid), Ok(to)) = (&q.mid, PublicKey::from_hex(&q.sender)) {
+                        self.send_receipt(client, relays, to, mid).await;
+                    }
                 }
                 Err(e) => {
                     maxplayer_core::opline!(
@@ -652,6 +781,19 @@ impl Home {
         }
         pending.drain(..done);
         Ok(())
+    }
+
+    /// bitchat's delivery receipt for message `mid` to `to`; a failure is logged, not retried.
+    async fn send_receipt(&self, client: &Client, relays: &[String], to: PublicKey, mid: &str) {
+        let text = bitchat_delivered(mid, &self.keys.public_key(), now() * 1000);
+        let rumor = EventBuilder::private_msg_rumor(to, text).build(self.keys.public_key());
+        match EventBuilder::gift_wrap(&self.keys, &to, rumor, Vec::<Tag>::new()).await {
+            Ok(wrap) => {
+                let n = publish_dm(client, relays, &wrap).await;
+                maxplayer_core::opline!("team dms: delivered receipt -> {} (on {n} of {} relays)", short(&to.to_hex()), relays.len());
+            }
+            Err(e) => maxplayer_core::opline!("team dms: could not wrap a receipt for {}: {e}", short(&to.to_hex())),
+        }
     }
 }
 

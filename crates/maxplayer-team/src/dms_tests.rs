@@ -44,8 +44,8 @@ async fn a_dm_opens_to_its_sender_and_text_and_forged_old_or_foreign_ones_do_not
     let phone = Keys::generate();
     let now = Timestamp::now().as_secs();
     let wrap = EventBuilder::private_msg(&phone, address.public_key(), "hi team", Vec::<Tag>::new()).await.unwrap();
-    let (sender, _, at, text) = open_dm(&address, &wrap, now - 60).await.unwrap();
-    assert_eq!((sender, text.as_str()), (phone.public_key(), "hi team"));
+    let Dm { sender, at, text, mid, .. } = open_dm(&address, &wrap, now - 60).await.unwrap();
+    assert_eq!((sender, text.as_str(), mid), (phone.public_key(), "hi team", None));
     assert!(at >= now - 1);
 
     // created before the first run: not sent
@@ -310,4 +310,74 @@ fn bitchat_packets_are_not_posted_as_text() {
     let packet = "bitchat1:AQEAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     assert_eq!(admit_dm(Some(&allowed), &mut limit, &phone.public_key(), packet, 1), Err(Dropped::Packet));
     assert!(admit_dm(Some(&allowed), &mut limit, &phone.public_key(), "bitchat1 is a word here", 1).is_ok());
+}
+
+/// A bitchat private-message packet as bitchat builds one (Protocols/Packets.swift,
+/// BitFoundation/BinaryProtocol.swift): `version` 1 or 2, a recipient, the payload compressed
+/// (raw deflate) when `compress`, and padding after it.
+fn bitchat_pm(version: u8, mid: &str, text: &str, compress: bool) -> String {
+    use base64::Engine;
+    use std::io::Write;
+    let mut payload = vec![0x01, 0x00, mid.len() as u8];
+    payload.extend(mid.as_bytes());
+    payload.extend([0x01, text.len() as u8]);
+    payload.extend(text.as_bytes());
+    let width = if version == 2 { 4 } else { 2 };
+    let size = |n: usize| n.to_be_bytes()[8 - width..].to_vec();
+    let mut body = payload.clone();
+    if compress {
+        let mut z = flate2::write::DeflateEncoder::new(vec![], flate2::Compression::default());
+        z.write_all(&payload).unwrap();
+        body = size(payload.len());
+        body.extend(z.finish().unwrap());
+    }
+    let mut p = vec![version, 0x11, 7];
+    p.extend(1_765_000_000_000u64.to_be_bytes());
+    p.push(0x01 | if compress { 0x04 } else { 0 });
+    p.extend(size(body.len()));
+    p.extend([0xaa; 8]);
+    p.extend([0xbb; 8]);
+    p.extend(body);
+    p.extend([0u8; 37]);
+    format!("bitchat1:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(p))
+}
+
+#[tokio::test]
+async fn bitchat_messages_open_with_their_ids_and_receipts_are_packets() {
+    let address = Keys::generate();
+    let phone = Keys::generate();
+    let to = address.public_key();
+    let wrap_of = |content: String, tags: Vec<Tag>| {
+        let rumor = EventBuilder::private_msg_rumor(address.public_key(), content).tags(tags).build(phone.public_key());
+        EventBuilder::gift_wrap(&phone, &to, rumor, Vec::<Tag>::new())
+    };
+    // a plain DM from bitchat carries its id in a `bitchat-mid` tag
+    let tag = Tag::parse(["bitchat-mid", "5D0C6A9E-1F2B-4C3D-9E8F-A0B1C2D3E4F5"]).unwrap();
+    let dm = open_dm(&address, &wrap_of("hi team".into(), vec![tag]).await.unwrap(), 0).await.unwrap();
+    assert_eq!((dm.text.as_str(), dm.mid.as_deref()), ("hi team", Some("5D0C6A9E-1F2B-4C3D-9E8F-A0B1C2D3E4F5")));
+    // an over-long id gets no receipt
+    let tag = Tag::parse(["bitchat-mid", &"x".repeat(65)]).unwrap();
+    assert_eq!(open_dm(&address, &wrap_of("hi".into(), vec![tag]).await.unwrap(), 0).await.unwrap().mid, None);
+    // bitchat's own packet format, plain or compressed, v1 or v2
+    let long = "é".repeat(120);
+    for (version, text, compress) in [(1, "hello", false), (2, "hello", false), (1, long.as_str(), true), (2, long.as_str(), true)] {
+        let dm = open_dm(&address, &wrap_of(bitchat_pm(version, "m-1", text, compress), vec![]).await.unwrap(), 0).await.unwrap();
+        assert_eq!((dm.text.as_str(), dm.mid.as_deref()), (text, Some("m-1")), "v{version} compressed {compress}");
+    }
+    // the receipt this side sends: what bitchat's encodeAckForNostrNoRecipient builds
+    let receipt = bitchat_delivered("m-1", &address.public_key(), 1_765_000_000_123);
+    let bytes = {
+        use base64::Engine;
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(receipt.strip_prefix("bitchat1:").unwrap()).unwrap()
+    };
+    assert_eq!(&bytes[..3], &[1, 0x11, 7]);
+    assert_eq!(&bytes[3..11], &1_765_000_000_123u64.to_be_bytes());
+    assert_eq!(&bytes[11..14], &[0, 0, 4]);
+    assert_eq!(&bytes[14..22], &address.public_key().to_bytes()[..8]);
+    assert_eq!(&bytes[22..], b"\x03m-1");
+    assert_eq!(bitchat_payload(receipt.strip_prefix("bitchat1:").unwrap()).unwrap(), b"\x03m-1");
+    // a receipt (or any packet that is not a private message, or garbage) is not text for the team
+    for content in [receipt, "bitchat1:AQEAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(), "bitchat1:!!".into()] {
+        assert_eq!(open_dm(&address, &wrap_of(content, vec![]).await.unwrap(), 0).await.unwrap_err(), Dropped::Packet);
+    }
 }
