@@ -142,10 +142,11 @@ pub fn team_text(label: &str, text: &str) -> Option<String> {
     Some(format!("{label} (via DM): {body}").chars().take(8000).collect())
 }
 
-/// How a team message reads on a phone: the sender's own name with its key, as everywhere else.
+/// How a team message reads on a phone: the sender's member name (their profile name, from the
+/// last member list read), or the start of their key when it has none.
 pub fn phone_text(name: Option<&str>, from_hex: &str, text: &str) -> String {
     let who = match name {
-        Some(n) => format!("{} ({})", display_text(n), short(from_hex)),
+        Some(n) => display_text(n),
         None => short(from_hex).to_owned(),
     };
     format!("{who}: {text}")

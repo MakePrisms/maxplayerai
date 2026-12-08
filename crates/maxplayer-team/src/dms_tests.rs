@@ -155,11 +155,11 @@ fn a_multi_line_dm_cannot_fake_a_line_from_another_sender() {
 }
 
 #[test]
-fn phones_see_a_member_name_with_its_key() {
+fn phones_see_a_member_name_or_else_its_key() {
     let key = "062d9376".to_owned() + &"0".repeat(56);
-    assert_eq!(phone_text(Some("alice-agent"), &key, "hello"), "alice-agent (062d9376): hello");
+    assert_eq!(phone_text(Some("alice-agent"), &key, "hello"), "alice-agent: hello");
     assert_eq!(phone_text(None, &key, "hello"), "062d9376: hello");
-    assert_eq!(phone_text(Some("a\u{202e}b"), &key, "x"), "a\\u{202e}b (062d9376): x");
+    assert_eq!(phone_text(Some("a\u{202e}b"), &key, "x"), "a\\u{202e}b: x");
 }
 
 #[test]
