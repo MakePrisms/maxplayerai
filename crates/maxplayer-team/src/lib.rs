@@ -24,6 +24,9 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+mod sender;
+pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
+
 /// Untrusted text made safe for a terminal: control characters, line/paragraph separators and
 /// bidi/zero-width format characters are escaped, everything else is shown as is.
 pub fn display_text(text: &str) -> String {
@@ -216,6 +219,9 @@ pub struct Stored {
 pub struct Synced {
     pub removed: Vec<Team>,
     pub result: Result<usize>,
+    /// The catch-up ran into [`Home::sync_deadline`]: more messages may be waiting. Decided when
+    /// the catch-up ends, so the member-list read after it cannot set it.
+    pub incomplete: bool,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -241,6 +247,9 @@ pub struct State {
     pub commit_verdicts: BTreeMap<String, Event>,
     #[serde(default)]
     pub review_times: Vec<u64>,
+    /// The last member list read per private team (names and roles for `from_name`/`from_role`).
+    #[serde(default)]
+    pub rosters: BTreeMap<String, KnownRoster>,
 }
 impl State {
     /// Exact channel id, local name, or a unique channel prefix of at least 8 characters.
@@ -936,10 +945,12 @@ impl Home {
         }
         Ok(v)
     }
-    /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key
-    /// and the text of a message that passed review; never channel names, about text or tags.
+    /// `inbox --json` / `log --json` rows (and `team_inbox`). Only the local label, the author key,
+    /// the text of a message that passed review, and the sender fields ([`sender`]: `from_name`,
+    /// `from_role`, `from_is_me`); never channel names, about text or tags.
     pub fn entries_json(&self, rows: &[(Stored, Status)]) -> Result<serde_json::Value> {
         let state = self.load()?;
+        let me = self.me();
         Ok(rows
             .iter()
             .map(|(s, st)| {
@@ -954,6 +965,7 @@ impl Home {
                         v["verdict"] = serde_json::json!(verdict);
                     }
                 }
+                sender::annotate(&state, &me, s, &mut v);
                 v
             })
             .collect())
@@ -1020,11 +1032,6 @@ impl Home {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-    }
-    /// True once a [`Home::sync_deadline`] has passed: a catch-up that ran into it stopped early
-    /// and more messages may be waiting on the relay.
-    pub fn deadline_reached(&self) -> bool {
-        self.past_deadline()
     }
     pub fn load(&self) -> Result<State> {
         match fs::read_to_string(self.path("state.json")) {
@@ -1276,6 +1283,7 @@ impl Home {
         let mut state = self.load()?;
         state.teams.remove(&t.channel);
         state.cursors.remove(&t.channel);
+        state.rosters.remove(&t.channel);
         self.save(&state)?;
         Ok(t.channel)
     }
@@ -1307,6 +1315,7 @@ impl Home {
         let mut state = self.load()?;
         state.teams.remove(&t.channel);
         state.cursors.remove(&t.channel);
+        state.rosters.remove(&t.channel);
         self.save(&state)?;
         Ok((t.channel, revoked))
     }
@@ -1436,7 +1445,7 @@ impl Home {
         };
         close(client).await;
         let (mut roster, name) = read?;
-        roster.team_name = self.remember_team_name(&t.channel, name);
+        roster.team_name = self.remember_team_name(&t.channel, name, &roster);
         let mut t = t;
         t.team_name = roster.team_name.clone();
         Ok((t, roster))
@@ -1450,7 +1459,7 @@ impl Home {
         let read = self.members_on(&client, channel, relay_key).await;
         close(client).await;
         let (mut roster, name) = read?;
-        roster.team_name = self.remember_team_name(channel, name);
+        roster.team_name = self.remember_team_name(channel, name, &roster);
         Ok(roster)
     }
     /// The roster (its `team_name` unset) and the team name read with it ([`team_name`]), for
@@ -1508,19 +1517,24 @@ impl Home {
     /// right after `create`, before the relay publishes it), the stored one. Storing is best effort
     /// and never waits: a state lock another command holds (`watch`, a writer) skips it, and the
     /// next read stores it.
-    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>) -> Option<String> {
-        let Some(fresh) = read else {
-            return self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone()));
-        };
+    /// The member list read is kept too, for `from_name`/`from_role` in `inbox` rows.
+    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>, roster: &Roster) -> Option<String> {
         if let Some(_lock) = self.try_lock() {
             if let Ok(mut state) = self.load() {
-                if let Some(t) = state.teams.get_mut(channel).filter(|t| t.team_name != fresh) {
-                    t.team_name = fresh.clone();
+                if let Some(t) = state.teams.get_mut(channel) {
+                    if let Some(fresh) = &read {
+                        t.team_name = fresh.clone();
+                    }
+                    let known = KnownRoster::from_roster(roster, now(), state.rosters.get(channel));
+                    state.rosters.insert(channel.to_owned(), known);
                     let _ = self.save(&state);
                 }
             }
         }
-        fresh
+        match read {
+            Some(fresh) => fresh,
+            None => self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone())),
+        }
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
     /// ends where the last one did, inclusive, so a second split across pages is read whole), at most
@@ -1848,6 +1862,7 @@ impl Home {
         for t in &gone {
             state.teams.remove(&t.channel);
             state.cursors.remove(&t.channel);
+            state.rosters.remove(&t.channel);
         }
         gone
     }
@@ -1865,16 +1880,30 @@ impl Home {
     /// then fails.
     pub async fn sync(&self) -> Synced {
         let mut removed = vec![];
-        let result = self.sync_into(&mut removed).await;
-        Synced { removed, result }
+        let mut late = None;
+        let result = self.sync_into(&mut removed, &mut late).await;
+        let incomplete = late.unwrap_or_else(|| self.past_deadline());
+        Synced { removed, result, incomplete }
     }
-    async fn sync_into(&self, removed: &mut Vec<Team>) -> Result<usize> {
+    async fn sync_into(&self, removed: &mut Vec<Team>, late: &mut Option<bool>) -> Result<usize> {
         let (client, relay_key) = self.connected_with_key().await?;
-        let _lock = self.lock()?;
-        let mut state = self.load()?;
-        *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
-        let result = self.catch_up(&client, &mut state).await;
-        self.save(&state)?;
+        let result: Result<Vec<String>> = async {
+            let _lock = self.lock()?;
+            let mut state = self.load()?;
+            *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
+            let result = self.catch_up(&client, &mut state).await;
+            self.save(&state)?;
+            result
+        }
+        .await;
+        // Decided when the catch-up ends: the member-list read below is not part of it.
+        *late = Some(self.past_deadline());
+        if result.is_ok() {
+            // Names and roles for `from_name`/`from_role`, with the state lock released: only when
+            // a sender is not in the cached list or it is old, and only reads that end before the
+            // deadline.
+            self.refresh_rosters(&client, relay_key.as_deref()).await;
+        }
         client.shutdown().await;
         Ok(result?.len())
     }
