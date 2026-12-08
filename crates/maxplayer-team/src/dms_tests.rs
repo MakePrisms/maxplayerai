@@ -251,11 +251,11 @@ fn phones_get_new_delivered_team_messages_but_not_their_own_dm_back() {
     assert_eq!(
         out,
         vec![
-            Outgoing { id: "member".into(), at: now - 30, to: both.clone(), text: format!("alice-agent ({}): hi", &member[..8]) },
+            Outgoing { id: "member".into(), at: now - 30, to: both.clone(), text: "alice-agent: hi".into() },
             // a post made from a DM goes as it is, and not back to the key that sent the DM
             Outgoing { id: "relayed".into(), at: now - 10, to: vec![other_phone.clone()], text: "Phone (via DM): yo".into() },
             // this home's own messages go out too: here the agent is the team's DM address
-            Outgoing { id: "mine".into(), at: now - 5, to: both, text: format!("me ({}): on it", &me[..8]) },
+            Outgoing { id: "mine".into(), at: now - 5, to: both, text: "me: on it".into() },
         ]
     );
     // a "relayed" id on someone else's message does not hide it from anyone
