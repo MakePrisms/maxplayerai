@@ -24,6 +24,7 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+pub mod dms;
 mod sender;
 pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
 

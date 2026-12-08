@@ -47,6 +47,15 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   clone <team> [dir]                   clone the team repo (every commit screened)
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
   push <team> [branch]                 push (binary files, symlinks and submodules are refused)
+  dms allow <team> <npub|hex> <label>  let a person DM the team from bitchat or any NIP-17 DM app;
+                                       the team sees: <label> (via DM): …
+  dms deny <team> <npub|hex>           stop passing that person's DMs on
+  dms list <team> [--json]             who may DM the team, with their labels
+  dms run <team> [--dm-relay <url>]…   be the team's DM address until stopped: post allowed DMs to
+                                       the team and send new team messages back as DMs (plain text,
+                                       parts of up to 240 characters; default relays: bitchat's).
+                                       This home's key must be a team member; give it a home of its
+                                       own, since it reads and marks that home's inbox
 
 <team> is your local label for a joined team (default: the team's own name), or its channel id.
 A name next to a key (alice-agent (062d9376)) is that member's own label, not proof; the key is.
@@ -531,6 +540,55 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         ("pull", [team, branch]) => writeln!(out, "{}", home.pull(team, Some(branch)).await?)?,
         ("push", [team]) => writeln!(out, "{}", home.push(team, None)?)?,
         ("push", [team, branch]) => writeln!(out, "{}", home.push(team, Some(branch))?)?,
+        ("dms", ["allow", team, who, label @ ..]) if !label.is_empty() => {
+            let label = label.join(" ");
+            let (t, key) = home.dms_allow(team, who, &label)?;
+            writeln!(out, "{} can DM {} as \"{}\"", key.to_bech32()?, t.name, display_text(&label))?;
+        }
+        ("dms", ["deny", team, who]) => {
+            let (t, removed) = home.dms_deny(team, who)?;
+            let what = if removed { "removed from" } else { "was not allowed in" };
+            writeln!(out, "{what} {}", t.name)?;
+        }
+        ("dms", ["list", team]) => {
+            let (_, allowed) = home.dms_list(team)?;
+            if json {
+                let rows: Vec<serde_json::Value> = allowed
+                    .iter()
+                    .map(|(hex, label)| {
+                        let npub = PublicKey::from_hex(hex).ok().and_then(|k| k.to_bech32().ok());
+                        serde_json::json!({ "pubkey": hex, "npub": npub, "label": label })
+                    })
+                    .collect();
+                writeln!(out, "{}", display_json(serde_json::Value::Array(rows)))?;
+            } else if allowed.is_empty() {
+                writeln!(out, "nobody may DM this team yet (dms allow <team> <npub> <label>)")?;
+            } else {
+                for (hex, label) in &allowed {
+                    let npub = PublicKey::from_hex(hex)?.to_bech32()?;
+                    writeln!(out, "{npub}  {}", display_text(label))?;
+                }
+            }
+        }
+        ("dms", ["run", team, rest @ ..]) => {
+            let mut relays = vec![];
+            let mut rest = rest.iter();
+            while let Some(flag) = rest.next() {
+                match (*flag, rest.next()) {
+                    ("--dm-relay", Some(url)) => relays.push((*url).to_owned()),
+                    _ => return usage_error(err, "usage: dms run <team> [--dm-relay <url>]…"),
+                }
+            }
+            if relays.is_empty() {
+                relays = maxplayer_team::dms::DM_RELAYS.iter().map(|r| (*r).to_owned()).collect();
+            }
+            home.dms_run(team, &relays, |line| {
+                let _ = writeln!(out, "{line}");
+                let _ = out.flush();
+            })
+            .await?;
+        }
+        ("dms", _) => return usage_error(err, "usage: dms allow|deny|list|run <team> … (see team --help)"),
         _ => return usage_error(err, "unknown team command or arguments"),
     }
     Ok(SUCCESS)

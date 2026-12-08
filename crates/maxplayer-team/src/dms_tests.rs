@@ -1,0 +1,118 @@
+use super::*;
+
+const CH: &str = "0b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f";
+
+fn crew(dir: &Path) -> Home {
+    let h = Home::open(dir, "ws://127.0.0.1:1").unwrap();
+    let t = Team { name: "crew".into(), channel: CH.into(), creator: "ab".repeat(32), open: false, team_name: None };
+    let _l = h.lock().unwrap();
+    let mut s = h.load().unwrap();
+    s.teams.insert(CH.into(), t);
+    h.save(&s).unwrap();
+    h
+}
+
+#[test]
+fn allow_deny_and_list_persist_per_team_and_refuse_bad_input() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = crew(dir.path());
+    let phone = Keys::generate();
+    let (t, key) = h.dms_allow("crew", &phone.public_key().to_bech32().unwrap(), "Bob").unwrap();
+    assert_eq!((t.channel.as_str(), key), (CH, phone.public_key()));
+    // hex works too, and a second allow replaces the label
+    h.dms_allow(CH, &phone.public_key().to_hex(), "Bob phone").unwrap();
+    let (_, list) = Home::open(dir.path(), "ws://127.0.0.1:1").unwrap().dms_list("crew").unwrap();
+    assert_eq!(list.into_iter().collect::<Vec<_>>(), vec![(phone.public_key().to_hex(), "Bob phone".to_owned())]);
+    let mode = fs::metadata(dir.path().join("team/dms.json")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+
+    for bad in ["", " Bob", "Bob\n2", "a\u{202e}b", &"x".repeat(LABEL_MAX + 1)] {
+        assert!(h.dms_allow("crew", &phone.public_key().to_hex(), bad).is_err(), "label {bad:?}");
+    }
+    assert!(h.dms_allow("crew", "npub1nope", "Bob").is_err());
+    assert!(h.dms_allow("crew", &h.keys.public_key().to_hex(), "me").is_err());
+    assert!(h.dms_allow("nosuchteam", &phone.public_key().to_hex(), "Bob").is_err());
+
+    assert!(h.dms_deny("crew", &phone.public_key().to_bech32().unwrap()).unwrap().1);
+    assert!(!h.dms_deny("crew", &phone.public_key().to_hex()).unwrap().1);
+    assert!(h.dms_list("crew").unwrap().1.is_empty());
+}
+
+#[tokio::test]
+async fn a_dm_opens_to_its_sender_and_text_and_forged_old_or_foreign_ones_do_not() {
+    let address = Keys::generate();
+    let phone = Keys::generate();
+    let now = Timestamp::now().as_secs();
+    let wrap = EventBuilder::private_msg(&phone, address.public_key(), "hi team", Vec::<Tag>::new()).await.unwrap();
+    let (sender, _, text) = open_dm(&address, &wrap, now - 60).await.unwrap();
+    assert_eq!((sender, text.as_str()), (phone.public_key(), "hi team"));
+
+    // created before the first run: not sent
+    assert_eq!(open_dm(&address, &wrap, now + 60).await.unwrap_err(), Dropped::Old);
+    // addressed to someone else: cannot be opened
+    assert_eq!(open_dm(&Keys::generate(), &wrap, 0).await.unwrap_err(), Dropped::NotADm);
+    // a rumor claiming another author than the seal signer
+    let victim = Keys::generate();
+    let rumor = EventBuilder::private_msg_rumor(address.public_key(), "I am the victim").build(victim.public_key());
+    let forged = EventBuilder::gift_wrap(&phone, &address.public_key(), rumor, Vec::<Tag>::new()).await.unwrap();
+    assert_eq!(open_dm(&address, &forged, 0).await.unwrap_err(), Dropped::Forged);
+    // a gift-wrapped event that is not a kind-14 DM
+    let rumor = EventBuilder::text_note("not a dm").build(phone.public_key());
+    let note = EventBuilder::gift_wrap(&phone, &address.public_key(), rumor, Vec::<Tag>::new()).await.unwrap();
+    assert_eq!(open_dm(&address, &note, 0).await.unwrap_err(), Dropped::NotADm);
+}
+
+#[tokio::test]
+async fn team_messages_go_out_as_ordered_dm_parts_only_the_receiver_can_open() {
+    let address = Keys::generate();
+    let phone = Keys::generate();
+    let long = "word ".repeat(100);
+    let wraps = dm_wraps(&address, phone.public_key(), long.trim(), 1000).await.unwrap();
+    assert_eq!(wraps.len(), dm_parts(long.trim()).len());
+    assert!(wraps.len() > 1);
+    let mut joined = vec![];
+    for (i, w) in wraps.iter().enumerate() {
+        assert_eq!(w.kind, Kind::GiftWrap);
+        let gift = nostr_sdk::nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&phone, w).await.unwrap();
+        assert_eq!(gift.sender, address.public_key());
+        assert_eq!(gift.rumor.kind, Kind::PrivateDirectMessage);
+        assert_eq!(gift.rumor.created_at.as_secs(), 1000 + i as u64);
+        let prefix = format!("({}/{}) ", i + 1, wraps.len());
+        assert!(gift.rumor.content.starts_with(&prefix));
+        joined.push(gift.rumor.content[prefix.len()..].to_owned());
+        assert!(nostr_sdk::nostr::nips::nip59::UnwrappedGift::from_gift_wrap(&Keys::generate(), w).await.is_err());
+    }
+    assert_eq!(joined.join(" "), long.trim());
+}
+
+#[test]
+fn parts_fit_bitchat_and_cut_at_spaces() {
+    assert_eq!(dm_parts("short"), vec!["short"]);
+    assert_eq!(dm_parts(&"a".repeat(PART)), vec!["a".repeat(PART)]);
+    let parts = dm_parts(&"a".repeat(PART * 2 + 1));
+    assert_eq!(parts.len(), 3);
+    assert!(parts.iter().all(|p| p.chars().count() <= 255));
+    let text = format!("{} {}", "b".repeat(200), "c".repeat(100));
+    assert_eq!(dm_parts(&text), vec![format!("(1/2) {}", "b".repeat(200)), format!("(2/2) {}", "c".repeat(100))]);
+    // multi-byte characters are counted and cut as characters
+    assert!(dm_parts(&"é".repeat(PART + 1)).iter().all(|p| p.chars().count() <= 255));
+}
+
+#[test]
+fn team_text_is_labelled_trimmed_and_capped() {
+    assert_eq!(team_text("Bob", "  hi  ").unwrap(), "Bob (via DM): hi");
+    assert_eq!(team_text("Bob", " \n "), None);
+    let t = team_text("Bob", &"x".repeat(9000)).unwrap();
+    assert_eq!(t.chars().count(), 8000);
+    assert!(validate_text(&t).is_ok());
+}
+
+#[test]
+fn rate_limit_is_per_key_per_minute() {
+    let mut r = RateLimit::default();
+    let t = 60 * 1000;
+    assert!((0..RATE).all(|_| r.admit("a", t)));
+    assert!(!r.admit("a", t + 59));
+    assert!(r.admit("b", t + 59));
+    assert!(r.admit("a", t + 60));
+}
