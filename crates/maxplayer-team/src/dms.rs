@@ -8,12 +8,7 @@
 use super::*;
 
 /// bitchat's default relays for private messages (bitchat/Nostr/NostrRelayManager.swift).
-pub const DM_RELAYS: [&str; 4] = [
-    "wss://relay.damus.io",
-    "wss://nos.lol",
-    "wss://relay.primal.net",
-    "wss://offchain.pub",
-];
+pub const DM_RELAYS: [&str; 4] = ["wss://relay.damus.io", "wss://nos.lol", "wss://relay.primal.net", "wss://offchain.pub"];
 /// bitchat shows a plain NIP-17 DM by putting its first 255 characters into a private-message
 /// packet whose content may be at most 255 UTF-8 bytes (one length byte); a longer one is cut, and
 /// one whose first 255 characters are over 255 bytes is dropped (ViewModels/NostrInboundPipeline
@@ -83,9 +78,7 @@ impl Progress {
     /// whole history.
     pub fn dm_floor(&self) -> u64 {
         let newest = self.seen.iter().map(|(_, at)| *at).max().unwrap_or(0);
-        self.since
-            .max(self.floor)
-            .max(newest.saturating_sub(WRAP_LOOKBACK))
+        self.since.max(self.floor).max(newest.saturating_sub(WRAP_LOOKBACK))
     }
 }
 
@@ -104,10 +97,7 @@ pub enum Dropped {
 pub fn validate_label(label: &str) -> Result<()> {
     let n = label.chars().count();
     if n == 0 || n > LABEL_MAX || display_text(label) != label || label.trim() != label {
-        return Err(format!(
-            "a label is 1–{LABEL_MAX} printable characters without leading or trailing spaces"
-        )
-        .into());
+        return Err(format!("a label is 1–{LABEL_MAX} printable characters without leading or trailing spaces").into());
     }
     Ok(())
 }
@@ -120,12 +110,7 @@ pub fn team_text(label: &str, text: &str) -> Option<String> {
         return None;
     }
     let body = text.lines().collect::<Vec<_>>().join("\n> ");
-    Some(
-        format!("{label} (via DM): {body}")
-            .chars()
-            .take(8000)
-            .collect(),
-    )
+    Some(format!("{label} (via DM): {body}").chars().take(8000).collect())
 }
 
 /// How a team message reads on a phone: the sender's own name with its key, as everywhere else.
@@ -147,10 +132,7 @@ pub fn dm_parts(text: &str) -> Vec<String> {
         while !rest.is_char_boundary(end) {
             end -= 1;
         }
-        let cut = rest[..end]
-            .rfind(' ')
-            .filter(|i| *i >= PART / 2)
-            .unwrap_or(end);
+        let cut = rest[..end].rfind(' ').filter(|i| *i >= PART / 2).unwrap_or(end);
         parts.push(rest[..cut].to_owned());
         rest = rest[cut..].trim_start_matches(' ');
     }
@@ -159,11 +141,7 @@ pub fn dm_parts(text: &str) -> Vec<String> {
     if n == 1 {
         return parts;
     }
-    parts
-        .into_iter()
-        .enumerate()
-        .map(|(i, p)| format!("({}/{n}) {p}", i + 1))
-        .collect()
+    parts.into_iter().enumerate().map(|(i, p)| format!("({}/{n}) {p}", i + 1)).collect()
 }
 
 /// At most [`RATE`] posts per key per minute.
@@ -186,18 +164,12 @@ impl RateLimit {
 /// Open one gift wrap addressed to `keys`: the sender, rumor id and text of a NIP-17 DM (kind 14)
 /// whose rumor author is the key that signed the seal, created at or after `since`, with the
 /// rumor's time.
-pub async fn open_dm(
-    keys: &Keys,
-    wrap: &Event,
-    since: u64,
-) -> std::result::Result<(PublicKey, EventId, u64, String), Dropped> {
+pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<(PublicKey, EventId, u64, String), Dropped> {
     use nostr_sdk::nostr::nips::nip59::{Error as WrapError, UnwrappedGift};
-    let gift = UnwrappedGift::from_gift_wrap(keys, wrap)
-        .await
-        .map_err(|e| match e {
-            WrapError::SenderMismatch => Dropped::Forged,
-            _ => Dropped::NotADm,
-        })?;
+    let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
+        WrapError::SenderMismatch => Dropped::Forged,
+        _ => Dropped::NotADm,
+    })?;
     let mut rumor = gift.rumor;
     if rumor.kind != Kind::PrivateDirectMessage {
         return Err(Dropped::NotADm);
@@ -222,9 +194,7 @@ pub fn admit_dm(
     text: &str,
     now_secs: u64,
 ) -> std::result::Result<String, Dropped> {
-    let label = allowed
-        .and_then(|m| m.get(&sender.to_hex()))
-        .ok_or(Dropped::NotAllowed)?;
+    let label = allowed.and_then(|m| m.get(&sender.to_hex())).ok_or(Dropped::NotAllowed)?;
     let body = team_text(label, text).ok_or(Dropped::Empty)?;
     if !limit.admit(&sender.to_hex(), now_secs) {
         return Err(Dropped::RateLimited(label.clone()));
@@ -248,12 +218,7 @@ pub async fn dm_wraps(keys: &Keys, receiver: PublicKey, text: &str, at: u64) -> 
 fn write_private(path: &Path, value: &impl Serialize) -> Result<()> {
     let tmp = path.with_extension("json.tmp");
     let _ = fs::remove_file(&tmp);
-    let mut f = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&tmp)?;
+    let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&tmp)?;
     f.write_all(serde_json::to_string_pretty(value)?.as_bytes())?;
     f.sync_all()?;
     fs::rename(tmp, path)?;
@@ -289,11 +254,7 @@ impl Home {
     /// The joined (private) team and its allowed keys with labels.
     pub fn dms_list(&self, team: &str) -> Result<(Team, BTreeMap<String, String>)> {
         let t = self.load()?.resolve(team)?.clone();
-        let allowed = self
-            .dms_allowed()?
-            .teams
-            .remove(&t.channel)
-            .unwrap_or_default();
+        let allowed = self.dms_allowed()?.teams.remove(&t.channel).unwrap_or_default();
         Ok((t, allowed))
     }
     /// Allow `who` (npub or hex) to DM the team; the team sees `label` in front of its messages.
@@ -306,10 +267,7 @@ impl Home {
             return Err("that is this home's own key".into());
         }
         let mut a = self.dms_allowed()?;
-        a.teams
-            .entry(t.channel.clone())
-            .or_default()
-            .insert(key.to_hex(), label.to_owned());
+        a.teams.entry(t.channel.clone()).or_default().insert(key.to_hex(), label.to_owned());
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, key))
     }
@@ -319,10 +277,7 @@ impl Home {
         let _lock = self.lock()?;
         let t = self.load()?.resolve(team)?.clone();
         let mut a = self.dms_allowed()?;
-        let removed = a
-            .teams
-            .get_mut(&t.channel)
-            .is_some_and(|m| m.remove(&key.to_hex()).is_some());
+        let removed = a.teams.get_mut(&t.channel).is_some_and(|m| m.remove(&key.to_hex()).is_some());
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, removed))
     }
@@ -346,12 +301,7 @@ impl Home {
     /// A listener task moves gift wraps from the DM relays into a queue, so a slow team relay or
     /// review never makes the relay pool drop notifications. Team reads use the same bounded
     /// review and lock waits as `watch`; each DM publish waits at most 10 s.
-    pub async fn dms_run(
-        &mut self,
-        team: &str,
-        relays: &[String],
-        mut log: impl FnMut(&str),
-    ) -> Result<()> {
+    pub async fn dms_run(&mut self, team: &str, relays: &[String], mut log: impl FnMut(&str)) -> Result<()> {
         let t = self.private_team(team)?;
         self.review_wait = Some(WATCH_REVIEW_WAIT);
         self.lock_wait = Some(WATCH_LOCK_WAIT);
@@ -368,30 +318,16 @@ impl Home {
         let profile = Metadata::new()
             .name(format!("{name} (Maxplayer team)"))
             .about(format!("Team address of the Maxplayer team \"{name}\". DM it to talk to the team; replies come back here. Only people a member allowed can post."));
-        let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(
-            relays
-                .iter()
-                .filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()),
-        );
+        let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()));
         for builder in [EventBuilder::metadata(&profile), inbox] {
-            match tokio::time::timeout(
-                PUBLISH_WAIT,
-                client.send_event_builder_to(relays.iter().map(String::as_str), builder),
-            )
-            .await
-            {
+            match tokio::time::timeout(PUBLISH_WAIT, client.send_event_builder_to(relays.iter().map(String::as_str), builder)).await {
                 Ok(Ok(_)) => {}
                 Ok(Err(e)) => log(&format!("profile not published: {e}")),
                 Err(_) => log("profile not published: timed out"),
             }
         }
         let me = self.keys.public_key();
-        log(&format!(
-            "team address {} for {} on {} relay(s)",
-            me.to_bech32()?,
-            display_text(&name),
-            relays.len()
-        ));
+        log(&format!("team address {} for {} on {} relay(s)", me.to_bech32()?, display_text(&name), relays.len()));
 
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(QUEUE);
         let mut notes = client.notifications();
@@ -402,9 +338,7 @@ impl Home {
             let mut wraps_seen: BTreeSet<EventId> = BTreeSet::new();
             loop {
                 match notes.recv().await {
-                    Ok(RelayPoolNotification::Event { event, .. })
-                        if event.kind == Kind::GiftWrap =>
-                    {
+                    Ok(RelayPoolNotification::Event { event, .. }) if event.kind == Kind::GiftWrap => {
                         if wraps_seen.len() >= WRAPS_SEEN_MAX {
                             wraps_seen.clear();
                         }
@@ -421,12 +355,7 @@ impl Home {
                 }
             }
         });
-        let filter = Filter::new()
-            .kind(Kind::GiftWrap)
-            .pubkey(me)
-            .since(Timestamp::from(
-                progress.dm_floor().saturating_sub(WRAP_LOOKBACK),
-            ));
+        let filter = Filter::new().kind(Kind::GiftWrap).pubkey(me).since(Timestamp::from(progress.dm_floor().saturating_sub(WRAP_LOOKBACK)));
         client.subscribe(filter, None).await?;
 
         let mut limit = RateLimit::default();
@@ -504,13 +433,7 @@ impl Home {
     }
 
     /// Post queued DMs to the team in order; stop at the first failure and keep the rest queued.
-    async fn post_pending(
-        &self,
-        channel: &str,
-        pending: &mut Vec<Pending>,
-        progress: &mut Progress,
-        log: &mut impl FnMut(&str),
-    ) -> Result<()> {
+    async fn post_pending(&self, channel: &str, pending: &mut Vec<Pending>, progress: &mut Progress, log: &mut impl FnMut(&str)) -> Result<()> {
         let mut done = 0;
         for p in pending.iter() {
             match self.send(channel, &p.body).await {
@@ -521,11 +444,7 @@ impl Home {
                     done += 1;
                 }
                 Err(e) => {
-                    log(&format!(
-                        "could not post a DM from {} to the team (will retry): {}",
-                        display_text(&p.label),
-                        display_text(&e.to_string())
-                    ));
+                    log(&format!("could not post a DM from {} to the team (will retry): {}", display_text(&p.label), display_text(&e.to_string())));
                     break;
                 }
             }

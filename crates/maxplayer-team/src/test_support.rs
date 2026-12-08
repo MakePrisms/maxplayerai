@@ -11,10 +11,7 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 pub fn nip11_front(upstream: &str, relay_self: &str) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let up = upstream
-        .trim_start_matches("ws://")
-        .trim_end_matches('/')
-        .to_owned();
+    let up = upstream.trim_start_matches("ws://").trim_end_matches('/').to_owned();
     let doc = format!(r#"{{"name":"test relay","pubkey":null,"self":"{relay_self}"}}"#);
     std::thread::spawn(move || {
         for conn in listener.incoming() {
@@ -40,15 +37,11 @@ pub fn nip11_front(upstream: &str, relay_self: &str) -> String {
                     );
                     return;
                 }
-                let Ok(mut upstream) = TcpStream::connect(&up) else {
-                    return;
-                };
+                let Ok(mut upstream) = TcpStream::connect(&up) else { return };
                 if upstream.write_all(&head[..n]).is_err() {
                     return;
                 }
-                let (Ok(mut back), Ok(mut down)) = (conn.try_clone(), upstream.try_clone()) else {
-                    return;
-                };
+                let (Ok(mut back), Ok(mut down)) = (conn.try_clone(), upstream.try_clone()) else { return };
                 std::thread::spawn(move || {
                     let _ = std::io::copy(&mut down, &mut back);
                     let _ = back.shutdown(Shutdown::Both);

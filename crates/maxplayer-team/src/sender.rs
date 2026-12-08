@@ -39,28 +39,14 @@ impl KnownRoster {
     /// From a [`Roster`] read at `at`. When the roster is incomplete (names not all read), a name it
     /// lacks keeps the one in `prev`.
     pub fn from_roster(roster: &Roster, at: u64, prev: Option<&KnownRoster>) -> Self {
-        let kept = |key: &str| {
-            if roster.incomplete {
-                prev.and_then(|p| p.members.get(key))
-                    .and_then(|m| m.name.clone())
-            } else {
-                None
-            }
-        };
+        let kept = |key: &str| if roster.incomplete { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) } else { None };
         Self {
             read_at: at,
             members: roster
                 .members
                 .iter()
                 .filter(|m| !m.invite_key)
-                .map(|m| {
-                    (
-                        m.pubkey.clone(),
-                        KnownMember {
-                            name: m.name.clone().or_else(|| kept(&m.pubkey)),
-                        },
-                    )
-                })
+                .map(|m| (m.pubkey.clone(), KnownMember { name: m.name.clone().or_else(|| kept(&m.pubkey)) }))
                 .collect(),
         }
     }
@@ -88,30 +74,12 @@ impl RosterRead {
     /// again instead of waiting [`ROSTER_MAX_AGE`].
     pub(crate) fn known(&self, prev: Option<&KnownRoster>, at: u64) -> KnownRoster {
         let kept = |key: &str| {
-            if self.names_complete && self.seen.contains(key) {
-                None
-            } else {
-                prev.and_then(|p| p.members.get(key))
-                    .and_then(|m| m.name.clone())
-            }
+            if self.names_complete && self.seen.contains(key) { None } else { prev.and_then(|p| p.members.get(key)).and_then(|m| m.name.clone()) }
         };
-        let members: BTreeMap<String, KnownMember> = self
-            .list
-            .iter()
-            .map(|key| {
-                (
-                    key.clone(),
-                    KnownMember {
-                        name: self.names.get(key).cloned().or_else(|| kept(key)),
-                    },
-                )
-            })
-            .collect();
+        let members: BTreeMap<String, KnownMember> =
+            self.list.iter().map(|key| (key.clone(), KnownMember { name: self.names.get(key).cloned().or_else(|| kept(key)) })).collect();
         let stale = !self.names_complete && members.values().any(|m| m.name.is_none());
-        KnownRoster {
-            read_at: if stale { 0 } else { at },
-            members,
-        }
+        KnownRoster { read_at: if stale { 0 } else { at }, members }
     }
 }
 
@@ -119,18 +87,9 @@ impl RosterRead {
 /// against the list saved now, not the one seen before the read. A list saved at or after
 /// `started` (another command read it meanwhile) is newer and kept; a read that failed (`None`)
 /// marks the list tried.
-pub(crate) fn merge_roster_reads(
-    state: &mut State,
-    read: BTreeMap<String, Option<RosterRead>>,
-    started: u64,
-) {
+pub(crate) fn merge_roster_reads(state: &mut State, read: BTreeMap<String, Option<RosterRead>>, started: u64) {
     for (channel, got) in read {
-        if !state.teams.contains_key(&channel)
-            || state
-                .rosters
-                .get(&channel)
-                .is_some_and(|r| r.read_at >= started)
-        {
+        if !state.teams.contains_key(&channel) || state.rosters.get(&channel).is_some_and(|r| r.read_at >= started) {
             continue;
         }
         match got {
@@ -150,10 +109,7 @@ pub(crate) fn merge_roster_reads(
 /// `v`.
 pub(crate) fn annotate(state: &State, me: &str, s: &Stored, v: &mut serde_json::Value) {
     let author = s.event.pubkey.to_hex();
-    let known = state
-        .rosters
-        .get(&s.channel)
-        .and_then(|r| r.members.get(&author));
+    let known = state.rosters.get(&s.channel).and_then(|r| r.members.get(&author));
     v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
     v["from_is_me"] = (author == me).into();
 }
@@ -168,9 +124,7 @@ impl Home {
         let mut unshown: BTreeSet<String> = BTreeSet::new();
         for s in self.stored()? {
             let author = s.event.pubkey.to_hex();
-            let Some(team) = state.teams.get(&s.channel) else {
-                continue;
-            };
+            let Some(team) = state.teams.get(&s.channel) else { continue };
             if team.open || author == me {
                 continue;
             }
@@ -182,10 +136,7 @@ impl Home {
                 continue;
             }
             unshown.insert(s.channel.clone());
-            let known = state
-                .rosters
-                .get(&s.channel)
-                .is_some_and(|r| r.members.contains_key(&author));
+            let known = state.rosters.get(&s.channel).is_some_and(|r| r.members.contains_key(&author));
             if !known {
                 // A stamp ahead of this clock (the relay accepts some skew) counts as now, so a
                 // fresh read always covers it.
@@ -197,12 +148,7 @@ impl Home {
             .into_iter()
             .filter(|channel| match state.rosters.get(channel) {
                 None => true,
-                Some(r) => {
-                    r.read_at + ROSTER_MAX_AGE < now()
-                        || newest_unknown
-                            .get(channel)
-                            .is_some_and(|at| *at > r.read_at)
-                }
+                Some(r) => r.read_at + ROSTER_MAX_AGE < now() || newest_unknown.get(channel).is_some_and(|at| *at > r.read_at),
             })
             .collect())
     }
@@ -214,8 +160,7 @@ impl Home {
             None => Some(ROSTER_READ_WAIT),
             Some(d) => {
                 let left = d.saturating_duration_since(std::time::Instant::now());
-                (left >= ROSTER_MIN_LEFT)
-                    .then(|| ROSTER_READ_WAIT.min(left - Duration::from_secs(1)))
+                (left >= ROSTER_MIN_LEFT).then(|| ROSTER_READ_WAIT.min(left - Duration::from_secs(1)))
             }
         }
     }
@@ -223,40 +168,19 @@ impl Home {
     /// One team's relay-signed member list (39002), team name (39000) and member profile names; the
     /// list request waits `wait`, each profile request what [`Home::roster_wait`] allows then. No
     /// add history (`inbox` keeps no add times). Merged with the saved list later, under the lock.
-    async fn roster_names_on(
-        &self,
-        client: &Client,
-        channel: &str,
-        relay_key: &str,
-        wait: Duration,
-    ) -> Result<RosterRead> {
-        let author =
-            PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+    async fn roster_names_on(&self, client: &Client, channel: &str, relay_key: &str, wait: Duration) -> Result<RosterRead> {
+        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
         let lists: Vec<Event> = client
             .fetch_events(
-                Filter::new()
-                    .kinds([
-                        Kind::Custom(MEMBER_LIST_KIND),
-                        Kind::Custom(CHANNEL_METADATA_KIND),
-                    ])
-                    .author(author)
-                    .identifier(channel),
+                Filter::new().kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)]).author(author).identifier(channel),
                 wait,
             )
             .await?
             .into_iter()
             .collect();
-        let list = member_list(&lists, relay_key, channel)
-            .ok_or("the relay returned no member list for this team")?;
-        let list: Vec<String> = list
-            .into_iter()
-            .map(|(k, _)| k)
-            .filter(|k| k != &self.invite_key && k != INVITE_PUBKEY)
-            .collect();
-        let authors: Vec<PublicKey> = list
-            .iter()
-            .filter_map(|k| PublicKey::from_hex(k).ok())
-            .collect();
+        let list = member_list(&lists, relay_key, channel).ok_or("the relay returned no member list for this team")?;
+        let list: Vec<String> = list.into_iter().map(|(k, _)| k).filter(|k| k != &self.invite_key && k != INVITE_PUBKEY).collect();
+        let authors: Vec<PublicKey> = list.iter().filter_map(|k| PublicKey::from_hex(k).ok()).collect();
         let mut names = BTreeMap::new();
         let mut seen = BTreeSet::new();
         let mut names_complete = true;
@@ -265,16 +189,7 @@ impl Home {
                 names_complete = false;
                 break;
             };
-            match client
-                .fetch_events(
-                    Filter::new()
-                        .kind(Kind::Metadata)
-                        .authors(chunk.to_vec())
-                        .limit(chunk.len()),
-                    wait,
-                )
-                .await
-            {
+            match client.fetch_events(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len()), wait).await {
                 Ok(profiles) => {
                     let profiles: Vec<Event> = profiles.into_iter().collect();
                     seen.extend(profiles.iter().map(|e| e.pubkey.to_hex()));
@@ -283,13 +198,7 @@ impl Home {
                 Err(_) => names_complete = false,
             }
         }
-        Ok(RosterRead {
-            list,
-            names,
-            seen,
-            names_complete,
-            team_name: team_name(&lists, relay_key, channel),
-        })
+        Ok(RosterRead { list, names, seen, names_complete, team_name: team_name(&lists, relay_key, channel) })
     }
 
     /// After `inbox`'s catch-up, with the state lock released: read the lists [`Home::rosters_due`]
@@ -318,13 +227,8 @@ impl Home {
                     read.insert(channel.clone(), None);
                 }
                 Some(key) => {
-                    let Some(wait) = self.roster_wait() else {
-                        break;
-                    };
-                    read.insert(
-                        channel.clone(),
-                        self.roster_names_on(client, channel, key, wait).await.ok(),
-                    );
+                    let Some(wait) = self.roster_wait() else { break };
+                    read.insert(channel.clone(), self.roster_names_on(client, channel, key, wait).await.ok());
                 }
             }
         }
