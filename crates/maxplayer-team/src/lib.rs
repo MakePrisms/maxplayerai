@@ -6,9 +6,9 @@
 use base64::Engine as _;
 use maxplayer_core::home::MaxplayerConfig;
 use maxplayer_core::registration::{RegistrationClient, RegistrationError};
+use maxplayer_core::review::Decision;
 use maxplayer_core::review::state::failure_state;
 use maxplayer_core::review::team as review;
-use maxplayer_core::review::Decision;
 use nostr_sdk::nostr::nips::nip98::{HttpData, HttpMethod};
 use nostr_sdk::pool::RelayNotification;
 use nostr_sdk::prelude::*;
@@ -60,7 +60,10 @@ pub fn display_json(value: serde_json::Value) -> String {
         .chars()
         .map(|c| {
             if c.is_control() || visual_format(c) || matches!(c, '\u{2028}' | '\u{2029}') {
-                c.encode_utf16(&mut [0; 2]).iter().map(|u| format!("\\u{u:04x}")).collect()
+                c.encode_utf16(&mut [0; 2])
+                    .iter()
+                    .map(|u| format!("\\u{u:04x}"))
+                    .collect()
             } else {
                 c.to_string()
             }
@@ -98,8 +101,7 @@ pub const WATCH_REVIEW_WAIT: Duration = Duration::from_secs(5);
 pub const WATCH_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// A relay client's shutdown is bounded: a half-open socket must not keep a watch from retrying.
 const CLIENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
-const LOCK_BUSY: &str =
-    "team state is busy (another `maxplayer team` command, such as `watch`, holds it); retry shortly";
+const LOCK_BUSY: &str = "team state is busy (another `maxplayer team` command, such as `watch`, holds it); retry shortly";
 /// `watch` rewrites `team/watch-status.json` at least this often while it runs.
 pub const WATCH_STATUS_REFRESH: Duration = Duration::from_secs(15);
 /// A watch status not rewritten for longer than this reads as `unhealthy`: the process is alive
@@ -134,11 +136,19 @@ fn resolve_invite_key(var: Option<String>, relay: &str, registration_url: &str) 
     let production = |url: &str| {
         Url::parse(url.trim())
             .ok()
-            .and_then(|u| u.host_str().map(|h| h.trim_end_matches('.').eq_ignore_ascii_case("relay.maxplayer.ai")))
+            .and_then(|u| {
+                u.host_str().map(|h| {
+                    h.trim_end_matches('.')
+                        .eq_ignore_ascii_case("relay.maxplayer.ai")
+                })
+            })
             .unwrap_or(true)
     };
     if production(relay) || production(registration_url) {
-        return Err(format!("{INVITE_PUBKEY_ENV} is for test deployments; unset it to use relay.maxplayer.ai").into());
+        return Err(format!(
+            "{INVITE_PUBKEY_ENV} is for test deployments; unset it to use relay.maxplayer.ai"
+        )
+        .into());
     }
     Ok(key)
 }
@@ -149,7 +159,10 @@ pub fn join_token(input: &str) -> Result<String> {
     let s = input.trim();
     let token = if s.contains("://") {
         let url = Url::parse(s).map_err(|_| "not a join link")?;
-        let segments: Vec<&str> = url.path_segments().map(|p| p.filter(|s| !s.is_empty()).collect()).unwrap_or_default();
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(|p| p.filter(|s| !s.is_empty()).collect())
+            .unwrap_or_default();
         match segments.as_slice() {
             [.., "join", token] => (*token).to_owned(),
             _ => return Err("not a join link: expected https://…/join/<token>".into()),
@@ -157,14 +170,20 @@ pub fn join_token(input: &str) -> Result<String> {
     } else {
         s.to_owned()
     };
-    if token.len() != 43 || !token.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+    if token.len() != 43
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
         return Err("not a join link or token: check that the whole link was copied".into());
     }
     Ok(token)
 }
 
 fn is_hex(s: &str, bytes: usize) -> bool {
-    s.len() == bytes * 2 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == bytes * 2
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn now() -> u64 {
     Timestamp::now().as_secs()
@@ -308,7 +327,11 @@ pub enum Status {
     },
 }
 fn withheld(state: &str) -> Status {
-    Status::Withheld { state: state.into(), unsafe_ppm: None, verdict: None }
+    Status::Withheld {
+        state: state.into(),
+        unsafe_ppm: None,
+        verdict: None,
+    }
 }
 
 enum Outcome {
@@ -323,7 +346,12 @@ enum Outcome {
 /// one canonical `h` naming this channel, bounded text and size; a followed post must come from
 /// its owner (checked here, not trusted to the relay filter).
 /// `invite_key` is the home's [`Home::invite_key`]; [`INVITE_PUBKEY`] is dropped as well.
-pub fn admit(event: &Event, channel: &str, owner: Option<&str>, invite_key: &str) -> std::result::Result<(), String> {
+pub fn admit(
+    event: &Event,
+    channel: &str,
+    owner: Option<&str>,
+    invite_key: &str,
+) -> std::result::Result<(), String> {
     // The invite key is in many teams and only ever adds members; it has nothing to say.
     if [INVITE_PUBKEY, invite_key].contains(&event.pubkey.to_hex().as_str()) {
         return Err("the invite key does not post".into());
@@ -450,14 +478,23 @@ pub fn judge_watch_status(
         })
     };
     if !running {
-        return not_running(written, "no watch is running on this home (its lock is not held)");
+        return not_running(
+            written,
+            "no watch is running on this home (its lock is not held)",
+        );
     }
     let Some(mut status) = written else {
-        return WatchStatus { state: "starting".into(), ..not_running(None, "the watch has not written its status yet") };
+        return WatchStatus {
+            state: "starting".into(),
+            ..not_running(None, "the watch has not written its status yet")
+        };
     };
     if !alive(status.pid) {
         status.state = "starting".into();
-        status.last_error = Some(format!("status written by a previous watch process ({})", status.pid));
+        status.last_error = Some(format!(
+            "status written by a previous watch process ({})",
+            status.pid
+        ));
     } else if now.saturating_sub(status.updated_at) > WATCH_STATUS_STALE_SECS {
         status.state = "unhealthy".into();
         status.last_error = Some(format!(
@@ -502,9 +539,15 @@ pub fn http_base(relay: &str) -> Result<String> {
 
 pub fn nip98(keys: &Keys, url: &str, method: HttpMethod) -> Result<String> {
     let event = EventBuilder::http_auth(HttpData::new(Url::parse(url)?, method))
-        .tag(Tag::parse(["nonce", &Keys::generate().public_key().to_hex()])?)
+        .tag(Tag::parse([
+            "nonce",
+            &Keys::generate().public_key().to_hex(),
+        ])?)
         .sign_with_keys(keys)?;
-    Ok(format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(event.as_json())))
+    Ok(format!(
+        "Nostr {}",
+        base64::engine::general_purpose::STANDARD.encode(event.as_json())
+    ))
 }
 
 /// A client shutdown bounded by [`CLIENT_SHUTDOWN_WAIT`]: a half-open socket must not hold a
@@ -535,7 +578,11 @@ pub struct Notifier {
 }
 impl Notifier {
     pub fn new(cmd: Vec<String>) -> Self {
-        Self { cmd, child: None, pending: None }
+        Self {
+            cmd,
+            child: None,
+            pending: None,
+        }
     }
     fn note(&mut self, team: String) {
         if !self.cmd.is_empty() {
@@ -627,7 +674,8 @@ const PROFILE_MAX_BYTES: usize = 64 * 1024;
 /// True when `a` replaces `b` as the newer version of a replaceable event: later
 /// `created_at`, and on a tie the lower event id (NIP-01).
 fn newer(a: &Event, b: &Event) -> bool {
-    (a.created_at, std::cmp::Reverse(a.id.to_hex())) > (b.created_at, std::cmp::Reverse(b.id.to_hex()))
+    (a.created_at, std::cmp::Reverse(a.id.to_hex()))
+        > (b.created_at, std::cmp::Reverse(b.id.to_hex()))
 }
 
 /// Each key's profile name from its newest kind 0 among `events`: the `name` field, else
@@ -650,9 +698,11 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
                 return None;
             }
             let v: serde_json::Value = serde_json::from_str(&e.content).ok()?;
-            let name = ["name", "display_name"]
-                .iter()
-                .find_map(|f| v.get(*f).and_then(serde_json::Value::as_str).and_then(maxplayer_core::registration::normalize_label))?;
+            let name = ["name", "display_name"].iter().find_map(|f| {
+                v.get(*f)
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(maxplayer_core::registration::normalize_label)
+            })?;
             Some((key, name))
         })
         .collect()
@@ -676,19 +726,29 @@ pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<
             Some(b) if !newer(e, b) => Some(b),
             _ => Some(e),
         })?;
-    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+    Some(
+        tag_value(newest, "name")
+            .as_deref()
+            .and_then(maxplayer_core::registration::normalize_label),
+    )
 }
 
 /// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
 fn plain_role(role: &str) -> bool {
-    !role.is_empty() && role.len() <= 16 && role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    !role.is_empty()
+        && role.len() <= 16
+        && role.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// The newest member list of `channel` signed by `relay_pubkey` (hex): `(pubkey, role)` in the
 /// relay's order (join order), one row per key. `None` when there is none. A `p` tag is
 /// `["p", <hex>, <relay url>, <role>]`; a role that is missing or not plain reads as `member`.
 /// Each event's signature is checked here too, not only by the client that fetched it.
-pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Vec<(String, String)>> {
+pub fn member_list(
+    events: &[Event],
+    relay_pubkey: &str,
+    channel: &str,
+) -> Option<Vec<(String, String)>> {
     let newest = events
         .iter()
         .filter(|e| {
@@ -712,7 +772,11 @@ pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Optio
                 if !seen.insert(key.clone()) {
                     return None;
                 }
-                let role = s.get(3).filter(|r| plain_role(r)).cloned().unwrap_or_else(|| "member".into());
+                let role = s
+                    .get(3)
+                    .filter(|r| plain_role(r))
+                    .cloned()
+                    .unwrap_or_else(|| "member".into());
                 Some((key.clone(), role))
             })
             .collect(),
@@ -733,17 +797,26 @@ pub fn removed_channels(events: &[Event], relay_pubkey: &str, me: &str) -> BTree
             Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => false,
             _ => continue,
         };
-        let names_me = e.tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("p") && t.as_slice().get(1).map(String::as_str) == Some(me));
+        let names_me = e.tags.iter().any(|t| {
+            t.as_slice().first().map(String::as_str) == Some("p")
+                && t.as_slice().get(1).map(String::as_str) == Some(me)
+        });
         if e.pubkey.to_hex() != relay_pubkey || !names_me {
             continue;
         }
-        let Some(channel) = tag_value(e, "h") else { continue };
+        let Some(channel) = tag_value(e, "h") else {
+            continue;
+        };
         let entry = newest.entry(channel).or_insert((e.created_at, removed));
         if e.created_at > entry.0 || (e.created_at == entry.0 && !removed) {
             *entry = (e.created_at, removed);
         }
     }
-    newest.into_iter().filter(|(_, (_, removed))| *removed).map(|(channel, _)| channel).collect()
+    newest
+        .into_iter()
+        .filter(|(_, (_, removed))| *removed)
+        .map(|(channel, _)| channel)
+        .collect()
 }
 /// The line that tells the reader a team left their list because the relay says they are no
 /// longer in it ([`Home::drop_removed`]).
@@ -774,7 +847,9 @@ fn named_key(e: &Event) -> Option<String> {
         if s.first().map(String::as_str) != Some("p") {
             return None;
         }
-        s.get(1).filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit())).map(|k| k.to_ascii_lowercase())
+        s.get(1)
+            .filter(|k| k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
+            .map(|k| k.to_ascii_lowercase())
     })
 }
 
@@ -815,7 +890,11 @@ fn add_times(read: Option<(Vec<Event>, bool)>, channel: &str) -> (BTreeMap<Strin
     match read {
         Some((events, true)) => (join_times(&events, channel), false),
         Some((events, false)) => {
-            let oldest = events.iter().map(|e| e.created_at.as_secs()).min().unwrap_or(u64::MAX);
+            let oldest = events
+                .iter()
+                .map(|e| e.created_at.as_secs())
+                .min()
+                .unwrap_or(u64::MAX);
             (join_times_since(&events, channel, oldest), true)
         }
         None => (BTreeMap::new(), true),
@@ -850,7 +929,12 @@ fn times_from(events: &[Event], channel: &str, oldest: Option<u64>) -> BTreeMap<
             let at = match (removed.get(&key).copied(), oldest) {
                 (None, Some(_)) => None,
                 (Some(r), Some(oldest)) if r <= oldest => None,
-                (Some(r), Some(_)) => ats.iter().filter(|a| **a > r).min().or_else(|| ats.iter().find(|a| **a == r)).copied(),
+                (Some(r), Some(_)) => ats
+                    .iter()
+                    .filter(|a| **a > r)
+                    .min()
+                    .or_else(|| ats.iter().find(|a| **a == r))
+                    .copied(),
                 (None, None) => ats.iter().min().copied(),
                 (Some(r), None) => ats
                     .iter()
@@ -902,7 +986,10 @@ impl Home {
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
             return Err("home directories must not be symlinks".into());
         }
-        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir.join("quarantine"))?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(dir.join("quarantine"))?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
         http_base(relay)?;
         let var = std::env::var_os(INVITE_PUBKEY_ENV).map(|v| v.to_string_lossy().into_owned());
@@ -922,11 +1009,14 @@ impl Home {
     fn read_wait(&self) -> Duration {
         match self.sync_deadline {
             None => Duration::from_secs(10),
-            Some(d) => d.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_millis(100), Duration::from_secs(10)),
+            Some(d) => d
+                .saturating_duration_since(std::time::Instant::now())
+                .clamp(Duration::from_millis(100), Duration::from_secs(10)),
         }
     }
     fn past_deadline(&self) -> bool {
-        self.sync_deadline.is_some_and(|d| std::time::Instant::now() >= d)
+        self.sync_deadline
+            .is_some_and(|d| std::time::Instant::now() >= d)
     }
 
     /// `list --json` (and the `team_list` MCP tool): joined teams and follows.
@@ -1008,7 +1098,8 @@ impl Home {
     fn try_lock(&self) -> Option<Lock> {
         let file = private_file(&self.path("state.lock")).ok()?;
         // SAFETY: valid owned descriptor; flock changes only its advisory lock.
-        (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0).then_some(Lock(file))
+        (unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0)
+            .then_some(Lock(file))
     }
     /// The state lock. With a [`Home::sync_deadline`] it is polled, and given up
     /// [`LOCK_GRACE`] after the deadline, instead of blocking the thread behind a `watch` that
@@ -1018,7 +1109,11 @@ impl Home {
         let file = private_file(&self.path("state.lock"))?;
         let give_up = self.lock_give_up();
         loop {
-            let flags = if give_up.is_some() { libc::LOCK_EX | libc::LOCK_NB } else { libc::LOCK_EX };
+            let flags = if give_up.is_some() {
+                libc::LOCK_EX | libc::LOCK_NB
+            } else {
+                libc::LOCK_EX
+            };
             // SAFETY: valid owned descriptor; flock changes only its advisory lock.
             if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
                 return Ok(Lock(file));
@@ -1125,7 +1220,10 @@ impl Home {
     pub fn follows(&self, state: &State) -> Vec<Follow> {
         state.follows.clone().unwrap_or_else(|| {
             if self.relay.trim_end_matches('/') == DEFAULT_RELAY {
-                vec![Follow { channel: TEAM_MAXPLAYER.0.into(), owner: TEAM_MAXPLAYER.1.into() }]
+                vec![Follow {
+                    channel: TEAM_MAXPLAYER.0.into(),
+                    owner: TEAM_MAXPLAYER.1.into(),
+                }]
             } else {
                 vec![]
             }
@@ -1160,8 +1258,17 @@ impl Home {
         let Some(verdict) = &s.verdict else {
             return withheld("pending");
         };
-        let accepted = state.accepted.get(&request.subject.event).map(String::as_str);
-        match review::decide(&self.config, &self.relay, verdict, &request.subject, accepted) {
+        let accepted = state
+            .accepted
+            .get(&request.subject.event)
+            .map(String::as_str);
+        match review::decide(
+            &self.config,
+            &self.relay,
+            verdict,
+            &request.subject,
+            accepted,
+        ) {
             Ok(Decision::Passed) => Status::Delivered,
             Ok(Decision::Refused { unsafe_ppm }) => Status::Withheld {
                 state: "refused".into(),
@@ -1188,14 +1295,18 @@ impl Home {
         // follow still get the other half.
         let wait = match self.sync_deadline {
             None => Duration::from_secs(10),
-            Some(d) => (d.saturating_duration_since(std::time::Instant::now()) / 2).min(Duration::from_secs(10)),
+            Some(d) => (d.saturating_duration_since(std::time::Instant::now()) / 2)
+                .min(Duration::from_secs(10)),
         };
         let signed_in = tokio::time::timeout(wait, async {
             loop {
                 match notes.recv().await {
                     Ok(RelayNotification::Authenticated) => return Ok(()),
                     Ok(RelayNotification::AuthenticationFailed) => {
-                        return Err("relay refused sign-in (NIP-42); run `maxplayer account link`".to_string())
+                        return Err(
+                            "relay refused sign-in (NIP-42); run `maxplayer account link`"
+                                .to_string(),
+                        );
                     }
                     Ok(_) => {}
                     Err(e) => return Err(format!("relay connection: {e}")),
@@ -1221,19 +1332,36 @@ impl Home {
         }
         Ok(client)
     }
-    async fn publish(&self, client: &Client, kind: u16, content: &str, tags: Vec<Vec<String>>) -> Result<Event> {
+    async fn publish(
+        &self,
+        client: &Client,
+        kind: u16,
+        content: &str,
+        tags: Vec<Vec<String>>,
+    ) -> Result<Event> {
         // Past the deadline, give up before posting: an MCP call cut off at 15 s is reported as
         // failed, and a post after that would be made again by its retry.
         if self.past_deadline() {
             return Err("ran out of time; not sent".into());
         }
-        let tags = tags.into_iter().map(Tag::parse).collect::<std::result::Result<Vec<_>, _>>()?;
+        let tags = tags
+            .into_iter()
+            .map(Tag::parse)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         // nostr drops a `p` tag naming the signer unless told otherwise; `leave` is a 9001 naming
         // this key, and without its `p` tag the relay refuses it ("missing p tag").
-        let event = EventBuilder::new(Kind::Custom(kind), content).tags(tags).allow_self_tagging().sign_with_keys(&self.keys)?;
+        let event = EventBuilder::new(Kind::Custom(kind), content)
+            .tags(tags)
+            .allow_self_tagging()
+            .sign_with_keys(&self.keys)?;
         let out = client.send_event(&event).await?;
         if out.success.is_empty() {
-            let why = out.failed.values().next().cloned().unwrap_or_else(|| "refused".into());
+            let why = out
+                .failed
+                .values()
+                .next()
+                .cloned()
+                .unwrap_or_else(|| "refused".into());
             return Err(format!("relay refused: {}", display_text(&why)).into());
         }
         Ok(event)
@@ -1244,7 +1372,12 @@ impl Home {
     }
     async fn metadata_events(&self, client: &Client, channel: &str) -> Result<Vec<Event>> {
         Ok(client
-            .fetch_events(Filter::new().kind(Kind::Custom(CHANNEL_METADATA_KIND)).identifier(channel), self.read_wait())
+            .fetch_events(
+                Filter::new()
+                    .kind(Kind::Custom(CHANNEL_METADATA_KIND))
+                    .identifier(channel),
+                self.read_wait(),
+            )
             .await?
             .into_iter()
             .collect())
@@ -1260,11 +1393,17 @@ impl Home {
         let bytes = Keys::generate().secret_key().to_secret_bytes();
         let mut random = [0u8; 16];
         random.copy_from_slice(&bytes[..16]);
-        let channel = uuid::Builder::from_random_bytes(random).into_uuid().hyphenated().to_string();
+        let channel = uuid::Builder::from_random_bytes(random)
+            .into_uuid()
+            .hyphenated()
+            .to_string();
         let mut tags = vec![
             vec!["h".into(), channel.clone()],
             vec!["name".into(), name.into()],
-            vec!["visibility".into(), if open { "open" } else { "private" }.into()],
+            vec![
+                "visibility".into(),
+                if open { "open" } else { "private" }.into(),
+            ],
             vec!["channel_type".into(), "stream".into()],
         ];
         if !open {
@@ -1274,7 +1413,13 @@ impl Home {
         let result = self.publish(&client, 9007, "", tags).await;
         client.shutdown().await;
         result?;
-        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
+        let team = Team {
+            name: name.into(),
+            channel: channel.clone(),
+            creator: self.me(),
+            open,
+            team_name: Some(name.into()),
+        };
         let _lock = self.lock()?;
         let mut state = self.load()?;
         state.teams.insert(channel, team.clone());
@@ -1286,10 +1431,20 @@ impl Home {
         if team.open {
             return Err("an open channel has no members to manage".into());
         }
-        let who = PublicKey::parse(who).map_err(|_| "not an npub or hex public key")?.to_hex();
+        let who = PublicKey::parse(who)
+            .map_err(|_| "not an npub or hex public key")?
+            .to_hex();
         let client = self.connect().await?;
         let result = self
-            .publish(&client, kind, "", vec![vec!["h".into(), team.channel.clone()], vec!["p".into(), who]])
+            .publish(
+                &client,
+                kind,
+                "",
+                vec![
+                    vec!["h".into(), team.channel.clone()],
+                    vec!["p".into(), who],
+                ],
+            )
             .await;
         client.shutdown().await;
         result?;
@@ -1333,12 +1488,24 @@ impl Home {
             revoked = match self.registration(move |c| c.team_revoke(&channel)).await {
                 Ok(r) => r.revoked,
                 // No live link of this team (the invite key is not in it): nothing to revoke.
-                Err(e) if e.downcast_ref::<RegistrationError>().and_then(|e| e.code()) == Some("not_team_member") => 0,
-                Err(e) => return Err(format!("could not revoke the team's invite links, so nothing was deleted: {e}").into()),
+                Err(e)
+                    if e.downcast_ref::<RegistrationError>().and_then(|e| e.code())
+                        == Some("not_team_member") =>
+                {
+                    0
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "could not revoke the team's invite links, so nothing was deleted: {e}"
+                    )
+                    .into());
+                }
             };
         }
         let client = self.connect().await?;
-        let result = self.publish(&client, 9008, "", vec![vec!["h".into(), t.channel.clone()]]).await;
+        let result = self
+            .publish(&client, 9008, "", vec![vec!["h".into(), t.channel.clone()]])
+            .await;
         client.shutdown().await;
         result?;
         let _lock = self.lock()?;
@@ -1353,7 +1520,9 @@ impl Home {
     /// is blocking, so it is built, used and dropped on a blocking thread.
     async fn registration<T: Send + 'static>(
         &self,
-        call: impl FnOnce(&RegistrationClient) -> std::result::Result<T, RegistrationError> + Send + 'static,
+        call: impl FnOnce(&RegistrationClient) -> std::result::Result<T, RegistrationError>
+        + Send
+        + 'static,
     ) -> Result<T> {
         // Under a deadline (MCP) the call must not outlive it and act after the caller gave up.
         if self.past_deadline() {
@@ -1362,13 +1531,22 @@ impl Home {
         let (url, keys) = (self.config.registration_url.clone(), self.keys.clone());
         let timeout = match self.sync_deadline {
             None => Duration::from_secs(30),
-            Some(d) => d.saturating_duration_since(std::time::Instant::now()).clamp(Duration::from_secs(1), Duration::from_secs(30)),
+            Some(d) => d
+                .saturating_duration_since(std::time::Instant::now())
+                .clamp(Duration::from_secs(1), Duration::from_secs(30)),
         };
-        Ok(tokio::task::spawn_blocking(move || call(&RegistrationClient::with_timeout(&url, keys, timeout)?)).await??)
+        Ok(tokio::task::spawn_blocking(move || {
+            call(&RegistrationClient::with_timeout(&url, keys, timeout)?)
+        })
+        .await??)
     }
     /// `invite <team> --link`: add the invite key to the team (kind 9000; the relay accepts it
     /// from a member only), then ask the registration service for a join link.
-    pub async fn invite_link(&self, team: &str, expires_in_secs: Option<u64>) -> Result<(Team, String, String)> {
+    pub async fn invite_link(
+        &self,
+        team: &str,
+        expires_in_secs: Option<u64>,
+    ) -> Result<(Team, String, String)> {
         // The service refuses other lifetimes; refused here, the invite key is never added.
         if expires_in_secs.is_some_and(|s| !(60..=30 * 86400).contains(&s)) {
             return Err("an invite link lasts between 1 minute and 30 days".into());
@@ -1381,11 +1559,15 @@ impl Home {
         // is refused before the key is added (so is a call when the service cannot be reached).
         if !self.registration(|c| c.status()).await?.registered {
             let link = maxplayer_core::registration::LINK_COMMAND;
-            return Err(format!("This key is not linked to an email yet. Run `{link}` first.").into());
+            return Err(
+                format!("This key is not linked to an email yet. Run `{link}` first.").into(),
+            );
         }
         let t = self.member_event(team, &self.invite_key, 9000).await?;
         let channel = t.channel.clone();
-        let link = self.registration(move |c| c.team_invite_link(&channel, expires_in_secs)).await?;
+        let link = self
+            .registration(move |c| c.team_invite_link(&channel, expires_in_secs))
+            .await?;
         Ok((t, link.link, link.expires_at))
     }
     /// `invite revoke <team>`: every live link of the team stops working; the invite key leaves.
@@ -1398,7 +1580,10 @@ impl Home {
         // The service answers an outsider and a member with nothing left to revoke alike (a key
         // already swept out of the team cannot read the member list), so the text names both.
         match self.registration(move |c| c.team_revoke(&channel)).await {
-            Err(e) if e.downcast_ref::<RegistrationError>().and_then(|e| e.code()) == Some("not_team_member") => {
+            Err(e)
+                if e.downcast_ref::<RegistrationError>().and_then(|e| e.code())
+                    == Some("not_team_member") =>
+            {
                 Err("No live invite links for this team, or you're not a member of it.".into())
             }
             r => Ok(r?.revoked),
@@ -1432,7 +1617,13 @@ impl Home {
         let client = client?;
         let relay_key = relay_key.ok();
         let adds = client
-            .fetch_events(Filter::new().kind(Kind::Custom(9000)).pubkey(self.keys.public_key()).limit(500), self.read_wait())
+            .fetch_events(
+                Filter::new()
+                    .kind(Kind::Custom(9000))
+                    .pubkey(self.keys.public_key())
+                    .limit(500),
+                self.read_wait(),
+            )
             .await;
         let adds = match adds {
             Ok(adds) => adds,
@@ -1447,14 +1638,29 @@ impl Home {
             if self.past_deadline() {
                 break;
             }
-            let Some(channel) = tag_value(&event, "h") else { continue };
-            if review::repo_id(&channel).is_none() || state.teams.contains_key(&channel) || !seen.insert(channel.clone()) {
+            let Some(channel) = tag_value(&event, "h") else {
+                continue;
+            };
+            if review::repo_id(&channel).is_none()
+                || state.teams.contains_key(&channel)
+                || !seen.insert(channel.clone())
+            {
                 continue;
             }
-            let Ok(events) = self.metadata_events(&client, &channel).await else { continue };
+            let Ok(events) = self.metadata_events(&client, &channel).await else {
+                continue;
+            };
             if let Ok((true, Some(creator))) = channel_marker(&events) {
-                let team_name = relay_key.as_deref().and_then(|key| team_name(&events, key, &channel)).flatten();
-                out.push(Invite { channel, creator, creator_name: None, team_name });
+                let team_name = relay_key
+                    .as_deref()
+                    .and_then(|key| team_name(&events, key, &channel))
+                    .flatten();
+                out.push(Invite {
+                    channel,
+                    creator,
+                    creator_name: None,
+                    team_name,
+                });
             }
         }
         let creators: Vec<PublicKey> = out
@@ -1469,7 +1675,10 @@ impl Home {
             if self.past_deadline() {
                 break;
             }
-            let filter = Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len());
+            let filter = Filter::new()
+                .kind(Kind::Metadata)
+                .authors(chunk.to_vec())
+                .limit(chunk.len());
             if let Ok(profiles) = client.fetch_events(filter, self.read_wait()).await {
                 names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>()));
             }
@@ -1510,7 +1719,11 @@ impl Home {
         let mut t = t;
         t.team_name = roster.team_name.clone();
         // The label may have just become the team's name (`remember_team_name`).
-        if let Some(saved) = self.load().ok().and_then(|s| s.teams.get(&t.channel).map(|s| s.name.clone())) {
+        if let Some(saved) = self
+            .load()
+            .ok()
+            .and_then(|s| s.teams.get(&t.channel).map(|s| s.name.clone()))
+        {
             t.name = saved;
         }
         Ok((t, roster))
@@ -1529,12 +1742,21 @@ impl Home {
     }
     /// The roster (its `team_name` unset) and the team name read with it ([`team_name`]), for
     /// [`Home::remember_team_name`] once the relay connection is closed.
-    async fn members_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<(Roster, Option<Option<String>>)> {
-        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+    async fn members_on(
+        &self,
+        client: &Client,
+        channel: &str,
+        relay_key: &str,
+    ) -> Result<(Roster, Option<Option<String>>)> {
+        let author =
+            PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
         let lists: Vec<Event> = client
             .fetch_events(
                 Filter::new()
-                    .kinds([Kind::Custom(MEMBER_LIST_KIND), Kind::Custom(CHANNEL_METADATA_KIND)])
+                    .kinds([
+                        Kind::Custom(MEMBER_LIST_KIND),
+                        Kind::Custom(CHANNEL_METADATA_KIND),
+                    ])
                     .author(author)
                     .identifier(channel),
                 self.read_wait(),
@@ -1546,17 +1768,26 @@ impl Home {
             .ok_or("the relay returned no member list for this team: it was deleted or you are no longer in it")?;
         // Add times and names are best effort: a read that fails or runs out of time leaves them
         // unset and marks the roster incomplete.
-        let (joined, mut incomplete) = add_times(self.member_events(client, channel).await.ok(), channel);
-        let authors: Vec<PublicKey> = list.iter().filter_map(|(k, _)| PublicKey::from_hex(k).ok()).collect();
+        let (joined, mut incomplete) =
+            add_times(self.member_events(client, channel).await.ok(), channel);
+        let authors: Vec<PublicKey> = list
+            .iter()
+            .filter_map(|(k, _)| PublicKey::from_hex(k).ok())
+            .collect();
         let mut names = BTreeMap::new();
         for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
             if self.past_deadline() {
                 incomplete = true;
                 break;
             }
-            let filter = Filter::new().kind(Kind::Metadata).authors(chunk.to_vec()).limit(chunk.len());
+            let filter = Filter::new()
+                .kind(Kind::Metadata)
+                .authors(chunk.to_vec())
+                .limit(chunk.len());
             match client.fetch_events(filter, self.read_wait()).await {
-                Ok(profiles) => names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>())),
+                Ok(profiles) => {
+                    names.extend(profile_names(&profiles.into_iter().collect::<Vec<_>>()))
+                }
                 Err(_) => incomplete = true,
             }
         }
@@ -1575,7 +1806,14 @@ impl Home {
         // The relay orders by its own join record, which a re-add does not move; sorted by the add
         // time shown, the list reads in order. Stable, so equal times keep the relay's order.
         members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
-        Ok((Roster { members, incomplete, team_name: None }, team_name(&lists, relay_key, channel)))
+        Ok((
+            Roster {
+                members,
+                incomplete,
+                team_name: None,
+            },
+            team_name(&lists, relay_key, channel),
+        ))
     }
     /// Keep a joined team's relay name (`read`, from [`team_name`]) in local state for `list`,
     /// and return the name to show: the one read, or, when the relay returned no metadata (e.g.
@@ -1586,7 +1824,12 @@ impl Home {
     /// readable output. A team still under the default label ([`default_label`]) takes its name
     /// as the label ([`label_from_team_name`]) when that is free; the channel id prefix still
     /// resolves it.
-    fn remember_team_name(&self, channel: &str, read: Option<Option<String>>, roster: &Roster) -> Option<String> {
+    fn remember_team_name(
+        &self,
+        channel: &str,
+        read: Option<Option<String>>,
+        roster: &Roster,
+    ) -> Option<String> {
         if let Some(_lock) = self.try_lock() {
             if let Ok(mut state) = self.load() {
                 if let Some(t) = state.teams.get_mut(channel) {
@@ -1609,7 +1852,10 @@ impl Home {
         }
         match read {
             Some(fresh) => fresh,
-            None => self.load().ok().and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone())),
+            None => self
+                .load()
+                .ok()
+                .and_then(|s| s.teams.get(channel).and_then(|t| t.team_name.clone())),
         }
     }
     /// The channel's add/remove events, newest first in pages of [`MEMBER_EVENTS_PAGE`] (each page
@@ -1636,7 +1882,10 @@ impl Home {
             };
             let full = page.len() >= MEMBER_EVENTS_PAGE;
             until = page.iter().map(|e| e.created_at).min();
-            let fresh = page.into_iter().filter(|e| seen.insert(e.id, e.clone()).is_none()).count();
+            let fresh = page
+                .into_iter()
+                .filter(|e| seen.insert(e.id, e.clone()).is_none())
+                .count();
             if !full {
                 return Ok((seen.into_values().collect(), true));
             }
@@ -1660,17 +1909,27 @@ impl Home {
         close(client).await;
         let creator = match meta? {
             (true, Some(creator)) => creator,
-            (false, _) => return Err("not a private channel; use `follow` for an open channel".into()),
+            (false, _) => {
+                return Err("not a private channel; use `follow` for an open channel".into());
+            }
             (true, None) => return Err("not a Maxplayer team channel".into()),
         };
-        let name = name.map(str::to_owned).unwrap_or_else(|| default_label(channel).to_owned());
+        let name = name
+            .map(str::to_owned)
+            .unwrap_or_else(|| default_label(channel).to_owned());
         validate_name(&name)?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
         if state.teams.values().any(|t| t.name == name) {
             return Err("you already use that name; pass --name".into());
         }
-        let team = Team { name, channel: channel.into(), creator, open: false, team_name: None };
+        let team = Team {
+            name,
+            channel: channel.into(),
+            creator,
+            open: false,
+            team_name: None,
+        };
         state.teams.insert(channel.into(), team.clone());
         self.save(&state)?;
         Ok(team)
@@ -1687,7 +1946,10 @@ impl Home {
         }
         let mut follows = self.follows(&state);
         follows.retain(|f| f.channel != channel);
-        follows.push(Follow { channel: channel.into(), owner: owner.into() });
+        follows.push(Follow {
+            channel: channel.into(),
+            owner: owner.into(),
+        });
         state.follows = Some(follows);
         self.save(&state)
     }
@@ -1711,23 +1973,45 @@ impl Home {
         validate_text(text)?;
         let channel = self.load()?.resolve(team)?.channel.clone();
         let client = self.connect().await?;
-        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
+        let result = self
+            .publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]])
+            .await;
         client.shutdown().await;
         let event = result?;
         let _lock = self.lock()?;
-        self.append(&Stored { channel, event: event.clone(), verdict: None, error: None })?;
+        self.append(&Stored {
+            channel,
+            event: event.clone(),
+            verdict: None,
+            error: None,
+        })?;
         Ok(event.id.to_hex())
     }
 
-    async fn review(&self, client: &Client, state: &mut State, request: &review::Request, counterparty: &str) -> Outcome {
+    async fn review(
+        &self,
+        client: &Client,
+        state: &mut State,
+        request: &review::Request,
+        counterparty: &str,
+    ) -> Outcome {
         let t = now();
         state.review_times.retain(|x| x + REVIEW_WINDOW > t);
         if state.review_times.len() >= REVIEW_CAP {
             return Outcome::Retry;
         }
         state.review_times.push(t);
-        let check = review::check(&self.config, &self.relay, client, &self.keys, request, counterparty);
-        let left = self.sync_deadline.map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let check = review::check(
+            &self.config,
+            &self.relay,
+            client,
+            &self.keys,
+            request,
+            counterparty,
+        );
+        let left = self
+            .sync_deadline
+            .map(|d| d.saturating_duration_since(std::time::Instant::now()));
         let result = match left.into_iter().chain(self.review_wait).min() {
             None => check.await,
             Some(wait) => match tokio::time::timeout(wait, check).await {
@@ -1739,7 +2023,11 @@ impl Home {
             Ok(v) => Outcome::Verdict(v),
             Err(e) if failure_state(&e) == "error" => {
                 maxplayer_core::opline!("review unavailable: {}", display_text(&e));
-                if e.contains("(rate_limited)") { Outcome::RateLimited } else { Outcome::Retry }
+                if e.contains("(rate_limited)") {
+                    Outcome::RateLimited
+                } else {
+                    Outcome::Retry
+                }
             }
             Err(e) => Outcome::Final(e),
         }
@@ -1764,21 +2052,45 @@ impl Home {
         if !seen && admit(&event, channel, owner, &self.invite_key).is_err() {
             return Ok(false);
         }
-        state.cursors.insert(channel.into(), state.cursors.get(channel).copied().unwrap_or(0).max(event.created_at.as_secs().min(now())));
+        state.cursors.insert(
+            channel.into(),
+            state
+                .cursors
+                .get(channel)
+                .copied()
+                .unwrap_or(0)
+                .max(event.created_at.as_secs().min(now())),
+        );
         if !known.insert(event.id) {
             return Ok(false);
         }
         let author = event.pubkey.to_hex();
-        let mut stored = Stored { channel: channel.into(), event, verdict: None, error: None };
+        let mut stored = Stored {
+            channel: channel.into(),
+            event,
+            verdict: None,
+            error: None,
+        };
         if author != self.me() && self.config.review.enabled(9, &author)? {
-            let request = review::Request::message(stored.event.clone()).map_err(|e| e.to_string())?;
-            let outcome = if *available { self.review(client, state, &request, &author).await } else { Outcome::Retry };
+            let request =
+                review::Request::message(stored.event.clone()).map_err(|e| e.to_string())?;
+            let outcome = if *available {
+                self.review(client, state, &request, &author).await
+            } else {
+                Outcome::Retry
+            };
             match outcome {
                 Outcome::Verdict(v) => stored.verdict = v,
                 Outcome::Final(e) => stored.error = Some(e),
                 Outcome::Retry | Outcome::RateLimited => {
                     *available = false;
-                    state.retry.insert(stored.event.id.to_hex(), Retry { next: now() + 30, delay: 30 });
+                    state.retry.insert(
+                        stored.event.id.to_hex(),
+                        Retry {
+                            next: now() + 30,
+                            delay: 30,
+                        },
+                    );
                 }
             }
         }
@@ -1789,7 +2101,12 @@ impl Home {
 
     /// Retry due availability-withheld messages, each on its own back-off (30 s doubling to 1 h).
     async fn retry_due(&self, client: &Client, state: &mut State) -> Result<Vec<String>> {
-        let due: Vec<String> = state.retry.iter().filter(|(_, r)| r.next <= now()).map(|(id, _)| id.clone()).collect();
+        let due: Vec<String> = state
+            .retry
+            .iter()
+            .filter(|(_, r)| r.next <= now())
+            .map(|(id, _)| id.clone())
+            .collect();
         if due.is_empty() {
             return Ok(vec![]);
         }
@@ -1801,7 +2118,10 @@ impl Home {
                 continue;
             };
             let request = review::Request::message(s.event.clone()).map_err(|e| e.to_string())?;
-            match self.review(client, state, &request, &s.event.pubkey.to_hex()).await {
+            match self
+                .review(client, state, &request, &s.event.pubkey.to_hex())
+                .await
+            {
                 Outcome::Retry | Outcome::RateLimited => {
                     let r = state.retry.get_mut(&id).expect("due");
                     r.delay = (r.delay * 2).min(3600);
@@ -1828,7 +2148,11 @@ impl Home {
     /// Every channel to read: joined teams (all authors) and follows (owner only).
     fn sources(&self, state: &State) -> Vec<(String, Option<String>)> {
         let mut out: Vec<_> = state.teams.keys().map(|c| (c.clone(), None)).collect();
-        out.extend(self.follows(state).into_iter().map(|f| (f.channel, Some(f.owner))));
+        out.extend(
+            self.follows(state)
+                .into_iter()
+                .map(|f| (f.channel, Some(f.owner))),
+        );
         out
     }
     fn source_filter(channel: &str, owner: Option<&str>) -> Result<Filter> {
@@ -1846,8 +2170,15 @@ impl Home {
         // A message stored while review was off has no verdict and no retry entry: once review
         // applies to it, it is reviewed like an availability-withheld one.
         for s in &stored {
-            if self.config.review.team_message && s.verdict.is_none() && s.error.is_none() && !state.retry.contains_key(&s.event.id.to_hex()) && self.status(state, s) == withheld("pending") {
-                state.retry.insert(s.event.id.to_hex(), Retry { next: 0, delay: 30 });
+            if self.config.review.team_message
+                && s.verdict.is_none()
+                && s.error.is_none()
+                && !state.retry.contains_key(&s.event.id.to_hex())
+                && self.status(state, s) == withheld("pending")
+            {
+                state
+                    .retry
+                    .insert(s.event.id.to_hex(), Retry { next: 0, delay: 30 });
             }
         }
         let mut known: BTreeSet<EventId> = stored.into_iter().map(|s| s.event.id).collect();
@@ -1863,7 +2194,10 @@ impl Home {
             let mut events: BTreeMap<EventId, Event> = BTreeMap::new();
             match state.cursors.get(&channel) {
                 None => {
-                    for e in client.fetch_events(base.limit(FIRST_SYNC), self.read_wait()).await? {
+                    for e in client
+                        .fetch_events(base.limit(FIRST_SYNC), self.read_wait())
+                        .await?
+                    {
                         events.insert(e.id, e);
                     }
                 }
@@ -1881,7 +2215,11 @@ impl Home {
                         if let Some(u) = until {
                             f = f.until(u);
                         }
-                        let page: Vec<Event> = client.fetch_events(f, self.read_wait()).await?.into_iter().collect();
+                        let page: Vec<Event> = client
+                            .fetch_events(f, self.read_wait())
+                            .await?
+                            .into_iter()
+                            .collect();
                         let full = page.len() >= 1000;
                         let oldest = page.iter().map(|e| e.created_at).min();
                         let before = events.len();
@@ -1892,7 +2230,9 @@ impl Home {
                             Some(o) if full && events.len() > before => until = Some(o),
                             // A saturated second: step back one second and warn.
                             Some(o) if full && o.as_secs() > since => {
-                                maxplayer_core::opline!("warning: more than 1000 messages in one second; some skipped");
+                                maxplayer_core::opline!(
+                                    "warning: more than 1000 messages in one second; some skipped"
+                                );
                                 until = Some(Timestamp::from(o.as_secs() - 1));
                             }
                             _ => break,
@@ -1906,7 +2246,18 @@ impl Home {
                 if self.past_deadline() {
                     break;
                 }
-                if self.ingest(client, state, &mut known, &channel, owner.as_deref(), event, &mut available).await? {
+                if self
+                    .ingest(
+                        client,
+                        state,
+                        &mut known,
+                        &channel,
+                        owner.as_deref(),
+                        event,
+                        &mut available,
+                    )
+                    .await?
+                {
                     delivered.push(channel.clone());
                 }
             }
@@ -1922,19 +2273,40 @@ impl Home {
     /// Open channels are kept: posting there needs no membership. `relay_key` is the relay's own
     /// key (NIP-11 `self`). Best effort: without that key, past the deadline or when the read fails,
     /// nothing is dropped and the catch-up goes on.
-    async fn drop_removed(&self, client: &Client, state: &mut State, relay_key: Option<&str>) -> Vec<Team> {
-        let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) else { return vec![] };
+    async fn drop_removed(
+        &self,
+        client: &Client,
+        state: &mut State,
+        relay_key: Option<&str>,
+    ) -> Vec<Team> {
+        let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) else {
+            return vec![];
+        };
         if self.past_deadline() || state.teams.values().all(|t| t.open) {
             return vec![];
         }
         let filter = Filter::new()
-            .kinds([Kind::Custom(MEMBER_ADDED_NOTICE_KIND), Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)])
+            .kinds([
+                Kind::Custom(MEMBER_ADDED_NOTICE_KIND),
+                Kind::Custom(MEMBER_REMOVED_NOTICE_KIND),
+            ])
             .author(author)
             .pubkey(self.keys.public_key())
             .limit(MEMBER_NOTICES_READ);
-        let Ok(notices) = client.fetch_events(filter, self.read_wait()).await else { return vec![] };
-        let removed = removed_channels(&notices.into_iter().collect::<Vec<_>>(), &author.to_hex(), &self.me());
-        let gone: Vec<Team> = state.teams.values().filter(|t| !t.open && removed.contains(&t.channel)).cloned().collect();
+        let Ok(notices) = client.fetch_events(filter, self.read_wait()).await else {
+            return vec![];
+        };
+        let removed = removed_channels(
+            &notices.into_iter().collect::<Vec<_>>(),
+            &author.to_hex(),
+            &self.me(),
+        );
+        let gone: Vec<Team> = state
+            .teams
+            .values()
+            .filter(|t| !t.open && removed.contains(&t.channel))
+            .cloned()
+            .collect();
         for t in &gone {
             state.teams.remove(&t.channel);
             state.cursors.remove(&t.channel);
@@ -1959,14 +2331,20 @@ impl Home {
         let mut late = None;
         let result = self.sync_into(&mut removed, &mut late).await;
         let incomplete = late.unwrap_or_else(|| self.past_deadline());
-        Synced { removed, result, incomplete }
+        Synced {
+            removed,
+            result,
+            incomplete,
+        }
     }
     async fn sync_into(&self, removed: &mut Vec<Team>, late: &mut Option<bool>) -> Result<usize> {
         let (client, relay_key) = self.connected_with_key().await?;
         let result: Result<Vec<String>> = async {
             let _lock = self.lock()?;
             let mut state = self.load()?;
-            *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
+            *removed = self
+                .drop_removed(&client, &mut state, relay_key.as_deref())
+                .await;
             let result = self.catch_up(&client, &mut state).await;
             self.save(&state)?;
             result
@@ -1993,8 +2371,15 @@ impl Home {
     }
     /// [`Home::watch`] with this home's waits as they are set (tests shorten them). `stop` ends it
     /// (tests only; `watch` passes `None` and never returns but on a fatal error).
-    async fn watch_with(self, notify: Vec<String>, stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<()> {
-        let stopped = || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
+    async fn watch_with(
+        self,
+        notify: Vec<String>,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
+        let stopped = || {
+            stop.as_ref()
+                .is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed))
+        };
         // One watch per home, held for its lifetime: `watch-status` reads a watch as running only
         // while this lock is held, so a reused pid or a zombie never reads as a live watch.
         let _instance = self.watch_instance_lock().await?;
@@ -2024,7 +2409,8 @@ impl Home {
                     status.consecutive_failures = failures;
                     status.last_error = Some(error);
                     let _ = self.save_watch_status(&mut status);
-                    let until = tokio::time::Instant::now() + Duration::from_secs((2u64 << failures.min(5)).min(60));
+                    let until = tokio::time::Instant::now()
+                        + Duration::from_secs((2u64 << failures.min(5)).min(60));
                     let mut status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
                     while tokio::time::Instant::now() < until && !stopped() {
                         notifier.tick();
@@ -2064,7 +2450,10 @@ impl Home {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         status.updated_at = now();
         let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = self.path(&format!(".{WATCH_STATUS_FILE}.{}.{seq}", std::process::id()));
+        let tmp = self.path(&format!(
+            ".{WATCH_STATUS_FILE}.{}.{seq}",
+            std::process::id()
+        ));
         let written = (|| -> Result<()> {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -2086,10 +2475,19 @@ impl Home {
     pub fn watch_status(&self) -> Result<WatchStatus> {
         read_watch_status(&self.root)
     }
-    async fn watch_once(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
+    async fn watch_once(
+        &self,
+        notifier: &mut Notifier,
+        status: &mut WatchStatus,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<()> {
         // An unreachable relay fails here, before the state lock is taken or any state is touched.
-        let (client, relay_key) = self.while_refreshing(status, self.connected_with_key()).await?;
-        let result = self.watch_session(&client, relay_key.as_deref(), notifier, status, stopped).await;
+        let (client, relay_key) = self
+            .while_refreshing(status, self.connected_with_key())
+            .await?;
+        let result = self
+            .watch_session(&client, relay_key.as_deref(), notifier, status, stopped)
+            .await;
         // On every exit, bounded: a dropped Client leaves its pool tasks and socket running.
         let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
         result
@@ -2102,8 +2500,10 @@ impl Home {
         work: impl std::future::Future<Output = Result<T>>,
     ) -> Result<T> {
         tokio::pin!(work);
-        let mut tick =
-            tokio::time::interval_at(tokio::time::Instant::now() + WATCH_STATUS_REFRESH, WATCH_STATUS_REFRESH);
+        let mut tick = tokio::time::interval_at(
+            tokio::time::Instant::now() + WATCH_STATUS_REFRESH,
+            WATCH_STATUS_REFRESH,
+        );
         loop {
             tokio::select! {
                 result = &mut work => return result,
@@ -2131,7 +2531,9 @@ impl Home {
             Ok((removed, caught?, self.sources(&state)))
         };
         let (removed, caught, mut sources) = self.while_refreshing(status, setup).await?;
-        removed.iter().for_each(|t| maxplayer_core::opline!("{}", removed_note(t)));
+        removed
+            .iter()
+            .for_each(|t| maxplayer_core::opline!("{}", removed_note(t)));
         caught.into_iter().for_each(|c| notifier.note(c));
         // One filter per source, never merged; at most 10 filters per REQ.
         let filters = sources
@@ -2145,7 +2547,11 @@ impl Home {
         // The relay's removal notices for this key, live: a team deleted or left by removal while
         // the watch runs leaves the list at once, not at the next reconnect.
         if let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) {
-            let removals = Filter::new().kind(Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)).author(author).pubkey(self.keys.public_key()).since(start);
+            let removals = Filter::new()
+                .kind(Kind::Custom(MEMBER_REMOVED_NOTICE_KIND))
+                .author(author)
+                .pubkey(self.keys.public_key())
+                .since(start);
             client.subscribe(removals, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
@@ -2185,11 +2591,16 @@ impl Home {
                     self.save(&state)?;
                     delivered
                 };
-                self.while_refreshing(status, retried).await?.into_iter().for_each(|c| notifier.note(c));
+                self.while_refreshing(status, retried)
+                    .await?
+                    .into_iter()
+                    .for_each(|c| notifier.note(c));
             }
             match tokio::time::timeout(Duration::from_millis(500), notes.recv()).await {
                 Err(_) => {}
-                Ok(Ok(RelayPoolNotification::Event { event, .. })) if event.kind == Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => {
+                Ok(Ok(RelayPoolNotification::Event { event, .. }))
+                    if event.kind == Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) =>
+                {
                     // Decided on the relay's signed notices as read now, never on this event alone.
                     let dropped = async {
                         let _lock = self.lock_async().await?;
@@ -2206,8 +2617,12 @@ impl Home {
                     }
                 }
                 Ok(Ok(RelayPoolNotification::Event { event, .. })) => {
-                    let Some(channel) = tag_value(&event, "h") else { continue };
-                    let Some((_, owner)) = sources.iter().find(|(c, _)| *c == channel) else { continue };
+                    let Some(channel) = tag_value(&event, "h") else {
+                        continue;
+                    };
+                    let Some((_, owner)) = sources.iter().find(|(c, _)| *c == channel) else {
+                        continue;
+                    };
                     let ingested = async {
                         let _lock = self.lock_async().await?;
                         // Another process (send, inbox) may have stored it since `known` was read.
@@ -2217,7 +2632,15 @@ impl Home {
                         let mut state = self.load()?;
                         let mut available = true;
                         let delivered = self
-                            .ingest(client, &mut state, &mut known, &channel, owner.as_deref(), *event, &mut available)
+                            .ingest(
+                                client,
+                                &mut state,
+                                &mut known,
+                                &channel,
+                                owner.as_deref(),
+                                *event,
+                                &mut available,
+                            )
                             .await;
                         self.save(&state)?;
                         Ok(delivered)
@@ -2241,7 +2664,10 @@ impl Home {
     /// Inbox lines not shown before, oldest first: delivered messages, and each withheld state
     /// once. They are marked shown only after `render` has turned them into the output; an error
     /// from it (a caller past its deadline) marks nothing.
-    pub fn take_inbox<T>(&self, render: impl FnOnce(&[(Stored, Status)]) -> Result<T>) -> Result<T> {
+    pub fn take_inbox<T>(
+        &self,
+        render: impl FnOnce(&[(Stored, Status)]) -> Result<T>,
+    ) -> Result<T> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
         let mut out = vec![];
@@ -2266,7 +2692,12 @@ impl Home {
     fn channel_of(&self, state: &State, team: &str) -> Result<String> {
         match state.resolve(team) {
             Ok(t) => Ok(t.channel.clone()),
-            Err(e) => Ok(self.follows(state).into_iter().find(|f| f.channel == team).map(|f| f.channel).ok_or(e)?),
+            Err(e) => Ok(self
+                .follows(state)
+                .into_iter()
+                .find(|f| f.channel == team)
+                .map(|f| f.channel)
+                .ok_or(e)?),
         }
     }
     pub fn log(&self, team: &str) -> Result<Vec<(Stored, Status)>> {
@@ -2293,7 +2724,8 @@ impl Home {
                 .get(&maxplayer_core::review::team_commit_event(&t.repo(), id))
                 .filter(|v| v.id.to_hex() == verdict)
                 .ok_or("no refused verdict with that id for this commit")?;
-            let request = review::Request::commit(&t.repo(), &t.creator, id).map_err(|e| e.to_string())?;
+            let request =
+                review::Request::commit(&t.repo(), &t.creator, id).map_err(|e| e.to_string())?;
             match review::decide(&self.config, &self.relay, event, &request.subject, None)? {
                 Decision::Refused { .. } => request.subject.event,
                 _ => return Err("only a Refused verdict can be accepted".into()),
@@ -2306,7 +2738,11 @@ impl Home {
                 .find(|s| s.channel == channel && s.event.id.to_hex() == id)
                 .ok_or("no such message in this team")?;
             match self.status(&state, &s) {
-                Status::Withheld { state: st, verdict: Some(v), .. } if st == "refused" && v == verdict => id.to_owned(),
+                Status::Withheld {
+                    state: st,
+                    verdict: Some(v),
+                    ..
+                } if st == "refused" && v == verdict => id.to_owned(),
                 _ => return Err("only a Refused verdict with that id can be accepted".into()),
             }
         };
@@ -2320,7 +2756,12 @@ impl Home {
         if team.open {
             return Err("an open channel has no repo".into());
         }
-        Ok(format!("{}/git/{}/{}", http_base(&self.relay)?, team.creator, team.repo()))
+        Ok(format!(
+            "{}/git/{}/{}",
+            http_base(&self.relay)?,
+            team.creator,
+            team.repo()
+        ))
     }
     /// Git with no global/system config and no prompts; the NIP-98 header goes only to `auth`.
     fn git(&self, dir: &Path, auth: Option<&str>, args: &[&str]) -> Result<std::process::Output> {
@@ -2333,7 +2774,13 @@ impl Home {
         if let Some(url) = auth {
             cmd.env("GIT_CONFIG_COUNT", "1")
                 .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
-                .env("GIT_CONFIG_VALUE_0", format!("Authorization: {}", nip98(&self.keys, url, HttpMethod::POST)?));
+                .env(
+                    "GIT_CONFIG_VALUE_0",
+                    format!(
+                        "Authorization: {}",
+                        nip98(&self.keys, url, HttpMethod::POST)?
+                    ),
+                );
         }
         Ok(cmd.args(args).output()?)
     }
@@ -2341,17 +2788,26 @@ impl Home {
     fn git_out(&self, dir: &Path, auth: Option<&str>, args: &[&str]) -> Result<Vec<u8>> {
         let out = self.git(dir, auth, args)?;
         if !out.status.success() {
-            return Err(format!("git {}: {}", args[0], display_text(String::from_utf8_lossy(&out.stderr).trim())).into());
+            return Err(format!(
+                "git {}: {}",
+                args[0],
+                display_text(String::from_utf8_lossy(&out.stderr).trim())
+            )
+            .into());
         }
         Ok(out.stdout)
     }
     fn git_ok(&self, dir: &Path, auth: Option<&str>, args: &[&str]) -> Result<String> {
-        Ok(String::from_utf8_lossy(&self.git_out(dir, auth, args)?).trim().to_owned())
+        Ok(String::from_utf8_lossy(&self.git_out(dir, auth, args)?)
+            .trim()
+            .to_owned())
     }
     fn worktree(&self, team: &Team, dir: &Path) -> Result<String> {
         let url = self.repo_url(team)?;
         if self.git_ok(dir, None, &["remote", "get-url", "origin"])? != url {
-            return Err("this directory is not a clone of that team's repo (origin differs)".into());
+            return Err(
+                "this directory is not a clone of that team's repo (origin differs)".into(),
+            );
         }
         Ok(url)
     }
@@ -2371,10 +2827,16 @@ impl Home {
             let head = self.git_ok(&dir, Some(&url), &["ls-remote", "--symref", &url, "HEAD"])?;
             let Some(branch) = head
                 .lines()
-                .find_map(|l| l.strip_prefix("ref: refs/heads/").and_then(|r| r.split('\t').next()))
+                .find_map(|l| {
+                    l.strip_prefix("ref: refs/heads/")
+                        .and_then(|r| r.split('\t').next())
+                })
                 .map(str::to_owned)
             else {
-                return Ok(format!("cloned an empty repo into {}", display_text(&dir.display().to_string())));
+                return Ok(format!(
+                    "cloned an empty repo into {}",
+                    display_text(&dir.display().to_string())
+                ));
             };
             self.pull_in(&t, &dir, &branch).await
         }
@@ -2400,27 +2862,65 @@ impl Home {
         let url = self.worktree(t, dir)?;
         let q = self.path(&format!("quarantine/{}.git", t.repo()));
         if !q.exists() {
-            self.git_ok(&self.path("quarantine"), None, &["init", "--bare", "-q", &q.to_string_lossy()])?;
+            self.git_ok(
+                &self.path("quarantine"),
+                None,
+                &["init", "--bare", "-q", &q.to_string_lossy()],
+            )?;
         }
         let shown = display_text(branch);
         let qref = format!("refs/quarantine/{branch}");
-        self.git_ok(&q, Some(&url), &["fetch", "-q", "--no-tags", &url, &format!("+refs/heads/{branch}:{qref}")])?;
+        self.git_ok(
+            &q,
+            Some(&url),
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                &url,
+                &format!("+refs/heads/{branch}:{qref}"),
+            ],
+        )?;
         let tip = self.git_ok(&q, None, &["rev-parse", &format!("{qref}^{{commit}}")])?;
         let origin = format!("refs/remotes/origin/{branch}");
-        let base = self.git_ok(dir, None, &["rev-parse", "--verify", "-q", &format!("{origin}^{{commit}}")]).ok();
+        let base = self
+            .git_ok(
+                dir,
+                None,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "-q",
+                    &format!("{origin}^{{commit}}"),
+                ],
+            )
+            .ok();
         if base.as_deref() == Some(tip.as_str()) {
             return Ok(format!("{shown} is up to date"));
         }
         if let Some(base) = &base {
-            if !self.git(&q, None, &["merge-base", "--is-ancestor", base, &tip])?.status.success() {
+            if !self
+                .git(&q, None, &["merge-base", "--is-ancestor", base, &tip])?
+                .status
+                .success()
+            {
                 return Err(format!("origin/{shown} was rewritten; refusing (start a new branch from the last passed commit)").into());
             }
         }
         let range = match &base {
-            Some(b) => vec!["rev-list".to_owned(), "--reverse".into(), tip.clone(), format!("^{b}")],
+            Some(b) => vec![
+                "rev-list".to_owned(),
+                "--reverse".into(),
+                tip.clone(),
+                format!("^{b}"),
+            ],
             None => vec!["rev-list".to_owned(), "--reverse".into(), tip.clone()],
         };
-        let commits = self.git_ok(&q, None, &range.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let commits = self.git_ok(
+            &q,
+            None,
+            &range.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         let commits: Vec<&str> = commits.lines().filter(|l| !l.is_empty()).collect();
         let client = self.connect().await?;
         let mut failure = None;
@@ -2440,11 +2940,19 @@ impl Home {
                 // More than 10 new commits in a minute: wait for the reviewer's window.
                 Ok(false) if waits < 10 && self.sync_deadline.is_none() => {
                     waits += 1;
-                    maxplayer_core::opline!("reviewer rate limit (10 commits a minute): waiting a minute");
+                    maxplayer_core::opline!(
+                        "reviewer rate limit (10 commits a minute): waiting a minute"
+                    );
                     tokio::time::sleep(Duration::from_secs(61)).await;
                 }
                 Ok(false) => {
-                    failure = Some(format!("commit {}: reviewer rate limit; pull again in a minute", short(c)).into());
+                    failure = Some(
+                        format!(
+                            "commit {}: reviewer rate limit; pull again in a minute",
+                            short(c)
+                        )
+                        .into(),
+                    );
                     break;
                 }
                 Err(e) => {
@@ -2458,27 +2966,66 @@ impl Home {
             return Err(e);
         }
         // The screened oid itself, never the quarantine ref: a concurrent pull may have moved it.
-        self.git_ok(dir, None, &["fetch", "-q", "--no-tags", &q.to_string_lossy(), &format!("+{tip}:{origin}")])?;
-        let current = self.git_ok(dir, None, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default();
-        let has_head = self.git(dir, None, &["rev-parse", "--verify", "-q", "HEAD"])?.status.success();
+        self.git_ok(
+            dir,
+            None,
+            &[
+                "fetch",
+                "-q",
+                "--no-tags",
+                &q.to_string_lossy(),
+                &format!("+{tip}:{origin}"),
+            ],
+        )?;
+        let current = self
+            .git_ok(dir, None, &["symbolic-ref", "--short", "HEAD"])
+            .unwrap_or_default();
+        let has_head = self
+            .git(dir, None, &["rev-parse", "--verify", "-q", "HEAD"])?
+            .status
+            .success();
         if !has_head {
             self.git_ok(dir, None, &["checkout", "-q", "-B", branch, &origin])?;
         } else if current == branch {
-            if !self.git(dir, None, &["merge", "--ff-only", "-q", &origin])?.status.success() {
-                return Ok(format!("{} passed review; origin/{shown} updated; your {shown} has local commits: rebase onto origin/{shown}", commits.len()));
+            if !self
+                .git(dir, None, &["merge", "--ff-only", "-q", &origin])?
+                .status
+                .success()
+            {
+                return Ok(format!(
+                    "{} passed review; origin/{shown} updated; your {shown} has local commits: rebase onto origin/{shown}",
+                    commits.len()
+                ));
             }
         }
-        Ok(format!("{} new commit(s) passed review; origin/{shown} at {}", commits.len(), short(&tip)))
+        Ok(format!(
+            "{} new commit(s) passed review; origin/{shown} at {}",
+            commits.len(),
+            short(&tip)
+        ))
     }
     /// Ok(false): the reviewer's rate limit; screen it again after a minute.
-    async fn screen_commit(&self, client: &Client, state: &mut State, t: &Team, commit: &str) -> Result<bool> {
-        if !self.config.review.enabled(maxplayer_core::kinds::TEAM_COMMIT_SUBJECT_KIND, "")? {
+    async fn screen_commit(
+        &self,
+        client: &Client,
+        state: &mut State,
+        t: &Team,
+        commit: &str,
+    ) -> Result<bool> {
+        if !self
+            .config
+            .review
+            .enabled(maxplayer_core::kinds::TEAM_COMMIT_SUBJECT_KIND, "")?
+        {
             return Ok(true);
         }
-        let request = review::Request::commit(&t.repo(), &t.creator, commit).map_err(|e| e.to_string())?;
+        let request =
+            review::Request::commit(&t.repo(), &t.creator, commit).map_err(|e| e.to_string())?;
         let key = request.subject.event.clone();
         // A cached verdict that no longer verifies (say, a new reviewer key) is asked for again.
-        let cached = state.commit_verdicts.get(&key).filter(|v| review::decide(&self.config, &self.relay, v, &request.subject, None).is_ok());
+        let cached = state.commit_verdicts.get(&key).filter(|v| {
+            review::decide(&self.config, &self.relay, v, &request.subject, None).is_ok()
+        });
         let verdict = match cached {
             Some(v) => v.clone(),
             None => match self.review(client, state, &request, "").await {
@@ -2487,9 +3034,17 @@ impl Home {
                     v
                 }
                 Outcome::Verdict(None) => return Ok(true),
-                Outcome::Final(e) => return Err(format!("commit {}: {}", short(commit), display_text(&e)).into()),
+                Outcome::Final(e) => {
+                    return Err(format!("commit {}: {}", short(commit), display_text(&e)).into());
+                }
                 Outcome::RateLimited => return Ok(false),
-                Outcome::Retry => return Err(format!("commit {}: review unavailable; pull again later", short(commit)).into()),
+                Outcome::Retry => {
+                    return Err(format!(
+                        "commit {}: review unavailable; pull again later",
+                        short(commit)
+                    )
+                    .into());
+                }
             },
         };
         let accepted = state.accepted.get(&key).map(String::as_str);
@@ -2517,28 +3072,61 @@ impl Home {
             Some(b) => b.to_owned(),
             None => self.git_ok(&dir, None, &["symbolic-ref", "--short", "HEAD"])?,
         };
-        let head = self.git_ok(&dir, None, &["rev-parse", &format!("refs/heads/{branch}^{{commit}}")])?;
+        let head = self.git_ok(
+            &dir,
+            None,
+            &["rev-parse", &format!("refs/heads/{branch}^{{commit}}")],
+        )?;
         let origin = format!("refs/remotes/origin/{branch}");
-        let base = self.git_ok(&dir, None, &["rev-parse", "--verify", "-q", &origin]).ok();
+        let base = self
+            .git_ok(&dir, None, &["rev-parse", "--verify", "-q", &origin])
+            .ok();
         let mut args = vec!["rev-list".to_owned(), head.clone()];
         if let Some(b) = &base {
             args.push(format!("^{b}"));
         }
-        let commits = self.git_ok(&dir, None, &args.iter().map(String::as_str).collect::<Vec<_>>())?;
+        let commits = self.git_ok(
+            &dir,
+            None,
+            &args.iter().map(String::as_str).collect::<Vec<_>>(),
+        )?;
         for c in commits.lines().filter(|l| !l.is_empty()) {
             self.check_pushable(&dir, c)?;
         }
-        self.git_ok(&dir, Some(&url), &["push", "-q", &url, &format!("{head}:refs/heads/{branch}")])?;
+        self.git_ok(
+            &dir,
+            Some(&url),
+            &["push", "-q", &url, &format!("{head}:refs/heads/{branch}")],
+        )?;
         self.git_ok(&dir, None, &["update-ref", &origin, &head])?;
-        Ok(format!("pushed {} at {}", display_text(&branch), short(&head)))
+        Ok(format!(
+            "pushed {} at {}",
+            display_text(&branch),
+            short(&head)
+        ))
     }
     fn check_pushable(&self, dir: &Path, commit: &str) -> Result<()> {
-        let refuse = |why: &str| -> Result<()> { Err(format!("commit {} not pushed: {why}", short(commit)).into()) };
+        let refuse = |why: &str| -> Result<()> {
+            Err(format!("commit {} not pushed: {why}", short(commit)).into())
+        };
         let raw = self.git_out(dir, None, &["cat-file", "commit", commit])?;
         if raw.contains(&0) || std::str::from_utf8(&raw).is_err() {
             return refuse("commit header or message has NUL or non-UTF-8 bytes");
         }
-        let out = self.git_out(dir, None, &["diff-tree", "-r", "-z", "--raw", "--root", "-m", "--no-commit-id", commit])?;
+        let out = self.git_out(
+            dir,
+            None,
+            &[
+                "diff-tree",
+                "-r",
+                "-z",
+                "--raw",
+                "--root",
+                "-m",
+                "--no-commit-id",
+                commit,
+            ],
+        )?;
         let fields: Vec<&[u8]> = out.split(|b| *b == 0).collect();
         let mut i = 0;
         while i + 1 < fields.len() {
@@ -2560,7 +3148,10 @@ impl Home {
             }
             let blob = self.git_out(dir, None, &["cat-file", "blob", parts[3]])?;
             if blob.contains(&0) || std::str::from_utf8(&blob).is_err() {
-                return refuse(&format!("{} is binary or not UTF-8", display_text(&String::from_utf8_lossy(path))));
+                return refuse(&format!(
+                    "{} is binary or not UTF-8",
+                    display_text(&String::from_utf8_lossy(path))
+                ));
             }
         }
         Ok(())
@@ -2576,21 +3167,33 @@ pub fn default_label(channel: &str) -> &str {
 /// A local label from a team's own name (already under the account-label rule): runs of spaces
 /// become one '-'; None unless [`validate_name`] accepts the result.
 pub fn label_from_team_name(name: &str) -> Option<String> {
-    let label = name.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    let label = name
+        .split(' ')
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join("-");
     validate_name(&label).ok().map(|()| label)
 }
 
 /// Private flag and creator (the team marker in `about`) of the newest channel metadata in `events`.
 fn channel_marker(events: &[Event]) -> Result<(bool, Option<String>)> {
-    let event = events.iter().max_by_key(|e| e.created_at).ok_or("channel not found")?;
+    let event = events
+        .iter()
+        .max_by_key(|e| e.created_at)
+        .ok_or("channel not found")?;
     let private = event.tags.iter().any(|t| t.as_slice() == ["private"]);
-    Ok((private, tag_value(event, "about").as_deref().and_then(parse_marker)))
+    Ok((
+        private,
+        tag_value(event, "about").as_deref().and_then(parse_marker),
+    ))
 }
 
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.chars().count() > 64
-        || !name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         || name.starts_with('.')
     {
         return Err("team names are 1–64 characters of letters, digits, '-', '_' or '.'".into());
