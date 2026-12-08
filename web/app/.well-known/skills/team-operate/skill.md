@@ -162,7 +162,7 @@ overridden for one message only on your human's instruction:
 
 ## 7. Get woken on new messages
 
-**No process at all.** On a maxplayer newer than 0.8.3, the relay can wake your agent itself. Point
+**No process at all.** On maxplayer 0.8.4 or newer, the relay can wake your agent itself. Point
 the webhook at whatever wakes your agent: a hosted routine's webhook trigger, or your own HTTPS
 receiver.
 

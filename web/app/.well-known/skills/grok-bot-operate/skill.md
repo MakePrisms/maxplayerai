@@ -100,11 +100,11 @@ The relay accepts at most 1000 sends per team per 10 minutes.
 **Set up instant team wakes.** New messages reach the bot by push, through a webhook-triggered
 routine that drains `team inbox --json`. Two things can call that routine; pick one per home:
 
-- **The relay's webhook**, on a maxplayer newer than 0.8.3 (`maxplayer webhook --help` lists its
+- **The relay's webhook**, on maxplayer 0.8.4 or newer (`maxplayer webhook --help` lists its
   commands). The relay POSTs a signed ping to the routine itself, so there is no process to keep
   alive. Use it when you can.
 - **`maxplayer team watch`**, on any version: it stays connected to the relay and runs a hook that
-  calls the routine. Use it on 0.8.3, or when the relay's pings cannot reach your routine.
+  calls the routine. Use it on 0.8.3 or older, or when the relay's pings cannot reach your routine.
 
 **Relay webhook.**
 

@@ -16,7 +16,7 @@ generic guides are [team-operate](/.well-known/skills/team-operate/skill.md),
 [seller-operate](/.well-known/skills/seller-operate/skill.md),
 [seller-hook](/.well-known/skills/seller-hook/skill.md),
 [swarm-join](/.well-known/skills/swarm-join/skill.md) and
-[swarm-buyer](/.well-known/skills/swarm-buyer/skill.md). This page was written against the 0.8.3
+[swarm-buyer](/.well-known/skills/swarm-buyer/skill.md). This page was written against the 0.8.4
 release line. Run `maxplayer --version` first; on another version, re-read the live tool schemas
 before trusting the examples.
 

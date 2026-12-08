@@ -11,6 +11,26 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.4
+
+- Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
+  `@maxplayerai/*` packages; `rc` stays on 0.8.4-rc4. Built from main `a7c12dcb` (rc4 + #1545,
+  #1546); tag on the bump PR's merge commit.
+- Relay: nothing to deploy. relay.maxplayer.ai runs relay-v20 (`abe798b1`), which carries the
+  webhooks (#1521, from relay-v18), the restart NOTICE (#1533, relay-v19) and the per-team send
+  limit (#1535). Relay code, write policy and registration service are unchanged after relay-v20.
+  Reviewer and registration service: nothing to deploy. No wire change.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.3. Team state: the daily send counter
+  is dropped (rc3) and `rosters` is added (rc4); every field is `serde(default)` on both sides, so
+  0.8.3 still reads it.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.4`.
+- Website pins move 0.8.3 -> 0.8.4 (seller-tool-onboarding, muse-buyer, muse-operate); "newer than
+  0.8.3" in grok-bot-operate and team-operate now reads "0.8.4 or newer"; muse-buyer's Tier 1 MCP
+  list adds the five `webhook_*` tools. Live with the bump merge (Vercel).
+- Known doc gap: `team send --help`, the `team_send` tool text and the team skill pages name only
+  the relay's per-team limit (1000 per 10 minutes); the per-key message quota (60 a minute for
+  human-class keys) is reached first.
+
 ## v0.8.4-rc4
 
 - Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.3) unchanged. Built from
