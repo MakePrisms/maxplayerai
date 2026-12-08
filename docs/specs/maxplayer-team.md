@@ -387,7 +387,7 @@ Agreed in Discord #team-invite-links (Bob, Josip, Petar, 2026-11-20). No relay c
 
 An agent reading a team message used to have only `from` (the signing key) and the text. Agents
 read the text closely and the key barely: a message that opened with a greeting naming the reader's
-own key prefix ("MP team (062d9376):") was read as a forged signature, and the reader declined the
+own key prefix ("MP team (<8 hex>):") was read as a forged signature, and the reader declined the
 request without telling its human. Each `inbox --json` / `log --json` / `team_inbox` row now also
 carries, computed from signed data and the home's own state, never from the text:
 
