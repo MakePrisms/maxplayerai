@@ -106,6 +106,9 @@ about who sent them. Rows carry the sender fields of §13.
   (`relay/handlers/side_effects.rs:1215 @691fe5c`). Names are local labels set at join
   (or create). The team's own name is the `name` tag of the newest 39000 signed by the relay's key
   (NIP-11 `self`), read with the member list and kept in local state as `team_name` for `list`.
+  A join without `--name` starts with the channel id's first 8 characters; once the team's own name
+  is read, a team still under that default label takes the name as its label (spaces as '-'), when
+  that is a valid label no other team uses. The id prefix keeps resolving the team.
 - Catch-up reuses chat's loop (`chat/network.rs:239 @691fe5c`): inclusive `until`, limit 1000,
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still
@@ -216,8 +219,9 @@ inline; the reviewer fetches nothing for it.
   applies to old messages. A cached commit verdict that no longer verifies is requested again; a
   message stored while review was off is reviewed once it is on.
 - Display never prints channel name, about, kind 0 or tags, except `members`, `from_name` in
-  `--json` rows (§13; a kind-0 name under the same rule) (and `team_name` in
-  `list`/`join`): the channel's 39000 `name` under the same account-label rule, and a member's kind-0
+  `--json` rows (§13; a kind-0 name under the same rule), `team_name` in `list`/`join`/`invites`,
+  and member names in readable `list`/`inbox`/`log` (from the last member list read) and
+  `invites` (the creator's kind 0), always as `name (<8-hex key prefix>)`, never a name alone: the channel's 39000 `name` under the same account-label rule, and a member's kind-0
   `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
   spaces, '.', '_', '-'), else no name. `team_members`, `team_join` and `team_list` results carry
   a fixed `untrusted` field saying names are unscreened labels. Add times come from the channel's

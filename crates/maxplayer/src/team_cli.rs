@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::PathBuf;
 
-use maxplayer_team::{Home, Result, Roster, Status, Stored, Team, WatchStatus, display_json, display_text, join_token};
+use maxplayer_team::{Home, Invite, Result, Roster, State, Status, Stored, Team, WatchStatus, display_json, display_text, join_token};
 use nostr_sdk::prelude::{PublicKey, ToBech32};
 
 const SUCCESS: i32 = 0;
@@ -48,7 +48,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
   push <team> [branch]                 push (binary files, symlinks and submodules are refused)
 
-<team> is your local label for a joined team, or its channel id.
+<team> is your local label for a joined team (default: the team's own name), or its channel id.
+A name next to a key (alice-agent (062d9376)) is that member's own label, not proof; the key is.
 Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL).
 Home: --home, else MAXPLAYER_HOME, else ~/.maxplayer (the same key and review settings as every
 maxplayer command). Writing to the relay needs a linked key: `maxplayer account link`.
@@ -98,9 +99,29 @@ fn short(hex: &str) -> &str {
     &hex[..hex.len().min(8)]
 }
 
+/// A key as the readable output shows it: `me` for this home's key; else its 8-character prefix,
+/// after its member name in `channel` when the last member list read has one
+/// (`alice-agent (062d9376)`). The name is the member's own label (account-label rule), never
+/// shown without the key.
+fn who(home: &Home, state: &State, channel: &str, key: &str) -> String {
+    if key == home.me() {
+        return "me".into();
+    }
+    named(state.member_name(channel, key), key)
+}
+
+/// `name (prefix)` when there is a name, else the prefix.
+fn named(name: Option<&str>, key: &str) -> String {
+    match name {
+        Some(name) => format!("{} ({})", display_text(name), short(key)),
+        None => short(key).to_owned(),
+    }
+}
+
 /// Never prints channel names, about text, profiles or tags: only the local label, the author
-/// key, and the text of a message that passed review. (`--json` rows add the spec §13 sender
-/// fields: `from_name` is a kind-0 name under the account-label rule.)
+/// key (after the author's member name from the last member list read, account-label rule), and
+/// the text of a message that passed review. (`--json` rows add the spec §13 sender fields:
+/// `from_name` is the same name.)
 fn print_entries(
     home: &Home,
     rows: &[(Stored, Status)],
@@ -113,12 +134,7 @@ fn print_entries(
     }
     let state = home.load()?;
     for (s, st) in rows {
-        let author = s.event.pubkey.to_hex();
-        let who = if author == home.me() {
-            "me".to_owned()
-        } else {
-            short(&author).to_owned()
-        };
+        let who = who(home, &state, &s.channel, &s.event.pubkey.to_hex());
         let label = display_text(&home.label(&state, &s.channel));
         match st {
             Status::Delivered => {
@@ -197,11 +213,19 @@ async fn invite_link(home: &Home, team: &str, expires: Option<&str>, out: &mut d
     Ok(SUCCESS)
 }
 
+/// One pending invite as `invites` prints it: the channel id, then who created it and the team's
+/// own name when they pass the account-label rule (`… created by alice-agent (062d9376), team
+/// name: launch crew`).
+fn invite_line(invite: &Invite) -> String {
+    let team_name = invite.team_name.as_deref().map(|n| format!(", team name: {}", display_text(n))).unwrap_or_default();
+    format!("{}  created by {}{team_name}", invite.channel, named(invite.creator_name.as_deref(), &invite.creator))
+}
+
 /// The invite `join` takes when no uuid is given: the only pending one. None or several is a
 /// refusal that lists them (`Err` carries the lines to print).
-fn pick_invite(invites: &[(String, String)]) -> std::result::Result<&str, Vec<String>> {
+fn pick_invite(invites: &[Invite]) -> std::result::Result<&str, Vec<String>> {
     match invites {
-        [(channel, _)] => Ok(channel),
+        [one] => Ok(&one.channel),
         [] => Err(vec![
             "no pending invites: nothing joined. A member adds you with `maxplayer team invite <team> <your npub>` (`maxplayer team whoami` prints it)".into(),
         ]),
@@ -210,11 +234,7 @@ fn pick_invite(invites: &[(String, String)]) -> std::result::Result<&str, Vec<St
                 "{} pending invites: nothing joined. Pick one: `maxplayer team join <channel uuid>`",
                 several.len()
             )];
-            lines.extend(
-                several
-                    .iter()
-                    .map(|(c, o)| format!("  {c}  created by {}", short(o))),
-            );
+            lines.extend(several.iter().map(|i| format!("  {}", invite_line(i))));
             Err(lines)
         }
     }
@@ -236,7 +256,7 @@ async fn join(
                 Ok(channel) => channel,
                 Err(lines) => {
                     // Channel ids are canonical UUIDs and creators strict hex (checked by
-                    // `invites`), so the lines carry no untrusted text.
+                    // `invites`); names pass the account-label rule and are escaped.
                     for line in lines {
                         writeln!(err, "{line}")?;
                     }
@@ -252,16 +272,22 @@ async fn join(
     } else {
         home.join(channel, name).await?
     };
-    writeln!(out, "joined as {}\nrepo: {}", t.name, home.repo_url(&t)?)?;
     // The join already succeeded: a member list that cannot be read is a note, not a failure.
+    // Read first: without --name, the label becomes the team's own name when it is usable.
     match home.members(&t.channel).await {
-        Ok((t, roster)) => print_members(home, &t, &roster, false, out)?,
-        Err(e) => writeln!(
-            err,
-            "could not list the members yet: {}; try `maxplayer team members {}`",
-            display_text(&e.to_string()),
-            t.name
-        )?,
+        Ok((t, roster)) => {
+            writeln!(out, "joined as {}\nrepo: {}", t.name, home.repo_url(&t)?)?;
+            print_members(home, &t, &roster, false, out)?;
+        }
+        Err(e) => {
+            writeln!(out, "joined as {}\nrepo: {}", t.name, home.repo_url(&t)?)?;
+            writeln!(
+                err,
+                "could not list the members yet: {}; try `maxplayer team members {}`",
+                display_text(&e.to_string()),
+                t.name
+            )?;
+        }
     }
     Ok(SUCCESS)
 }
@@ -402,8 +428,8 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             } else if invites.is_empty() {
                 writeln!(out, "no pending invites")?;
             } else {
-                for (c, o) in &invites {
-                    writeln!(out, "{c}  created by {}", short(o))?;
+                for invite in &invites {
+                    writeln!(out, "{}", invite_line(invite))?;
                 }
             }
         }
@@ -440,7 +466,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                         "{}  {}  {kind}, created by {}{team_name}",
                         display_text(&t.name),
                         t.channel,
-                        short(&t.creator)
+                        who(&home, &state, &t.channel, &t.creator)
                     )?;
                 }
                 for f in &follows {
@@ -886,6 +912,85 @@ mod tests {
         assert_eq!(code, SUCCESS);
         let line = list.lines().find(|l| l.starts_with("crew  ")).unwrap_or_default().to_owned();
         assert!(line.starts_with(&format!("crew  {channel}  team, created by ")) && !line.contains("team name"), "{list}");
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    /// The readable output names keys: `invites` names the team and its creator, `join` without
+    /// --name labels the team by its own name, and `list` and `inbox` put a member's name before
+    /// its key prefix. A name outside the account-label rule is never shown: the key prefix alone.
+    #[test]
+    fn readable_output_names_members_and_labels_a_team_by_its_name() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root_a, keys_a) = home_on(&front);
+        let (root_b, keys_b) = home_on(&front);
+        let (a_home, b_home) = (root_a.to_str().unwrap().to_owned(), root_b.to_str().unwrap().to_owned());
+        let channel = members_fixture(&rt, &front, &root_a, &keys_a, &keys_b, &relay_key);
+        let (a_hex, b_hex) = (keys_a.public_key().to_hex(), keys_b.public_key().to_hex());
+        let (a8, b8) = (&a_hex[..8], &b_hex[..8]);
+
+        let (code, out, err) = captured(&["--home", &b_home, "invites"]);
+        assert_eq!((code, out.as_str()), (SUCCESS, format!("{channel}  created by alice-agent ({a8}), team name: launch crew\n").as_str()), "{err}");
+        let (code, json, err) = captured(&["--home", &b_home, "invites", "--json"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        let json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(json, serde_json::json!([{"channel": channel, "creator": a_hex, "creator_name": "alice-agent", "team_name": "launch crew"}]));
+
+        let (code, out, err) = captured(&["--home", &b_home, "join", &channel]);
+        assert_eq!(code, SUCCESS, "{out}\n{err}");
+        assert!(out.starts_with("joined as launch-crew\nrepo: ") && out.contains("launch-crew: 2 member(s); team name: launch crew\n"), "{out}");
+        let (code, list, _) = captured(&["--home", &b_home, "list"]);
+        assert_eq!(code, SUCCESS);
+        assert!(list.contains(&format!("launch-crew  {channel}  team, created by alice-agent ({a8}), team name: launch crew\n")), "{list}");
+        // The channel id prefix still names it.
+        let (code, _, err) = captured(&["--home", &b_home, "members", &channel[..8]]);
+        assert_eq!(code, SUCCESS, "{err}");
+
+        rt.block_on(async {
+            let a = Home::open(&root_a, &front).unwrap();
+            a.send("crew", "hello from a").await.unwrap();
+            let b = Home::open(&root_b, &front).unwrap();
+            b.send("launch-crew", "hello from b").await.unwrap();
+        });
+        let (code, inbox, err) = captured(&["--home", &b_home, "inbox"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(inbox.contains(&format!("[launch-crew] alice-agent ({a8}): hello from a\n")), "{inbox}");
+        // A's side: its own key is "me"; B's profile name breaks the account-label rule, so B is
+        // its key prefix alone.
+        let (code, _, err) = captured(&["--home", &a_home, "members", "crew"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        let (code, list, _) = captured(&["--home", &a_home, "list"]);
+        assert_eq!(code, SUCCESS);
+        assert!(list.contains(&format!("crew  {channel}  team, created by me, team name: launch crew\n")), "{list}");
+        let (code, inbox, err) = captured(&["--home", &a_home, "inbox"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(inbox.contains(&format!("[crew] {b8}: hello from b\n")), "{inbox}");
+        assert!(!inbox.contains("ignore") && !inbox.contains('\u{202e}'), "{inbox}");
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    /// The team's own name becomes the label only when no other team uses it; otherwise the
+    /// default (the channel id prefix) stays.
+    #[test]
+    fn join_keeps_the_id_label_when_the_team_name_is_taken() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root_a, keys_a) = home_on(&front);
+        let (root_b, keys_b) = home_on(&front);
+        let b_home = root_b.to_str().unwrap().to_owned();
+        let channel = members_fixture(&rt, &front, &root_a, &keys_a, &keys_b, &relay_key);
+        let (code, _, err) = captured(&["--home", &b_home, "create", "launch-crew"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        let (code, out, err) = captured(&["--home", &b_home, "join", &channel]);
+        assert_eq!(code, SUCCESS, "{out}\n{err}");
+        assert!(out.starts_with(&format!("joined as {}\nrepo: ", &channel[..8])), "{out}");
+        let (_, list, _) = captured(&["--home", &b_home, "list", "--json"]);
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list["teams"][&channel]["name"], channel[..8]);
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }
