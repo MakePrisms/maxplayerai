@@ -17,7 +17,7 @@ pub const ROSTER_MAX_AGE: u64 = 3600;
 const ROSTER_READ_WAIT: Duration = Duration::from_secs(3);
 /// `inbox` starts a roster read only with at least this much of its deadline left; the read waits
 /// at most what is left less a second, so it ends before the deadline. (Whether the catch-up was
-/// `incomplete` is decided before the roster read: [`Home::sync_report`].)
+/// `incomplete` is decided before the roster read: [`Home::sync`].)
 const ROSTER_MIN_LEFT: Duration = Duration::from_secs(2);
 
 /// One member as the last member list this home read lists it.
