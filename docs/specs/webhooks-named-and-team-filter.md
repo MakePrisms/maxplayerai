@@ -60,7 +60,8 @@ A registration is keyed by **(community, agent, name)**.
   ever reaches teams the agent is in, so a stale or foreign id just never fires.
 - Limit: **at most 5 webhooks per agent** per community. A `set` that would create a sixth is
   refused (`409`, "at most 5 webhooks per key; delete one first"). The count and insert run under a
-  transaction-scoped advisory lock on (community, pubkey), so two racing creates cannot both pass.
+  transaction-scoped advisory lock on (community, pubkey), so two racing creates cannot both pass
+  (key expression under §5 Store).
 - Each webhook has its own URL, events, team filter, secret, rotation grace, health, breaker and
   generation. Nothing is shared between two webhooks of one agent.
 - One event can wake several webhooks of the same agent (e.g. one with all teams, one with team X):
@@ -90,6 +91,8 @@ All additive. Every route keeps its path.
   "no webhook is registered for this key" (`crates/maxplayer/src/webhook_cli.rs:538 @dac6195c`):
   true for `default`, and the only way to reach that state is a newer CLI.
 - The `webhook test` throttle (one per 10 s, `api.rs:265 @dac6195c`) becomes per webhook.
+- `webhook test` for a named webhook carries the same `"webhook": "<name>"` field as its live
+  pings (see Payload); for `default` the `webhook.test` body stays exactly v1's.
 
 ### Payload
 
@@ -105,7 +108,7 @@ All additive. Every route keeps its path.
 | v1 CLI/MCP (0.8.4-rc*) → new relay | Unchanged. It never sends `name`, so it reads and writes `default`. New response fields are ignored (`Reply` is a raw `Value`). |
 | New CLI → v1 relay (`relay-v18` to `relay-v20`), no new flags | Unchanged. The CLI sends `name`/`teams` **only when the user passed `--name`/`--team`**, so the body is identical to v1's. |
 | New CLI → v1 relay, with `--name`/`--team` | The v1 relay answers `400 invalid request JSON: unknown field` … The CLI recognises an unknown `name`/`teams` field and says "this relay does not support named or team-filtered webhooks yet". Nothing is written. |
-| New CLI `webhook list` → v1 relay | `404` on the route; the CLI falls back to `show` and prints the single `default` webhook. |
+| New CLI `webhook list` → v1 relay | `404` on the route; the CLI falls back to `show` and prints the single `default` webhook. The fallback matches any 404, whether the body is the relay's JSON error (`WebhookError::Api`) or an unrouted plain 404 (`WebhookError::BadResponse`). |
 | Existing registrations | Become `default` with `teams = NULL` (all teams): same recipients, same pings, same secret, same generation, same health. |
 | Existing receivers | `default` pings unchanged; only named webhooks (which they cannot have yet) carry `webhook`. |
 | MCP clients | Tool names unchanged; `name` (all tools) and `teams` (`webhook_set`) are new optional properties; new tool `webhook_list`. Schemas stay `additionalProperties: false`. |
@@ -153,8 +156,10 @@ no change; the migration tests only need 100030 in their known list.
 
 - `WebhookRecord` gains `name`, `teams`; `WebhookSet` gains `name`, `teams`.
   `get`/`rotate`/`delete` take `name`. New `list_webhooks(community, pubkey)`.
-- `set_webhook`: `pg_advisory_xact_lock` on (community, pubkey); if the row does not exist and the
-  agent already has 5, return a `LimitReached` error; then the upsert with
+- `set_webhook`: inside its transaction, take
+  `pg_advisory_xact_lock(hashtextextended('maxplayer-webhook-set:' || $1::text || ':' || encode($2, 'hex'), 0))`
+  (community, pubkey), domain-prefixed like the deletion locks (`deletion.rs:1063 @dac6195c`) so it
+  cannot collide with another advisory lock; if the row does not exist and the agent already has 5, return a `LimitReached` error; then the upsert with
   `ON CONFLICT (community_id, pubkey, name)`.
 - `subscribed_recipients(…, team)`: add `AND (w.teams IS NULL OR $team = ANY(w.teams))` and return
   `name` with `pubkey` and `generation`. `Recipient` and `NewDelivery` gain `name`.
@@ -165,13 +170,18 @@ no change; the migration tests only need 100030 in their known list.
   `pubkey` and `generation`.
 - Account deletion (`crates/buzz/crates/buzz-db/src/store/user_deletion/account_batches/operations.rs:25`,
   `operations.rs:116 @dac6195c`): page `maxplayer_agent_webhooks` on `(pubkey, name)` with a
-  matching key and selector, since `pubkey` alone is no longer unique.
+  matching key and selector, since `pubkey` alone is no longer unique. `maxplayer_webhook_outbox`
+  already pages on `id` and selects by `pubkey` (`operations.rs:26`, `operations.rs:114`), so it
+  removes the queued pings of every named webhook unchanged.
 
 ### Relay (`buzz-relay/src/maxplayer_webhooks/`)
 
 - `api.rs`: `SetRequest` gains `name`, `teams`; the other request structs gain `name`
   (`EmptyRequest` at `api.rs:83` becomes a `NameRequest`); all stay `deny_unknown_fields`. Name
-  and team validation next to `normalize_events`. New `list` route registered with the others in
+  and team validation next to `normalize_events`. `test` builds its payload inline
+  (`api.rs:339 @dac6195c`, not via `team_payload`) and must add `webhook` for a non-`default` name
+  too; its `test_allowed` key (`api.rs:265`, built at `api.rs:316-318`) becomes (community, pubkey,
+  name). New `list` route registered with the others in
   `router.rs`.
 - `mod.rs`: `fan_out` passes the team (channel id) into the recipient query, and `team_payload`
   (`mod.rs:74 @dac6195c`) adds `webhook` only for a non-`default` name.
@@ -198,7 +208,9 @@ maxplayer webhook delete [--name NAME]
   knows them, the id otherwise.
 - Secret files: `default` keeps `<home>/webhook.secret`; a named webhook defaults to
   `<home>/webhook-<name>.secret`. The "secret paths may not point into the home" rule
-  (`webhook_cli.rs:192`, `webhook.rs:172 @dac6195c`) allows both shapes and nothing else.
+  (`check_outside_home` at `webhook_cli.rs:192`, which today admits only `DEFAULT_SECRET_FILE` from
+`webhook.rs:35 @dac6195c`) allows both shapes and nothing else; `check_secret_target`
+(`webhook.rs:172`) keeps validating the target file itself.
 - Readable output adds a `name:` line only for named webhooks and a `teams:` line always; existing
   line shapes are kept. `show` without `--name` prints "other webhooks on this key: a, b
   (`maxplayer webhook list`)" when `other_webhooks` is present.
