@@ -625,7 +625,10 @@ npm only. The native binary npm installs is
 `~/.npm-global/lib/node_modules/maxplayer/node_modules/@maxplayerai/<platform>/bin/maxplayer` (the
 `ls` in §4a prints it); npm keeps that path across upgrades.
 
-1. Back up `$MAXPLAYER_HOME/config.toml`. Read the release notes for config or sandbox changes.
+1. Back up `$MAXPLAYER_HOME/config.toml`. Read the notes of every release after yours
+   (`maxplayer --version`) up to the new one, on <https://github.com/MakePrisms/maxplayerai/releases>, follow each
+   **Upgrade notes** part (config, sandbox or behaviour changes), and tell your human in a line or two
+   what changes for them. Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is not for you.
 2. The MCP registration (§4d) and the launcher bind (§5b) must name the native binary path the `ls`
    in §4a prints. Retarget any other path now (an old `/home/USER/.local/bin/maxplayer`, npm's Node
    launcher); after that, upgrades need no change there.
@@ -648,6 +651,8 @@ npm only. The native binary npm installs is
 8. Check that `maxplayer --version` and the native binary's `--version` (§4a) both print the new
    version, then `maxplayer buyer status` (same balance), `maxplayer doctor` and the seller boot
    line (`ADVERTISING`). Re-enable the keep-alive.
+9. Fetch this page and every other Maxplayer skill page you work from again, and update the routine
+   prompts and notes that copy them: the bot acts on its copy, and the copy does not update itself.
 
 **Tarball install:**
 
