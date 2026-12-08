@@ -438,8 +438,11 @@ impl Home {
         let me = self.keys.public_key();
         let mut progress: BTreeMap<String, Progress> = BTreeMap::new();
         let mut floor = u64::MAX;
+        // The subscription's floor covers these teams; when the set changes, reconnect.
+        let mut teams: BTreeSet<String> = BTreeSet::new();
         for (t, _) in self.dms_active()? {
             floor = floor.min(self.progress_for(&mut progress, &t.channel)?.dm_floor());
+            teams.insert(t.channel);
         }
         // NIP-17 inbox relays, so DM apps that read them know where to send.
         let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()));
@@ -483,6 +486,8 @@ impl Home {
             let mut limit = RateLimit::default();
             let mut pending: Vec<Pending> = vec![];
             let mut tick = tokio::time::interval(POLL);
+            // The store as last scanned: the team side is only read again once it changed.
+            let mut scanned = None;
             loop {
                 tokio::select! {
                     wrap = rx.recv() => {
@@ -526,10 +531,16 @@ impl Home {
                         }
                         self.post_pending(&mut pending, &mut progress).await?;
                         let active = self.dms_active()?;
-                        if active.is_empty() && pending.is_empty() {
+                        if pending.is_empty() && active.iter().map(|(t, _)| &t.channel).ne(teams.iter()) {
+                            // A team gained or lost its allowed keys; its DMs may be older than
+                            // this subscription's floor, so subscribe again.
                             return Ok(());
                         }
-                        self.dms_forward(client, relays, &active, &mut progress).await?;
+                        let now_store = self.store_signature();
+                        if now_store != scanned {
+                            self.dms_forward(client, relays, &active, &mut progress).await?;
+                            scanned = now_store;
+                        }
                     }
                 }
             }
@@ -573,9 +584,13 @@ impl Home {
             let p = self.progress_for(progress, &t.channel)?;
             let team_rows: Vec<&TeamRow> = rows.iter().filter(|r| r.channel == t.channel).collect();
             let out = outgoing(&team_rows, &me, allowed, p, now());
-            let changed = !out.is_empty() || p.prune(now());
+            if p.prune(now()) {
+                self.save_dms_progress(&t.channel, p)?;
+            }
             for o in out {
+                // Recorded before it goes out, so a restart never sends it twice.
                 p.forwarded.insert(o.id, o.at);
+                self.save_dms_progress(&t.channel, p)?;
                 for key in o.to {
                     let Ok(receiver) = PublicKey::from_hex(&key) else { continue };
                     let wraps = match dm_wraps(&self.keys, receiver, &o.text, now()).await {
@@ -599,11 +614,16 @@ impl Home {
                     );
                 }
             }
-            if changed {
-                self.save_dms_progress(&t.channel, p)?;
-            }
         }
         Ok(())
+    }
+    /// Size and change time of the message log and team state: what the team side's view of
+    /// delivered messages depends on.
+    fn store_signature(&self) -> Option<Vec<(u64, std::time::SystemTime)>> {
+        ["messages.jsonl", "state.json"]
+            .iter()
+            .map(|f| fs::metadata(self.path(f)).and_then(|m| Ok((m.len(), m.modified()?))).ok())
+            .collect()
     }
 
     /// Post queued DMs to their teams in order; stop at the first failure and keep the rest queued.
