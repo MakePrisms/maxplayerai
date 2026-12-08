@@ -53,7 +53,7 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   dms list <team> [--json]             who may DM the team, with their labels
   dms run <team> [--dm-relay <url>]…   be the team's DM address until stopped: post allowed DMs to
                                        the team and send new team messages back as DMs (plain text,
-                                       parts of up to 240 characters; default relays: bitchat's).
+                                       parts of up to 255 bytes; default relays: bitchat's).
                                        This home's key must be a team member; give it a home of its
                                        own, since it reads and marks that home's inbox
 
