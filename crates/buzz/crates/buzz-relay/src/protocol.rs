@@ -544,9 +544,13 @@ mod tests {
                 .expect("parse thread panicked")
                 .unwrap_err();
             match err {
-                RelayError::InvalidMessage(msg) => {
-                    assert!(msg.starts_with("JSON parse error"), "{layers} layers: {msg}")
-                }
+                // serde_json's nested-RawValue refusal must be what stops the parse, not some
+                // other syntax error in the generated payload.
+                RelayError::InvalidMessage(msg) => assert!(
+                    msg.starts_with("JSON parse error")
+                        && msg.contains("unsupported nesting of RawValue"),
+                    "{layers} layers: {msg}"
+                ),
                 other => panic!("{layers} layers: expected InvalidMessage, got {other:?}"),
             }
         }
