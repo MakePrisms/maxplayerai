@@ -70,7 +70,9 @@ test("every flag team-setup teaches exists in the CLI source", () => {
     assert.ok(source.includes('"' + flag + '"') || source.includes('"' + flag + " "), flag + " is not a maxplayer flag");
   }
   const mcpTeam = read(REPO, "crates", "maxplayer", "src", "mcp", "team.rs");
-  for (const tool of new Set(page.match(/\bteam_[a-z]+\b/g) ?? [])) {
+  const tools = new Set(page.match(/\bteam_[a-z]+\b/g) ?? []);
+  assert.ok(tools.size >= 2, "found the page's MCP tools: " + [...tools].join(" "));
+  for (const tool of tools) {
     assert.ok(mcpTeam.includes('"' + tool + '"'), tool + " is not an MCP team tool");
   }
   for (const event of ["team.message", "team.member_joined"]) {
