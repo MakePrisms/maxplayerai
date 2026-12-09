@@ -152,7 +152,7 @@
             src = ./crates/buzz;
             # cargoHash of buzz's vendored dep set (crates.io + the rust-s3 and sqlx git sources). Recompute it
             # whenever crates/buzz/Cargo.lock changes: set pkgs.lib.fakeHash, build, copy the reported hash.
-            cargoHash = "sha256-IRIJeTgDGEyQrVbthrYZJc77Njg4g23bmSsZj9oqDCE=";
+            cargoHash = "sha256-73mN5KqpLaHyM+BfwyMz5QY+Ovjmt1LOefuv0d3+nDE=";
             cargoBuildFlags = [
               "-p"
               "buzz-relay"

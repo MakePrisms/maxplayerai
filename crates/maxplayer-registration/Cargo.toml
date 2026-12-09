@@ -30,7 +30,7 @@ hmac = "0.12"
 nostr = { version = "0.44", default-features = false, features = ["std"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 sha2 = "0.10"
 # Runtime queries only (no compile-time `query!` macros, so building needs no database);
 # `macros` + `migrate` are for the embedded `sqlx::migrate!()` migrator. No TLS: the service
