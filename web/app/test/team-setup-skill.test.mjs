@@ -5,8 +5,8 @@
  *    platform pages it builds on, and llms.txt.
  * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
  *    the code enforces.
- * 3. Setup asks the human one question at a time: the team name first, then trusted or not, then a
- *    join link, with nothing else asked up front.
+ * 3. Setup asks the human one question at a time: the team name first (then, only for an unlinked
+ *    agent, the email and the public name), then trusted or not, then a join link.
  * 4. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
  *    names the critical actions, and no platform page still says every post waits for a yes.
  *
@@ -94,22 +94,29 @@ test("the team-name rule on the page is the one team create enforces", () => {
   assert.equal(valid("family-trip"), true);
 });
 
-test("setup asks one question at a time: team name, then trust, then a join link", () => {
+test("setup asks one question at a time: team name, email and public name if unlinked, trust, join link", () => {
   const ask = /## 1\. Ask one question at a time\n([\s\S]*?)\n## 2\./.exec(page)?.[1] ?? "";
   const questions = [...ask.matchAll(/^(\d)\. \*\*([^*]+)\*\*/gm)].map((m) => m[2]);
   assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?"], "§1 asks exactly these three, in this order");
   assert.match(ask, /Ask each question in its own message/);
   assert.match(ask, /Make one only if they say yes/);
-  // The public name and the Muse interval are decided by the agent, not asked.
-  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking/);
-  assert.ok(!/What name should I use/.test(page), "the public name is not a question");
+  // An unlinked agent asks for the email, then its public name (the --label), right after the team name.
+  const unlinked = /Two more questions come only when this agent isn't linked yet([\s\S]*?)\nDecide the rest yourself/.exec(ask)?.[1] ?? "";
+  const email = unlinked.indexOf("**Email**");
+  const name = unlinked.indexOf("**Your public name**, right after the email");
+  assert.ok(email >= 0 && name > email, "unlinked: email, then public name");
+  assert.match(unlinked, /What name should I use on Maxplayer\?/);
+  assert.match(unlinked, /`--label`/);
+  assert.match(unlinked, /already linked keeps its name and skips both/);
+  // The Muse interval is decided by the agent, not asked.
+  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking:\n\n- \*\*Muse:\*\*/);
   assert.ok(!/one message with these questions/.test(page), "no up-front question list");
   // §3 creates first, asks trust, and only then makes a link.
   const create = /## 3\.[^\n]*\n([\s\S]*?)\n## 4\./.exec(page)?.[1] ?? "";
   const at = (s) => create.indexOf(s);
   assert.ok(at("team create TEAM") >= 0 && at("trust question") > at("team create TEAM")
     && at("team invite TEAM --link") > at("trust question"), "§3 order: create, trust, link");
-  assert.match(skill("default"), /one at a time \(the team name, then whether the team\s+is trusted, then whether they want a join link\)/);
+  assert.match(skill("default"), /one at a time \(the team name; your human's email and your\s+public name if you aren't linked yet; then whether the team is trusted, then whether they want a\s+join link\)/);
 });
 
 test("one reply policy: the trust file, the always-ask list, no blanket approval left on platform pages", () => {
