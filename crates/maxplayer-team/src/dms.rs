@@ -377,6 +377,9 @@ pub const INVITE_NAME_MAX: usize = 32;
 /// `team/dms-invite.json`: the two keys a bitchat contact needs next to its npub (a Noise key and a
 /// mesh signing key), made once per home so its invite link stays the same. This address never
 /// speaks bitchat's Bluetooth mesh or Noise, so they are random bytes and no private keys exist.
+/// bitchat checks only their length and stores them (FriendInvite `parse`, `acceptFriendInvite`);
+/// a signing key that is no Ed25519 point would only fail to verify mesh packets this address never
+/// sends.
 #[derive(Serialize, Deserialize)]
 struct InviteKeys {
     noise: String,
@@ -511,7 +514,6 @@ impl Home {
         write_private(&self.path("dms.json"), &a)?;
         Ok((t, removed))
     }
-    /// `team/dms-<channel>.json`, with `since` set on the first run.
     /// The bitchat invite link for this home's DM address, named `name` (default: the team's own
     /// name, else its label) for the private team `team`.
     pub fn dms_invite(&self, team: &str, name: Option<&str>) -> Result<(Team, String, String)> {
@@ -523,6 +525,8 @@ impl Home {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
         let path = self.path("dms-invite.json");
+        // two first runs at once must not make two sets of keys
+        let _lock = self.lock()?;
         let ids: InviteKeys = match fs::read_to_string(&path) {
             Ok(s) => serde_json::from_str(&s)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -538,6 +542,7 @@ impl Home {
         let link = bitchat_invite(&self.keys, &name, &key(&ids.noise)?, &key(&ids.signing)?)?;
         Ok((t, name, link))
     }
+    /// `team/dms-<channel>.json`, with `since` set on the first run.
     pub fn dms_progress(&self, channel: &str) -> Result<Progress> {
         let mut p: Progress = read_or_default(&self.path(&format!("dms-{channel}.json")))?;
         p.ids = p.seen.iter().map(|(id, _)| id.clone()).collect();
