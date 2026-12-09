@@ -714,7 +714,8 @@ impl Home {
             }
             return Ok(());
         }
-        let client = Client::builder().signer(self.keys.clone()).build();
+        // through the configured HTTP proxy, as the team side connects
+        let client = maxplayer_core::relay_transport::client(self.keys.clone());
         for r in relays {
             client.add_relay(r.as_str()).await?;
         }
@@ -746,6 +747,9 @@ impl Home {
             me.to_bech32()?,
             relays.len()
         );
+        if listed == 0 {
+            maxplayer_core::opline!("team dms: no DM relay answered: DMs cannot arrive until one does (check the network or HTTPS_PROXY)");
+        }
         for (t, _) in self.dms_active()? {
             match self.dms_invite(&t.channel, None) {
                 Ok((_, name, link)) => maxplayer_core::opline!("team dms: bitchat invite for {}: {link}", display_text(&name)),

@@ -492,3 +492,14 @@ async fn a_new_bitchat_contacts_legacy_envelope_opens_and_its_notices_do_not_pos
     let plain = EventBuilder::private_msg(&phone, address.public_key(), "[UNFAVORITED]:npub1x", Vec::<Tag>::new()).await.unwrap();
     assert_eq!(open_dm(&address, &plain, 0).await.unwrap_err(), Dropped::Packet);
 }
+
+/// Every relay connection of this crate goes through the proxy-aware transport: on a host whose
+/// websockets need its HTTPS proxy, a plain client reaches no relay and no DM arrives.
+#[test]
+fn relay_clients_use_the_proxy_aware_transport() {
+    for (file, src) in [("lib.rs", include_str!("lib.rs")), ("dms.rs", include_str!("dms.rs")), ("sender.rs", include_str!("sender.rs"))] {
+        for plain in [concat!("Client::", "builder()"), concat!("Client::", "new(")] {
+            assert!(!src.contains(plain), "{file} builds a relay client with {plain}; use maxplayer_core::relay_transport");
+        }
+    }
+}
