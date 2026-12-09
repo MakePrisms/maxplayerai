@@ -7419,61 +7419,58 @@ mod tests {
     // as the relay or the SDK dropping the award loop's reads.
     //
     // The relay here answers each REQ after 150 ms. The job is genuinely not ready (claim + award,
-    // no result), so each wait loop runs out its 2 s cap and returns its FINAL read. That read must
-    // still see the offer the relay holds. The relay's log of offer REQs proves the final read
-    // really ran after the deadline (a loop that exited on its first pass would prove nothing).
-    // 150 ms makes that deterministic: the first view read is four serial REQs (offer + three v2
-    // history reads), so it ends with well over a second left, and both loops then wait out the deadline
-    // exactly (the poll loop's pause is cut to the time left) before their final read.
+    // no result), so each wait loop runs out its cap and returns its FINAL read. That read must
+    // still see the offer the relay holds. Each loop runs with two caps:
+    // - 0 s: the loop's only read IS its final read, made with nothing left on the wait. That is
+    //   exactly the read the floor protects, on every run and under any host load.
+    // - 2 s: the loop waits out a real cap and still ends on an answered read. How many reads fit
+    //   in it, and whether one STARTS after the deadline, depend on how long a read takes on the
+    //   host (~1.5 s on a loaded CI runner, where the poll loop's last read began before the
+    //   deadline and ended after it), so neither is asserted; the 0 s case is the deterministic one.
     //
     // BITE: give either loop's read `fetch_timeout.min(remaining)` again (events:
-    // `.max(Duration::from_millis(1))`) and the offer disappears from that loop's returned view.
+    // `.max(Duration::from_millis(1))`) and the offer disappears from both loops' 0 s view.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_timed_out_wait_still_returns_an_answered_read() {
         for wait_loop in [WaitLoop::Events, WaitLoop::Poll] {
-            let (_relay, root, home, job_id, control) =
-                slow_relay_with_an_unready_job("wait-final-read", Duration::from_millis(150)).await;
-            let started = tokio::time::Instant::now();
-            let view = run_wait(
-                wait_loop,
-                &home,
-                GetJobRequest {
-                    job_id: job_id.clone(),
-                    wait_for: Some(WaitFor::Result),
-                    timeout_secs: Some(2),
-                    include_display_names: false,
-                },
-            )
-            .await
-            .unwrap_or_else(|error| panic!("{wait_loop:?}: wait failed: {error}"));
+            for cap_secs in [0, 2] {
+                let case = format!("{wait_loop:?}, {cap_secs} s cap");
+                let (_relay, root, home, job_id, control) =
+                    slow_relay_with_an_unready_job("wait-final-read", Duration::from_millis(150))
+                        .await;
+                let view = run_wait(
+                    wait_loop,
+                    &home,
+                    GetJobRequest {
+                        job_id: job_id.clone(),
+                        wait_for: Some(WaitFor::Result),
+                        timeout_secs: Some(cap_secs),
+                        include_display_names: false,
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{case}: wait failed: {error}"));
 
-            assert!(
-                view.pending,
-                "{wait_loop:?}: no result was published, so the wait must run out"
-            );
-            let reads = control.offer_reads();
-            assert!(
-                reads.len() >= 2
-                    && reads
-                        .iter()
-                        .any(|at| *at >= started + Duration::from_secs(2)),
-                "{wait_loop:?}: the wait must end on an offer read made after its deadline: {:?}",
-                reads
-                    .iter()
-                    .map(|at| at.duration_since(started))
-                    .collect::<Vec<_>>()
-            );
-            assert_eq!(
-                view.offer.as_ref().map(|offer| offer.event_id.as_str()),
-                Some(job_id.as_str()),
-                "{wait_loop:?}: the final read of a timed-out wait must still be answered by the relay"
-            );
-            assert!(
-                view.read_confirmed,
-                "{wait_loop:?}: the final read must not report an unanswered offer read"
-            );
+                assert!(
+                    view.pending,
+                    "{case}: no result was published, so the wait must run out"
+                );
+                assert!(
+                    !control.offer_reads().is_empty(),
+                    "{case}: the wait must have read the relay"
+                );
+                assert_eq!(
+                    view.offer.as_ref().map(|offer| offer.event_id.as_str()),
+                    Some(job_id.as_str()),
+                    "{case}: the final read of a timed-out wait must still be answered by the relay"
+                );
+                assert!(
+                    view.read_confirmed,
+                    "{case}: the final read must not report an unanswered offer read"
+                );
 
-            let _ = std::fs::remove_dir_all(&root);
+                let _ = std::fs::remove_dir_all(&root);
+            }
         }
     }
 

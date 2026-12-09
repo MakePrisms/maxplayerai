@@ -59,6 +59,8 @@ struct Mint {
     keys: Keys,
     url: String,
     seen: Arc<Mutex<Seen>>,
+    /// The mint's relay client; it reconnects on its own until shut down.
+    client: Client,
 }
 
 fn canned(op: &str) -> Value {
@@ -192,7 +194,12 @@ async fn start_mint_as(relay_url: &str, mode: Mode, keys: Keys) -> Mint {
     });
     tokio::time::sleep(Duration::from_millis(300)).await;
     let url = format!("nostr://{}", keys.public_key().to_bech32().unwrap());
-    Mint { keys, url, seen }
+    Mint {
+        keys,
+        url,
+        seen,
+        client,
+    }
 }
 
 fn ok_for(request: &Request) -> String {
@@ -1180,6 +1187,12 @@ async fn nostr_mint_persistent_connection_survives_its_mint_relay_reconnecting()
     let c = shared(&mint.url, &relays, &registered, 25_000);
     c.call_observed("info", Value::Null).await.0.unwrap();
 
+    // The mint restarts: the old one is stopped, not left to reconnect (~10 s) beside the new one.
+    // Left running, its fresh subscription is pre-sign-in for a moment, and a request fanned out
+    // to it then counts in `dropped_live` below though the client under test lost nothing (CI showed
+    // `dropped_live: 1`; an instrumented local run traced it to a request event, which only mints
+    // subscribe to).
+    mint.client.shutdown().await;
     gated.drop_connections();
     tokio::time::sleep(Duration::from_millis(300)).await;
     let _restarted = start_mint_as(&gated.url, Mode::Answer, mint_keys).await;
