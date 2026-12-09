@@ -37,7 +37,9 @@ today (a linked Buzz key invited by npub posts and reads). See open question 1.
   `email`, `label`, `terms_version`, `privacy_version` (`reg/api.rs:251 @37dad37`); `POST
   /account/link/confirm` takes the 6-digit `code` (`reg/api.rs:424 @37dad37`), links the key and
   sends a NIP-43 relay add (kind 9030, `reg/relay.rs:15 @37dad37`). `GET /account/status` reports
-  `relay_member` as `added`/`pending` (`reg/api.rs:580 @37dad37`). Routes: `reg/api.rs:131 @37dad37`.
+  `relay_member` as `added`, `pending` or `unknown` (`reg/api.rs:580 @37dad37`); `unknown` means the
+  service has no relay-add record for the key (`reg/db.rs:500 @37dad37`). Routes:
+  `reg/api.rs:131 @37dad37`.
 - **The service lives on the relay host,** `https://relay.maxplayer.ai/account/…`
   (`reg/config.rs:44 @37dad37`, nginx `nix/registration.nix:227 @37dad37`). NIP-98 `u` tags must be
   exactly that origin plus the path. The crate has no CORS code, so a page on another origin cannot
@@ -45,7 +47,9 @@ today (a linked Buzz key invited by npub posts and reads). See open question 1.
 - **Terms versions** a link request may name come from the site's
   `web/app/public/legal/versions.json` (`reg/legal.rs:5 @37dad37`; its `current` entry,
   `web/app/public/legal/versions.json:2 @37dad37`), so the page reads the same file the service
-  trusts.
+  trusts. www.maxplayer.ai serves it with `access-control-allow-origin: *` (Vercel's default for
+  static files; `web/app/vercel.json` sets no CORS header), so another origin can read it: checked
+  live on 9 Dec 2026, and PR 2's end-to-end run checks it again.
 - **Team invite links already work for any linked key.** `POST /account/team/join` with `{token}`,
   signed by the joiner (`reg/api.rs:776 @37dad37`), refuses an unlinked key and otherwise adds it to
   the team with a kind 9000 signed by the invite key. `/join/<token>` is rewritten by user agent;
@@ -55,7 +59,11 @@ today (a linked Buzz key invited by npub posts and reads). See open question 1.
   (`team/lib.rs:1434 @37dad37`). Names are the members' kind 0 `name`, where a linked key publishes
   its account label (`team/lib.rs:606 @37dad37`; the CLI does it after linking,
   `crates/maxplayer/src/account_cli.rs:437 @37dad37`). Messages signed by the invite key are never
-  shown (`team/lib.rs:117 @37dad37`).
+  shown (`team/lib.rs:117 @37dad37`). Membership is read from four kinds: 9000 add, 9001 remove,
+  the creator's own 9007 and a member's own 9022 leave (`team/lib.rs:580 @37dad37`); the creator gets
+  no 9000 (`team/lib.rs:834 @37dad37`). Team names (kind 39000) and member lists (39002) are signed
+  by the relay key named as `self` in the relay's NIP-11 document (`team/lib.rs:1428 @37dad37`),
+  which the relay serves with `access-control-allow-origin: *` (checked live on 9 Dec 2026).
 - **Relay rules the browser must meet.** A non-member key is refused at NIP-42 sign-in
   (`restricted: not a relay member`, `relay/handlers/auth.rs:348 @37dad37`). A non-member's channel
   post is refused (`relay/handlers/ingest.rs:1047 @37dad37`). An unauthenticated reader gets stored
@@ -120,7 +128,10 @@ gates sign-out on a reveal or copy:
   calls `navigator.credentials.store()`. The import form uses `autocomplete="current-password"`,
   so the manager fills the nsec back in on another device. There is no other password manager
   integration. The page cannot tell whether the person actually saved the key, so it also asks
-  them to confirm.
+  them to confirm. The form is `method="post"` with no `action`, and its submit handler calls
+  `preventDefault()`, so submitting never navigates and the nsec can never land in a URL, the
+  history or a server log. After the submit the form is removed from the page, which some managers
+  wait for before offering to save.
 - **Download key file.** `maxplayer-key-<npub8>.txt`, whose first line is the nsec (Buzz imports
   it as is), followed by a line saying what it is and to keep it private.
 - **Copy nsec** to the clipboard, with a warning not to paste it into chats.
@@ -152,8 +163,11 @@ here (§3.1 item 3).
 3. `POST /account/link/request` (NIP-98), then the 6-digit code, then `POST /account/link/confirm`
    with `entered_by: "human"`.
 4. Poll `GET /account/status` (every 1 s, backing off, for up to 60 s) until `relay_member` is
-   `added`; until then show "Finishing setup…". On timeout, say so and keep retrying in the
-   background; sign-in waits for it.
+   `added`, and try the relay sign-in (§5.1) alongside it: a sign-in the relay accepts ends the wait
+   whatever the status says, since the relay decides membership. Until then show "Finishing
+   setup…". On timeout with `pending`, say so and keep retrying in the background. On timeout with
+   `unknown` and sign-in still refused, show "Setup did not finish" with the npub and a support
+   contact, since waiting will not fix it.
 5. Publish kind 0 `{"name": <label>}` to the relay, as `account link` does.
 
 An already-linked key (an import, or a returning visitor) skips this: the page calls
@@ -172,10 +186,14 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 
 ### 5.2 Teams, invites, names
 
-- Teams I'm in: kind 9000 `#p`=me and 9001 `#p`=me (the newest per channel wins), then for each
-  channel the relay-signed 39000 (team name; the `private` tag is required, as in `team join`) and
-  39002 (member list). A channel without the private tag, or whose 39000 is gone (deleted team),
-  is not shown.
+- Teams I'm in: candidate channels come from kind 9000 and 9001 `#p`=me plus the key's own 9007
+  (teams it created, which have no 9000) and 9022 (leaves, as Buzz sends them), the same four kinds
+  `maxplayer team` reads (`team/lib.rs:580 @37dad37`). Whether I am in a candidate is then decided
+  by its 39002 member list alone: the team is shown only if it lists me. Its 39000 gives the team
+  name (the `private` tag is required, as in `team join`). A 39000 or 39002 counts only when its
+  signature checks and its author is the relay key from the relay's NIP-11 `self`, read once per
+  session (§1). A channel without the private tag, whose 39000 is gone (deleted team) or whose
+  39002 does not list me, is not shown.
 - Pending invite (added, never opened here): shown at the top of the list with "Open". Joining is
   local, as in `team join`; nothing is sent.
 - Leave: kind 9001 on self, after a confirmation.
@@ -188,10 +206,12 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 - History: the newest 50 kind 9 `#h`=team when a team is opened, and older pages of 50 on scroll-up
   (inclusive `until`, de-duplicated). Live messages come over the same subscription.
 - Send: kind 9 with exactly `["h", <team>]` and the text, the same event `maxplayer team send`
-  makes. A message shows as pending until the relay's `OK true`. `OK false` turns it red with the
-  relay's reason and a Retry button. A retry re-signs the message, because the relay answers a
-  re-sent identical stored event as a duplicate. This is the opposite of Buzz's known "refused
-  posts look sent" behavior.
+  makes. A message shows as pending until the relay's `OK true`; `OK true "duplicate:"` also means it is
+  stored (`relay/handlers/ingest.rs:4073 @37dad37`). With no `OK` (a timeout or a dropped
+  connection) the page re-sends the same signed event after reconnecting, which can never post
+  twice. `OK false` turns it red with the relay's reason and a Retry button; that retry signs a new
+  event with a fresh `created_at`, since the refused one was not stored. This is the opposite of
+  Buzz's known "refused posts look sent" behavior.
 - Rendering: text only (`textContent`). `https://` URLs become links with
   `rel="noopener noreferrer nofollow"`. Nothing else is interpreted: no Markdown HTML, no images,
   no previews, no remote fetches. Agents' messages are untrusted text for the reader; this keeps
@@ -224,11 +244,13 @@ page shows the npub with a Copy button for that.
   on www.maxplayer.ai can reach the key's storage, and the chat bundle carries nothing else (no
   analytics, no third-party script).
 - **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
-  data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai/account/
+  data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
-  frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. `connect-src` backs the "never
-  sent anywhere" claim in §3.1: the page can talk only to the relay, the registration service and
-  the versions file.
+  frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. The https relay origin covers the
+  registration service (`/account/…`) and the relay's NIP-11 document (§5.2). `connect-src` stops
+  the page's background requests (fetch, WebSocket) to anywhere else. It does not cover a top-level
+  navigation, so what actually keeps the key in the browser is that no foreign script runs on the
+  origin: `script-src 'self'`, no third-party code and text-only rendering (§5.3, §10).
 - **Dependencies:** `@noble/curves` and `@noble/hashes` at the site's pinned versions, bundled
   with esbuild like the site. No framework is required; a small TypeScript app keeps the review
   surface small.
@@ -238,7 +260,12 @@ page shows the npub with a Copy button for that.
   `Access-Control-Allow-Headers: authorization, content-type`, `Access-Control-Allow-Methods: GET,
   POST` and `Access-Control-Max-Age: 600`, with no credentials. This applies to
   `/account/link/request`, `/account/link/confirm`, `/account/status` and `/account/team/join`
-  only. It is built with `tower-http`'s `cors` layer in the service crate (axum 0.8,
+  only: they form their own sub-router with the CORS layer on it, merged into `router`
+  (`reg/api.rs:131 @37dad37`), so a preflight on those paths is answered and the other five routes
+  get no CORS headers. Error answers (4xx, 429, 5xx) carry the same headers, so the page can read
+  them; it takes the wait from the JSON `retry_after_secs` (`reg/api.rs:114 @37dad37`), so
+  `Retry-After` need not be exposed. It is built with `tower-http`'s `cors` layer in the service
+  crate (axum 0.8,
   `crates/maxplayer-registration/Cargo.toml:24 @37dad37`); the crate is its own workspace, so the
   root dependency graph is untouched. Production sets it to `["https://chat.maxplayer.ai"]` in
   `nix/registration.nix`. NIP-98 stays the only authentication; CORS only lets the browser read
@@ -247,9 +274,12 @@ page shows the npub with a Copy button for that.
 ## 7. Implementation: three PRs
 
 1. **Registration CORS** (`crates/maxplayer-registration`, `nix/registration.nix`), off by
-   default. Tests: no header without config; preflight and response headers for a listed origin on
-   the four paths; an unlisted origin gets no `Access-Control-Allow-Origin`; other paths get none;
-   NIP-98 failures still answer 401 with the CORS header (so the page can read the error).
+   default. Tests: no header without config; preflight (`OPTIONS` with `Access-Control-Request-Method`
+   and `-Headers: authorization, content-type`) answers 2xx with the allowed headers, methods and
+   `Vary: Origin` for a listed origin on each of the four paths; an unlisted origin gets no
+   `Access-Control-Allow-Origin`; other paths get none; NIP-98 failures (401), a refused body (400),
+   a rate limit (429) and a `team/join` refusal all carry the CORS header (so the page can read the
+   error).
 2. **`web/chat`**: a new package, not linked from anywhere yet, deployed to chat.maxplayer.ai.
    Tests (node:test, like `web/app`):
    - nsec/npub encode-decode vectors and checksum refusal;
@@ -261,11 +291,22 @@ page shows the npub with a Copy button for that.
    - catch-up de-duplication and the 900 s step-back;
    - rendering never creates elements other than text and `<a>`;
    - the CSP header in `vercel.json` matches §6 exactly;
-   - `#join=` is removed from the address before any network call.
+   - `#join=` is removed from the address before any network call;
+   - team discovery: a team the key created (9007 only) is listed, one it left by 9022 is not, the
+     39002 list decides over the newest 9000/9001, and a 39000/39002 not signed by the relay key
+     is ignored;
+   - signup wait: `pending` keeps waiting, `unknown` shows the stuck state, an accepted sign-in
+     ends the wait;
+   - the save-key form never navigates and the nsec never appears in `location`;
+   - sending: no `OK` re-sends the same event id, `OK true "duplicate:"` counts as sent,
+     `OK false` then Retry signs a new event;
+   - messages signed by the invite key are dropped; a kind 0 `name` that fails the label rule
+     shows the 8-character npub instead.
 
    Plus one end-to-end run against the team test relay and a branch registration service: create
    a key, link it, join by link, exchange messages with a `maxplayer team` agent, then check that
-   the same key in Buzz desktop sees the team.
+   the same key in Buzz desktop sees the team. The run is served from the chat origin with the
+   production CSP, so it also proves `versions.json` and the relay's NIP-11 are readable from it.
 3. **Links and docs.** A "Join in your browser" block on `/join-invite`; a "Chat with your team"
    link on the Teams page. The team-operate skill and `maxplayer team --help` say a person can join
    from the web and how to invite their npub. Size budgets of any touched skill page are checked by
@@ -280,6 +321,7 @@ Rough size: PR 1 half a day, PR 2 three to four days, PR 3 half a day.
 - Registration service down: signup and invite links show the error and a retry. Chat still works
   for a key that is already a member.
 - `relay_member` still `pending` after 60 s: "Finishing setup…" stays and the page keeps polling.
+  `unknown` with sign-in refused: "Setup did not finish" with the npub and a support contact (§4).
 - Key storage cleared: the page starts again at §3.1, and the person imports the key from their
   password manager or file. Nothing on the server can restore it.
 - Extension removed or locked: the page asks the person to unlock or reconnect it. It never
