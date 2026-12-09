@@ -1347,12 +1347,16 @@ fn team_name_is_the_newest_plain_name_the_relay_signed() {
 async fn members_stores_the_team_name_without_waiting_for_a_busy_lock() {
     let (_relay, url, client) = local_relay().await;
     let dir = tempfile::tempdir().unwrap();
-    let h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
+    let mut h = owned_crew(dir.path(), &url, "http://127.0.0.1:9");
     let relay_key = Keys::generate();
     let key = relay_key.public_key().to_hex();
     let me = h.me();
     let now = Timestamp::now().as_secs();
-    let stored = || h.load().unwrap().teams[CH].team_name.clone();
+    let stored = |h: &Home| h.load().unwrap().teams[CH].team_name.clone();
+    // Each read gets a deadline of its own. This relay asks no sign-in, so every connect waits half
+    // of what is left: four reads under the one 4 s deadline left the last about 0.25 s, and on a
+    // loaded runner it found the deadline passed ("ran out of time; the member list was not read").
+    let fresh = |h: &mut Home| h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(4));
     {
         let _l = h.lock().unwrap();
         let mut s = h.load().unwrap();
@@ -1360,22 +1364,27 @@ async fn members_stores_the_team_name_without_waiting_for_a_busy_lock() {
         h.save(&s).unwrap();
     }
     client.send_event(&signed(&relay_key, 39002, vec![vec!["d", CH], vec!["p", &me, "", "owner"]], now)).await.unwrap();
+    fresh(&mut h);
     let roster = h.members_signed_by(CH, &key).await.unwrap();
-    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("kept name"), Some("kept name")), "no metadata");
+    assert_eq!((roster.team_name.as_deref(), stored(&h).as_deref()), (Some("kept name"), Some("kept name")), "no metadata");
 
     client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "new name"]], now)).await.unwrap();
     let held = h.lock().unwrap();
+    fresh(&mut h);
     let started = std::time::Instant::now();
     let roster = h.members_signed_by(CH, &key).await.unwrap();
-    assert!(started.elapsed() < Duration::from_secs(2), "waited {:?} for the lock", started.elapsed());
-    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("kept name")), "busy lock");
+    // Sign-in waits half the deadline (2 s); waiting for the held lock would last past it.
+    assert!(started.elapsed() < Duration::from_secs(4), "waited {:?} for the lock", started.elapsed());
+    assert_eq!((roster.team_name.as_deref(), stored(&h).as_deref()), (Some("new name"), Some("kept name")), "busy lock");
     drop(held);
+    fresh(&mut h);
     let roster = h.members_signed_by(CH, &key).await.unwrap();
-    assert_eq!((roster.team_name.as_deref(), stored().as_deref()), (Some("new name"), Some("new name")));
+    assert_eq!((roster.team_name.as_deref(), stored(&h).as_deref()), (Some("new name"), Some("new name")));
 
     client.send_event(&signed(&relay_key, 39000, vec![vec!["d", CH], vec!["name", "a: b"]], now + 1)).await.unwrap();
+    fresh(&mut h);
     let roster = h.members_signed_by(CH, &key).await.unwrap();
-    assert_eq!((roster.team_name, stored()), (None, None), "a newer unusable name clears it");
+    assert_eq!((roster.team_name, stored(&h)), (None, None), "a newer unusable name clears it");
 }
 
 /// State written before `team_name` existed still loads, and a team with none writes no key.
