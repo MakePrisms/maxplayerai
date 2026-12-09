@@ -221,8 +221,10 @@ no change; the migration tests only need 100030 in their known list.
   `Option<String>`, validated by `send::validate_url` only when present; `normalize_events` returns
   `None` for an absent list instead of both, and the store applies the default on create; it maps
   `["*"]` to the full `SUBSCRIBABLE` list and refuses `*` mixed with names. `teams`
-  maps to `TeamsChange`: absent `Keep`, `["*"]` `All`, a UUID list `Only`, `*` mixed with
-  anything a `400`. `UrlRequired` is a `400` and `LimitReached` a `409`. The other request structs gain `name`
+  maps to `TeamsChange`: absent or `null` `Keep` (as `events: null` is absent today), `["*"]`
+  `All`, a UUID list `Only`. `*` mixed with anything, an empty list, more than 50 entries or a
+  non-UUID entry is a `400` before the store, so the migration's `cardinality` check never turns
+  into a `500`. `UrlRequired` is a `400` and `LimitReached` a `409`. The other request structs gain `name`
   (`EmptyRequest` at `api.rs:83` becomes a `NameRequest`); all stay `deny_unknown_fields`. Name
   and team validation next to `normalize_events`. `test` builds its payload inline
   (`api.rs:339 @dac6195c`, not via `team_payload`) and must add `webhook` for a non-`default` name
@@ -264,7 +266,11 @@ maxplayer webhook delete [--name NAME]
   `<home>/webhook-<name>.secret`. The "secret paths may not point into the home" rule
   (`check_outside_home` at `webhook_cli.rs:192`, which today admits only `DEFAULT_SECRET_FILE` from
 `webhook.rs:35 @dac6195c`) allows both shapes and nothing else; `check_secret_target`
-(`webhook.rs:172`) keeps validating the target file itself.
+(`webhook.rs:172`) keeps validating the target file itself. `set` checks the secret target before
+every request it sends without `--secret-file`/`--secret-env` (`ctx.check_secret_out` at
+`webhook_cli.rs:268 @dac6195c`), because it cannot know whether the relay will create or update;
+for a named webhook that check uses `<home>/webhook-<name>.secret`, so a partial update of an
+existing named webhook passes it and writes nothing (the relay returns no secret on an update).
 - Readable output adds a `name:` line only for named webhooks and a `teams:` line always; existing
   line shapes are kept. `show` without `--name` prints "other webhooks on this key: a, b
   (`maxplayer webhook list`)" when `other_webhooks` is present.
@@ -310,7 +316,10 @@ Tests the PR must carry (Postgres tests next to the existing `http_postgres_test
    `[A]`; `teams: ["*"]` stores `NULL`; `["*", <A>]` is `400` and changes nothing; a create without
    `url` is `400` and creates nothing (and does not count towards the limit). The v1 body
    `{"url": u}` on that webhook keeps `[team.message]` and `[A]`. `events: ["*"]` stores the full
-   subscribable list (equal to a create's default); `["*", "team.message"]` is `400`.
+   subscribable list (equal to a create's default); `["*", "team.message"]` is `400`; `teams: []`,
+   51 teams or a non-UUID team is `400` and changes nothing; `teams: null` keeps `[A]`. A `set` with
+   no field but `name` on a breaker-disabled webhook re-enables it, resets the breaker and bumps
+   `generation`, and keeps its URL, events, teams and secret.
 6. **Isolation:** breaker trip, `rotate-secret`, `delete` and queue-full on one name leave the
    other's health, secret, queued rows and deliveries untouched; `delete` without `name` leaves
    named ones.
