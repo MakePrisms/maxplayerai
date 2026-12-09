@@ -273,7 +273,8 @@ maxplayer team dms list crew
 maxplayer team dms deny crew npub1…
 ```
 
-While `watch` runs, their DMs are posted to the team, and new team messages, yours included, go
+While `watch` runs, their DMs are screened by the review service like any team message and
+then posted to the team (a refused one is not posted), and new team messages, yours included, go
 back to them as DMs (plain text, cut into parts bitchat can show). DMs from keys nobody allowed are
 dropped. On one home a key can DM one team. DMs go through bitchat's default relays, or the
 `--dm-relay <url>` options given to `watch`. bitchat shows a message delivered (✓✓) once it is

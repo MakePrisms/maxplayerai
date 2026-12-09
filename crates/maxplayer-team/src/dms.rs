@@ -2,7 +2,8 @@
 //!
 //! The team's DM address is a member's own key. `team watch` on a home where `dms allow` allowed
 //! someone posts each DM from an allowed key (NIP-17 kind 14 in a NIP-59 gift wrap) to that team
-//! as `<label> (via DM): <text>` with the sender's key in a `dm` tag, and sends the team's new
+//! as `<label> (via DM): <text>` with the sender's key in a `dm` tag, once the review service
+//! passed it like any team message (this home never screens its own posts, so it screens them first), and sends the team's new
 //! delivered messages, this home's own included, to every allowed key as DMs. Only text; nothing
 //! older than the first watch with an allowed key is sent either way. On one home a key can DM one
 //! team. A bitchat message (plain, with its `bitchat-mid` tag, or a `bitchat1:` private-message
@@ -43,6 +44,10 @@ const QUEUE: usize = 1024;
 pub const OUT_WINDOW: u64 = 86400;
 /// With nobody allowed, how often the watch checks again (without connecting to the DM relays).
 const IDLE_CHECK: Duration = Duration::from_secs(30);
+/// After the review service was unavailable, how long a queued DM waits before it is asked again.
+const REVIEW_RETRY: u64 = 30;
+/// The longest wait for one review when the home sets none (`watch` sets its own).
+const DM_REVIEW_WAIT: Duration = Duration::from_secs(60);
 /// How often the DM side reads a team's member list at most, for the names phones see.
 const ROSTER_RETRY: u64 = 60;
 /// The longest bitchat message id that gets a delivery receipt (bitchat's are UUIDs).
@@ -423,6 +428,33 @@ struct Pending {
     body: String,
     /// bitchat's id for it: a delivery receipt goes back once it is posted.
     mid: Option<String>,
+    /// Not asked again before this (the review service was unavailable).
+    next_try: u64,
+}
+
+/// What the review service said about one DM's team post before it went out.
+pub(crate) enum Screened<T = Option<Event>> {
+    /// Passed, or review is off for team messages: post it (with its verdict; once posted, its id).
+    Post(T),
+    /// Refused, or an answer that cannot change by asking again: never posted.
+    Refused(String),
+    /// The review service was unavailable: ask again later.
+    Later(String),
+}
+
+/// Sort one review answer for a DM's team post (`subject` is the post's review subject).
+pub(crate) fn screened(config: &MaxplayerConfig, relay: &str, subject: &maxplayer_core::review::Subject, answer: std::result::Result<Option<Event>, String>) -> Screened {
+    match answer {
+        Ok(None) => Screened::Post(None),
+        Ok(Some(verdict)) => match review::decide(config, relay, &verdict, subject, None) {
+            Ok(Decision::Passed) => Screened::Post(Some(verdict)),
+            Ok(Decision::Refused { unsafe_ppm }) => Screened::Refused(format!("refused by review ({unsafe_ppm} ppm unsafe)")),
+            Ok(Decision::Error(e)) => Screened::Refused(format!("review error: {e}")),
+            Err(e) => Screened::Refused(format!("invalid verdict: {e}")),
+        },
+        Err(e) if failure_state(&e) == "error" => Screened::Later(e),
+        Err(e) => Screened::Refused(e),
+    }
 }
 
 /// One stored team message, as the DM side sees it.
@@ -703,7 +735,7 @@ impl Home {
                             Ok(_) if pending.len() >= QUEUE => {
                                 lost.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
-                            Ok(body) => pending.push(Pending { channel: t.channel.clone(), id, at, sender: from.clone(), label: labels[&from].clone(), body, mid }),
+                            Ok(body) => pending.push(Pending { channel: t.channel.clone(), id, at, sender: from.clone(), label: labels[&from].clone(), body, mid, next_try: 0 }),
                             Err(Dropped::RateLimited(l)) => maxplayer_core::opline!("team dms: dropped a DM from {} (over {RATE} a minute)", display_text(&l)),
                             Err(_) => {}
                         }
@@ -830,24 +862,38 @@ impl Home {
             .collect()
     }
 
-    /// Post queued DMs to their teams in order, each with its sender's key in a `dm` tag, and send
-    /// bitchat's delivery receipt for each posted one; stop at the first failure and keep the rest
-    /// queued.
+    /// Post queued DMs to their teams in order: each team post (with its sender's key in a `dm`
+    /// tag) is screened by the review service first, as other members screen it, since this home
+    /// does not screen its own posts. A refused one is never posted and gets no receipt; while the
+    /// service is unavailable the queue waits [`REVIEW_RETRY`]. Each posted one gets bitchat's
+    /// delivery receipt. Stops at the first failure and keeps the rest queued.
     async fn post_pending(&self, client: &Client, relays: &[String], pending: &mut Vec<Pending>, progress: &mut BTreeMap<String, Progress>) -> Result<()> {
+        if pending.first().is_none_or(|q| q.next_try > now()) {
+            return Ok(());
+        }
+        let team = match self.connect().await {
+            Ok(c) => c,
+            Err(e) => {
+                maxplayer_core::opline!("team dms: could not reach the team relay (will retry): {}", display_text(&e.to_string()));
+                return Ok(());
+            }
+        };
         let mut done = 0;
-        for q in pending.iter() {
-            match self.send_tagged(&q.channel, &q.body, vec![vec!["dm".into(), q.sender.clone()]]).await {
-                Ok(event_id) => {
-                    maxplayer_core::opline!("team dms: team <- {}", display_text(&q.label));
+        for q in pending.iter_mut() {
+            let posted = match self.screen_and_post(&team, q).await {
+                Ok(Screened::Post(id)) => id,
+                Ok(Screened::Refused(why)) => {
+                    maxplayer_core::opline!("team dms: a DM from {} was not posted: {}", display_text(&q.label), display_text(&why));
                     let p = self.progress_for(progress, &q.channel)?;
-                    // a phone clock in the future must not move the floor past real time
                     p.mark_posted(q.id.clone(), q.at.min(now()));
-                    p.relayed.insert(event_id, (q.sender.clone(), now()));
                     self.save_dms_progress(&q.channel, p)?;
                     done += 1;
-                    if let (Some(mid), Ok(to)) = (&q.mid, PublicKey::from_hex(&q.sender)) {
-                        self.send_receipt(client, relays, to, mid).await;
-                    }
+                    continue;
+                }
+                Ok(Screened::Later(why)) => {
+                    maxplayer_core::opline!("team dms: review unavailable for a DM from {} (will retry): {}", display_text(&q.label), display_text(&why));
+                    q.next_try = now() + REVIEW_RETRY;
+                    break;
                 }
                 Err(e) => {
                     maxplayer_core::opline!(
@@ -857,10 +903,49 @@ impl Home {
                     );
                     break;
                 }
+            };
+            let event_id = posted;
+            maxplayer_core::opline!("team dms: team <- {}", display_text(&q.label));
+            let p = self.progress_for(progress, &q.channel)?;
+            // a phone clock in the future must not move the floor past real time
+            p.mark_posted(q.id.clone(), q.at.min(now()));
+            p.relayed.insert(event_id, (q.sender.clone(), now()));
+            self.save_dms_progress(&q.channel, p)?;
+            done += 1;
+            if let (Some(mid), Ok(to)) = (&q.mid, PublicKey::from_hex(&q.sender)) {
+                self.send_receipt(client, relays, to, mid).await;
             }
         }
+        let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, team.shutdown()).await;
         pending.drain(..done);
         Ok(())
+    }
+
+    /// Sign one DM's team post, have it screened ([`screened`]) and, when it passes, publish and
+    /// store it: Post(its id), or why it was not posted.
+    async fn screen_and_post(&self, team: &Client, q: &Pending) -> Result<Screened<String>> {
+        validate_text(&q.body)?;
+        let event = EventBuilder::new(Kind::Custom(9), q.body.as_str())
+            .tags([Tag::parse(["h", q.channel.as_str()])?, Tag::parse(["dm", q.sender.as_str()])?])
+            .sign_with_keys(&self.keys)?;
+        let request = review::Request::message(event.clone()).map_err(|e| e.to_string())?;
+        let check = review::check(&self.config, &self.relay, team, &self.keys, &request, &q.sender);
+        let answer = tokio::time::timeout(self.review_wait.unwrap_or(DM_REVIEW_WAIT), check)
+            .await
+            .unwrap_or_else(|_| Err("review timed out".into()));
+        let verdict = match screened(&self.config, &self.relay, &request.subject, answer) {
+            Screened::Post(v) => v,
+            Screened::Refused(why) => return Ok(Screened::Refused(why)),
+            Screened::Later(why) => return Ok(Screened::Later(why)),
+        };
+        let out = team.send_event(&event).await?;
+        if out.success.is_empty() {
+            let why = out.failed.values().next().cloned().unwrap_or_else(|| "refused".into());
+            return Err(format!("relay refused: {}", display_text(&why)).into());
+        }
+        let _lock = self.lock_async().await?;
+        self.append(&Stored { channel: q.channel.clone(), event: event.clone(), verdict, error: None })?;
+        Ok(Screened::Post(event.id.to_hex()))
     }
 
     /// bitchat's delivery receipt for message `mid` to `to`; a failure is logged, not retried.

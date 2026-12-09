@@ -1958,3 +1958,22 @@ fn a_watch_with_someone_allowed_relays_dms_both_ways() {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     watch.join().unwrap().unwrap();
 }
+
+/// A DM's team post is screened before it goes out: a pass (or review off) posts it, a refusal or
+/// a verdict that does not verify never posts it, and an unavailable service only delays it.
+#[test]
+fn a_dm_post_is_screened_before_it_goes_out() {
+    use dms::{Screened, screened};
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), "ws://127.0.0.1:9");
+    let reviewer = reviewed(&mut h);
+    let post = msg(&h.keys, vec![vec!["h", CH], vec!["dm", &"cd".repeat(32)]], "Bob (via DM): hi");
+    let subject = review::Request::message(post).unwrap().subject;
+    let sort = |answer| screened(&h.config, &h.relay, &subject, answer);
+    assert!(matches!(sort(Ok(None)), Screened::Post(None)));
+    assert!(matches!(sort(Ok(Some(signed_verdict(&reviewer, &subject, 0.1)))), Screened::Post(Some(_))));
+    assert!(matches!(sort(Ok(Some(signed_verdict(&reviewer, &subject, 0.9)))), Screened::Refused(ref w) if w.contains("refused")));
+    assert!(matches!(sort(Ok(Some(signed_verdict(&Keys::generate(), &subject, 0.1)))), Screened::Refused(ref w) if w.contains("invalid verdict")));
+    assert!(matches!(sort(Err("review: permanent input error: too long".into())), Screened::Refused(_)));
+    assert!(matches!(sort(Err("review timed out".into())), Screened::Later(_)));
+}
