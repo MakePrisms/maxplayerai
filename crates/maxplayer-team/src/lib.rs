@@ -532,10 +532,14 @@ pub struct Notifier {
     cmd: Vec<String>,
     child: Option<std::process::Child>,
     pending: Option<String>,
+    wake: DmWake,
 }
+/// The last team the DM side posted to, for the watch to wake `--notify` for: those posts are the
+/// home's own, which otherwise never wake it.
+pub(crate) type DmWake = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 impl Notifier {
     pub fn new(cmd: Vec<String>) -> Self {
-        Self { cmd, child: None, pending: None }
+        Self { cmd, child: None, pending: None, wake: DmWake::default() }
     }
     fn note(&mut self, team: String) {
         if !self.cmd.is_empty() {
@@ -543,6 +547,9 @@ impl Notifier {
         }
     }
     fn tick(&mut self) {
+        if let Some(team) = self.wake.lock().ok().and_then(|mut w| w.take()) {
+            self.note(team);
+        }
         if let Some(child) = self.child.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
                 return;
@@ -1783,8 +1790,9 @@ impl Home {
             }
         }
         self.append(&stored)?;
-        // The reader's own message is never news (`watch` may see it before `send` stores it).
-        Ok(author != self.me() && self.status(state, &stored) == Status::Delivered)
+        // The reader's own message is never news (`watch` may see it before `send` stores it); one
+        // it posted from a DM is someone else's.
+        Ok((author != self.me() || sender::via_dm(&stored.event).is_some()) && self.status(state, &stored) == Status::Delivered)
     }
 
     /// Retry due availability-withheld messages, each on its own back-off (30 s doubling to 1 h).
@@ -2006,6 +2014,7 @@ impl Home {
         // while this lock is held, so a reused pid or a zombie never reads as a live watch.
         let _instance = self.watch_instance_lock().await?;
         let mut notifier = Notifier::new(notify);
+        let wake = notifier.wake.clone();
         let mut status = WatchStatus {
             state: "starting".into(),
             pid: std::process::id(),
@@ -2019,7 +2028,7 @@ impl Home {
         // The DM side runs beside the team side and never ends the watch (it logs and retries).
         tokio::select! {
             result = self.watch_team(&mut notifier, &mut status, &stopped) => result,
-            () = self.dms_serve(&dm_relays, &stopped) => Ok(()),
+            () = self.dms_serve(&dm_relays, &wake, &stopped) => Ok(()),
         }
     }
     async fn watch_team(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
@@ -2260,7 +2269,8 @@ impl Home {
         let mut state = self.load()?;
         let mut out = vec![];
         for s in self.stored()? {
-            if s.event.pubkey.to_hex() == self.me() {
+            // this key's own posts, except those it made from someone's DM
+            if s.event.pubkey.to_hex() == self.me() && sender::via_dm(&s.event).is_none() {
                 continue;
             }
             let status = self.status(&state, &s);

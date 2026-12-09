@@ -115,13 +115,16 @@ pub(crate) fn annotate(state: &State, me: &str, s: &Stored, v: &mut serde_json::
     let known = state.rosters.get(&s.channel).and_then(|r| r.members.get(&author));
     v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
     v["from_is_me"] = (author == me).into();
-    let via_dm = s.event.tags.iter().find_map(|t| match t.as_slice() {
-        [name, key, ..] if name == "dm" => PublicKey::from_hex(key).ok()?.to_bech32().ok(),
-        _ => None,
-    });
-    if let Some(npub) = via_dm {
+    if let Some(npub) = via_dm(&s.event).and_then(|k| k.to_bech32().ok()) {
         v["via_dm"] = npub.into();
     }
+}
+/// The key a team post was made from a DM of (its `dm` tag), if it was.
+pub(crate) fn via_dm(event: &Event) -> Option<PublicKey> {
+    event.tags.iter().find_map(|t| match t.as_slice() {
+        [name, key, ..] if name == "dm" => PublicKey::from_hex(key).ok(),
+        _ => None,
+    })
 }
 
 impl Home {

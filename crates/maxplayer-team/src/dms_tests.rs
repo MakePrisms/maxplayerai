@@ -429,8 +429,12 @@ fn the_bitchat_invite_link_is_signed_by_the_address_and_stable() {
     let sig = nostr_sdk::nostr::secp256k1::schnorr::Signature::from_slice(&b).unwrap();
     let secp = nostr_sdk::nostr::secp256k1::Secp256k1::verification_only();
     secp.verify_schnorr(&sig, &nostr_sdk::nostr::secp256k1::Message::from_digest(digest), &h.keys.public_key().xonly().unwrap()).unwrap();
-    let mode = fs::metadata(dir.path().join("team/dms-invite.json")).unwrap().permissions().mode() & 0o777;
-    assert_eq!(mode, 0o600);
+    // from the key alone: a restored home gives the same link, another key another one
+    let (restored, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let mut again = crew(restored.path());
+    again.keys = h.keys.clone();
+    assert_eq!(again.dms_invite("crew", None).unwrap().2, link);
+    assert_ne!(crew(other.path()).dms_invite("crew", None).unwrap().2, link);
     for bad in ["", "x\u{202e}", &"x".repeat(INVITE_NAME_MAX + 1)] {
         assert!(h.dms_invite("crew", Some(bad)).is_err(), "{bad:?}");
     }

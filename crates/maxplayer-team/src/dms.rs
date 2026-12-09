@@ -467,16 +467,16 @@ fn read_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Resul
 /// The longest contact name a bitchat invite carries (bitchat `FriendInvite.maxNicknameLength`).
 pub const INVITE_NAME_MAX: usize = 32;
 
-/// `team/dms-invite.json`: the two keys a bitchat contact needs next to its npub (a Noise key and a
-/// mesh signing key), made once per home so its invite link stays the same. This address never
-/// speaks bitchat's Bluetooth mesh or Noise, so they are random bytes and no private keys exist.
-/// bitchat checks only their length and stores them (FriendInvite `parse`, `acceptFriendInvite`);
-/// a signing key that is no Ed25519 point would only fail to verify mesh packets this address never
-/// sends.
-#[derive(Serialize, Deserialize)]
-struct InviteKeys {
-    noise: String,
-    signing: String,
+/// The two keys a bitchat contact needs next to its npub (a Noise key and a mesh signing key),
+/// derived from this home's key so its invite link never changes, a restored home's included. This
+/// address never speaks bitchat's Bluetooth mesh or Noise, so they are opaque bytes and no private
+/// keys exist for them. bitchat checks only their length and stores them (FriendInvite `parse`,
+/// `acceptFriendInvite`); a signing key that is no Ed25519 point would only fail to verify mesh
+/// packets this address never sends.
+fn invite_ids(keys: &Keys) -> ([u8; 32], [u8; 32]) {
+    use nostr_sdk::nostr::hashes::{Hash, sha256};
+    let id = |label: &[u8]| sha256::Hash::hash(&[label, &keys.secret_key().to_secret_bytes()].concat()).to_byte_array();
+    (id(b"maxplayer team dms invite noise"), id(b"maxplayer team dms invite signing"))
 }
 
 /// bitchat's friend-invite link (Services/FriendInvite.swift, version 1) for `keys`'s npub, shown in
@@ -642,24 +642,8 @@ impl Home {
         if name.trim().is_empty() || name.chars().count() > INVITE_NAME_MAX || display_text(&name) != name {
             return Err(format!("a contact name is 1–{INVITE_NAME_MAX} printable characters").into());
         }
-        use base64::Engine;
-        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
-        let path = self.path("dms-invite.json");
-        // two first runs at once must not make two sets of keys
-        let _lock = self.lock()?;
-        let ids: InviteKeys = match fs::read_to_string(&path) {
-            Ok(s) => serde_json::from_str(&s)?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                // 32 random bytes each, from the same generator as a new key
-                let random = || b64.encode(Keys::generate().secret_key().to_secret_bytes());
-                let ids = InviteKeys { noise: random(), signing: random() };
-                write_private(&path, &ids)?;
-                ids
-            }
-            Err(e) => return Err(e.into()),
-        };
-        let key = |k: &str| -> Result<[u8; 32]> { Ok(b64.decode(k)?.try_into().map_err(|_| "dms-invite.json: a key is not 32 bytes")?) };
-        let link = bitchat_invite(&self.keys, &name, &key(&ids.noise)?, &key(&ids.signing)?)?;
+        let (noise, signing) = invite_ids(&self.keys);
+        let link = bitchat_invite(&self.keys, &name, &noise, &signing)?;
         Ok((t, name, link))
     }
     /// `team/dms-<channel>.json`, with `since` set on the first run.
@@ -698,10 +682,11 @@ impl Home {
     /// a DM to this home's key from an allowed key is posted to that team, and the team's new
     /// delivered messages go to its allowed keys as DMs, through `relays`. Returns only once
     /// `stopped`; errors are logged and retried with back-off, never ending the watch.
-    pub(crate) async fn dms_serve(&self, relays: &[String], stopped: &dyn Fn() -> bool) {
+    /// Each team post made from a DM is also put in `wake`, for the watch's `--notify`.
+    pub(crate) async fn dms_serve(&self, relays: &[String], wake: &crate::DmWake, stopped: &dyn Fn() -> bool) {
         let mut failures = 0u32;
         while !stopped() {
-            let wait = match self.dms_session(relays, stopped).await {
+            let wait = match self.dms_session(relays, wake, stopped).await {
                 Ok(()) => {
                     failures = 0;
                     Duration::from_secs(1)
@@ -721,7 +706,7 @@ impl Home {
 
     /// One connection to the DM relays, for as long as some team has allowed keys. With none, it
     /// waits [`IDLE_CHECK`] without connecting and returns.
-    async fn dms_session(&self, relays: &[String], stopped: &dyn Fn() -> bool) -> Result<()> {
+    async fn dms_session(&self, relays: &[String], wake: &crate::DmWake, stopped: &dyn Fn() -> bool) -> Result<()> {
         if self.dms_active()?.is_empty() {
             let until = tokio::time::Instant::now() + IDLE_CHECK;
             while tokio::time::Instant::now() < until && !stopped() {
@@ -734,14 +719,14 @@ impl Home {
             client.add_relay(r.as_str()).await?;
         }
         client.connect().await;
-        let result = self.dms_connected(&client, relays, stopped).await;
+        let result = self.dms_connected(&client, relays, wake, stopped).await;
         let _ = tokio::time::timeout(CLIENT_SHUTDOWN_WAIT, client.shutdown()).await;
         result
     }
 
     /// A listener task moves gift wraps from the DM relays into a queue, so a slow team relay or
     /// review never makes the relay pool drop notifications; each DM publish waits at most 10 s.
-    async fn dms_connected(&self, client: &Client, relays: &[String], stopped: &dyn Fn() -> bool) -> Result<()> {
+    async fn dms_connected(&self, client: &Client, relays: &[String], wake: &crate::DmWake, stopped: &dyn Fn() -> bool) -> Result<()> {
         let me = self.keys.public_key();
         let mut progress: BTreeMap<String, Progress> = BTreeMap::new();
         let mut floor = u64::MAX;
@@ -752,13 +737,21 @@ impl Home {
             teams.insert(t.channel);
         }
         // NIP-17 inbox relays, so DM apps that read them know where to send.
-        let inbox = EventBuilder::new(Kind::InboxRelays, "").tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()));
-        match tokio::time::timeout(PUBLISH_WAIT, client.send_event_builder_to(relays.iter().map(String::as_str), inbox)).await {
-            Ok(Ok(_)) => {}
-            Ok(Err(e)) => maxplayer_core::opline!("team dms: DM relay list not published: {e}"),
-            Err(_) => maxplayer_core::opline!("team dms: DM relay list not published: timed out"),
+        let inbox = EventBuilder::new(Kind::InboxRelays, "")
+            .tags(relays.iter().filter_map(|r| Tag::parse(["relay", r.as_str()]).ok()))
+            .sign_with_keys(&self.keys)?;
+        let listed = publish_dm(client, relays, &inbox).await;
+        maxplayer_core::opline!(
+            "team dms: DM address {} on {} relay(s); its relay list accepted by {listed} so far",
+            me.to_bech32()?,
+            relays.len()
+        );
+        for (t, _) in self.dms_active()? {
+            match self.dms_invite(&t.channel, None) {
+                Ok((_, name, link)) => maxplayer_core::opline!("team dms: bitchat invite for {}: {link}", display_text(&name)),
+                Err(e) => maxplayer_core::opline!("team dms: no bitchat invite for {}: {}", display_text(&t.name), display_text(&e.to_string())),
+            }
         }
-        maxplayer_core::opline!("team dms: DM address {} on {} relay(s)", me.to_bech32()?, relays.len());
 
         let lost = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(QUEUE);
@@ -808,7 +801,11 @@ impl Home {
                             }
                             Err(Dropped::NotADm) => {
                                 // so a format this side does not read is never dropped silently
-                                maxplayer_core::opline!("team dms: dropped a gift wrap that does not open as a DM (from {})", short(&wrap.pubkey.to_hex()));
+                                maxplayer_core::opline!(
+                                    "team dms: dropped gift wrap {}: it does not open as a DM to this key (wrapped by {})",
+                                    short(&wrap.id.to_hex()),
+                                    short(&wrap.pubkey.to_hex())
+                                );
                                 continue;
                             }
                             Err(_) => continue,
@@ -832,7 +829,7 @@ impl Home {
                             Err(Dropped::RateLimited(l)) => maxplayer_core::opline!("team dms: dropped a DM from {} (over {RATE} a minute)", display_text(&l)),
                             Err(_) => {}
                         }
-                        self.post_pending(client, relays, &mut pending, &mut progress).await?;
+                        self.post_pending(client, relays, wake, &mut pending, &mut progress).await?;
                     }
                     _ = tick.tick() => {
                         if stopped() {
@@ -842,7 +839,7 @@ impl Home {
                         if dropped > 0 {
                             maxplayer_core::opline!("team dms: dropped {dropped} DM(s): the queue was full (the team relay is slow or down)");
                         }
-                        self.post_pending(client, relays, &mut pending, &mut progress).await?;
+                        self.post_pending(client, relays, wake, &mut pending, &mut progress).await?;
                         let active = self.dms_active()?;
                         if pending.is_empty() && active.iter().map(|(t, _)| &t.channel).ne(teams.iter()) {
                             // A team gained or lost its allowed keys; its DMs may be older than
@@ -959,8 +956,16 @@ impl Home {
     /// tag) is screened by the review service first, as other members screen it, since this home
     /// does not screen its own posts. A refused one is never posted and gets no receipt; while the
     /// service is unavailable the queue waits [`REVIEW_RETRY`]. Each posted one gets bitchat's
-    /// delivery receipt. Stops at the first failure and keeps the rest queued.
-    async fn post_pending(&self, client: &Client, relays: &[String], pending: &mut Vec<Pending>, progress: &mut BTreeMap<String, Progress>) -> Result<()> {
+    /// delivery receipt, and its team goes in `wake`. Stops at the first failure and keeps the rest
+    /// queued.
+    async fn post_pending(
+        &self,
+        client: &Client,
+        relays: &[String],
+        wake: &crate::DmWake,
+        pending: &mut Vec<Pending>,
+        progress: &mut BTreeMap<String, Progress>,
+    ) -> Result<()> {
         if pending.first().is_none_or(|q| q.next_try > now()) {
             return Ok(());
         }
@@ -1005,6 +1010,9 @@ impl Home {
             p.relayed.insert(event_id, (q.sender.clone(), now()));
             self.save_dms_progress(&q.channel, p)?;
             done += 1;
+            if let Ok(mut w) = wake.lock() {
+                *w = Some(q.channel.clone());
+            }
             if let (Some(mid), Ok(to)) = (&q.mid, PublicKey::from_hex(&q.sender)) {
                 self.send_receipt(client, relays, to, mid).await;
             }
@@ -1036,8 +1044,15 @@ impl Home {
             let why = out.failed.values().next().cloned().unwrap_or_else(|| "refused".into());
             return Err(format!("relay refused: {}", display_text(&why)).into());
         }
-        let _lock = self.lock_async().await?;
-        self.append(&Stored { channel: q.channel.clone(), event: event.clone(), verdict, error: None })?;
+        // Posted: from here on it counts as posted, never as a retry that would post it twice. A
+        // busy store only delays it here; the team side stores it as it comes back from the relay.
+        let stored = async {
+            let _lock = self.lock_async().await?;
+            self.append(&Stored { channel: q.channel.clone(), event: event.clone(), verdict, error: None })
+        };
+        if let Err(e) = stored.await {
+            maxplayer_core::opline!("team dms: posted a DM from {}; stored from the relay instead ({})", display_text(&q.label), display_text(&e.to_string()));
+        }
         Ok(Screened::Post(event.id.to_hex()))
     }
 

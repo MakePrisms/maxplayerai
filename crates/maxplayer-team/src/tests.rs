@@ -1895,9 +1895,11 @@ fn a_watch_with_someone_allowed_relays_dms_both_ways() {
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = stop.clone();
     let relays = vec![url.clone()];
+    let woke = dir.path().join("woke");
+    let notify = vec!["sh".into(), "-c".into(), format!("echo \"$MAXPLAYER_TEAM\" >> '{}'", woke.display())];
     let watch = std::thread::spawn(move || {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        rt.block_on(w.watch_with(vec![], relays, Some(flag)))
+        rt.block_on(w.watch_with(notify, relays, Some(flag)))
     });
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let address = h.keys.public_key();
@@ -1922,6 +1924,14 @@ fn a_watch_with_someone_allowed_relays_dms_both_ways() {
         std::thread::sleep(Duration::from_millis(200));
     }
     assert_eq!(posted(&h), vec!["Phone (via DM): hello team".to_owned()]);
+    // the post is the address's own, yet it wakes --notify and shows in its inbox
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    while !woke.exists() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read_to_string(&woke).unwrap_or_default().trim(), CH);
+    let shown = h.take_inbox(|rows| Ok(rows.iter().map(|(s, _)| s.event.content.clone()).collect::<Vec<_>>())).unwrap();
+    assert_eq!(shown, vec!["Phone (via DM): hello team".to_owned()]);
     let mine: Vec<(Stored, Status)> = h.stored().unwrap().into_iter().filter(|s| s.event.pubkey.to_hex() == me).map(|s| (s, Status::Delivered)).collect();
     assert_eq!(h.entries_json(&mine).unwrap()[0]["via_dm"], phone.public_key().to_bech32().unwrap());
     post.send(msg_at(&member, "hi phone", now())).unwrap();
