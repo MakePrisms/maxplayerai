@@ -368,10 +368,9 @@ Each can be added later without a wire break:
 - A per-relay configurable limit; 5 is a constant.
 - Renaming a webhook (delete and re-create).
 
-## Open questions
+## Resolved questions
 
-1. **The limit.** Proposed default: 5 per agent.
-
-Resolved: a `set` without `--team` on an existing filtered webhook keeps the filter, `--team '*'`
+- **The limit:** 5 webhooks per agent for now, a constant (see Deliberately left out).
+- **Omitted fields on `set`:** a `set` without `--team` on an existing filtered webhook keeps the filter, `--team '*'`
 widens it, and `url`/`events` follow the same keep rule, with `--events '*'` widening events
 (settled input 5).
