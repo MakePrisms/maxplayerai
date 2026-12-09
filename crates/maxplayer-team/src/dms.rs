@@ -1031,7 +1031,7 @@ impl Home {
             Screened::Refused(why) => return Ok(Screened::Refused(why)),
             Screened::Later(why) => return Ok(Screened::Later(why)),
         };
-        let out = team.send_event(&event).await?;
+        let out = tokio::time::timeout(PUBLISH_WAIT, team.send_event(&event)).await.map_err(|_| "the team relay did not answer")??;
         if out.success.is_empty() {
             let why = out.failed.values().next().cloned().unwrap_or_else(|| "refused".into());
             return Err(format!("relay refused: {}", display_text(&why)).into());
