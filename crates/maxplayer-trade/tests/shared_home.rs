@@ -42,6 +42,36 @@ async fn rows(home: &Path, mint: &str, states: Vec<State>) -> Vec<cdk::wallet::t
         .await
         .unwrap()
 }
+/// Run `fut` to completion on a thread and multi-thread runtime of its own, as a separate process
+/// would. cdk-sqlite waits for a busy database inside the poll (a blocking `busy_timeout` of
+/// 10 s), so two writers sharing one runtime can starve each other: the waiting one blocks a
+/// worker that the lock holder's task needs (the same task under `join!`, or a task parked in
+/// that worker's non-stealable LIFO slot), and the wait runs out with `database is locked`.
+fn on_own_runtime<T: Send + 'static>(
+    fut: impl std::future::Future<Output = T> + Send + 'static,
+) -> std::thread::JoinHandle<T> {
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(fut)
+    })
+}
+
+/// Join an [`on_own_runtime`] thread without blocking a worker of the caller's runtime; a panic
+/// in it is re-raised with its own message.
+async fn join_own_runtime<T: Send + 'static>(handle: std::thread::JoinHandle<T>) -> T {
+    tokio::task::spawn_blocking(move || {
+        handle
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    })
+    .await
+    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+}
+
 async fn core_wallet(home: &Path, mint: &str) -> cdk::wallet::Wallet {
     let mh = wallet::maxplayer_home(home).unwrap();
     shared_wallet::open_shared_wallet(&mh, mint, None)
@@ -686,66 +716,78 @@ async fn two_processes_write_the_shared_wallet_database_concurrently() {
     let h = maxplayer_home();
     let home = h.path().to_path_buf();
     fund(&home, &m.url, 256).await;
-    let w = core_wallet(&home, &m.url).await;
-    let wallet_dir = home.join("wallet");
-    let j = Journal::open(&home).await.unwrap();
     // One trade writer, as in production (`owner.lock` admits one trade process per home): its
     // four sends run one after another while core sends race it on the same wallet database.
     // A retryable refusal (lock busy / inputs changed) journals and reserves nothing; the send is
     // retried as a caller would, so the outcome is not decided by who wins the first race.
-    let cli = async {
-        let mut outs = vec![];
-        for i in 0..4 {
-            let mut refusals = vec![];
-            let mut result = Err("still refused after 100 attempts".to_string());
-            for attempt in 0..100 {
-                let out = home.join(format!("cli-token-{i}-{attempt}"));
-                match send::send(&home, &j, &m.url, 7, &out, None).await {
-                    Ok(r) => {
-                        result = Ok(r);
-                        break;
-                    }
-                    Err(e) => {
-                        let e = format!("{e:#}");
-                        if !(e.contains("busy") || e.contains("changed while this operation chose"))
-                        {
-                            result = Err(e);
+    //
+    // Each writer runs on its own thread and runtime, as each is its own process in production
+    // (see [`on_own_runtime`]). Both on the test's runtime (they were one `join!`), core's
+    // `confirm` could wait out the busy timeout on a write lock that only a starved trade task
+    // could release, and fail `database is locked`: a test artifact, not a contention result.
+    let cli = on_own_runtime({
+        let (home, mint) = (home.clone(), m.url.clone());
+        async move {
+            let j = Journal::open(&home).await.unwrap();
+            let mut outs = vec![];
+            for i in 0..4 {
+                let mut refusals = vec![];
+                let mut result = Err("still refused after 100 attempts".to_string());
+                for attempt in 0..100 {
+                    let out = home.join(format!("cli-token-{i}-{attempt}"));
+                    match send::send(&home, &j, &mint, 7, &out, None).await {
+                        Ok(r) => {
+                            result = Ok(r);
                             break;
                         }
-                        refusals.push(e);
-                        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        Err(e) => {
+                            let e = format!("{e:#}");
+                            if !(e.contains("busy")
+                                || e.contains("changed while this operation chose"))
+                            {
+                                result = Err(e);
+                                break;
+                            }
+                            refusals.push(e);
+                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                        }
                     }
                 }
+                outs.push((result, refusals));
             }
-            outs.push((result, refusals));
+            outs
         }
-        outs
-    };
-    let core = async {
-        let mut sent = 0u64;
-        for _ in 0..12 {
-            // Like every production core send: the operation lock, held until confirm returns.
-            let _op = shared_wallet::operation_guard(Some(&wallet_dir))
+    });
+    let core = on_own_runtime({
+        let (home, mint) = (home.clone(), m.url.clone());
+        async move {
+            let w = core_wallet(&home, &mint).await;
+            let wallet_dir = home.join("wallet");
+            let mut sent = 0u64;
+            for _ in 0..12 {
+                // Like every production core send: the operation lock, held until confirm returns.
+                let _op = shared_wallet::operation_guard(Some(&wallet_dir))
+                    .await
+                    .unwrap();
+                match shared_wallet::prepare_send_locked(
+                    &w,
+                    Some(&wallet_dir),
+                    Amount::from(3),
+                    SendOptions::default(),
+                )
                 .await
-                .unwrap();
-            match shared_wallet::prepare_send_locked(
-                &w,
-                Some(&wallet_dir),
-                Amount::from(3),
-                SendOptions::default(),
-            )
-            .await
-            {
-                Ok(p) => {
-                    p.confirm(None).await.unwrap();
-                    sent += 3;
+                {
+                    Ok(p) => {
+                        p.confirm(None).await.unwrap();
+                        sent += 3;
+                    }
+                    Err(e) => assert!(e.to_string().contains("busy"), "{e}"),
                 }
-                Err(e) => assert!(e.to_string().contains("busy"), "{e}"),
             }
+            sent
         }
-        sent
-    };
-    let (outs, core_sent) = tokio::join!(cli, core);
+    });
+    let (outs, core_sent) = (join_own_runtime(cli).await, join_own_runtime(core).await);
     let mut cli_sent = 0u64;
     let mut seen = vec![];
     for (o, refusals) in outs {
