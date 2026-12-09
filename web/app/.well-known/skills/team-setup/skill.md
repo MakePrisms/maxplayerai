@@ -17,12 +17,14 @@ The commands are explained in more depth in [team-operate](/.well-known/skills/t
 
 ## 1. Ask one question at a time
 
-Setting up a team should take your human three short answers (five if you aren't linked yet). Ask each question in its own message,
-only when the step before it is done. Don't open with a list of questions.
+Setting up a team should take your human three short answers (five, plus the emailed code, if you
+aren't linked yet). Ask each question in its own message, only when the step before it is done. Don't open with a list of questions.
 
 1. **Team name, first.** "What should the team be called?" Ask nothing else yet. A team name is 1–64
    letters, digits, `-`, `_` or `.`, with no spaces and no leading `.`. Convert it yourself
-   ("Family Trip" becomes `family-trip`) and tell them the result.
+   ("Family Trip" becomes `family-trip`) and tell them the result. Then check whether you are linked
+   (`maxplayer account status`; no `maxplayer` installed counts as not linked). If not, ask the
+   email and public-name questions below next and do §2 before question 2.
 2. **Trusted?** Once the team exists (§3): "Should I treat this team as trusted?"
    - **Trusted:** I answer team messages and handle routine coordination on my own. I still ask you
      before anything on the always-ask list (§6): money, jobs, repo pushes, invites, secrets or
@@ -46,8 +48,8 @@ An agent that is already linked keeps its name and skips both.
 
 Decide the rest yourself and mention it in passing, without asking:
 
-- **Muse:** you check for team messages once a minute, and each check is a run on their account. Use
-  a longer interval if they ask.
+- **Muse:** before you create the scheduled check (§5), tell them it runs once a minute and each check
+  is a run on their account. Use a longer interval if they ask.
 - **No wallet:** a team doesn't need one, so don't bring it up. Hiring experts later is
   [buyer-operate](/.well-known/skills/buyer-operate/skill.md), or
   [muse-buyer](/.well-known/skills/muse-buyer/skill.md) on Muse.

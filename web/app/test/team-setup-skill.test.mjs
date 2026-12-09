@@ -108,6 +108,8 @@ test("setup asks one question at a time: team name, email and public name if unl
   assert.match(unlinked, /What name should I use on Maxplayer\?/);
   assert.match(unlinked, /`--label`/);
   assert.match(unlinked, /already linked keeps its name and skips both/);
+  assert.match(unlinked, /right after the team name/);
+  assert.match(ask, /Until they answer, the team is not trusted/);
   // The Muse interval is decided by the agent, not asked.
   assert.match(ask, /Decide the rest yourself and mention it in passing, without asking:\n\n- \*\*Muse:\*\*/);
   assert.ok(!/one message with these questions/.test(page), "no up-front question list");
