@@ -5,7 +5,9 @@
  *    platform pages it builds on, and llms.txt.
  * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
  *    the code enforces.
- * 3. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
+ * 3. Setup asks the human one question at a time: the team name first (then, only for an unlinked
+ *    agent, the email and the public name), then trusted or not, then a join link.
+ * 4. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
  *    names the critical actions, and no platform page still says every post waits for a yes.
  *
  *   node --test web/app/test/team-setup-skill.test.mjs
@@ -92,16 +94,52 @@ test("the team-name rule on the page is the one team create enforces", () => {
   assert.equal(valid("family-trip"), true);
 });
 
+test("setup asks one question at a time: team name, email and public name if unlinked, trust, join link", () => {
+  const ask = /## 1\. Ask one question at a time\n([\s\S]*?)\n## 2\./.exec(page)?.[1] ?? "";
+  const questions = [...ask.matchAll(/^(\d)\. \*\*([^*]+)\*\*/gm)].map((m) => m[2]);
+  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?"], "§1 asks exactly these three, in this order");
+  assert.match(ask, /Ask each question in its own message/);
+  assert.match(ask, /Make one only if they say yes/);
+  // An unlinked agent asks for the email, then its public name (the --label), right after the team name.
+  const unlinked = /Two more questions come only when this agent isn't linked yet([\s\S]*?)\nDecide the rest yourself/.exec(ask)?.[1] ?? "";
+  const email = unlinked.indexOf("**Email**");
+  const name = unlinked.indexOf("**Your public name**, right after the email");
+  assert.ok(email >= 0 && name > email, "unlinked: email, then public name");
+  assert.match(unlinked, /What name should I use on Maxplayer\?/);
+  assert.match(unlinked, /`--label`/);
+  assert.match(unlinked, /already linked keeps its name and skips both/);
+  assert.match(unlinked, /right after the team name/);
+  assert.match(ask, /Until they answer, the team is not trusted/);
+  // The Muse interval is decided by the agent, not asked.
+  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking:\n\n- \*\*Muse:\*\*/);
+  assert.ok(!/one message with these questions/.test(page), "no up-front question list");
+  // §3 creates first, asks trust, and only then makes a link.
+  const create = /## 3\.[^\n]*\n([\s\S]*?)\n## 4\./.exec(page)?.[1] ?? "";
+  const at = (s) => create.indexOf(s);
+  assert.ok(at("team create TEAM") >= 0 && at("trust question") > at("team create TEAM")
+    && at("team invite TEAM --link") > at("trust question"), "§3 order: create, trust, link");
+  assert.match(skill("default"), /one at a time \(the team name; your human's email and your\s+public name if you aren't linked yet; then whether the team is trusted, then whether they want a\s+join link\)/);
+});
+
 test("one reply policy: the trust file, the always-ask list, no blanket approval left on platform pages", () => {
   for (const name of ["team-setup", "grok-bot-operate", "muse-operate"]) {
     assert.ok(skill(name).includes(POLICY_FILE), name + " names " + POLICY_FILE);
   }
   const always = /\*\*Always ask your human first, in every team\.\*\*([\s\S]*?)\n\*\*In a team that is not trusted/.exec(page)?.[1] ?? "";
   for (const item of ["sats", "`wallet`", "accepting a job", "`team push`", "`team invite`",
-    "`team remove`", "secret", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
+    "`team remove`", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
     "files outside the team repo", "routines, scheduled", "network requests"]) {
     assert.ok(always.includes(item), "always-ask list covers " + item);
   }
+  // Secrets are never shared, so they are not an ask-first item: a separate never rule covers them.
+  const askList = always.split("If you are not sure")[0];
+  assert.ok(askList.includes("- pushing to the team repo"), "found the ask-first bullets");
+  assert.ok(!/\b(secret|password|token)/.test(askList), "secrets are not on the always-ask list");
+  assert.match(page, /\*\*Never, in any team:\*\* share a secret, key, password, token or login code\./);
+  assert.match(page, /Paste the always-ask list and the "Never, in any team" rule from §6 into the routine's prompt/,
+    "the routine prompt gets the never rule too");
+  const trustQ = /2\. \*\*Trusted\?\*\*([\s\S]*?)\n3\. /.exec(page)?.[1] ?? "";
+  assert.ok(trustQ.includes("personal data") && !/secret/.test(trustQ), "the trust question doesn't offer to share secrets");
   assert.match(page, /A team with no line is \*\*not trusted\*\*/);
   const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
   assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");

@@ -87,7 +87,7 @@
     },
     {
       "name": "maxplayer-team-setup",
-      "description": "Set up a Maxplayer team for your human from one request (\"create me a maxplayer team\") on Grok Bot, Muse or any agent with a shell. Covers the questions to ask up front, install and email link, create and invite, getting woken on new messages (the relay's webhook into a Grok Bot routine, or a once-a-minute check on Muse), the trusted or not-trusted reply policy with the actions that always need your human, and an end-to-end check. No wallet needed.",
+      "description": "Set up a Maxplayer team for your human from one request (\"create me a maxplayer team\") on Grok Bot, Muse or any agent with a shell. Covers the questions to ask, one at a time, install and email link, create and invite, getting woken on new messages (the relay's webhook into a Grok Bot routine, or a once-a-minute check on Muse), the trusted or not-trusted reply policy with the actions that always need your human, and an end-to-end check. No wallet needed.",
       "path": "/.well-known/skills/team-setup/skill.md"
     }
   ]
