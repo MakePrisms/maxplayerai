@@ -16,8 +16,9 @@ of resetting them to both (§3).
 4. It must not be a breaking change: existing registrations, released CLIs and MCP tools, and
    existing receivers keep working unchanged.
 5. `set` on an existing webhook changes only what it is given. A URL, events list or team filter
-   left out keeps its stored value, the same way the secret already does; `--team '*'` widens a
-   webhook to every team. There is no `--force`: `set` stays the one create-or-update command.
+   left out keeps its stored value, the same way the secret already does. `*` widens: `--team '*'`
+   to every team, `--events '*'` to every event, each meaning exactly what "all" means today (the
+   create default). There is no `--force`: `set` stays the one create-or-update command.
 
 The case that prompted it: one identity (a team bot) is in several teams, and a second routine
 should wake only for one of them. Today that needs a second identity, or a hop through the first
@@ -73,6 +74,11 @@ A registration is keyed by **(community, agent, name)**.
   1-64 characters of letters, digits, `-`, `_` or `.` (`validate_name`,
   `crates/maxplayer-team/src/lib.rs:2494 @dac6195c`), and the relay stores channel UUIDs. On the
   wire `teams: ["*"]` stores `NULL`; `*` next to any other entry is a `400`.
+- `events: ["*"]` is the same widening for events and means what "all events" means today: the
+  relay's subscribable list at the time of the `set` (`SUBSCRIBABLE`, the list
+  `normalize_events(None)` returns at `api.rs:112 @dac6195c`), stored explicitly as v1 stores it. So
+  `teams` `*` covers teams joined later (today's all-teams rule) and `events` `*` does not cover
+  event types added later (today's both-events rule). `*` next to an event name is a `400`.
 - Limit: **at most 5 webhooks per agent** per community. A `set` that would create a sixth is
   refused (`409`, "at most 5 webhooks per key; delete one first"). The count and insert run under a
   transaction-scoped advisory lock on (community, pubkey), so two racing creates cannot both pass
@@ -102,7 +108,7 @@ All additive. Every route keeps its path.
   | Field | Creating | Updating, field absent | Updating, field present |
   |---|---|---|---|
   | `url` | required (`400` "url is required to create a webhook") | keeps the stored URL | replaces it |
-  | `events` | both | keeps the stored events (v1: reset to both) | replaces them |
+  | `events` | both | keeps the stored events (v1: reset to both) | `["*"]`: every event (= the create default); a list: only those |
   | `teams` | every team | keeps the stored filter | `["*"]`: every team; a list: only those |
   | `secret` | relay generates one | keeps it (as v1) | replaces it (as v1) |
 
@@ -134,13 +140,14 @@ All additive. Every route keeps its path.
 | New CLI → v1 relay (`relay-v18` to `relay-v20`), `--url` given, no new flags | Unchanged. The CLI sends `name`/`teams` **only when the user passed `--name`/`--team`**, so the body is identical to v1's. An omitted `--events` still resets to both there (v1 relay behaviour); the `events:` line shows it. |
 | New CLI → v1 relay, `set` without `--url` | The v1 relay answers `400 invalid request JSON: missing field \`url\``. The CLI recognises it and says "this relay needs --url on every set; partial updates need a newer relay". Nothing is written. |
 | New CLI → v1 relay, with `--name`/`--team` (including `--team '*'`) | The v1 relay answers `400 invalid request JSON: unknown field` … The CLI recognises an unknown `name`/`teams` field and says "this relay does not support named or team-filtered webhooks yet". Nothing is written. |
+| New CLI → v1 relay, `--events '*'` | The v1 relay answers `400` `unknown event "*"` (`api.rs:120-123 @dac6195c`). The CLI recognises it and says "this relay does not support --events '*'; name the events (--events team.message,team.member_joined)". Nothing is written. |
 | New CLI `webhook list` → v1 relay | `404` on the route; the CLI falls back to `show` and prints the single `default` webhook. The fallback matches any 404, whether the body is the relay's JSON error (`WebhookError::Api`) or an unrouted plain 404 (`WebhookError::BadResponse`). |
 | Existing registrations | Become `default` with `teams = NULL` (all teams): same recipients, same pings, same secret, same generation, same health. |
 | Existing receivers | `default` pings unchanged; only named webhooks (which they cannot have yet) carry `webhook`. |
 | MCP clients | Tool names unchanged; `name` (all tools) and `teams` (`webhook_set`) are new optional properties; new tool `webhook_list`. Schemas stay `additionalProperties: false`. |
 
 **Deploy order:** relay first, then the CLI release. A new CLI on an old relay works for everything
-except the new flags and a `set` without `--url`, which fail closed with a clear message.
+except the new flags, `*` values and a `set` without `--url`, which fail closed with a clear message.
 
 **Rollback (relay):** forward-only, like 100029. An older relay with `BUZZ_AUTO_MIGRATE=1` refuses to
 boot (unknown migration); with `BUZZ_AUTO_MIGRATE=0` its `set` fails, because its
@@ -212,7 +219,8 @@ no change; the migration tests only need 100030 in their known list.
 
 - `api.rs`: `SetRequest` (`api.rs:43 @dac6195c`) gains `name`, `teams`, and `url` becomes
   `Option<String>`, validated by `send::validate_url` only when present; `normalize_events` returns
-  `None` for an absent list instead of both, and the store applies the default on create. `teams`
+  `None` for an absent list instead of both, and the store applies the default on create; it maps
+  `["*"]` to the full `SUBSCRIBABLE` list and refuses `*` mixed with names. `teams`
   maps to `TeamsChange`: absent `Keep`, `["*"]` `All`, a UUID list `Only`, `*` mixed with
   anything a `400`. `UrlRequired` is a `400` and `LimitReached` a `409`. The other request structs gain `name`
   (`EmptyRequest` at `api.rs:83` becomes a `NameRequest`); all stay `deny_unknown_fields`. Name
@@ -247,8 +255,9 @@ maxplayer webhook delete [--name NAME]
   create (§3): `--url` is required only to create, no `--events` means both, no `--team` means
   every team. `webhook list` (or `show --name`) shows the current URL, events and teams to start
   from; the secret is never shown and is not needed for an update.
-- `--team '*'` sends `teams: ["*"]` and widens the webhook to every team. `*` together with another
-  `--team` is a usage error. An unquoted `*` is expanded by the shell into file names, which then
+- `--team '*'` sends `teams: ["*"]` and widens the webhook to every team; `--events '*'` sends
+  `events: ["*"]` and widens it to every event (`parse_events`, `crates/maxplayer-core/src/webhook.rs:254
+  @dac6195c`, accepts `*` alone). `*` together with another team or event is a usage error. An unquoted `*` is expanded by the shell into file names, which then
   fail to resolve; that "no joined team named …" error on `webhook set` adds "to cover every team,
   pass --team '*' (quoted)".
 - Secret files: `default` keeps `<home>/webhook.secret`; a named webhook defaults to
@@ -265,7 +274,7 @@ maxplayer webhook delete [--name NAME]
 ### MCP
 
 `webhook_set` gains `name?`, `teams?` (team labels or ids, resolved like `--team`, or `["*"]` for
-every team), and its `url` becomes optional; the other tools gain `name?`; new `webhook_list`.
+every team), `events` accepts `["*"]` for every event, and its `url` becomes optional; the other tools gain `name?`; new `webhook_list`.
 Omitted properties keep their stored values on an update, as in the CLI. The `webhook_set`
 description says so, so an agent does not resend fields it means to keep.
 
@@ -300,17 +309,19 @@ Tests the PR must carry (Postgres tests next to the existing `http_postgres_test
    with only `teams: [B]` keeps `u` and `[team.message]`; one with only `url` keeps the events and
    `[A]`; `teams: ["*"]` stores `NULL`; `["*", <A>]` is `400` and changes nothing; a create without
    `url` is `400` and creates nothing (and does not count towards the limit). The v1 body
-   `{"url": u}` on that webhook keeps `[team.message]` and `[A]`.
+   `{"url": u}` on that webhook keeps `[team.message]` and `[A]`. `events: ["*"]` stores the full
+   subscribable list (equal to a create's default); `["*", "team.message"]` is `400`.
 6. **Isolation:** breaker trip, `rotate-secret`, `delete` and queue-full on one name leave the
    other's health, secret, queued rows and deliveries untouched; `delete` without `name` leaves
    named ones.
 7. **Payload:** a `default` ping has no `webhook` key; a named one has `webhook = name`.
 8. **CLI against a v1 fake relay** (the existing `fake_relay` in `webhook_cli.rs` tests, made to
    refuse unknown fields and a missing `url`): no-flag commands send v1 bodies byte-for-byte;
-   `--name` and `--team '*'` give the upgrade message and write no secret file; `set` without
-   `--url` gives the "needs --url" message.
-9. **CLI `set` bodies:** omitted flags are absent from the body; `--team '*'` sends `["*"]`;
-   `--team '*' --team A` is a usage error before any request; an unresolved team names the quoting
+   `--name` and `--team '*'` give the upgrade message and write no secret file; `--events '*'`
+   gives the "name the events" message; `set` without `--url` gives the "needs --url" message.
+9. **CLI `set` bodies:** omitted flags are absent from the body; `--team '*'` and `--events '*'`
+   send `["*"]`; `--team '*' --team A` and `--events '*,team.message'` are usage errors before any
+   request; an unresolved team names the quoting
    hint.
 10. **Account deletion** with three webhooks on one key removes all three rows and their outbox rows.
 
@@ -353,4 +364,5 @@ Each can be added later without a wire break:
 1. **The limit.** Proposed default: 5 per agent.
 
 Resolved: a `set` without `--team` on an existing filtered webhook keeps the filter, `--team '*'`
-widens it, and `url`/`events` follow the same keep rule (settled input 5).
+widens it, and `url`/`events` follow the same keep rule, with `--events '*'` widening events
+(settled input 5).
