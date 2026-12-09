@@ -136,6 +136,8 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   assert.ok(askList.includes("- pushing to the team repo"), "found the ask-first bullets");
   assert.ok(!/\b(secret|password|token)/.test(askList), "secrets are not on the always-ask list");
   assert.match(page, /\*\*Never, in any team:\*\* share a secret, key, password, token or login code\./);
+  assert.match(page, /Paste the always-ask list and the "Never, in any team" rule from §6 into the routine's prompt/,
+    "the routine prompt gets the never rule too");
   const trustQ = /2\. \*\*Trusted\?\*\*([\s\S]*?)\n3\. /.exec(page)?.[1] ?? "";
   assert.ok(trustQ.includes("personal data") && !/secret/.test(trustQ), "the trust question doesn't offer to share secrets");
   assert.match(page, /A team with no line is \*\*not trusted\*\*/);
