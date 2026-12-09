@@ -292,21 +292,104 @@ pub fn bitchat_delivered(mid: &str, sender: &PublicKey, now_ms: u64) -> String {
     format!("bitchat1:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(p))
 }
 
+/// The longest legacy envelope this side opens (a seal inside a wrap of one private message).
+const LEGACY_MAX: usize = 64 * 1024;
+
+/// Open one of bitchat's legacy private envelopes (`v2:` + base64url(nonce24 || ciphertext ||
+/// tag16), Nostr/NostrProtocol.swift `decryptRawBytes`): XChaCha20-Poly1305, no associated data,
+/// under HKDF-SHA256(no salt, info "nip44-v2") of the 33-byte compressed ECDH point between
+/// `keys` and `peer`. The point's parity is not known from an x-only key, so both are tried.
+pub fn open_legacy_v2(keys: &Keys, peer: &PublicKey, content: &str) -> Option<String> {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use nostr_sdk::nostr::hashes::{Hash, HashEngine, hmac, sha256};
+    if content.len() > LEGACY_MAX {
+        return None;
+    }
+    let encoded = content.strip_prefix("v2:")?.trim_end_matches('=').replace('+', "-").replace('/', "_");
+    let data = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).ok()?;
+    if data.len() <= 24 + 16 {
+        return None;
+    }
+    let (nonce, sealed) = data.split_at(24);
+    let even = peer.xonly().ok()?.public_key(nostr_sdk::nostr::secp256k1::Parity::Even);
+    let point = nostr_sdk::nostr::secp256k1::ecdh::shared_secret_point(&even, keys.secret_key());
+    let hmac = |key: &[u8], parts: &[&[u8]]| {
+        let mut e = hmac::HmacEngine::<sha256::Hash>::new(key);
+        for p in parts {
+            e.input(p);
+        }
+        hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array()
+    };
+    [0x02u8, 0x03].into_iter().find_map(|parity| {
+        let prk = hmac(&[], &[&[parity], &point[..32]]);
+        let key = hmac(&prk, &[b"nip44-v2", &[1]]);
+        let cipher = chacha20poly1305::XChaCha20Poly1305::new(&key.into());
+        let plain = cipher.decrypt(chacha20poly1305::XNonce::from_slice(nonce), sealed).ok()?;
+        String::from_utf8(plain).ok()
+    })
+}
+
+/// A legacy rumor read by its fields: bitchat's `id` on it is not the NIP-01 hash, so it is left
+/// out and computed again.
+fn legacy_rumor(json: &str) -> Option<UnsignedEvent> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let tags: Vec<Vec<String>> = serde_json::from_value(v.get("tags")?.clone()).ok()?;
+    Some(UnsignedEvent::new(
+        PublicKey::from_hex(v.get("pubkey")?.as_str()?).ok()?,
+        Timestamp::from(v.get("created_at")?.as_u64()?),
+        Kind::from(u16::try_from(v.get("kind")?.as_u64()?).ok()?),
+        tags.into_iter().map(Tag::parse).collect::<std::result::Result<Vec<_>, _>>().ok()?,
+        v.get("content")?.as_str()?,
+    ))
+}
+
+/// A gift wrap in bitchat's legacy format (a new bitchat contact's first messages, until it hears
+/// back in the standard one): the seal's signer and the rumor, with NIP-59's checks (wrap addressed
+/// only to this key, seal signed, untagged, legacy too, rumor by the seal's signer).
+fn open_legacy(keys: &Keys, wrap: &Event) -> std::result::Result<(PublicKey, UnsignedEvent), Dropped> {
+    let me = keys.public_key().to_hex();
+    let addressed = wrap.tags.iter().map(|t| t.as_slice().to_vec()).collect::<Vec<_>>() == vec![vec!["p".to_owned(), me.clone()]];
+    if !addressed || wrap.verify().is_err() {
+        return Err(Dropped::NotADm);
+    }
+    let seal = open_legacy_v2(keys, &wrap.pubkey, &wrap.content).ok_or(Dropped::NotADm)?;
+    let seal = Event::from_json(seal).map_err(|_| Dropped::NotADm)?;
+    if seal.kind != Kind::Seal || !seal.tags.is_empty() || !seal.content.starts_with("v2:") {
+        return Err(Dropped::NotADm);
+    }
+    seal.verify().map_err(|_| Dropped::Forged)?;
+    let rumor = open_legacy_v2(keys, &seal.pubkey, &seal.content).ok_or(Dropped::NotADm)?;
+    let rumor = legacy_rumor(&rumor).ok_or(Dropped::NotADm)?;
+    let tags_ok = rumor.tags.is_empty() || rumor.tags.iter().map(|t| t.as_slice().to_vec()).collect::<Vec<_>>() == vec![vec!["p".to_owned(), me]];
+    if rumor.pubkey != seal.pubkey {
+        return Err(Dropped::Forged);
+    }
+    if !tags_ok {
+        return Err(Dropped::NotADm);
+    }
+    Ok((seal.pubkey, rumor))
+}
+
 /// Open one gift wrap addressed to `keys`: a NIP-17 DM (kind 14) whose rumor author is the key that
 /// signed the seal, created at or after `since`. A bitchat private-message packet opens to its
 /// text; any other bitchat packet (a receipt) is [`Dropped::Packet`].
 pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Result<Dm, Dropped> {
     use nostr_sdk::nostr::nips::nip59::{Error as WrapError, UnwrappedGift};
-    let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
-        WrapError::SenderMismatch => Dropped::Forged,
-        _ => Dropped::NotADm,
-    })?;
-    let mut rumor = gift.rumor;
+    let (sender, mut rumor) = if wrap.content.starts_with("v2:") {
+        open_legacy(keys, wrap)?
+    } else {
+        let gift = UnwrappedGift::from_gift_wrap(keys, wrap).await.map_err(|e| match e {
+            WrapError::SenderMismatch => Dropped::Forged,
+            _ => Dropped::NotADm,
+        })?;
+        (gift.sender, gift.rumor)
+    };
     if rumor.kind != Kind::PrivateDirectMessage {
         return Err(Dropped::NotADm);
     }
     // Checked by the unwrap as well; kept so the rule does not depend on the library.
-    if rumor.pubkey != gift.sender {
+    if rumor.pubkey != sender {
         return Err(Dropped::Forged);
     }
     if rumor.created_at.as_secs() < since {
@@ -322,8 +405,13 @@ pub async fn open_dm(keys: &Keys, wrap: &Event, since: u64) -> std::result::Resu
         let (m, t) = bitchat_payload(packet).and_then(|p| bitchat_message(&p)).ok_or(Dropped::Packet)?;
         (mid, text) = (Some(m), t);
     }
+    // bitchat's own notices, which bitchat itself never shows as messages
+    let notice = text.trim_start();
+    if ["[FAVORITED]:", "[UNFAVORITED]:", "verify:"].iter().any(|p| notice.starts_with(p)) {
+        return Err(Dropped::Packet);
+    }
     let mid = mid.filter(|m| !m.is_empty() && m.len() <= MID_MAX);
-    Ok(Dm { sender: gift.sender, id, at: rumor.created_at.as_secs(), text, mid })
+    Ok(Dm { sender, id, at: rumor.created_at.as_secs(), text, mid })
 }
 
 /// Whether one opened DM goes to the team, and as what: allowed sender, under the rate limit,
@@ -716,6 +804,11 @@ impl Home {
                             Ok(dm) => dm,
                             Err(Dropped::Forged) => {
                                 maxplayer_core::opline!("team dms: dropped a DM whose seal and rumor authors differ");
+                                continue;
+                            }
+                            Err(Dropped::NotADm) => {
+                                // so a format this side does not read is never dropped silently
+                                maxplayer_core::opline!("team dms: dropped a gift wrap that does not open as a DM (from {})", short(&wrap.pubkey.to_hex()));
                                 continue;
                             }
                             Err(_) => continue,

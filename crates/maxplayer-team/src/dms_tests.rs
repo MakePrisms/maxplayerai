@@ -436,3 +436,55 @@ fn the_bitchat_invite_link_is_signed_by_the_address_and_stable() {
     }
     assert!(h.dms_invite("nosuchteam", None).is_err());
 }
+
+/// bitchat's legacy envelope, sealed the way bitchat seals it (NostrProtocol.swift `encrypt`).
+fn legacy_seal(keys: &Keys, peer: &PublicKey, plaintext: &str) -> String {
+    use base64::Engine;
+    use chacha20poly1305::aead::{Aead, KeyInit};
+    use nostr_sdk::nostr::hashes::{Hash, HashEngine, hmac, sha256};
+    let even = peer.xonly().unwrap().public_key(nostr_sdk::nostr::secp256k1::Parity::Even);
+    let point = nostr_sdk::nostr::secp256k1::ecdh::shared_secret_point(&even, keys.secret_key());
+    // bitchat compresses the real shared point: its parity, then x
+    let mut ikm = vec![0x02 | (point[63] & 1)];
+    ikm.extend(&point[..32]);
+    let mac = |key: &[u8], data: &[u8]| {
+        let mut e = hmac::HmacEngine::<sha256::Hash>::new(key);
+        e.input(data);
+        hmac::Hmac::<sha256::Hash>::from_engine(e).to_byte_array()
+    };
+    let key = mac(&mac(&[], &ikm), b"nip44-v2\x01");
+    let nonce = [7u8; 24];
+    let sealed = chacha20poly1305::XChaCha20Poly1305::new(&key.into()).encrypt(chacha20poly1305::XNonce::from_slice(&nonce), plaintext.as_bytes()).unwrap();
+    format!("v2:{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode([nonce.as_slice(), &sealed].concat()))
+}
+
+/// A legacy wrap → seal → rumor from `phone` to `address`, the rumor carrying bitchat's own id.
+fn legacy_wrap(phone: &Keys, address: &Keys, rumor_author: &PublicKey, content: &str) -> Event {
+    let rumor = serde_json::json!({"id": "11".repeat(32), "pubkey": rumor_author.to_hex(), "created_at": Timestamp::now().as_secs(),
+        "kind": 14, "tags": [], "content": content});
+    let seal = EventBuilder::new(Kind::Seal, legacy_seal(phone, &address.public_key(), &rumor.to_string())).sign_with_keys(phone).unwrap();
+    let eph = Keys::generate();
+    EventBuilder::new(Kind::GiftWrap, legacy_seal(&eph, &address.public_key(), &seal.as_json()))
+        .tags([Tag::public_key(address.public_key())])
+        .sign_with_keys(&eph)
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_new_bitchat_contacts_legacy_envelope_opens_and_its_notices_do_not_post() {
+    let (address, phone) = (Keys::generate(), Keys::generate());
+    let wrap = legacy_wrap(&phone, &address, &phone.public_key(), &bitchat_pm(1, "m-9", "first hello", false));
+    let dm = open_dm(&address, &wrap, 0).await.unwrap();
+    assert_eq!((dm.sender, dm.text.as_str(), dm.mid.as_deref()), (phone.public_key(), "first hello", Some("m-9")));
+    // the same wrap does not open for anyone else, and a rumor by someone other than the seal's
+    // signer is forged
+    assert_eq!(open_dm(&Keys::generate(), &wrap, 0).await.unwrap_err(), Dropped::NotADm);
+    let forged = legacy_wrap(&phone, &address, &Keys::generate().public_key(), "I am someone else");
+    assert_eq!(open_dm(&address, &forged, 0).await.unwrap_err(), Dropped::Forged);
+    // bitchat's favorite notices are not messages, in either envelope
+    let notice = format!("[FAVORITED]:{}:k:s:b", phone.public_key().to_bech32().unwrap());
+    let legacy = legacy_wrap(&phone, &address, &phone.public_key(), &bitchat_pm(1, "m-10", &notice, false));
+    assert_eq!(open_dm(&address, &legacy, 0).await.unwrap_err(), Dropped::Packet);
+    let plain = EventBuilder::private_msg(&phone, address.public_key(), "[UNFAVORITED]:npub1x", Vec::<Tag>::new()).await.unwrap();
+    assert_eq!(open_dm(&address, &plain, 0).await.unwrap_err(), Dropped::Packet);
+}
