@@ -57,6 +57,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
                                        bytes). One team per key on a home. You answer for what that
                                        key sends, as for your own: allow only people who meet the
                                        Terms' eligibility rules (www.maxplayer.ai/terms)
+  dms invite <team> [name]             the bitchat link that adds this home's DM address as a contact
+                                       named [name] (default: the team's name); same link every time
   dms deny <team> <npub|hex>           stop passing that person's DMs on
   dms list <team> [--json]             who may DM the team, with their labels
 
@@ -558,6 +560,17 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 "You answer for what this key sends, as for your own: allow only people who meet the Terms' eligibility rules (www.maxplayer.ai/terms)."
             )?;
         }
+        ("dms", ["invite", team, name @ ..]) => {
+            let name = (!name.is_empty()).then(|| name.join(" "));
+            let (t, name, link) = home.dms_invite(team, name.as_deref())?;
+            writeln!(out, "{link}")?;
+            writeln!(
+                out,
+                "Opening it in bitchat adds \"{}\" as a contact that DMs this home's key. Only keys allowed with dms allow {} get through, and only while watch runs.",
+                display_text(&name),
+                t.name
+            )?;
+        }
         ("dms", ["deny", team, who]) => {
             let (t, removed) = home.dms_deny(team, who)?;
             let what = if removed { "removed from" } else { "was not allowed in" };
@@ -583,7 +596,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 }
             }
         }
-        ("dms", _) => return usage_error(err, "usage: dms allow|deny|list <team> … (see team --help)"),
+        ("dms", _) => return usage_error(err, "usage: dms allow|invite|deny|list <team> … (see team --help)"),
         _ => return usage_error(err, "unknown team command or arguments"),
     }
     Ok(SUCCESS)

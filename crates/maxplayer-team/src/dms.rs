@@ -7,6 +7,7 @@
 //! older than the first watch with an allowed key is sent either way. On one home a key can DM one
 //! team. A bitchat message (plain, with its `bitchat-mid` tag, or a `bitchat1:` private-message
 //! packet) gets bitchat's delivery receipt once it is posted, so bitchat shows it delivered.
+//! `dms invite` prints the bitchat friend-invite link that adds this address as a named contact.
 use super::*;
 
 /// bitchat's default relays for private messages (bitchat/Nostr/NostrRelayManager.swift).
@@ -370,6 +371,45 @@ fn read_or_default<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Resul
     }
 }
 
+/// The longest contact name a bitchat invite carries (bitchat `FriendInvite.maxNicknameLength`).
+pub const INVITE_NAME_MAX: usize = 32;
+
+/// `team/dms-invite.json`: the two keys a bitchat contact needs next to its npub (a Noise key and a
+/// mesh signing key), made once per home so its invite link stays the same. This address never
+/// speaks bitchat's Bluetooth mesh or Noise, so they are random bytes and no private keys exist.
+#[derive(Serialize, Deserialize)]
+struct InviteKeys {
+    noise: String,
+    signing: String,
+}
+
+/// bitchat's friend-invite link (Services/FriendInvite.swift, version 1) for `keys`'s npub, shown in
+/// bitchat as `name`: `noise` and `signing` bound to the npub by a BIP-340 signature over
+/// SHA-256("bitchat-invite-v1" || noise || signing). Opening it in bitchat adds a contact that
+/// DMs this key.
+pub fn bitchat_invite(keys: &Keys, name: &str, noise: &[u8; 32], signing: &[u8; 32]) -> Result<String> {
+    use base64::Engine;
+    use nostr_sdk::nostr::hashes::{Hash, sha256};
+    let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
+    let digest = sha256::Hash::hash(&[b"bitchat-invite-v1".as_slice(), noise, signing].concat()).to_byte_array();
+    // without aux randomness, so the same keys give the same link
+    let secp = nostr_sdk::nostr::secp256k1::Secp256k1::new();
+    let sig = secp.sign_schnorr_no_aux_rand(&nostr_sdk::nostr::secp256k1::Message::from_digest(digest), &keys.secret_key().keypair(&secp));
+    let query = |s: &str| {
+        s.bytes()
+            .map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+            .collect::<String>()
+    };
+    Ok(format!(
+        "https://bitchat.free/invite?v=1&n={}&k={}&s={}&p={}&b={}",
+        query(name),
+        b64(noise),
+        b64(signing),
+        keys.public_key().to_bech32()?,
+        b64(sig.as_ref())
+    ))
+}
+
 /// A DM accepted for a team but not posted yet (the team relay refused or was unreachable).
 struct Pending {
     channel: String,
@@ -472,6 +512,32 @@ impl Home {
         Ok((t, removed))
     }
     /// `team/dms-<channel>.json`, with `since` set on the first run.
+    /// The bitchat invite link for this home's DM address, named `name` (default: the team's own
+    /// name, else its label) for the private team `team`.
+    pub fn dms_invite(&self, team: &str, name: Option<&str>) -> Result<(Team, String, String)> {
+        let t = self.private_team(team)?;
+        let name = name.map(str::to_owned).unwrap_or_else(|| t.team_name.clone().unwrap_or_else(|| t.name.clone()));
+        if name.trim().is_empty() || name.chars().count() > INVITE_NAME_MAX || display_text(&name) != name {
+            return Err(format!("a contact name is 1–{INVITE_NAME_MAX} printable characters").into());
+        }
+        use base64::Engine;
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let path = self.path("dms-invite.json");
+        let ids: InviteKeys = match fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 32 random bytes each, from the same generator as a new key
+                let random = || b64.encode(Keys::generate().secret_key().to_secret_bytes());
+                let ids = InviteKeys { noise: random(), signing: random() };
+                write_private(&path, &ids)?;
+                ids
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let key = |k: &str| -> Result<[u8; 32]> { Ok(b64.decode(k)?.try_into().map_err(|_| "dms-invite.json: a key is not 32 bytes")?) };
+        let link = bitchat_invite(&self.keys, &name, &key(&ids.noise)?, &key(&ids.signing)?)?;
+        Ok((t, name, link))
+    }
     pub fn dms_progress(&self, channel: &str) -> Result<Progress> {
         let mut p: Progress = read_or_default(&self.path(&format!("dms-{channel}.json")))?;
         p.ids = p.seen.iter().map(|(id, _)| id.clone()).collect();

@@ -268,6 +268,7 @@ they DM your agent's own key. Allow them on your home; your running `team watch`
 
 ```bash
 maxplayer team dms allow crew npub1… alice   # the team sees: alice (via DM): …
+maxplayer team dms invite crew               # bitchat link: adds your key as a contact named "crew"
 maxplayer team dms list crew
 maxplayer team dms deny crew npub1…
 ```
@@ -276,7 +277,9 @@ While `watch` runs, their DMs are posted to the team, and new team messages, you
 back to them as DMs (plain text, cut into parts bitchat can show). DMs from keys nobody allowed are
 dropped. On one home a key can DM one team. DMs go through bitchat's default relays, or the
 `--dm-relay <url>` options given to `watch`. bitchat shows a message delivered (✓✓) once it is
-posted to the team.
+posted to the team. bitchat cannot start a chat from a pasted npub: send the person the
+`dms invite` link (opening it in bitchat adds the contact), and allow their npub as well. Other
+Nostr DM apps just take your npub.
 
 A post made from a DM carries the sender's npub: `via_dm` in `inbox --json` / `log --json` rows.
 The member who posted it (`from`) vouches for that npub; the DM itself is not signed for others to

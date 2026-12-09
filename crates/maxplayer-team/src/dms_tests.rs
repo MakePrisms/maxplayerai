@@ -405,3 +405,34 @@ async fn a_silent_relay_does_not_delay_a_dm() {
     assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
     drop(held);
 }
+
+/// The invite link is bitchat's version-1 friend invite: its binding signature verifies against the
+/// address's key, it is the same every time on a home, and only a private team gets one.
+#[test]
+fn the_bitchat_invite_link_is_signed_by_the_address_and_stable() {
+    use base64::Engine;
+    use nostr_sdk::nostr::hashes::{Hash, sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let h = crew(dir.path());
+    let (_, name, link) = h.dms_invite("crew", None).unwrap();
+    assert_eq!(name, "crew");
+    assert_eq!(h.dms_invite("crew", None).unwrap().2, link, "same keys, same link");
+    let (_, _, named) = h.dms_invite("crew", Some("Crew HQ")).unwrap();
+    assert!(named.contains("&n=Crew%20HQ&"), "{named}");
+    let query = link.strip_prefix("https://bitchat.free/invite?").unwrap();
+    let params: BTreeMap<&str, &str> = query.split('&').filter_map(|p| p.split_once('=')).collect();
+    assert_eq!((params["v"], params["n"], params["p"]), ("1", "crew", h.keys.public_key().to_bech32().unwrap().as_str()));
+    let d = |k: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(params[k]).unwrap();
+    let (k, s, b) = (d("k"), d("s"), d("b"));
+    assert_eq!((k.len(), s.len(), b.len()), (32, 32, 64));
+    let digest = sha256::Hash::hash(&[b"bitchat-invite-v1".as_slice(), &k, &s].concat()).to_byte_array();
+    let sig = nostr_sdk::nostr::secp256k1::schnorr::Signature::from_slice(&b).unwrap();
+    let secp = nostr_sdk::nostr::secp256k1::Secp256k1::verification_only();
+    secp.verify_schnorr(&sig, &nostr_sdk::nostr::secp256k1::Message::from_digest(digest), &h.keys.public_key().xonly().unwrap()).unwrap();
+    let mode = fs::metadata(dir.path().join("team/dms-invite.json")).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600);
+    for bad in ["", "x\u{202e}", &"x".repeat(INVITE_NAME_MAX + 1)] {
+        assert!(h.dms_invite("crew", Some(bad)).is_err(), "{bad:?}");
+    }
+    assert!(h.dms_invite("nosuchteam", None).is_err());
+}
