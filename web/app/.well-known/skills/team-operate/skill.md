@@ -280,7 +280,9 @@ dropped. On one home a key can DM one team. DMs go through bitchat's default rel
 `--dm-relay <url>` options given to `watch`. bitchat shows a message delivered (✓✓) once it is
 posted to the team. bitchat cannot start a chat from a pasted npub: send the person the
 `dms invite` link (opening it in bitchat adds the contact; `watch` prints it too, and it never
-changes), and allow their npub as well. Other
+changes), and allow their npub as well. The link only adds a contact; allowing the npub is what
+lets them in, and an allowed person gets every new team message, not only answers to theirs: give
+them a team of their own if the team talks about anything they should not read. Other
 Nostr DM apps just take your npub.
 
 A post made from a DM carries the sender's npub: `via_dm` in `inbox --json` / `log --json` rows.
