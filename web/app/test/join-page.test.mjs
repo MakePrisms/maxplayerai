@@ -89,9 +89,14 @@ test("the browser page carries join.md's steps for an agent that lands there, an
     "check with your human before installing software or linking their email",
     "never pipe a downloaded script straight into a shell",
     "The label is a short local name your human picks for the team",
+    // 0.8.4: a team joined without --name takes the team's own name as its label.
+    "or the first 8 characters of its id when that name is not a valid label or is already in use",
   ]) {
     assert.ok(text.includes(step), step);
     assert.ok(page.replace(/\s+/g, " ").includes(step.replace(/ Never join/, " Never join")), `join.md says it too: ${step}`);
+  }
+  for (const gone of ["the team shows as the first 8 characters", "the team’s name; without"]) {
+    assert.ok(!text.includes(gone) && !page.replace(/\s+/g, " ").includes(gone.replace("’", "'")), `old label default gone: ${gone}`);
   }
   for (const href of ["/.well-known/skills/grok-bot-operate/skill.md", "/.well-known/skills/muse-buyer/skill.md", "/.well-known/skills/dots-operate/skill.md", "/.well-known/skills/team-operate/skill.md"]) {
     assert.ok(html.includes(`href="${href}"`), href);

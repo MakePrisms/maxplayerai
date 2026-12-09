@@ -23,8 +23,8 @@ snapshot. (If it errors with a socket/connection message, the daemon is not runn
 start it with `maxplayer mcp` or `maxplayer buyer serve`.) The fields that matter for
 debugging:
 
-- `wallet` — `{ "mint": <url>, "balance_sats": <n>, "total_sats": <n>, "mints": [ { "mint", "role", "balance_sats" } ] }`
-  (plus `configured_total_sats` when proofs sit at an unconfigured mint)
+- `wallet` — `{ "mint": <url>, "balance_sats": <default mint's sats>, "configured_total_sats": <n>, "total_sats": <n>, "mints": [ { "mint", "role", "balance_sats" } ] }`
+  (`role` is `default`, `extra` or `unconfigured`)
 - `parked_awards` — `[ { "job_id", "reason" } ]` — awards that were **not placed**
 - `pending_award_attempts` — awards in flight that are **holding a reservation**
 - `unrecorded_confirmed_awards` — a seller is **owed money** but the local row is missing
@@ -197,14 +197,15 @@ proofs are excluded from it).
 
 **A related case:** proofs that are the finished **output** side of a completed send also
 sit at `PENDING_SPENT` (the token was handed to a seller and is never finalised locally), so
-`reserved_sats` in `wallet balance` only grows. `maxplayer wallet pending` asks the mint about
-each such token: `spent` = the seller redeemed it (done); `unspent` = never redeemed, the sats
-are still at the mint; `unknown` = the mint did not answer. It is read-only, and there is no
+`reserved_sats` in `wallet balance` only grows. `maxplayer wallet pending` (MCP `wallet_pending`) asks
+the mint about each such token: `spent` = the seller redeemed it (done); `unspent` = never redeemed,
+the sats are still at the mint; `pending` = in flight at the mint; `mixed` = its proofs differ;
+`unknown` = the mint did not answer. It is read-only, and there is no
 reclaim yet: do not delete these rows.
 
 **Dead end → report it:** if `complete-locked` and `reconcile` do not restore outbound
 payments, file on **MakePrisms/maxplayerai** with the `maxplayer wallet balance` output
-and the per-mint breakdown from `maxplayer wallet mints list`.
+(one row per mint, plus totals) and the `maxplayer wallet pending` output.
 
 ---
 
