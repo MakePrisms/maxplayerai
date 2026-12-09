@@ -501,6 +501,57 @@ mod tests {
         }
     }
 
+    /// Nested `$serde_json::private::RawValue` objects made serde_json < 1.0.157 recurse
+    /// without a depth limit when deserializing into `Value` with `raw_value` enabled. One
+    /// frame well under the frame limit overflowed a 2 MiB worker stack and aborted the
+    /// relay before NIP-42 auth. The parse must return an error instead.
+    fn wrap_raw_value(nested: &str) -> String {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#)
+    }
+
+    #[test]
+    fn parse_nested_raw_value_frame_returns_error_without_stack_overflow() {
+        let max = crate::config::DEFAULT_MAX_FRAME_BYTES;
+        let frame = |nested: &str| format!(r#"["EVENT",{nested}]"#);
+        // Frames at 50 and 80 layers, plus the deepest one that still fits the frame limit.
+        let mut frames = Vec::new();
+        let mut nested = "1".to_string();
+        let mut layers = 0;
+        loop {
+            let next = wrap_raw_value(&nested);
+            if frame(&next).len() > max {
+                frames.push((layers, frame(&nested)));
+                break;
+            }
+            nested = next;
+            layers += 1;
+            if layers == 50 || layers == 80 {
+                frames.push((layers, frame(&nested)));
+            }
+        }
+        assert!(layers > 80, "only {layers} layers fit in {max} bytes");
+        for (layers, raw) in frames {
+            assert!(raw.len() <= max, "{layers} layers: {} bytes", raw.len());
+            // Tokio worker threads run on a 2 MiB stack.
+            let err = std::thread::Builder::new()
+                .stack_size(2 * 1024 * 1024)
+                .spawn(move || ClientMessage::parse(&raw))
+                .unwrap()
+                .join()
+                .expect("parse thread panicked")
+                .unwrap_err();
+            match err {
+                RelayError::InvalidMessage(msg) => {
+                    assert!(msg.starts_with("JSON parse error"), "{layers} layers: {msg}")
+                }
+                other => panic!("{layers} layers: expected InvalidMessage, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn parse_req_sub_id_too_long_is_rejected() {
         let long_id = "x".repeat(MAX_SUB_ID_LENGTH + 1);
