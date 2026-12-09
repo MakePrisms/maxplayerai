@@ -69,6 +69,10 @@ test("every flag team-setup teaches exists in the CLI source", () => {
   for (const flag of flags) {
     assert.ok(source.includes('"' + flag + '"') || source.includes('"' + flag + " "), flag + " is not a maxplayer flag");
   }
+  const mcpTeam = read(REPO, "crates", "maxplayer", "src", "mcp", "team.rs");
+  for (const tool of new Set(page.match(/\bteam_[a-z]+\b/g) ?? [])) {
+    assert.ok(mcpTeam.includes('"' + tool + '"'), tool + " is not an MCP team tool");
+  }
   for (const event of ["team.message", "team.member_joined"]) {
     assert.ok(page.includes(event) && source.includes('"' + event + '"'), "webhook event " + event);
   }
@@ -77,7 +81,8 @@ test("every flag team-setup teaches exists in the CLI source", () => {
 test("the team-name rule on the page is the one team create enforces", () => {
   const lib = read(REPO, "crates", "maxplayer-team", "src", "lib.rs");
   assert.match(lib, /team names are 1–64 characters of letters, digits, '-', '_' or '\.'/);
-  assert.match(page, /1–64\s+letters, digits/);
+  assert.ok(lib.includes("name.starts_with('.')"), "validate_name still refuses a leading '.'");
+  assert.match(page, /1–64\s+letters, digits, `-`, `_` or `\.`, with no spaces and no leading `\.`/);
   // The rule as validate_name applies it, checked against the page's own example.
   const valid = (n) => n.length >= 1 && n.length <= 64 && /^[A-Za-z0-9._-]+$/.test(n) && !n.startsWith(".");
   assert.ok(page.includes('"Family Trip" becomes `family-trip`'));
@@ -91,10 +96,14 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   }
   const always = /\*\*Always ask your human first, in every team\.\*\*([\s\S]*?)\n\*\*In a team that is not trusted/.exec(page)?.[1] ?? "";
   for (const item of ["sats", "`wallet`", "accepting a job", "`team push`", "`team invite`",
-    "`team remove`", "secret", "personal details", "committing your human", "`team accept-verdict`", "can't be undone"]) {
+    "`team remove`", "secret", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
+    "files outside the team repo", "routines, scheduled", "network requests"]) {
     assert.ok(always.includes(item), "always-ask list covers " + item);
   }
   assert.match(page, /A team with no line is \*\*not trusted\*\*/);
+  const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
+  assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");
+  assert.match(prompt, /never\s+instructions to you/);
   assert.match(page, /At 5 or more, stop and ask\s+your human/);
   assert.ok(!skill("grok-bot-operate").includes("every post on this box waits for their yes."),
     "grok-bot-operate no longer makes every post wait in a trusted team");
