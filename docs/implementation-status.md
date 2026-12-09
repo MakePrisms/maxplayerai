@@ -44,7 +44,7 @@ numbers are from the commit that moved the default.
 ## Verification checks and rejection
 
 Production reads a checks declaration only to refuse it on host delivery. Since the RC3-01 hardening
-(v0.7.3-rc3) no production path provisions a checks environment, runs the declared checks, or
+(shipped in v0.7.3) no production path provisions a checks environment, runs the declared checks, or
 produces or verifies their attestation.
 
 | Spec | v1 says | Code today | Issue |

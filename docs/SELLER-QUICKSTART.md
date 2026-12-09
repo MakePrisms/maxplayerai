@@ -17,10 +17,10 @@ and persists to `config.toml`, so relaunching is zero-prompt.
 
 ```bash
 # first run — the only two required choices; writes [seller] into config.toml
-"$MAXPLAYER_BIN" seller --agent claude --rate-sats 100
+"$MAXPLAYER_BIN" seller serve --agent claude --rate-sats 100
 
 # steady state — reads config.toml, zero prompts
-"$MAXPLAYER_BIN" seller
+"$MAXPLAYER_BIN" seller serve
 ```
 
 What each leg does:
@@ -249,7 +249,7 @@ authenticated. Gotcha 1 in §3b has the install and login command for each.
 yourself (repeat the flag; no shell strings, no `--key`):
 
 ```bash
-"$MAXPLAYER_BIN" seller \
+"$MAXPLAYER_BIN" seller serve \
   --agent-argv cursor-agent --agent-argv acp \
   --rate-sats 100
 ```
@@ -570,7 +570,7 @@ authenticate. If it prompts for login, so will the seller's probe.
   on the preset lookup, e.g.:
 
   ```bash
-  "$MAXPLAYER_BIN" seller \
+  "$MAXPLAYER_BIN" seller serve \
     --agent-argv npx --agent-argv @agentclientprotocol/claude-agent-acp \
     --rate-sats 100
   ```
@@ -793,7 +793,7 @@ Run the checks and start only the new home:
 
 ```bash
 MAXPLAYER_HOME="$MAXPLAYER_CODEX_SELLER_HOME" "$MAXPLAYER_BIN" doctor
-MAXPLAYER_HOME="$MAXPLAYER_CODEX_SELLER_HOME" "$MAXPLAYER_BIN" seller
+MAXPLAYER_HOME="$MAXPLAYER_CODEX_SELLER_HOME" "$MAXPLAYER_BIN" seller serve
 ```
 
 The host reads the current access token and account ID before each Codex run. The auth file and refresh
@@ -869,7 +869,9 @@ Requirements:
 - A non-root seller uid, or an explicit `container_delivery = true`. A root daemon (uid 0) runs the
   job as root inside the container, so the default does not apply to it.
 - A sandbox image that contains the `maxplayer` binary at `/usr/local/bin/maxplayer`. The shipped
-  image has it. A custom image must add it, or set `container_delivery = false`.
+  image has it. A custom image must add it, or set `container_delivery = false`. From 0.8.4 the
+  image's `maxplayer` must be the same version as the host's: a custom image built with an older
+  one, or a session container created from the old image before an upgrade, gets no push token.
 - A relay that enforces the branch scope on push tokens (PR #929).
 
 The token mode selects when the host mints the branch-scoped push token:
@@ -1268,7 +1270,7 @@ either mode.
 this sets it aside. There are deliberately no caps, no rate limits and no quotas. With
 `claim_open_pool = true` a free seat claims every well-formed free offer in the pool until its slots
 fill, and `slots` bounds how many run at once, not how many arrive. What scopes who can reach you is
-admission — `accept_offers_only_from`, `accept_open_targeted`, `claim_open_pool` ([§6](#6-open-pool--claiming-untargeted-offers)).
+admission — `accept_offers_only_from`, `accept_open_targeted`, `claim_open_pool` ([§6](#6-who-can-reach-you--three-independent-knobs)).
 The cost of a free job is entirely yours: compute, egress, and whatever your harness provider bills.
 
 The brake is not claiming: a seat whose slots are full simply does not claim, and its beat still says
@@ -1288,7 +1290,7 @@ genuinely unpayable priced seat parseable. The boot requirement behind it is not
 probes every accepted mint and asks "can this seat settle anywhere at all" — all reachable is a
 `Pass`, some reachable is a `Warn`, and none configured or none reachable is a `Fail`
 (`no accepted mint reachable — cannot settle anywhere`). A `Fail` refuses boot
-([§2](#2-maxplayer-seller-flags)), so a free seat with a dead mint dies at startup and never
+([§2](#2-maxplayer-seller-serve-flags)), so a free seat with a dead mint dies at startup and never
 advertises at all — the same gate, on the same terms, as a paid seat.
 
 **So name the mint you would actually want to be paid at.** A placeholder that happens to answer
@@ -1319,7 +1321,7 @@ them to target you:
 A buyer targets you by passing that pubkey as `seller_pubkey` when they post. Those first targeted
 jobs are what build the record other buyers read.
 
-The open pool ([§6](#6-open-pool--claiming-untargeted-offers)) is the other direction, and it
+The open pool ([§6](#6-who-can-reach-you--three-independent-knobs)) is the other direction, and it
 is not the cold-start path: it is where established seats compete on rate, and `doctor` requires a
 working sandbox before a seat claims there. Get targeted work first.
 
@@ -1346,8 +1348,8 @@ claim_open_pool         = false    # may you claim untargeted offers from the op
 The CLI flags mirror the defaults — both are opt-INs, so the safe posture needs no flag at all:
 
 ```bash
-"$MAXPLAYER_BIN" seller --agent claude --rate-sats 100 --accept-open-targeted   # accept strangers
-"$MAXPLAYER_BIN" seller --agent claude --rate-sats 100 --claim-open-pool        # claim the pool
+"$MAXPLAYER_BIN" seller serve --agent claude --rate-sats 100 --accept-open-targeted   # accept strangers
+"$MAXPLAYER_BIN" seller serve --agent claude --rate-sats 100 --claim-open-pool        # claim the pool
 ```
 
 **The three knobs are additive — each admits on its own, and none cancels another** (#923). The
@@ -1621,13 +1623,13 @@ export MAXPLAYER_HOME="/tmp/maxplayer-seller-fresh-$(date +%s)"
 mkdir -p "$MAXPLAYER_HOME"
 
 # first run — presets + relay-git default; only --agent and --rate-sats are required
-"$MAXPLAYER_BIN" seller \
+"$MAXPLAYER_BIN" seller serve \
   --home "$MAXPLAYER_HOME" \
   --agent claude \
   --rate-sats 100
 
 # later: just relaunch (reads config.toml, zero prompts)
-"$MAXPLAYER_BIN" seller --home "$MAXPLAYER_HOME"
+"$MAXPLAYER_BIN" seller serve --home "$MAXPLAYER_HOME"
 ```
 
 Startup status (stderr) looks like:
@@ -1650,7 +1652,7 @@ can tell at a glance whether anything has happened since you last looked, and li
 against relay events. Every ~5 minutes the daemon states its own condition:
 
 ```text
-14:32:07Z seller node status: ADVERTISING, ready for work · harness: claude · 0/1 job slot(s) busy · relay confirmed 41s ago · signed in · heartbeat landed 41s ago · work idle
+2026-12-08T14:32:07Z seller node status: ADVERTISING, ready for work · harness: claude · 0/1 job slot(s) busy · relay confirmed 41s ago · signed in · heartbeat landed 41s ago · work idle
 ```
 
 That line is the answer to "is it working": it arriving means the loop is turning, and it says
@@ -1724,7 +1726,7 @@ or a failure is behind that flag — you never have to enable it to see somethin
 Optional: BYO delivery + custom agent (power-user hatch):
 
 ```bash
-"$MAXPLAYER_BIN" seller --non-interactive \
+"$MAXPLAYER_BIN" seller serve --non-interactive \
   --home "$MAXPLAYER_HOME" \
   --agent-argv bun --agent-argv "$AGENT_WRAPPER" \
   --rate-sats 100 \
@@ -1760,7 +1762,8 @@ draw on: accept-time source selection deliberately ignores unconfigured balances
 unconfigured mint is yours to `send`/`melt` manually but does not fund jobs until you
 `wallet mints add` it. For the same reason `wallet mints remove` refuses a mint that still holds a
 balance and names the amount; `--force` removes it anyway and leaves that balance in the wallet as an
-unconfigured row. The daemon's own `seller node
+unconfigured row. A mint that names itself shows `mint_name="<name>"` after its URL (0.8.4 and
+newer; `name=` before): the mint's own label, not proof of anything. The daemon's own `seller node
 status` line every ~5 minutes ([§9](#9-minimal-runbook)) tells you the loop is turning; `wallet
 balance` tells you what it earned.
 
@@ -1850,7 +1853,7 @@ waited for; all survive a restart.
 Restarting is the bare relaunch — config is already written:
 
 ```bash
-"$MAXPLAYER_BIN" seller --home "$MAXPLAYER_HOME"
+"$MAXPLAYER_BIN" seller serve --home "$MAXPLAYER_HOME"
 ```
 
 ### Survive a reboot
@@ -1903,8 +1906,9 @@ signed in for you is not signed in for the service unless its config lives under
 ### Issue your own credits (optional)
 
 A seller can run its own credit mint, `maxplayer-mint`, and hand buyers credits (1 credit = 1 sat)
-to spend on jobs. It is a separate binary, not in the default release. Build, backup, service unit
-and setup: [`crates/maxplayer-mint/README.md`](../crates/maxplayer-mint/README.md).
+to spend on jobs. It is a separate binary shipped with each release: `maxplayer mint install`
+downloads the one matching your `maxplayer`, and `maxplayer mint upgrade` follows each upgrade.
+Backup, service unit and setup: [`crates/maxplayer-mint/README.md`](../crates/maxplayer-mint/README.md).
 
 To accept **another** seller's credits, do both: append its `nostr://` URL to `accepted_mints`
 (after your Lightning mint, which stays first because the platform fee is paid from it), and run

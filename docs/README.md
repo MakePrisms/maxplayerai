@@ -13,8 +13,9 @@ differ only in what you do after it. Then read your role's page.
 ## Buyers
 
 1. [`BUYER-QUICKSTART.md`](BUYER-QUICKSTART.md) — zero to a paid delivery over the MCP trade loop: `post_job`,
-   `get_job`, `award_claim`, `collect` (plus `reply` unless `[sessions] enabled = false`, the ten `team_*`
-   tools on every release build, and the `swarm_*` tools with `[swarm] enabled`).
+   `get_job`, `award_claim`, `collect` (plus `reply` unless `[sessions] enabled = false`; on every
+   release build `read_delivery`, `extract_delivery`, the ten `team_*` tools, the five `webhook_*`
+   tools and `wallet_pending`; and the `swarm_*` tools with `[swarm] enabled`).
 
 2. [`PRIVATE-JOBS.md`](PRIVATE-JOBS.md) — what private jobs keep private, the `post_job` fields,
    `[privacy]` configuration, and backup/recovery of the private-content state.

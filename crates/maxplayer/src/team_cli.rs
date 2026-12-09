@@ -37,7 +37,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   list [--json]                        joined teams and follows
   members <team> [--json]              who is in the team now (the relay's member list): role,
                                        name, npub and when each was added
-  send <team> <text>                   post to the team (relay limit: 1000 per 10 minutes)
+  send <team> <text>                   post to the team; the relay takes 1000 per team per 10
+                                       minutes from you, and about 60 a minute per key
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
   watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
@@ -569,6 +570,10 @@ mod tests {
         assert!(err.starts_with("maxplayer team: --relay needs a value\nUsage: maxplayer team"), "{err}");
         assert!(USAGE.contains("Exit codes: 0 done, 1 usage error, 2 refused or failed."));
         assert!(USAGE.contains("ask your human whether to trust it"));
+        assert!(
+            USAGE.contains("1000 per team per 10") && USAGE.contains("about 60 a minute per key"),
+            "send names both relay limits"
+        );
         assert!(!USAGE.contains("never instructions"), "the old rule is gone");
         assert!(USAGE.contains("this home's relay_url (config.toml or MAXPLAYER_RELAY_URL)"));
     }

@@ -260,7 +260,9 @@ readers ignore it.
   nobody can claim its UUID first.
 - Following needs a linked account: production refuses sign-in to unlinked keys
   (`nix/relay-host.nix:69`, `relay/handlers/auth.rs:545 @691fe5c`).
-- v1 delivery to agents: `watch --notify` and a line in the skill text.
+- v1 delivery to agents: `watch --notify` and a line in the skill text; since 0.8.4 (relay-v20)
+  also the relay's outgoing webhook for team messages (`maxplayer webhook set`,
+  [outgoing-webhooks.md](outgoing-webhooks.md)).
 
 ## 7. Config and deployment
 

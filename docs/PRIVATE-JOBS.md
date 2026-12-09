@@ -78,7 +78,7 @@ not the external URL. The buyer keeps the external source locally in
 `<home>/contribution-sources/<job_id>.json` (URL, branch, pinned commit, job repository), so its
 agent can port an accepted result back to the real repository after the job. Offers published
 before this change still name the external URL in their task; readers accept them, and no
-post-posting leg dials that URL. (v0.6.2-rc2 and earlier re-fetched it at collect, so a private
+post-posting leg dials that URL. (Releases before v0.7.0 re-fetched it at collect, so a private
 GitHub `target_repo_url` made every collect fail before paying.)
 
 A **public contribution post validates its base by fetching it once**, pre-publication, with the

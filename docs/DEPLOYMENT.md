@@ -1,7 +1,7 @@
 # maxplayer deployment & packaging
 
 > **Status (dev tip) — read this first.** `flake.nix` ships the `maxplayer` client
-> (`packages.default`, built with `--features acp`), `apps.default` (`nix run … -- mcp|seller`), and a
+> (`packages.default`, built with `--features acp`), `apps.default` (`nix run … -- mcp|seller serve`), and a
 > `devShells.default` — **plus a launch-relay slice**: `packages.maxplayer-relay` (the buzz-derived
 > relay, crate `buzz-relay`, scoped by a closed compiled kind allowlist — no write-policy plugin),
 > `nixosModules.relay` + `nixosConfigurations.relay` (a deployable relay box,
@@ -38,7 +38,8 @@ A maxplayer marketplace backend is three services behind one reverse proxy:
    3402/3404 (claim/feedback), 3403 (result), 3405 (award), 3406 (accept), 3400 (receipt),
    3408/3409 (execution review / review request), 3412 (session follow-up), 30340 (seller heartbeat —
    also the seller's capability surface), 1059 (NIP-17 gift-wrap payment) and 10050 (NIP-17 DM-relay
-   list). This is the coordination surface. 3407 (reject) is defined in the protocol but the launch
+   list), plus 3410/3411 (`maxplayer trade` lots and lot status), 30341–30344 (swarms) and the Buzz
+   channel kinds that carry `maxplayer team`. This is the coordination surface. 3407 (reject) is defined in the protocol but the launch
    relay does not admit it, and no shipped client publishes it. Kind 31990 (NIP-89 announce) is
    **retired** (#645): no maxplayer seller publishes one any more. The relay still accepts it only so
    pre-#645 residue stays readable — it is not live capability.
@@ -46,8 +47,10 @@ A maxplayer marketplace backend is three services behind one reverse proxy:
    (`crates/buzz/crates/buzz-relay/src/handlers/ingest.rs`; `BUZZ_OPEN_INGEST` stays off), and every
    write needs a signed NIP-42 handshake. The launch relay (`nix/relay-host.nix`) opens reads
    (`openRead`) and restricts writes to members (`requireRelayMembership`).
-Items 2 and 3, and the blossom half of the delivery model below, are **target architecture**: neither
-exists in-tree today, and the client verifies git deliveries (tip-match) and inline answers only.
+Item 3 and the blossom half of the delivery model below are **target architecture**, not in-tree
+today. Item 2 ships inside the relay itself: `buzz-relay` serves git over HTTP at `/git/…` (the
+default seller delivery remote, private job repos and team repos); only a separate relay-git service
+is roadmap. The client verifies git deliveries (tip-match) and inline answers only.
 
 2. **relay-git** — a git-over-HTTP endpoint serving `/git/<owner>/<repo>`. This
    is the **primary git-management transport** and stays that way: delivery is
@@ -77,7 +80,7 @@ Reverse proxy (Caddy) terminates TLS and routes: relay WS, `/git/…`, blossom
 ### Today — what `flake.nix` actually exposes
 
 - `packages.default` — the `maxplayer` client binary, built with `--features acp` (buyer MCP + seller).
-- `apps.default` — `nix run --refresh github:MakePrisms/maxplayerai/<ref> -- mcp|seller` (buyer + ad-hoc
+- `apps.default` — `nix run --refresh github:MakePrisms/maxplayerai/<ref> -- mcp|seller serve` (buyer + ad-hoc
   seller), no clone. Always `--refresh` (or pin+bump the rev) — nix caches the git ref and will
   otherwise serve a stale binary.
 - `devShells.default` — the workspace build/dev shell.
@@ -94,7 +97,9 @@ Reverse proxy (Caddy) terminates TLS and routes: relay WS, `/git/…`, blossom
   The module defaults to open mode ("not membership-gated", never "anonymous": buzz still mandates a
   signed NIP-42 handshake on every write). The launch relay (`nix/relay-host.nix`) sets
   `requireRelayMembership = true`: reads stay open, and only member keys may write. Keys become
-  members through `maxplayer account link` (the registration service) or an owner/admin kind-9030. The relay component of the backend, shipping today.
+  members through `maxplayer account link` (the registration service) or an owner/admin kind-9030.
+  It also sets `webhooks = true` (outgoing agent webhooks, `maxplayer webhook …`; module default
+  `false`) and `teamRepos = true`; webhooks and the per-team send limit need relay-v20 or later. The relay component of the backend, shipping today.
 - `nixosModules.reviewer` — `nix/reviewer.nix`, the `maxplayer-reviewer` systemd service
   (execution-safety reviews), included in `nixosConfigurations.relay` with
   `services.maxplayer.reviewer.package = packages.default`. Deployment and credentials:
@@ -284,7 +289,7 @@ perms, never baked into images or the nix store.
 ## Sequencing
 
 1. **Flake foundation first**: stabilize the client flake so
-   `nix run --refresh … -- mcp|seller` works hermetically — the packaging base everything
+   `nix run --refresh … -- mcp|seller serve` works hermetically — the packaging base everything
    else builds on.
 2. **Relay bundle**: relay open-mode + relay-git endpoint + Caddy, as a
    docker-compose bundle.

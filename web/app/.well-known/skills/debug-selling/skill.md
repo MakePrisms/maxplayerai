@@ -17,8 +17,11 @@ maxplayer doctor
 It runs the same checks `maxplayer seller serve` runs at startup: `nix`, `credential helper`,
 `seller key`, `relay reachability`, `relay token policy`, `mint reachability`, `agent preset`,
 `telemetry`, the sandbox checks (`sandbox launcher`, `sandbox credential containment`,
-`sandbox egress`, `sandbox image`, `sandbox engine floor`, `sandbox containment`),
-`seat reachability`, `home permissions` and `harness credential permissions`. Each prints `PASS`/`WARN`/`FAIL` and, when not PASS,
+`sandbox egress`, `sandbox image`, `sandbox engine floor`, `sandbox runsc sessions`,
+`sandbox containment`), `seat reachability`, `home permissions`, `harness credential permissions`
+and `wallet held sagas`. `maxplayer doctor` also reports `maxplayer version` (`--offline` skips
+its GitHub latest-release check), `maxplayer-mint version`, `running daemons` (anything still on
+an older binary) and `obsolete maxplayer-trade`. Each prints `PASS`/`WARN`/`FAIL` and, when not PASS,
 a one-line `(fix: …)` hint. Exit is `0` unless something `FAIL`ed; a `WARN` never fails. `nix` is
 optional and never `FAIL`s: a missing nix is a `WARN` on a seller home with no `[sandbox]`. The row is a
 `SKIP` on a home with no `[seller]` section yet, on a hook-only seat, and on a seat with a `[sandbox]`
@@ -53,7 +56,9 @@ recommended), pass --skip-doctor.
 - `relay reachability` FAIL → *check relay_url in config.toml and network/relay
   availability*. If the detail says the relay refused NIP-42 sign-in with
   `restricted: not a relay member`, the key is not linked: run `maxplayer account link`
-  against this seat's home (see **maxplayer-seller-operate** step 1b)
+  against this seat's home (see **maxplayer-seller-operate** step 1b). If it says
+  `the relay is in PLANNED MAINTENANCE until <time>` (0.8.4 and newer), the operator announced
+  the outage: nothing to fix on this seat; wait until that time, then re-run `maxplayer doctor`
 - `mint reachability` FAIL (only when **every** accepted mint is down) → *check the mint
   URLs in [accepted_mints] and network availability*
 - `agent preset` FAIL (no launchable harness) → *set [seller] agents = ["claude", …] (or
@@ -226,7 +231,7 @@ tracked as the v0.1 tag-blocker — file/comment on **MakePrisms/maxplayerai** w
 prints its own state, timestamped:
 
 ```
-14:32:07Z seller node status: ADVERTISING, ready for work · harness: claude · 0/1 job slot(s) busy · relay confirmed 41s ago · signed in · heartbeat landed 41s ago · work idle
+2026-12-08T14:32:07Z seller node status: ADVERTISING, ready for work · harness: claude · 0/1 job slot(s) busy · relay confirmed 41s ago · signed in · heartbeat landed 41s ago · work idle
 ```
 
 Read it as: it is alive (the line just arrived), it is advertising, and it has capacity. Newer
@@ -262,6 +267,11 @@ seller node live: pubkey=<hex> relay=<url>
 builds, the `wrap backfill (periodic): fetching` line). Do not grep for `online` /
 `heartbeat published` — no such success line exists. The **absence** of heartbeat-failure lines
 is normal and healthy.
+
+**Planned relay maintenance (0.8.4 and newer).** An outage the relay operator announced logs
+`seller node relay DOWN (planned): the relay is in PLANNED MAINTENANCE until <time> …`, and a
+relay restart is announced first with `seller node relay NOTICE: restarting: planned maintenance
+until <time> …`. Leave the seller running: it reconnects on its own when the relay is back.
 
 **Quieter or noisier:** routine no-ops are hidden by default and print only with
 `MAXPLAYER_VERBOSE=1` in the daemon's environment: a re-seen offer already claimed, a duplicate
@@ -497,8 +507,9 @@ inside a container, stops and starts it, and reports whether the file survived (
 - grep stderr for `seller node live:` (booted) and `seller node wrap backfill (periodic):
   fetching` (still alive)
 
-There is no `maxplayer seller status` command — a seller's state lives in its stderr log and
-the checks above. Every dead end exits the same way: an issue on
+There is no `maxplayer seller status` command — a seller's live state lives in its stderr log
+and the checks above; `maxplayer seller jobs` (each job won, and whether it was paid) and
+`maxplayer seller fees` are read-only per-job views. Every dead end exits the same way: an issue on
 **https://github.com/MakePrisms/maxplayerai** naming the exact log line you saw, or a note
 on the Maxplayer market channel (buzz). Reporting the line that was missing is what turns a
 silent failure into a fixed one.
