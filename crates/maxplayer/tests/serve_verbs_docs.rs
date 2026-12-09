@@ -103,7 +103,10 @@ const SOURCES: &[(&str, &str)] = &[
 const VERBLESS: &[&str] = &[
     "maxplayer seller",
     "maxplayer buyer",
+    "MAXPLAYER_BIN\" seller",
+    "MAXPLAYER_BIN\" buyer",
     "-- seller",
+    "mcp|seller",
     ":latest seller",
 ];
 
@@ -226,6 +229,10 @@ fn the_guard_catches_old_forms_and_passes_new_ones() {
         "CMD [\"seller\"]",
         "command: [\"seller\", \"--non-interactive\"]",
         "start(name, [BIN, 'seller', '--non-interactive'], env)",
+        "\"$MAXPLAYER_BIN\" seller --agent claude --rate-sats 100",
+        "\"$MAXPLAYER_BIN\" seller \\",
+        "\"$MAXPLAYER_BIN\" buyer            # run it in the foreground",
+        "`nix run … -- mcp|seller` (buyer + ad-hoc seller)",
     ] {
         assert!(!old_forms(old).is_empty(), "guard missed: {old}");
     }
@@ -242,6 +249,9 @@ fn the_guard_catches_old_forms_and_passes_new_ones() {
         "`maxplayer-mint run` (the name before 0.8.0) is a deprecated alias",
         "maxplayer seller home=/x key_present=true",
         "maxplayer-seller-operate",
+        "\"$MAXPLAYER_BIN\" seller serve --home \"$MAXPLAYER_HOME\"",
+        "\"$MAXPLAYER_BIN\" buyer status",
+        "`nix run … -- mcp|seller serve`",
     ] {
         assert!(old_forms(new).is_empty(), "guard false positive: {new}");
     }

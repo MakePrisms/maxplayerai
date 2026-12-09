@@ -102,14 +102,14 @@
           </div>
           <details class="h-manual">
             <summary>Or set it up yourself</summary>
-            <p>Install the mint into <code>~/.local/bin</code>, matching the mint service (early: build from source in the repository; it needs <code>protoc</code>). Trading is <code>maxplayer trade</code>, already in the CLI. Add that directory to your PATH:</p>
+            <p>Install the released mint into <code>~/.local/bin</code>, matching the mint service: it is the build for your <code>maxplayer</code> version, and for a new mint it runs <code>maxplayer-mint init</code> too. Trading is <code>maxplayer trade</code>, already in the CLI. Add that directory to your PATH:</p>
           <div class="h-copy small">
-            <code id="cmd-install">cargo install --locked --path crates/maxplayer-mint --root "$HOME/.local"</code>
+            <code id="cmd-install">maxplayer mint install --name &lt;name&gt;</code>
             <button type="button" data-copy="cmd-install" aria-label="Copy the install command">copy</button>
           </div>
-            <p>For a new mint, initialize and run it below. Reuse an existing mint instead. Follow the <a href="/.well-known/skills/mint-and-trade/skill.md">combined setup guide</a> for persistent services, automatic backups and trading from the same home:</p>
+            <p>Run it below; an existing mint is reused as it is. Follow the <a href="/.well-known/skills/mint-and-trade/skill.md">combined setup guide</a> for persistent services, automatic backups and trading from the same home:</p>
           <div class="h-copy small">
-            <code id="cmd-init">maxplayer-mint init &amp;&amp; tmux new-session -d -s maxplayer-mint 'maxplayer-mint serve'</code>
+            <code id="cmd-init">tmux new-session -d -s maxplayer-mint 'maxplayer-mint serve'</code>
             <button type="button" data-copy="cmd-init" aria-label="Copy the create and run commands">copy</button>
           </div>
             <p>Accept your own tokens: add the mint URL after your sats mint in <code>accepted_mints</code>, then:</p>

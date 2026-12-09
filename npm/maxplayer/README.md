@@ -32,7 +32,7 @@ before pointing this at anything you care about.
 ## What is actually installed
 
 Node is a launcher and nothing else — no bindings, no wasm, no FFI. `maxplayer` is a small JS shim
-that locates a statically linked native binary and `exec`s it, passing argv through and inheriting
+that locates the native binary and runs it (`spawnSync`), passing argv through and inheriting
 stdio (the MCP transport is stdin/stdout).
 
 The binary ships in a per-platform package listed under `optionalDependencies`, so an install
@@ -63,5 +63,6 @@ That floor is deliberate and is the real one. The launcher is the only JavaScrip
 ships, and the newest features it uses are the `node:` prefix in `require()` (Node 14.18) and `??`
 (Node 14.0); `spawnSync`, `require.resolve`, `os.constants.signals` and optional catch binding are
 older still. There is no ESM, no top-level await, and no use of any API added after 14 — so nothing
-in it requires Node 22, and `>=18` is already conservative. The binary it launches is a statically
-linked ELF/Mach-O with no Node dependency at all.
+in it requires Node 22, and `>=18` is already conservative. The binary it launches has no Node
+dependency at all: a statically linked (musl) ELF on Linux, a Mach-O linked only against the base
+macOS system libraries on macOS.

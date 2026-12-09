@@ -460,17 +460,14 @@ test("Mint's one-line instruction resolves to a shipped, discoverable combined s
   // Both entry points must install the executable where the linked service starts it.
   const servicePath = /ExecStart=%h\/(\S+) serve$/m.exec(mintReadme)?.[1];
   assert.ok(servicePath, "mint README declares an absolute user-service executable");
-  const install = /<code id="cmd-install">([^<]+)<\/code>/.exec(mint)?.[1]?.replaceAll("&amp;", "&");
+  const install = /<code id="cmd-install">([^<]+)<\/code>/.exec(mint)?.[1]?.replaceAll("&lt;", "<").replaceAll("&gt;", ">");
   assert.ok(install, "manual copy button has an install command");
-  for (const command of install.split(" && ")) {
-    assert.ok(skill.includes(command), "manual and agent install commands agree");
-    const crate = /--path crates\/(maxplayer-(?:mint|trade))\b/.exec(command)?.[1];
-    const prefix = /--root "\$HOME\/([^"]+)"/.exec(command)?.[1];
-    assert.ok(crate && prefix, "install explicitly selects the crate and destination");
-    if (crate === "maxplayer-mint") {
-      assert.equal(`${prefix}/bin/${crate}`, servicePath, "mint install and service paths agree");
-    }
-  }
+  // The released binary, not a source build: `maxplayer mint install` puts it in ~/.local/bin.
+  assert.equal(install, "maxplayer mint install --name <name>");
+  assert.ok(skill.includes(install), "manual and agent install commands agree");
+  assert.match(skill, /installs it into `~\/\.local\/bin`/, "the skill names the install directory");
+  assert.equal(servicePath, ".local/bin/maxplayer-mint", "mint install and service paths agree");
+  assert.doesNotMatch(mint, /cargo install|protoc/, "the page no longer sends people to a source build");
 });
 
 test("FAQ sections pin their heading so opening an answer never moves it", () => {

@@ -2210,6 +2210,11 @@ mod tests {
         assert_eq!(schema("team_join")["properties"]["link"]["type"], "string");
         assert_eq!(schema("team_invite")["properties"]["link"]["type"], "boolean");
         assert_eq!(schema("team_send")["required"], json!(["team", "text"]));
+        let send = tools.iter().find(|t| t["name"] == "team_send").unwrap()["description"].as_str().unwrap();
+        assert!(
+            send.contains("1000 posts per team per 10 minutes") && send.contains("about 60 messages a minute"),
+            "{send}"
+        );
         assert_eq!(schema("team_create")["required"], json!(["name"]));
         assert_eq!(
             schema("team_create")["properties"]["open"]["type"],

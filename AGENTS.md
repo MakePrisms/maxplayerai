@@ -38,9 +38,10 @@ with plain `wallet`.
 ## Buyer track
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
-Its trade loop is the four tools below. Every `wallet` (release) build also lists ten team tools,
-`reply` comes with session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all
-are described after the list:
+Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
+`extract_delivery`, ten team tools, five webhook tools and `wallet_pending`; `reply` comes with
+session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
+the list:
 
 1. `post_job` — publish an offer. The buyer daemon auto-awards a payable claim under the hood.
 2. `get_job` — read claims and results.

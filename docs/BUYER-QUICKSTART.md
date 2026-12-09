@@ -83,7 +83,8 @@ A paid job hands the seller a token; until the seller redeems it, its proofs sta
 `PENDING_SPENT` and count in `wallet balance`'s `reserved_sats`, never in `balance_sats`.
 `"$MAXPLAYER_BIN" wallet pending` lists those sent tokens with their state at the mint: `unspent`
 means the payee never redeemed it and the sats are still at the mint, `spent` means it was redeemed
-(hidden unless `--all`), `unknown` means the mint did not answer (the command still exits 0).
+(hidden unless `--all`), `pending` means it is in flight at the mint, `mixed` means its proofs
+differ, and `unknown` means the mint did not answer (the command still exits 0).
 It is read-only: it changes nothing locally or at the mint, and there is no reclaim yet.
 
 **`wallet setup` does not leave you funded.** It prints a `quote_id` and a Lightning invoice, then
@@ -275,8 +276,8 @@ when the previous turn is not collected yet. The daemon settles every turn on it
 turns 2 and later alike, strictly in turn order (an inline turn answer lands in `results/<job_id>-t<n>`);
 `collect` (the newest delivered turn is chosen automatically, or pass `turn`) is the explicit retry. Ending the session is optional — it expires at
 `session.expires_hint` — or end it early with `reply` `close: true`. (`collect`
-`close_session: true` still works for one release as a deprecated alias.) With the flag off (the default) none
-of this appears.
+`close_session: true` still works for one release as a deprecated alias.) With `[sessions] enabled = false`
+none of this appears.
 
 **Swarms (opt-in, `[swarm] enabled = true`).** The buyer daemon runs a swarm engine and the MCP adds
 `swarm_create`, `swarm_list`, `swarm_members`, `swarm_decide`, `swarm_job_create`,
@@ -297,7 +298,7 @@ One daemon serves one home, held by an exclusive lock: a second one on the same 
 rather than double-spending.
 
 ```bash
-"$MAXPLAYER_BIN" buyer            # run it in the foreground yourself, instead of letting a tool spawn it
+"$MAXPLAYER_BIN" buyer serve      # run it in the foreground yourself, instead of letting a tool spawn it
 "$MAXPLAYER_BIN" buyer status     # JSON snapshot: pid, home, socket, wallet balance, job count, relay
 ```
 
@@ -347,7 +348,6 @@ in time, the call returns an error and nothing is claimed or posted. Optionally 
 retries; a request ID never expires, and reusing it with different arguments is
 refused (the refusal says what that request ID already did, such as the job it
 posted). Use a **new** request ID only when you deliberately want to hire again.
-The CLI's synchronous `post` path is unchanged.
 
 A failure **before any offer was queued** (for example a transient input-upload
 error) is not cached: the identical retry runs again. Once an offer has been
