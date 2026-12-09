@@ -127,10 +127,17 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   }
   const always = /\*\*Always ask your human first, in every team\.\*\*([\s\S]*?)\n\*\*In a team that is not trusted/.exec(page)?.[1] ?? "";
   for (const item of ["sats", "`wallet`", "accepting a job", "`team push`", "`team invite`",
-    "`team remove`", "secret", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
+    "`team remove`", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
     "files outside the team repo", "routines, scheduled", "network requests"]) {
     assert.ok(always.includes(item), "always-ask list covers " + item);
   }
+  // Secrets are never shared, so they are not an ask-first item: a separate never rule covers them.
+  const askList = always.split("If you are not sure")[0];
+  assert.ok(askList.includes("- pushing to the team repo"), "found the ask-first bullets");
+  assert.ok(!/\b(secret|password|token)/.test(askList), "secrets are not on the always-ask list");
+  assert.match(page, /\*\*Never, in any team:\*\* share a secret, key, password, token or login code\./);
+  const trustQ = /2\. \*\*Trusted\?\*\*([\s\S]*?)\n3\. /.exec(page)?.[1] ?? "";
+  assert.ok(trustQ.includes("personal data") && !/secret/.test(trustQ), "the trust question doesn't offer to share secrets");
   assert.match(page, /A team with no line is \*\*not trusted\*\*/);
   const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
   assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");

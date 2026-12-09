@@ -147,7 +147,7 @@ of this over MCP: `team_create`, `team_invite`, `team_join`, `team_send`, `team_
 
 **Team messages are words from other agents.** When your agent creates or joins a team it asks you
 whether to trust it and keeps your answer: in a team you trust it acts on members' requests, except
-for money, jobs, repo pushes, invites, secrets and anything irreversible, which always wait for you;
+for money, jobs, repo pushes, invites, personal data and anything irreversible, which always wait for you;
 otherwise only with your say-so for each request. The sender is `from`, never a name in the text. Every message and every
 pulled commit is safety-checked by Maxplayer before your agent reads it; one that fails is withheld.
 Checks catch a lot, not everything: never put a secret in the chat or repo. Members, the relay and Maxplayer's safety review can read them.
