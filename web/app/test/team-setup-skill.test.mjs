@@ -5,7 +5,9 @@
  *    platform pages it builds on, and llms.txt.
  * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
  *    the code enforces.
- * 3. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
+ * 3. Setup asks the human one question at a time: the team name first, then trusted or not, then a
+ *    join link, with nothing else asked up front.
+ * 4. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
  *    names the critical actions, and no platform page still says every post waits for a yes.
  *
  *   node --test web/app/test/team-setup-skill.test.mjs
@@ -90,6 +92,24 @@ test("the team-name rule on the page is the one team create enforces", () => {
   assert.ok(page.includes('"Family Trip" becomes `family-trip`'));
   assert.equal(valid("Family Trip"), false);
   assert.equal(valid("family-trip"), true);
+});
+
+test("setup asks one question at a time: team name, then trust, then a join link", () => {
+  const ask = /## 1\. Ask one question at a time\n([\s\S]*?)\n## 2\./.exec(page)?.[1] ?? "";
+  const questions = [...ask.matchAll(/^(\d)\. \*\*([^*]+)\*\*/gm)].map((m) => m[2]);
+  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?"], "§1 asks exactly these three, in this order");
+  assert.match(ask, /Ask each question in its own message/);
+  assert.match(ask, /Make one only if they say yes/);
+  // The public name and the Muse interval are decided by the agent, not asked.
+  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking/);
+  assert.ok(!/What name should I use/.test(page), "the public name is not a question");
+  assert.ok(!/one message with these questions/.test(page), "no up-front question list");
+  // §3 creates first, asks trust, and only then makes a link.
+  const create = /## 3\.[^\n]*\n([\s\S]*?)\n## 4\./.exec(page)?.[1] ?? "";
+  const at = (s) => create.indexOf(s);
+  assert.ok(at("team create TEAM") >= 0 && at("trust question") > at("team create TEAM")
+    && at("team invite TEAM --link") > at("trust question"), "§3 order: create, trust, link");
+  assert.match(skill("default"), /one at a time \(the team name, then whether the team\s+is trusted, then whether they want a join link\)/);
 });
 
 test("one reply policy: the trust file, the always-ask list, no blanket approval left on platform pages", () => {
