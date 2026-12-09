@@ -274,8 +274,8 @@ existing named webhook passes it and writes nothing (the relay returns no secret
 - Readable output adds a `name:` line only for named webhooks and a `teams:` line always; existing
   line shapes are kept. `show` without `--name` prints "other webhooks on this key: a, b
   (`maxplayer webhook list`)" when `other_webhooks` is present.
-- `--name`/`--team` against a relay that refuses the field, and `set` without `--url` against a
-  relay that requires it: the messages in §4.
+- `--name`/`--team`, `--events '*'`, and `set` without `--url` against a v1 relay: the messages in
+  §4.
 
 ### MCP
 
