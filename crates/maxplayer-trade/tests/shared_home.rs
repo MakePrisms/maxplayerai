@@ -60,16 +60,15 @@ fn on_own_runtime<T: Send + 'static>(
     })
 }
 
-/// Join an [`on_own_runtime`] thread without blocking a worker of the caller's runtime; a panic
-/// in it is re-raised with its own message.
-async fn join_own_runtime<T: Send + 'static>(handle: std::thread::JoinHandle<T>) -> T {
-    tokio::task::spawn_blocking(move || {
-        handle
-            .join()
-            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-    })
-    .await
-    .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()))
+/// Join an [`on_own_runtime`] thread without blocking a worker of the caller's runtime. A panic in
+/// it is returned, not raised, so the caller can join every thread before re-raising one with
+/// [`std::panic::resume_unwind`] (no thread outlives the fixtures it uses).
+async fn join_own_runtime<T: Send + 'static>(
+    handle: std::thread::JoinHandle<T>,
+) -> std::thread::Result<T> {
+    tokio::task::spawn_blocking(move || handle.join())
+        .await
+        .unwrap_or_else(|e| Err(e.into_panic()))
 }
 
 async fn core_wallet(home: &Path, mint: &str) -> cdk::wallet::Wallet {
@@ -787,7 +786,10 @@ async fn two_processes_write_the_shared_wallet_database_concurrently() {
             sent
         }
     });
-    let (outs, core_sent) = (join_own_runtime(cli).await, join_own_runtime(core).await);
+    // Both threads end before either panic is re-raised: neither may outlive the mint or the home.
+    let (cli, core) = tokio::join!(join_own_runtime(cli), join_own_runtime(core));
+    let outs = cli.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    let core_sent = core.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
     let mut cli_sent = 0u64;
     let mut seen = vec![];
     for (o, refusals) in outs {

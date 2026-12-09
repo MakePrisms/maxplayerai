@@ -1189,8 +1189,9 @@ async fn nostr_mint_persistent_connection_survives_its_mint_relay_reconnecting()
 
     // The mint restarts: the old one is stopped, not left to reconnect (~10 s) beside the new one.
     // Left running, its fresh subscription is pre-sign-in for a moment, and a request fanned out
-    // to it then counts in `dropped_live` below (CI: `dropped_live: 1` on a request event) though
-    // the client under test lost nothing.
+    // to it then counts in `dropped_live` below though the client under test lost nothing (CI showed
+    // `dropped_live: 1`; an instrumented local run traced it to a request event, which only mints
+    // subscribe to).
     mint.client.shutdown().await;
     gated.drop_connections();
     tokio::time::sleep(Duration::from_millis(300)).await;
