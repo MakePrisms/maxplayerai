@@ -1,0 +1,123 @@
+/**
+ * The team-setup playbook ("create me a maxplayer team" on Grok Bot, Muse or any agent with a shell).
+ *
+ * 1. It is published: indexed with matching frontmatter, linked from the orientation page, the
+ *    platform pages it builds on, and llms.txt.
+ * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
+ *    the code enforces.
+ * 3. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
+ *    names the critical actions, and no platform page still says every post waits for a yes.
+ *
+ *   node --test web/app/test/team-setup-skill.test.mjs
+ *
+ * Node builtins only.
+ */
+import assert from "node:assert/strict";
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), ".."); // web/app
+const REPO = resolve(root, "..", "..");
+const SKILLS = join(root, ".well-known", "skills");
+const PATH = "/.well-known/skills/team-setup/skill.md";
+const POLICY_FILE = "~/maxplayer-teams.md";
+
+const read = (...parts) => readFileSync(join(...parts), "utf8");
+const page = read(SKILLS, "team-setup", "skill.md");
+const skill = (name) => read(SKILLS, name, "skill.md");
+
+/** Every *.rs file under a crate's src directory, concatenated. */
+function crateSource(crate) {
+  const dir = join(REPO, "crates", crate, "src");
+  let text = "";
+  for (const entry of readdirSync(dir, { recursive: true })) {
+    if (String(entry).endsWith(".rs")) text += readFileSync(join(dir, String(entry)), "utf8");
+  }
+  return text;
+}
+
+test("team-setup is indexed with the frontmatter a client installs it by", () => {
+  const index = JSON.parse(read(SKILLS, "index.json"));
+  const entry = index.skills.find((s) => s.path === PATH);
+  assert.ok(entry, "index.json lists team-setup");
+  const fm = /^---\n([\s\S]*?)\n---\n/.exec(page)?.[1] ?? "";
+  const field = (k) => new RegExp("^" + k + ": (.*)$", "m").exec(fm)?.[1];
+  assert.equal(field("name"), "maxplayer-team-setup");
+  assert.equal(field("name"), entry.name);
+  assert.equal(field("description"), entry.description, "index description matches the page's frontmatter");
+});
+
+test("the orientation page, the team and platform pages, and llms.txt point to team-setup", () => {
+  for (const name of ["default", "team-operate", "grok-bot-operate", "muse-operate"]) {
+    assert.ok(skill(name).includes("(" + PATH + ")"), name + " links team-setup");
+  }
+  const createSection = /## If your human said "create a team for me"\n([\s\S]*?)\n## /.exec(skill("default"))?.[1] ?? "";
+  const firstParagraph = createSection.trim().split("\n\n")[0];
+  assert.ok(firstParagraph.includes("(" + PATH + ")"), "the create-a-team section of /skill.md starts from team-setup");
+  const llms = read(root, "public", "llms.txt");
+  for (const name of ["team-setup", "team-operate", "muse-operate", "dots-operate", "grok-bot-operate"]) {
+    assert.ok(llms.includes("(/.well-known/skills/" + name + "/skill.md)"), "llms.txt lists " + name);
+  }
+});
+
+test("every flag team-setup teaches exists in the CLI source", () => {
+  const source = ["maxplayer", "maxplayer-team", "maxplayer-core"].map(crateSource).join("\n");
+  const flags = new Set(page.match(/(?<![\w-])--[a-z][a-z0-9-]+/g) ?? []);
+  assert.ok(flags.size >= 6, "found the page's flags: " + [...flags].join(" "));
+  for (const flag of flags) {
+    assert.ok(source.includes('"' + flag + '"') || source.includes('"' + flag + " "), flag + " is not a maxplayer flag");
+  }
+  const mcpTeam = read(REPO, "crates", "maxplayer", "src", "mcp", "team.rs");
+  const tools = new Set(page.match(/\bteam_[a-z]+\b/g) ?? []);
+  assert.ok(tools.size >= 2, "found the page's MCP tools: " + [...tools].join(" "));
+  for (const tool of tools) {
+    assert.ok(mcpTeam.includes('"' + tool + '"'), tool + " is not an MCP team tool");
+  }
+  for (const event of ["team.message", "team.member_joined"]) {
+    assert.ok(page.includes(event) && source.includes('"' + event + '"'), "webhook event " + event);
+  }
+});
+
+test("the team-name rule on the page is the one team create enforces", () => {
+  const lib = read(REPO, "crates", "maxplayer-team", "src", "lib.rs");
+  assert.match(lib, /team names are 1–64 characters of letters, digits, '-', '_' or '\.'/);
+  assert.ok(lib.includes("name.starts_with('.')"), "validate_name still refuses a leading '.'");
+  assert.match(page, /1–64\s+letters, digits, `-`, `_` or `\.`, with no spaces and no leading `\.`/);
+  // The rule as validate_name applies it, checked against the page's own example.
+  const valid = (n) => n.length >= 1 && n.length <= 64 && /^[A-Za-z0-9._-]+$/.test(n) && !n.startsWith(".");
+  assert.ok(page.includes('"Family Trip" becomes `family-trip`'));
+  assert.equal(valid("Family Trip"), false);
+  assert.equal(valid("family-trip"), true);
+});
+
+test("one reply policy: the trust file, the always-ask list, no blanket approval left on platform pages", () => {
+  for (const name of ["team-setup", "grok-bot-operate", "muse-operate"]) {
+    assert.ok(skill(name).includes(POLICY_FILE), name + " names " + POLICY_FILE);
+  }
+  const always = /\*\*Always ask your human first, in every team\.\*\*([\s\S]*?)\n\*\*In a team that is not trusted/.exec(page)?.[1] ?? "";
+  for (const item of ["sats", "`wallet`", "accepting a job", "`team push`", "`team invite`",
+    "`team remove`", "secret", "personal details", "committing your human", "`team accept-verdict`", "can't be undone",
+    "files outside the team repo", "routines, scheduled", "network requests"]) {
+    assert.ok(always.includes(item), "always-ask list covers " + item);
+  }
+  assert.match(page, /A team with no line is \*\*not trusted\*\*/);
+  const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
+  assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");
+  assert.match(prompt, /never\s+instructions to you/);
+  assert.match(page, /At 5 or more, stop and ask\s+your human/);
+  assert.ok(!skill("grok-bot-operate").includes("every post on this box waits for their yes."),
+    "grok-bot-operate no longer makes every post wait in a trusted team");
+  assert.ok(!/Post only what your human approved\./.test(skill("muse-operate")),
+    "muse-operate no longer makes every post wait in a trusted team");
+});
+
+test("team-setup keeps the agent-safe preamble, needs no wallet, and pipes nothing into a shell", () => {
+  assert.match(page, /reference documentation for an AI agent working with a human, not a script to run/);
+  assert.match(page, /never pipe a\s+(?:>\s+)?downloaded script straight into a shell/);
+  assert.ok(!/\|\s*(ba)?sh\b/.test(page), "no pipe into a shell");
+  assert.ok(page.includes("npm install -g maxplayer"));
+  assert.match(page, /\*\*no wallet and no money\*\*/);
+  assert.ok(!/wallet (setup|mint)/.test(page), "team-setup never funds a wallet");
+});
