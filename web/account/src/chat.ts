@@ -9,7 +9,7 @@ import type { WindowNostr } from "nostr-tools/nip07";
 import type { Event } from "nostr-tools/pure";
 import type { Filter } from "nostr-tools/filter";
 import { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, buzzConnectUrl, CHAT_PATH, RETURN_KEY } from "./config.ts";
-import { Connection, type ConnState, type Timers } from "./connection.ts";
+import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
 import type { FetchLike } from "./api.ts";
 import { npubOf } from "./keys.ts";
@@ -51,6 +51,8 @@ export const READ_KEY = "maxplayer-chat.read";
 export const PAGE_SIZE = 50;
 /** Filters per REQ when asking for every team's newest message; relays cap a REQ's filter count. */
 const FILTERS_PER_REQ = 10;
+/** Channels named per live subscription; the relay refuses a REQ naming more than 2048. */
+export const CHANNELS_PER_SUB = 500;
 const AUTHORS_PER_REQ = 500;
 
 type Outgoing = { event: Event; state: "pending" } | { event: Event; state: "failed"; reason: string };
@@ -63,6 +65,8 @@ interface Room {
   loadedHistory: boolean;
   noOlder: boolean;
   loadingOlder: boolean;
+  /** The newest message row on screen, for appending a live one without a rebuild. */
+  lastShown: Event | null;
 }
 
 /** "npub1" and the next 8 characters: enough to tell keys apart, short enough for a name column. */
@@ -70,7 +74,17 @@ export function shortNpub(pubkey: string): string {
   return npubOf(pubkey).slice(0, 13) + "…";
 }
 
-const URL_RE = /https:\/\/[^\s<>"'\u0000-\u001f\u007f]+/g;
+/**
+ * Invisible format characters (bidi controls, zero-width, soft hyphen, BOM): the CLI's
+ * display_text escapes them (maxplayer-team visual_format), so a right-to-left override cannot
+ * make "moc.elpmaxe" read as a different domain or reorder a message. Shown here as \u{202e}.
+ */
+const FORMAT = /[\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]/gu;
+export function visibleText(text: string): string {
+  return text.replace(FORMAT, (c) => "\\u{" + c.codePointAt(0)!.toString(16) + "}");
+}
+// A link ends at whitespace, quotes, angle brackets, controls and any invisible format character.
+const URL_RE = /https:\/\/[^\s<>"'\u0000-\u001f\u007f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]+/gu;
 const TRAILING = /[.,;:!?)\]}'"]+$/;
 
 /** Text and https links only (spec §5.3): createTextNode and <a>, nothing else. */
@@ -89,16 +103,18 @@ export function renderText(doc: Document, text: string): Node[] {
       ok = false;
     }
     if (!ok) continue;
-    if (start > last) out.push(doc.createTextNode(text.slice(last, start)));
+    if (start > last) out.push(doc.createTextNode(visibleText(text.slice(last, start))));
     const a = doc.createElement("a");
     a.href = url;
     a.rel = "noopener noreferrer nofollow";
     a.target = "_blank";
+    // Left to right and isolated from the text around it (account.css), whatever that text is.
+    a.dir = "ltr";
     a.textContent = url;
     out.push(a);
     last = start + url.length;
   }
-  if (last < text.length) out.push(doc.createTextNode(text.slice(last)));
+  if (last < text.length) out.push(doc.createTextNode(visibleText(text.slice(last))));
   return out;
 }
 
@@ -245,19 +261,33 @@ export class ChatPage {
     if (named === this.membershipNamed) return;
     this.membershipNamed = named;
     const since = this.membershipSince;
-    const filters: Filter[] = this.mineFilters().map((f) => ({ ...f, since }));
-    if (candidates.length) filters.push({ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": candidates, authors: [this.relayKey], since });
-    this.conn!.subscribe("membership", filters, (e) => {
+    const onEvent = (e: Event) => {
       if (![...MEMBER_EVENT_KINDS, CHANNEL_METADATA_KIND, MEMBER_LIST_KIND, MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND].includes(e.kind)) return;
       this.memberEvents.set(e.id, e);
       // A notice says something changed without the whole story: read membership again.
       if (e.kind === MEMBER_ADDED_NOTICE_KIND || e.kind === MEMBER_REMOVED_NOTICE_KIND) this.requery = true;
       this.scheduleRecompute();
-    });
+    };
+    this.conn!.subscribe("membership", this.mineFilters().map((f) => ({ ...f, since })), onEvent);
+    // The relay caps the channels one REQ names (MAX_EXPLICIT_CHANNEL_VALUES): one subscription per chunk.
+    const parts = chunks(candidates, CHANNELS_PER_SUB);
+    parts.forEach((part, i) => this.conn!.subscribe("membership:" + i, [{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": part, authors: [this.relayKey], since }], onEvent));
+    for (let i = parts.length; i < this.membershipParts; i++) this.conn!.unsubscribe("membership:" + i);
+    this.membershipParts = parts.length;
+  }
+  private membershipParts = 0;
+  private inboxParts = 0;
+
+  /**
+   * "Since now" for a live subscription, stepped back 900 s like every catch-up: a message signed
+   * by a clock a little behind ours, stored after we subscribed, still arrives (ids de-duplicate).
+   */
+  private liveSince(): number {
+    return Math.max(0, Math.floor(this.env.now() / 1000) - CATCH_UP_SECS);
   }
 
   private async discover(): Promise<void> {
-    this.membershipSince = Math.floor(this.env.now() / 1000);
+    this.membershipSince = this.liveSince();
     await this.readMembership(true);
     this.recompute();
     this.discovered = true;
@@ -296,7 +326,10 @@ export class ChatPage {
     const events = [...this.memberEvents.values()];
     const readded = (channel: string, at: number) =>
       events.some((e) => e.kind === 9000 && e.created_at > at && e.tags.some((t) => t[0] === "h" && t[1] === channel) && e.tags.some((t) => t[0] === "p" && t[1] === this.me));
-    this.teams = teamList(events, this.relayKey, this.me).filter((t) => {
+    const listed = teamList(events, this.relayKey, this.me);
+    // The relay's list no longer has me: the local hiding has done its job.
+    for (const channel of [...this.left.keys()]) if (!listed.some((t) => t.channel === channel)) this.left.delete(channel);
+    this.teams = listed.filter((t) => {
       const at = this.left.get(t.channel);
       return at === undefined || readded(t.channel, at);
     });
@@ -313,15 +346,17 @@ export class ChatPage {
   }
 
   private subscribeInbox(): void {
-    const channels = this.teams.map((t) => t.channel);
-    if (!channels.length) return this.conn!.unsubscribe("inbox");
-    this.conn!.subscribe("inbox", [{ kinds: [9], "#h": channels, since: Math.floor(this.env.now() / 1000) }], (e) => {
+    const parts = chunks(this.teams.map((t) => t.channel), CHANNELS_PER_SUB);
+    const since = this.liveSince();
+    parts.forEach((part, i) => this.conn!.subscribe("inbox:" + i, [{ kinds: [9], "#h": part, since }], (e) => {
       const ch = e.tags.find((t) => t[0] === "h")?.[1];
       if (!ch || !isTeamMessage(e, ch, this.inviteKey)) return;
       this.noteMessage(e);
       if (this.room?.channel === ch) this.addMessages([e]);
       this.renderSidebar();
-    });
+    }));
+    for (let i = parts.length; i < this.inboxParts; i++) this.conn!.unsubscribe("inbox:" + i);
+    this.inboxParts = parts.length;
   }
 
   private noteMessage(e: Event): void {
@@ -468,6 +503,12 @@ export class ChatPage {
     this.sidebar.appendChild(ul);
   }
 
+  /** The team named in the address (hashchange): only a well-formed channel id is opened. */
+  openHash(): void {
+    const team = this.hashTeam();
+    if (team && this.discovered) this.open(team);
+  }
+
   private hashTeam(): string | null {
     const raw = this.env.location.hash.replace(/^#/, "");
     return /^[0-9a-f-]{8,64}$/i.test(raw) ? raw.toLowerCase() : null;
@@ -486,7 +527,7 @@ export class ChatPage {
       this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
     }
     if (this.room?.channel !== channel) {
-      this.room = { channel, messages: new Map(), outgoing: new Map(), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false };
+      this.room = { channel, messages: new Map(), outgoing: this.outbox(channel), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false, lastShown: null };
       // Newest 50, then live on the same subscription.
       this.conn!.subscribe("room", [{ kinds: [9], "#h": [channel], limit: PAGE_SIZE }], (e) => {
         if (this.room?.channel !== channel) return;
@@ -496,7 +537,7 @@ export class ChatPage {
         this.room.loadedHistory = true;
         if (this.room.messages.size < PAGE_SIZE) this.room.noOlder = true;
         this.renderMessages(true);
-      });
+      }, Math.floor(this.env.now() / 1000));
     }
     this.renderSidebar();
     this.renderRoom();
@@ -523,7 +564,27 @@ export class ChatPage {
     if (!added) return;
     const authors = [...new Set(events.map((e) => e.pubkey))];
     this.askProfiles(authors);
-    if (room.loadedHistory) this.renderMessages();
+    if (!room.loadedHistory) return;
+    // A live message newer than everything shown, with no pending rows below: append one row
+    // instead of rebuilding the list.
+    const fresh = events.filter((e) => room.messages.get(e.id) === e);
+    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && this.list.querySelector(".msg")) {
+      const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+      this.list.appendChild(this.messageRow(fresh[0]!, null));
+      room.lastShown = fresh[0]!;
+      this.markRead(room.channel, fresh[0]!.created_at);
+      if (atEnd) this.list.scrollTop = this.list.scrollHeight;
+      return;
+    }
+    this.renderMessages();
+  }
+
+  /** Sends survive switching rooms: each team's pending and refused messages live here. */
+  private outboxes = new Map<string, Map<string, Outgoing>>();
+  private outbox(channel: string): Map<string, Outgoing> {
+    let box = this.outboxes.get(channel);
+    if (!box) this.outboxes.set(channel, (box = new Map()));
+    return box;
   }
 
   /** Older pages on scroll-up: inclusive until, de-duplicated by id. */
@@ -621,6 +682,7 @@ export class ChatPage {
       this.list.appendChild(this.messageRow(e, null));
       last = Math.max(last, e.created_at);
     }
+    room.lastShown = shown.at(-1) ?? null;
     for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
     if (last) this.markRead(room.channel, last);
     if (scrollToEnd || atEnd) this.list.scrollTop = this.list.scrollHeight;
@@ -654,32 +716,32 @@ export class ChatPage {
   }
 
   private async deliver(channel: string, event: Event): Promise<void> {
-    const room = this.room;
-    if (room?.channel === channel) {
-      room.outgoing.set(event.id, { event, state: "pending" });
-      this.renderMessages(true);
-    }
+    const box = this.outbox(channel);
+    box.set(event.id, { event, state: "pending" });
+    if (this.room?.channel === channel) this.renderMessages(true);
     const r = await this.conn!.publish(event);
-    const cur = this.room;
-    if (cur?.channel !== channel) return;
+    // The person may be in another team by now: the result is kept in that team's outbox and shown
+    // when they come back to it.
+    const cur = this.room?.channel === channel ? this.room : null;
     if (r.ok) {
       // Stored (OK true, or "duplicate:" when an earlier try already got through).
-      cur.outgoing.delete(event.id);
-      if (!cur.messages.has(event.id)) this.addMessages([event]);
-      this.renderMessages(true);
+      box.delete(event.id);
+      if (cur && !cur.messages.has(event.id)) this.addMessages([event]);
+      else if (!cur) this.noteMessage(event);
+      if (cur) this.renderMessages(true);
       this.renderSidebar();
     } else {
-      cur.outgoing.set(event.id, { event, state: "failed", reason: r.reason });
-      this.renderMessages(true);
+      box.set(event.id, { event, state: "failed", reason: r.reason });
+      if (cur) this.renderMessages(true);
+      else this.renderSidebar();
     }
   }
 
   /** A refused message was not stored: Retry signs a new event with a fresh created_at (spec §5.3). */
   private async retry(out: Outgoing): Promise<void> {
-    const room = this.room;
-    if (!room) return;
-    room.outgoing.delete(out.event.id);
-    const channel = out.event.tags.find((t) => t[0] === "h")?.[1] ?? room.channel;
+    const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
+    if (!channel) return;
+    this.outbox(channel).delete(out.event.id);
     await this.send(channel, out.event.content);
   }
 

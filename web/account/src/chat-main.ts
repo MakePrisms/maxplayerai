@@ -27,9 +27,6 @@ if (root) {
     relayUrl: RELAY_URL,
     inviteKey: INVITE_PUBKEY_OVERRIDE ?? undefined,
   });
-  window.addEventListener("hashchange", () => {
-    const team = location.hash.replace(/^#/, "");
-    if (team) page.open(team.toLowerCase());
-  });
+  window.addEventListener("hashchange", () => page.openHash());
   void page.start();
 }

@@ -17,6 +17,7 @@ import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
 const OTHER = "bbbbbbbb-2222-4000-8000-000000000002";
+const PAGE_SIZE_TEST = 50;
 
 interface World {
   h: Harness;
@@ -410,4 +411,121 @@ test("rendering: only text nodes and https links with noopener noreferrer nofoll
     assert.equal(a.firstChild!.nodeType, 3);
   }
   assert.equal(nodes.map((n) => n.textContent).join(""), 'see https://example.com/a?b=1. and <b>bold</b> <script>x</script> javascript:alert(1) http://plain.example https://x.test/(y)');
+});
+
+test("review r1: a refusal that arrives after switching teams is kept, with Retry, when the person comes back", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, OTHER, "Other", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && teamsShown(h).length === 2, "composer");
+  h.relay.silent = true;
+  (h.q("#compose") as HTMLTextAreaElement).value = "sent then switched";
+  submit(h.q("form.send"));
+  await h.until(() => h.relay.received.length === 1, "sent");
+  w.page.open(OTHER);
+  // The answer comes after the switch: a refusal.
+  h.relay.silent = false;
+  h.relay.refuse = () => "blocked: team limit reached";
+  h.relay.events = h.relay.events.filter((e) => e.id !== h.relay.received[0]!.id);
+  h.relay.published.length = 0;
+  await h.until(() => h.relay.received.length >= 2, "re-sent after the timeout", 5000);
+  await new Promise((r) => setTimeout(r, 100));
+  w.page.open(TEAM);
+  await h.until(() => /Not sent: blocked: team limit reached/.test(h.text()), "refusal shown on return");
+  assert.ok(h.button("Retry"));
+  w.page.stop();
+});
+
+test("review r1: a CLOSED subscription is asked again on its own, without dropping the connection", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const sock = h.relay.open()[0]!;
+  const closed = sock.closeSubs((f) => f.some((x) => x["#h"]?.[0] === TEAM && x.kinds?.[0] === 9 && x.limit === PAGE_SIZE_TEST), "error: database read failed");
+  assert.equal(closed.length, 1);
+  const before = h.relay.reqs.length;
+  await h.until(() => h.relay.reqs.length > before, "the room asked again", 3000);
+  assert.equal(h.relay.sockets.length, 1, "same connection");
+  h.relay.inject(msg(w.alice, TEAM, "after the re-ask", T + 5));
+  await h.until(() => texts(h).includes("after the re-ask"), "live again");
+  w.page.stop();
+});
+
+test("review r1: a malformed EVENT from the relay is ignored, not thrown", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const sock = h.relay.open()[0]!;
+  const sub = [...sock.subs.keys()].find((id) => sock.subs.get(id)!.some((f) => f["#h"]?.[0] === TEAM && f.limit === PAGE_SIZE_TEST))!;
+  const errors: unknown[] = [];
+  const onErr = (e: unknown) => errors.push(e);
+  process.on("uncaughtException", onErr);
+  sock.raw(["EVENT", sub, { id: "x", pubkey: "zz", created_at: 1, kind: 9, tags: "not-an-array", content: "bad", sig: 5 }]);
+  h.relay.inject(msg(w.alice, TEAM, "good one", T + 6));
+  await h.until(() => texts(h).includes("good one"), "the next good event");
+  process.off("uncaughtException", onErr);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(texts(h), ["good one"]);
+  w.page.stop();
+});
+
+test("review r1: an empty room that misses a burst of more than 50 while offline gets all of it", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const atDrop = h.relay.reqs.length;
+  h.relay.dropAll();
+  for (let i = 0; i < 70; i++) h.relay.events.push(msg(w.alice, TEAM, "burst " + i, T + 10 + i));
+  await h.until(() => texts(h).length === 70, "the whole burst", 5000);
+  // The room itself catches up from when it was opened (minus 900 s), not with its first-page limit.
+  const again = h.relay.reqs.slice(atDrop).filter((r) => r.filters.some((f) => f["#h"]?.length === 1 && f["#h"][0] === TEAM && f.kinds?.[0] === 9));
+  assert.ok(again.length >= 1);
+  assert.ok(again.every((r) => r.filters.every((f) => f.limit === undefined && f.since === T - 900)), JSON.stringify(again.map((r) => r.filters)));
+  w.page.stop();
+});
+
+test("review r1: a message signed by a clock a little behind arrives live in another team", async () => {
+  const w = await world({
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 1, "team listed");
+  assert.equal(h.qa(".team .dot").length, 0);
+  h.relay.inject(msg(w.alice, TEAM, "from a slow clock", T - 120));
+  await h.until(() => h.qa(".team .dot").length === 1, "unread dot");
+  w.page.stop();
+});
+
+test("review r1: bidi and invisible characters are shown escaped, and a link stops before them", () => {
+  const h = harness();
+  const nodes = renderText(h.env.doc, "pay https://example.com/\u202Egpj.exe now \u200Bhi");
+  const links = nodes.filter((n) => n.nodeType === 1) as HTMLAnchorElement[];
+  assert.deepEqual(links.map((a) => a.getAttribute("href")), ["https://example.com/"]);
+  assert.equal(links[0]!.getAttribute("dir"), "ltr");
+  const shown = nodes.map((n) => n.textContent).join("");
+  assert.equal(shown, "pay https://example.com/\\u{202e}gpj.exe now \\u{200b}hi");
+  assert.ok(!/[\u202a-\u202e\u200b]/.test(shown));
 });

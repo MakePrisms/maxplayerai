@@ -113,7 +113,7 @@ export class RelaySession {
     } else if (type === "EVENT" && typeof msg[1] === "string") {
       const s = this.subs.get(msg[1]);
       const ev = msg[2] as Event;
-      if (s && ev && typeof ev === "object" && verifyEvent({ ...ev })) s.events.push(ev);
+      if (s && ev && typeof ev === "object" && checks(ev)) s.events.push(ev);
     } else if ((type === "EOSE" || type === "CLOSED") && typeof msg[1] === "string") {
       const s = this.subs.get(msg[1]);
       if (s) {
@@ -235,6 +235,15 @@ export async function relaySelf(relayUrl: string, fetchImpl: FetchLike): Promise
   if (!res.ok) return null;
   const doc = (await res.json()) as { self?: unknown };
   return typeof doc.self === "string" && /^[0-9a-f]{64}$/.test(doc.self) ? doc.self : null;
+}
+
+/** verifyEvent throws on a malformed object; relay input only reads false. */
+function checks(ev: Event): boolean {
+  try {
+    return verifyEvent({ ...ev });
+  } catch {
+    return false;
+  }
 }
 
 export function newest(events: Event[]): Event | null {

@@ -33,6 +33,16 @@ export interface ConnectionEvents {
   state(s: ConnState, why?: string): void;
 }
 
+/** verifyEvent throws on a malformed object (tags not an array, bad hex); untrusted input only reads false. */
+export function verifies(ev: unknown): ev is Event {
+  if (!ev || typeof ev !== "object") return false;
+  try {
+    return verifyEvent({ ...(ev as Event) });
+  } catch {
+    return false;
+  }
+}
+
 export function nextBackoff(prev: number): number {
   return prev <= 0 ? BACKOFF_MIN_MS : Math.min(prev * 2, BACKOFF_MAX_MS);
 }
@@ -56,7 +66,16 @@ interface LiveSub {
   onEvent: (e: Event) => void;
   onEose?: () => void;
   newest: number | null;
+  /**
+   * When the caller subscribed (Unix seconds): once stored history has arrived (EOSE), catch-up
+   * starts no earlier than this minus 900 s, even when nothing was seen. Without it an empty room
+   * would re-ask with its original limit and could miss part of a burst sent while offline.
+   */
+  floor: number | null;
   serial: string | null;
+  /** Backoff for re-sending this one subscription after the relay ended it (CLOSED). */
+  retryDelay: number;
+  retryTimer: unknown;
 }
 
 interface Query {
@@ -190,11 +209,8 @@ export class Connection {
     try {
       auth = await this.signer.sign(makeAuthEvent(this.url, challenge));
     } catch (e) {
-      // A locked extension: nothing to retry until the person unlocks it.
-      this.drop();
-      this.setState("offline", e instanceof Error ? e.message : String(e));
-      this.backoff = nextBackoff(this.backoff);
-      this.retryTimer = this.timers.setTimeout(() => this.open(), this.backoff);
+      // A locked extension: retried with backoff (lost() also does nothing once stopped).
+      if (this.ws === ws) this.lost(e instanceof Error ? e.message : String(e));
       return;
     }
     if (this.ws !== ws) return;
@@ -248,7 +264,7 @@ export class Connection {
     } else if (type === "EVENT" && typeof msg[1] === "string") {
       const target = this.bySerial.get(msg[1]);
       const ev = msg[2] as Event;
-      if (!target || !ev || typeof ev !== "object" || !verifyEvent({ ...ev })) return;
+      if (!target || !verifies(ev)) return;
       if (target.query) target.query.events.push(ev);
       if (target.live) {
         const s = this.live.get(target.live);
@@ -267,10 +283,25 @@ export class Connection {
       } else if (target.live) {
         const s = this.live.get(target.live);
         if (type === "CLOSED") {
-          // auth-required after a relay restart, or a limit: start over on a fresh connection.
           this.bySerial.delete(msg[1]);
-          if (s) s.serial = null;
-          return this.lost("The relay ended a subscription (" + String(msg[2] ?? "") + ").");
+          if (!s) return;
+          s.serial = null;
+          const reason = typeof msg[2] === "string" ? msg[2] : "";
+          // Not signed in any more (a relay restart): start over on a fresh connection.
+          if (reason.startsWith("auth-required")) return this.lost("The relay asked this page to sign in again.");
+          // Anything else (a read error, a limit) ends only this subscription: ask again on its own
+          // backoff, without dropping the others or looping the connection.
+          const id = target.live;
+          s.retryDelay = nextBackoff(s.retryDelay);
+          this.timers.clearTimeout(s.retryTimer);
+          s.retryTimer = this.timers.setTimeout(() => {
+            if (this.live.get(id) === s && s.serial === null) this.sendLive(id, s, true);
+          }, s.retryDelay);
+          return;
+        }
+        if (s) {
+          s.retryDelay = 0;
+          if (s.floor !== null && (s.newest === null || s.newest < s.floor)) s.newest = s.floor;
         }
         s?.onEose?.();
       }
@@ -289,6 +320,8 @@ export class Connection {
   }
 
   private sendQuery(q: Query): void {
+    // Asked again after a reconnect: start from nothing, not on top of a half-read answer.
+    q.events = [];
     q.serial = "q" + ++this.serial;
     this.bySerial.set(q.serial, { query: q });
     this.raw(["REQ", q.serial, ...q.filters]);
@@ -304,9 +337,9 @@ export class Connection {
   }
 
   /** A live subscription under a name of the caller's; subscribing again under the same name replaces it. */
-  subscribe(id: string, filters: Filter[], onEvent: (e: Event) => void, onEose?: () => void): void {
+  subscribe(id: string, filters: Filter[], onEvent: (e: Event) => void, onEose?: () => void, floor: number | null = null): void {
     this.unsubscribe(id);
-    const s: LiveSub = { filters, onEvent, onEose, newest: null, serial: null };
+    const s: LiveSub = { filters, onEvent, onEose, newest: null, floor, serial: null, retryDelay: 0, retryTimer: null };
     this.live.set(id, s);
     this.sendLive(id, s, false);
   }
@@ -315,6 +348,7 @@ export class Connection {
     const s = this.live.get(id);
     if (!s) return;
     this.live.delete(id);
+    this.timers.clearTimeout(s.retryTimer);
     if (s.serial) {
       this.bySerial.delete(s.serial);
       this.raw(["CLOSE", s.serial]);

@@ -46,7 +46,12 @@ const verified = new WeakMap<Event, boolean>();
 function checks(e: Event): boolean {
   let ok = verified.get(e);
   if (ok === undefined) {
-    ok = verifyEvent({ ...e });
+    try {
+      ok = verifyEvent({ ...e });
+    } catch {
+      // A malformed event (tags not an array, bad hex) throws instead of reading false.
+      ok = false;
+    }
     verified.set(e, ok);
   }
   return ok;

@@ -208,6 +208,19 @@ export class FakeSocket implements SocketLike {
       this.subs.set(id, filters);
     }
   }
+  /** Send any raw relay message (a malformed EVENT, a CLOSED) to the page. */
+  raw(msg: unknown[]): void {
+    this.emit(msg);
+  }
+  /** End the open subscriptions matching pred with CLOSED, as the relay does on a read error. */
+  closeSubs(pred: (filters: Array<Record<string, any>>) => boolean, reason: string): string[] {
+    const ids = [...this.subs].filter(([, f]) => pred(f)).map(([id]) => id);
+    for (const id of ids) {
+      this.subs.delete(id);
+      this.emit(["CLOSED", id, reason]);
+    }
+    return ids;
+  }
   /** A new stored event, sent to this socket's open subscriptions. */
   live(ev: Event): void {
     if (this.readyState !== 1 || !this.authed) return;

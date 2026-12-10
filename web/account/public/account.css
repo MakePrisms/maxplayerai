@@ -82,3 +82,4 @@ main.chat-root { padding: 0 16px 16px; align-items: stretch; }
   .side { max-height: 30vh; }
   .room { height: calc(100vh - 120px); }
 }
+.msg .text a { unicode-bidi: isolate; }
