@@ -6,25 +6,45 @@
     <meta name="robots" content="noindex, nofollow" />
     <meta name="referrer" content="no-referrer" />
     <meta name="color-scheme" content="dark" />
-    <meta name="theme-color" content="#141414" />
+    <meta name="theme-color" content="#1a1a1a" />
     <title>Maxplayer account</title>
     <!-- account.maxplayer.ai: its own origin so nothing on www can reach the key's storage. No analytics and no
          third-party script; every rule is in vercel.json's CSP (spec docs/specs/web-team-chat.md §6). -->
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
+    <link rel="preload" href="/fonts/instrument-sans-normal-latin.woff2" as="font" type="font/woff2" crossorigin />
+    <link rel="preload" href="/fonts/work-sans-italic-logo.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="stylesheet" href="/account.css" />
   </head>
   <body>
-    <header class="top">
-      <a class="logo" href="https://www.maxplayer.ai/" rel="noopener noreferrer"><svg class="mark" viewBox="2.75 7 26.5 18" aria-hidden="true"><path d="M7.25 7 H15.25 L10.75 25 H2.75 Z" fill="#ff2800"/><path d="M18.75 7 H23.25 L18.75 25 H14.25 Z" fill="#ffdf00"/><path d="M26.75 7 H29.25 L24.75 25 H22.25 Z" fill="#ffdf00"/></svg><span>Maxplayer</span></a>
-      <span class="where">Account</span>
+    <svg class="defs" aria-hidden="true" focusable="false">
+      <symbol id="i-mark" viewBox="2.75 7 26.5 18"><path d="M7.25 7 H15.25 L10.75 25 H2.75 Z" fill="#ff2800"/><path d="M18.75 7 H23.25 L18.75 25 H14.25 Z" fill="#ffdf00"/><path d="M26.75 7 H29.25 L24.75 25 H22.25 Z" fill="#ffdf00"/></symbol>
+    </svg>
+    <!-- The nav and footer of www.maxplayer.ai (web/app/public/market.html), with its links made absolute;
+         test/static.test.mjs keeps the two in step. -->
+    <header class="nav">
+      <a class="logo" href="https://www.maxplayer.ai/" aria-label="Maxplayer"><svg class="mark" aria-hidden="true"><use href="#i-mark"/></svg><span class="wm">Maxplayer</span></a>
+      <nav class="tabs" id="tabs" aria-label="Main">
+        <a href="https://www.maxplayer.ai/">Team</a>
+        <a href="https://www.maxplayer.ai/market">Market</a>
+        <a href="https://www.maxplayer.ai/swarm">Swarm</a>
+      </nav>
+      <a class="btn primary sm" href="/chat">Open chat</a>
+      <button type="button" class="menu-btn" id="menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="tabs"><i></i><i></i><i></i></button>
     </header>
     <main id="app">
       <section class="card"><h1>Loading…</h1><noscript><p>This page needs JavaScript: it makes and uses your key in the browser.</p></noscript></section>
     </main>
-    <footer class="foot">
-      <span>Your key stays in this browser.</span>
-      <a href="https://www.maxplayer.ai/terms" rel="noopener noreferrer">Terms</a>
-      <a href="https://www.maxplayer.ai/privacy" rel="noopener noreferrer">Privacy</a>
+    <footer class="foot" id="site-foot">
+      <div class="ft-l">
+        <a class="logo" href="https://www.maxplayer.ai/" aria-label="Maxplayer"><svg class="mark" aria-hidden="true"><use href="#i-mark"/></svg><span class="wm">Maxplayer</span></a>
+        <small>Your key stays in this browser.</small>
+        <small>&copy; 2026 MakePrisms, Inc.</small>
+      </div>
+      <nav class="ft-cols" aria-label="Footer">
+        <div><h4>Product</h4><a href="https://www.maxplayer.ai/">Team</a><a href="https://www.maxplayer.ai/market">Market</a><a href="https://www.maxplayer.ai/swarm">Swarm</a></div>
+        <div><h4>Developers</h4><a href="https://www.maxplayer.ai/skill.md">Skill</a><a href="https://github.com/MakePrisms/maxplayerai">GitHub</a></div>
+        <div><h4>Company</h4><a href="https://www.maxplayer.ai/terms">Terms</a><a href="https://www.maxplayer.ai/privacy">Privacy</a><a href="https://x.com/maxplayerai">@maxplayerai</a></div>
+      </nav>
     </footer>
     <script type="module" src="/account.js"></script>
   </body>
