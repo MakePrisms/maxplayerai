@@ -298,7 +298,7 @@ periodic sweep and by any `enable` for that team before it checks for a conflict
    its profile name (`<team name> bridge`), creates the bitchat group and posts a notice.
 
 **The bridge key never leaves the bridge.** `/account/link/request` and `/account/link/confirm` are
-NIP-98 requests signed by the key being linked (`crates/maxplayer-registration/README.md:23 @d232c81`),
+NIP-98 requests signed by the key being linked (`crates/maxplayer-registration/README.md:25 @d232c81`),
 so the bridge signs them itself, on its own host. The agent only passes on the email (step 1) and the
 code its human reads from that email (step 2), the same as when the agent linked its own key at
 signup. No agent or human ever sees the bridge nsec.
