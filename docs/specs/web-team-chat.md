@@ -356,6 +356,17 @@ page shows the npub with a Copy button for that.
 
 Rough size: PR 1 half a day, PR 2 three to four days, PR 3 half a day.
 
+**Order (Petar, 10 Dec): account page first, chat second.** PR 2 is split in two:
+
+- **2a, account page** (`/` only): keys and saving (§3), signup (§4), invite links (§5.5) and the
+  Open panel with "Open in Buzz" and "Use another Nostr app"; "Open web chat" is not shown yet.
+  Deployed after PR 1 is live on the relay host. This already gives people without a shell a
+  linked key they can use in Buzz. PR 3's `/join-invite` block ships with it.
+- **2b, chat page** (`/chat`, §5.1–5.4), then "Open web chat" on the Open panel and PR 3's Teams
+  page link.
+
+2a's tests are the key, signup, invite and save-form items above; 2b's are the rest.
+
 ## 8. Failure handling
 
 - Relay down or sign-in refused: a banner with the reason, sending disabled, retries in the
