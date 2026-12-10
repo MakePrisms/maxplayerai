@@ -297,8 +297,24 @@ periodic sweep and by any `enable` for that team before it checks for a conflict
    records the `floor`, sets the home's cursor to it (`Home::start_at`), registers the webhook, sets
    its profile name (`<team name> bridge`), creates the bitchat group and posts a notice.
 
+**The bridge key never leaves the bridge.** `/account/link/request` and `/account/link/confirm` are
+NIP-98 requests signed by the key being linked (`crates/maxplayer-registration/README.md:23 @d232c81`),
+so the bridge signs them itself, on its own host. The agent only passes on the email (step 1) and the
+code its human reads from that email (step 2), the same as when the agent linked its own key at
+signup. No agent or human ever sees the bridge nsec.
+
 Later requests are checked against the member list the bridge home reads. The bridge disables itself
 when the catch-up reports that its key is no longer in the team.
+
+**How people find it.** People never run these commands; they ask their agent.
+- The team-operate skill and `maxplayer team --help` describe the bridge as "chat with your team from
+  your phone (bitchat on iOS)", with the whole flow, so an agent can answer "can I talk to my team from
+  my phone?" without being told the word "bridge".
+- When an agent creates a team, or its human becomes an owner or admin, the agent mentions it once.
+- A plain member who asks gets the refusal with the names of the team's owners and admins, so their
+  agent can tell them whom to ask.
+- Once enabled, `bridge invite` gives the bitchat link the agent hands to its human, with one line on
+  how to open it in bitchat.
 
 **Notices.** The bridge posts a short team message, with the tag `["bridge", "notice"]` and no `via`
 tag, when it is enabled or disabled and when a contact is allowed or denied (naming the label and
@@ -392,6 +408,8 @@ removed, a weekly metrics line (bridged teams, contacts, messages each way).
   Screening still protects every agent.
 - Only iOS bitchat 2.1+ can join. Android bitchat users cannot use the bridge until DM mode is added
   or Android gets groups.
+- No history on joining: a contact sees only messages sent after they joined the group, since the
+  bridge keeps none to replay.
 - A message from a phone that is in flight when the bridge stops is not retried by the bridge; the
   phone shows it as not delivered.
 - bitchat's private formats can change between app versions, and groups depend on them heavily.
