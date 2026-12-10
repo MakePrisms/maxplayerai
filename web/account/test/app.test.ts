@@ -363,3 +363,78 @@ test("Send a new code is disabled while its request is out, so one click sends o
   assert.equal(h.service.calls.filter((c) => c.path === "/account/link/request").length, 2, "the first request plus one resend");
   assert.equal(h.q("#resend").parentElement!.nextElementSibling!.textContent, "A new code is on its way.");
 });
+
+
+/** Holds KeyStore.prototype[method] until the returned function runs. */
+function holdStore(method: "save" | "clear"): { release: () => void; restore: () => void } {
+  const orig = KeyStore.prototype[method] as (...a: any[]) => Promise<void>;
+  let release!: () => void;
+  const gate = new Promise<void>((r) => (release = r));
+  (KeyStore.prototype as any)[method] = async function (this: KeyStore, ...a: any[]) {
+    await gate;
+    return orig.apply(this, a);
+  };
+  return { release, restore: () => void ((KeyStore.prototype as any)[method] = orig) };
+}
+
+test("while a chosen key is being stored, no other choice can start", async () => {
+  const held = holdStore("save");
+  try {
+    const h = harness();
+    await start(h);
+    h.button("Create a new key").click();
+    assert.equal(h.screen(), "Saving your key…");
+    assert.equal(h.qa("button").length, 0, "no way to pick another option meanwhile");
+    held.release();
+    await h.until(() => h.screen() === "Save your key", "save screen");
+  } finally {
+    held.restore();
+  }
+  const held2 = holdStore("save");
+  try {
+    const h = harness();
+    await start(h);
+    h.button("I already have a key").click();
+    type(h.q("#import-nsec"), nip19.nsecEncode(generateSecretKey()));
+    h.button("Use this key").click();
+    assert.equal(h.screen(), "Saving your key…");
+    assert.equal(h.qa("button").length, 0, "no Back meanwhile");
+    held2.release();
+    await h.until(() => h.screen() === "Link your email", "signup");
+  } finally {
+    held2.restore();
+  }
+});
+
+test("a browser that refuses to store the chosen key says so, and keeps no half-chosen key", async () => {
+  const orig = KeyStore.prototype.save;
+  KeyStore.prototype.save = async () => { throw new Error("QuotaExceededError"); };
+  try {
+    const h = harness();
+    await start(h);
+    h.button("Create a new key").click();
+    await h.until(() => h.screen() === "This browser cannot store a key", "storage error");
+    assert.ok(h.text().includes("QuotaExceededError"));
+    assert.equal(await new KeyStore(h.idb).load(), null);
+  } finally {
+    KeyStore.prototype.save = orig;
+  }
+});
+
+test("while signing out, no other screen can start", async () => {
+  const h = harness();
+  await start(h);
+  await createAndSave(h);
+  h.button("Settings").click();
+  const held = holdStore("clear");
+  try {
+    h.q<HTMLButtonElement>("#sign-out").click();
+    assert.equal(h.screen(), "Signing out…");
+    assert.equal(h.qa("button").length, 0, "no Back meanwhile");
+    held.release();
+    await h.until(() => h.screen() === "Your Maxplayer account", "welcome");
+    assert.equal(await new KeyStore(h.idb).load(), null);
+  } finally {
+    held.restore();
+  }
+});

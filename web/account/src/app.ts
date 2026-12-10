@@ -105,8 +105,7 @@ export class App {
     try {
       this.key = await this.store.load();
     } catch (e) {
-      this.show("This browser cannot store a key", this.p("This page keeps your key in the browser's site storage, and the browser refused it (" + String(e) + "). Private windows and some privacy settings do that. Try a normal window."));
-      return;
+      return this.storageRefused(e);
     }
     if (!this.key) return this.welcome();
     if (this.key.type === "local") {
@@ -115,6 +114,27 @@ export class App {
       return this.afterKey();
     }
     return this.extensionReturn(this.key.pubkey);
+  }
+
+  private storageRefused(e: unknown): void {
+    this.show("This browser cannot store a key", this.p("This page keeps your key in the browser's site storage, and the browser refused it (" + String(e) + "). Private windows and some privacy settings do that. Try a normal window."));
+  }
+
+  /**
+   * Stores the chosen key. The "Saving" screen has no buttons, so nothing else can start until the
+   * key is stored and the caller moves on.
+   */
+  private async commitKey(key: StoredKey): Promise<boolean> {
+    this.key = key;
+    this.show("Saving your key…");
+    try {
+      await this.store.save(key);
+      return true;
+    } catch (e) {
+      this.key = null;
+      this.storageRefused(e);
+      return false;
+    }
   }
 
   private useSigner(signer: Signer): void {
@@ -156,7 +176,7 @@ export class App {
       this.p("Key: " + npubOf(pubkey), "mono"),
       this.el("div", { class: "row" },
         this.button("Try again", () => void this.extensionReturn(pubkey)),
-        this.button("Sign out of this page", () => void this.signOutExtension(), "btn ghost")));
+        this.button("Sign out of this page", () => void this.forgetKey(), "btn ghost")));
   }
 
   // ---------------------------------------------------------------- key choice (§3.1)
@@ -189,8 +209,7 @@ export class App {
   private async createKey(): Promise<void> {
     if (this.key) return;
     const sk = createKey();
-    this.key = { type: "local", secretKey: sk, savedAt: null };
-    await this.store.save(this.key);
+    if (!(await this.commitKey({ type: "local", secretKey: sk, savedAt: null }))) return;
     this.useSigner(localSigner(sk));
     this.saveScreen(true);
   }
@@ -202,8 +221,7 @@ export class App {
     try {
       const pk = await extensionPubkey(nostr);
       if (!this.current(id) || this.key) return;
-      this.key = { type: "extension", pubkey: pk };
-      await this.store.save(this.key);
+      if (!(await this.commitKey({ type: "extension", pubkey: pk }))) return;
       this.useSigner(extensionSigner(nostr, pk));
       await this.afterKey();
     } catch (e) {
@@ -230,7 +248,8 @@ export class App {
     file.addEventListener("change", async () => {
       const f = file.files?.[0];
       if (!f) return;
-      check(parseKeyFile(new Uint8Array(await f.arrayBuffer())));
+      const bytes = new Uint8Array(await f.arrayBuffer());
+      if (this.current(importId)) check(parseKeyFile(bytes));
     });
     const form = this.el("form", { method: "post", class: "stack", autocomplete: "on" },
       this.el("label", { for: "import-nsec" }, "Paste your nsec"),
@@ -257,8 +276,7 @@ export class App {
       const sk = parsed;
       field.value = "";
       // An imported key is already saved somewhere: the person just pasted it from there.
-      this.key = { type: "local", secretKey: sk, savedAt: this.env.now() };
-      await this.store.save(this.key);
+      if (!(await this.commitKey({ type: "local", secretKey: sk, savedAt: this.env.now() }))) return;
       this.useSigner(localSigner(sk));
       await this.afterKey();
     };
@@ -638,12 +656,12 @@ export class App {
     if (this.key?.type === "local" && this.env.session.getItem(SAVED_THIS_SESSION) !== "1") {
       return this.setError(err, "Save your key first: Save your key or Show nsec, then sign out.");
     }
-    await this.store.clear();
-    this.reset();
-    this.welcome();
+    return this.forgetKey();
   }
 
-  private async signOutExtension(): Promise<void> {
+  /** Like commitKey: no buttons while the key is deleted, so no screen can start over a half sign-out. */
+  private async forgetKey(): Promise<void> {
+    this.show("Signing out…");
     await this.store.clear();
     this.reset();
     this.welcome();
