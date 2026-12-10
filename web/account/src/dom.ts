@@ -1,6 +1,6 @@
 /**
  * The only way this page builds DOM: createElement and textContent. No innerHTML anywhere
- * (test/no-html.test.mjs), so no text from a server or a relay can become markup.
+ * (test/static.test.mjs), so no text from a server or a relay can become markup.
  */
 export type Child = Node | string | null | undefined | false;
 export type Attrs = Record<string, string | boolean | number | null | undefined | ((ev: Event) => void)>;

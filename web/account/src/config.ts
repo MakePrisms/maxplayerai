@@ -1,7 +1,7 @@
 /**
  * Origins this page talks to. The build sets them (scripts/build.mjs, from RELAY_URL,
  * REGISTRATION_URL and LEGAL_VERSIONS_URL); tests and an unbundled import get production.
- * vercel.json's connect-src must allow exactly these (test/csp.test.mjs).
+ * vercel.json's connect-src must allow exactly these (test/static.test.mjs).
  */
 declare const CONFIG_RELAY_URL: string | undefined;
 declare const CONFIG_REGISTRATION_URL: string | undefined;

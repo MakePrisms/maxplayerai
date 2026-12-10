@@ -223,7 +223,7 @@ test("invite link: #join= is gone from the address before the first request, sig
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.events.push(finalizeEvent({ kind: 39000, created_at: 5, tags: [["d", CHANNEL], ["name", "Launch crew"], ["private"]], content: "" }, relaySk));
-  h.relay.events.push(finalizeEvent({ kind: 39000, created_at: 9, tags: [["d", CHANNEL], ["name", "Fake name"]], content: "" }, generateSecretKey()));
+  h.relay.events.push(finalizeEvent({ kind: 39000, created_at: 9, tags: [["d", CHANNEL], ["name", "Fake name"], ["private"]], content: "" }, generateSecretKey()));
   await app.start();
   await createAndSave(h);
   assert.match(h.text(), /joining a team/);
@@ -309,4 +309,57 @@ test("an imported nsec shows its npub first, and never leaves the page", async (
   await h.until(() => h.screen() === "Link your email", "signup");
   for (const c of h.service.calls) assert.ok(!JSON.stringify(c.body ?? "").includes(nsec));
   assert.deepEqual([...(await storedKey(h))], [...sk]);
+});
+
+test("an extension answer that arrives after the person chose another option replaces nothing", async () => {
+  let answer!: (pk: string) => void;
+  const extPk = getPublicKey(generateSecretKey());
+  const nostr = { getPublicKey: () => new Promise<string>((r) => (answer = r)), signEvent: async () => { throw new Error("unused"); } };
+  const h = harness({ nostr: () => nostr });
+  await start(h);
+  h.button("Use my Nostr extension").click();
+  h.button("Create a new key").click();
+  await h.until(() => h.screen() === "Save your key", "save screen");
+  const created = await storedKey(h);
+  answer(extPk);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.screen(), "Save your key");
+  assert.deepEqual([...(await storedKey(h))], [...created], "the created key is still the stored key");
+});
+
+test("leaving the signup form while the code request is out does not jump to the code screen", async () => {
+  const h = harness();
+  await start(h);
+  await createAndSave(h);
+  const release = h.service.hold("/account/link/request");
+  type(h.q("#su-name"), "Ada");
+  type(h.q("#su-email"), "ada@example.com");
+  h.q<HTMLInputElement>("#su-terms").checked = true;
+  submit(h.q("form"));
+  h.button("Settings").click();
+  assert.equal(h.screen(), "Settings");
+  release();
+  await h.until(() => h.service.calls.some((c) => c.path === "/account/link/request"), "request answered");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(h.screen(), "Settings");
+});
+
+test("Send a new code is disabled while its request is out, so one click sends one request", async () => {
+  const h = harness();
+  await start(h);
+  await createAndSave(h);
+  type(h.q("#su-name"), "Ada");
+  type(h.q("#su-email"), "ada@example.com");
+  h.q<HTMLInputElement>("#su-terms").checked = true;
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Check your email", "code screen");
+  const release = h.service.hold("/account/link/request");
+  const resend = h.q<HTMLButtonElement>("#resend");
+  resend.click();
+  assert.equal(resend.disabled, true);
+  resend.click();
+  release();
+  await h.until(() => !resend.disabled, "resend done");
+  assert.equal(h.service.calls.filter((c) => c.path === "/account/link/request").length, 2, "the first request plus one resend");
+  assert.equal(h.q("#resend").parentElement!.nextElementSibling!.textContent, "A new code is on its way.");
 });

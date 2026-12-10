@@ -140,8 +140,10 @@ export class App {
     try {
       pk = await extensionPubkey(nostr);
     } catch (e) {
+      if (!this.current(id)) return;
       return this.extensionMissing(pubkey, (e as Error).message);
     }
+    if (!this.current(id)) return;
     if (pk !== pubkey) return this.extensionMissing(pubkey, "Your Nostr extension now holds a different key (" + npubOf(pk) + ") than the one this page signed up with. Switch it back, or sign out here to use the new one.");
     this.useSigner(extensionSigner(nostr, pubkey));
     return this.afterKey();
@@ -166,7 +168,7 @@ export class App {
       this.inviteNote(),
       this.p("Get a key, link your email and join your team. Nothing to install."),
       this.button("Create a new key", () => void this.createKey(), "btn primary"),
-      ext ? this.el("button", { type: "button", class: "btn", "data-ext": true, onclick: () => void this.useExtension(err) }, "Use my Nostr extension") : null,
+      ext ? this.el("button", { type: "button", class: "btn", "data-ext": true, onclick: () => void this.useExtension(err, id) }, "Use my Nostr extension") : null,
       this.button("I already have a key", () => this.importScreen(), "btn"),
       err,
       this.p("Your key is a Nostr key: the same key works in Buzz and other Nostr apps.", "fine"));
@@ -185,6 +187,7 @@ export class App {
   }
 
   private async createKey(): Promise<void> {
+    if (this.key) return;
     const sk = createKey();
     this.key = { type: "local", secretKey: sk, savedAt: null };
     await this.store.save(this.key);
@@ -192,17 +195,19 @@ export class App {
     this.saveScreen(true);
   }
 
-  private async useExtension(err: HTMLElement): Promise<void> {
+  /** `id` is the welcome screen: if the person picked another option while the extension was asking, nothing is saved. */
+  private async useExtension(err: HTMLElement, id: number): Promise<void> {
     const nostr = this.env.nostr();
     if (!nostr) return this.setError(err, "No Nostr extension found.");
     try {
       const pk = await extensionPubkey(nostr);
+      if (!this.current(id) || this.key) return;
       this.key = { type: "extension", pubkey: pk };
       await this.store.save(this.key);
       this.useSigner(extensionSigner(nostr, pk));
       await this.afterKey();
     } catch (e) {
-      this.setError(err, e instanceof ExtensionError ? e.message : String(e));
+      if (this.current(id)) this.setError(err, e instanceof ExtensionError ? e.message : String(e));
     }
   }
 
@@ -238,7 +243,7 @@ export class App {
     field.addEventListener("input", () => {
       if (field.value.trim().length >= 63) check(parseNsec(field.value));
     });
-    this.show("I already have a key",
+    const importId = this.show("I already have a key",
       this.el("p", { id: "key-stays", class: "note" }, KEY_STAYS),
       form,
       this.el("label", { for: "import-file" }, "Or choose a key file"),
@@ -248,7 +253,7 @@ export class App {
       this.p("From Buzz: Settings → Buzz → Identity, click your private key and choose Copy.", "fine"),
       this.button("Back", () => this.welcome(), "btn ghost"));
     this.importKey = async () => {
-      if (!parsed) return;
+      if (!parsed || !this.current(importId) || this.key) return;
       const sk = parsed;
       field.value = "";
       // An imported key is already saved somewhere: the person just pasted it from there.
@@ -284,11 +289,13 @@ export class App {
     };
     confirm.addEventListener("change", refresh);
     cont.addEventListener("click", async () => {
+      cont.disabled = true;
       await this.store.markSaved(this.env.now());
+      if (!this.current(saveId)) return;
       if (this.key?.type === "local") this.key = { ...this.key, savedAt: this.env.now() };
       await this.afterKey();
     });
-    this.show(gate ? "Save your key" : "Save your key again",
+    const saveId = this.show(gate ? "Save your key" : "Save your key again",
       this.p("Your key is your account. It lives only in this browser: if this browser's data is cleared and you have no copy, the account is gone. Save it one of these ways:"),
       this.passwordManagerForm(pk, sk, onSaved),
       this.el("div", { class: "opt" },
@@ -412,12 +419,16 @@ export class App {
         await this.api!.linkRequest({ email: draft.email, label, terms_version: versions.terms, privacy_version: versions.privacy });
       } catch (e) {
         submit.disabled = false;
-        return this.setError(err, errorText(e));
+        if (this.current(formId)) this.setError(err, errorText(e));
+        return;
       }
+      // The person may have opened Settings (or signed out) while the request was out.
+      if (!this.current(formId)) return;
       this.draft = draft;
       this.codeScreen();
     });
-    this.show("Link your email",
+    // Kept in memory only, never in storage: a reload during signup asks for name and email again.
+    const formId = this.show("Link your email",
       this.inviteNote(),
       form,
       this.p("Signed in as " + npubOf(this.signer!.pubkey), "fine mono"),
@@ -436,33 +447,42 @@ export class App {
       const c = normalizeCode(code.value);
       if (!c) return this.setError(err, "The code is 6 digits.");
       submit.disabled = true;
+      let linked;
       try {
-        const linked = await this.api!.linkConfirm(c);
-        this.label = linked.label;
-        this.relayMember = linked.relay_member;
+        linked = await this.api!.linkConfirm(c);
       } catch (e) {
         submit.disabled = false;
+        if (!this.current(codeId)) return;
         if (e instanceof ApiError && (e.code === "code_expired" || e.code === "too_many_attempts" || e.code === "no_pending_code")) {
           this.setError(err, errorText(e) + " Send a new code.");
         } else this.setError(err, errorText(e));
         return;
       }
+      this.label = linked.label;
+      this.relayMember = linked.relay_member;
+      // Linked either way; if the person left this screen, their next screen picks it up from /account/status.
+      if (!this.current(codeId)) return;
       if (this.relayMember === "added") await this.finish(false);
       else await this.finishing();
     });
     const resendErr = this.errorLine();
-    this.show("Check your email",
+    const codeId = this.show("Check your email",
       this.p("We sent a 6-digit code to " + d.email + ". Enter it here."),
       form,
       this.el("div", { class: "row" },
-        this.button("Send a new code", async () => {
+        this.el("button", { type: "button", class: "btn ghost", id: "resend", onclick: async (ev: Event) => {
+          const btn = ev.currentTarget as HTMLButtonElement;
+          if (btn.disabled) return;
+          btn.disabled = true;
           try {
             await this.api!.linkRequest({ email: d.email, label: d.label, terms_version: d.versions.terms, privacy_version: d.versions.privacy });
-            this.setError(resendErr, "A new code is on its way.");
+            if (this.current(codeId)) this.setError(resendErr, "A new code is on its way.");
           } catch (e) {
-            this.setError(resendErr, errorText(e));
+            if (this.current(codeId)) this.setError(resendErr, errorText(e));
+          } finally {
+            btn.disabled = false;
           }
-        }, "btn ghost"),
+        } }, "Send a new code"),
         this.button("Change email or name", () => void this.signupScreen(), "btn ghost")),
       resendErr);
   }
@@ -520,7 +540,7 @@ export class App {
       }
     }
     const token = this.env.session.getItem(PENDING_JOIN_KEY);
-    if (token) {
+    if (token && this.current(id)) {
       try {
         const joined = await this.api!.teamJoin(token);
         this.env.session.removeItem(PENDING_JOIN_KEY);
@@ -650,7 +670,9 @@ export async function teamName(session: RelaySession, channel: string, env: Pick
   const self = await relaySelf(env.relayUrl, env.fetch);
   if (!self) return null;
   const evs = await session.query([{ kinds: [39000], "#d": [channel], authors: [self] }], 5000);
+  // A team is a private channel: `team join` refuses a 39000 without the `private` tag (spec §5.2).
   const ev = newest(evs.filter((e) => e.pubkey === self && e.tags.some((t) => t[0] === "d" && t[1] === channel)));
+  if (!ev || !ev.tags.some((t) => t[0] === "private")) return null;
   const name = ev?.tags.find((t) => t[0] === "name")?.[1];
   // The same rule `maxplayer team` applies to a team name (team_name in maxplayer-team).
   return typeof name === "string" ? normalizeLabel(name) : null;

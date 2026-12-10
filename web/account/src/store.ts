@@ -55,7 +55,8 @@ export class KeyStore {
     }
     // Some engines hand back an ArrayBuffer view of another realm; copy it.
     if (v.type === "local" && ArrayBuffer.isView(v.secretKey) && (v.secretKey as Uint8Array).byteLength === 32) {
-      return { type: "local", secretKey: new Uint8Array((v.secretKey as Uint8Array).buffer.slice(0)), savedAt: typeof v.savedAt === "number" ? v.savedAt : null };
+      const view = v.secretKey as ArrayBufferView;
+      return { type: "local", secretKey: new Uint8Array(view.buffer, view.byteOffset, view.byteLength).slice(), savedAt: typeof v.savedAt === "number" ? v.savedAt : null };
     }
     if (v.type === "extension" && typeof v.pubkey === "string" && /^[0-9a-f]{64}$/.test(v.pubkey)) {
       return { type: "extension", pubkey: v.pubkey };

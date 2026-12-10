@@ -135,6 +135,7 @@ export class RelaySession {
 
   waitChallenge(timeoutMs: number): Promise<string> {
     if (this.challenge) return Promise.resolve(this.challenge);
+    if (this.closed) return Promise.reject(new Error("The relay connection is closed."));
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("The relay did not ask this page to sign in.")), timeoutMs);
       this.challengeWaiters.push((c) => {
@@ -157,7 +158,10 @@ export class RelaySession {
         resolve([false, "The relay did not answer in time."]);
       }, timeoutMs);
       this.okWaiters.set(event.id, { resolve, timer });
-      const send = () => this.rawSend([type, event]);
+      // Not after a timeout: the caller has already been told it failed.
+      const send = () => {
+        if (this.okWaiters.has(event.id)) this.rawSend([type, event]);
+      };
       if (this.ws.readyState === OPEN) send();
       else {
         const prev = this.ws.onopen;

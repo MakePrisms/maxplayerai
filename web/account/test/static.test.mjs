@@ -77,11 +77,18 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   assert.match(html, /src="\/account\.js\?v=[0-9a-f]{12}"/);
   assert.match(html, /href="\/account\.css\?v=[0-9a-f]{12}"/);
   const js = read("dist/account.js");
-  const allowedFetch = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai/legal/versions.json"];
-  // Links the person may open (navigation, not fetch), and library doc strings.
-  const links = ["https://www.maxplayer.ai", "https://buzz.xyz/"];
-  for (const [url] of js.matchAll(/(?:https?|wss?):\/\/[A-Za-z0-9.-]+[^"'\s`)]*/g)) {
-    if (allowedFetch.some((a) => url.startsWith(a)) || links.some((a) => url.startsWith(a))) continue;
-    assert.fail("unexpected URL in the bundle: " + url);
+  // connect-src origins, plus links the person may open (navigation, not fetch). Compared by origin,
+  // so a look-alike host such as www.maxplayer.ai.example does not pass.
+  const origins = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai", "https://buzz.xyz"];
+  const found = [...js.matchAll(/(?:https?|wss?):\/\/[A-Za-z0-9.-]+[^"'\s`)]*/g)].map((m) => m[0]);
+  assert.ok(found.length > 0);
+  for (const url of found) {
+    let origin;
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      assert.fail("unparseable URL in the bundle: " + url);
+    }
+    assert.ok(origins.includes(origin), "unexpected URL in the bundle: " + url);
   }
 });

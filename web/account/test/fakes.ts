@@ -29,6 +29,16 @@ export class FakeService {
   memberAfterConfirm: RelayMember[] = ["pending", "added"];
   joinError: { status: number; error: string; message: string } | null = null;
   relaySelf = RELAY_SELF;
+  /** Requests to a held path wait until its release() is called. */
+  private holds = new Map<string, Promise<void>>();
+  hold(path: string): () => void {
+    let release!: () => void;
+    this.holds.set(path, new Promise<void>((r) => (release = r)));
+    return () => {
+      this.holds.delete(path);
+      release();
+    };
+  }
   constructor(readonly relay: FakeRelay, private readonly href: () => string) {}
 
   private verify(header: string | null, url: string, method: string, body: Uint8Array | null): string {
@@ -50,6 +60,7 @@ export class FakeService {
     if (input === "https://relay.maxplayer.ai" && (init.headers as Record<string, string>)?.accept === "application/nostr+json") return json(200, { name: "test", self: this.relaySelf });
     if (!input.startsWith(REG + "/account/")) throw new Error("unexpected fetch " + input);
     const path = input.slice(REG.length);
+    await this.holds.get(path);
     const method = init.method ?? "GET";
     const bytes = init.body ? (init.body as Uint8Array) : null;
     let pk: string;
