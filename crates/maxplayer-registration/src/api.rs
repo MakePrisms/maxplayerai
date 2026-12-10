@@ -17,10 +17,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -28,6 +29,7 @@ use chrono::TimeDelta;
 use nostr::{Keys, PublicKey, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tracing::{info, warn};
 
 use crate::AppState;
@@ -126,16 +128,49 @@ impl IntoResponse for ApiError {
 
 type ApiResult = Result<Response, ApiError>;
 
+/// The CORS layer for the browser-facing routes, or `None` when `cors_allowed_origins` is empty
+/// (no CORS headers at all, and a preflight gets the same 405 as before). Listed origins only, no
+/// credentials: the page authenticates with a NIP-98 `Authorization` header, never cookies.
+/// Error answers pass through the same layer, so the page can read their JSON
+/// (`retry_after_secs` replaces the unexposed `Retry-After`).
+fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
+    if origins.is_empty() {
+        return None;
+    }
+    let origins: Vec<HeaderValue> = origins
+        .iter()
+        .map(|o| HeaderValue::from_str(o).expect("validated in Config::validate"))
+        .collect();
+    Some(
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::list(origins))
+            .allow_methods([Method::GET, Method::POST])
+            .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+            .max_age(Duration::from_secs(CORS_MAX_AGE_SECS)),
+    )
+}
+
+/// How long a browser may cache a preflight answer.
+pub const CORS_MAX_AGE_SECS: u64 = 600;
+
 pub fn router(state: Arc<AppState>) -> Router {
-    Router::new()
+    // The four routes a browser page uses (link request, confirm, status, team join) get the CORS
+    // layer; the operator, webhook and invite-management routes never answer a cross-origin page.
+    let browser = Router::new()
         .route(PATH_LINK_REQUEST, post(link_request))
         .route(PATH_LINK_CONFIRM, post(link_confirm))
         .route(PATH_STATUS, get(status))
+        .route(PATH_TEAM_JOIN, post(team_join));
+    let browser = match cors_layer(&state.cfg.cors_allowed_origins) {
+        Some(cors) => browser.layer(cors),
+        None => browser,
+    };
+    Router::new()
+        .merge(browser)
         .route(PATH_MARKETING, post(marketing))
         .route(PATH_WEBHOOK, post(resend_webhook))
         .route(PATH_HEALTH, get(health))
         .route(PATH_TEAM_INVITE, post(team_invite))
-        .route(PATH_TEAM_JOIN, post(team_join))
         .route(PATH_TEAM_REVOKE, post(team_revoke))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)

@@ -8,6 +8,7 @@ public_base_url = "https://relay.maxplayer.ai"     # NIP-98 `u` tags must be <th
 database_url = "postgresql:///maxplayer_registration?host=/run/postgresql&user=maxplayer_registration"
 max_db_connections = 4
 trust_x_real_ip = true                             # only behind the nginx below, which sets X-Real-IP
+cors_allowed_origins = ["https://account.maxplayer.ai"] # browser pages that may call link/status/team join; [] = no CORS
 
 [relay]
 base_url = "http://127.0.0.1:3000"                 # the relay's loopback bind
