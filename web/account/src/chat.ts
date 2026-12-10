@@ -1,0 +1,702 @@
+/**
+ * The chat page, account.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
+ * team's messages live from the relay, names, send and leave. It shares the account page's key
+ * (same origin, same IndexedDB) and never calls the signup service: without a key, or with a key
+ * the relay does not know yet, it sends the person to / and comes back after signup.
+ * Everything is injected through ChatEnv so tests can run the real page against fakes.
+ */
+import type { WindowNostr } from "nostr-tools/nip07";
+import type { Event } from "nostr-tools/pure";
+import type { Filter } from "nostr-tools/filter";
+import { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, buzzConnectUrl, CHAT_PATH, RETURN_KEY } from "./config.ts";
+import { Connection, type ConnState, type Timers } from "./connection.ts";
+import { clear, h, type Child } from "./dom.ts";
+import type { FetchLike } from "./api.ts";
+import { npubOf } from "./keys.ts";
+import { relaySelf, type SocketFactory } from "./relay.ts";
+import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
+import { KeyStore } from "./store.ts";
+import {
+  CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
+  MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, validText, candidateChannels,
+  type TeamEntry,
+} from "./teams.ts";
+
+export interface ChatEnv {
+  doc: Document;
+  root: HTMLElement;
+  location: { hash: string; pathname: string; search: string };
+  history: { replaceState(data: unknown, unused: string, url?: string | null): void };
+  session: Storage;
+  local: Storage;
+  idb: IDBFactory;
+  /** Only for the relay's NIP-11 document. */
+  fetch: FetchLike;
+  socket: SocketFactory;
+  nostr(): WindowNostr | undefined;
+  timers: Timers;
+  sleep(ms: number): Promise<void>;
+  confirm(question: string): boolean;
+  navigate(path: string): void;
+  now(): number;
+  relayUrl: string;
+  /** maxplayer-team INVITE_PUBKEY, or a test deployment's own invite key. */
+  inviteKey?: string;
+}
+
+/** Teams opened in this browser; a listed team not in here is a pending invite (spec §5.2). */
+export const OPENED_KEY = "maxplayer-chat.opened";
+/** Per team, the created_at of the newest message the person has seen here. */
+export const READ_KEY = "maxplayer-chat.read";
+export const PAGE_SIZE = 50;
+/** Filters per REQ when asking for every team's newest message; relays cap a REQ's filter count. */
+const FILTERS_PER_REQ = 10;
+const AUTHORS_PER_REQ = 500;
+
+type Outgoing = { event: Event; state: "pending" } | { event: Event; state: "failed"; reason: string };
+
+interface Room {
+  channel: string;
+  messages: Map<string, Event>;
+  outgoing: Map<string, Outgoing>;
+  oldest: number | null;
+  loadedHistory: boolean;
+  noOlder: boolean;
+  loadingOlder: boolean;
+}
+
+/** "npub1" and the next 8 characters: enough to tell keys apart, short enough for a name column. */
+export function shortNpub(pubkey: string): string {
+  return npubOf(pubkey).slice(0, 13) + "…";
+}
+
+const URL_RE = /https:\/\/[^\s<>"'\u0000-\u001f\u007f]+/g;
+const TRAILING = /[.,;:!?)\]}'"]+$/;
+
+/** Text and https links only (spec §5.3): createTextNode and <a>, nothing else. */
+export function renderText(doc: Document, text: string): Node[] {
+  const out: Node[] = [];
+  let last = 0;
+  for (const m of text.matchAll(URL_RE)) {
+    let url = m[0];
+    const trail = url.match(TRAILING)?.[0] ?? "";
+    url = url.slice(0, url.length - trail.length);
+    const start = m.index!;
+    let ok = false;
+    try {
+      ok = url.length > "https://".length && new URL(url).protocol === "https:";
+    } catch {
+      ok = false;
+    }
+    if (!ok) continue;
+    if (start > last) out.push(doc.createTextNode(text.slice(last, start)));
+    const a = doc.createElement("a");
+    a.href = url;
+    a.rel = "noopener noreferrer nofollow";
+    a.target = "_blank";
+    a.textContent = url;
+    out.push(a);
+    last = start + url.length;
+  }
+  if (last < text.length) out.push(doc.createTextNode(text.slice(last)));
+  return out;
+}
+
+function byTime(a: Event, b: Event): number {
+  return a.created_at - b.created_at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+}
+
+function chunks<T>(xs: T[], n: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n));
+  return out;
+}
+
+export class ChatPage {
+  private signer: Signer | null = null;
+  private me = "";
+  private relayKey = "";
+  private conn: Connection | null = null;
+  private readonly store: KeyStore;
+  private readonly inviteKey: string;
+  /** Membership (9000/9001/9007/9022), team metadata (39000/39002) and notices, by id. */
+  private memberEvents = new Map<string, Event>();
+  private profiles = new Map<string, Event>();
+  private profileAsked = new Set<string>();
+  private names = new Map<string, string>();
+  private teams: TeamEntry[] = [];
+  private discovered = false;
+  private newestMsg = new Map<string, number>();
+  private room: Room | null = null;
+  private stateLine: HTMLElement | null = null;
+  private connState: ConnState = "connecting";
+  private connWhy = "";
+  private recomputeTimer: unknown = null;
+  private profileTimer: unknown = null;
+  private leaving = false;
+  /** Teams left here, and when: hidden until the relay's list catches up, or a later add. */
+  private left = new Map<string, number>();
+
+  constructor(private readonly env: ChatEnv) {
+    this.store = new KeyStore(env.idb);
+    this.inviteKey = env.inviteKey ?? INVITE_PUBKEY;
+  }
+
+  private el = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Parameters<typeof h>[2] = {}, ...c: Child[]) => h(this.env.doc, tag, attrs, ...c);
+
+  private card(title: string, ...body: Child[]): void {
+    clear(this.env.root);
+    this.env.root.className = "";
+    this.env.root.appendChild(this.el("section", { class: "card" }, this.el("h1", { id: "screen-title" }, title), ...body));
+    this.env.doc.title = title + " · Maxplayer chat";
+  }
+
+  // ---------------------------------------------------------------- start
+
+  async start(): Promise<void> {
+    this.card("Loading…");
+    let key;
+    try {
+      key = await this.store.load();
+    } catch (e) {
+      return this.card("This browser cannot store a key", this.el("p", {}, "The chat page uses the key kept in this browser's site storage, and the browser refused it (" + String(e) + "). Try a normal window."));
+    }
+    // No key, or a new key not saved yet: the account page does both (spec §2).
+    if (!key || (key.type === "local" && key.savedAt === null)) return this.toAccount();
+    if (key.type === "local") this.signer = localSigner(key.secretKey);
+    else {
+      const nostr = await this.waitForExtension();
+      if (!nostr) return this.toAccount();
+      this.signer = extensionSigner(nostr, key.pubkey);
+    }
+    this.me = this.signer.pubkey;
+    let self: string | null = null;
+    try {
+      self = await relaySelf(this.env.relayUrl, this.env.fetch);
+    } catch {
+      self = null;
+    }
+    if (!self) {
+      return this.card("Could not reach the relay", this.el("p", {}, "The relay's information page did not answer, so this page cannot tell which team lists to trust. Check your connection and try again."),
+        this.el("button", { type: "button", class: "btn", onclick: () => void this.start() }, "Try again"));
+    }
+    this.relayKey = self;
+    this.layout();
+    this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s, why) => this.onState(s, why) });
+    this.conn.start();
+    await this.discover();
+  }
+
+  private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
+    for (let waited = 0; ; waited += 100) {
+      const n = this.env.nostr();
+      if (n || waited >= ms) return n;
+      await this.env.sleep(100);
+    }
+  }
+
+  /** To the account page, which comes back here once the key is saved and linked (§2). */
+  private toAccount(): void {
+    this.conn?.stop();
+    this.env.session.setItem(RETURN_KEY, CHAT_PATH);
+    this.card("Opening your account…");
+    this.env.navigate("/");
+  }
+
+  private onState(s: ConnState, why?: string): void {
+    this.connState = s;
+    this.connWhy = why ?? "";
+    if (s === "not-member") return this.toAccount();
+    this.renderState();
+  }
+
+  // ---------------------------------------------------------------- teams (§5.2)
+
+  private async discover(): Promise<void> {
+    const conn = this.conn!;
+    const mine: Filter[] = [
+      { kinds: [9000, 9001], "#p": [this.me] },
+      { kinds: [9007, 9022], authors: [this.me] },
+      { kinds: [MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND], "#p": [this.me], authors: [this.relayKey] },
+    ];
+    for (const e of await conn.query(mine)) this.memberEvents.set(e.id, e);
+    const candidates = [...candidateChannels([...this.memberEvents.values()], this.me)];
+    for (const part of chunks(candidates, 100)) {
+      for (const e of await conn.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": part, authors: [this.relayKey] }])) this.memberEvents.set(e.id, e);
+    }
+    this.recompute();
+    this.discovered = true;
+    // Live from here: new adds, removals and list changes, and every team's new messages.
+    const now = Math.floor(this.env.now() / 1000);
+    conn.subscribe("membership", [
+      { kinds: [9000, 9001], "#p": [this.me], since: now },
+      { kinds: [9007, 9022], authors: [this.me], since: now },
+      { kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], authors: [this.relayKey], since: now },
+    ], (e) => {
+      if (![...MEMBER_EVENT_KINDS, CHANNEL_METADATA_KIND, MEMBER_LIST_KIND].includes(e.kind)) return;
+      this.memberEvents.set(e.id, e);
+      this.scheduleRecompute();
+    });
+    await this.loadNewest();
+    this.subscribeInbox();
+    this.renderSidebar();
+    const wanted = this.hashTeam();
+    if (wanted) this.open(wanted);
+    else this.renderRoom();
+  }
+
+  private scheduleRecompute(): void {
+    this.env.timers.clearTimeout(this.recomputeTimer);
+    this.recomputeTimer = this.env.timers.setTimeout(() => void this.afterMembershipChange(), 300);
+  }
+
+  /** A new candidate's 39000/39002 may not be here yet: ask for them, then list again. */
+  private async afterMembershipChange(): Promise<void> {
+    const have = new Set([...this.memberEvents.values()].filter((e) => e.kind === CHANNEL_METADATA_KIND || e.kind === MEMBER_LIST_KIND).map((e) => e.tags.find((t) => t[0] === "d")?.[1]));
+    const missing = [...candidateChannels([...this.memberEvents.values()], this.me)].filter((c) => !have.has(c));
+    if (missing.length) {
+      for (const e of await this.conn!.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": missing, authors: [this.relayKey] }])) this.memberEvents.set(e.id, e);
+    }
+    const before = this.teams.map((t) => t.channel).join();
+    this.recompute();
+    if (this.teams.map((t) => t.channel).join() !== before) {
+      await this.loadNewest();
+      this.subscribeInbox();
+    }
+    this.renderSidebar();
+    if (this.room && !this.teams.some((t) => t.channel === this.room!.channel)) this.closeRoom("You are no longer in this team.");
+    else this.renderRoomHeader();
+  }
+
+  private recompute(): void {
+    const events = [...this.memberEvents.values()];
+    const readded = (channel: string, at: number) =>
+      events.some((e) => e.kind === 9000 && e.created_at > at && e.tags.some((t) => t[0] === "h" && t[1] === channel) && e.tags.some((t) => t[0] === "p" && t[1] === this.me));
+    this.teams = teamList(events, this.relayKey, this.me).filter((t) => {
+      const at = this.left.get(t.channel);
+      return at === undefined || readded(t.channel, at);
+    });
+    const members = new Set(this.teams.flatMap((t) => t.members.map(([pk]) => pk)));
+    this.askProfiles([...members]);
+  }
+
+  /** Each team's newest message, for the order and the unread dot. */
+  private async loadNewest(): Promise<void> {
+    const filters = this.teams.filter((t) => !this.newestMsg.has(t.channel)).map((t): Filter => ({ kinds: [9], "#h": [t.channel], limit: 1 }));
+    for (const part of chunks(filters, FILTERS_PER_REQ)) {
+      for (const e of await this.conn!.query(part)) this.noteMessage(e);
+    }
+  }
+
+  private subscribeInbox(): void {
+    const channels = this.teams.map((t) => t.channel);
+    if (!channels.length) return this.conn!.unsubscribe("inbox");
+    this.conn!.subscribe("inbox", [{ kinds: [9], "#h": channels, since: Math.floor(this.env.now() / 1000) }], (e) => {
+      const ch = e.tags.find((t) => t[0] === "h")?.[1];
+      if (!ch || !isTeamMessage(e, ch, this.inviteKey)) return;
+      this.noteMessage(e);
+      if (this.room?.channel === ch) this.addMessages([e]);
+      this.renderSidebar();
+    });
+  }
+
+  private noteMessage(e: Event): void {
+    const ch = e.tags.find((t) => t[0] === "h")?.[1];
+    if (!ch || !isTeamMessage(e, ch, this.inviteKey)) return;
+    if ((this.newestMsg.get(ch) ?? -1) < e.created_at) this.newestMsg.set(ch, e.created_at);
+    if (e.pubkey === this.me) this.markRead(ch, e.created_at);
+  }
+
+  private opened(): Set<string> {
+    try {
+      const v = JSON.parse(this.env.local.getItem(OPENED_KEY) ?? "[]");
+      return new Set(Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+    } catch {
+      return new Set();
+    }
+  }
+
+  private reads(): Record<string, number> {
+    try {
+      const v = JSON.parse(this.env.local.getItem(READ_KEY) ?? "{}");
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch {
+      return {};
+    }
+  }
+
+  private markRead(channel: string, at: number): void {
+    const r = this.reads();
+    if ((r[channel] ?? -1) >= at) return;
+    r[channel] = at;
+    this.env.local.setItem(READ_KEY, JSON.stringify(r));
+  }
+
+  /** Pending invites first, then by newest message (spec §5.2). */
+  sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean }> {
+    const opened = this.opened();
+    const reads = this.reads();
+    const rows = this.teams.map((team) => {
+      const newest = this.newestMsg.get(team.channel) ?? -1;
+      return { team, pending: !opened.has(team.channel), unread: newest > (reads[team.channel] ?? -1) && opened.has(team.channel), newest };
+    });
+    rows.sort((a, b) => Number(b.pending) - Number(a.pending) || b.newest - a.newest || a.team.channel.localeCompare(b.team.channel));
+    return rows.map(({ team, pending, unread }) => ({ team, pending, unread }));
+  }
+
+  private teamLabel(t: TeamEntry | undefined, channel: string): string {
+    return t?.name ?? "Team " + channel.slice(0, 8);
+  }
+
+  // ---------------------------------------------------------------- names
+
+  private askProfiles(keys: string[]): void {
+    const fresh = keys.filter((k) => !this.profileAsked.has(k));
+    if (!fresh.length) return;
+    for (const k of fresh) this.profileAsked.add(k);
+    this.env.timers.clearTimeout(this.profileTimer);
+    this.profileTimer = this.env.timers.setTimeout(() => void this.loadProfiles(), 50);
+  }
+
+  private async loadProfiles(): Promise<void> {
+    const want = [...this.profileAsked].filter((k) => !this.profiles.has(k));
+    for (const part of chunks(want, AUTHORS_PER_REQ)) {
+      for (const e of await this.conn!.query([{ kinds: [0], authors: part }])) {
+        if (e.kind !== 0 || !part.includes(e.pubkey)) continue;
+        const cur = this.profiles.get(e.pubkey);
+        if (!cur || e.created_at > cur.created_at || (e.created_at === cur.created_at && e.id < cur.id)) this.profiles.set(e.pubkey, e);
+      }
+    }
+    this.names = profileNames([...this.profiles.values()]);
+    this.renderMessages();
+  }
+
+  /** "You", the member's label-rule name, else a short npub (spec §5.2). */
+  displayName(pubkey: string): string {
+    if (pubkey === this.me) return "You";
+    return this.names.get(pubkey) ?? shortNpub(pubkey);
+  }
+
+  // ---------------------------------------------------------------- layout
+
+  private sidebar!: HTMLElement;
+  private roomEl!: HTMLElement;
+  private header!: HTMLElement;
+  private list!: HTMLElement;
+  private composer!: HTMLElement;
+
+  private layout(): void {
+    clear(this.env.root);
+    this.env.root.className = "chat-root";
+    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
+    this.header = this.el("header", { class: "room-head" });
+    this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
+    this.list.addEventListener("scroll", () => {
+      if (this.list.scrollTop <= 0) void this.loadOlder();
+    });
+    this.composer = this.el("div", { class: "composer" });
+    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.env.root.appendChild(this.el("div", { class: "chat" },
+      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar,
+        this.el("p", { class: "fine side-foot" }, this.el("a", { href: "/" }, "Account and settings"))),
+      this.roomEl));
+    this.env.doc.title = "Chat · Maxplayer";
+    this.renderSidebar();
+    this.renderRoom();
+  }
+
+  private renderState(): void {
+    const line = this.stateLine;
+    if (!line) return;
+    const text =
+      this.connState === "online" ? "" :
+      this.connState === "connecting" ? "Connecting to the relay…" :
+      this.connState === "offline" ? "Offline: " + (this.connWhy || "the connection dropped") + " Reconnecting…" : "";
+    line.textContent = text;
+    line.hidden = !text;
+  }
+
+  private renderSidebar(): void {
+    if (!this.sidebar) return;
+    clear(this.sidebar);
+    if (!this.discovered) {
+      this.sidebar.appendChild(this.el("p", { class: "fine" }, "Loading your teams…"));
+      return;
+    }
+    const rows = this.sidebarOrder();
+    if (!rows.length) {
+      this.sidebar.appendChild(this.el("p", { class: "fine" }, "You are not in a team yet. Open a team invite link, or ask a member to run: maxplayer team invite <team> " + npubOf(this.me)));
+      return;
+    }
+    const ul = this.el("ul", { class: "team-list" });
+    for (const { team, pending, unread } of rows) {
+      const current = this.room?.channel === team.channel;
+      ul.appendChild(this.el("li", { class: "team" + (current ? " current" : "") + (pending ? " pending" : "") },
+        this.el("a", { href: "#" + team.channel, "data-channel": team.channel, "aria-current": current ? "page" : null, onclick: (ev) => {
+          ev.preventDefault();
+          this.open(team.channel);
+        } },
+          this.el("span", { class: "team-name" }, this.teamLabel(team, team.channel)),
+          pending ? this.el("span", { class: "badge" }, "Invite · Open") : null,
+          unread && !current ? this.el("span", { class: "dot", title: "New messages", "aria-label": "new messages" }) : null)));
+    }
+    this.sidebar.appendChild(ul);
+  }
+
+  private hashTeam(): string | null {
+    const raw = this.env.location.hash.replace(/^#/, "");
+    return /^[0-9a-f-]{8,64}$/i.test(raw) ? raw.toLowerCase() : null;
+  }
+
+  // ---------------------------------------------------------------- a team (§5.3)
+
+  open(channel: string): void {
+    const team = this.teams.find((t) => t.channel === channel);
+    this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search + "#" + channel);
+    if (!team) return this.closeRoom(this.discovered ? "You are not in this team, or it no longer exists." : null);
+    // Opening a pending invite is local, as in team join: nothing is sent.
+    const opened = this.opened();
+    if (!opened.has(channel)) {
+      opened.add(channel);
+      this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
+    }
+    if (this.room?.channel !== channel) {
+      this.room = { channel, messages: new Map(), outgoing: new Map(), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false };
+      // Newest 50, then live on the same subscription.
+      this.conn!.subscribe("room", [{ kinds: [9], "#h": [channel], limit: PAGE_SIZE }], (e) => {
+        if (this.room?.channel !== channel) return;
+        this.addMessages([e]);
+      }, () => {
+        if (this.room?.channel !== channel) return;
+        this.room.loadedHistory = true;
+        if (this.room.messages.size < PAGE_SIZE) this.room.noOlder = true;
+        this.renderMessages(true);
+      });
+    }
+    this.renderSidebar();
+    this.renderRoom();
+  }
+
+  private closeRoom(why: string | null): void {
+    this.conn?.unsubscribe("room");
+    this.room = null;
+    this.renderSidebar();
+    this.renderRoom(why);
+  }
+
+  private addMessages(events: Event[]): void {
+    const room = this.room!;
+    let added = false;
+    for (const e of events) {
+      if (!isTeamMessage(e, room.channel, this.inviteKey) || room.messages.has(e.id)) continue;
+      room.messages.set(e.id, e);
+      room.outgoing.delete(e.id);
+      if (room.oldest === null || e.created_at < room.oldest) room.oldest = e.created_at;
+      this.noteMessage(e);
+      added = true;
+    }
+    if (!added) return;
+    const authors = [...new Set(events.map((e) => e.pubkey))];
+    this.askProfiles(authors);
+    if (room.loadedHistory) this.renderMessages();
+  }
+
+  /** Older pages on scroll-up: inclusive until, de-duplicated by id. */
+  async loadOlder(): Promise<void> {
+    const room = this.room;
+    if (!room || !room.loadedHistory || room.noOlder || room.loadingOlder || room.oldest === null) return;
+    room.loadingOlder = true;
+    this.renderMessages();
+    const before = room.messages.size;
+    const got = await this.conn!.query([{ kinds: [9], "#h": [room.channel], until: room.oldest, limit: PAGE_SIZE }]);
+    if (this.room !== room) return;
+    room.loadingOlder = false;
+    const keepFrom = this.list.scrollHeight - this.list.scrollTop;
+    this.addMessages(got);
+    // Fewer than a page back, or nothing new (a second's worth of messages repeated by the
+    // inclusive until): the start of the history.
+    if (got.length < PAGE_SIZE || room.messages.size === before) room.noOlder = true;
+    this.renderMessages();
+    this.list.scrollTop = this.list.scrollHeight - keepFrom;
+  }
+
+  private renderRoom(why: string | null = null): void {
+    if (!this.roomEl) return;
+    this.renderRoomHeader();
+    this.renderMessages(true);
+    clear(this.composer);
+    if (!this.room) {
+      clear(this.list);
+      this.list.appendChild(this.el("div", { class: "empty" },
+        this.el("p", {}, why ?? (this.discovered ? (this.teams.length ? "Choose a team." : "No teams yet.") : "Loading…"))));
+      return;
+    }
+    const channel = this.room.channel;
+    const box = this.el("textarea", { id: "compose", rows: 2, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: "Message", "aria-label": "Message" }) as HTMLTextAreaElement;
+    const err = this.el("p", { class: "error", role: "alert", hidden: true });
+    const send = () => {
+      const text = box.value;
+      if (!text.trim()) return;
+      if (!validText(text)) {
+        err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
+        err.hidden = false;
+        return;
+      }
+      err.hidden = true;
+      box.value = "";
+      void this.send(channel, text);
+    };
+    box.addEventListener("keydown", (ev) => {
+      const k = ev as KeyboardEvent;
+      if (k.key === "Enter" && !k.shiftKey && !k.isComposing) {
+        ev.preventDefault();
+        send();
+      }
+    });
+    this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
+      ev.preventDefault();
+      send();
+    } }, box, this.el("button", { type: "submit", class: "btn primary" }, "Send")));
+    this.composer.appendChild(err);
+    this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
+  }
+
+  private renderRoomHeader(): void {
+    if (!this.header) return;
+    clear(this.header);
+    if (!this.room) return;
+    const channel = this.room.channel;
+    const team = this.teams.find((t) => t.channel === channel);
+    const buzzSeen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
+    this.header.appendChild(this.el("div", { class: "room-title" },
+      this.el("h2", {}, this.teamLabel(team, channel)),
+      this.el("span", { class: "fine" }, (team?.members.filter(([pk]) => pk !== this.inviteKey).length ?? 0) + " members")));
+    this.header.appendChild(this.el("div", { class: "row" },
+      buzzSeen ? this.el("a", { class: "btn ghost", href: buzzConnectUrl(this.env.relayUrl), title: "Buzz must use this same key. No Buzz yet? " + BUZZ_DOWNLOAD_URL }, "Open in Buzz") : null,
+      this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
+  }
+
+  private renderMessages(scrollToEnd = false): void {
+    if (!this.list || !this.room) return;
+    const room = this.room;
+    const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+    clear(this.list);
+    if (!room.loadedHistory) {
+      this.list.appendChild(this.el("p", { class: "fine empty" }, "Loading messages…"));
+      return;
+    }
+    if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
+    else if (!room.noOlder) this.list.appendChild(this.el("button", { type: "button", class: "btn ghost older", onclick: () => void this.loadOlder() }, "Load older messages"));
+    else if (room.messages.size) this.list.appendChild(this.el("p", { class: "fine older" }, "Start of the team's history on this relay."));
+    const shown = [...room.messages.values()].sort(byTime);
+    if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
+    let last = 0;
+    for (const e of shown) {
+      this.list.appendChild(this.messageRow(e, null));
+      last = Math.max(last, e.created_at);
+    }
+    for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
+    if (last) this.markRead(room.channel, last);
+    if (scrollToEnd || atEnd) this.list.scrollTop = this.list.scrollHeight;
+  }
+
+  private messageRow(e: Event, out: Outgoing | null): HTMLElement {
+    const when = new Date(e.created_at * 1000);
+    const row = this.el("article", { class: "msg" + (e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
+      this.el("div", { class: "meta" },
+        this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey)),
+        this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))),
+      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, e.content)));
+    if (out?.state === "pending") row.appendChild(this.el("p", { class: "fine status" }, "Sending…"));
+    if (out?.state === "failed") {
+      row.appendChild(this.el("p", { class: "error status", role: "alert" }, "Not sent: " + out.reason + " ",
+        this.el("button", { type: "button", class: "btn ghost", onclick: () => void this.retry(out) }, "Retry")));
+    }
+    return row;
+  }
+
+  // ---------------------------------------------------------------- send and leave
+
+  private async send(channel: string, text: string): Promise<void> {
+    let event: Event;
+    try {
+      event = await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000)));
+    } catch (e) {
+      return this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
+    }
+    await this.deliver(channel, event);
+  }
+
+  private async deliver(channel: string, event: Event): Promise<void> {
+    const room = this.room;
+    if (room?.channel === channel) {
+      room.outgoing.set(event.id, { event, state: "pending" });
+      this.renderMessages(true);
+    }
+    const r = await this.conn!.publish(event);
+    const cur = this.room;
+    if (cur?.channel !== channel) return;
+    if (r.ok) {
+      // Stored (OK true, or "duplicate:" when an earlier try already got through).
+      cur.outgoing.delete(event.id);
+      if (!cur.messages.has(event.id)) this.addMessages([event]);
+      this.renderMessages(true);
+      this.renderSidebar();
+    } else {
+      cur.outgoing.set(event.id, { event, state: "failed", reason: r.reason });
+      this.renderMessages(true);
+    }
+  }
+
+  /** A refused message was not stored: Retry signs a new event with a fresh created_at (spec §5.3). */
+  private async retry(out: Outgoing): Promise<void> {
+    const room = this.room;
+    if (!room) return;
+    room.outgoing.delete(out.event.id);
+    const channel = out.event.tags.find((t) => t[0] === "h")?.[1] ?? room.channel;
+    await this.send(channel, out.event.content);
+  }
+
+  private async leave(channel: string): Promise<void> {
+    const team = this.teams.find((t) => t.channel === channel);
+    if (!this.env.confirm("Leave " + this.teamLabel(team, channel) + "? You stop getting its messages, and a member has to invite you again to come back.")) return;
+    this.leaving = true;
+    this.renderRoomHeader();
+    let event: Event;
+    try {
+      event = await this.signer!.sign(leaveTemplate(channel, this.me, Math.floor(this.env.now() / 1000)));
+    } catch (e) {
+      this.leaving = false;
+      this.renderRoomHeader();
+      return this.showError(e instanceof ExtensionError ? e.message : "Could not sign the leave request (" + String(e) + ").");
+    }
+    const r = await this.conn!.publish(event);
+    this.leaving = false;
+    if (!r.ok) {
+      this.renderRoomHeader();
+      return this.showError("The relay did not let you leave: " + r.reason);
+    }
+    this.memberEvents.set(event.id, event);
+    // The relay's next 39002 drops me; until it arrives, the team is hidden here.
+    this.left.set(channel, event.created_at);
+    this.teams = this.teams.filter((t) => t.channel !== channel);
+    this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
+    this.closeRoom("You left " + this.teamLabel(team, channel) + ".");
+  }
+
+  private showError(text: string): void {
+    const err = this.composer?.querySelector<HTMLElement>(".error");
+    if (err) {
+      err.textContent = text;
+      err.hidden = false;
+    } else if (this.stateLine) {
+      this.stateLine.textContent = text;
+      this.stateLine.hidden = false;
+    }
+  }
+
+  stop(): void {
+    this.conn?.stop();
+  }
+}

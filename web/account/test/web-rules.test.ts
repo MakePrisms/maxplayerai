@@ -5,12 +5,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { getEventHash, verifyEvent } from "nostr-tools/pure";
+import { getEventHash, verifyEvent, type Event } from "nostr-tools/pure";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { normalizeLabel } from "../src/label.ts";
 import { authTemplate, authorizationHeader } from "../src/nip98.ts";
 import { localSigner } from "../src/signer.ts";
 import { Registration } from "../src/api.ts";
+import { INVITE_PUBKEY, leaveTemplate, memberList, messageTemplate, profileNames, removedChannels, teamList, teamName, validText } from "../src/teams.ts";
 
 const dir = new URL("../../../testdata/web-rules/", import.meta.url);
 const load = (name: string) => JSON.parse(readFileSync(new URL(name, dir), "utf8"));
@@ -60,4 +61,66 @@ test("Registration sends the body the vectors sign: the link request JSON, byte 
   await api.linkRequest(want);
   assert.equal(sent!.url, c.url);
   assert.equal(sent!.body, c.body);
+});
+
+test("text.json: the page counts message characters as the CLI does (Unicode scalar values)", () => {
+  const { cases } = load("text.json");
+  assert.ok(cases.length >= 8);
+  for (const c of cases) {
+    const text = typeof c.text === "string" ? c.text : c.unit.repeat(c.count);
+    assert.equal(validText(text), c.ok, c.why);
+  }
+});
+
+test("team.json: the page's team rules give the CLI's answers, and its team list", () => {
+  const file = load("team.json");
+  assert.equal(file.invite_pubkey, INVITE_PUBKEY, "the invite key whose messages are dropped");
+  const events = file.events as Event[];
+  assert.ok(events.length >= 30);
+  const { relay, me } = file.keys;
+  const want = file.expected;
+  assert.deepEqual(Object.fromEntries(profileNames(events)), want.profile_names);
+  const channels = new Set<string>();
+  for (const e of events) for (const t of e.tags) if (t[0] === "h" || t[0] === "d") channels.add(t[1]!);
+  const names: Record<string, string | null> = {};
+  const lists: Record<string, Array<[string, string]>> = {};
+  for (const c of [...channels].sort()) {
+    const n = teamName(events, relay, c);
+    if (n !== undefined) names[c] = n;
+    const l = memberList(events, relay, c);
+    if (l !== undefined) lists[c] = l;
+  }
+  assert.deepEqual(names, want.team_names);
+  assert.deepEqual(lists, want.member_lists);
+  assert.deepEqual([...removedChannels(events, relay, me)].sort(), want.removed_channels);
+  assert.deepEqual(teamList(events, relay, me).map((t) => ({ channel: t.channel, name: t.name })), want.teams);
+});
+
+test("team.json: a relay that ignores the authors filter still cannot list a team for a forged 39000/39002", () => {
+  const file = load("team.json");
+  const events = file.events as Event[];
+  const { relay, me, mallory } = file.keys;
+  // As if mallory were the relay: everything mallory signed would count, so the check is on the key.
+  const asMallory = teamList(events, mallory, me).map((t) => t.channel);
+  assert.ok(asMallory.includes("ffffffff-0000-4000-8000-000000000000"));
+  assert.ok(!teamList(events, relay, me).some((t) => t.channel === "ffffffff-0000-4000-8000-000000000000"));
+  // A tampered relay event (content changed after signing) does not count either.
+  const meta = events.find((e) => e.kind === 39000 && e.pubkey === relay && e.tags.some((t) => t[0] === "d" && t[1]?.startsWith("aaaa")))!;
+  const tampered = events.map((e) => (e === meta ? { ...e, tags: e.tags.map((t) => (t[0] === "name" ? ["name", "Phish"] : t)) } : e));
+  const a = meta.tags.find((t) => t[0] === "d")![1]!;
+  assert.equal(teamName(events, relay, a), "Ops Team");
+  assert.equal(teamName(tampered, relay, a), undefined, "its signature no longer checks: no name at all, never Phish");
+  assert.ok(!teamList(tampered, relay, me).some((t) => t.channel === a));
+});
+
+test("the kind 9 the page sends is the one maxplayer team send makes: exactly [h, team] and the text", async () => {
+  const signer = localSigner(hexToBytes("02".repeat(32)));
+  const ev = await signer.sign(messageTemplate("aaaaaaaa-0000-4000-8000-000000000000", "hello", 1796900000));
+  assert.equal(ev.kind, 9);
+  assert.deepEqual(ev.tags, [["h", "aaaaaaaa-0000-4000-8000-000000000000"]]);
+  assert.equal(ev.content, "hello");
+  assert.ok(verifyEvent({ ...ev }));
+  const leave = await signer.sign(leaveTemplate("aaaaaaaa-0000-4000-8000-000000000000", signer.pubkey, 1796900000));
+  assert.equal(leave.kind, 9001);
+  assert.deepEqual(leave.tags, [["h", "aaaaaaaa-0000-4000-8000-000000000000"], ["p", signer.pubkey]]);
 });

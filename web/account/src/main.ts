@@ -50,6 +50,7 @@ if (root) {
       sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
       now: () => Date.now(),
       confirm: (q) => window.confirm(q),
+      navigate: (path) => location.assign(path),
       relayUrl: RELAY_URL,
       registrationUrl: REGISTRATION_URL,
       versionsUrl: LEGAL_VERSIONS_URL,

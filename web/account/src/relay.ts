@@ -9,6 +9,7 @@ import { makeAuthEvent } from "nostr-tools/nip42";
 import { verifyEvent, type Event, type EventTemplate } from "nostr-tools/pure";
 import type { Filter } from "nostr-tools/filter";
 import type { Signer } from "./signer.ts";
+import type { FetchLike } from "./api.ts";
 
 export interface SocketLike {
   readyState: number;
@@ -225,6 +226,15 @@ export function profileWithName(existing: Event | null, label: string): EventTem
     tags: existing ? existing.tags.map((t) => [...t]) : [],
     content: JSON.stringify({ ...content, name: label }),
   };
+}
+
+/** The relay's own key from its NIP-11 document (`self`): the only key whose 39000/39002 count. */
+export async function relaySelf(relayUrl: string, fetchImpl: FetchLike): Promise<string | null> {
+  const http = relayUrl.replace(/^ws/, "http");
+  const res = await fetchImpl(http, { headers: { accept: "application/nostr+json" }, credentials: "omit", referrerPolicy: "no-referrer" });
+  if (!res.ok) return null;
+  const doc = (await res.json()) as { self?: unknown };
+  return typeof doc.self === "string" && /^[0-9a-f]{64}$/.test(doc.self) ? doc.self : null;
 }
 
 export function newest(events: Event[]): Event | null {

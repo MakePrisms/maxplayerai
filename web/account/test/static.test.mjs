@@ -25,7 +25,7 @@ function headersFor(path) {
 }
 
 test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page", () => {
-  for (const p of ["/", "/index.html", "/account.js", "/anything"]) {
+  for (const p of ["/", "/index.html", "/account.js", "/chat", "/chat.html", "/chat.js", "/anything"]) {
     const h = headersFor(p);
     assert.equal(h["Content-Security-Policy"], SPEC_CSP, p);
     assert.equal(h["Referrer-Policy"], "no-referrer", p);
@@ -43,14 +43,16 @@ test("the production origins the page talks to are exactly the CSP's connect-src
   }
 });
 
-test("index.html loads one same-origin module and nothing inline or third-party", () => {
-  const html = read("public/index.html");
+test("index.html and chat.html each load one same-origin module and nothing inline or third-party", () => {
+  for (const [page, script] of [["public/index.html", "/account.js"], ["public/chat.html", "/chat.js"]]) {
+  const html = read(page);
   const scripts = [...html.matchAll(/<script\b[^>]*>/g)].map((m) => m[0]);
-  assert.deepEqual(scripts, ['<script type="module" src="/account.js">']);
+  assert.deepEqual(scripts, [`<script type="module" src="${script}">`]);
   assert.ok(!/<script\b[^>]*>[^<\s]/.test(html), "no inline script");
   assert.ok(!/\sstyle=/.test(html), "no inline style");
   assert.ok(!/\son[a-z]+=/.test(html), "no inline handler");
   for (const m of html.matchAll(/<link\b[^>]*href="([^"]+)"/g)) assert.ok(m[1].startsWith("/"), m[1]);
+  }
 });
 
 test("no source file builds HTML from strings or evaluates code", () => {
@@ -76,7 +78,10 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   const html = read("dist/index.html");
   assert.match(html, /src="\/account\.js\?v=[0-9a-f]{12}"/);
   assert.match(html, /href="\/account\.css\?v=[0-9a-f]{12}"/);
-  const js = read("dist/account.js");
+  const chat = read("dist/chat.html");
+  assert.match(chat, /src="\/chat\.js\?v=[0-9a-f]{12}"/);
+  assert.match(chat, /href="\/account\.css\?v=[0-9a-f]{12}"/);
+  for (const js of [read("dist/account.js"), read("dist/chat.js")]) {
   // connect-src origins, plus links the person may open (navigation, not fetch). Compared by origin,
   // so a look-alike host such as www.maxplayer.ai.example does not pass.
   const origins = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai", "https://buzz.xyz"];
@@ -91,4 +96,28 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
     }
     assert.ok(origins.includes(origin), "unexpected URL in the bundle: " + url);
   }
+  }
+});
+
+test("the chat page's bundle makes no request to /account/ (spec §2: no signup code on /chat)", () => {
+  // Built by the test above; build again in case it runs alone.
+  const env = { ...process.env };
+  for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL", "INVITE_PUBKEY"]) delete env[k];
+  execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env });
+  const chat = read("dist/chat.js");
+  assert.ok(!chat.includes("/account/"), "an /account/ path in chat.js");
+  assert.ok(!chat.includes("versions.json"), "the legal versions file in chat.js");
+  assert.ok(read("dist/account.js").includes("/account/link/request"), "the check would see the signup paths if they were bundled");
+  // And by source: chat.ts and its entry import nothing that calls the signup service.
+  for (const f of ["src/chat.ts", "src/chat-main.ts", "src/connection.ts", "src/teams.ts"]) {
+    const src = read(f);
+    assert.ok(!/from "\.\/(api|app|wait|legal)\.ts"/.test(src.replace(/import type [^;]+;/g, "")), f + " imports signup code");
+  }
+});
+
+test("INVITE_PUBKEY is for test deployments only", () => {
+  const env = { ...process.env, INVITE_PUBKEY: "a".repeat(64) };
+  for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL"]) delete env[k];
+  assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env }), /test deployments/);
+  assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env: { ...env, RELAY_URL: "wss://relay.test.example", INVITE_PUBKEY: "XYZ" } }), /64 lowercase hex/);
 });

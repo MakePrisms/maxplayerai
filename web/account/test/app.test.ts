@@ -8,6 +8,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
 import { App, BUZZ_EXPLAINER_SEEN } from "../src/app.ts";
+import { RETURN_KEY } from "../src/config.ts";
 import { takeJoinToken } from "../src/invite.ts";
 import { KeyStore } from "../src/store.ts";
 import { CHANNEL, TOKEN, harness, submit, type, type Harness } from "./fakes.ts";
@@ -175,7 +176,7 @@ test("a profile made elsewhere keeps its name: no kind 0 is published", async ()
   assert.equal(h.relay.published.length, 0);
 });
 
-test("an already-linked key skips the form and lands on the Open panel; no Open web chat in 2a", async () => {
+test("an already-linked key skips the form and lands on the Open panel, with Open web chat first", async () => {
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
@@ -186,9 +187,36 @@ test("an already-linked key skips the form and lands on the Open panel; no Open 
   await start(h);
   await h.until(() => h.screen() === "You're set, Ada", "open panel");
   assert.deepEqual(h.service.calls.map((c) => c.path), ["/account/status"]);
-  assert.ok(!/web chat/i.test(h.text()));
-  assert.equal(h.qa('a[href^="/chat"]').length, 0);
+  const opts = h.qa(".opt h2").map((e) => e.textContent);
+  assert.deepEqual(opts.slice(0, 3), ["Open web chat", "Open in Buzz", "Use another Nostr app"]);
+  assert.equal(h.q<HTMLAnchorElement>("#open-chat").getAttribute("href"), "/chat");
   assert.ok(h.text().includes(nip19.npubEncode(pk)), "npub shown for maxplayer team invite");
+  assert.deepEqual(h.navigated, [], "no return to /chat was asked for");
+});
+
+test("sent here by /chat: once the key is linked, the account page goes back to /chat (this tab only)", async () => {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
+  const h = harness({ idb });
+  h.env.session.setItem(RETURN_KEY, "/chat");
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.relay.members.add(pk);
+  await start(h);
+  await h.until(() => h.navigated.length > 0, "navigation");
+  assert.deepEqual(h.navigated, ["/chat"]);
+  assert.equal(h.env.session.getItem(RETURN_KEY), null, "asked once, then forgotten");
+});
+
+test("a new key made on / after /chat sent the person there: signup, then back to /chat", async () => {
+  const h = harness();
+  h.env.session.setItem(RETURN_KEY, "/chat");
+  await start(h);
+  await createAndSave(h);
+  await signUp(h);
+  await h.until(() => h.navigated.length > 0, "navigation to /chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
 });
 
 test("Open in Buzz: the explainer comes first, then a plain buzz://connect link to our relay", async () => {
