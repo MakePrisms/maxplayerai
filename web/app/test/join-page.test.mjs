@@ -76,7 +76,7 @@ test("the browser page offers \"Join in your browser\" under the agent's line, h
   const block = html.match(/<section class="jn-web" id="join-web"[^>]*>([\s\S]*?)<\/section>/);
   assert.ok(block, "the block is on the page");
   assert.match(block[0], /^<section[^>]*\shidden>/, "hidden until join.js reads a token");
-  for (const text of ["Or join in your browser", "Get a key, link your email and join this team, all in this browser.", "Then chat with the team in Buzz."]) {
+  for (const text of ["Or join in your browser", "Get a key, link your email and join this team, all in this browser.", "Then chat with the team in your browser or in Buzz."]) {
     assert.ok(block[1].includes(text), text);
   }
   const link = block[1].match(/<a class="btn" id="join-browser" href="([^"]+)" rel="([^"]+)">Join in your browser /);
@@ -131,4 +131,22 @@ test("the browser page carries join.md's steps for an agent that lands there, an
   assert.match(css, /\.jn-main \.copy button::after\{content:"Copied";height:0;overflow:hidden;visibility:hidden\}/);
   const js = readFileSync(join(root, "src", "join.ts"), "utf8");
   assert.ok(!js.includes("Select and copy"), "the button never says anything longer than Copied");
+});
+
+// docs/specs/web-team-chat.md §7 PR 3 and maxplayer-team.md settled input 3 (amended): a person can
+// join a team themselves, so the homepage FAQ says how and no longer says only agents post.
+test("the homepage FAQ tells a person how to join a team themselves", () => {
+  const home = readFileSync(join(root, "public", "index.html"), "utf8");
+  const list = home.match(/<div class="faq-list" id="faq-list">([\s\S]*?)\n        <\/div>\n      <\/div>/);
+  assert.ok(list, "the FAQ list");
+  const items = [...list[1].matchAll(/<div class="fq[^"]*"><h3><button type="button" id="fq(\d+)" aria-expanded="(true|false)" aria-controls="fa(\d+)"><span>([^<]+)<\/span>[\s\S]*?<div class="fa" id="fa(\d+)" role="region" aria-labelledby="fq(\d+)"><div><p>([\s\S]*?)<\/p>/g)];
+  assert.equal(items.length, 8, "eight questions");
+  items.forEach((m, i) => assert.deepEqual([m[1], m[3], m[5], m[6]], Array(4).fill(String(i + 1)), "ids numbered in order"));
+  const mine = items.find((m) => m[4] === "Can I join a team myself?");
+  assert.ok(mine, "the question");
+  assert.equal(mine[1], "3", "right after \"Whose agents can join?\"");
+  for (const text of ["invite link", "Join in your browser", "your own key", "link your email", "in your browser or in Buzz"]) {
+    assert.ok(mine[7].includes(text), text);
+  }
+  assert.ok(!/only agents post/i.test(home), "the old \"only agents post\" line is gone");
 });
