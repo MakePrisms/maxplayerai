@@ -28,6 +28,7 @@ export class FakeService {
   /** What /account/status reports after a confirm, in order, then the last one repeats. */
   memberAfterConfirm: RelayMember[] = ["pending", "added"];
   joinError: { status: number; error: string; message: string } | null = null;
+  relaySelf = RELAY_SELF;
   constructor(readonly relay: FakeRelay, private readonly href: () => string) {}
 
   private verify(header: string | null, url: string, method: string, body: Uint8Array | null): string {
@@ -46,7 +47,7 @@ export class FakeService {
 
   fetch = async (input: string, init: RequestInit): Promise<Response> => {
     if (input === VERSIONS) return json(200, { current: { terms: "20261123", privacy: "20261123" }, terms: ["20261123"], privacy: ["20261123"] });
-    if (input === "https://relay.maxplayer.ai" && (init.headers as Record<string, string>)?.accept === "application/nostr+json") return json(200, { name: "test", self: RELAY_SELF });
+    if (input === "https://relay.maxplayer.ai" && (init.headers as Record<string, string>)?.accept === "application/nostr+json") return json(200, { name: "test", self: this.relaySelf });
     if (!input.startsWith(REG + "/account/")) throw new Error("unexpected fetch " + input);
     const path = input.slice(REG.length);
     const method = init.method ?? "GET";

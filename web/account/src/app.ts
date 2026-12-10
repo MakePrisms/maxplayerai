@@ -330,7 +330,7 @@ export class App {
   }
 
   /** Reveal-on-click. Leaving the screen removes it with everything else (show() clears the root). */
-  private showNsec(sk: Uint8Array, onShown: () => void = () => {}): HTMLElement {
+  private showNsec(sk: Uint8Array, onShown: () => void = () => this.env.session.setItem(SAVED_THIS_SESSION, "1")): HTMLElement {
     const box = this.el("div", { class: "nsec" });
     const reveal = this.button("Show nsec", () => {
       reveal.remove();
@@ -577,7 +577,10 @@ export class App {
     this.show("Buzz must use the same key",
       this.p("Buzz needs this same key to see your team. In Buzz, choose Join with an invite link, then Use an existing key, and paste your nsec or choose your key file. If Buzz already has a key of its own, that key is a different account."),
       local ? this.showNsec(local) : this.p("Your key is in your Nostr extension. Buzz cannot use an extension; it needs the nsec from the app that made the key.", "note warn"),
-      local ? this.button("Download key file", () => this.env.download(keyFileName(this.signer!.pubkey), keyFileText(local)), "btn") : null,
+      local ? this.button("Download key file", () => {
+        this.env.download(keyFileName(this.signer!.pubkey), keyFileText(local));
+        this.env.session.setItem(SAVED_THIS_SESSION, "1");
+      }, "btn") : null,
       this.el("a", { class: "btn primary", href: buzzConnectUrl(this.env.relayUrl), id: "buzz-go", onclick: () => this.env.local.setItem(BUZZ_EXPLAINER_SEEN, "1") }, "Open in Buzz"),
       this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ". Buzz on phones is not tested yet."),
       this.button("Back", () => this.openPanel(), "btn ghost"));
@@ -592,11 +595,17 @@ export class App {
     this.show("Settings",
       this.p("Public key: " + npubOf(this.signer!.pubkey), "mono"),
       local
-        ? this.el("div", { class: "opt" }, this.el("h2", {}, "Your key"), this.button("Save your key", () => this.saveScreen(false)), this.showNsec(local))
+        ? this.el("div", { class: "opt" }, this.el("h2", {}, "Your key"), this.button("Save your key", () => this.saveScreen(false)),
+            this.showNsec(local, () => {
+              this.env.session.setItem(SAVED_THIS_SESSION, "1");
+              const out = this.env.root.querySelector<HTMLButtonElement>("#sign-out");
+              if (out) out.disabled = false;
+              this.env.root.querySelector("#sign-out-hint")?.remove();
+            }))
         : this.p("Your Nostr extension holds your key. There is nothing to save here.", "note"),
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Sign out"),
-        local && !savedNow ? this.p("Save your key first (this session): signing out deletes it from this browser.", "fine") : null,
+        local && !savedNow ? this.el("p", { class: "fine", id: "sign-out-hint" }, "Save your key first (Save your key or Show nsec): signing out deletes it from this browser.") : null,
         this.el("button", { type: "button", class: "btn danger", id: "sign-out", disabled: !!local && !savedNow, onclick: () => {
           if (!this.env.confirm("Sign out? This browser forgets the key.")) return;
           void this.signOut(err);
