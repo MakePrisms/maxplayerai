@@ -19,7 +19,7 @@
 }
 
 :root {
-  --bg: #1a1a1a; --panel: #262625; --well: #101010; --ink: #fff; --ink2: #d2d2ce; --mut: #8a8a87; --dim: #6b6b68;
+  --bg: #1a1a1a; --panel: #262625; --well: #101010; --ink: #fff; --ink2: #d2d2ce; --mut: #93938f; --dim: #888885; /* a shade lighter than www's #8a8a87/#6b6b68: AA (4.5:1) on --panel and --bg */
   --edge: rgba(255, 255, 255, 0.09); --edge2: rgba(255, 255, 255, 0.18);
   --giallo: #ffdf00; --rosso: #ff2800; --green: #12b886; --warn: #ffb020; --err: #ff8a7a;
   --sans: "Instrument Sans", "Helvetica Neue", Helvetica, Arial, sans-serif;
@@ -163,10 +163,11 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .btn { white-space: normal; }
   .foot { flex-direction: column; gap: 22px; padding: 26px var(--pad) calc(30px + env(safe-area-inset-bottom, 0px)); }
 
+  /* one screen: the team list on top, the room fills the rest, so the composer is never below the fold */
   main.chat-root { padding: calc(var(--nav) + 6px) 12px 20px; }
-  .chat { grid-template-columns: 1fr; height: auto; min-height: 0; }
-  .side { max-height: 32vh; }
-  .room { height: calc(100vh - var(--nav) - 40px); height: calc(100dvh - var(--nav) - 40px); min-height: 360px; }
+  .chat { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 10px; height: calc(100vh - var(--nav) - 26px); height: calc(100dvh - var(--nav) - 26px); min-height: 420px; }
+  .side { max-height: 28vh; }
+  .room { min-height: 0; }
 }
 @media (max-width: 359px) {
   .logo { font-size: 15px; }

@@ -38,6 +38,12 @@ for (const page of ["index.html", "chat.html"]) {
     const mine = account(page);
     assert.deepEqual(tabs(mine), tabs(www, WWW));
     assert.deepEqual(footer(mine), footer(www, WWW));
+    // The main pages carry the same nav and footer; their own tab is an anchor (#market), so compare names only.
+    for (const p of ["index.html", "market.html", "swarm.html"]) {
+      const names = (l: string[]) => l.map((x) => x.split(" ")[0]);
+      assert.deepEqual(names(tabs(mine)), names(tabs(app(p))), p + " tabs");
+      assert.deepEqual(names(footer(mine)), names(footer(app(p))), p + " footer");
+    }
     assert.deepEqual(tabs(mine).map((l) => l.split(" ")[0]), ["Team", "Market", "Swarm"]);
     // The logo goes home to www, in the nav and in the footer, with the site's mark and word.
     const logos = [...mine.matchAll(/<a class="logo" href="([^"]+)"[^>]*>.*?<\/a>/g)];
@@ -92,6 +98,14 @@ test("the phone-size menu opens from its button and closes on a link, a tap outs
   (btn as HTMLElement).click();
   window.dispatchEvent(new window.KeyboardEvent("keydown", { key: "Escape" }) as never);
   assert.ok(!open(), "Escape closes it");
+
+  (btn as HTMLElement).click();
+  window.scrollTo(0, 10);
+  window.dispatchEvent(new window.Event("scroll") as never);
+  assert.ok(open(), "a small scroll keeps it open");
+  window.scrollTo(0, 200);
+  window.dispatchEvent(new window.Event("scroll") as never);
+  assert.ok(!open(), "a scroll of more than 24 px closes it");
 
   (btn as HTMLElement).click();
   (btn as HTMLElement).click();
