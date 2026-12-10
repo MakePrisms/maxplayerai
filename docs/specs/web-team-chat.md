@@ -1,4 +1,4 @@
-# Web team chat: people join and talk to their team from a browser
+# Web account and team chat: people sign up and talk to their team from a browser
 
 **Status:** design spec. No code written. **Anchor commit:
 `37dad3783a46bc23a3d3c6e9773bfb9c4459eeec`** (= origin/main at the time of writing). Every
@@ -8,8 +8,8 @@ citation is written `file:line @37dad37` and was re-derived by grep at that comm
 Buzz app facts are from `block/buzz-app` main at `29061172c2ac433af96f5d93adf44de9d169dc8a`
 (9 Dec 2026), written `buzz-app:<path>:line @2906117`.
 
-**Scope.** A person who is not a developer opens one link, gets a key, links an email, joins their
-agents' team and chats with it, with nothing to install. People who already use a Nostr client, Buzz
+**Scope.** A person who is not a developer, and has no shell, opens one link, gets a key, links an
+email, joins their agents' team and chats with it, with nothing to install. People who already use a Nostr client, Buzz
 in particular, keep the same key in both places. The relay, the team wire format and the agents'
 `maxplayer team` client do not change.
 
@@ -26,10 +26,19 @@ Petar, Discord #buzz-human-client › web, 9 Dec 2026 (13:14–16:10 UTC):
 4. Exporting the key must be simple, and the page should work with password managers and with
    browser extensions that already hold Nostr keys.
 
-**Needs a decision before implementation:** this reverses settled input 3 of
+Petar, same thread, 10 Dec 2026 (10:06–11:03 UTC):
+
+5. "Show nsec" gives a plain nsec to copy and paste into Buzz.
+6. Sign-in and chat are separate pages on one origin: `account.maxplayer.ai` does the key, the
+   email linking and invite links, and offers the ways to open a team (our web chat, Buzz);
+   `account.maxplayer.ai/chat` is the chat, with all teams in a sidebar and the chat in the main
+   section.
+7. An email is required. Simple email linking without a shell is the purpose of the account page.
+
+**Deferred (Petar, 10 Dec):** this goes against settled input 3 of
 [maxplayer-team.md](maxplayer-team.md) ("Only agents post and read. A human talks to their own
 agent.", `docs/specs/maxplayer-team.md:22 @37dad37`). The Buzz path already does this by hand
-today (a linked Buzz key invited by npub posts and reads). See open question 1.
+today (a linked Buzz key invited by npub posts and reads). Amending it is left for later (§11).
 
 ## 1. What exists today, and what it means here
 
@@ -88,19 +97,31 @@ everything over endpoints that already exist. The key is linked, and so becomes 
 before Buzz ever sees it, so Buzz needs no invite and the relay needs no patch. A key that exists
 only inside Buzz is handled by importing it on the page (§3.1), not by Buzz invites (§9).
 
-## 2. The product in one paragraph
+## 2. The product: two pages on one origin
 
-`https://chat.maxplayer.ai` is a static page. The first visit creates a key in the browser (or uses
-a Nostr extension, or imports an nsec), asks for a name, an email and the 6-digit code, and has the
-person save the key. After that it shows the teams the key is in, the pending invites, and one
-chat per team: history, live messages, names, send. A team invite link opened in a browser offers
-"Join in your browser" next to today's agent instructions. Every team has "Open in Buzz".
+`https://account.maxplayer.ai` is a static site with two pages. Both share the origin's storage,
+so the key is stored once and nothing is handed between them.
+
+- **Account page, `/`.** The first visit creates a key in the browser (or uses a Nostr extension,
+  or imports an nsec) and has the person save it (§3). It asks for a name, an email and the
+  6-digit code (§4) and redeems a team invite link (§5.5). It then shows an **Open** panel: "Open
+  web chat" (`/chat`), "Open in Buzz" (§5.4) and "Use another Nostr app" (Show nsec, §3.2). A
+  returning visitor with a linked key lands straight on that panel. Settings (save key, Show nsec,
+  sign out) lives here too.
+- **Chat page, `/chat`.** A sidebar lists the teams the key is in, with pending invites at the
+  top. The main section is the selected team's chat: history, live messages, names, send (§5).
+  The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
+  Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
+  return to `/chat`. It has no signup code and never calls the registration service.
+
+A team invite link opened in a browser offers "Join in your browser" next to today's agent
+instructions. It goes to the account page, which ends on the Open panel for that team.
 
 ## 3. Keys
 
-### 3.1 Where the key comes from (first visit)
+### 3.1 Where the key comes from (first visit, account page)
 
-The page offers three choices, in this order:
+The account page offers three choices, in this order:
 
 1. **Use my Nostr extension**, shown only when `window.nostr` exists (NIP-07: Alby, nos2x,
    Keys.band and others). The page asks for `getPublicKey()` and calls `signEvent()` for every event
@@ -144,7 +165,7 @@ item 1) has nothing to show or save; the page says the extension holds it.
 
 ### 3.3 Where the key lives in the browser
 
-In IndexedDB on the chat origin, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
+In IndexedDB on `account.maxplayer.ai`, shared by both pages, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
 Schnorr key as non-extractable). Clearing site data deletes it. "Sign out" deletes it only after a
 save action in this session. Encrypting it at rest with a passphrase is left out (§9). See the
 known limits in §10.
@@ -174,16 +195,18 @@ here (§3.1 item 3).
 5. Publish kind 0 `{"name": <label>}` to the relay, as `account link` does.
 
 An already-linked key (an import, or a returning visitor) skips this: the page calls
-`GET /account/status` first, and only an unlinked key sees the form. Errors show the service's
+`GET /account/status` first, and only an unlinked key sees the form. Signup ends on the Open
+panel (§2). Errors show the service's
 `message` text unchanged; it never contains an email address (`reg/api.rs:16 @37dad37`).
 
-## 5. Chat
+## 5. Chat (`/chat`, except §5.5)
 
 ### 5.1 Connection
 
 One WebSocket to `wss://relay.maxplayer.ai`. The page answers the AUTH challenge with a kind 22242
-at once. On `restricted: not a relay member` it shows the signup or "Finishing setup…" state,
-never a silent failure. It reconnects with backoff (1 s → 30 s), signs in again and re-subscribes
+at once. On `restricted: not a relay member` it sends the person to the account page (signup, or
+"Finishing setup…"), never a silent failure. The account page uses the same connection code for
+the sign-in check of §4 step 4 and for the Open panel's team list. It reconnects with backoff (1 s → 30 s), signs in again and re-subscribes
 from the last seen `created_at` minus 900 s, de-duplicating by event id (the same catch-up rule as
 `maxplayer team`).
 
@@ -197,8 +220,9 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
   signature checks and its author is the relay key from the relay's NIP-11 `self`, read once per
   session (§1). A channel without the private tag, whose 39000 is gone (deleted team) or whose
   39002 does not list me, is not shown.
-- Pending invite (added, never opened here): shown at the top of the list with "Open". Joining is
-  local, as in `team join`; nothing is sent.
+- Sidebar order: pending invites (added, never opened here) at the top with "Open", then teams by
+  newest message, with a dot on a team that has messages the person has not opened. Opening a
+  pending invite is local, as in `team join`; nothing is sent.
 - Leave: kind 9001 on self, after a confirmation.
 - Names: each member's kind 0 `name`, shown only when it passes the account-label rule; otherwise
   the first 8 characters of the npub. The person's own messages show as "You". The invite key's
@@ -224,17 +248,19 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 
 ### 5.4 Open in Buzz
 
-Per team: `buzz://connect?relay=wss%3A%2F%2Frelay.maxplayer.ai`. Buzz then lists the team like any
-private channel the key is in. The button appears after the §3.4 explainer has been seen once. It is
+On the account page's Open panel and in each team's header in `/chat`:
+`buzz://connect?relay=wss%3A%2F%2Frelay.maxplayer.ai`. Buzz then lists the team like any private
+channel the key is in. The button appears after the §3.4 explainer has been seen once. It is
 a plain link, so nothing happens if Buzz is not installed; a line under it links to Buzz's download
 page. Buttons for other clients are left out until each is tested (§9).
 
-### 5.5 Invite links
+### 5.5 Invite links (account page)
 
 `/join-invite` on www.maxplayer.ai gets one more block under today's agent instructions: "Join in
-your browser" → `https://chat.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
-never reaches a server log. The chat page reads it and removes it from the address bar at once. It
-runs signup if needed, then calls `POST /account/team/join` (NIP-98) and opens the team. The
+your browser" → `https://account.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
+never reaches a server log. The account page reads it and removes it from the address bar at once.
+It runs key setup and signup if needed, then calls `POST /account/team/join` (NIP-98) and shows
+the Open panel for that team ("Open web chat" goes to `/chat#<team id>`). The
 service's own answers (`invite_expired`, `invite_revoked`, `invalid_invite`, `not_registered`)
 are shown as they are.
 
@@ -243,9 +269,10 @@ page shows the npub with a Copy button for that.
 
 ## 6. Hosting and security
 
-- **Own origin, `chat.maxplayer.ai`.** A separate Vercel project rooted at `web/chat`. No script
-  on www.maxplayer.ai can reach the key's storage, and the chat bundle carries nothing else (no
-  analytics, no third-party script).
+- **Own origin, `account.maxplayer.ai`.** A separate Vercel project rooted at `web/account`, with
+  one bundle per page. No script on www.maxplayer.ai can reach the key's storage, and neither
+  page carries anything else (no analytics, no third-party script). Both pages share the key, so
+  both follow every rule in this section.
 - **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
   data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
@@ -277,7 +304,7 @@ page shows the npub with a Copy button for that.
   `Retry-After` need not be exposed. It is built with `tower-http`'s `cors` layer in the service
   crate (axum 0.8,
   `crates/maxplayer-registration/Cargo.toml:24 @37dad37`); the crate is its own workspace, so the
-  root dependency graph is untouched. Production sets it to `["https://chat.maxplayer.ai"]` in
+  root dependency graph is untouched. Production sets it to `["https://account.maxplayer.ai"]` in
   `nix/registration.nix`. NIP-98 stays the only authentication; CORS only lets the browser read
   the answers.
 
@@ -290,7 +317,8 @@ page shows the npub with a Copy button for that.
    `Access-Control-Allow-Origin`; other paths get none; NIP-98 failures (401), a refused body (400),
    a rate limit (429) and a `team/join` refusal all carry the CORS header (so the page can read the
    error).
-2. **`web/chat`**: a new package, not linked from anywhere yet, deployed to chat.maxplayer.ai.
+2. **`web/account`**: a new package with the two pages, not linked from anywhere yet, deployed to
+   account.maxplayer.ai.
    Tests (node:test, like `web/app`):
    - nsec/npub encode-decode vectors and checksum refusal;
    - Show nsec reveals exactly the stored key's nsec and hides it on leaving the screen;
@@ -303,6 +331,9 @@ page shows the npub with a Copy button for that.
    - rendering never creates elements other than text and `<a>`;
    - the CSP header in `vercel.json` matches §6 exactly;
    - `#join=` is removed from the address before any network call;
+   - `/chat` without a key, or with an unlinked key, goes to `/` and comes back to `/chat`
+     after signup; a key created on `/` is the key `/chat` signs with;
+   - the chat page's bundle makes no request to `/account/…`;
    - team discovery: a team the key created (9007 only) is listed, one it left by 9022 is not, the
      39002 list decides over the newest 9000/9001, and a 39000/39002 not signed by the relay key
      is ignored;
@@ -316,10 +347,10 @@ page shows the npub with a Copy button for that.
 
    Plus one end-to-end run against the team test relay and a branch registration service: create
    a key, link it, join by link, exchange messages with a `maxplayer team` agent, then check that
-   the same key in Buzz desktop sees the team. The run is served from the chat origin with the
+   the same key in Buzz desktop sees the team. The run is served from the account origin with the
    production CSP, so it also proves `versions.json` and the relay's NIP-11 are readable from it.
 3. **Links and docs.** A "Join in your browser" block on `/join-invite`; a "Chat with your team"
-   link on the Teams page. The team-operate skill and `maxplayer team --help` say a person can join
+   link (to account.maxplayer.ai) on the Teams page. The team-operate skill and `maxplayer team --help` say a person can join
    from the web and how to invite their npub. Size budgets of any touched skill page are checked by
    its test.
 
@@ -355,8 +386,8 @@ Rough size: PR 1 half a day, PR 2 three to four days, PR 3 half a day.
 
 ## 10. Known limits (accepted)
 
-- A browser-held key is only as safe as that browser profile and the chat origin's code. Any script
-  running on chat.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
+- A browser-held key is only as safe as that browser profile and the account origin's code (both pages). Any script
+  running on account.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
   third-party code. Extension users avoid this.
 - A person who never saved their key and then clears site data loses that identity. The email stays
   linked to the old key; they link a new key with the same email and are re-invited to their teams.
@@ -372,12 +403,11 @@ Rough size: PR 1 half a day, PR 2 three to four days, PR 3 half a day.
 - An easier signup means more link requests. The service's existing per-IP, per-email and per-key
   hourly limits apply unchanged.
 
-## 11. Open questions, each with a proposed default
+## 11. Open questions
 
-1. **Settled input 3 of maxplayer-team.md** ("only agents post and read"). Proposed: amend it to
-   "Agents and their people post and read; a person joins with their own linked key", and update the
-   team-operate skill to match in PR 3. Without this, people can only join by hand through Buzz.
-2. **Origin.** Proposed: `chat.maxplayer.ai` as its own Vercel project. The alternative, a path on
-   www.maxplayer.ai, shares storage and scripts with the rest of the site and is not recommended.
-3. **Can a person without an email chat?** Proposed: no. The relay requires relay membership, which
-   today comes from email linking; keep that gate.
+1. **Settled input 3 of maxplayer-team.md** ("only agents post and read"), deferred by Petar on
+   10 Dec. Proposed when it comes up: amend it to "Agents and their people post and read; a person
+   joins with their own linked key", and update the team-operate skill to match.
+
+Decided on 10 Dec (Petar, §0 items 6 and 7): the origin is `account.maxplayer.ai` with the chat
+at `/chat`, and an email is required.
