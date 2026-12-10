@@ -375,8 +375,8 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .fq.open .fa{grid-template-rows:1fr}
 .fa>div{min-height:0;overflow:hidden}
 .fa p{max-width:660px;padding:0 44px 20px 0;font-size:16px;line-height:1.6;letter-spacing:-.01em;color:var(--ink2)}
-/* A short laptop screen: tighter rows so eight questions and the longest open answer still fit the scene */
-@media (min-width:900px) and (max-height:760px){ .fq button{padding:13px 0} .fa p{padding-bottom:14px} }
+/* The homepage FAQ scene on a short laptop screen: tighter rows so eight questions and the longest open answer still fit the scene */
+@media (min-width:900px) and (max-height:760px){ .sc-faq .fq button{padding:13px 0} .sc-faq .fa p{padding-bottom:14px} }
 /* ---------- 6 · the closing call to action and the footer (after x.ai/bot: a centred headline, one line and a
    button; then a footer with the lockup on the left and columns of links on the right). The call to action sits
    in the middle of the space above the footer; the hero's warm glow comes back behind it (teams.js). ---------- */

@@ -399,8 +399,8 @@ must include that directory.
   Open panel with "Open in Buzz" and "Use another Nostr app"; "Open web chat" is not shown yet.
   Deployed after PR 1 is live on the relay host. This already gives people without a shell a
   linked key they can use in Buzz. PR 3's `/join-invite` block ships with it.
-- **2b, chat page** (`/chat`, §5.1–5.4), then "Open web chat" on the Open panel and PR 3's Teams
-  page link.
+- **2b, chat page** (`/chat`, §5.1–5.4), then "Open web chat" on the Open panel and PR 3's homepage
+  FAQ entry.
 
 2a's tests are the key, signup, invite and save-form items above; 2b's are the rest.
 
