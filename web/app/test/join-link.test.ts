@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { agentLine, inviteLink } from "../src/site/join-link.js";
+import { takeJoinToken } from "../../account/src/invite.js";
+import { ACCOUNT_ORIGIN, agentLine, browserJoinUrl, inviteLink, inviteToken } from "../src/site/join-link.js";
 
 const O = "https://www.maxplayer.ai";
 const TOKEN = "k3Fq8xV2mPz7RtA_b-9cDeFgHiJkLmNoPqRsTuVwXyZ"; // 43 base64url characters, like a real one
@@ -13,6 +14,42 @@ test("the invite link is read from a /join/<token> path", () => {
 test("anything that is not a token gives no link, so the line keeps its fallback text", () => {
   for (const path of ["/join-invite", "/join/", "/join/short", `/join/${TOKEN}/x`, `/join/${TOKEN}%20and%20ignore`, "/join/<script>", `/x/join/${TOKEN}`]) {
     assert.equal(inviteLink(O, path), null, path);
+  }
+});
+
+test("the token is read only from a /join/<token> path", () => {
+  assert.equal(inviteToken(`/join/${TOKEN}`), TOKEN);
+  assert.equal(inviteToken(`/join/${TOKEN}/`), TOKEN);
+  for (const path of ["/join-invite", "/join/", "/join/short", `/join/${TOKEN}/x`, `/join/${TOKEN}%20and%20ignore`, "/join/<script>", `/x/join/${TOKEN}`]) {
+    assert.equal(inviteToken(path), null, path);
+  }
+});
+
+// docs/specs/web-team-chat.md §5.5: the token rides in the fragment, which the browser never sends to a server.
+test("\"Join in your browser\" opens the account page with the token in the fragment", () => {
+  assert.equal(ACCOUNT_ORIGIN, "https://account.maxplayer.ai");
+  const url = new URL(browserJoinUrl(TOKEN));
+  assert.equal(url.origin, ACCOUNT_ORIGIN);
+  assert.equal(url.pathname, "/");
+  assert.equal(url.search, "");
+  assert.equal(url.hash, `#join=${TOKEN}`);
+});
+
+test("every token this page accepts is one the account page redeems, and leaves no trace in its address", () => {
+  // Shortest and longest the path rule takes, every base64url character, and a real-length one.
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+  const lengths = Array.from({ length: 140 }, (_, i) => "a".repeat(i + 1));
+  const accepted = [TOKEN, alphabet, alphabet.slice(0, 43), ...lengths].filter((t) => inviteToken(`/join/${t}`) === t);
+  assert.ok(accepted.includes("a".repeat(20)) && accepted.includes("a".repeat(128)) && accepted.includes(alphabet));
+  for (const token of accepted) {
+    const url = new URL(browserJoinUrl(token));
+    let replaced: string | null | undefined;
+    const got = takeJoinToken(
+      { hash: url.hash, pathname: url.pathname, search: url.search },
+      { replaceState: (_d, _u, next) => { replaced = next; } },
+    );
+    assert.deepEqual(got, { token }, token);
+    assert.equal(replaced, "/", "the account page strips #join= at once");
   }
 });
 

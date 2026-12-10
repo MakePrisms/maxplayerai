@@ -71,6 +71,27 @@ test("the browser page says what Bob approved and links back to the homepage", (
   assert.equal((html.match(/class="jn-row"/g) ?? []).length, 1, "one row of marks");
 });
 
+// docs/specs/web-team-chat.md §5.5: a person can join without an agent, on the account page.
+test("the browser page offers \"Join in your browser\" under the agent's line, hidden until join.js has the token", () => {
+  const block = html.match(/<section class="jn-web" id="join-web"[^>]*>([\s\S]*?)<\/section>/);
+  assert.ok(block, "the block is on the page");
+  assert.match(block[0], /^<section[^>]*\shidden>/, "hidden until join.js reads a token");
+  for (const text of ["Or join in your browser", "Get a key, link your email and join this team, all in this browser.", "Then chat with the team in Buzz."]) {
+    assert.ok(block[1].includes(text), text);
+  }
+  const link = block[1].match(/<a class="btn" id="join-browser" href="([^"]+)" rel="([^"]+)">Join in your browser /);
+  assert.ok(link, "the link");
+  assert.equal(link[1], "https://account.maxplayer.ai/", "no token in the markup: join.js adds it to the fragment");
+  assert.deepEqual(link[2].split(" ").sort(), ["noopener", "noreferrer"]);
+  // Under the agent's line and its agents row, above what a team gets; the agent's steps stay as they are.
+  const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
+  assert.ok(at('id="join-line"') < at('id="join-web"') && at('class="jn-works"') < at('id="join-web"'));
+  assert.ok(at('id="join-web"') < at('<ul class="gets">') && at('id="join-web"') < at('<details class="jn-agent">'));
+  assert.match(css, /\.jn-web\[hidden\]\{display:none\}/, "[hidden] wins over the block's own display");
+  const js = readFileSync(join(root, "src", "join.ts"), "utf8");
+  assert.match(js, /webLink\.href = browserJoinUrl\(token\);\n\s*web\.hidden = false;/, "join.js sets the link before it shows the block");
+});
+
 test("the browser page carries join.md's steps for an agent that lands there, and redeems nothing", () => {
   const text = html.replace(/<[^>]+>/g, "").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/\s+/g, " ");
   for (const step of [
