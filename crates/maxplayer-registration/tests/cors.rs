@@ -254,6 +254,13 @@ async fn error_answers_carry_the_header_so_the_page_can_read_them() {
     );
     assert_eq!(acao(&r.headers), Some(PAGE));
 
+    // A wrong method (axum's own 405) on a browser route.
+    let r = app
+        .send("GET", api::PATH_LINK_REQUEST, None, None, &origin)
+        .await;
+    assert_eq!(r.status, 405, "{:?}", r.body);
+    assert_eq!(acao(&r.headers), Some(PAGE));
+
     // An oversized body is refused inside the same layer.
     let big = json!({ "code": "x".repeat(70 * 1024) });
     let r = post_from(&app, PAGE, &agent, api::PATH_LINK_CONFIRM, big).await;
@@ -269,6 +276,9 @@ async fn other_origins_get_no_allow_origin() {
         "https://account.maxplayer.ai.evil.example",
         "http://account.maxplayer.ai",
         "https://www.maxplayer.ai",
+        "https://Account.maxplayer.ai",
+        "https://account.maxplayer.ai:443",
+        "https://account.maxplayer.ai/",
         "null",
     ] {
         for (path, method) in BROWSER_ROUTES {
@@ -279,6 +289,11 @@ async fn other_origins_get_no_allow_origin() {
         let r = post_from(&app, origin, &Keys::generate(), api::PATH_TEAM_JOIN, body).await;
         assert_eq!(r.status, 403, "still served: CORS is not authentication");
         assert_eq!(acao(&r.headers), None, "{origin}");
+        // A shared cache must not hand this answer to the listed page (or the reverse).
+        assert!(
+            list(&r.headers, "vary").contains(&"origin".to_string()),
+            "{origin}"
+        );
     }
 }
 
