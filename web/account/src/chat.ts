@@ -553,10 +553,13 @@ export class ChatPage {
   private addMessages(events: Event[]): void {
     const room = this.room!;
     let added = false;
+    // One of my own pending rows is on screen for an event that just arrived (the relay's echo can
+    // come before its OK): the list has to be rebuilt to replace it.
+    let wasPending = false;
     for (const e of events) {
       if (!isTeamMessage(e, room.channel, this.inviteKey) || room.messages.has(e.id)) continue;
       room.messages.set(e.id, e);
-      room.outgoing.delete(e.id);
+      if (room.outgoing.delete(e.id)) wasPending = true;
       if (room.oldest === null || e.created_at < room.oldest) room.oldest = e.created_at;
       this.noteMessage(e);
       added = true;
@@ -568,7 +571,7 @@ export class ChatPage {
     // A live message newer than everything shown, with no pending rows below: append one row
     // instead of rebuilding the list.
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
-    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && this.list.querySelector(".msg")) {
+    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       this.list.appendChild(this.messageRow(fresh[0]!, null));
       room.lastShown = fresh[0]!;
@@ -697,7 +700,7 @@ export class ChatPage {
       this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, e.content)));
     if (out?.state === "pending") row.appendChild(this.el("p", { class: "fine status" }, "Sending…"));
     if (out?.state === "failed") {
-      row.appendChild(this.el("p", { class: "error status", role: "alert" }, "Not sent: " + out.reason + " ",
+      row.appendChild(this.el("p", { class: "error status", role: "alert" }, "Not sent: " + visibleText(out.reason) + " ",
         this.el("button", { type: "button", class: "btn ghost", onclick: () => void this.retry(out) }, "Retry")));
     }
     return row;
@@ -706,13 +709,17 @@ export class ChatPage {
   // ---------------------------------------------------------------- send and leave
 
   private async send(channel: string, text: string): Promise<void> {
-    let event: Event;
+    const event = await this.signMessage(channel, text);
+    if (event) await this.deliver(channel, event);
+  }
+
+  private async signMessage(channel: string, text: string): Promise<Event | null> {
     try {
-      event = await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000)));
+      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000)));
     } catch (e) {
-      return this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
+      this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
+      return null;
     }
-    await this.deliver(channel, event);
   }
 
   private async deliver(channel: string, event: Event): Promise<void> {
@@ -741,8 +748,11 @@ export class ChatPage {
   private async retry(out: Outgoing): Promise<void> {
     const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
     if (!channel) return;
+    const event = await this.signMessage(channel, out.event.content);
+    // Not signed (a locked extension, a cancelled prompt): the refused row and its Retry stay.
+    if (!event) return;
     this.outbox(channel).delete(out.event.id);
-    await this.send(channel, out.event.content);
+    await this.deliver(channel, event);
   }
 
   private async leave(channel: string): Promise<void> {

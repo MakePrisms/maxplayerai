@@ -200,8 +200,9 @@ test("older pages on scroll-up: inclusive until, de-duplicated", async () => {
   h.button("Load older messages").click();
   await h.until(() => texts(h).length === 70, "older page");
   assert.equal(new Set(texts(h)).size, 70, "no duplicates");
-  const older = w.h.relay.reqs.at(-1)!.filters[0]!;
-  assert.equal(typeof older.until, "number");
+  // Found by shape, not as the last REQ: a profile lookup for the new authors can come after it.
+  const older = w.h.relay.reqs.flatMap((r) => r.filters).find((f) => f["#h"]?.[0] === TEAM && f.kinds?.[0] === 9 && f.until !== undefined);
+  assert.equal(typeof older?.until, "number");
   await h.until(() => /Start of the team's history/.test(h.text()), "end of history");
   w.page.stop();
 });
@@ -529,3 +530,102 @@ test("review r1: bidi and invisible characters are shown escaped, and a link sto
   assert.equal(shown, "pay https://example.com/\\u{202e}gpj.exe now \\u{200b}hi");
   assert.ok(!/[\u202a-\u202e\u200b]/.test(shown));
 });
+
+test("review r2: stopping the page clears a CLOSED subscription's retry timer", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  // From here timers are recorded, not run, so the retry is still waiting when the page stops.
+  const timers = (w.page as any).env.timers as { setTimeout: Function; clearTimeout: Function };
+  const clearReal = timers.clearTimeout;
+  const made: object[] = [];
+  const cleared = new Set<unknown>();
+  timers.setTimeout = () => {
+    const t = {};
+    made.push(t);
+    return t;
+  };
+  timers.clearTimeout = (t: unknown) => {
+    cleared.add(t);
+    clearReal(t);
+  };
+  const sock = h.relay.open()[0]!;
+  sock.closeSubs((f) => f.some((x) => x["#h"]?.[0] === TEAM && x.kinds?.[0] === 9), "error: database read failed");
+  await h.until(() => made.length > 0, "a retry armed");
+  w.page.stop();
+  assert.ok(made.every((t) => cleared.has(t)), "every timer armed after the CLOSED was cleared");
+});
+
+test("review r2: my message echoed before its OK replaces the Sending row instead of adding a second one", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(msg(alice, TEAM, "earlier", T - 60));
+    },
+  });
+  const h = w.h;
+  await h.until(() => texts(h).includes("earlier") && !!h.root.querySelector("#compose"), "room open");
+  // The relay stores and echoes the event but its OK is late.
+  h.relay.silent = true;
+  (h.q("#compose") as HTMLTextAreaElement).value = "mine";
+  submit(h.q("form.send"));
+  await h.until(() => h.relay.published.length === 1, "stored and echoed");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(texts(h), ["earlier", "mine"]);
+  assert.ok(!/Sending…/.test(h.text()), h.text());
+  w.page.stop();
+});
+
+test("review r2: Retry that cannot sign keeps the refused row and its Retry, across a team switch", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, OTHER, "Other", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && teamsShown(h).length === 2, "composer");
+  h.relay.refuse = () => "rate-limited: slow down";
+  (h.q("#compose") as HTMLTextAreaElement).value = "keep me";
+  submit(h.q("form.send"));
+  await h.until(() => /Not sent: rate-limited/.test(h.text()), "refused");
+  const signer = (w.page as any).signer;
+  signer.sign = async () => {
+    throw new Error("the prompt was cancelled");
+  };
+  h.button("Retry").click();
+  await h.until(() => /Could not sign the message/.test(h.text()), "sign error shown");
+  w.page.open(OTHER);
+  w.page.open(TEAM);
+  await h.until(() => /Not sent: rate-limited/.test(h.text()), "refused row back");
+  assert.ok(h.button("Retry"));
+  assert.equal(h.relay.received.length, 1, "nothing else sent");
+  w.page.stop();
+});
+
+test("review r2: a refusal reason with bidi characters is shown escaped", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  h.relay.refuse = () => "blocked: \u202Egpj.exe";
+  (h.q("#compose") as HTMLTextAreaElement).value = "x";
+  submit(h.q("form.send"));
+  await h.until(() => /Not sent: blocked/.test(h.text()), "refused");
+  const status = h.q(".msg.failed .status").textContent!;
+  assert.ok(!status.includes("\u202E"), JSON.stringify(status));
+  assert.match(status, /\\u\{202e\}gpj\.exe/i);
+  w.page.stop();
+});
+

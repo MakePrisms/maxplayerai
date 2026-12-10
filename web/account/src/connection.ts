@@ -171,7 +171,12 @@ export class Connection {
     this.ws = null;
     this.authed = false;
     this.timers.clearTimeout(this.authTimer);
-    for (const s of this.live.values()) s.serial = null;
+    for (const s of this.live.values()) {
+      // A CLOSED retry belongs to the old socket: the next sign-in asks every subscription again.
+      this.timers.clearTimeout(s.retryTimer);
+      s.retryTimer = null;
+      s.serial = null;
+    }
     for (const q of this.queries) q.serial = null;
     this.bySerial.clear();
     for (const p of this.pending.values()) this.timers.clearTimeout(p.timer);
