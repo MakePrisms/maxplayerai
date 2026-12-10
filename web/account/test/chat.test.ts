@@ -629,3 +629,22 @@ test("review r2: a refusal reason with bidi characters is shown escaped", async 
   w.page.stop();
 });
 
+
+test("review r3: a refused leave shows the relay's reason with bidi characters escaped", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  h.relay.refuse = (ev) => (ev.kind === 9001 ? "blocked: \u202Egpj.exe" : null);
+  h.confirmAnswer.value = true;
+  h.button("Leave").click();
+  await h.until(() => /did not let you leave/.test(h.text()), "refused");
+  assert.ok(!h.text().includes("\u202E"));
+  assert.match(h.text(), /did not let you leave: blocked: \\u\{202e\}gpj\.exe/i);
+  w.page.stop();
+});
+

@@ -772,7 +772,7 @@ export class ChatPage {
     this.leaving = false;
     if (!r.ok) {
       this.renderRoomHeader();
-      return this.showError("The relay did not let you leave: " + r.reason);
+      return this.showError("The relay did not let you leave: " + visibleText(r.reason));
     }
     this.memberEvents.set(event.id, event);
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
