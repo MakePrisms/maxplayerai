@@ -235,6 +235,19 @@ location /account/ {
 `trust_x_real_ip = true` only behind this proxy. Otherwise clients could choose their own
 rate-limit bucket.
 
+### Browser pages (CORS)
+
+`cors_allowed_origins` (module option `corsAllowedOrigins`, default `["https://account.maxplayer.ai"]`;
+the crate's own default is empty) lists the browser origins whose pages may call
+`/account/link/request`, `/account/link/confirm`, `/account/status` and `/account/team/join`. For a
+listed origin those four routes answer the `OPTIONS` preflight and add
+`Access-Control-Allow-Origin: <origin>` and `Vary: Origin` to every answer, errors included, with
+`GET, POST`, `authorization, content-type`, a 600 s max-age and no credentials. Every other route,
+and every other origin, gets no CORS header. With the list empty the service sends none at all. It
+only lets the page read the answers: each call is still authenticated by its NIP-98 header. Check
+it after a deploy with
+`curl -si -X OPTIONS https://relay.maxplayer.ai/account/status -H 'Origin: https://account.maxplayer.ai' -H 'Access-Control-Request-Method: GET' | grep -i access-control`.
+
 ### Backups
 
 The module registers the database in `services.maxplayer.relay.backup.extraDatabases`. That adds a

@@ -37,6 +37,8 @@ sha2 = "0.10"
 # reaches Postgres over the local unix socket.
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "macros", "migrate", "chrono"] }
 subtle = "2.6"
+# Only the CORS layer for the four browser-facing routes (api.rs, `cors_allowed_origins`).
+tower-http = { version = "0.6", default-features = false, features = ["cors"] }
 tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync"] }
 toml = "0.8"
 tracing = "0.1"

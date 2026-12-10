@@ -29,6 +29,12 @@ pub struct Config {
     /// Use nginx's `X-Real-IP` for per-IP rate limits. Only enable behind a proxy
     /// that sets it; otherwise any client could pick its own rate-limit bucket.
     pub trust_x_real_ip: bool,
+    /// Browser origins (e.g. `https://account.maxplayer.ai`) that may call the four routes a web
+    /// page needs: link request, link confirm, status and team join. Empty (the default) sends no
+    /// CORS headers at all. Each entry is a bare origin exactly as a browser sends it in `Origin`
+    /// (scheme, host, optional port; no path, no trailing slash, no `*`). NIP-98 stays the only
+    /// authentication: CORS only lets the listed page read the answers.
+    pub cors_allowed_origins: Vec<String>,
     pub relay: RelayConfig,
     pub email: EmailConfig,
     pub legal: LegalConfig,
@@ -47,6 +53,7 @@ impl Default for Config {
                     .into(),
             max_db_connections: 4,
             trust_x_real_ip: false,
+            cors_allowed_origins: Vec::new(),
             relay: RelayConfig::default(),
             email: EmailConfig::default(),
             legal: LegalConfig::default(),
@@ -304,6 +311,19 @@ fn check_origin(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
+/// A browser `Origin` value: what `Url::origin()` serializes to, so `https://x/`, `https://X`,
+/// `https://x:443`, paths and `*` are refused rather than silently never matching.
+fn check_browser_origin(value: &str) -> Result<()> {
+    let url = url::Url::parse(value)
+        .with_context(|| format!("cors_allowed_origins entry {value:?} is not a URL"))?;
+    if !matches!(url.scheme(), "https" | "http") || url.origin().ascii_serialization() != value {
+        bail!(
+            "cors_allowed_origins entry {value:?} must be a bare origin like https://account.maxplayer.ai"
+        );
+    }
+    Ok(())
+}
+
 impl Config {
     pub fn from_toml(text: &str) -> Result<Self> {
         let cfg: Config = toml::from_str(text).context("invalid config TOML")?;
@@ -332,6 +352,9 @@ impl Config {
     pub fn validate(&self) -> Result<()> {
         check_origin("public_base_url", &self.public_base_url)?;
         check_origin("relay.base_url", &self.relay.base_url)?;
+        for origin in &self.cors_allowed_origins {
+            check_browser_origin(origin)?;
+        }
         if let Some(auth) = &self.relay.auth_base_url {
             check_origin("relay.auth_base_url", auth)?;
         }
@@ -433,6 +456,10 @@ mod tests {
         assert_eq!(cfg.email.from, "Maxplayer <noreply@mail.maxplayer.ai>");
         assert!(!cfg.sync.reconcile_removals);
         assert!(!cfg.trust_x_real_ip);
+        assert!(
+            cfg.cors_allowed_origins.is_empty(),
+            "CORS is off by default"
+        );
         assert!(cfg.database_url.contains("maxplayer_registration"));
         assert_eq!(
             cfg.legal.terms_url_for("20261029"),
@@ -479,6 +506,31 @@ mod tests {
             "[teams]\nmax_link_ttl_secs = 3600",
         ] {
             assert!(Config::from_toml(teams).is_err(), "{teams}");
+        }
+    }
+
+    #[test]
+    fn cors_origins_must_be_exact_browser_origins() {
+        let cfg = Config::from_toml(
+            "cors_allowed_origins = [\"https://account.maxplayer.ai\", \"http://127.0.0.1:5173\"]",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.cors_allowed_origins,
+            ["https://account.maxplayer.ai", "http://127.0.0.1:5173"]
+        );
+        for bad in [
+            "*",
+            "null",
+            "account.maxplayer.ai",
+            "https://account.maxplayer.ai/",
+            "https://account.maxplayer.ai/chat",
+            "https://Account.maxplayer.ai",
+            "https://account.maxplayer.ai:443",
+            "ftp://account.maxplayer.ai",
+        ] {
+            let toml = format!("cors_allowed_origins = [{bad:?}]");
+            assert!(Config::from_toml(&toml).is_err(), "{bad}");
         }
     }
 

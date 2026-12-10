@@ -37,6 +37,7 @@ let
         public_base_url = cfg.publicBaseUrl;
         database_url = "postgresql:///${cfg.database}?host=/run/postgresql&user=${cfg.user}";
         trust_x_real_ip = true;
+        cors_allowed_origins = cfg.corsAllowedOrigins;
         relay = {
           base_url = "http://127.0.0.1:${toString config.services.maxplayer.relay.port}";
           auth_base_url = cfg.publicBaseUrl;
@@ -71,6 +72,15 @@ in
       description = ''
         Public origin. NIP-98 `u` tags from clients must be <this>/account/..., and the service signs
         its own 9030/9031 for <this>/events (sent to the relay's loopback port with this Host header).
+      '';
+    };
+    corsAllowedOrigins = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ "https://account.maxplayer.ai" ];
+      description = ''
+        Browser origins whose pages may call link request, link confirm, status and team join
+        (preflight answered, Access-Control-Allow-Origin on every answer). Bare origins, no trailing
+        slash. [] = no CORS headers. NIP-98 stays the only authentication.
       '';
     };
     relayPubkey = lib.mkOption {
