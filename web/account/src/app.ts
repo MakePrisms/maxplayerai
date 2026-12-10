@@ -1,0 +1,656 @@
+/**
+ * The account page (spec §2–§5.5, PR 2a): key, saving it, signup, invite links and the Open panel.
+ * Everything is injected through Env so tests can run the real flow against fakes.
+ */
+import type { WindowNostr } from "nostr-tools/nip07";
+import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
+import { buzzConnectUrl, SUPPORT_EMAIL } from "./config.ts";
+import { h, clear, type Child } from "./dom.ts";
+import { PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
+import { createKey, keyFileName, keyFileText, npubOf, nsecOf, parseKeyFile, parseNsec } from "./keys.ts";
+import { looksLikeEmail, normalizeCode, normalizeLabel } from "./label.ts";
+import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal.ts";
+import { newest, profileWithName, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
+import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
+import { KeyStore, type StoredKey } from "./store.ts";
+import { waitForMembership } from "./wait.ts";
+
+export interface Env {
+  doc: Document;
+  root: HTMLElement;
+  location: LocationLike;
+  history: HistoryLike;
+  session: Storage;
+  local: Storage;
+  idb: IDBFactory;
+  fetch: FetchLike;
+  socket: SocketFactory;
+  nostr(): WindowNostr | undefined;
+  copy(text: string): Promise<boolean>;
+  download(name: string, text: string): void;
+  storeCredential(id: string, password: string): Promise<void>;
+  sleep(ms: number): Promise<void>;
+  confirm(question: string): boolean;
+  now(): number;
+  relayUrl: string;
+  registrationUrl: string;
+  versionsUrl: string;
+}
+
+export const SAVED_THIS_SESSION = "maxplayer-account.saved-this-session";
+export const BUZZ_EXPLAINER_SEEN = "maxplayer-account.buzz-explainer-seen";
+export const BUZZ_DOWNLOAD_URL = "https://buzz.xyz/";
+export const KEY_STAYS = "Your key stays in this browser. It is never sent to Maxplayer or anyone else; only signatures made with it are.";
+export const NSEC_WARNING = "Anyone who has this text can post as you. Never paste it into a chat or send it to anyone.";
+
+interface SignupDraft { label: string; email: string; versions: LegalVersions }
+
+export class App {
+  private readonly store: KeyStore;
+  private key: StoredKey | null = null;
+  private signer: Signer | null = null;
+  private api: Registration | null = null;
+  private label: string | null = null;
+  private relayMember: RelayMember | null = null;
+  private joined: { channel: string; name: string | null } | null = null;
+  private joinError: string | null = null;
+  private inviteBroken = false;
+  private screen = 0;
+  private draft: SignupDraft | null = null;
+
+  constructor(private readonly env: Env, join: JoinFragment) {
+    this.store = new KeyStore(env.idb);
+    if (join && "token" in join) env.session.setItem(PENDING_JOIN_KEY, join.token);
+    if (join && "invalid" in join) this.inviteBroken = true;
+  }
+
+  // ---------------------------------------------------------------- rendering
+
+  private el = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Parameters<typeof h>[2] = {}, ...c: Child[]) => h(this.env.doc, tag, attrs, ...c);
+
+  /** Replaces the whole screen. Anything shown before (a revealed nsec included) is gone. */
+  private show(title: string, ...body: Child[]): number {
+    const id = ++this.screen;
+    clear(this.env.root);
+    this.env.root.appendChild(this.el("section", { class: "card", "aria-labelledby": "screen-title" }, this.el("h1", { id: "screen-title" }, title), ...body));
+    this.env.doc.title = title + " · Maxplayer account";
+    return id;
+  }
+
+  private current(id: number): boolean {
+    return id === this.screen;
+  }
+
+  private p(text: string, cls?: string): HTMLParagraphElement {
+    return this.el("p", cls ? { class: cls } : {}, text);
+  }
+
+  private errorLine(): HTMLParagraphElement {
+    return this.el("p", { class: "error", role: "alert", hidden: true });
+  }
+
+  private setError(line: HTMLElement, text: string | null): void {
+    line.textContent = text ?? "";
+    line.hidden = !text;
+  }
+
+  private button(text: string, onclick: () => void, cls = "btn"): HTMLButtonElement {
+    return this.el("button", { type: "button", class: cls, onclick }, text);
+  }
+
+  // ---------------------------------------------------------------- start
+
+  async start(): Promise<void> {
+    this.show("Loading…");
+    try {
+      this.key = await this.store.load();
+    } catch (e) {
+      this.show("This browser cannot store a key", this.p("This page keeps your key in the browser's site storage, and the browser refused it (" + String(e) + "). Private windows and some privacy settings do that. Try a normal window."));
+      return;
+    }
+    if (!this.key) return this.welcome();
+    if (this.key.type === "local") {
+      this.useSigner(localSigner(this.key.secretKey));
+      if (this.key.savedAt === null) return this.saveScreen(true);
+      return this.afterKey();
+    }
+    return this.extensionReturn(this.key.pubkey);
+  }
+
+  private useSigner(signer: Signer): void {
+    this.signer = signer;
+    this.api = new Registration(this.env.registrationUrl, signer, this.env.fetch);
+  }
+
+  /** NIP-07 extensions inject window.nostr a moment after load. */
+  private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
+    for (let waited = 0; ; waited += 100) {
+      const n = this.env.nostr();
+      if (n || waited >= ms) return n;
+      await this.env.sleep(100);
+    }
+  }
+
+  private async extensionReturn(pubkey: string): Promise<void> {
+    const id = this.show("Connecting to your Nostr extension…");
+    const nostr = await this.waitForExtension();
+    if (!this.current(id)) return;
+    if (!nostr) return this.extensionMissing(pubkey, "This page uses the key in your Nostr extension, and no extension answered. Unlock or turn it back on, then try again.");
+    let pk: string;
+    try {
+      pk = await extensionPubkey(nostr);
+    } catch (e) {
+      return this.extensionMissing(pubkey, (e as Error).message);
+    }
+    if (pk !== pubkey) return this.extensionMissing(pubkey, "Your Nostr extension now holds a different key (" + npubOf(pk) + ") than the one this page signed up with. Switch it back, or sign out here to use the new one.");
+    this.useSigner(extensionSigner(nostr, pubkey));
+    return this.afterKey();
+  }
+
+  /** Never silently replaced by a new key (spec §8). */
+  private extensionMissing(pubkey: string, why: string): void {
+    this.show("Your Nostr extension is needed",
+      this.p(why),
+      this.p("Key: " + npubOf(pubkey), "mono"),
+      this.el("div", { class: "row" },
+        this.button("Try again", () => void this.extensionReturn(pubkey)),
+        this.button("Sign out of this page", () => void this.signOutExtension(), "btn ghost")));
+  }
+
+  // ---------------------------------------------------------------- key choice (§3.1)
+
+  private welcome(): void {
+    const ext = this.env.nostr();
+    const err = this.errorLine();
+    const id = this.show("Your Maxplayer account",
+      this.inviteNote(),
+      this.p("Get a key, link your email and join your team. Nothing to install."),
+      this.button("Create a new key", () => void this.createKey(), "btn primary"),
+      ext ? this.el("button", { type: "button", class: "btn", "data-ext": true, onclick: () => void this.useExtension(err) }, "Use my Nostr extension") : null,
+      this.button("I already have a key", () => this.importScreen(), "btn"),
+      err,
+      this.p("Your key is a Nostr key: the same key works in Buzz and other Nostr apps.", "fine"));
+    if (!ext) {
+      // An extension that injects late still gets its button.
+      void this.waitForExtension().then((n) => {
+        if (n && this.current(id)) this.welcome();
+      });
+    }
+  }
+
+  private inviteNote(): Child {
+    if (this.inviteBroken) return this.p("That invite link is not complete. Ask for the link again, or copy all of it.", "note warn");
+    if (this.env.session.getItem(PENDING_JOIN_KEY)) return this.p("You're joining a team. Set up your account first; it takes a minute.", "note");
+    return null;
+  }
+
+  private async createKey(): Promise<void> {
+    const sk = createKey();
+    this.key = { type: "local", secretKey: sk, savedAt: null };
+    await this.store.save(this.key);
+    this.useSigner(localSigner(sk));
+    this.saveScreen(true);
+  }
+
+  private async useExtension(err: HTMLElement): Promise<void> {
+    const nostr = this.env.nostr();
+    if (!nostr) return this.setError(err, "No Nostr extension found.");
+    try {
+      const pk = await extensionPubkey(nostr);
+      this.key = { type: "extension", pubkey: pk };
+      await this.store.save(this.key);
+      this.useSigner(extensionSigner(nostr, pk));
+      await this.afterKey();
+    } catch (e) {
+      this.setError(err, e instanceof ExtensionError ? e.message : String(e));
+    }
+  }
+
+  private importScreen(): void {
+    const err = this.errorLine();
+    const preview = this.el("div", { class: "preview", hidden: true });
+    let parsed: Uint8Array | null = null;
+    const field = this.el("input", { type: "password", id: "import-nsec", name: "password", autocomplete: "current-password", spellcheck: "false", autocapitalize: "off", placeholder: "nsec1…", "aria-describedby": "key-stays" });
+    const check = (r: ReturnType<typeof parseNsec>) => {
+      parsed = null;
+      clear(preview);
+      preview.hidden = true;
+      if (!r.ok) return this.setError(err, r.error);
+      this.setError(err, null);
+      parsed = r.secretKey;
+      preview.hidden = false;
+      preview.append(this.p("This key's public key (npub). Compare it with your other app:"), this.p(r.npub, "mono"), this.button("Use this key", () => void this.importKey()));
+    };
+    const file = this.el("input", { type: "file", id: "import-file", accept: ".txt,text/plain" });
+    file.addEventListener("change", async () => {
+      const f = file.files?.[0];
+      if (!f) return;
+      check(parseKeyFile(new Uint8Array(await f.arrayBuffer())));
+    });
+    const form = this.el("form", { method: "post", class: "stack", autocomplete: "on" },
+      this.el("label", { for: "import-nsec" }, "Paste your nsec"),
+      field,
+      this.el("button", { type: "submit", class: "btn" }, "Check key"));
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      check(parseNsec(field.value));
+    });
+    field.addEventListener("input", () => {
+      if (field.value.trim().length >= 63) check(parseNsec(field.value));
+    });
+    this.show("I already have a key",
+      this.el("p", { id: "key-stays", class: "note" }, KEY_STAYS),
+      form,
+      this.el("label", { for: "import-file" }, "Or choose a key file"),
+      file,
+      err,
+      preview,
+      this.p("From Buzz: Settings → Buzz → Identity, click your private key and choose Copy.", "fine"),
+      this.button("Back", () => this.welcome(), "btn ghost"));
+    this.importKey = async () => {
+      if (!parsed) return;
+      const sk = parsed;
+      field.value = "";
+      // An imported key is already saved somewhere: the person just pasted it from there.
+      this.key = { type: "local", secretKey: sk, savedAt: this.env.now() };
+      await this.store.save(this.key);
+      this.useSigner(localSigner(sk));
+      await this.afterKey();
+    };
+  }
+
+  private importKey: () => Promise<void> = async () => {};
+
+  // ---------------------------------------------------------------- saving (§3.2)
+
+  /**
+   * The three ways to save a local key. `gate` is the first-time screen: Continue stays disabled
+   * until one save action is done and the person confirms.
+   */
+  private saveScreen(gate: boolean): void {
+    if (this.key?.type !== "local") return void this.settings();
+    const sk = this.key.secretKey;
+    const pk = this.signer!.pubkey;
+    let acted = false;
+    const confirm = this.el("input", { type: "checkbox", id: "saved-confirm" });
+    const cont = this.el("button", { type: "button", class: "btn primary", disabled: true }, "Continue");
+    const refresh = () => {
+      cont.disabled = !(acted && confirm.checked);
+    };
+    const onSaved = () => {
+      acted = true;
+      this.env.session.setItem(SAVED_THIS_SESSION, "1");
+      refresh();
+    };
+    confirm.addEventListener("change", refresh);
+    cont.addEventListener("click", async () => {
+      await this.store.markSaved(this.env.now());
+      if (this.key?.type === "local") this.key = { ...this.key, savedAt: this.env.now() };
+      await this.afterKey();
+    });
+    this.show(gate ? "Save your key" : "Save your key again",
+      this.p("Your key is your account. It lives only in this browser: if this browser's data is cleared and you have no copy, the account is gone. Save it one of these ways:"),
+      this.passwordManagerForm(pk, sk, onSaved),
+      this.el("div", { class: "opt" },
+        this.el("h2", {}, "Download key file"),
+        this.p("A small text file. Buzz can import it as is."),
+        this.button("Download " + keyFileName(pk), () => {
+          this.env.download(keyFileName(pk), keyFileText(sk));
+          onSaved();
+        })),
+      this.el("div", { class: "opt" }, this.el("h2", {}, "Show nsec"), this.showNsec(sk, onSaved)),
+      gate ? this.el("div", { class: "confirm" }, this.el("label", { for: "saved-confirm" }, confirm, " I saved my key somewhere safe")) : null,
+      gate ? cont : this.button("Done", () => this.settings(), "btn"));
+  }
+
+  /**
+   * A real form so browser and third-party password managers offer to save the npub/nsec pair.
+   * It has no action and its submit handler always calls preventDefault, so it never navigates and
+   * the nsec never lands in a URL, the history or a server log. It is removed after the submit,
+   * which some managers wait for before they offer to save.
+   */
+  private passwordManagerForm(pk: string, sk: Uint8Array, onSaved: () => void): HTMLElement {
+    const box = this.el("div", { class: "opt" }, this.el("h2", {}, "Save to password manager"));
+    const npub = npubOf(pk);
+    const form = this.el("form", { method: "post", id: "pm-form", class: "stack", autocomplete: "on" },
+      this.el("label", { for: "pm-user" }, "Account (your public key)"),
+      this.el("input", { type: "text", id: "pm-user", name: "username", autocomplete: "username", readonly: true, value: npub }),
+      this.el("label", { for: "pm-pass" }, "Key (your nsec)"),
+      this.el("input", { type: "password", id: "pm-pass", name: "password", autocomplete: "new-password", readonly: true, value: nsecOf(sk) }),
+      this.el("button", { type: "submit", class: "btn" }, "Save to password manager"));
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      void this.env.storeCredential(npub, nsecOf(sk)).catch(() => {});
+      form.remove();
+      box.append(this.p("If your browser or password manager offered to save it, accept. If nothing appeared, use one of the other ways too: this page cannot see whether it was saved.", "note"));
+      onSaved();
+    });
+    box.append(form, this.p("A password manager that syncs to the cloud keeps the key there too.", "fine"));
+    return box;
+  }
+
+  /** Reveal-on-click. Leaving the screen removes it with everything else (show() clears the root). */
+  private showNsec(sk: Uint8Array, onShown: () => void = () => {}): HTMLElement {
+    const box = this.el("div", { class: "nsec" });
+    const reveal = this.button("Show nsec", () => {
+      reveal.remove();
+      const field = this.el("input", { type: "text", id: "nsec-field", readonly: true, value: nsecOf(sk), spellcheck: "false", "aria-label": "Your nsec" });
+      const copied = this.el("span", { class: "fine", role: "status" });
+      box.append(
+        this.p(NSEC_WARNING, "warn"),
+        this.el("div", { class: "row" }, field, this.button("Copy", async () => {
+          field.select();
+          copied.textContent = (await this.env.copy(field.value)) ? "Copied." : "Select the text and copy it.";
+          onShown();
+        })),
+        copied,
+        this.button("Hide", () => {
+          clear(box);
+          box.append(reveal);
+        }, "btn ghost"));
+      onShown();
+    });
+    box.append(reveal);
+    return box;
+  }
+
+  // ---------------------------------------------------------------- signup (§4)
+
+  private async afterKey(): Promise<void> {
+    const id = this.show("Checking your account…");
+    let status;
+    try {
+      status = await this.api!.status();
+    } catch (e) {
+      if (!this.current(id)) return;
+      return this.retryScreen("Could not check your account", errorText(e), () => void this.afterKey());
+    }
+    if (!this.current(id)) return;
+    if (!status.registered) return this.signupScreen();
+    this.label = status.label;
+    this.relayMember = status.relay_member;
+    if (status.relay_member === "added") return this.finish(false);
+    return this.finishing();
+  }
+
+  private async signupScreen(): Promise<void> {
+    const id = this.show("Loading…");
+    let versions: LegalVersions;
+    try {
+      versions = await fetchVersions(this.env.versionsUrl, this.env.fetch);
+    } catch (e) {
+      if (!this.current(id)) return;
+      return this.retryScreen("Could not load the Terms", errorText(e), () => void this.signupScreen());
+    }
+    if (!this.current(id)) return;
+    const err = this.errorLine();
+    const name = this.el("input", { type: "text", id: "su-name", name: "nickname", autocomplete: "nickname", maxlength: 64, required: true, value: this.draft?.label ?? "" });
+    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? "" });
+    const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
+    const submit = this.el("button", { type: "submit", class: "btn primary" }, "Send code");
+    const form = this.el("form", { method: "post", class: "stack", novalidate: true },
+      this.el("label", { for: "su-name" }, "Your name"),
+      name,
+      this.p("Public: it is your name in every team. Letters, digits, spaces, . _ and - only.", "fine"),
+      this.el("label", { for: "su-email" }, "Email"),
+      email,
+      this.p("We send a 6-digit code to it. Your email is never shown to your team.", "fine"),
+      this.el("label", { for: "su-terms", class: "check" }, agree, " I agree to the ",
+        this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms"), " and ",
+        this.el("a", { href: privacyUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Privacy Policy"), "."),
+      submit, err);
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const label = normalizeLabel(name.value);
+      if (!label) return this.setError(err, "Use 1–64 letters, digits, spaces, dots, underscores or dashes for your name.");
+      if (!looksLikeEmail(email.value)) return this.setError(err, "That email address does not look right.");
+      if (!agree.checked) return this.setError(err, "Agree to the Terms and Privacy Policy to continue.");
+      this.setError(err, null);
+      submit.disabled = true;
+      const draft = { label, email: email.value.trim(), versions };
+      try {
+        await this.api!.linkRequest({ email: draft.email, label, terms_version: versions.terms, privacy_version: versions.privacy });
+      } catch (e) {
+        submit.disabled = false;
+        return this.setError(err, errorText(e));
+      }
+      this.draft = draft;
+      this.codeScreen();
+    });
+    this.show("Link your email",
+      this.inviteNote(),
+      form,
+      this.p("Signed in as " + npubOf(this.signer!.pubkey), "fine mono"),
+      this.button("Settings", () => this.settings(), "btn ghost"));
+  }
+
+  private codeScreen(): void {
+    const d = this.draft!;
+    const err = this.errorLine();
+    const code = this.el("input", { type: "text", id: "su-code", name: "one-time-code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: 7, required: true });
+    const submit = this.el("button", { type: "submit", class: "btn primary" }, "Confirm");
+    const form = this.el("form", { method: "post", class: "stack", novalidate: true },
+      this.el("label", { for: "su-code" }, "6-digit code"), code, submit, err);
+    form.addEventListener("submit", async (ev) => {
+      ev.preventDefault();
+      const c = normalizeCode(code.value);
+      if (!c) return this.setError(err, "The code is 6 digits.");
+      submit.disabled = true;
+      try {
+        const linked = await this.api!.linkConfirm(c);
+        this.label = linked.label;
+        this.relayMember = linked.relay_member;
+      } catch (e) {
+        submit.disabled = false;
+        if (e instanceof ApiError && (e.code === "code_expired" || e.code === "too_many_attempts" || e.code === "no_pending_code")) {
+          this.setError(err, errorText(e) + " Send a new code.");
+        } else this.setError(err, errorText(e));
+        return;
+      }
+      if (this.relayMember === "added") await this.finish(false);
+      else await this.finishing();
+    });
+    const resendErr = this.errorLine();
+    this.show("Check your email",
+      this.p("We sent a 6-digit code to " + d.email + ". Enter it here."),
+      form,
+      this.el("div", { class: "row" },
+        this.button("Send a new code", async () => {
+          try {
+            await this.api!.linkRequest({ email: d.email, label: d.label, terms_version: d.versions.terms, privacy_version: d.versions.privacy });
+            this.setError(resendErr, "A new code is on its way.");
+          } catch (e) {
+            this.setError(resendErr, errorText(e));
+          }
+        }, "btn ghost"),
+        this.button("Change email or name", () => void this.signupScreen(), "btn ghost")),
+      resendErr);
+  }
+
+  /** §4 step 4: wait until the relay accepts the key. */
+  private async finishing(): Promise<void> {
+    const id = this.show("Finishing setup…", this.p("Adding your key to the Maxplayer relay. This usually takes a few seconds."), this.el("div", { class: "spinner", "aria-hidden": "true" }));
+    let session: RelaySession | null = null;
+    const outcome = await waitForMembership({
+      status: async () => {
+        const s = await this.api!.status();
+        return s.registered ? s.relay_member : "unknown";
+      },
+      trySignIn: async () => {
+        const r = await signIn(this.env.relayUrl, this.signer!, this.env.socket);
+        if (r.ok) session = r.session;
+        return r.ok;
+      },
+      sleep: (ms) => this.env.sleep(ms),
+      now: () => this.env.now(),
+    });
+    if (!this.current(id)) {
+      (session as RelaySession | null)?.close();
+      return;
+    }
+    if (outcome.state === "added") return this.finish(true, session);
+    if (outcome.state === "pending") {
+      const again = this.show("Finishing setup…",
+        this.p("The relay has not added your key yet. This page keeps trying; you can leave it open."),
+        this.el("div", { class: "spinner", "aria-hidden": "true" }));
+      await this.env.sleep(15_000);
+      if (this.current(again)) return this.finishing();
+      return;
+    }
+    this.show("Setup did not finish",
+      this.p("Your email is linked, but the relay has no record of adding your key, so waiting will not fix it. Write to " + SUPPORT_EMAIL + " with your public key:"),
+      this.p(npubOf(this.signer!.pubkey), "mono"),
+      this.button("Try again", () => void this.finishing()));
+  }
+
+  /** Name (kind 0), then the pending invite, then the Open panel. */
+  private async finish(waited: boolean, session: RelaySession | null = null): Promise<void> {
+    const id = this.show("Almost done…");
+    if (!session && (waited || this.label)) {
+      const r = await signIn(this.env.relayUrl, this.signer!, this.env.socket);
+      if (r.ok) session = r.session;
+    }
+    if (session && this.label) {
+      try {
+        const mine = await session.query([{ kinds: [0], authors: [this.signer!.pubkey], limit: 1 }], 5000);
+        const tmpl = profileWithName(newest(mine.filter((e) => e.pubkey === this.signer!.pubkey)), this.label);
+        if (tmpl) await session.publish(this.signer!, tmpl, 5000);
+      } catch {
+        /* best effort, like the CLI: the name can be set later */
+      }
+    }
+    const token = this.env.session.getItem(PENDING_JOIN_KEY);
+    if (token) {
+      try {
+        const joined = await this.api!.teamJoin(token);
+        this.env.session.removeItem(PENDING_JOIN_KEY);
+        this.joined = { channel: joined.channel, name: null };
+        this.joinError = null;
+        if (session) this.joined.name = await teamName(session, joined.channel, this.env).catch(() => null);
+      } catch (e) {
+        if (e instanceof ApiError && ["invite_expired", "invite_revoked", "invalid_invite"].includes(e.code)) this.env.session.removeItem(PENDING_JOIN_KEY);
+        this.joinError = errorText(e);
+      }
+    }
+    session?.close();
+    if (!this.current(id)) return;
+    this.openPanel();
+  }
+
+  // ---------------------------------------------------------------- Open panel (§2, §5.4)
+
+  private openPanel(): void {
+    const npub = npubOf(this.signer!.pubkey);
+    const copied = this.el("span", { class: "fine", role: "status" });
+    const seen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
+    const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
+    this.show(this.label ? "You're set, " + this.label : "You're set",
+      this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it in Buzz below.") : null,
+      this.joinError ? this.el("div", { class: "note warn", role: "alert" }, "Joining the team did not work: " + this.joinError,
+        retryJoin ? this.button("Try again", () => void this.finish(false), "btn ghost") : null) : null,
+      this.relayMember && this.relayMember !== "added" ? this.p("The relay is still adding your key; Buzz can sign in once it has.", "note") : null,
+      this.el("div", { class: "opt" },
+        this.el("h2", {}, "Open in Buzz"),
+        this.p("Chat with your team in the Buzz desktop app, with this same key."),
+        seen
+          ? this.el("a", { class: "btn primary", href: buzzConnectUrl(this.env.relayUrl) }, "Open in Buzz")
+          : this.button("Open in Buzz", () => this.buzzExplainer(), "btn primary"),
+        this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ".")),
+      this.el("div", { class: "opt" },
+        this.el("h2", {}, "Use another Nostr app"),
+        this.key?.type === "local" ? this.p("Paste your nsec into the app's \"use an existing key\" option.") : this.p("Your Nostr extension holds this key; use it in that app."),
+        this.key?.type === "local" ? this.showNsec(this.key.secretKey) : null),
+      this.el("div", { class: "opt" },
+        this.el("h2", {}, "Your public key"),
+        this.p("Someone can add you to a team with: maxplayer team invite <team> " + npub, "fine"),
+        this.el("div", { class: "row" }, this.el("code", { class: "mono", id: "npub" }, npub),
+          this.button("Copy", async () => {
+            copied.textContent = (await this.env.copy(npub)) ? "Copied." : "Select the text and copy it.";
+          }, "btn ghost")),
+        copied),
+      this.button("Settings", () => this.settings(), "btn ghost"));
+  }
+
+  /** §3.4: shown before the first "Open in Buzz". */
+  private buzzExplainer(): void {
+    const local = this.key?.type === "local" ? this.key.secretKey : null;
+    this.show("Buzz must use the same key",
+      this.p("Buzz needs this same key to see your team. In Buzz, choose Join with an invite link, then Use an existing key, and paste your nsec or choose your key file. If Buzz already has a key of its own, that key is a different account."),
+      local ? this.showNsec(local) : this.p("Your key is in your Nostr extension. Buzz cannot use an extension; it needs the nsec from the app that made the key.", "note warn"),
+      local ? this.button("Download key file", () => this.env.download(keyFileName(this.signer!.pubkey), keyFileText(local)), "btn") : null,
+      this.el("a", { class: "btn primary", href: buzzConnectUrl(this.env.relayUrl), id: "buzz-go", onclick: () => this.env.local.setItem(BUZZ_EXPLAINER_SEEN, "1") }, "Open in Buzz"),
+      this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ". Buzz on phones is not tested yet."),
+      this.button("Back", () => this.openPanel(), "btn ghost"));
+  }
+
+  // ---------------------------------------------------------------- settings
+
+  private settings(): void {
+    const err = this.errorLine();
+    const savedNow = this.env.session.getItem(SAVED_THIS_SESSION) === "1";
+    const local = this.key?.type === "local" ? this.key.secretKey : null;
+    this.show("Settings",
+      this.p("Public key: " + npubOf(this.signer!.pubkey), "mono"),
+      local
+        ? this.el("div", { class: "opt" }, this.el("h2", {}, "Your key"), this.button("Save your key", () => this.saveScreen(false)), this.showNsec(local))
+        : this.p("Your Nostr extension holds your key. There is nothing to save here.", "note"),
+      this.el("div", { class: "opt" },
+        this.el("h2", {}, "Sign out"),
+        local && !savedNow ? this.p("Save your key first (this session): signing out deletes it from this browser.", "fine") : null,
+        this.el("button", { type: "button", class: "btn danger", id: "sign-out", disabled: !!local && !savedNow, onclick: () => {
+          if (!this.env.confirm("Sign out? This browser forgets the key.")) return;
+          void this.signOut(err);
+        } }, "Sign out")),
+      err,
+      this.button("Back", () => (this.label ? this.openPanel() : void this.afterKey()), "btn ghost"));
+  }
+
+  private async signOut(err: HTMLElement): Promise<void> {
+    if (this.key?.type === "local" && this.env.session.getItem(SAVED_THIS_SESSION) !== "1") {
+      return this.setError(err, "Save your key first: Save your key or Show nsec, then sign out.");
+    }
+    await this.store.clear();
+    this.reset();
+    this.welcome();
+  }
+
+  private async signOutExtension(): Promise<void> {
+    await this.store.clear();
+    this.reset();
+    this.welcome();
+  }
+
+  private reset(): void {
+    this.key = null;
+    this.signer = null;
+    this.api = null;
+    this.label = null;
+    this.relayMember = null;
+    this.joined = null;
+    this.joinError = null;
+    this.draft = null;
+  }
+
+  private retryScreen(title: string, why: string, retry: () => void): void {
+    this.show(title, this.p(why), this.button("Try again", retry));
+  }
+}
+
+/** The team's name from its kind 39000, trusted only when the relay's own key (NIP-11 self) signed it. */
+export async function teamName(session: RelaySession, channel: string, env: Pick<Env, "fetch" | "relayUrl">): Promise<string | null> {
+  const self = await relaySelf(env.relayUrl, env.fetch);
+  if (!self) return null;
+  const evs = await session.query([{ kinds: [39000], "#d": [channel], authors: [self] }], 5000);
+  const ev = newest(evs.filter((e) => e.pubkey === self && e.tags.some((t) => t[0] === "d" && t[1] === channel)));
+  const name = ev?.tags.find((t) => t[0] === "name")?.[1];
+  // The same rule `maxplayer team` applies to a team name (team_name in maxplayer-team).
+  return typeof name === "string" ? normalizeLabel(name) : null;
+}
+
+export async function relaySelf(relayUrl: string, fetchImpl: FetchLike): Promise<string | null> {
+  const http = relayUrl.replace(/^ws/, "http");
+  const res = await fetchImpl(http, { headers: { accept: "application/nostr+json" }, credentials: "omit", referrerPolicy: "no-referrer" });
+  if (!res.ok) return null;
+  const doc = (await res.json()) as { self?: unknown };
+  return typeof doc.self === "string" && /^[0-9a-f]{64}$/.test(doc.self) ? doc.self : null;
+}

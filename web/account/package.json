@@ -1,0 +1,27 @@
+{
+  "name": "maxplayer-account",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "description": "account.maxplayer.ai: a browser-held Nostr key, email linking and team invite links. Static, no third-party scripts.",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && node --import tsx --test test/*.test.ts test/*.test.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "^26.2.0",
+    "esbuild": "^0.25.9",
+    "fake-indexeddb": "6.2.4",
+    "tsx": "^4.20.4",
+    "typescript": "^5.9.2",
+    "happy-dom": "21.0.4"
+  },
+  "dependencies": {
+    "@noble/hashes": "2.0.1",
+    "nostr-tools": "2.26.1"
+  }
+}

@@ -1,0 +1,44 @@
+:root {
+  --bg: #141414; --card: #1d1d1d; --line: #2e2e2e; --text: #f2f2f2; --dim: #a8a8a8;
+  --red: #ff2800; --yellow: #ffdf00; --ok: #3ccf7a; --warn: #ffb020; --radius: 12px;
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); min-height: 100vh; display: flex; flex-direction: column; }
+a { color: var(--yellow); }
+.top { display: flex; align-items: center; gap: 12px; padding: 18px 24px; }
+.logo { display: inline-flex; align-items: center; gap: 8px; color: var(--text); text-decoration: none; font-weight: 700; }
+.mark { width: 28px; height: 19px; }
+.where { color: var(--dim); }
+main { flex: 1; display: flex; justify-content: center; padding: 8px 16px 40px; }
+.card { width: 100%; max-width: 520px; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 28px 24px; display: flex; flex-direction: column; gap: 12px; }
+h1 { font-size: 1.5rem; margin: 0 0 4px; }
+h2 { font-size: 1.05rem; margin: 0; }
+p { margin: 0; line-height: 1.45; }
+.fine { color: var(--dim); font-size: 0.875rem; }
+.mono, code, #nsec-field { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; word-break: break-all; }
+.note { border-left: 3px solid var(--yellow); padding: 8px 12px; background: #262619; border-radius: 6px; }
+.note.ok { border-color: var(--ok); background: #18261d; }
+.note.warn, .warn { border-color: var(--warn); color: #ffd9a0; }
+.error { color: #ff8a7a; }
+.stack { display: flex; flex-direction: column; gap: 8px; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.row > input { flex: 1; min-width: 0; }
+.opt { border-top: 1px solid var(--line); padding-top: 14px; display: flex; flex-direction: column; gap: 8px; }
+.nsec { display: flex; flex-direction: column; gap: 8px; }
+label { font-size: 0.9rem; color: var(--dim); }
+label.check, .confirm label { color: var(--text); }
+input[type=text], input[type=email], input[type=password] { width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--line); background: #111; color: var(--text); font-size: 1rem; }
+input[readonly] { color: var(--dim); }
+.btn { display: inline-flex; justify-content: center; align-items: center; padding: 10px 16px; border-radius: 8px; border: 1px solid var(--line); background: #262626; color: var(--text); font-size: 1rem; cursor: pointer; text-decoration: none; }
+.btn:hover { border-color: #555; }
+.btn.primary { background: var(--yellow); color: #111; border-color: var(--yellow); font-weight: 600; }
+.btn.ghost { background: transparent; }
+.btn.danger { border-color: #6b2a22; color: #ff8a7a; }
+.btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.spinner { width: 28px; height: 28px; border: 3px solid var(--line); border-top-color: var(--yellow); border-radius: 50%; animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
+.foot { display: flex; gap: 16px; justify-content: center; padding: 16px; color: var(--dim); font-size: 0.85rem; flex-wrap: wrap; }
+.foot a { color: var(--dim); }
