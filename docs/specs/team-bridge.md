@@ -1,6 +1,6 @@
 # Team bridge: reach a team from a messaging app
 
-**Status:** design spec, draft 3. No code written. **Anchor commit:
+**Status:** design spec, draft 4. No code written. **Anchor commit:
 `d232c819faefd77fec602b78714658770bf6a202`** (= `origin/main` at the time of writing). Citations are
 written `file:line @d232c81` and were re-derived by grep at that commit. Code reused from the unmerged
 PR #1549 is cited `file:line @3b8b3ff` (its head); that PR is not on `main`.
@@ -279,7 +279,7 @@ maxplayer team bridge disable <team>                  # leaves the team, deletes
 team, so membership is checked only at the end. A team has at most one bridge row; while it is
 `pending`, another `enable` is refused. Steps 2 and 4 must be signed by the key that called step 1
 (`created by`). A pending row not activated within 30 minutes (the email code lasts 10) is deleted
-with its key.
+with its key, by a periodic sweep and by any `enable` for that team before it checks for a conflict.
 1. `enable`: the CLI reads its own account email (`/account/status`) and sends it with the team id.
    The bridge checks the team against its allowlist (§7) and a per-caller limit, creates the key and
    starts an account link for it with that email and the current Terms and Privacy versions
@@ -311,7 +311,8 @@ dispatched to phones.
 **Retention.** Original texts in `inbound` are kept until every adapter's `dispatch` row for that
 event is terminal, then cleared. Once a day the team's worker (never concurrently with its own reads)
 runs `Home::prune` for stored team messages older than 7 days and deletes `inbound`, `dispatch`,
-`sent` rows and contact tombstones older than 7 days.
+`sent` rows and contact tombstones older than 7 days, evicting the deleted ids from its in-memory
+`terminal` set.
 Keys are files of mode 0600 under the service user, like our other service keys.
 
 ## 7. Privacy and deployment
