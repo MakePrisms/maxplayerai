@@ -323,8 +323,7 @@ page shows the npub with a Copy button for that.
    - nsec/npub encode-decode vectors and checksum refusal;
    - Show nsec reveals exactly the stored key's nsec and hides it on leaving the screen;
    - the key file rule (size, first non-blank line, ncryptsec refused);
-   - the NIP-98 event (`u`, `method`, `payload` hash) byte-equal to the CLI's for a fixed key
-     and body;
+   - the shared vectors of §7.1;
    - the kind 9 event shape equal to `team send`'s;
    - the AUTH answer;
    - catch-up de-duplication and the 900 s step-back;
@@ -355,6 +354,40 @@ page shows the npub with a Copy button for that.
    its test.
 
 Rough size: PR 1 half a day, PR 2 three to four days, PR 3 half a day.
+
+### 7.1 Shared rules: test vectors, not an SDK
+
+The page re-implements a few of our rules in TypeScript instead of compiling Rust to WASM (Petar,
+10 Dec: "fair enough for now"). A WASM build would need a new I/O-free crate first
+(`maxplayer-team` pulls in `maxplayer-core` with `gateway` and `wallet`, nostr-sdk and tokio;
+`crates/maxplayer-team/Cargo.toml`), a Rust→WASM step in CI and on Vercel, and
+`'wasm-unsafe-eval'` in the CSP of the page that holds the key. The rules themselves are small.
+Revisit if the browser ever needs heavy logic (trading, wallet).
+
+Drift is caught by **one set of committed JSON cases under `testdata/web-rules/`** that the Rust
+tests and the page's tests both read. Neither side regenerates them in CI. A rule change on one
+side fails that side's test until the file is updated, and the updated file then fails the other
+side until it matches. Fixture events are signed once with fixed test keys by an ignored Rust test
+(`cargo test -- --ignored regenerate_web_rules`) and committed. Each crate reads the files from
+`CARGO_MANIFEST_DIR/../../testdata/web-rules`, so every Nix source filter that builds those tests
+must include that directory.
+
+- `label.json` (2a): raw input → normalized label or refusal. Run against the CLI's
+  `normalize_label` (`crates/maxplayer-core/src/registration.rs:485 @37dad37`), the service's
+  (`reg/validate.rs:62 @37dad37`) and the page's. This also pins the client and the service to
+  each other.
+- `nip98.json` (2a): fixed secret key, URL, method, body and `created_at` → the expected unsigned
+  kind 27235 event and its id, as `authorization` builds it
+  (`crates/maxplayer-core/src/registration.rs:517 @37dad37`). The ids must match; signatures are
+  only checked as valid, since BIP-340 signing uses fresh randomness on both sides.
+- `text.json` (2b): message texts → accepted or refused under `validate_text`
+  (`team/lib.rs:70 @37dad37`, 1–8000 characters). The cases include non-BMP characters (emoji),
+  because Rust counts Unicode scalar values and a JS string's `length` counts UTF-16 units; the
+  page counts with `[...text].length`.
+- `team.json` (2b): signed event sets (kinds 0, 9000, 9001, 9007, 9022, 39000, 39002 and 44101,
+  some signed by a non-relay key) plus the relay key and "me" → the expected `profile_names`,
+  `team_name`, `member_list` and `removed_channels` (`team/lib.rs:637`, `:665`, `:690`,
+  `:727 @37dad37`) and the page's resulting team list (§5.2).
 
 **Order (Petar, 10 Dec): account page first, chat second.** PR 2 is split in two:
 
