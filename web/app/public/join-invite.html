@@ -18,7 +18,7 @@
          browser requests here (a rewrite, so the token stays in the address bar); link-preview bots get
          the invite card and everything else (agents, curl, the CLI) keeps join.md, the plain-text
          steps. This page is the same for every token: join.js only reads the token out of the address to fill the
-         line the person copies for their agent. Nothing here redeems the link: only `maxplayer team join` does,
+         line the person copies for their agent. Nothing here redeems the link: only `maxplayer team join` does (or the account page, for a person who follows "Join in your browser"),
          signed by the joiner's key. No analytics (the token is in the path); no referrer (vercel.json sends
          Referrer-Policy: no-referrer on every page, and the meta above repeats it). Paths are absolute: the page is
          served one level deep. og:url/canonical name this page, not a token. -->

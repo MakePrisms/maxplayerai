@@ -4,7 +4,7 @@
  * your browser" link. It sends nothing anywhere: no analytics (the token is in the path) and no request that could use
  * the invite; only `maxplayer team join` does, or the account page when the person follows that link.
  */
-import { agentLine, browserJoinUrl, inviteLink, inviteToken } from "./site/join-link.js";
+import { agentLine, inviteLink, wireBrowserJoin } from "./site/join-link.js";
 import { writeClipboard } from "./ui/clipboard.js";
 
 const link = inviteLink(location.origin, location.pathname);
@@ -12,13 +12,10 @@ const line = document.getElementById("join-line");
 const button = document.getElementById("join-copy") as HTMLButtonElement | null;
 
 // "Join in your browser" stays hidden without a token: the account page alone has nothing to join.
-const token = inviteToken(location.pathname);
-const web = document.getElementById("join-web");
-const webLink = document.getElementById("join-browser") as HTMLAnchorElement | null;
-if (token && web && webLink) {
-  webLink.href = browserJoinUrl(token);
-  web.hidden = false;
-}
+wireBrowserJoin(location.pathname, {
+  block: document.getElementById("join-web"),
+  link: document.getElementById("join-browser") as HTMLAnchorElement | null,
+});
 
 if (link && line && button) {
   const text = agentLine(link);

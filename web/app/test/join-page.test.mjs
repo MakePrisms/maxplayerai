@@ -88,8 +88,9 @@ test("the browser page offers \"Join in your browser\" under the agent's line, h
   assert.ok(at('id="join-line"') < at('id="join-web"') && at('class="jn-works"') < at('id="join-web"'));
   assert.ok(at('id="join-web"') < at('<ul class="gets">') && at('id="join-web"') < at('<details class="jn-agent">'));
   assert.match(css, /\.jn-web\[hidden\]\{display:none\}/, "[hidden] wins over the block's own display");
+  // join.ts wires these two ids through wireBrowserJoin (its behaviour is tested in join-link.test.ts).
   const js = readFileSync(join(root, "src", "join.ts"), "utf8");
-  assert.match(js, /webLink\.href = browserJoinUrl\(token\);\n\s*web\.hidden = false;/, "join.js sets the link before it shows the block");
+  assert.match(js, /wireBrowserJoin\(location\.pathname, \{\s*block: document\.getElementById\("join-web"\),\s*link: document\.getElementById\("join-browser"\)/);
 });
 
 test("the browser page carries join.md's steps for an agent that lands there, and redeems nothing", () => {

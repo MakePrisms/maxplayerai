@@ -30,6 +30,21 @@ export function browserJoinUrl(token: string): string {
   return `${ACCOUNT_ORIGIN}/#join=${token}`;
 }
 
+/** The two elements of the "Join in your browser" card that join.ts wires; plain objects in the tests. */
+export interface BrowserJoinCard { block: { hidden: boolean } | null; link: { href: string } | null }
+
+/**
+ * Shows the card only for a /join/<token> path, after its link carries that token; any other path leaves it hidden
+ * (the account page alone has nothing to join). Returns whether the card is shown.
+ */
+export function wireBrowserJoin(pathname: string, card: BrowserJoinCard): boolean {
+  const token = inviteToken(pathname);
+  if (!token || !card.block || !card.link) return false;
+  card.link.href = browserJoinUrl(token);
+  card.block.hidden = false;
+  return true;
+}
+
 /** The line the person copies for their agent (the homepage's "Send your agent one line", for an invite). */
 export function agentLine(link: string): string {
   return `Read ${link} and join this team for me`;

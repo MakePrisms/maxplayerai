@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { takeJoinToken } from "../../account/src/invite.js";
-import { ACCOUNT_ORIGIN, agentLine, browserJoinUrl, inviteLink, inviteToken } from "../src/site/join-link.js";
+import { ACCOUNT_ORIGIN, agentLine, browserJoinUrl, inviteLink, inviteToken, wireBrowserJoin } from "../src/site/join-link.js";
 
 const O = "https://www.maxplayer.ai";
 const TOKEN = "k3Fq8xV2mPz7RtA_b-9cDeFgHiJkLmNoPqRsTuVwXyZ"; // 43 base64url characters, like a real one
@@ -51,6 +51,28 @@ test("every token this page accepts is one the account page redeems, and leaves 
     assert.deepEqual(got, { token }, token);
     assert.equal(replaced, "/", "the account page strips #join= at once");
   }
+});
+
+test("the card is shown only for a token path, and only after its link carries the token", () => {
+  const card = () => {
+    const seen: string[] = [];
+    const block = { _h: true, get hidden() { return this._h; }, set hidden(v: boolean) { seen.push("hidden=" + v); this._h = v; } };
+    const link = { _href: ACCOUNT_ORIGIN + "/", get href() { return this._href; }, set href(v: string) { seen.push("href"); this._href = v; } };
+    return { block, link, seen };
+  };
+  const c = card();
+  assert.equal(wireBrowserJoin(`/join/${TOKEN}/`, c), true);
+  assert.equal(c.block.hidden, false);
+  assert.equal(c.link.href, browserJoinUrl(TOKEN));
+  assert.deepEqual(c.seen, ["href", "hidden=false"], "the href is set before the card shows");
+  for (const path of ["/join-invite", "/join/", "/join/short", `/join/${TOKEN}/x`, "/join/<script>"]) {
+    const d = card();
+    assert.equal(wireBrowserJoin(path, d), false, path);
+    assert.equal(d.block.hidden, true, path);
+    assert.equal(d.link.href, ACCOUNT_ORIGIN + "/", path);
+    assert.deepEqual(d.seen, [], path);
+  }
+  assert.equal(wireBrowserJoin(`/join/${TOKEN}`, { block: null, link: { href: "" } }), false, "no card, nothing to show");
 });
 
 test("the line for the agent names the full link", () => {
