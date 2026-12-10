@@ -258,6 +258,8 @@ test("sending: pending until OK; no OK re-sends the same event id after reconnec
   assert.equal(h.relay.received[1]!.id, first.id, "the same signed event, not a new one");
   await h.until(() => !/Sending…/.test(h.text()), "sent (duplicate: counts as stored)");
   assert.equal(h.relay.published.length, 1, "stored once");
+  assert.equal(h.qa(".msg.failed").length, 0, "duplicate: is not a failure");
+  assert.ok(!/Not sent/.test(h.text()));
   assert.deepEqual(texts(h), ["hello team"]);
   w.page.stop();
 });
@@ -344,6 +346,34 @@ test("live membership: a new add with its 39000/39002 puts the team in the list 
   assert.equal(h.relay.received.length, before);
   assert.ok(JSON.parse(h.env.local.getItem(OPENED_KEY)!).includes(OTHER));
   assert.ok(!/Invite · Open/.test(h.text()));
+  w.page.stop();
+});
+
+test("live membership: a relay notice alone (44100) makes the page read membership again", async () => {
+  const w = await world({ setup: () => {} });
+  const h = w.h;
+  await h.until(() => /not in a team yet/.test(h.text()), "empty list");
+  // The add and the team's state are stored without being routed to this page; only the notice is.
+  h.relay.events.push(...team(w.relaySk, OTHER, "Quiet add", [w.me], T + 10));
+  h.relay.inject(relayEvent(w.relaySk, 44100, [["h", OTHER], ["p", w.me], ["t", "stream"]], T + 10));
+  await h.until(() => teamsShown(h).includes("Quiet add"), "team from the notice", 5000);
+  w.page.stop();
+});
+
+test("live membership: the relay's new 39002 without me takes the team out of the list", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 1 && !!h.root.querySelector("#compose"), "team open");
+  const sub = h.relay.reqs.filter((r) => r.filters.some((f) => f["#d"]?.includes(TEAM) && f.since !== undefined));
+  assert.ok(sub.length > 0, "39000/39002 are subscribed by #d, the way the relay routes them live");
+  h.relay.inject(relayEvent(w.relaySk, 39002, [["d", TEAM], ["p", getPublicKey(w.alice), "", "owner"]], T + 30));
+  await h.until(() => teamsShown(h).length === 0, "removed", 5000);
+  assert.match(h.text(), /no longer in this team/);
   w.page.stop();
 });
 

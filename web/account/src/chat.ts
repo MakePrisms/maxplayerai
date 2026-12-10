@@ -212,31 +212,56 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- teams (§5.2)
 
-  private async discover(): Promise<void> {
-    const conn = this.conn!;
-    const mine: Filter[] = [
+  /** The membership events naming this key (§5.2), and the relay's notices about it. */
+  private mineFilters(): Filter[] {
+    return [
       { kinds: [9000, 9001], "#p": [this.me] },
       { kinds: [9007, 9022], authors: [this.me] },
       { kinds: [MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND], "#p": [this.me], authors: [this.relayKey] },
     ];
-    for (const e of await conn.query(mine)) this.memberEvents.set(e.id, e);
-    const candidates = [...candidateChannels([...this.memberEvents.values()], this.me)];
+  }
+
+  private async readMembership(all: boolean): Promise<void> {
+    const conn = this.conn!;
+    for (const e of await conn.query(this.mineFilters())) this.memberEvents.set(e.id, e);
+    const have = new Set([...this.memberEvents.values()].filter((e) => e.kind === CHANNEL_METADATA_KIND || e.kind === MEMBER_LIST_KIND).map((e) => e.tags.find((t) => t[0] === "d")?.[1]));
+    const candidates = [...candidateChannels([...this.memberEvents.values()], this.me)].filter((c) => all || !have.has(c));
     for (const part of chunks(candidates, 100)) {
       for (const e of await conn.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": part, authors: [this.relayKey] }])) this.memberEvents.set(e.id, e);
     }
-    this.recompute();
-    this.discovered = true;
-    // Live from here: new adds, removals and list changes, and every team's new messages.
-    const now = Math.floor(this.env.now() / 1000);
-    conn.subscribe("membership", [
-      { kinds: [9000, 9001], "#p": [this.me], since: now },
-      { kinds: [9007, 9022], authors: [this.me], since: now },
-      { kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], authors: [this.relayKey], since: now },
-    ], (e) => {
-      if (![...MEMBER_EVENT_KINDS, CHANNEL_METADATA_KIND, MEMBER_LIST_KIND].includes(e.kind)) return;
+  }
+
+  private membershipSince = 0;
+  private membershipNamed: string | null = null;
+  private requery = false;
+
+  /**
+   * Live from discovery on: adds, removals, the relay's notices (44100/44101, how Buzz learns of a
+   * new team), and the 39000/39002 of every candidate, which the relay routes live by #d.
+   */
+  private subscribeMembership(): void {
+    const candidates = [...candidateChannels([...this.memberEvents.values()], this.me)].sort();
+    const named = candidates.join();
+    if (named === this.membershipNamed) return;
+    this.membershipNamed = named;
+    const since = this.membershipSince;
+    const filters: Filter[] = this.mineFilters().map((f) => ({ ...f, since }));
+    if (candidates.length) filters.push({ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": candidates, authors: [this.relayKey], since });
+    this.conn!.subscribe("membership", filters, (e) => {
+      if (![...MEMBER_EVENT_KINDS, CHANNEL_METADATA_KIND, MEMBER_LIST_KIND, MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND].includes(e.kind)) return;
       this.memberEvents.set(e.id, e);
+      // A notice says something changed without the whole story: read membership again.
+      if (e.kind === MEMBER_ADDED_NOTICE_KIND || e.kind === MEMBER_REMOVED_NOTICE_KIND) this.requery = true;
       this.scheduleRecompute();
     });
+  }
+
+  private async discover(): Promise<void> {
+    this.membershipSince = Math.floor(this.env.now() / 1000);
+    await this.readMembership(true);
+    this.recompute();
+    this.discovered = true;
+    this.subscribeMembership();
     await this.loadNewest();
     this.subscribeInbox();
     this.renderSidebar();
@@ -252,11 +277,10 @@ export class ChatPage {
 
   /** A new candidate's 39000/39002 may not be here yet: ask for them, then list again. */
   private async afterMembershipChange(): Promise<void> {
-    const have = new Set([...this.memberEvents.values()].filter((e) => e.kind === CHANNEL_METADATA_KIND || e.kind === MEMBER_LIST_KIND).map((e) => e.tags.find((t) => t[0] === "d")?.[1]));
-    const missing = [...candidateChannels([...this.memberEvents.values()], this.me)].filter((c) => !have.has(c));
-    if (missing.length) {
-      for (const e of await this.conn!.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": missing, authors: [this.relayKey] }])) this.memberEvents.set(e.id, e);
-    }
+    const all = this.requery;
+    this.requery = false;
+    await this.readMembership(all);
+    this.subscribeMembership();
     const before = this.teams.map((t) => t.channel).join();
     this.recompute();
     if (this.teams.map((t) => t.channel).join() !== before) {
@@ -573,7 +597,8 @@ export class ChatPage {
       this.el("h2", {}, this.teamLabel(team, channel)),
       this.el("span", { class: "fine" }, (team?.members.filter(([pk]) => pk !== this.inviteKey).length ?? 0) + " members")));
     this.header.appendChild(this.el("div", { class: "row" },
-      buzzSeen ? this.el("a", { class: "btn ghost", href: buzzConnectUrl(this.env.relayUrl), title: "Buzz must use this same key. No Buzz yet? " + BUZZ_DOWNLOAD_URL }, "Open in Buzz") : null,
+      buzzSeen ? this.el("a", { class: "btn ghost", href: buzzConnectUrl(this.env.relayUrl), title: "Buzz must use this same key." }, "Open in Buzz") : null,
+      buzzSeen ? this.el("a", { class: "fine", href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "No Buzz yet?") : null,
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
   }
 
