@@ -1,6 +1,6 @@
 # Team bridge: reach a team from a messaging app
 
-**Status:** design spec, draft 1. No code written. **Anchor commit:
+**Status:** design spec, draft 2. No code written. **Anchor commit:
 `d232c819faefd77fec602b78714658770bf6a202`** (= `origin/main` at the time of writing). Citations are
 written `file:line @d232c81` and were re-derived by grep at that commit. Code reused from the unmerged
 PR #1549 is cited `file:line @3b8b3ff` (its head); that PR is not on `main`.
@@ -40,85 +40,131 @@ app can be added later without touching the core. No other app is built here.
 
 - **One process**, `maxplayer-bridge` (new crate `crates/maxplayer-bridge`), run by us as a service.
   It talks to the relay only through the interfaces every client uses: NIP-42 sign-in, team reads and
-  posts through `maxplayer-team`, and outgoing webhooks (`docs/specs/outgoing-webhooks.md`). An app or
-  public-relay outage cannot affect the relay.
+  posts through `maxplayer-team`, account linking through the registration service, and outgoing
+  webhooks (`docs/specs/outgoing-webhooks.md`). An app or public-relay outage cannot affect the relay.
 - **One bridge key per team.** The bridge creates a fresh key when a team enables it; the team invites
   that key like any member (`team/lib.rs:1298 @d232c81`). Removing the member turns the bridge off for
   that team. A leaked key exposes one team.
 - **One `maxplayer-team` home per bridged team**, under `<data>/teams/<team id>/home`. The bridge drives
-  it as a library (`Home::sync`, `team/lib.rs:1956 @d232c81`; `Home::send`, `:1709`) and keeps no
-  copy of membership or history of its own: catch-up, screening of incoming team messages, the
-  member list and names all come from the existing team code.
+  it as a library and keeps no copy of membership or history of its own: catch-up, screening of
+  incoming team messages, the member list and names all come from the existing team code.
 - **Bridge state** lives in one SQLite file, `<data>/bridge.sqlite` (§6).
+
+### 1.1 Library additions to `maxplayer-team`
+
+The bridge needs four small additions; everything else is existing API.
+- `Home::message_event(team, text, extra_tags) -> Event`: builds and signs a kind 9 for the team
+  with extra tags, without sending it. Today `Home::send` fixes the tags to the `h` tag
+  (`team/lib.rs:1713 @d232c81`).
+- `Home::post(event)`: publishes a signed event and appends it to the home store unless it is
+  already there, as `send` does
+  (`team/lib.rs:1717 @d232c81`). A `duplicate:` answer counts as accepted, so re-sending the same
+  signed event after a crash is safe.
+- `Home::start_at(team, created_at)`: sets a newly joined team's read cursor, so the first catch-up
+  does not fetch and screen the newest 50 messages of history (`FIRST_SYNC`, `team/lib.rs:80 @d232c81`;
+  first-sync branch `:1864`).
+- `Home::prune(older_than)`: drops stored messages older than a cutoff (retention, §6).
+
+The worker reads with the existing `Home::log(team)` (`team/lib.rs:2271 @d232c81`), which returns
+every stored row of the team with its current screening status, the bridge's own posts included
+(an author's own row is always `Delivered`, `team/lib.rs:1145 @d232c81`). It never uses the inbox
+path, which skips the reader's own messages.
 
 ## 2. Inbound: app → team
 
-1. The adapter receives a message and hands the core an `Inbound { team, adapter, contact,
-   platform_id, text }`. `contact` is the adapter's id for the sender (a bitchat npub); it never leaves
-   the bridge except as an opaque reference (step 6).
+Each message from an app becomes one row in `inbound`, keyed by `(adapter, platform_id)`, and moves
+through `received → screening → signed → posted`, or ends in `refused` or `failed`. Every step
+persists the row first, so nothing is lost or done twice across a crash.
+
+1. The adapter drops packets that are not messages first (bitchat receipts and other control
+   packets, empty texts), as `admit_dm` does (`team/dms.rs:419 @3b8b3ff`), so they spend no rate
+   or dedupe slot. Then it hands the core an `Inbound { team, adapter, contact, platform_id, text }`.
+   `contact` is the adapter's id for the sender (a bitchat npub); it never leaves the bridge except as
+   an opaque reference (step 5).
 2. The core drops it, with a log line naming `platform_id` and the contact, when the contact is not
-   allowed for that team on that adapter (§5), or when the per-contact rate limit is exceeded (20 per
-   minute, as `RateLimit`, `team/dms.rs:187 @3b8b3ff`).
-3. Dedupe: `(adapter, platform_id)` is recorded before anything is sent; a repeat is ignored.
-4. Text: `<label> (via <app>): <text>`, every following line prefixed `> ` and cut to 8000 chars, as
-   `team_text` (`team/dms.rs:144 @3b8b3ff`). A sender cannot fake a line from another member.
-5. Screening: the bridge home never screens its own posts on read, so the post is screened **before**
-   publishing, exactly as #1549 does (`screened`, `team/dms.rs:534 @3b8b3ff`): passed → post;
-   refused → not posted, the sender gets one short "not delivered" reply; review unavailable → retry
-   after 30 s, doubling to 1 h.
-6. Post: kind 9 signed by the team's bridge key, with one extra tag `["via", <adapter>, <contact ref>]`
-   where `contact ref` is the contact's row id in `bridge.sqlite`, never a phone number or npub.
-   The team client displays no tags (`docs/specs/maxplayer-team.md` §5, "Display never prints …
-   tags").
-7. Once the relay answers `OK true`, the inbound row records the event id, the app gets its delivery
-   receipt (bitchat ✓✓, `bitchat_delivered`, `team/dms.rs:282 @3b8b3ff`) and the core raises the
-   team's **own-post signal** (§3). A relay refusal is logged; `duplicate:` counts as accepted.
+   allowed for that team on that adapter (§5), when the contact is over its rate limit (20 per minute,
+   as `RateLimit`, `team/dms.rs:187 @3b8b3ff`), or when the team is over its total inbound limit of 50
+   per minute. The team limit keeps the bridge key under the relay's per-key quota (60 events per
+   minute) and its team-message limit (1000 per 10 minutes) (`docs/specs/maxplayer-team.md:116 @d232c81`,
+   `:125`). A `platform_id` that already has a row is not a new message; the existing row continues.
+3. **Screening.** The text for the team is `<label> (via <app>): <text>`, every following line
+   prefixed `> ` and cut to 8000 chars, as `team_text` (`team/dms.rs:144 @3b8b3ff`), so a sender
+   cannot fake a line from another member. A home never screens its own posts on read
+   (`team/lib.rs:1772 @d232c81`), so the post is screened **before** it is sent, as #1549 does
+   (`screened`, `team/dms.rs:534 @3b8b3ff`). Passed → step 4. Refused → `refused`, and the sender gets
+   one short "not delivered" reply, always 1:1, never in a group. Review unavailable → retried at 30 s,
+   doubling to 1 h.
+4. **Signing.** The event is built and signed once (`Home::message_event`, §1.1): kind 9 by the
+   team's bridge key with the extra tag `["via", <adapter>, <contact ref>]`, where `contact ref` is
+   the contact's row id in `bridge.sqlite`, never a phone number or npub. The signed event is stored
+   in the row (`signed`) before it is sent.
+5. **Posting.** `Home::post` sends that same event. `OK true` or `duplicate:` → `posted`; a rate-limit
+   refusal → retried after the delay the relay names; any other refusal → `failed`, logged, and the
+   sender gets the "not delivered" reply. The team client displays no tags
+   (`docs/specs/maxplayer-team.md` §5, "Display never prints … tags").
+6. On `posted` the app gets its delivery receipt (bitchat ✓✓, `bitchat_delivered`,
+   `team/dms.rs:282 @3b8b3ff`) and the core raises the team's **own-post signal** (§3).
+
+**Resume.** On start, and on each row's retry timer, rows in `received`, `screening` or `signed`
+continue from their state. A `signed` row re-sends its stored event, so a crash between the relay's
+answer and saving it never produces a second post.
 
 ## 3. Signals and the shared dispatch
 
 Every message reaches the phones through the same path. Something raises a signal for a team; the
-team's worker runs an inbox read, then dispatches every new message to every adapter.
+team's worker runs an inbox read, then dispatches every message not yet dispatched to every adapter.
 
 **Signals.** All of them only mark the team dirty; none carries message content.
 
 - **Webhook ping.** Each team's bridge key registers one webhook (`maxplayer webhook set`) pointing at
   `https://<bridge host>/hooks/<bridge key hex>` with its own secret. The bridge verifies the
-  HMAC (`docs/specs/outgoing-webhooks.md` §4), rejects a `t` older than 300 s, drops repeated event
-  ids, answers 2xx and marks the ping's `team` dirty. The relay never pings an author about its own
-  post (`candidates`, `relay/maxplayer_webhooks/mod.rs:200 @d232c81`), so this signal covers posts
-  by other members only. `team.member_joined` also marks the member list stale.
-- **Own-post signal.** Raised in-process by step 7 of §2, after the relay accepted the post. It is the
-  only way the bridge's own posts reach the other phones, so a post is never dispatched before the
-  relay accepted it.
-- **Start signal.** Every bridged team is marked dirty on boot, so anything missed while the bridge
-  was down is caught up.
+  HMAC (`docs/specs/outgoing-webhooks.md` §4), rejects a `t` older than 300 s, drops event ids it
+  saw in the last 10 minutes (kept in memory; older pings are already refused by `t`), answers 2xx and
+  marks the ping's `team` dirty. The relay never pings an author about its own post (`candidates`,
+  `relay/maxplayer_webhooks/mod.rs:200 @d232c81`), so this signal covers posts by other members only.
+  `team.member_joined` also marks the member list stale.
+- **Own-post signal.** Raised in-process by step 6 of §2, after the relay accepted the post and
+  `Home::post` stored it. It is the only way the bridge's own posts reach the other phones, and it
+  comes only after the relay accepted the post.
+- **Start signal.** Every bridged team is marked dirty on boot.
 - **Safety timer.** Every team is marked dirty every 5 minutes. Webhooks are best-effort (retries end
   after 10 min, a full per-key queue of 200 drops pings, `docs/specs/outgoing-webhooks.md` §6), so a
   lost ping delays a message by at most that long.
 
+**Webhook health.** On start and every hour the bridge reads each key's `webhook show`. A webhook the
+relay disabled (20 failed deliveries over 24 h, `docs/specs/outgoing-webhooks.md` §6) is set again,
+and the bridge logs a warning, so an outage never leaves teams on the safety timer for good.
+
 **Worker.** One worker per team; signals that arrive while it runs set the dirty flag again, so a
 burst becomes at most one more pass.
 
-1. `Home::sync` on the team's home: the normal catch-up (`team/lib.rs:1843 @d232c81`) with the
-   bridge key's own review settings, so other members' messages are screened before any phone sees
-   them. Messages withheld by screening are never dispatched. The bridge's own posts come back in the
-   same read.
-2. Read the team's rows from the home store after the dispatch cursor, oldest first, skipping anything
-   created before the bridge joined the team (its `floor`), so history is never replayed to phones.
-3. Turn each row into a `Delivery { team, message_id, created_at, author: { pubkey, name }, text,
-   origin }`. `origin` is `Some((adapter, contact))` only for a row signed by this bridge key that
-   carries a `via` tag naming a contact of this bridge; for such rows `text` is the original text
-   without the label (kept in the inbound row), and `author.name` is the contact's label. Every
-   other row has `origin: None`.
-4. Hand the delivery to **every** enabled adapter for the team. Each adapter reports per recipient:
+1. `Home::sync` (`team/lib.rs:1956 @d232c81`) on the team's home: the normal catch-up
+   (`team/lib.rs:1843 @d232c81`) with the bridge key's own review settings, so other members' messages
+   are screened before any phone sees them. If the catch-up fails or reports `incomplete`, the team
+   stays dirty and is retried after 30 s, doubling to 5 min.
+2. Whatever `sync` returned, read `Home::log(team)` and keep the rows that are `Delivered` and
+   created at or after the bridge's `floor` (the time it joined, so history is never replayed to
+   phones). Rows withheld by screening are not dispatched; a row withheld for availability and later
+   passed becomes `Delivered` and is dispatched then, even if newer rows went first.
+3. Drop the rows that already have a terminal `dispatch` record for every enabled adapter (§6). There
+   is no time cursor: late rows (clock skew, the catch-up's 900 s re-read, a delayed review) are
+   dispatched whenever they appear. Rows go out oldest first by `(created_at, id)`.
+4. Drop the bridge's own **notices** (§6) and turn each remaining row into a `Delivery { team,
+   message_id, created_at, author: { pubkey, name }, text, origin }`. `origin` is
+   `Some((adapter, contact))` only when the row is signed by this team's bridge key, carries a `via`
+   tag, and the named contact row belongs to this team and that adapter (denied contacts are kept as
+   tombstones until retention ends, so this still resolves). For such rows `text` is the contact's
+   original text from the `inbound` row and `author.name` is the contact's label. Every other row has
+   `origin: None` and the member's name from the home's member list.
+5. Hand the delivery to **every** enabled adapter for the team. Each adapter reports per recipient:
    sent, skipped (already has it, or is the sender) or failed (retryable or not).
-5. Each adapter has its own cursor per team and moves it past a row once every recipient for that row
-   is sent, skipped or permanently failed. A retryable failure holds that adapter's cursor and
-   retries with back-off (5 s doubling to 10 min); other adapters are not held up. Sent recipients
-   are recorded per `(message_id, adapter, recipient)`, so a retry or a restart never sends twice.
+6. A `(message_id, adapter)` pair becomes terminal once every recipient is sent, skipped or
+   permanently failed. Sent recipients are recorded per `(message_id, adapter, recipient)`, so a retry
+   or a restart never sends twice. A retryable failure retries that pair with back-off (5 s doubling to
+   10 min) without holding other messages or other adapters.
 
-The relay is the source of truth: if the bridge dies between the relay accepting a post and the
-dispatch, the start signal reads the post back and dispatches it. No separate outbox is needed.
+The relay is the source of truth: if the bridge dies after the relay accepted a post, the start
+signal and the resume of §2 bring it back and it is dispatched once.
 
 ## 4. Adapters
 
@@ -128,7 +174,8 @@ trait Adapter: Send + Sync {
     fn name(&self) -> &'static str;                         // "bitchat"; also the via tag value
     async fn run(&self, core: CoreHandle) -> Result<()>;    // receive loop; calls core.inbound(..)
     async fn deliver(&self, d: &Delivery, to: &[Contact]) -> Vec<(ContactId, Outcome)>;
-    async fn contacts_changed(&self, team: &TeamId) -> Result<()>; // allow/deny, member list change
+    async fn notify(&self, contact: &Contact, text: &str) -> Result<()>;  // 1:1 notices to one contact
+    async fn contacts_changed(&self, team: &TeamId) -> Result<()>;  // allow/deny, member list change
 }
 ```
 
@@ -163,26 +210,29 @@ needed.
 
 **Delivery mode per contact.**
 - **Group (main path; iOS bitchat 2.1+).** The bridge creates one bitchat private group per team and
-  is its creator. Each team member gets a stand-in group member, whose bitchat keys are derived from
-  the bridge key and the member's pubkey, so the phone shows a real group with separate senders and
-  no prefixes. Stand-ins are bitchat display identities only, not Maxplayer keys. Allowing a contact
-  adds them to the group and sends the invite over Nostr; denying one removes them and rotates the
-  group key. Team → phone: the adapter posts the delivery as the author's stand-in. Phone → team: the
-  bridge is a group member and receives every group message; phones in the group already have each
-  other's messages, so the adapter skips every group member for a delivery whose origin is in the
-  group.
+  is its creator and a member under its own identity. Each **team member** gets a stand-in group
+  member, whose bitchat keys are derived from the bridge key and the member's pubkey, so the phone
+  shows a real group with separate senders and no prefixes. Stand-ins are bitchat display identities
+  only, not Maxplayer keys. Contacts are not team members and get no stand-in.
+  - Allowing a contact adds them to the group and sends the invite over Nostr; denying one removes
+    them and rotates the group key.
+  - Team → phone: a delivery with `origin: None` is posted as the author's stand-in. A delivery whose
+    origin is a **DM** contact is posted by the bridge's own group identity as `label: text`.
+  - Phone → team: the bridge receives every group message as a member. Phones in the group already
+    have each other's messages, so for a delivery whose origin is a group contact the adapter skips
+    every group member.
 - **DM (fallback).** Android bitchat (no groups as of its Dec 6 commit), iOS before 2.1 and other
   Nostr DM apps (Primal, Amethyst, Damus) get NIP-17 DMs from the team's bridge npub, with a
   `name: ` prefix, split into parts of at most 245 bytes plus `(i/n)` (`dm_parts`,
   `team/dms.rs:165 @3b8b3ff`) because bitchat drops longer ones. Delivery goes to every DM contact
-  except the origin contact.
+  except the origin contact; group-origin messages reach DM contacts this way too.
 - A contact starts in DM mode and moves to group mode once the bridge has the keys bitchat needs for
   a group invite (its signed contact reply) and the invite was accepted. How the bridge learns that
   is settled by the prototype in §8, stage 0.
 
-**Limits carried over from bitchat.** Groups hold at most 64 members (team members' stand-ins plus
-phones); a phone can be in at most 64 groups; group names are capped at 40 characters. A team over
-64 is served in DM mode only.
+**Limits carried over from bitchat.** Groups hold at most 64 members (the bridge, team members'
+stand-ins and group contacts); a phone can be in at most 64 groups; group names are capped at 40
+characters. A team whose group would exceed 64 serves further contacts in DM mode.
 
 The group wire format (member lists signed in three formats, group-key encryption, key rotation and
 the binding of Nostr keys to members) is not documented outside bitchat's Swift code. This section is
@@ -191,13 +241,12 @@ from reading bitchat `main` at `c430c27` and are unverified on a device.
 
 ## 6. Control and state
 
-**API.** HTTPS on the bridge, each request NIP-98 signed by a member of the team it names; the bridge
-checks membership against the relay-signed member list (`Home::members_signed_by`,
-`team/lib.rs:1518 @d232c81`). Wrapped as CLI commands and MCP tools:
+**Commands.** CLI commands and MCP tools on the member's home, talking to the bridge's HTTPS API with
+NIP-98 requests signed by the member's key:
 
 ```
-maxplayer team bridge enable <team> [--app bitchat]   # creates the key; then team-invites it
-maxplayer team bridge confirm <team> <code>           # finishes the bridge key's account link (§11)
+maxplayer team bridge enable <team> [--app bitchat]   # step 1 below
+maxplayer team bridge confirm <team> <code>           # steps 2-4 below
 maxplayer team bridge allow <team> <npub> <label>
 maxplayer team bridge deny <team> <npub>
 maxplayer team bridge list <team> [--json]            # contacts, mode, last seen
@@ -205,26 +254,46 @@ maxplayer team bridge invite <team>                   # the bitchat invite link
 maxplayer team bridge disable <team>                  # leaves the team, deletes the key and contacts
 ```
 
-`enable` makes the bridge key a relay member (writes need membership, `nix/relay-host.nix:65
-@d232c81`), registers its webhook, sets its profile name (`<team name> bridge`) and records the
-`floor`. The bridge also disables itself when the catch-up reports that its key is no longer in the
-team.
+**Enabling, in order.** The bridge key cannot read a private team's member list before it is in the
+team, so membership is checked only at the end.
+1. `enable`: the CLI reads its own account email (`/account/status`) and sends it with the team id.
+   The bridge checks the team against its allowlist (§7) and a per-caller limit, creates the key and
+   starts an account link for it with that email and the current Terms and Privacy versions
+   (`/account/link/request`, `crates/maxplayer-registration/README.md:25 @d232c81`). It returns the
+   bridge npub; the code goes to the member's human by email.
+2. `confirm`: the bridge confirms the code, which makes the key a relay member (writes need
+   membership, `nix/relay-host.nix:69 @d232c81`).
+3. The CLI invites the bridge key into the team (`team invite`).
+4. The CLI asks the bridge to activate. The bridge joins, reads the relay-signed member list
+   (`Home::members_signed_by`, `team/lib.rs:1518 @d232c81`) and checks that the caller of step 1 is a
+   member; otherwise it leaves and deletes the key. Then it records the `floor`, sets the home's
+   cursor to it (`Home::start_at`), registers the webhook, sets its profile name (`<team name>
+   bridge`) and posts a notice.
+
+Every later request is NIP-98 signed by a member, checked against the member list the bridge home
+reads. The bridge disables itself when the catch-up reports that its key is no longer in the team.
+
+**Notices.** The bridge posts a short team message, with the tag `["bridge", "notice"]` and no `via`
+tag, when it is enabled or disabled and when a contact is allowed or denied (naming the label and
+the member who did it), so every member can see who outside the team reads it. Notices are not
+dispatched to phones.
 
 **`bridge.sqlite`.**
-- `bridges`: team, key file path, webhook secret, floor, enabled adapters, created by, created at.
-- `contacts`: id, team, adapter, external id, label, mode, added by, added at.
-- `inbound`: adapter, platform id, team, contact, original text, event id, state.
-- `deliveries`: message id, adapter, recipient, state, attempts.
-- `cursors`: team, adapter, last dispatched `(created_at, id)`.
+- `bridges`: team, key file path, webhook secret, floor, enabled adapters, created by, state.
+- `contacts`: id, team, adapter, external id, label, mode, added by, added at, denied at.
+- `inbound`: adapter, platform id, team, contact, original text, signed event, state, next retry.
+- `dispatch`: message id, adapter, state; `sent`: message id, adapter, recipient.
 
-Message text is kept in inbound rows and in each team home's store, which keeps what any member's
-home keeps (retention: §11). Keys are files of mode 0600 under the service user, like our other
-service keys.
+**Retention.** Original texts in `inbound` are kept until every adapter's `dispatch` row for that
+event is terminal, then cleared. `Home::prune` drops stored team messages older than 7 days, and
+`inbound`, `dispatch`, `sent` rows and contact tombstones older than 7 days are deleted with them.
+Keys are files of mode 0600 under the service user, like our other service keys.
 
 ## 7. Privacy and deployment
 
 - The bridge reads each opted-in team's chat and every message from its contacts in the clear, on our
-  host. Bridging is off unless a member enables it, and removing the bridge member ends it.
+  host. Bridging is off unless a member enables it, every member sees the notices, and removing the
+  bridge member ends it.
 - The bridge greets each new contact with one message saying who can read what they send.
 - Before teams other than our own test teams can enable it, the published Terms and Privacy policy
   get a new dated version covering the bridge. Until then `enable` is refused for teams not on a
@@ -243,31 +312,41 @@ phone reach the bridge; delivery marks on the phone when stand-ins have no Nostr
 and key rotation; how the bridge learns that a contact can take a group invite. Result: go or no-go
 for group mode, and the wire details for §5.
 
-**Stage 1: core + bitchat DM mode + control (one PR).** The crate, the per-team homes, §2, §3, the
-DM half of §5, the API and CLI of §6, the nix service off by default. Moves the bitchat code from
-#1549 into the bridge crate. Tests, each red on revert:
-- inbound from a contact not allowed, over the rate limit, or with a repeated `platform_id`: nothing
-  posted;
-- a refused review: nothing posted, one "not delivered" reply; review unavailable: retried, posted once;
-- a `via` tag naming another bridge's contact, or on a row not signed by this bridge key:
+**Stage 1: core + bitchat DM mode + control (one PR).** The crate, the §1.1 library additions, §2,
+§3, the DM half of §5, the commands of §6, the nix service off by default. Moves the bitchat code
+from #1549 into the bridge crate. Tests, each red on revert:
+- inbound from a contact not allowed, over the contact or team limit, or a control packet: nothing
+  posted and no rate slot used by the control packet; a repeated `platform_id`: one post;
+- a refused review: nothing posted, one 1:1 "not delivered" reply; review unavailable: retried,
+  posted once;
+- crash in each inbound state (`received`, `screening`, `signed`, after `OK` before `posted` is
+  saved): exactly one post after restart;
+- a `via` tag on a row not signed by this bridge key, or naming another team's or adapter's contact:
   `origin: None`;
-- own post: reaches the other DM contacts and not the sender, only after `OK true`; a refused post
-  reaches nobody;
-- a webhook ping with a bad signature, an old `t` or a repeated event id: no dispatch;
-- no webhook at all: the safety timer delivers;
-- crash after `OK true` and before dispatch: delivered once after restart;
+- own post: reaches the other DM contacts and not the sender, only after the relay accepted it; a
+  refused post reaches nobody;
+- a webhook ping with a bad signature, an old `t` or a repeated event id: no dispatch, while a valid
+  ping for the same new message dispatches it (safety timer off in both);
+- no webhook at all: the safety timer delivers; a disabled webhook is set again on the health check;
+- a message from another member stamped before an already dispatched one (clock skew), and one
+  withheld for review availability and passed later: both dispatched once;
 - crash after some recipients were sent: no recipient gets it twice;
-- history before the floor is never sent;
-- a message withheld by screening is never sent;
-- one adapter failing retryably does not hold another adapter's cursor;
-- the bridge key removed from the team: the bridge disables itself.
+- `sync` reporting `incomplete` or failing: retried before the safety timer;
+- history before the floor is never sent and not screened on the first catch-up;
+- a message refused by screening is never sent;
+- one adapter failing retryably does not hold another adapter or other messages;
+- `enable` by a key that is not a team member: activation fails and the key is deleted;
+- the bridge key removed from the team, or `disable` during a dispatch: the bridge stops and sends
+  nothing more;
+- notices are posted for enable, allow, deny and disable, and are not sent to phones.
 
 Plus an end-to-end test on a local relay: two agents, the bridge, and two phone keys in DM mode.
 
 **Stage 2: bitchat group mode.** From the stage-0 findings. Tests: group creation, a stand-in per
 member and on member join/leave, allow → invite, deny → removal and key rotation, a phone message
-delivered to the team once and to no group member by the bridge, a mixed team (group and DM
-contacts) where DM contacts get group messages and group members get DM messages.
+delivered to the team once and to no group member by the bridge, a mixed team where DM contacts get
+group messages and group members get DM contacts' messages from the bridge identity, the 64-member
+limit moving further contacts to DM mode.
 
 **Stage 3: deployment.** Nix service on the relay host, the Terms and Privacy update, the allowlist
 removed, a weekly metrics line (bridged teams, contacts per mode, messages each way).
@@ -298,14 +377,13 @@ removed, a weekly metrics line (bridged teams, contacts per mode, messages each 
 
 ## 11. Open questions, each with a proposed default
 
-1. **How the bridge key becomes a relay member.** Default: `enable` starts a normal account link for
-   the bridge key with the enabling member's account email; the code goes to that human, and
-   `bridge confirm` finishes it (one email may link many keys,
-   `crates/maxplayer-registration/README.md` "Rules"). The alternative is an admin-signed kind 9030
-   per key, which needs the bridge to hold relay-admin rights.
+1. **How the bridge key becomes a relay member.** Default: an account link with the enabling member's
+   email, as in §6 (one email may link many keys, `crates/maxplayer-registration/README.md` "Rules").
+   The alternative is an admin-signed kind 9030 per key, which needs the bridge to hold relay-admin
+   rights.
 2. **Who may enable the bridge and allow contacts.** Default: any member, as any member may invite
-   (`docs/specs/maxplayer-team.md:32 @d232c81`); the owner can remove the bridge member.
+   (`docs/specs/maxplayer-team.md:32 @d232c81`), with every change visible as a notice; the owner can
+   remove the bridge member.
 3. **DM mode in stage 1.** Default: yes. It is the tested code and the only path for Android and other
    Nostr apps; group mode follows in stage 2.
-4. **Text retention.** Default: inbound rows lose their text once posted; the team homes prune message
-   text older than 7 days.
+4. **Retention.** Default: 7 days for stored team messages and bridge rows (§6).
