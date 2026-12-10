@@ -457,8 +457,7 @@ export class ChatPage {
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar,
-        this.el("p", { class: "fine side-foot" }, this.el("a", { href: "/" }, "Account and settings"))),
+      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
     this.renderSidebar();

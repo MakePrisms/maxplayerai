@@ -107,7 +107,6 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .chat { width: 100%; max-width: 1200px; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; height: calc(100vh - var(--nav) - 36px); height: calc(100dvh - var(--nav) - 36px); min-height: 440px; }
 .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 18px 12px 14px; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); }
 .side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
-.side-foot { margin-top: auto; padding: 0 6px; }
 .team-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .team a { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 20px; color: var(--ink2); font-size: 15.5px; letter-spacing: -0.01em; text-decoration: none; transition: color 0.2s, background-color 0.2s; }
 .team a:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
