@@ -1,6 +1,6 @@
 # Team bridge: reach a team from a messaging app
 
-**Status:** design spec, draft 5. No code written. **Anchor commit:
+**Status:** design spec, draft 6. No code written. **Anchor commit:
 `d232c819faefd77fec602b78714658770bf6a202`** (= `origin/main` at the time of writing). Citations are
 written `file:line @d232c81` and were re-derived by grep at that commit. Code reused from the unmerged
 PR #1549 is cited `file:line @3b8b3ff` (its head); that PR is not on `main`.
@@ -82,8 +82,10 @@ The bridge needs these small additions; everything else is existing API.
   rename, as `save` does, `team/lib.rs:1070 @d232c81`) with the content of those rows removed,
   keeping only the event id, team and `created_at`, and drops them from the retry, shown and
   accepted-verdict state. The kept id stops the catch-up's 900 s re-read from fetching and screening
-  the message again. `Home::forget_before(created_at)` drops these id-only rows once they are older
-  than the re-read window and the dispatch window (§3 step 2).
+  the message again. `Home::forget_before(cutoff)` strips the content of any row still holding it
+  that was created before `cutoff`, and drops id-only rows created before both `cutoff` and the team's
+  `cursor - CLOCK_SKEW`, so a quiet team keeps the ids its next re-read will fetch again. Id-only rows
+  are never returned by `Home::log` or `log_filtered`.
 
 A bridge home is created with Team Maxplayer unfollowed (the existing `unfollow`), so its catch-up
 reads only its own team; otherwise the default follow applies (`Home::follows`, `team/lib.rs:1124
@@ -109,8 +111,9 @@ the person can send it again. Only ids are written to disk.
    as `RateLimit`, `team/dms.rs:187 @3b8b3ff`), or when the team is over its total inbound limit of 50
    per minute. The team limit keeps the bridge key under the relay's per-key quota (60 events per
    minute) and its team-message limit (1000 per 10 minutes) (`docs/specs/maxplayer-team.md:116 @d232c81`,
-   `:125`). A `platform_id` already in `inbound` is not a new message; only one task works on a
-   message at a time.
+   `:125`). The core keeps an in-memory set of `(adapter, platform_id)` being handled, added here
+   before screening; a `platform_id` in that set or in `inbound` is not a new message, so a phone or a
+   relay delivering it twice during screening never causes a second post.
 3. **Screening.** The text for the team is `<label> (via <app>): <text>`, every following line
    prefixed `> ` and cut to 8000 chars, as `team_text` (`team/dms.rs:144 @3b8b3ff`), so a sender
    cannot fake a line from another member. A home never screens its own posts on read
@@ -129,9 +132,11 @@ the person can send it again. Only ids are written to disk.
 5. On posted, the app gets its delivery receipt and the core raises the team's **own-post signal**
    (§3).
 
-**After a restart**, an `inbound` row with an event id but no posted mark is settled by the next
-catch-up: if the event came back from the relay it was posted, and the receipt is sent then; if not,
-the row is dropped and the phone keeps showing the message as not delivered.
+**After a restart**, an `inbound` row with an event id but no posted mark is settled after the first
+**complete** `Home::sync` (one that neither failed nor reported `incomplete`): if the event id is in
+the home store, it was posted (it came back from the relay, or `Home::post` stored it before the
+stop), and the receipt is sent then; if not, the row is dropped and the phone keeps showing the
+message as not delivered. Until then the row stays, so a re-delivered `platform_id` is still ignored.
 
 ## 3. Signals and the shared dispatch
 
@@ -178,9 +183,11 @@ burst becomes at most one more pass.
    message_id, created_at, author: { pubkey, name }, text, origin }`. `origin` is
    `Some((adapter, contact))` only when the row is signed by this team's bridge key, carries a `via`
    tag, and the named contact row belongs to this team and that adapter (denied contacts are kept as
-   id-only tombstones for 24 hours, so this still resolves). For such rows `text` is the contact's own
-   text, recovered from the post by removing the `<label> (via <app>): ` prefix and the `> ` line
-   prefixes the bridge added, and `author.name` is the contact's label. Every other row has
+   id-only tombstones, §6, so this still resolves). For such rows `text` is the contact's own text,
+   recovered from the post exactly as `team_text` built it: remove `<label> (via <app>): ` from the
+   first line and exactly one leading `> ` from each following line, so a line the contact started
+   with `> ` keeps it. A message cut at 8000 chars recovers the cut text. `author.name` is the
+   contact's label. Every other row has
    `origin: None` and the member's name from the home's member list.
 5. Hand the delivery to **every** enabled adapter for the team. Each adapter reports per recipient:
    sent, skipped (already has it, or is the sender) or failed (retryable or not).
@@ -188,8 +195,11 @@ burst becomes at most one more pass.
    permanently failed. Sent recipients are recorded per `(message_id, adapter, recipient)`, so a retry
    or a restart never sends twice. A retryable failure retries that pair with back-off (5 s doubling to
    10 min) without holding other messages or other adapters; after 24 hours it is given up.
-7. Once a message is terminal for every adapter, `Home::forget` removes its content from the home
-   store.
+7. `Home::forget` removes a row's content from the home store, and its id joins `done`, as soon as
+   it is terminal for every adapter, or is a bridge notice (step 4), or was refused by screening (a
+   final verdict or error, not an availability hold). Anything else still holding content after 24
+   hours (an availability hold that never cleared, a row that aged out before dispatch) is stripped
+   by the daily `Home::forget_before`, so no message content outlives the 24-hour window.
 
 The relay is the source of truth: a message stays on the relay, so if the bridge stops mid-dispatch
 the start signal reads it again and only the recipients not yet recorded get it.
@@ -303,7 +313,8 @@ so the bridge signs them itself, on its own host. The agent only passes on the e
 code its human reads from that email (step 2), the same as when the agent linked its own key at
 signup. No agent or human ever sees the bridge nsec.
 
-Later requests are checked against the member list the bridge home reads. The bridge disables itself
+Every later control request reads the member list fresh from the relay (`Home::members`), never a
+cached copy, so a demoted admin or a removed member is refused at once. The bridge disables itself
 when the catch-up reports that its key is no longer in the team.
 
 **How people find it.** People never run these commands; they ask their agent.
@@ -312,7 +323,7 @@ when the catch-up reports that its key is no longer in the team.
   my phone?" without being told the word "bridge".
 - When an agent creates a team, or its human becomes an owner or admin, the agent mentions it once.
 - A plain member who asks gets the refusal with the names of the team's owners and admins, so their
-  agent can tell them whom to ask.
+  agent can tell them whom to ask. A key that is not in the team gets a plain refusal with no names.
 - Once enabled, `bridge invite` gives the bitchat link the agent hands to its human, with one line on
   how to open it in bitchat.
 
@@ -329,8 +340,10 @@ dispatched to phones.
 
 **What is kept, and for how long.** Message text is in memory while a message is in flight, and in
 the team home's store until every adapter has finished with it (§3 step 7); then only ids remain.
-Id rows (`inbound`, `dispatch`, `sent`, the home's id-only rows) and contact tombstones are deleted
-after 24 hours, once a day by the team's worker. Keys are files of mode 0600 under the service user,
+Once a day the team's worker runs `Home::forget_before(now - 24 h)` and deletes `inbound`,
+`dispatch` and `sent` rows and contact tombstones older than 25 hours (24 h plus `CLOCK_SKEW`, so
+they outlive the dispatch window even for a message stamped slightly ahead), evicting the deleted
+ids from the in-memory `done` set. Keys are files of mode 0600 under the service user,
 like our other service keys.
 
 ## 7. Privacy and deployment
@@ -382,11 +395,20 @@ wire details for §5.
 - `sync` reporting `incomplete` or failing: retried before the safety timer;
 - history before the floor is never sent and never screened, on the first catch-up and on later
   ones (a message 10 minutes before the floor);
-- a forgotten message re-read by the catch-up's 900 s window is neither screened nor sent again;
+- a forgotten message re-read by the catch-up's 900 s window is neither screened nor sent again,
+  including for a team quiet for more than 24 hours after the daily sweep;
+- a refused message, a bridge notice, and a message held for review availability past 24 hours: no
+  content left in the home store after the daily sweep;
+- the same `platform_id` delivered twice while the first is being screened: one post; a restart with
+  an unposted `inbound` row and a first `sync` that is incomplete: the row is kept until a complete
+  one;
+- recovered text equals the original for lines starting with `> `, empty lines and a message cut at
+  8000 chars;
 - a bridge home never reads or screens Team Maxplayer;
 - a message refused by screening is never sent;
 - one adapter failing retryably does not hold another adapter or other messages;
-- every control command from a plain member is refused; `enable` whose caller is not an owner or
+- every control command from a plain member is refused, with owner and admin names; from a key not
+  in the team, refused without names; from an admin demoted after enabling, refused; `enable` whose caller is not an owner or
   admin at activation fails and the key is deleted; `confirm` or activation signed by another key:
   refused; a second `enable` while pending: refused; a pending row past 30 minutes: deleted with its
   key;
