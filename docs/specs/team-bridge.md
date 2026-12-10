@@ -1,6 +1,6 @@
 # Team bridge: reach a team from a messaging app
 
-**Status:** design spec, draft 2. No code written. **Anchor commit:
+**Status:** design spec, draft 3. No code written. **Anchor commit:
 `d232c819faefd77fec602b78714658770bf6a202`** (= `origin/main` at the time of writing). Citations are
 written `file:line @d232c81` and were re-derived by grep at that commit. Code reused from the unmerged
 PR #1549 is cited `file:line @3b8b3ff` (its head); that PR is not on `main`.
@@ -52,21 +52,37 @@ app can be added later without touching the core. No other app is built here.
 
 ### 1.1 Library additions to `maxplayer-team`
 
-The bridge needs four small additions; everything else is existing API.
+The bridge needs these small additions; everything else is existing API.
 - `Home::message_event(team, text, extra_tags) -> Event`: builds and signs a kind 9 for the team
   with extra tags, without sending it. Today `Home::send` fixes the tags to the `h` tag
   (`team/lib.rs:1713 @d232c81`).
-- `Home::post(event)`: publishes a signed event and appends it to the home store unless it is
-  already there, as `send` does
-  (`team/lib.rs:1717 @d232c81`). A `duplicate:` answer counts as accepted, so re-sending the same
-  signed event after a crash is safe.
-- `Home::start_at(team, created_at)`: sets a newly joined team's read cursor, so the first catch-up
-  does not fetch and screen the newest 50 messages of history (`FIRST_SYNC`, `team/lib.rs:80 @d232c81`;
-  first-sync branch `:1864`).
-- `Home::prune(older_than)`: drops stored messages older than a cutoff (retention, §6).
+- `Home::post(event) -> Posted`: publishes a signed event and appends it to the home store unless it
+  is already there, as `send` does (`team/lib.rs:1717 @d232c81`). Today's `publish` turns every
+  refusal into one error string (`team/lib.rs:1234 @d232c81`); `post` returns a typed outcome instead:
+  `Accepted` (including a `duplicate:` answer, so re-sending the same signed event after a crash is
+  safe), `RateLimited { retry_after: Option<Duration> }` (a `rate-limited:` answer, with the delay if
+  it names one), `Transient` (no relay answered, connection or deadline errors) and `Refused` (any
+  other `OK false`).
+- `Home::start_at(team, floor)`: stores a per-team `floor` in the home state and sets the read cursor
+  to it. The catch-up then fetches from `max(cursor - CLOCK_SKEW, floor)` and skips, without screening
+  or storing, any event created before the floor. Without this the first catch-up screens the newest
+  50 messages (`FIRST_SYNC`, `team/lib.rs:80 @d232c81`), and later ones still re-read 900 s before the
+  cursor (`CLOCK_SKEW`, `team/lib.rs:90`, `:1870`).
+- `Home::log_filtered(team, skip)`: `Home::log` without the rows whose ids are in `skip`, so rows
+  already dispatched are neither parsed into results nor re-decided. `Home::log` decides every row
+  again on each call, verifying each stored verdict's signature (`Home::status`, `team/lib.rs:1143
+  @d232c81`).
+- `Home::prune(older_than)`: under the home lock, rewrites the store without rows older than the
+  cutoff, atomically (temporary file, fsync, rename, as `save` does, `team/lib.rs:1070 @d232c81`), and
+  drops their ids from the retry, shown and accepted-verdict state. It never drops a row created within
+  `CLOCK_SKEW` of its team's cursor, so the catch-up's re-read cannot fetch and screen it again.
 
-The worker reads with the existing `Home::log(team)` (`team/lib.rs:2271 @d232c81`), which returns
-every stored row of the team with its current screening status, the bridge's own posts included
+A bridge home is created with Team Maxplayer unfollowed (the existing `unfollow`), so its catch-up
+reads only its own team; otherwise the default follow applies (`Home::follows`, `team/lib.rs:1124
+@d232c81`).
+
+The worker reads with `Home::log_filtered`, built on `Home::log(team)` (`team/lib.rs:2271 @d232c81`),
+which returns every stored row of the team with its current screening status, the bridge's own posts included
 (an author's own row is always `Delivered`, `team/lib.rs:1145 @d232c81`). It never uses the inbox
 path, which skips the reader's own messages.
 
@@ -81,7 +97,9 @@ persists the row first, so nothing is lost or done twice across a crash.
    or dedupe slot. Then it hands the core an `Inbound { team, adapter, contact, platform_id, text }`.
    `contact` is the adapter's id for the sender (a bitchat npub); it never leaves the bridge except as
    an opaque reference (step 5).
-2. The core drops it, with a log line naming `platform_id` and the contact, when the contact is not
+2. The row is inserted (or found) by `(adapter, platform_id)` before the adapter gets an answer,
+   and only one task works on a row at a time. The core drops it, with a log line naming
+   `platform_id` and the contact, when the contact is not
    allowed for that team on that adapter (§5), when the contact is over its rate limit (20 per minute,
    as `RateLimit`, `team/dms.rs:187 @3b8b3ff`), or when the team is over its total inbound limit of 50
    per minute. The team limit keeps the bridge key under the relay's per-key quota (60 events per
@@ -98,8 +116,9 @@ persists the row first, so nothing is lost or done twice across a crash.
    team's bridge key with the extra tag `["via", <adapter>, <contact ref>]`, where `contact ref` is
    the contact's row id in `bridge.sqlite`, never a phone number or npub. The signed event is stored
    in the row (`signed`) before it is sent.
-5. **Posting.** `Home::post` sends that same event. `OK true` or `duplicate:` → `posted`; a rate-limit
-   refusal → retried after the delay the relay names; any other refusal → `failed`, logged, and the
+5. **Posting.** `Home::post` sends that same event. `Accepted` → `posted`; `RateLimited` → retried
+   after the delay the relay names, or 10 s doubling to 5 min when it names none; `Transient` → retried
+   with the same back-off and never reported to the sender; `Refused` → `failed`, logged, and the
    sender gets the "not delivered" reply. The team client displays no tags
    (`docs/specs/maxplayer-team.md` §5, "Display never prints … tags").
 6. On `posted` the app gets its delivery receipt (bitchat ✓✓, `bitchat_delivered`,
@@ -142,9 +161,11 @@ burst becomes at most one more pass.
    (`team/lib.rs:1843 @d232c81`) with the bridge key's own review settings, so other members' messages
    are screened before any phone sees them. If the catch-up fails or reports `incomplete`, the team
    stays dirty and is retried after 30 s, doubling to 5 min.
-2. Whatever `sync` returned, read `Home::log(team)` and keep the rows that are `Delivered` and
-   created at or after the bridge's `floor` (the time it joined, so history is never replayed to
-   phones). Rows withheld by screening are not dispatched; a row withheld for availability and later
+2. Whatever `sync` returned, read `Home::log_filtered(team, terminal)`, where `terminal` is the set
+   of message ids already terminal for every adapter (kept in memory, loaded from `dispatch` on
+   start), and keep the rows that are `Delivered`, created at or after the bridge's `floor` (the time
+   it joined, so history is never replayed to phones) and newer than 6 days (so a row read again
+   after its records were pruned at 7 days is never sent twice). Rows withheld by screening are not dispatched; a row withheld for availability and later
    passed becomes `Delivered` and is dispatched then, even if newer rows went first.
 3. Drop the rows that already have a terminal `dispatch` record for every enabled adapter (§6). There
    is no time cursor: late rows (clock skew, the catch-up's 900 s re-read, a delayed review) are
@@ -255,7 +276,10 @@ maxplayer team bridge disable <team>                  # leaves the team, deletes
 ```
 
 **Enabling, in order.** The bridge key cannot read a private team's member list before it is in the
-team, so membership is checked only at the end.
+team, so membership is checked only at the end. A team has at most one bridge row; while it is
+`pending`, another `enable` is refused. Steps 2 and 4 must be signed by the key that called step 1
+(`created by`). A pending row not activated within 30 minutes (the email code lasts 10) is deleted
+with its key.
 1. `enable`: the CLI reads its own account email (`/account/status`) and sends it with the team id.
    The bridge checks the team against its allowlist (§7) and a per-caller limit, creates the key and
    starts an account link for it with that email and the current Terms and Privacy versions
@@ -265,8 +289,8 @@ team, so membership is checked only at the end.
    membership, `nix/relay-host.nix:69 @d232c81`).
 3. The CLI invites the bridge key into the team (`team invite`).
 4. The CLI asks the bridge to activate. The bridge joins, reads the relay-signed member list
-   (`Home::members_signed_by`, `team/lib.rs:1518 @d232c81`) and checks that the caller of step 1 is a
-   member; otherwise it leaves and deletes the key. Then it records the `floor`, sets the home's
+   (`Home::members`, which fetches the relay key itself, `team/lib.rs:1488 @d232c81`) and checks that
+   the caller of step 1 is a member; otherwise it leaves and deletes the key and the row. Then it records the `floor`, sets the home's
    cursor to it (`Home::start_at`), registers the webhook, sets its profile name (`<team name>
    bridge`) and posts a notice.
 
@@ -285,8 +309,9 @@ dispatched to phones.
 - `dispatch`: message id, adapter, state; `sent`: message id, adapter, recipient.
 
 **Retention.** Original texts in `inbound` are kept until every adapter's `dispatch` row for that
-event is terminal, then cleared. `Home::prune` drops stored team messages older than 7 days, and
-`inbound`, `dispatch`, `sent` rows and contact tombstones older than 7 days are deleted with them.
+event is terminal, then cleared. Once a day the team's worker (never concurrently with its own reads)
+runs `Home::prune` for stored team messages older than 7 days and deletes `inbound`, `dispatch`,
+`sent` rows and contact tombstones older than 7 days.
 Keys are files of mode 0600 under the service user, like our other service keys.
 
 ## 7. Privacy and deployment
@@ -332,10 +357,18 @@ from #1549 into the bridge crate. Tests, each red on revert:
   withheld for review availability and passed later: both dispatched once;
 - crash after some recipients were sent: no recipient gets it twice;
 - `sync` reporting `incomplete` or failing: retried before the safety timer;
-- history before the floor is never sent and not screened on the first catch-up;
+- history before the floor is never sent and never screened, on the first catch-up and on later
+  ones (a message 10 minutes before the floor);
+- after pruning, a quiet team whose cursor re-read covers pruned rows neither screens nor sends them
+  again;
+- `Home::post` classifies `duplicate:`, `rate-limited:` (with and without a delay), no answer and
+  another refusal; only the last one reaches the sender as "not delivered";
+- a bridge home never reads or screens Team Maxplayer;
 - a message refused by screening is never sent;
 - one adapter failing retryably does not hold another adapter or other messages;
-- `enable` by a key that is not a team member: activation fails and the key is deleted;
+- `enable` by a key that is not a team member: activation fails and the key is deleted; `confirm` or
+  activation signed by another key: refused; a second `enable` while pending: refused; a pending row
+  past 30 minutes: deleted with its key;
 - the bridge key removed from the team, or `disable` during a dispatch: the bridge stops and sends
   nothing more;
 - notices are posted for enable, allow, deny and disable, and are not sent to phones.
