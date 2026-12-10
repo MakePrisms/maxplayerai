@@ -195,8 +195,9 @@ burst becomes at most one more pass.
    permanently failed. Sent recipients are recorded per `(message_id, adapter, recipient)`, so a retry
    or a restart never sends twice. A retryable failure retries that pair with back-off (5 s doubling to
    10 min) without holding other messages or other adapters; after 24 hours it is given up.
-7. `Home::forget` removes a row's content from the home store, and its id joins `done`, as soon as
-   it is terminal for every adapter, or is a bridge notice (step 4), or was refused by screening (a
+7. `Home::forget` removes a row's content from the home store as soon as it is terminal for every
+   adapter (its id is then in `done`), or is a bridge notice (step 4), or was refused by screening
+   (those two never enter `done`: id-only rows are not read again) (a
    final verdict or error, not an availability hold). Anything else still holding content after 24
    hours (an availability hold that never cleared, a row that aged out before dispatch) is stripped
    by the daily `Home::forget_before`, so no message content outlives the 24-hour window.
