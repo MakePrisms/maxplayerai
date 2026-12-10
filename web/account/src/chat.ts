@@ -677,7 +677,6 @@ export class ChatPage {
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
     else if (!room.noOlder) this.list.appendChild(this.el("button", { type: "button", class: "btn ghost older", onclick: () => void this.loadOlder() }, "Load older messages"));
-    else if (room.messages.size) this.list.appendChild(this.el("p", { class: "fine older" }, "Start of the team's history on this relay."));
     const shown = [...room.messages.values()].sort(byTime);
     if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
     let last = 0;
