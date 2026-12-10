@@ -1,0 +1,94 @@
+/**
+ * What keeps the key in the browser is that no foreign script runs on this origin (spec §6, §10):
+ * the exact CSP, no inline or third-party script, and no HTML built from strings.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync, readdirSync } from "node:fs";
+
+const root = new URL("../", import.meta.url);
+const read = (p) => readFileSync(new URL(p, root), "utf8");
+
+// docs/specs/web-team-chat.md §6, verbatim.
+const SPEC_CSP =
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+
+function headersFor(path) {
+  const v = JSON.parse(read("vercel.json"));
+  const out = {};
+  for (const rule of v.headers) {
+    if (rule.has) continue;
+    if (new RegExp("^" + rule.source + "$").test(path)) for (const h of rule.headers) out[h.key] = h.value;
+  }
+  return out;
+}
+
+test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page", () => {
+  for (const p of ["/", "/index.html", "/account.js", "/anything"]) {
+    const h = headersFor(p);
+    assert.equal(h["Content-Security-Policy"], SPEC_CSP, p);
+    assert.equal(h["Referrer-Policy"], "no-referrer", p);
+    assert.equal(h["X-Frame-Options"], "DENY", p);
+  }
+});
+
+test("the production origins the page talks to are exactly the CSP's connect-src", () => {
+  const cfg = read("src/config.ts");
+  const connect = SPEC_CSP.match(/connect-src ([^;]+)/)[1].split(" ");
+  for (const name of ["CONFIG_RELAY_URL", "CONFIG_REGISTRATION_URL", "CONFIG_LEGAL_VERSIONS_URL"]) {
+    const m = cfg.match(new RegExp(`typeof ${name} === "string" \\? ${name} : "([^"]+)"`));
+    assert.ok(m, name);
+    assert.ok(connect.includes(m[1]), `${m[1]} is not in connect-src`);
+  }
+});
+
+test("index.html loads one same-origin module and nothing inline or third-party", () => {
+  const html = read("public/index.html");
+  const scripts = [...html.matchAll(/<script\b[^>]*>/g)].map((m) => m[0]);
+  assert.deepEqual(scripts, ['<script type="module" src="/account.js">']);
+  assert.ok(!/<script\b[^>]*>[^<\s]/.test(html), "no inline script");
+  assert.ok(!/\sstyle=/.test(html), "no inline style");
+  assert.ok(!/\son[a-z]+=/.test(html), "no inline handler");
+  for (const m of html.matchAll(/<link\b[^>]*href="([^"]+)"/g)) assert.ok(m[1].startsWith("/"), m[1]);
+});
+
+test("no source file builds HTML from strings or evaluates code", () => {
+  for (const f of readdirSync(new URL("src/", root))) {
+    const src = read("src/" + f);
+    for (const bad of [/\.innerHTML\b/, /\.outerHTML\s*=/, /insertAdjacentHTML/, /document\.write/, /\beval\(/, /new Function\(/]) {
+      assert.ok(!bad.test(src), `${f} uses ${bad}`);
+    }
+  }
+});
+
+test("main.ts takes the invite token before anything else runs", () => {
+  const body = read("src/main.ts").split("\n").filter((l) => l.trim() && !l.trim().startsWith("//") && !l.trim().startsWith("*") && !l.trim().startsWith("/**"));
+  const firstCode = body.find((l) => !l.startsWith("import "));
+  assert.equal(firstCode, "const join = takeJoinToken(location, history);");
+});
+
+test("the build stamps asset URLs and the bundle names no origin outside the CSP besides links", () => {
+  // A production build: none of the test-deploy overrides.
+  const env = { ...process.env };
+  for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL"]) delete env[k];
+  execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env });
+  const html = read("dist/index.html");
+  assert.match(html, /src="\/account\.js\?v=[0-9a-f]{12}"/);
+  assert.match(html, /href="\/account\.css\?v=[0-9a-f]{12}"/);
+  const js = read("dist/account.js");
+  // connect-src origins, plus links the person may open (navigation, not fetch). Compared by origin,
+  // so a look-alike host such as www.maxplayer.ai.example does not pass.
+  const origins = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai", "https://buzz.xyz"];
+  const found = [...js.matchAll(/(?:https?|wss?):\/\/[A-Za-z0-9.-]+[^"'\s`)]*/g)].map((m) => m[0]);
+  assert.ok(found.length > 0);
+  for (const url of found) {
+    let origin;
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      assert.fail("unparseable URL in the bundle: " + url);
+    }
+    assert.ok(origins.includes(origin), "unexpected URL in the bundle: " + url);
+  }
+});

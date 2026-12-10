@@ -219,9 +219,11 @@ jobs:
   # Rust CI stayed green. web/app is TypeScript bundled with esbuild, so it installs its
   # devDependencies (lockfile-pinned) before testing; web/network still declares zero npm
   # dependencies, so `npm test` runs directly. Kept as one job for both directories
-  # since neither takes meaningfully long; split them if that changes.
+  # since neither takes meaningfully long; split them if that changes. web/account (the
+  # account.maxplayer.ai page) is its own esbuild package like web/app, and its tests also read
+  # testdata/web-rules, the cases the Rust tests check (docs/specs/web-team-chat.md §7.1).
   web-tests:
-    name: JS test suites (web/app, web/network)
+    name: JS test suites (web/app, web/network, web/account)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -237,6 +239,9 @@ jobs:
       - name: Test web/network
         working-directory: web/network
         run: npm test
+      - name: Test web/account
+        working-directory: web/account
+        run: npm ci && npm test
 
   # The money path runs in its OWN job, on its own runner, with no `needs:` — the isolation IS the
   # feature here, not an accident of layout (#271). Sharing a job means sharing fate: when the acp

@@ -1,0 +1,134 @@
+{
+  "about": "NIP-98 auth events (spec web-team-chat.md §7.1): fixed secret key, URL, method, body and created_at -> the unsigned kind 27235 event and its id, as crates/maxplayer-core/src/registration.rs authorization() builds it. Ids must match on both sides; signatures are only checked as valid (BIP-340 signing uses fresh randomness). Regenerate with cargo test -p maxplayer-core --features wallet --test web_rules -- --ignored regenerate_web_rules.",
+  "cases": [
+    {
+      "body": "{\"email\":\"ada@example.com\",\"label\":\"Ada\",\"terms_version\":\"20261123\",\"privacy_version\":\"20261123\"}",
+      "created_at": 1796900000,
+      "expected": {
+        "content": "",
+        "created_at": 1796900000,
+        "id": "cab9fa4c747ddd5f653b7abddbfcc54210ba0955e75e753caa1b004fa81058af",
+        "kind": 27235,
+        "pubkey": "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
+        "tags": [
+          [
+            "u",
+            "https://relay.maxplayer.ai/account/link/request"
+          ],
+          [
+            "method",
+            "POST"
+          ],
+          [
+            "payload",
+            "378c5eb773007a2e89bdc9ca8b2b7a5de3f60bc8ea86f5adc07fba35dbada9c7"
+          ],
+          [
+            "nonce",
+            "00112233445566778899aabbccddeeff"
+          ]
+        ]
+      },
+      "method": "POST",
+      "nonce": "00112233445566778899aabbccddeeff",
+      "url": "https://relay.maxplayer.ai/account/link/request",
+      "why": "link request with a JSON body"
+    },
+    {
+      "body": null,
+      "created_at": 1796900001,
+      "expected": {
+        "content": "",
+        "created_at": 1796900001,
+        "id": "cd48babda6aaf6b71cf2051210516fbf592478c6d6fcb33f5c490cb63fde4ea9",
+        "kind": 27235,
+        "pubkey": "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
+        "tags": [
+          [
+            "u",
+            "https://relay.maxplayer.ai/account/status"
+          ],
+          [
+            "method",
+            "GET"
+          ],
+          [
+            "nonce",
+            "ffeeddccbbaa99887766554433221100"
+          ]
+        ]
+      },
+      "method": "GET",
+      "nonce": "ffeeddccbbaa99887766554433221100",
+      "url": "https://relay.maxplayer.ai/account/status",
+      "why": "status, no body, so no payload tag"
+    },
+    {
+      "body": "{\"code\":\"482913\",\"entered_by\":\"human\"}",
+      "created_at": 1796900002,
+      "expected": {
+        "content": "",
+        "created_at": 1796900002,
+        "id": "97bc8b6c737145b21627434677e7ab07fa1485c2f53e61dd096c0ab5dd6e0cda",
+        "kind": 27235,
+        "pubkey": "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
+        "tags": [
+          [
+            "u",
+            "https://relay.maxplayer.ai/account/link/confirm"
+          ],
+          [
+            "method",
+            "POST"
+          ],
+          [
+            "payload",
+            "78ef896a74a0ff4af165a49e3654c5c76c9d6124063b38fa83a571f7bc0d9aea"
+          ],
+          [
+            "nonce",
+            "0123456789abcdef0123456789abcdef"
+          ]
+        ]
+      },
+      "method": "POST",
+      "nonce": "0123456789abcdef0123456789abcdef",
+      "url": "https://relay.maxplayer.ai/account/link/confirm",
+      "why": "confirm, entered by a human"
+    },
+    {
+      "body": "{\"token\":\"AbC-dEf_0123456789abcdefghijklmnopqrstuvwxy\",\"note\":\"é\"}",
+      "created_at": 1796900003,
+      "expected": {
+        "content": "",
+        "created_at": 1796900003,
+        "id": "cb5cbef75f472da86d3e271fe67c0d6b1fca657ae8c87a2094f292bba6a90372",
+        "kind": 27235,
+        "pubkey": "17162c921dc4d2518f9a101db33695df1afb56ab82f5ff3e5da6eec3ca5cd917",
+        "tags": [
+          [
+            "u",
+            "https://relay.maxplayer.ai/account/team/join"
+          ],
+          [
+            "method",
+            "POST"
+          ],
+          [
+            "payload",
+            "d6230321c70d817c814636f3c7e33523c23e855db8d23faf2efcf136106dc0e5"
+          ],
+          [
+            "nonce",
+            "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf"
+          ]
+        ]
+      },
+      "method": "POST",
+      "nonce": "a0a1a2a3a4a5a6a7a8a9aaabacadaeaf",
+      "url": "https://relay.maxplayer.ai/account/team/join",
+      "why": "team join with a non-ASCII byte in the body"
+    }
+  ],
+  "secret_key": "7f7ff03d123792d6ac594bfa67bf6d0c0ab55b6b1fdb6249303fe861f1ccba9a"
+}

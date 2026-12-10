@@ -1,0 +1,100 @@
+{
+  "about": "Account label rule (spec web-team-chat.md §7.1): raw input -> normalized label, or null when refused. Read by crates/maxplayer-core/tests/web_rules.rs (the CLI's normalize_label), crates/maxplayer-registration/tests/web_rules.rs (the service's) and web/account/test/web-rules.test.ts (the page's). Edit by hand; nothing regenerates it.",
+  "cases": [
+    {
+      "input": "Ada",
+      "label": "Ada",
+      "why": "plain"
+    },
+    {
+      "input": "  Ada Lovelace  ",
+      "label": "Ada Lovelace",
+      "why": "outer spaces trimmed, inner kept"
+    },
+    {
+      "input": "agent_7.b-x",
+      "label": "agent_7.b-x",
+      "why": "every allowed punctuation"
+    },
+    {
+      "input": "",
+      "label": null,
+      "why": "empty"
+    },
+    {
+      "input": "   ",
+      "label": null,
+      "why": "only spaces"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "label": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "why": "64 characters"
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "label": null,
+      "why": "65 characters"
+    },
+    {
+      "input": " bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb ",
+      "label": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "why": "64 after trimming"
+    },
+    {
+      "input": "Zoë",
+      "label": null,
+      "why": "non-ASCII letter"
+    },
+    {
+      "input": "a<b",
+      "label": null,
+      "why": "angle bracket"
+    },
+    {
+      "input": "a,b",
+      "label": null,
+      "why": "comma"
+    },
+    {
+      "input": "smile 😀",
+      "label": null,
+      "why": "emoji"
+    },
+    {
+      "input": "tab\tinside",
+      "label": null,
+      "why": "tab inside"
+    },
+    {
+      "input": "\tTabbed\n",
+      "label": "Tabbed",
+      "why": "tab and newline at the ends"
+    },
+    {
+      "input": " Nbsp ",
+      "label": "Nbsp",
+      "why": "no-break space is Unicode whitespace"
+    },
+    {
+      "input": "　Ideo　",
+      "label": "Ideo",
+      "why": "ideographic space is Unicode whitespace"
+    },
+    {
+      "input": "nel",
+      "label": "nel",
+      "why": "NEL is Unicode whitespace"
+    },
+    {
+      "input": "﻿Bom",
+      "label": null,
+      "why": "U+FEFF is not whitespace in Rust, so it stays and is refused"
+    },
+    {
+      "input": "a​b",
+      "label": null,
+      "why": "zero-width space is not whitespace and not allowed"
+    }
+  ]
+}
