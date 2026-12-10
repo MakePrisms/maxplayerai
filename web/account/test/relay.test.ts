@@ -1,9 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { generateSecretKey, finalizeEvent } from "nostr-tools/pure";
+import { generateSecretKey, finalizeEvent, getPublicKey } from "nostr-tools/pure";
 import { signIn, profileWithName, NOT_MEMBER } from "../src/relay.ts";
 import { localSigner } from "../src/signer.ts";
-import { FakeRelay, RELAY } from "./fakes.ts";
+import { FakeRelay, FakeService, RELAY, CHANNEL } from "./fakes.ts";
+import { teamName } from "../src/app.ts";
 
 test("sign-in answers the challenge with a kind 22242 for this relay; a non-member is refused", async () => {
   const relay = new FakeRelay();
@@ -43,4 +44,23 @@ test("the label becomes kind 0 name only when the key has none; other fields are
   assert.ok(merged.created_at > 5);
   const named = finalizeEvent({ kind: 0, created_at: 5, tags: [], content: JSON.stringify({ name: "Buzz name" }) }, sk);
   assert.equal(profileWithName(named, "Ada"), null);
+});
+
+test("team name: only a 39000 signed by the relay key from NIP-11 counts, even if the relay ignores the authors filter", async () => {
+  const relay = new FakeRelay();
+  relay.ignoreAuthors = true;
+  const service = new FakeService(relay, () => "");
+  const relaySk = generateSecretKey();
+  service.relaySelf = getPublicKey(relaySk);
+  relay.events.push(finalizeEvent({ kind: 39000, created_at: 5, tags: [["d", CHANNEL], ["name", "Launch crew"]], content: "" }, relaySk));
+  relay.events.push(finalizeEvent({ kind: 39000, created_at: 9, tags: [["d", CHANNEL], ["name", "Phish"]], content: "" }, generateSecretKey()));
+  const signer = localSigner(generateSecretKey());
+  relay.members.add(signer.pubkey);
+  const r = await signIn(RELAY, signer, relay.factory);
+  assert.ok(r.ok);
+  if (!r.ok) return;
+  assert.equal(await teamName(r.session, CHANNEL, { fetch: service.fetch, relayUrl: RELAY }), "Launch crew");
+  relay.events.push(finalizeEvent({ kind: 39000, created_at: 12, tags: [["d", CHANNEL], ["name", "<b>bad</b>"]], content: "" }, relaySk));
+  assert.equal(await teamName(r.session, CHANNEL, { fetch: service.fetch, relayUrl: RELAY }), null, "a name that fails the label rule is not shown");
+  r.session.close();
 });

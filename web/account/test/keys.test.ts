@@ -38,6 +38,7 @@ test("key file: under 1 KiB, first non-blank line is the key", () => {
   assert.deepEqual(parseKeyFile(enc("hello\n" + NSEC)), { ok: false, error: NOT_AN_NSEC });
   assert.deepEqual(parseKeyFile(enc(NSEC + "\n" + "x".repeat(1024))), { ok: false, error: KEY_FILE_TOO_BIG });
   assert.ok(parseKeyFile(enc(NSEC + "\n" + "x".repeat(1023 - NSEC.length - 1))).ok, "1023 bytes is fine");
+  assert.deepEqual(parseKeyFile(enc(NSEC + "\n" + "x".repeat(1024 - NSEC.length - 1))), { ok: false, error: KEY_FILE_TOO_BIG }, "1024 bytes is not under 1 KiB");
   assert.deepEqual(parseKeyFile(enc("ncryptsec1qgg9947rlpvqu76pj5ecreduf9jxhselq2nae2kghhvd5g7dgjtcxfqtd67p9m0w57lspw8gsq6yphnm8623nsl8xn9j4jdzz84zm3frztj3z7s35vpzmqf6ksu8r89qk5z2zxfmu5gv8th8wclt0h4p")), { ok: false, error: NCRYPTSEC_REFUSED });
   assert.deepEqual(parseKeyFile(new Uint8Array([0xff, 0xfe, 0x00])), { ok: false, error: NOT_AN_NSEC });
 });

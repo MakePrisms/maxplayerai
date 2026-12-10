@@ -101,6 +101,8 @@ export class FakeRelay {
   events: Event[] = [];
   sockets: FakeSocket[] = [];
   published: Event[] = [];
+  /** A relay that ignores the authors filter: the page must still check who signed. */
+  ignoreAuthors = false;
   factory = (url: string): SocketLike => {
     const s = new FakeSocket(this, url);
     this.sockets.push(s);
@@ -146,7 +148,7 @@ export class FakeSocket implements SocketLike {
     if (msg[0] === "REQ") {
       const [, id, ...filters] = msg as [string, string, ...Array<Record<string, any>>];
       for (const ev of this.relay.events) {
-        if (filters.some((f) => matches(f, ev))) this.emit(["EVENT", id, ev]);
+        if (filters.some((f) => matches(this.relay.ignoreAuthors ? { ...f, authors: undefined } : f, ev))) this.emit(["EVENT", id, ev]);
       }
       this.emit(["EOSE", id]);
     }
