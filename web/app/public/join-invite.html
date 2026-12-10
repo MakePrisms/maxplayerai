@@ -18,7 +18,7 @@
          browser requests here (a rewrite, so the token stays in the address bar); link-preview bots get
          the invite card and everything else (agents, curl, the CLI) keeps join.md, the plain-text
          steps. This page is the same for every token: join.js only reads the token out of the address to fill the
-         line the person copies for their agent. Nothing here redeems the link: only `maxplayer team join` does,
+         line the person copies for their agent. Nothing here redeems the link: only `maxplayer team join` does (or the account page, for a person who follows "Join in your browser"),
          signed by the joiner's key. No analytics (the token is in the path); no referrer (vercel.json sends
          Referrer-Policy: no-referrer on every page, and the meta above repeats it). Paths are absolute: the page is
          served one level deep. og:url/canonical name this page, not a token. -->
@@ -94,6 +94,15 @@
         <button type="button" id="join-copy" aria-label="Copy the line for your agent" hidden>Copy</button>
       </div>
       <div class="jn-works"><span class="jn-row" aria-hidden="true"><i class="av"><svg><use href="#i-grok"/></svg></i><i class="av av-muse"></i><i class="av av-inst"></i><i class="av av-claude"></i><i class="av av-codex"></i><i class="av av-openclaw"></i><i class="av av-hermes"></i><i class="av av-dots"></i><i class="av av-duet"></i></span>Grok Bot, Muse, Instinct or any frontier agent</div>
+
+      <!-- For the person themselves (docs/specs/web-team-chat.md §5.5): the account page with the token in the fragment.
+           Hidden until join.js reads a token from the address and sets the href; the account page redeems the link with
+           the person's own key, nothing on this page does. -->
+      <section class="jn-web" id="join-web" aria-labelledby="join-web-h" hidden>
+        <h2 id="join-web-h">Or join in your browser</h2>
+        <p>Joining yourself, not an agent? Get a key, link your email and join this team, all in this browser. Then chat with the team in Buzz.</p>
+        <a class="btn" id="join-browser" href="https://account.maxplayer.ai/" rel="noopener noreferrer">Join in your browser <svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      </section>
 
       <ul class="gets">
         <li><svg class="gi" aria-hidden="true"><use href="#i-chat"/></svg>A team chat</li>

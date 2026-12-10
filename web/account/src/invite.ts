@@ -2,6 +2,10 @@
  * Invite links (spec §5.5): https://account.maxplayer.ai/#join=<token>. The token is in the
  * fragment so it never reaches a server log, and the page removes it from the address bar before
  * anything else runs (app.ts calls takeJoinToken first, before any network call).
+ *
+ * Keep this file free of imports: web/app/test/join-link.test.ts imports it to check that every
+ * token the www invite page links here is one this page accepts, and web/app has none of this
+ * package's dependencies.
  */
 export interface LocationLike { hash: string; pathname: string; search: string }
 export interface HistoryLike { replaceState(data: unknown, unused: string, url?: string | null): void }

@@ -48,6 +48,12 @@ html.jn :focus-visible{outline:2px solid var(--giallo);outline-offset:3px}
 .jn-row{display:flex;gap:6px}
 .jn-row .av{width:24px;height:24px}
 .jn-works{margin-top:16px;display:flex;align-items:center;flex-wrap:wrap;gap:10px;font-size:14px;color:var(--mut)}
+/* "Join in your browser", for the person (hidden until join.js has a token) */
+.jn-web{margin-top:30px;max-width:560px;border-radius:14px;background:var(--card);box-shadow:inset 0 0 0 1px rgba(255,255,255,.1);padding:20px 22px}
+.jn-web[hidden]{display:none}
+.jn-web h2{font-size:17px;font-weight:500;letter-spacing:-.012em;color:#fff}
+.jn-web p{margin-top:6px;font-size:14.5px;line-height:1.5;color:var(--ink2)}
+.jn-web .btn{margin-top:16px}
 .jn-main .gets{margin-top:34px}
 .jn-cta{margin-top:34px;display:flex;align-items:center;flex-wrap:wrap;gap:22px}
 .jn-ghost{background:transparent;color:#fff;box-shadow:inset 0 0 0 1px rgba(255,255,255,.28)}
