@@ -1,0 +1,897 @@
+{
+  "about": "Team list, team names, member lists, profile names and removal notices (spec web-team-chat.md §5.2, §7.1): signed events (some by a non-relay key) plus the relay key and me -> what maxplayer-team's profile_names, team_name, member_list and removed_channels return, and the page's team list (sorted by channel). Secret keys are 32 bytes of 01 (relay), 02 (me), 03 (alice), 04 (bob), 05 (mallory). Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
+  "events": [
+    {
+      "content": "{\"name\":\"Ada\"}",
+      "created_at": 1796900000,
+      "id": "f7380f4f33adb2a964b872d5e1a7cf36bc30a6f32e36eadbe045921bd686ea52",
+      "kind": 0,
+      "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "sig": "e90e6a416f3cff5839580acd65eecfc1c3dd313233401215ceb4fe97b54f291de7a0a1cd4da4209b16f712c5593bb1e7bd03721216da08bb8b2b57f0a2d49659",
+      "tags": []
+    },
+    {
+      "content": "{\"name\":\"Old Alice\"}",
+      "created_at": 1796900000,
+      "id": "cc943a166c1ab11a2d2772a3644dd60d784a64476feae5c06af24c25f0406626",
+      "kind": 0,
+      "pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "sig": "f286ef1fe3713fb41ddcdab418f922f2da03b4fa060b0d1d2f31592d2fb9d07f373945bfaae4adc2c6371fdbab7d52607e633c7b1d61b71f0cf858e5527431e3",
+      "tags": []
+    },
+    {
+      "content": "{\"display_name\":\"Alice B\"}",
+      "created_at": 1796900010,
+      "id": "9603d43daf6204c966d92948c57d8805fa381be41a8586c3b932bcb3bd48175e",
+      "kind": 0,
+      "pubkey": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+      "sig": "3dc18d275f43bc838ad14ba5587272750239db24e06f9256430e4027eca3f7c620a83bff42cd01d190661abf8995063a2fcc8baab7f3c01bbe30aa37658c1728",
+      "tags": []
+    },
+    {
+      "content": "{\"name\":\"<script>alert(1)</script>\"}",
+      "created_at": 1796900000,
+      "id": "6d92591306f37e161dfcd4603d7643bf3387d8dffc1e9e131673090b83b63249",
+      "kind": 0,
+      "pubkey": "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
+      "sig": "f0d90ea34805ebe309cc600e80367a4d0c0c84955a2be3f978d506e1aa94323756a2ab2f7659734e7fa8355ff05297ae0d86c70679bc1ccd229cbc11a412b504",
+      "tags": []
+    },
+    {
+      "content": "{\"name\":\"Mallory\"}",
+      "created_at": 1796900005,
+      "id": "9632f3ebaa462b6264e2292177ec52e9950ced173c8de23d3b251c5e1f3befef",
+      "kind": 0,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "7ca2179287e4c1638c77bc6d8a44ca2830920a40166f6a7e2217eac3dc39289f234207d763ed1d87ce9df38d1f9fd1c2b86815c338636910873cf46c1eff8d48",
+      "tags": []
+    },
+    {
+      "content": "{\"about\":\"a newest profile with no name clears the old one\"}",
+      "created_at": 1796900006,
+      "id": "e8fd515a5597d84e1fc46b43aec7ab29fbe539f86360b134c41a82e258959955",
+      "kind": 0,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "e4e1f6845b2057566fc2f164e5a3b43a352f28d2dd030cc2b8f97850c6e1ecae032982b010193a61b7d19d4c5611803297c90bae7a4a5eafd9515d6b580795ed",
+      "tags": []
+    },
+    {
+      "content": "",
+      "created_at": 1796900001,
+      "id": "59786f3c35e5c0e4a71f7b6745cfcb735477990bd9bb868503b5f7ee01389b61",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "ffb81d42cbfeec363d306829be03108b80ab977c2abeb2c0c45c1b908350efbbf53e2fa6c44329fe985904b5395c3426d7c148a1af45d7f877dc6255a7f04fab",
+      "tags": [
+        [
+          "h",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900001,
+      "id": "e9d5b6159b09e593dbea2f2698f383f5aa48919e40c0728b804e64ae5258be82",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "71c041d7e635dd02d9fa194a96f05972e4c0c9684860fa94ae052bf7ab054ef37735ad520649ca2e8aebf1ecd268526d84c53e019bf1956a570c5d062e2dbeab",
+      "tags": [
+        [
+          "d",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Ops Team"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900001,
+      "id": "e1ab5fc57452cb8d7fca0eab9ced516af0846f566ecb486e629fd6063f399732",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "d2d2891cae6b6147bb5d7e54562b9f8df9f03f2dcbccfc0a028ff2ac9df66cd1f68ab6c9b09b3b62132545806e4c9298d5c65ea74694c66eadbb7f6a2912e045",
+      "tags": [
+        [
+          "d",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "wss://relay.example",
+          "owner"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900002,
+      "id": "cdc331e59bc680b3e186c9b5c8f693befde114c57d6112bfbd934bdd1cf516ad",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "62840e79165f0bdf21f749f15368700124af7d7e32248cc00877bb02b3b819f198b521650a4b8f5f45869568a2b39de2f751faed09eac424cc1b3624840292f9",
+      "tags": [
+        [
+          "d",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "wss://relay.example",
+          "owner"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "member"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "admin"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900003,
+      "id": "8e350f05e605476d195efed3302ab24def2da1fc7313b273c54216f8d1ca1548",
+      "kind": 9007,
+      "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "sig": "dfb48498d81a2d24df7ce709d360b0b52a7bac3db8405fe0daf595a20b475ccb20cacb0452484707adeb9d1cd5b3059794c40326f1bc55bd942de91f7603166d",
+      "tags": [
+        [
+          "h",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Builders"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900003,
+      "id": "7e1d71c9a1dc0589bf7f93e8c705eb0d9baab82cf81de4fc86d9eec3245b6a01",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "7acabb5cf81758749a6028d2e5c1645e214abeb985c58d07b20b3f93c7c451583086ffe983342c30e51314d90951488014b0651dc9d1c8d28e2a5785d4069479",
+      "tags": [
+        [
+          "d",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Builders"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900003,
+      "id": "2a73ee65e16210ba8bae1a038b2c0372fcf2ea1bcff0008ad957455c382af5cc",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "583a45af2fa3363bfc02b1acc1dfe7d0ea7286cd29ead0ab5986274acf3e0338e06c9db54c2d6340bc9a6943b7c4c07abda5098c9df1eafeac1998f8d613009f",
+      "tags": [
+        [
+          "d",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "owner"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "c1f335e4eec57bd140ba777ed34a9cec5fa93a90d9e11024f8d0f3ee17b75989",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "205d60b55ad25fe502081ade5049f46c03645890d1c3bd189e9da50b9350cb8d0e9ed1632f7ca1bb209ce4c86b72080a295a03d706a92f2c454ea3f3f0862504",
+      "tags": [
+        [
+          "h",
+          "cccccccc-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "08f5f641c5dc5cf2bd27bce689326d4dc61d29533c82d23c4a53d456d873bfcd",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "4253515a37155283cecb384e5c4a907bedf57eafe2ff21d1a213c138534047e9aa0c7ae1c6f81e3bdd61533e3dfa2b08ac4e526b8ad2e4486f37a8f269bc7e65",
+      "tags": [
+        [
+          "d",
+          "cccccccc-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Left Team"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900020,
+      "id": "5a5d8f123aeb112400e197733c887b924bfe56f92d46c0e7b80b6f0eba08a680",
+      "kind": 9022,
+      "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+      "sig": "0f9196a9b677e5cbe4333a6021f70d51b6c9dd517f9042e4e764e454d35428c11ea1abf384a9d25ab1fc9ccf6e6b2e6953d1fb587773819bdca548934d4def70",
+      "tags": [
+        [
+          "h",
+          "cccccccc-0000-4000-8000-000000000000"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900020,
+      "id": "74b1fcf928d491ff67dc3d647e57da9821a8d0816eaa4928bd4b73ea900381ee",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "e17ed24df9a081113a8a466f7b9212c1a24d00a324c57c9c0bcd1782e615487a0e2c73e11a9999dc8ab61753950a8e60c543cc258c1046b552643dfe99d6486a",
+      "tags": [
+        [
+          "d",
+          "cccccccc-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "wss://relay.example",
+          "owner"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "94ead05236106a5b68e1491fe3aa9f683b3989ebea6619c42b5711e0d1895086",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "9dbbe63cd44cc29d944ff877908addddebf11b57df4f45ece3a2d0f128ac40d56ff05e7e222636a59fdb3395c5c95f8e2a14d584c7e278750fa10191316b3e98",
+      "tags": [
+        [
+          "h",
+          "dddddddd-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900008,
+      "id": "2e4434fe78bb1372a42b1d93a8041bbb99d3604224da7286ad922ab7fbd38978",
+      "kind": 9001,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "d880d1971349ac2b0d513f345549d8cbe615415b5bdc56f0b6f4ed56f8cba2278c3bb61ea81cb37f6081a2af91c34dbf0d0aaa97803bba0b3a886b69ed84eedb",
+      "tags": [
+        [
+          "h",
+          "dddddddd-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "cb069e35d380dc23b3385a960a4779098256837f301beed0615f67078609ad5d",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "cb3ef74527bb2751f117b434c71c38ace7ea8fd2e22b63666a215f7480548b5c7bf0668340965ae5a49eeaa19a1009dba07f38cf211dda03eb896599625681a5",
+      "tags": [
+        [
+          "d",
+          "dddddddd-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Still In"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "f2a1ed57494c01871794d2815f751c1ad90eba46da3bb8a1a36ff782c8b1d4d6",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "1368e0bce8d0d91b33f01410051b4bd7055e049116d0ff252621cd5f3287c63d8b4f4a029cebe0400f62f4819280f098500aa3f0ef40a823558c7988b78a71f5",
+      "tags": [
+        [
+          "d",
+          "dddddddd-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "weird role!"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900030,
+      "id": "6049b9f05c427b0a06d17966e3cc8b22d62060c8111bf4d9a0dffaa282ea6af5",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "c1e5fa054bebe6cc3833d8edea31c81d038a3d2c69fe7aa8d17b7251b00b8824255324f618c618a9c2c25721db881bdfad6b90568b49e6c04268af18a451aa40",
+      "tags": [
+        [
+          "h",
+          "eeeeeeee-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "8581591d119cb2982252d4ccdd8134469d193d24d61044527abf5ba0eebbe070",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "b103603bea607624281598feb7e8b333045921e121226beb9101696ca435a152acbe0e299c9815f6ea40cf2445bcf2a7a14eaa0fdb9b9913eee5cba54d80ac9a",
+      "tags": [
+        [
+          "d",
+          "eeeeeeee-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Not Yet"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "60a34c69b75b327ba349c913b3a40d0c81d9450ed274e5ff62f05e0493e1694f",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "34956068b3ebfc11570c024e805159994e17c40447aa5b1223d1c30ec33125a3b96fe1c2e8a674223b53decd5890316a8bef59508dac987455c56db7e82e03cd",
+      "tags": [
+        [
+          "d",
+          "eeeeeeee-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "wss://relay.example",
+          "owner"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "8b515e2b7f9221655000d2db0a7a30d073ab4e55da00b66539ac5cfb34a3eaa6",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "a2aed1c270bba60711a12986584398eee7f28c87cc9c85f32ae1b49833e2665564486bfe0af4ae8418c32e2395b99a16e99d39fe96039dbfb464dcd3a40a133b",
+      "tags": [
+        [
+          "h",
+          "ffffffff-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "379bcb959feb3c524162ba208af6bfec6903bcbba9f20e89c1a44d8a38ee73d9",
+      "kind": 39000,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "41318cce9e4b257ce913f7257199bd7f0c62ab1dffa080bf58c458ab7082a24de0d029e94cabf03b388c8a67f7bb160c7fe65dbaabec7a62d029c49ecbcb195f",
+      "tags": [
+        [
+          "d",
+          "ffffffff-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Forged"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "ac9d10d25017d9c7a4e06afc64612373597491e6c6c33fa285923ed0c3d1ff58",
+      "kind": 39002,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "d8371f3afc1aadd7dae7eaeec7bef0e1a30d035365037318d92eca6734e9a6301813bd3523706eca79a080bd8f8681893ac9be19872b4aeb7a3fb087d721dea3",
+      "tags": [
+        [
+          "d",
+          "ffffffff-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "member"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "e9ba11318afb99bcf865541e1ec81fcb53983eb520b2f23b1b7ebe8e0d695381",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "8d114a3fed3b46ace7d23881a3707244f8514b42c235e3dabde64b164f25310169618d949803b1b9dbf64992dbe00a81193e99b670b760dee29ecb101a8e0554",
+      "tags": [
+        [
+          "h",
+          "11111111-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "1c64e1449a3c4c0fc70c4119696b221f0a7b8124edcd3e607f1a7abbb1d1bf63",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "20ea081af7896701f6d7232e55f226eeb7b5d45713e839d7dc3baa03fa7b4d3c92d2b887fcb6cc94d7a4a07511daa39318778eb288838ff6b2b478be32105faf",
+      "tags": [
+        [
+          "d",
+          "11111111-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Public"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "eb4ede84fbc469adf990d46945d3206238bb0a1f3361fa8c06f02858e3809247",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "bb39c79ec6614400f766eefd199b2f09d29603ff46e7e6a4d99fc77e1385bb684bbdfbee8513a6490fc5bb6f0fd687dd135de746e5d068b9be6da33ccb6cf6d6",
+      "tags": [
+        [
+          "d",
+          "11111111-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "member"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "0d3f8002afb513fb4f7e6b8f1e9f650020251ea1d4a5d7866a87b264223c2edd",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "a8100bda2e9096c47f94f7309b538005227d66e782534fafd8f59cc742fa26a7e3dfad9b2efac0b20b926d0d96adbbd4d87dc019bb47e40e014eccfcffed17ba",
+      "tags": [
+        [
+          "h",
+          "22222222-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "9fad54db037a979ae7b27b7f7e5a10cd84c5860165f0581be2c9e5cf17850f7b",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "986e24dbc4515a118223e40e455112f56f373437cea24d1791ff939660f41e3af1731d9472e1bb314c874c51cf8b1d5e761eaeed7411b1f478bdcdd943320aaa",
+      "tags": [
+        [
+          "d",
+          "22222222-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "member"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900040,
+      "id": "2dc14b23c689d230ad66ea41053391f565048d14c294ac901f8d6d4f76f004ab",
+      "kind": 44101,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "1f77767a5986ae78b54de96f3e03f7618777f95163e32afbd903872caced941e7252d090c4ec448fbf0673129bcdacbd0e9f99fbcd342fcd9319386e49e2e7c0",
+      "tags": [
+        [
+          "h",
+          "22222222-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "66db1c266908f8750bbc822d8d6628a42f976e9d3e2f7b98586cd3672f155db3",
+      "kind": 9000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "231acee2db7e2ed4ed3bb5cf9e69a02b215fe8f3bf8f87a5d8f79b0979641c817f983441aa20cc1e4abde15d7a10c974b46c4576ca108c4af3c4480f1648b3a4",
+      "tags": [
+        [
+          "h",
+          "33333333-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "c83b69719527d445d7f4eab803cad3886034051832c85fb9654fe7c56d5ef3a9",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "72f93853800c7aed0d5037ef74419399dec9b193a887f5784acf93798c4fdc2ed31d10e930f4bb9c4e946b5163e669bf885543323ac8f5d2d638d6bc50f63dbd",
+      "tags": [
+        [
+          "d",
+          "33333333-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "💥 boom"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "55bf7cd3a568586b002f833a3d8ed6c7bf4730172117defe2ef53e7ed76d6e12",
+      "kind": 39002,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "ac7e787af895e993c65d0562bfcede93c79d170e74708c4a8c6fad1e8512600267659163fe4136f07407b9f690cc145488f09323365eb0a35a0fa282d668c918",
+      "tags": [
+        [
+          "d",
+          "33333333-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "wss://relay.example",
+          "member"
+        ],
+        [
+          "p",
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "wss://relay.example",
+          "member"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900004,
+      "id": "2bbcba08fcf1fa31e7ac125ef26c25f4ff21fae51d582353a9fbd14290ee19ef",
+      "kind": 9000,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "03b5d1f6dd59f92799c3c683b2c6b384c7286e8c9e9fb6f535bd81d5b32559501528a73da296bc1610b409950cb4bb574156abe0b4e836f42a2fd8f22ae67bc7",
+      "tags": [
+        [
+          "h",
+          "44444444-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900050,
+      "id": "24485746d9cdfa90fdbc2a4a666ec1ebf3b4432997978a5514a1d8ede090ba07",
+      "kind": 44101,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "7c264d933b911883e760943beae18e9ddc14208603273451082e73af2b74c18f3bb7c0a5e6ee9f9b0496572f3603e7c55a39307ae01085a9f88446348036c4ca",
+      "tags": [
+        [
+          "h",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900050,
+      "id": "9ef7970521dbcf4aeffcfe27a83f8baa8dc9d213d85dbb20aefe278e60151c81",
+      "kind": 44100,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "85067487c10fee2f3f900ba8a0d981448a33b650bfb939e45c6905bba4ffbab1998f1107eabac16e6d0d012e6985a758d0c362e8d439d17203f345370363433d",
+      "tags": [
+        [
+          "h",
+          "aaaaaaaa-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900060,
+      "id": "01ca86fa29c620d33006e623fb15fa286c5e7f179b4bf98fa8a2d45f635e1285",
+      "kind": 44101,
+      "pubkey": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+      "sig": "3b87fbfb1eaaec6bb1b20121dd0774712772e4076250fe4bc50a7c6259110c3d9714217c9f0bfd3f4bacc82f5739818635d2bb0e0cb0517ce2e5f49f5b8ea800",
+      "tags": [
+        [
+          "h",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "p",
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900070,
+      "id": "d80fefdc9976234d90eb18e91995e38711f46b050f0bb2d7b51f593f56a602fe",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "75d6feabda2b26604d65af30f540ceb9db3fb5023aa6b7c79a144a9606a215957d4a1d5f8ae21c45394885d326dc64602a4ef50626cf3fa0876fd174dd52bf20",
+      "tags": [
+        [
+          "d",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Builders Two"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    },
+    {
+      "content": "",
+      "created_at": 1796900070,
+      "id": "0ecac0607d7a4a338f233b632f6f3c1381e7548a5b88f5c7788450bb24239680",
+      "kind": 39000,
+      "pubkey": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f",
+      "sig": "e44b1f387d2c7ce6aabad5746256f0741a506de537785286a31977b16a81d4b74523d4a2145d46eefe1eb2cc223656106d20c698bbfe5e6590206cf641bb09a5",
+      "tags": [
+        [
+          "d",
+          "bbbbbbbb-0000-4000-8000-000000000000"
+        ],
+        [
+          "name",
+          "Builders Three"
+        ],
+        [
+          "private"
+        ],
+        [
+          "closed"
+        ]
+      ]
+    }
+  ],
+  "expected": {
+    "member_lists": {
+      "11111111-0000-4000-8000-000000000000": [
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "member"
+        ]
+      ],
+      "22222222-0000-4000-8000-000000000000": [
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "member"
+        ]
+      ],
+      "33333333-0000-4000-8000-000000000000": [
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "member"
+        ],
+        [
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "member"
+        ]
+      ],
+      "aaaaaaaa-0000-4000-8000-000000000000": [
+        [
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "owner"
+        ],
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "member"
+        ]
+      ],
+      "bbbbbbbb-0000-4000-8000-000000000000": [
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "owner"
+        ]
+      ],
+      "cccccccc-0000-4000-8000-000000000000": [
+        [
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "owner"
+        ]
+      ],
+      "dddddddd-0000-4000-8000-000000000000": [
+        [
+          "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+          "member"
+        ]
+      ],
+      "eeeeeeee-0000-4000-8000-000000000000": [
+        [
+          "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+          "owner"
+        ]
+      ]
+    },
+    "profile_names": {
+      "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766": "Ada",
+      "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337": "Alice B"
+    },
+    "removed_channels": [
+      "22222222-0000-4000-8000-000000000000"
+    ],
+    "team_names": {
+      "11111111-0000-4000-8000-000000000000": "Public",
+      "33333333-0000-4000-8000-000000000000": null,
+      "aaaaaaaa-0000-4000-8000-000000000000": "Ops Team",
+      "bbbbbbbb-0000-4000-8000-000000000000": "Builders Three",
+      "cccccccc-0000-4000-8000-000000000000": "Left Team",
+      "dddddddd-0000-4000-8000-000000000000": "Still In",
+      "eeeeeeee-0000-4000-8000-000000000000": "Not Yet"
+    },
+    "teams": [
+      {
+        "channel": "33333333-0000-4000-8000-000000000000",
+        "name": null
+      },
+      {
+        "channel": "aaaaaaaa-0000-4000-8000-000000000000",
+        "name": "Ops Team"
+      },
+      {
+        "channel": "bbbbbbbb-0000-4000-8000-000000000000",
+        "name": "Builders Three"
+      },
+      {
+        "channel": "dddddddd-0000-4000-8000-000000000000",
+        "name": "Still In"
+      }
+    ]
+  },
+  "invite_pubkey": "632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c",
+  "keys": {
+    "alice": "531fe6068134503d2723133227c867ac8fa6c83c537e9a44c3c5bdbdcb1fe337",
+    "bob": "462779ad4aad39514614751a71085f2f10e1c7a593e4e030efb5b8721ce55b0b",
+    "mallory": "62c0a046dacce86ddd0343c6d3c7c79c2208ba0d9c9cf24a6d046d21d21f90f7",
+    "me": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+    "relay": "1b84c5567b126440995d3ed5aaba0565d71e1834604819ff9c17f5e9d5dd078f"
+  }
+}
