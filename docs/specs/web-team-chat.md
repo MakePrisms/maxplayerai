@@ -1,7 +1,7 @@
 # Web account and team chat: people sign up and talk to their team from a browser
 
-**Status:** implemented. PR 1 is #1557, PR 2a #1558, PR 2b #1561, PR 3 #1560 plus the homepage FAQ
-and the amendment of maxplayer-team.md (§7, §11). Citations below are as of the anchor; the code is
+**Status:** implemented. PR 1 is #1557, PR 2a #1558, PR 2b #1561, PR 3 #1560 plus #1562 (the homepage
+FAQ and the amendment of maxplayer-team.md, §7, §11). Citations below are as of the anchor; the code is
 the reference from here on. **Anchor commit:
 `37dad3783a46bc23a3d3c6e9773bfb9c4459eeec`** (= origin/main at the time of writing). Every
 citation is written `file:line @37dad37` and was re-derived by grep at that commit. Path shorthand:
