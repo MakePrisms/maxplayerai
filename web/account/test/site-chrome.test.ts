@@ -49,6 +49,7 @@ for (const page of ["index.html", "chat.html"]) {
     // The same three-slash mark as www.
     const mark = (h: string) => /<symbol id="i-mark"[^>]*>.*?<\/symbol>/.exec(h)?.[0];
     assert.equal(mark(mine), mark(www));
+    assert.ok(!mine.includes("stays in this browser"), "the footer is www's, without the key line");
     assert.match(mine, /<button type="button" class="menu-btn" id="menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="tabs">/);
   });
 }
