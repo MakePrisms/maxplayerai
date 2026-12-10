@@ -134,10 +134,13 @@ gates sign-out on a reveal or copy:
   wait for before offering to save.
 - **Download key file.** `maxplayer-key-<npub8>.txt`, whose first line is the nsec (Buzz imports
   it as is), followed by a line saying what it is and to keep it private.
-- **Copy nsec** to the clipboard, with a warning not to paste it into chats.
+- **Show nsec.** A button that reveals the plain `nsec1…` in a read-only, selectable field with a
+  Copy button next to it, for pasting into Buzz ("Use an existing key") or any other Nostr app.
+  It is hidden again when the person leaves the screen. A warning sits above it: anyone who has
+  this text can post as you; never paste it into a chat.
 
-Settings keeps all three plus a "Show key" reveal. An extension key (§3.1 item 1) has nothing to
-save; the page says the extension holds it.
+Settings keeps all three, so the nsec can be shown and copied any time. An extension key (§3.1
+item 1) has nothing to show or save; the page says the extension holds it.
 
 ### 3.3 Where the key lives in the browser
 
@@ -150,7 +153,7 @@ known limits in §10.
 
 The first time someone uses "Open in Buzz" (§5.4), it is preceded by a one-screen explainer: "Buzz
 must use the same key. In Buzz: Settings → Identity → Use an existing key, then paste your nsec or
-choose your key file." It has Copy nsec and Download key file buttons. A person whose key was made
+choose your key file." It has the Show nsec field (§3.2) and a Download key file button. A person whose key was made
 in Buzz goes the other way: Buzz shows the nsec (Settings → Buzz → Identity), and they import it
 here (§3.1 item 3).
 
@@ -251,9 +254,16 @@ page shows the npub with a Copy button for that.
   the page's background requests (fetch, WebSocket) to anywhere else. It does not cover a top-level
   navigation, so what actually keeps the key in the browser is that no foreign script runs on the
   origin: `script-src 'self'`, no third-party code and text-only rendering (§5.3, §10).
-- **Dependencies:** `@noble/curves` and `@noble/hashes` at the site's pinned versions, bundled
-  with esbuild like the site. No framework is required; a small TypeScript app keeps the review
-  surface small.
+- **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
+  an exact version, for the protocol parts: relay connection and subscriptions with automatic
+  NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
+  (nsec/npub), `nip98` (HTTP auth tokens) and the NIP-07 signer interface. It builds on the same
+  `@noble/curves`/`@noble/hashes` the site already pins. Its `nip46` and `nip49` modules make the
+  §9 items (remote signers, ncryptsec) small additions later. What we write is the UI, key saving,
+  signup calls and the team rules of §5.2. Bundled with esbuild like the site; no framework is
+  required. Not chosen: forking Flotilla (MIT, a full NIP-29 web client on the welshman library)
+  would bring a large app, its own relay and signer assumptions and remote media into the origin
+  that holds the key; NDK and applesauce are also fine libraries but larger than this needs.
 - **Registration service CORS** (the only server change): a new config `cors_allowed_origins`
   (default empty = no CORS headers, today's behavior). For a listed origin, the service answers the
   `OPTIONS` preflight and adds `Access-Control-Allow-Origin: <that origin>`, `Vary: Origin`,
@@ -283,6 +293,7 @@ page shows the npub with a Copy button for that.
 2. **`web/chat`**: a new package, not linked from anywhere yet, deployed to chat.maxplayer.ai.
    Tests (node:test, like `web/app`):
    - nsec/npub encode-decode vectors and checksum refusal;
+   - Show nsec reveals exactly the stored key's nsec and hides it on leaving the screen;
    - the key file rule (size, first non-blank line, ncryptsec refused);
    - the NIP-98 event (`u`, `method`, `payload` hash) byte-equal to the CLI's for a fixed key
      and body;
