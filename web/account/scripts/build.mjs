@@ -3,8 +3,12 @@
  * Asset URLs are stamped with a content hash (?v=…), as web/app does, so a deploy never mixes a
  * fresh index.html with a stale script.
  *
+ * Two pages share the stylesheet: index.html (account.js) and chat.html (chat.js, served as /chat).
+ *
  * RELAY_URL, REGISTRATION_URL and LEGAL_VERSIONS_URL override the production origins for a test
  * deploy. vercel.json's CSP only allows the production ones, so a test deploy serves its own CSP.
+ * INVITE_PUBKEY names a test deployment's team invite key (whose messages the chat page drops);
+ * it is refused with the production relay, as maxplayer team refuses MAXPLAYER_TEAM_INVITE_PUBKEY.
  */
 import { build } from "esbuild";
 import { createHash } from "node:crypto";
@@ -24,17 +28,23 @@ const relay = origin("RELAY_URL", process.env.RELAY_URL ?? "wss://relay.maxplaye
 const registration = origin("REGISTRATION_URL", process.env.REGISTRATION_URL ?? "https://relay.maxplayer.ai", ["https:", "http:"]);
 const versions = process.env.LEGAL_VERSIONS_URL ?? "https://www.maxplayer.ai/legal/versions.json";
 origin("LEGAL_VERSIONS_URL", versions, ["https:", "http:"]);
+const invite = process.env.INVITE_PUBKEY ?? "";
+if (invite) {
+  if (!/^[0-9a-f]{64}$/.test(invite)) throw Error("INVITE_PUBKEY must be 64 lowercase hex characters");
+  if (new URL(relay).hostname.replace(/\.$/, "").toLowerCase() === "relay.maxplayer.ai") throw Error("INVITE_PUBKEY is for test deployments; unset it to use relay.maxplayer.ai");
+}
 
 rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 cpSync(join(root, "public"), dist, { recursive: true });
 await build({
-  entryPoints: { account: join(root, "src/main.ts") },
+  entryPoints: { account: join(root, "src/main.ts"), chat: join(root, "src/chat-main.ts") },
   bundle: true,
   define: {
     CONFIG_RELAY_URL: JSON.stringify(relay),
     CONFIG_REGISTRATION_URL: JSON.stringify(registration),
     CONFIG_LEGAL_VERSIONS_URL: JSON.stringify(versions),
+    CONFIG_INVITE_PUBKEY: JSON.stringify(invite),
   },
   minify: true,
   format: "esm",
@@ -45,10 +55,12 @@ await build({
 });
 
 const hash = createHash("sha256");
-for (const f of ["account.js", "account.css", "index.html"]) hash.update(readFileSync(join(dist, f)));
+for (const f of ["account.js", "chat.js", "account.css", "index.html", "chat.html"]) hash.update(readFileSync(join(dist, f)));
 const stamp = hash.digest("hex").slice(0, 12);
-const html = readFileSync(join(dist, "index.html"), "utf8");
-const stamped = html.replace('src="/account.js"', `src="/account.js?v=${stamp}"`).replace('href="/account.css"', `href="/account.css?v=${stamp}"`);
-if (stamped === html || !stamped.includes(stamp)) throw Error("index.html: asset URLs not found to stamp");
-writeFileSync(join(dist, "index.html"), stamped);
+for (const [page, script] of [["index.html", "account.js"], ["chat.html", "chat.js"]]) {
+  const html = readFileSync(join(dist, page), "utf8");
+  const stamped = html.replace(`src="/${script}"`, `src="/${script}?v=${stamp}"`).replace('href="/account.css"', `href="/account.css?v=${stamp}"`);
+  if (stamped.split(stamp).length !== 3) throw Error(`${page}: asset URLs not found to stamp`);
+  writeFileSync(join(dist, page), stamped);
+}
 console.log(`stamped assets ?v=${stamp}`);

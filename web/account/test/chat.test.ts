@@ -1,0 +1,650 @@
+/**
+ * The chat page end to end on a happy-dom window, against the fake relay in fakes.ts (spec §5, PR
+ * 2b's tests): the redirect to the account page, team discovery, live messages, catch-up after a
+ * reconnect, names, sending and leaving.
+ */
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { IDBFactory } from "fake-indexeddb";
+import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
+import * as nip19 from "nostr-tools/nip19";
+import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
+import { RETURN_KEY } from "../src/config.ts";
+import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
+import { KeyStore } from "../src/store.ts";
+import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
+
+const T = 1_796_900_000;
+const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
+const OTHER = "bbbbbbbb-2222-4000-8000-000000000002";
+const PAGE_SIZE_TEST = 50;
+
+interface World {
+  h: Harness;
+  sk: Uint8Array;
+  me: string;
+  relaySk: Uint8Array;
+  alice: Uint8Array;
+  page: ChatPage;
+}
+
+function relayEvent(relaySk: Uint8Array, kind: number, tags: string[][], at = T): Event {
+  return finalizeEvent({ kind, created_at: at, tags, content: "" }, relaySk);
+}
+
+/** A team the relay knows: 39000 (private), 39002 listing members, a 9000 adding me. */
+function team(relaySk: Uint8Array, channel: string, name: string, members: string[], at = T): Event[] {
+  return [
+    relayEvent(relaySk, 9000, [["h", channel], ["p", members[0]!]], at),
+    relayEvent(relaySk, 39000, [["d", channel], ["name", name], ["private"], ["closed"]], at),
+    relayEvent(relaySk, 39002, [["d", channel], ...members.map((m) => ["p", m, "", "member"])], at),
+  ];
+}
+
+function msg(sk: Uint8Array, channel: string, text: string, at: number): Event {
+  return finalizeEvent({ kind: 9, created_at: at, tags: [["h", channel]], content: text }, sk);
+}
+
+async function world(opts: { linked?: boolean; saved?: boolean; setup?: (w: Omit<World, "page" | "h"> & { h: Harness }) => void; hash?: string } = {}): Promise<World> {
+  const sk = generateSecretKey();
+  const me = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: opts.saved === false ? null : 1 });
+  const h = harness({ idb, url: "https://account.maxplayer.ai/chat" + (opts.hash ?? "") });
+  const relaySk = generateSecretKey();
+  h.service.relaySelf = getPublicKey(relaySk);
+  if (opts.linked !== false) h.relay.members.add(me);
+  const alice = generateSecretKey();
+  h.relay.members.add(getPublicKey(alice));
+  opts.setup?.({ h, sk, me, relaySk, alice });
+  const page = new ChatPage(chatEnv(h));
+  void page.start();
+  return { h, sk, me, relaySk, alice, page };
+}
+
+const texts = (h: Harness) => h.qa(".msg .text").map((e) => e.textContent);
+const teamsShown = (h: Harness) => h.qa(".team .team-name").map((e) => e.textContent);
+
+test("/chat without a key sends the person to / and asks to come back to /chat", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const page = new ChatPage(chatEnv(h));
+  await page.start();
+  assert.deepEqual(h.navigated, ["/"]);
+  assert.equal(h.env.session.getItem(RETURN_KEY), "/chat");
+  assert.equal(h.relay.sockets.length, 0, "no relay connection without a key");
+  assert.equal(h.service.calls.length, 0, "never the signup service");
+});
+
+test("/chat with a key that is not saved yet goes to / too (the account page asks to save it)", async () => {
+  const w = await world({ saved: false });
+  await w.h.until(() => w.h.navigated.length > 0, "redirect");
+  assert.deepEqual(w.h.navigated, ["/"]);
+});
+
+test("/chat with a key the relay refuses (not linked yet) goes to /, and never calls the signup service", async () => {
+  const w = await world({ linked: false });
+  await w.h.until(() => w.h.navigated.length > 0, "redirect");
+  assert.deepEqual(w.h.navigated, ["/"]);
+  assert.equal(w.h.env.session.getItem(RETURN_KEY), "/chat");
+  assert.equal(w.h.service.calls.length, 0);
+  w.page.stop();
+});
+
+test("the page signs in with the key the account page stored, answering the relay's challenge at once", async () => {
+  const w = await world();
+  await w.h.until(() => w.h.relay.sockets.some((s) => s.authed), "sign-in");
+  assert.equal(w.h.relay.sockets[0]!.authed, w.me);
+  w.page.stop();
+});
+
+test("team discovery: listed only with a relay-signed private 39000 and a 39002 that lists me", async () => {
+  const w = await world({
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Launch crew", [me, getPublicKey(alice)]));
+      // A 9007 by someone else names no team of mine.
+      h.relay.events.push(finalizeEvent({ kind: 9007, created_at: T, tags: [["h", OTHER], ["name", "Theirs"]], content: "" }, generateSecretKey()));
+      // A forged team: 39000/39002 by another key.
+      const fake = generateSecretKey();
+      h.relay.events.push(relayEvent(relaySk, 9000, [["h", "cccccccc-0000-4000-8000-000000000000"], ["p", me]]));
+      h.relay.events.push(relayEvent(fake, 39000, [["d", "cccccccc-0000-4000-8000-000000000000"], ["name", "Phish"], ["private"]]));
+      h.relay.events.push(relayEvent(fake, 39002, [["d", "cccccccc-0000-4000-8000-000000000000"], ["p", me]]));
+      h.relay.ignoreAuthors = true;
+    },
+  });
+  await w.h.until(() => teamsShown(w.h).length > 0, "team list");
+  assert.deepEqual(teamsShown(w.h), ["Launch crew"]);
+  assert.match(w.h.text(), /Invite · Open/, "never opened here: a pending invite");
+  w.page.stop();
+});
+
+test("a team the key created (9007 only) is listed; one it left by 9022 is not", async () => {
+  const w = await world({
+    setup: ({ h, sk, me, relaySk, alice }) => {
+      h.relay.events.push(finalizeEvent({ kind: 9007, created_at: T, tags: [["h", TEAM], ["name", "Created"]], content: "" }, sk));
+      h.relay.events.push(relayEvent(relaySk, 39000, [["d", TEAM], ["name", "Created"], ["private"]]));
+      h.relay.events.push(relayEvent(relaySk, 39002, [["d", TEAM], ["p", me, "", "owner"]]));
+      h.relay.events.push(relayEvent(relaySk, 9000, [["h", OTHER], ["p", me]]));
+      h.relay.events.push(finalizeEvent({ kind: 9022, created_at: T + 5, tags: [["h", OTHER]], content: "" }, sk));
+      h.relay.events.push(relayEvent(relaySk, 39000, [["d", OTHER], ["name", "Left"], ["private"]]));
+      h.relay.events.push(relayEvent(relaySk, 39002, [["d", OTHER], ["p", getPublicKey(alice), "", "owner"]], T + 5));
+    },
+  });
+  await w.h.until(() => teamsShown(w.h).length > 0, "team list");
+  assert.deepEqual(teamsShown(w.h), ["Created"]);
+  w.page.stop();
+});
+
+test("opening a team: newest 50 then live; a label-rule name, else a short npub", async () => {
+  const bob = generateSecretKey();
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Launch crew", [me, getPublicKey(alice), getPublicKey(bob)]));
+      // History is older than the page's clock (T); live messages come after it.
+      for (let i = 0; i < 60; i++) h.relay.events.push(msg(alice, TEAM, "old " + i, T - 1000 + i));
+      h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Alice" }) }, alice));
+      h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "<img src=x onerror=alert(1)>" }) }, bob));
+      h.relay.events.push(msg(bob, TEAM, "from bob", T - 100));
+    },
+  });
+  const h = w.h;
+  await h.until(() => texts(h).includes("from bob"), "history");
+  const shown = texts(h);
+  assert.equal(shown.length, 50, "the newest 50");
+  assert.equal(shown.at(-1), "from bob");
+  assert.ok(!shown.includes("old 0"));
+  await h.until(() => h.qa(".msg .who").some((e) => e.textContent === "Alice"), "names");
+  const bobRow = h.qa(".msg").find((e) => e.querySelector(".text")?.textContent === "from bob")!;
+  assert.equal(bobRow.querySelector(".who")!.textContent, shortNpub(getPublicKey(bob)));
+  assert.ok(shortNpub(getPublicKey(bob)).startsWith(nip19.npubEncode(getPublicKey(bob)).slice(0, 13)));
+  // Live: a new message arrives on the same subscription.
+  h.relay.inject(msg(w.alice, TEAM, "live one", T + 200));
+  await h.until(() => texts(h).includes("live one"), "live message");
+  assert.equal(h.qa(".messages img, .messages script").length, 0);
+  w.page.stop();
+});
+
+test("messages signed by the invite key are dropped", async () => {
+  const invite = generateSecretKey();
+  const sk = generateSecretKey();
+  const me = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
+  const h = harness({ idb, url: "https://account.maxplayer.ai/chat#" + TEAM });
+  const relaySk = generateSecretKey();
+  h.service.relaySelf = getPublicKey(relaySk);
+  h.relay.members.add(me);
+  h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(invite)]));
+  h.relay.events.push(msg(invite, TEAM, "invite key says hi", T + 1));
+  h.relay.events.push(msg(sk, TEAM, "mine", T + 2));
+  const page = new ChatPage(chatEnv(h, { inviteKey: getPublicKey(invite) }));
+  void page.start();
+  await h.until(() => texts(h).includes("mine"), "history");
+  assert.deepEqual(texts(h), ["mine"]);
+  assert.equal(h.q(".msg .who").textContent, "You");
+  assert.match(h.text(), /1 members/, "the invite key is not counted as a member");
+  page.stop();
+});
+
+test("older pages on scroll-up: inclusive until, de-duplicated", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      // 70 messages, several sharing a second at the page boundary.
+      for (let i = 0; i < 70; i++) h.relay.events.push(msg(alice, TEAM, "m" + i, T - 1000 + Math.floor(i / 3)));
+    },
+  });
+  const h = w.h;
+  await h.until(() => texts(h).length === 50, "first page");
+  h.button("Load older messages").click();
+  await h.until(() => texts(h).length === 70, "older page");
+  assert.equal(new Set(texts(h)).size, 70, "no duplicates");
+  // Found by shape, not as the last REQ: a profile lookup for the new authors can come after it.
+  const older = w.h.relay.reqs.flatMap((r) => r.filters).find((f) => f["#h"]?.[0] === TEAM && f.kinds?.[0] === 9 && f.until !== undefined);
+  assert.equal(typeof older?.until, "number");
+  await h.until(() => /Start of the team's history/.test(h.text()), "end of history");
+  w.page.stop();
+});
+
+test("catch-up: after a dropped connection the page signs in again and re-subscribes from newest seen minus 900 s", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(msg(alice, TEAM, "before", T + 1000));
+    },
+  });
+  const h = w.h;
+  await h.until(() => texts(h).includes("before"), "history");
+  h.relay.dropAll();
+  await h.until(() => /Reconnecting/.test(h.text()), "offline banner");
+  // Sent while the page was away, with a created_at a little in the past.
+  h.relay.events.push(msg(w.alice, TEAM, "while away", T + 950));
+  await h.until(() => texts(h).includes("while away"), "caught up");
+  assert.equal(h.relay.sockets.filter((s) => s.authed).length, 2, "signed in again");
+  const room = h.relay.reqs.filter((r) => r.filters.some((f) => f["#h"]?.[0] === TEAM && f.kinds?.[0] === 9 && f.since !== undefined && f.limit === undefined));
+  assert.ok(room.some((r) => r.filters[0]!.since === T + 1000 - CATCH_UP_SECS), JSON.stringify(h.relay.reqs.map((r) => r.filters)));
+  assert.equal(texts(h).filter((t) => t === "before").length, 1, "the re-sent history is de-duplicated");
+  assert.ok(!/Reconnecting/.test(h.text()));
+  w.page.stop();
+});
+
+test("catchUpFilters: since = newest - 900, limit and until dropped; nothing seen keeps the filters", () => {
+  const f = [{ kinds: [9], "#h": [TEAM], limit: 50 }];
+  assert.deepEqual(catchUpFilters(f, null), f);
+  assert.deepEqual(catchUpFilters(f, 10_000), [{ kinds: [9], "#h": [TEAM], since: 10_000 - 900 }]);
+  assert.deepEqual(catchUpFilters([{ kinds: [9], since: 9_500 }], 10_000), [{ kinds: [9], since: 9_500 }], "a later since is kept");
+  assert.deepEqual([0, 1000, 2000, 16000, 30000].map(nextBackoff), [1000, 2000, 4000, 30000, 30000]);
+});
+
+test("sending: pending until OK; no OK re-sends the same event id after reconnecting; duplicate counts as sent", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "composer");
+  h.relay.silent = true;
+  (h.q("#compose") as HTMLTextAreaElement).value = "hello team";
+  submit(h.q("form.send"));
+  await h.until(() => /Sending…/.test(h.text()), "pending");
+  await h.until(() => h.relay.received.length === 1, "first send");
+  const first = h.relay.received[0]!;
+  assert.deepEqual(first.tags, [["h", TEAM]]);
+  // No answer: the page treats the connection as dead, reconnects and sends the same event.
+  h.relay.silent = false;
+  await h.until(() => h.relay.received.length >= 2, "re-sent after reconnect", 5000);
+  assert.equal(h.relay.received[1]!.id, first.id, "the same signed event, not a new one");
+  await h.until(() => !/Sending…/.test(h.text()), "sent (duplicate: counts as stored)");
+  assert.equal(h.relay.published.length, 1, "stored once");
+  assert.equal(h.qa(".msg.failed").length, 0, "duplicate: is not a failure");
+  assert.ok(!/Not sent/.test(h.text()));
+  assert.deepEqual(texts(h), ["hello team"]);
+  w.page.stop();
+});
+
+test("sending: OK false shows the relay's reason in red with Retry, which signs a new event", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  h.relay.refuse = () => "rate-limited: this team posted too much in the last 10 minutes";
+  (h.q("#compose") as HTMLTextAreaElement).value = "too much";
+  submit(h.q("form.send"));
+  await h.until(() => /Not sent: rate-limited/.test(h.text()), "refused");
+  assert.ok(h.root.querySelector(".msg.failed"));
+  const refusedId = h.relay.received[0]!.id;
+  h.relay.refuse = null;
+  h.env.now = ((n) => () => n + 5000)(h.env.now());
+  h.button("Retry").click();
+  await h.until(() => h.relay.published.length === 1, "stored");
+  const retried = h.relay.published[0]!;
+  assert.notEqual(retried.id, refusedId, "a new event");
+  assert.ok(retried.created_at >= h.relay.received[0]!.created_at);
+  await h.until(() => !h.root.querySelector(".msg.failed"), "no red row left");
+  assert.deepEqual(texts(h), ["too much"]);
+  w.page.stop();
+});
+
+test("a message over 8000 characters is refused before signing; 8000 emoji are allowed", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  (h.q("#compose") as HTMLTextAreaElement).value = "a".repeat(8001);
+  submit(h.q("form.send"));
+  assert.match(h.text(), /1–8000 characters/);
+  assert.equal(h.relay.received.length, 0);
+  (h.q("#compose") as HTMLTextAreaElement).value = "\u{1F600}".repeat(8000);
+  submit(h.q("form.send"));
+  await h.until(() => h.relay.published.length === 1, "sent");
+  w.page.stop();
+});
+
+test("leave: a 9001 on myself after a confirmation, and the team leaves the list", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 1 && !!h.root.querySelector("#compose"), "team open");
+  h.confirmAnswer.value = false;
+  h.button("Leave").click();
+  assert.equal(h.relay.received.length, 0, "nothing sent without the confirmation");
+  h.confirmAnswer.value = true;
+  h.button("Leave").click();
+  await h.until(() => /You left Crew/.test(h.text()), "left");
+  const leave = h.relay.published.at(-1)!;
+  assert.equal(leave.kind, 9001);
+  assert.deepEqual(leave.tags, [["h", TEAM], ["p", w.me]]);
+  assert.deepEqual(teamsShown(h), []);
+  w.page.stop();
+});
+
+test("live membership: a new add with its 39000/39002 puts the team in the list as a pending invite", async () => {
+  const w = await world({ setup: () => {} });
+  const h = w.h;
+  await h.until(() => /not in a team yet/.test(h.text()), "empty list");
+  for (const e of team(w.relaySk, OTHER, "New crew", [w.me], T + 10)) h.relay.inject(e);
+  await h.until(() => teamsShown(h).includes("New crew"), "new team", 5000);
+  assert.match(h.text(), /Invite · Open/);
+  // Opening it is local: nothing is sent.
+  const before = h.relay.received.length;
+  (h.q(".team a") as HTMLAnchorElement).click();
+  await h.until(() => !!h.root.querySelector("#compose"), "opened");
+  assert.equal(h.relay.received.length, before);
+  assert.ok(JSON.parse(h.env.local.getItem(OPENED_KEY)!).includes(OTHER));
+  assert.ok(!/Invite · Open/.test(h.text()));
+  w.page.stop();
+});
+
+test("live membership: a relay notice alone (44100) makes the page read membership again", async () => {
+  const w = await world({ setup: () => {} });
+  const h = w.h;
+  await h.until(() => /not in a team yet/.test(h.text()), "empty list");
+  // The add and the team's state are stored without being routed to this page; only the notice is.
+  h.relay.events.push(...team(w.relaySk, OTHER, "Quiet add", [w.me], T + 10));
+  h.relay.inject(relayEvent(w.relaySk, 44100, [["h", OTHER], ["p", w.me], ["t", "stream"]], T + 10));
+  await h.until(() => teamsShown(h).includes("Quiet add"), "team from the notice", 5000);
+  w.page.stop();
+});
+
+test("live membership: the relay's new 39002 without me takes the team out of the list", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 1 && !!h.root.querySelector("#compose"), "team open");
+  const sub = h.relay.reqs.filter((r) => r.filters.some((f) => f["#d"]?.includes(TEAM) && f.since !== undefined));
+  assert.ok(sub.length > 0, "39000/39002 are subscribed by #d, the way the relay routes them live");
+  h.relay.inject(relayEvent(w.relaySk, 39002, [["d", TEAM], ["p", getPublicKey(w.alice), "", "owner"]], T + 30));
+  await h.until(() => teamsShown(h).length === 0, "removed", 5000);
+  assert.match(h.text(), /no longer in this team/);
+  w.page.stop();
+});
+
+test("sidebar: pending invites first, then teams by newest message, with a dot for unread", async () => {
+  const w = await world({
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)]));
+      h.relay.events.push(msg(alice, TEAM, "q", T - 100), msg(alice, OTHER, "b", T - 50));
+      h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 3, "teams");
+  assert.deepEqual(teamsShown(h), ["Invite", "Busy", "Quiet"]);
+  assert.equal(h.qa(".team .dot").length, 2, "both opened teams have unread messages");
+  h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
+  await h.until(() => teamsShown(h)[1] === "Quiet", "reordered by the new message");
+  w.page.stop();
+});
+
+test("rendering: only text nodes and https links with noopener noreferrer nofollow", () => {
+  const h = harness();
+  const doc = h.env.doc;
+  const nodes = renderText(doc, 'see https://example.com/a?b=1. and <b>bold</b> <script>x</script> javascript:alert(1) http://plain.example https://x.test/(y)');
+  const kinds = nodes.map((n) => (n.nodeType === 3 ? "#text" : (n as Element).tagName.toLowerCase()));
+  assert.ok(kinds.every((k) => k === "#text" || k === "a"), kinds.join());
+  const links = nodes.filter((n) => n.nodeType === 1) as HTMLAnchorElement[];
+  assert.deepEqual(links.map((a) => a.getAttribute("href")), ["https://example.com/a?b=1", "https://x.test/(y"]);
+  for (const a of links) {
+    assert.equal(a.getAttribute("rel"), "noopener noreferrer nofollow");
+    assert.equal(a.childNodes.length, 1);
+    assert.equal(a.firstChild!.nodeType, 3);
+  }
+  assert.equal(nodes.map((n) => n.textContent).join(""), 'see https://example.com/a?b=1. and <b>bold</b> <script>x</script> javascript:alert(1) http://plain.example https://x.test/(y)');
+});
+
+test("review r1: a refusal that arrives after switching teams is kept, with Retry, when the person comes back", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, OTHER, "Other", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && teamsShown(h).length === 2, "composer");
+  h.relay.silent = true;
+  (h.q("#compose") as HTMLTextAreaElement).value = "sent then switched";
+  submit(h.q("form.send"));
+  await h.until(() => h.relay.received.length === 1, "sent");
+  w.page.open(OTHER);
+  // The answer comes after the switch: a refusal.
+  h.relay.silent = false;
+  h.relay.refuse = () => "blocked: team limit reached";
+  h.relay.events = h.relay.events.filter((e) => e.id !== h.relay.received[0]!.id);
+  h.relay.published.length = 0;
+  await h.until(() => h.relay.received.length >= 2, "re-sent after the timeout", 5000);
+  await new Promise((r) => setTimeout(r, 100));
+  w.page.open(TEAM);
+  await h.until(() => /Not sent: blocked: team limit reached/.test(h.text()), "refusal shown on return");
+  assert.ok(h.button("Retry"));
+  w.page.stop();
+});
+
+test("review r1: a CLOSED subscription is asked again on its own, without dropping the connection", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const sock = h.relay.open()[0]!;
+  const closed = sock.closeSubs((f) => f.some((x) => x["#h"]?.[0] === TEAM && x.kinds?.[0] === 9 && x.limit === PAGE_SIZE_TEST), "error: database read failed");
+  assert.equal(closed.length, 1);
+  const before = h.relay.reqs.length;
+  await h.until(() => h.relay.reqs.length > before, "the room asked again", 3000);
+  assert.equal(h.relay.sockets.length, 1, "same connection");
+  h.relay.inject(msg(w.alice, TEAM, "after the re-ask", T + 5));
+  await h.until(() => texts(h).includes("after the re-ask"), "live again");
+  w.page.stop();
+});
+
+test("review r1: a malformed EVENT from the relay is ignored, not thrown", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const sock = h.relay.open()[0]!;
+  const sub = [...sock.subs.keys()].find((id) => sock.subs.get(id)!.some((f) => f["#h"]?.[0] === TEAM && f.limit === PAGE_SIZE_TEST))!;
+  const errors: unknown[] = [];
+  const onErr = (e: unknown) => errors.push(e);
+  process.on("uncaughtException", onErr);
+  sock.raw(["EVENT", sub, { id: "x", pubkey: "zz", created_at: 1, kind: 9, tags: "not-an-array", content: "bad", sig: 5 }]);
+  h.relay.inject(msg(w.alice, TEAM, "good one", T + 6));
+  await h.until(() => texts(h).includes("good one"), "the next good event");
+  process.off("uncaughtException", onErr);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(texts(h), ["good one"]);
+  w.page.stop();
+});
+
+test("review r1: an empty room that misses a burst of more than 50 while offline gets all of it", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  const atDrop = h.relay.reqs.length;
+  h.relay.dropAll();
+  for (let i = 0; i < 70; i++) h.relay.events.push(msg(w.alice, TEAM, "burst " + i, T + 10 + i));
+  await h.until(() => texts(h).length === 70, "the whole burst", 5000);
+  // The room itself catches up from when it was opened (minus 900 s), not with its first-page limit.
+  const again = h.relay.reqs.slice(atDrop).filter((r) => r.filters.some((f) => f["#h"]?.length === 1 && f["#h"][0] === TEAM && f.kinds?.[0] === 9));
+  assert.ok(again.length >= 1);
+  assert.ok(again.every((r) => r.filters.every((f) => f.limit === undefined && f.since === T - 900)), JSON.stringify(again.map((r) => r.filters)));
+  w.page.stop();
+});
+
+test("review r1: a message signed by a clock a little behind arrives live in another team", async () => {
+  const w = await world({
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => teamsShown(h).length === 1, "team listed");
+  assert.equal(h.qa(".team .dot").length, 0);
+  h.relay.inject(msg(w.alice, TEAM, "from a slow clock", T - 120));
+  await h.until(() => h.qa(".team .dot").length === 1, "unread dot");
+  w.page.stop();
+});
+
+test("review r1: bidi and invisible characters are shown escaped, and a link stops before them", () => {
+  const h = harness();
+  const nodes = renderText(h.env.doc, "pay https://example.com/\u202Egpj.exe now \u200Bhi");
+  const links = nodes.filter((n) => n.nodeType === 1) as HTMLAnchorElement[];
+  assert.deepEqual(links.map((a) => a.getAttribute("href")), ["https://example.com/"]);
+  assert.equal(links[0]!.getAttribute("dir"), "ltr");
+  const shown = nodes.map((n) => n.textContent).join("");
+  assert.equal(shown, "pay https://example.com/\\u{202e}gpj.exe now \\u{200b}hi");
+  assert.ok(!/[\u202a-\u202e\u200b]/.test(shown));
+});
+
+test("review r2: stopping the page clears a CLOSED subscription's retry timer", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => /No messages yet/.test(h.text()), "room open");
+  // From here timers are recorded, not run, so the retry is still waiting when the page stops.
+  const timers = (w.page as any).env.timers as { setTimeout: Function; clearTimeout: Function };
+  const clearReal = timers.clearTimeout;
+  const made: object[] = [];
+  const cleared = new Set<unknown>();
+  timers.setTimeout = () => {
+    const t = {};
+    made.push(t);
+    return t;
+  };
+  timers.clearTimeout = (t: unknown) => {
+    cleared.add(t);
+    clearReal(t);
+  };
+  const sock = h.relay.open()[0]!;
+  sock.closeSubs((f) => f.some((x) => x["#h"]?.[0] === TEAM && x.kinds?.[0] === 9), "error: database read failed");
+  await h.until(() => made.length > 0, "a retry armed");
+  w.page.stop();
+  assert.ok(made.every((t) => cleared.has(t)), "every timer armed after the CLOSED was cleared");
+});
+
+test("review r2: my message echoed before its OK replaces the Sending row instead of adding a second one", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(msg(alice, TEAM, "earlier", T - 60));
+    },
+  });
+  const h = w.h;
+  await h.until(() => texts(h).includes("earlier") && !!h.root.querySelector("#compose"), "room open");
+  // The relay stores and echoes the event but its OK is late.
+  h.relay.silent = true;
+  (h.q("#compose") as HTMLTextAreaElement).value = "mine";
+  submit(h.q("form.send"));
+  await h.until(() => h.relay.published.length === 1, "stored and echoed");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(texts(h), ["earlier", "mine"]);
+  assert.ok(!/Sending…/.test(h.text()), h.text());
+  w.page.stop();
+});
+
+test("review r2: Retry that cannot sign keeps the refused row and its Retry, across a team switch", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, OTHER, "Other", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && teamsShown(h).length === 2, "composer");
+  h.relay.refuse = () => "rate-limited: slow down";
+  (h.q("#compose") as HTMLTextAreaElement).value = "keep me";
+  submit(h.q("form.send"));
+  await h.until(() => /Not sent: rate-limited/.test(h.text()), "refused");
+  const signer = (w.page as any).signer;
+  signer.sign = async () => {
+    throw new Error("the prompt was cancelled");
+  };
+  h.button("Retry").click();
+  await h.until(() => /Could not sign the message/.test(h.text()), "sign error shown");
+  w.page.open(OTHER);
+  w.page.open(TEAM);
+  await h.until(() => /Not sent: rate-limited/.test(h.text()), "refused row back");
+  assert.ok(h.button("Retry"));
+  assert.equal(h.relay.received.length, 1, "nothing else sent");
+  w.page.stop();
+});
+
+test("review r2: a refusal reason with bidi characters is shown escaped", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  h.relay.refuse = () => "blocked: \u202Egpj.exe";
+  (h.q("#compose") as HTMLTextAreaElement).value = "x";
+  submit(h.q("form.send"));
+  await h.until(() => /Not sent: blocked/.test(h.text()), "refused");
+  const status = h.q(".msg.failed .status").textContent!;
+  assert.ok(!status.includes("\u202E"), JSON.stringify(status));
+  assert.match(status, /\\u\{202e\}gpj\.exe/i);
+  w.page.stop();
+});
+
+
+test("review r3: a refused leave shows the relay's reason with bidi characters escaped", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose"), "composer");
+  h.relay.refuse = (ev) => (ev.kind === 9001 ? "blocked: \u202Egpj.exe" : null);
+  h.confirmAnswer.value = true;
+  h.button("Leave").click();
+  await h.until(() => /did not let you leave/.test(h.text()), "refused");
+  assert.ok(!h.text().includes("\u202E"));
+  assert.match(h.text(), /did not let you leave: blocked: \\u\{202e\}gpj\.exe/i);
+  w.page.stop();
+});
+

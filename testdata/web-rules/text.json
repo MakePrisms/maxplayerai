@@ -1,0 +1,67 @@
+{
+  "about": "Team message text (spec web-team-chat.md §7.1): text, or unit repeated count times -> accepted (ok) under maxplayer-team validate_text, 1-8000 characters counted as Unicode scalar values (a JS page counts [...text].length, not .length). Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
+  "cases": [
+    {
+      "ok": false,
+      "text": "",
+      "why": "empty text is refused"
+    },
+    {
+      "ok": true,
+      "text": "a",
+      "why": "one character"
+    },
+    {
+      "ok": true,
+      "text": " ",
+      "why": "whitespace only is still text"
+    },
+    {
+      "ok": true,
+      "text": "\n",
+      "why": "a newline only is still text"
+    },
+    {
+      "count": 8000,
+      "ok": true,
+      "unit": "a",
+      "why": "8000 ASCII characters is the limit"
+    },
+    {
+      "count": 8001,
+      "ok": false,
+      "unit": "a",
+      "why": "8001 ASCII characters is one too many"
+    },
+    {
+      "count": 8000,
+      "ok": true,
+      "unit": "😀",
+      "why": "8000 emoji are 8000 characters (16000 UTF-16 units): accepted"
+    },
+    {
+      "count": 8001,
+      "ok": false,
+      "unit": "😀",
+      "why": "8001 emoji are refused"
+    },
+    {
+      "count": 4000,
+      "ok": true,
+      "unit": "😀a",
+      "why": "4000 two-unit characters plus 4000 ASCII: 8000 characters"
+    },
+    {
+      "count": 4001,
+      "ok": false,
+      "unit": "é",
+      "why": "a combining mark counts as its own character"
+    },
+    {
+      "count": 8000,
+      "ok": true,
+      "unit": "中",
+      "why": "8000 CJK characters (one UTF-16 unit, three UTF-8 bytes each)"
+    }
+  ]
+}

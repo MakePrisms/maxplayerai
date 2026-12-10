@@ -4,13 +4,13 @@
  */
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
-import { buzzConnectUrl, SUPPORT_EMAIL } from "./config.ts";
+import { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, buzzConnectUrl, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
 import { h, clear, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
 import { createKey, keyFileName, keyFileText, npubOf, nsecOf, parseKeyFile, parseNsec } from "./keys.ts";
 import { looksLikeEmail, normalizeCode, normalizeLabel } from "./label.ts";
 import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal.ts";
-import { newest, profileWithName, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
+import { newest, profileWithName, relaySelf, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { KeyStore, type StoredKey } from "./store.ts";
 import { waitForMembership } from "./wait.ts";
@@ -31,6 +31,8 @@ export interface Env {
   storeCredential(id: string, password: string): Promise<void>;
   sleep(ms: number): Promise<void>;
   confirm(question: string): boolean;
+  /** Go to another page on this origin (location.assign). */
+  navigate(path: string): void;
   now(): number;
   relayUrl: string;
   registrationUrl: string;
@@ -38,8 +40,7 @@ export interface Env {
 }
 
 export const SAVED_THIS_SESSION = "maxplayer-account.saved-this-session";
-export const BUZZ_EXPLAINER_SEEN = "maxplayer-account.buzz-explainer-seen";
-export const BUZZ_DOWNLOAD_URL = "https://buzz.xyz/";
+export { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, relaySelf };
 export const KEY_STAYS = "Your key stays in this browser. It is never sent to Maxplayer or anyone else; only signatures made with it are.";
 export const NSEC_WARNING = "Anyone who has this text can post as you. Never paste it into a chat or send it to anyone.";
 
@@ -526,7 +527,11 @@ export class App {
       (session as RelaySession | null)?.close();
       return;
     }
-    if (outcome.state === "added") return this.finish(true, session);
+    if (outcome.state === "added") {
+      // The relay took the key (it accepted the sign-in, or the service has the add on record).
+      this.relayMember = "added";
+      return this.finish(true, session);
+    }
     if (outcome.state === "pending") {
       const again = this.show("Finishing setup…",
         this.p("The relay has not added your key yet. This page keeps trying; you can leave it open."),
@@ -578,21 +583,32 @@ export class App {
   // ---------------------------------------------------------------- Open panel (§2, §5.4)
 
   private openPanel(): void {
+    // Sent here by /chat (no key, or not linked yet): go back now that the key is linked. Not
+    // while the relay is still adding it, or /chat would send the person straight back.
+    if (this.env.session.getItem(RETURN_KEY) === CHAT_PATH && (this.relayMember === null || this.relayMember === "added")) {
+      this.env.session.removeItem(RETURN_KEY);
+      this.show("Opening web chat…");
+      return this.env.navigate(CHAT_PATH);
+    }
     const npub = npubOf(this.signer!.pubkey);
     const copied = this.el("span", { class: "fine", role: "status" });
     const seen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
     const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
     this.show(this.label ? "You're set, " + this.label : "You're set",
-      this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it in Buzz below.") : null,
+      this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it below.") : null,
       this.joinError ? this.el("div", { class: "note warn", role: "alert" }, "Joining the team did not work: " + this.joinError,
         retryJoin ? this.button("Try again", () => void this.finish(false), "btn ghost") : null) : null,
       this.relayMember && this.relayMember !== "added" ? this.p("The relay is still adding your key; Buzz can sign in once it has.", "note") : null,
       this.el("div", { class: "opt" },
+        this.el("h2", {}, "Open web chat"),
+        this.p("Chat with your teams here in the browser. Nothing to install."),
+        this.el("a", { class: "btn primary", href: this.joined ? CHAT_PATH + "#" + this.joined.channel : CHAT_PATH, id: "open-chat" }, "Open web chat")),
+      this.el("div", { class: "opt" },
         this.el("h2", {}, "Open in Buzz"),
         this.p("Chat with your team in the Buzz desktop app, with this same key."),
         seen
-          ? this.el("a", { class: "btn primary", href: buzzConnectUrl(this.env.relayUrl) }, "Open in Buzz")
-          : this.button("Open in Buzz", () => this.buzzExplainer(), "btn primary"),
+          ? this.el("a", { class: "btn", href: buzzConnectUrl(this.env.relayUrl) }, "Open in Buzz")
+          : this.button("Open in Buzz", () => this.buzzExplainer(), "btn"),
         this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ".")),
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Use another Nostr app"),
@@ -696,10 +712,3 @@ export async function teamName(session: RelaySession, channel: string, env: Pick
   return typeof name === "string" ? normalizeLabel(name) : null;
 }
 
-export async function relaySelf(relayUrl: string, fetchImpl: FetchLike): Promise<string | null> {
-  const http = relayUrl.replace(/^ws/, "http");
-  const res = await fetchImpl(http, { headers: { accept: "application/nostr+json" }, credentials: "omit", referrerPolicy: "no-referrer" });
-  if (!res.ok) return null;
-  const doc = (await res.json()) as { self?: unknown };
-  return typeof doc.self === "string" && /^[0-9a-f]{64}$/.test(doc.self) ? doc.self : null;
-}
