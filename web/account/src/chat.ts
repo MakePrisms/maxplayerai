@@ -177,8 +177,9 @@ export class ChatPage {
     } catch (e) {
       return this.card("This browser cannot store a key", this.el("p", {}, "The chat page uses the key kept in this browser's site storage, and the browser refused it (" + String(e) + "). Try a normal window."));
     }
-    // No key, or a new key not saved yet: the account page does both (spec §2).
-    if (!key || (key.type === "local" && key.savedAt === null)) return this.toAccount();
+    // No key: the account page makes or signs in to one (spec §2). A key without a backup is fine
+    // here; the account page asks for one with a banner that can be dismissed.
+    if (!key) return this.toAccount();
     if (key.type === "local") this.signer = localSigner(key.secretKey);
     else {
       const nostr = await this.waitForExtension();

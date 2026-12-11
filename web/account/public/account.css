@@ -70,6 +70,9 @@ strong { color: #fff; font-weight: 600; }
 .note { padding: 12px 14px; border-radius: 14px; background: rgba(255, 223, 0, 0.06); box-shadow: inset 0 0 0 1px rgba(255, 223, 0, 0.22); color: var(--ink2); font-size: 15px; }
 .note.ok { background: rgba(18, 184, 134, 0.08); box-shadow: inset 0 0 0 1px rgba(18, 184, 134, 0.35); }
 .note.warn { background: rgba(255, 176, 32, 0.08); box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.35); color: #ffd9a0; }
+.note.backup { display: flex; flex-direction: column; gap: 12px; }
+.note.backup p { color: inherit; font-size: 15px; }
+.note.backup b { color: #fff; font-weight: 600; }
 .warn { color: #ffd9a0; }
 .error { color: var(--err); }
 .stack { display: flex; flex-direction: column; gap: 10px; }
@@ -78,8 +81,11 @@ strong { color: #fff; font-weight: 600; }
 .opt { margin-top: 4px; padding-top: 18px; border-top: 1px solid var(--edge); display: flex; flex-direction: column; gap: 10px; }
 .nsec, .preview { display: flex; flex-direction: column; gap: 10px; }
 .preview[hidden] { display: none; }
-label { font-size: 14px; color: var(--mut); }
-label.check, .confirm label { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; line-height: 1.45; color: var(--ink2); }
+label { font-size: 14px; font-weight: 500; color: var(--ink2); }
+/* A field's hint: smaller and quieter than its label, tucked under the field. */
+p.hint { margin-top: -4px; font-size: 13px; line-height: 1.45; color: var(--mut); }
+label.check, .confirm label { display: flex; gap: 10px; align-items: flex-start; font-size: 15px; font-weight: 400; line-height: 1.45; color: var(--ink2); }
+label.check { margin: 6px 0 10px; }
 label.check input, .confirm label input { margin-top: 3px; accent-color: var(--giallo); }
 input[type=text], input[type=email], input[type=password], textarea { width: 100%; min-height: 46px; padding: 11px 14px; border: 0; border-radius: 14px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge2); color: #fff; font: inherit; font-size: 16px; transition: box-shadow 0.2s; }
 input::placeholder, textarea::placeholder { color: var(--dim); }
