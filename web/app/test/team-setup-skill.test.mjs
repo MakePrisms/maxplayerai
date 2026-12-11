@@ -136,7 +136,7 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   assert.ok(askList.includes("- pushing to the team repo"), "found the ask-first bullets");
   assert.ok(!/\b(secret|password|token)/.test(askList), "secrets are not on the always-ask list");
   assert.match(page, /\*\*Never, in any team:\*\* share a secret, key, password, token or login code\./);
-  assert.match(page, /Paste the always-ask list and the "Never, in any team" rule from §6 into the routine's prompt/,
+  assert.match(page, /Paste the always-ask list and the "Never, in any team" rule from §6 after these steps, wherever\s+they run/,
     "the routine prompt gets the never rule too");
   const trustQ = /2\. \*\*Trusted\?\*\*([\s\S]*?)\n3\. /.exec(page)?.[1] ?? "";
   assert.ok(trustQ.includes("personal data") && !/secret/.test(trustQ), "the trust question doesn't offer to share secrets");
@@ -159,3 +159,18 @@ test("team-setup keeps the agent-safe preamble, needs no wallet, and pipes nothi
   assert.match(page, /\*\*no wallet and no money\*\*/);
   assert.ok(!/wallet (setup|mint)/.test(page), "team-setup never funds a wallet");
 });
+
+test("on Grok Bot the routine only wakes the main agent; it never reads the inbox or replies", () => {
+  // Pings close together start routine runs side by side; each would answer the same rows.
+  const routine = /The routine's whole prompt:\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
+  assert.match(routine, /Wake the main agent/);
+  assert.match(routine, /don't run maxplayer, read the inbox or post to a team/);
+  assert.ok(!/team (inbox|send)/.test(routine), "the routine prompt runs no team command");
+  assert.match(page, /give it the\s+routine prompt below: it only wakes your main agent/);
+  assert.match(page, /Put the wake-up prompt below into your main agent's own instructions/);
+  const grok = skill("grok-bot-operate");
+  assert.match(grok, /\*\*The routine only wakes your main agent\.\*\*/);
+  assert.match(grok, /\*\*The routine\*\* only wakes your main agent, as in the relay webhook's step 5/);
+  assert.ok(!/\*\*The routine\*\* runs `maxplayer team inbox/.test(grok), "no step has the routine drain the inbox");
+});
+
