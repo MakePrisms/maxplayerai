@@ -101,7 +101,24 @@ input[readonly] { color: var(--ink2); }
 .copysrc { position: fixed; left: 0; top: 0; opacity: 0; pointer-events: none; white-space: pre; -webkit-user-select: text; user-select: text; }
 .spinner { width: 28px; height: 28px; border: 3px solid rgba(255, 255, 255, 0.14); border-top-color: var(--giallo); border-radius: 50%; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
-@media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .btn { transition: none; } }
+
+/* ---------- skeletons: grey shapes where the content will be, no "Loading…" text (src/skeleton.ts) ---------- */
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
+.sk { height: 16px; border-radius: 9px; background: linear-gradient(90deg, rgba(255, 255, 255, 0.05) 25%, rgba(255, 255, 255, 0.1) 37%, rgba(255, 255, 255, 0.05) 63%); background-size: 400% 100%; animation: sk 1.4s ease infinite; }
+@keyframes sk { from { background-position: 100% 50%; } to { background-position: 0 50%; } }
+.sk-group { display: flex; flex-direction: column; gap: 14px; }
+.sk-h { height: 34px; width: 55%; border-radius: 12px; margin-bottom: 4px; }
+.sk-btn { height: 46px; border-radius: 23px; }
+.sk-row { height: 40px; border-radius: 20px; }
+.sk-who { height: 14px; width: 120px; }
+.sk-compose { height: 46px; border-radius: 14px; }
+.sk-w50 { width: 50%; } .sk-w60 { width: 60%; } .sk-w70 { width: 70%; } .sk-w80 { width: 80%; } .sk-w90 { width: 90%; }
+.sk-list { display: flex; flex-direction: column; gap: 8px; }
+.sk-msgs { flex: 1; min-height: 0; overflow: hidden; padding: 16px 18px; display: flex; flex-direction: column; gap: 20px; }
+.messages > .sk-msgs { padding: 0; }
+.sk-msg { display: flex; flex-direction: column; gap: 9px; }
+.chat.skel .room .sk-msgs { padding-top: 70px; }
+@media (prefers-reduced-motion: reduce) { .spinner, .sk { animation: none; } .btn { transition: none; } }
 
 /* ---------- footer (market.css .mfoot, legal.css .lfoot) ---------- */
 .foot { display: flex; justify-content: space-between; align-items: flex-start; gap: 48px; padding: 38px var(--pad) 56px; border-top: 1px solid rgba(255, 255, 255, 0.1); }
