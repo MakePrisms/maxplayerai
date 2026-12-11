@@ -16,6 +16,7 @@ import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
+const TEAM2 = "cccccccc-3333-4000-8000-000000000003";
 const OTHER = "bbbbbbbb-2222-4000-8000-000000000002";
 const PAGE_SIZE_TEST = 50;
 
@@ -183,7 +184,7 @@ test("messages signed by the invite key are dropped", async () => {
   await h.until(() => texts(h).includes("mine"), "history");
   assert.deepEqual(texts(h), ["mine"]);
   assert.equal(h.q(".msg .who").textContent, "You");
-  assert.match(h.text(), /1 members/, "the invite key is not counted as a member");
+  assert.equal(h.q("#members-toggle").textContent, "1 member", "the invite key is not counted as a member");
   page.stop();
 });
 
@@ -209,6 +210,45 @@ test("the sidebar and messages skeletons are aria-busy with a screen-reader line
   assert.ok(seen.has("messages: Loading messages"), [...seen].join(" | "));
   assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0, "not busy once loaded");
   assert.equal(h.qa(".teams p.sr-only, .messages p.sr-only").length, 0);
+  w.page.stop();
+});
+
+test("the member count opens the members' names (You first), Escape closes it, and another team starts closed", async () => {
+  const carol = generateSecretKey();
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice), getPublicKey(carol)]));
+      h.relay.events.push(...team(relaySk, TEAM2, "Other", [me, getPublicKey(alice)]));
+      h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Alice" }) }, alice));
+    },
+  });
+  const h = w.h;
+  await h.until(() => h.qa("#members-toggle").length === 1, "header");
+  const toggle = () => h.q<HTMLButtonElement>("#members-toggle");
+  assert.equal(toggle().textContent, "3 members");
+  assert.equal(toggle().getAttribute("aria-expanded"), "false");
+  assert.equal(toggle().getAttribute("aria-controls"), null, "no IDREF to a list that is not there");
+  assert.equal(h.qa("#members-list").length, 0, "closed at first");
+  toggle().click();
+  assert.equal(toggle().getAttribute("aria-expanded"), "true");
+  assert.equal(toggle().getAttribute("aria-controls"), "members-list");
+  assert.equal(h.window.document.activeElement, toggle() as never, "focus stays on the toggle after opening");
+  await h.until(() => h.qa("#members-list li").map((e) => e.textContent).includes("Alice"), "names");
+  const names = h.qa("#members-list li").map((e) => e.textContent);
+  assert.deepEqual(names, ["You", "Alice", shortNpub(getPublicKey(carol))], "You first, then by name; no name: a short npub");
+  assert.equal(h.qa("#members-list li")[2]!.getAttribute("title"), nip19.npubEncode(getPublicKey(carol)));
+  h.q(".room-head").dispatchEvent(new (h.window as any).KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(h.qa("#members-list").length, 0, "Escape closes it");
+  toggle().click();
+  toggle().click();
+  assert.equal(h.qa("#members-list").length, 0, "a second click closes it");
+  assert.equal(h.window.document.activeElement, toggle() as never, "focus stays on the toggle after closing");
+  toggle().click();
+  assert.equal(h.qa("#members-list").length, 1);
+  h.q<HTMLAnchorElement>('.team a[data-channel="' + TEAM2 + '"]').click();
+  await h.until(() => toggle()?.textContent === "2 members", "other team");
+  assert.equal(h.qa("#members-list").length, 0, "another team starts closed");
   w.page.stop();
 });
 
