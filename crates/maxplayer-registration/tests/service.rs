@@ -279,6 +279,9 @@ async fn wrong_codes_count_down_and_lock_the_code() {
 #[tokio::test]
 async fn codes_expire_after_ten_minutes() {
     let app = TestApp::start().await;
+    // Frozen, so only `advance` moves the clock: on a slow runner the real second ticking over
+    // between the code's issue and the 599 s try made that try already expired (CI flake).
+    app.state.clock.freeze();
     let agent = Keys::generate();
     app.request_link(&agent, EMAIL, "a").await;
     let code = app.last_code(EMAIL);
