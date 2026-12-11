@@ -1253,8 +1253,12 @@ impl Home {
 
     pub async fn create(&self, name: &str, open: bool) -> Result<Team> {
         validate_name(name)?;
-        if self.load()?.teams.values().any(|t| t.name == name) {
-            return Err("you already have a team with that name".into());
+        if let Some(t) = self.load()?.teams.values().find(|t| t.name == name) {
+            return Err(format!(
+                "you already have a team with that name ({}): pick another name, or run `maxplayer team leave {}` first (a team that was deleted leaves your list then too)",
+                t.channel, t.name
+            )
+            .into());
         }
         let bytes = Keys::generate().secret_key().to_secret_bytes();
         let mut random = [0u8; 16];
@@ -1302,11 +1306,20 @@ impl Home {
     pub async fn remove(&self, team: &str, who: &str) -> Result<Team> {
         self.member_event(team, who, 9001).await
     }
+    /// `leave <team>`: this key leaves the team (kind 9001 naming itself), then the team leaves
+    /// local state. A team that was deleted, or that already removed this key, refuses the 9001;
+    /// when the relay's own signed word says this key is no longer in it
+    /// ([`Home::relay_says_not_in`]), the team leaves local state anyway, so a stale entry never
+    /// blocks `leave` or a `create` with the same name.
     pub async fn leave(&self, team: &str) -> Result<String> {
         let t = self.load()?.resolve(team)?.clone();
         if !t.open {
             let me = self.me();
-            self.member_event(&t.channel, &me, 9001).await?;
+            if let Err(e) = self.member_event(&t.channel, &me, 9001).await {
+                if !self.relay_says_not_in(&t.channel).await {
+                    return Err(e);
+                }
+            }
         }
         let _lock = self.lock()?;
         let mut state = self.load()?;
@@ -1940,6 +1953,34 @@ impl Home {
             state.rosters.remove(&t.channel);
         }
         gone
+    }
+    /// Whether the relay says this key is no longer in `channel`: its newest membership notice
+    /// naming this key is a removal ([`removed_channels`], as `inbox` drops a team), or the newest
+    /// member list it signed for the channel leaves this key out. Both are signed by the relay's
+    /// key (NIP-11 `self`), so no one else can make a team leave local state. Without that key, or
+    /// when a read fails, the answer is no.
+    async fn relay_says_not_in(&self, channel: &str) -> bool {
+        let Ok((client, relay_key)) = self.connected_with_key().await else { return false };
+        let answer = async {
+            let author = PublicKey::from_hex(relay_key.as_deref()?).ok()?;
+            let relay_hex = author.to_hex();
+            let me = self.me();
+            let notices = Filter::new()
+                .kinds([Kind::Custom(MEMBER_ADDED_NOTICE_KIND), Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)])
+                .author(author)
+                .pubkey(self.keys.public_key())
+                .limit(MEMBER_NOTICES_READ);
+            let notices: Vec<Event> = client.fetch_events(notices, self.read_wait()).await.ok()?.into_iter().collect();
+            if removed_channels(&notices, &relay_hex, &me).contains(channel) {
+                return Some(true);
+            }
+            let lists = Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel);
+            let lists: Vec<Event> = client.fetch_events(lists, self.read_wait()).await.ok()?.into_iter().collect();
+            Some(member_list(&lists, &relay_hex, channel).is_some_and(|list| !list.iter().any(|(k, _)| *k == me)))
+        }
+        .await;
+        close(client).await;
+        answer.unwrap_or(false)
     }
     /// The relay's own key (NIP-11 `self`) and a signed-in connection, read at the same time.
     async fn connected_with_key(&self) -> Result<(Client, Option<String>)> {
