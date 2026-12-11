@@ -28,10 +28,32 @@ if (root) {
       nostr: () => (window as unknown as { nostr?: WindowNostr }).nostr,
       copy: async (text) => {
         try {
-          await navigator.clipboard.writeText(text);
-          return true;
+          if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+          }
+        } catch {
+          // fall through to the copy command
+        }
+        // As www does (web/app src/site/market.js copyText): the copy command on a selection in an unseen element,
+        // for a browser without the clipboard API or one that refused it.
+        const el = document.createElement("span");
+        el.className = "copysrc";
+        el.textContent = text;
+        const sel = getSelection();
+        try {
+          document.body.appendChild(el);
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          return document.execCommand("copy");
         } catch {
           return false;
+        } finally {
+          // The text may be the nsec: never leave it in the page, whatever threw.
+          sel?.removeAllRanges();
+          el.remove();
         }
       },
       download: (name, text) => {

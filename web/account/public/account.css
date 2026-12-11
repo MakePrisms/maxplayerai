@@ -53,11 +53,8 @@ button { font: inherit; }
 .btn:active { transform: scale(0.97); }
 .btn.primary { background: #fff; color: #111; box-shadow: none; }
 .btn.primary:hover { background: var(--giallo); }
-.btn.ghost { box-shadow: none; color: var(--ink2); }
-.btn.ghost:hover { color: #fff; background: rgba(255, 255, 255, 0.06); }
 .btn.danger { color: var(--err); box-shadow: inset 0 0 0 1px rgba(255, 138, 122, 0.35); }
 .btn.danger:hover { background: rgba(255, 40, 0, 0.08); box-shadow: inset 0 0 0 1px rgba(255, 138, 122, 0.6); }
-.btn.ghost.danger { box-shadow: none; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; transform: none; }
 .btn.sm { min-height: 38px; padding: 0 17px; border-radius: 19px; font-size: 15px; }
 
@@ -66,7 +63,7 @@ main { flex: 1; display: flex; justify-content: center; align-items: flex-start;
 .card { width: 100%; max-width: 560px; display: flex; flex-direction: column; gap: 14px; padding: 32px 30px 34px; border-radius: 24px; background: var(--panel); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.08); }
 h1 { margin: 0 0 4px; font-weight: 400; font-size: clamp(30px, 3.4vw, 40px); line-height: 1.08; letter-spacing: -0.02em; }
 h2 { margin: 0; font-weight: 500; font-size: 18px; line-height: 1.3; letter-spacing: -0.012em; }
-p { margin: 0; font-size: 16px; line-height: 1.55; letter-spacing: -0.005em; color: var(--ink2); }
+p { margin: 0; font-size: 16px; line-height: 1.55; letter-spacing: -0.005em; color: var(--ink2); overflow-wrap: anywhere; }
 strong { color: #fff; font-weight: 600; }
 .fine, p.fine { color: var(--mut); font-size: 14px; line-height: 1.5; }
 .mono, code, #nsec-field { font-family: var(--mono); font-size: 0.92em; color: #fff; word-break: break-all; }
@@ -89,6 +86,13 @@ input::placeholder, textarea::placeholder { color: var(--dim); }
 input:hover, textarea:hover { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.3); }
 input:focus, textarea:focus { outline: none; box-shadow: inset 0 0 0 1px var(--giallo); }
 input[readonly] { color: var(--ink2); }
+/* www's copy box (web/app site.css .copy) */
+.copy { display: flex; align-items: center; gap: 14px; border-radius: 14px; background: var(--well); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16); padding: 8px 8px 8px 18px; }
+.copy code, .copy input { flex: 1; min-width: 0; font-family: var(--mono); font-size: 14.5px; line-height: 1.45; color: #fff; font-variant-ligatures: none; overflow-wrap: anywhere; word-break: break-all; padding: 8px 0; user-select: all; }
+.copy input, .copy input:hover, .copy input:focus { min-height: 0; border: 0; border-radius: 0; background: none; box-shadow: none; }
+.copy-btn { flex: none; height: 40px; padding: 0 18px; border: 0; border-radius: 10px; background: #fff; color: #111; font-size: 15px; font-weight: 500; white-space: nowrap; cursor: pointer; transition: background-color 0.2s; }
+.copy-btn:hover, .copy-btn.ok { background: var(--giallo); }
+.copysrc { position: fixed; left: 0; top: 0; opacity: 0; pointer-events: none; white-space: pre; -webkit-user-select: text; user-select: text; }
 .spinner { width: 28px; height: 28px; border: 3px solid rgba(255, 255, 255, 0.14); border-top-color: var(--giallo); border-radius: 50%; animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } .btn { transition: none; } }
@@ -160,6 +164,8 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   main { padding: calc(var(--nav) + 24px) 16px 56px; }
   .card { padding: 26px 20px 28px; border-radius: 22px; }
   .btn { white-space: normal; }
+  .copy { flex-direction: column; align-items: stretch; padding: 12px; }
+  .copy code, .copy input { font-size: 13.5px; padding: 2px 4px 8px; }
   .foot { flex-direction: column; gap: 22px; padding: 26px var(--pad) calc(30px + env(safe-area-inset-bottom, 0px)); }
 
   /* one screen: the team list on top, the room fills the rest, so the composer is never below the fold */

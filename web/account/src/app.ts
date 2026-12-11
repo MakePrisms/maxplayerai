@@ -99,6 +99,36 @@ export class App {
     return this.el("button", { type: "button", class: cls, onclick }, text);
   }
 
+  /**
+   * www's copy box (web/app site.css .copy): the value, and a white Copy button that says Copied for a moment.
+   * If the browser refuses, the button says so and the value is selected for a manual copy.
+   */
+  private copyBox(value: HTMLElement, text: () => string, onCopied: () => void = () => {}): HTMLDivElement {
+    const btn = this.el("button", { type: "button", class: "copy-btn", "aria-live": "polite" }, "Copy");
+    let clicks = 0;
+    btn.onclick = async () => {
+      const click = ++clicks;
+      const ok = await this.env.copy(text());
+      if (!ok) {
+        try {
+          if (value instanceof HTMLInputElement) value.select();
+          else this.env.doc.getSelection()?.selectAllChildren(value);
+        } catch {
+          // selecting is a convenience; the button text already says what to do
+        }
+      }
+      btn.textContent = ok ? "Copied" : "Select and copy";
+      btn.classList.toggle("ok", ok);
+      onCopied();
+      void this.env.sleep(1800).then(() => {
+        if (click !== clicks) return; // a later click owns the label now
+        btn.textContent = "Copy";
+        btn.classList.remove("ok");
+      });
+    };
+    return this.el("div", { class: "copy" }, value, btn);
+  }
+
   // ---------------------------------------------------------------- start
 
   async start(): Promise<void> {
@@ -359,15 +389,9 @@ export class App {
     const reveal = this.button("Show nsec", () => {
       reveal.remove();
       const field = this.el("input", { type: "text", id: "nsec-field", readonly: true, value: nsecOf(sk), spellcheck: "false", "aria-label": "Your nsec" });
-      const copied = this.el("span", { class: "fine", role: "status" });
       box.append(
         this.p(NSEC_WARNING, "warn"),
-        this.el("div", { class: "row" }, field, this.button("Copy", async () => {
-          field.select();
-          copied.textContent = (await this.env.copy(field.value)) ? "Copied." : "Select the text and copy it.";
-          onShown();
-        })),
-        copied,
+        this.copyBox(field, () => field.value, onShown),
         this.button("Hide", () => {
           clear(box);
           box.append(reveal);
@@ -449,7 +473,7 @@ export class App {
       this.inviteNote(),
       form,
       this.p("Signed in as " + npubOf(this.signer!.pubkey), "fine mono"),
-      this.button("Settings", () => this.settings(), "btn ghost"));
+      this.button("Settings", () => this.settings()));
   }
 
   private codeScreen(): void {
@@ -589,7 +613,6 @@ export class App {
       return this.env.navigate(CHAT_PATH);
     }
     const npub = npubOf(this.signer!.pubkey);
-    const copied = this.el("span", { class: "fine", role: "status" });
     const seen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
     const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
     this.show(this.label ? "You're set, " + this.label : "You're set",
@@ -615,12 +638,8 @@ export class App {
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Your public key"),
         this.p("Someone can add you to a team with: maxplayer team invite <team> " + npub, "fine"),
-        this.el("div", { class: "row" }, this.el("code", { class: "mono", id: "npub" }, npub),
-          this.button("Copy", async () => {
-            copied.textContent = (await this.env.copy(npub)) ? "Copied." : "Select the text and copy it.";
-          }, "btn ghost")),
-        copied),
-      this.button("Settings", () => this.settings(), "btn ghost"));
+        this.copyBox(this.el("code", { id: "npub" }, npub), () => npub)),
+      this.button("Settings", () => this.settings()));
   }
 
   /** §3.4: shown before the first "Open in Buzz". */
