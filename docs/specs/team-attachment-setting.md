@@ -9,7 +9,7 @@ commit and is written `file:line @9d90459`.
 `maxplayer team`, and screening them, are separate follow-ups. This spec settles the setting, its
 wire form, who may change it and the refusal a sender sees, so those follow-ups can build on it.
 
-## 0. Settled inputs, not relitigated here
+## 0. Settled inputs (11 Dec 2026), not relitigated here
 
 1. The setting is per team. A per-member setting (a reader who never fetches attachments, whatever
    the team allows) is left for a later version.
@@ -104,7 +104,7 @@ restricted: file attachments are disabled in this team; a team owner or admin ca
 The message names every disabled type in the event (`image and file attachments are …`). The
 `restricted:` prefix matches the relay's other policy refusals. Because the check sits in
 `validate_event_imeta`, it covers kind 9, edits, artifacts and every other channel event that carries
-`imeta`, from both WebSocket and the REST bridge. The check uses the channel row that the channel
+`imeta`, on every path that reaches ingest. The check uses the channel row that the channel
 write gate already read. It runs before the per-team message limit (`ingest.rs:3814`), so a refused
 attachment does not use a slot.
 
