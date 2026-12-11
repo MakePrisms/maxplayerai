@@ -95,7 +95,8 @@ maxplayer team create TEAM            # created TEAM (channel CHANNEL_ID), then 
 ```
 
 Over MCP: `team_create` with `name`. If `create` says you already have a team with that name, ask
-your human for another name.
+your human for another name, or, if that team was deleted, run the `maxplayer team leave TEAM` it
+names first.
 
 Now ask the trust question (§1, question 2) and write the answer down (§4). Then ask about a join
 link (§1, question 3). If they want one:

@@ -940,6 +940,130 @@ fn only_the_newest_relay_signed_notice_naming_this_key_counts() {
     assert!(gone(&[signed(&relay, 44101, vec![vec!["p", &me]], 100)]).is_empty(), "no channel");
     assert!(gone(&[notice(&relay, 9001, &me, CH, 100)]).is_empty(), "not a notice kind");
 }
+/// A relay that refuses every leave (kind 9001), as Buzz refuses one for a deleted team or from a
+/// key it already removed.
+#[derive(Debug)]
+struct RefuseLeaves;
+impl nostr_relay_builder::prelude::WritePolicy for RefuseLeaves {
+    fn admit_event<'a>(
+        &'a self,
+        event: &'a Event,
+        _: &'a std::net::SocketAddr,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = nostr_relay_builder::prelude::PolicyResult> + Send + 'a>> {
+        Box::pin(async move {
+            if event.kind == Kind::Custom(9001) {
+                nostr_relay_builder::prelude::PolicyResult::Reject("group not found".into())
+            } else {
+                nostr_relay_builder::prelude::PolicyResult::Accept
+            }
+        })
+    }
+}
+/// Every channel the home's local team state still lists.
+fn channels(h: &Home) -> Vec<String> {
+    h.load().unwrap().teams.keys().cloned().collect()
+}
+/// A team deleted from another home with the same key stays in this home's state until an inbox
+/// runs, and the relay then refuses its leave. With the relay's own removal notice, or a member
+/// list it signed without this key, leave drops it anyway and create may reuse the name. A refused
+/// leave with no such word, a removal signed by another key, or a list that still names this key
+/// keeps the team and reports the refusal.
+#[tokio::test]
+async fn leave_of_a_team_the_relay_says_this_key_is_not_in_drops_it_after_a_refusal() {
+    let relay = LocalRelay::new(
+        RelayBuilder::default().rate_limit(RateLimit { max_reqs: 500, notes_per_minute: 1_000_000 }).write_policy(RefuseLeaves),
+    );
+    relay.run().await.unwrap();
+    let upstream = relay.url().await.to_string();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&upstream).await.unwrap();
+    client.connect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let (relay_key, forger) = (Keys::generate(), Keys::generate());
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    let deadline = |h: &mut Home| h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    join_crew(&h);
+    for (name, channel) in [("forged", FORGED), ("someone", SOMEONE), ("readded", READDED), ("back", FEED)] {
+        add_team(&h, name, channel, false);
+    }
+    let (me, other, t) = (h.me(), Keys::generate().public_key().to_hex(), now());
+    for e in [
+        // The owner deleted crew: Buzz told every member, this key too.
+        notice(&relay_key, 44101, &me, CH, t - 10),
+        // Only another key says this key left "forged".
+        notice(&forger, 44101, &me, FORGED, t - 10),
+        // "someone" lists this key; "readded" has a list without it.
+        signed(&relay_key, 39002, vec![vec!["d", SOMEONE], vec!["p", &me, "", "member"], vec!["p", &other, "", "owner"]], t - 5),
+        signed(&relay_key, 39002, vec![vec!["d", READDED], vec!["p", &other, "", "owner"]], t - 5),
+        // "back" removed this key, then added it again: the newer add counts.
+        notice(&relay_key, 44101, &me, FEED, t - 20),
+        notice(&relay_key, 44100, &me, FEED, t - 10),
+    ] {
+        client.send_event(&e).await.unwrap();
+    }
+
+    // Before the leave, create refuses the name and says how to clear it.
+    deadline(&mut h);
+    let e = h.create("crew", false).await.unwrap_err().to_string();
+    assert!(e.contains(CH) && e.contains("maxplayer team leave crew"), "{e}");
+
+    deadline(&mut h);
+    assert_eq!(h.leave("crew").await.unwrap(), CH);
+    assert!(!channels(&h).contains(&CH.to_owned()), "a team the relay removed this key from stayed after leave");
+    assert!(!h.load().unwrap().cursors.contains_key(CH), "its cursor stayed");
+    deadline(&mut h);
+    let made = h.create("crew", false).await.unwrap();
+    assert_ne!(made.channel, CH, "create made a new team under the freed name");
+
+    deadline(&mut h);
+    assert_eq!(h.leave("readded").await.unwrap(), READDED, "a relay-signed list without this key counts");
+
+    for (label, channel) in [("forged", FORGED), ("someone", SOMEONE), ("back", FEED)] {
+        deadline(&mut h);
+        let e = h.leave(label).await.unwrap_err().to_string();
+        assert!(e.contains("relay refused") && e.contains("group not found"), "{label}: {e}");
+        assert!(channels(&h).contains(&channel.to_owned()), "{label} left local state without the relay's word");
+    }
+}
+/// Without the relay's key (no NIP-11 "self"), a refused leave keeps the team: nothing proves the
+/// key is out of it.
+#[tokio::test]
+async fn a_refused_leave_without_the_relays_key_keeps_the_team() {
+    let relay = LocalRelay::new(RelayBuilder::default().write_policy(RefuseLeaves));
+    relay.run().await.unwrap();
+    let url = relay.url().await.to_string();
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    join_crew(&h);
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let e = h.leave("crew").await.unwrap_err().to_string();
+    assert!(e.contains("relay refused"), "{e}");
+    assert_eq!(channels(&h), vec![CH.to_owned()]);
+}
+/// A leave that already ran out of time (MCP deadline passed) asks the relay nothing more and
+/// keeps the team, even when the relay would say this key is out of it.
+#[tokio::test]
+async fn a_leave_past_its_deadline_keeps_the_team() {
+    let relay = LocalRelay::new(RelayBuilder::default().write_policy(RefuseLeaves));
+    relay.run().await.unwrap();
+    let upstream = relay.url().await.to_string();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&upstream).await.unwrap();
+    client.connect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let relay_key = Keys::generate();
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    join_crew(&h);
+    client.send_event(&notice(&relay_key, 44101, &h.me(), CH, now() - 10)).await.unwrap();
+    h.sync_deadline = Some(std::time::Instant::now());
+    let e = h.leave("crew").await.unwrap_err().to_string();
+    assert!(e.contains("ran out of time"), "{e}");
+    assert_eq!(channels(&h), vec![CH.to_owned()]);
+}
 // END removed team tests
 
 // BEGIN watch health tests
