@@ -1960,8 +1960,15 @@ impl Home {
     /// key (NIP-11 `self`), so no one else can make a team leave local state. Without that key, or
     /// when a read fails, the answer is no.
     async fn relay_says_not_in(&self, channel: &str) -> bool {
+        // Under a deadline (MCP), a leave that already ran out of time asks nothing more.
+        if self.past_deadline() {
+            return false;
+        }
         let Ok((client, relay_key)) = self.connected_with_key().await else { return false };
         let answer = async {
+            if self.past_deadline() {
+                return None;
+            }
             let author = PublicKey::from_hex(relay_key.as_deref()?).ok()?;
             let relay_hex = author.to_hex();
             let me = self.me();
@@ -1973,6 +1980,9 @@ impl Home {
             let notices: Vec<Event> = client.fetch_events(notices, self.read_wait()).await.ok()?.into_iter().collect();
             if removed_channels(&notices, &relay_hex, &me).contains(channel) {
                 return Some(true);
+            }
+            if self.past_deadline() {
+                return None;
             }
             let lists = Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(author).identifier(channel);
             let lists: Vec<Event> = client.fetch_events(lists, self.read_wait()).await.ok()?.into_iter().collect();

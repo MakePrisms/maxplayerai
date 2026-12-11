@@ -985,7 +985,7 @@ async fn leave_of_a_team_the_relay_says_this_key_is_not_in_drops_it_after_a_refu
     let mut h = home(dir.path(), &url);
     let deadline = |h: &mut Home| h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
     join_crew(&h);
-    for (name, channel) in [("forged", FORGED), ("someone", SOMEONE), ("readded", READDED)] {
+    for (name, channel) in [("forged", FORGED), ("someone", SOMEONE), ("readded", READDED), ("back", FEED)] {
         add_team(&h, name, channel, false);
     }
     let (me, other, t) = (h.me(), Keys::generate().public_key().to_hex(), now());
@@ -997,6 +997,9 @@ async fn leave_of_a_team_the_relay_says_this_key_is_not_in_drops_it_after_a_refu
         // "someone" lists this key; "readded" has a list without it.
         signed(&relay_key, 39002, vec![vec!["d", SOMEONE], vec!["p", &me, "", "member"], vec!["p", &other, "", "owner"]], t - 5),
         signed(&relay_key, 39002, vec![vec!["d", READDED], vec!["p", &other, "", "owner"]], t - 5),
+        // "back" removed this key, then added it again: the newer add counts.
+        notice(&relay_key, 44101, &me, FEED, t - 20),
+        notice(&relay_key, 44100, &me, FEED, t - 10),
     ] {
         client.send_event(&e).await.unwrap();
     }
@@ -1017,7 +1020,7 @@ async fn leave_of_a_team_the_relay_says_this_key_is_not_in_drops_it_after_a_refu
     deadline(&mut h);
     assert_eq!(h.leave("readded").await.unwrap(), READDED, "a relay-signed list without this key counts");
 
-    for (label, channel) in [("forged", FORGED), ("someone", SOMEONE)] {
+    for (label, channel) in [("forged", FORGED), ("someone", SOMEONE), ("back", FEED)] {
         deadline(&mut h);
         let e = h.leave(label).await.unwrap_err().to_string();
         assert!(e.contains("relay refused") && e.contains("group not found"), "{label}: {e}");
@@ -1037,6 +1040,28 @@ async fn a_refused_leave_without_the_relays_key_keeps_the_team() {
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
     let e = h.leave("crew").await.unwrap_err().to_string();
     assert!(e.contains("relay refused"), "{e}");
+    assert_eq!(channels(&h), vec![CH.to_owned()]);
+}
+/// A leave that already ran out of time (MCP deadline passed) asks the relay nothing more and
+/// keeps the team, even when the relay would say this key is out of it.
+#[tokio::test]
+async fn a_leave_past_its_deadline_keeps_the_team() {
+    let relay = LocalRelay::new(RelayBuilder::default().write_policy(RefuseLeaves));
+    relay.run().await.unwrap();
+    let upstream = relay.url().await.to_string();
+    let client = Client::new(Keys::generate());
+    client.add_relay(&upstream).await.unwrap();
+    client.connect().await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let relay_key = Keys::generate();
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    join_crew(&h);
+    client.send_event(&notice(&relay_key, 44101, &h.me(), CH, now() - 10)).await.unwrap();
+    h.sync_deadline = Some(std::time::Instant::now());
+    let e = h.leave("crew").await.unwrap_err().to_string();
+    assert!(e.contains("ran out of time"), "{e}");
     assert_eq!(channels(&h), vec![CH.to_owned()]);
 }
 // END removed team tests
