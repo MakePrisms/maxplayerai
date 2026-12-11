@@ -441,6 +441,23 @@ test("Sign in with a key that has no account yet goes to Create your account, an
   assert.equal(await new KeyStore(h.idb).load(), null);
 });
 
+test("while Back checks the account, Create account cannot start a request for the key Back may forget", async () => {
+  const h = harness();
+  await start(h);
+  h.button("Sign in").click();
+  type(h.q("#import-nsec"), nip19.nsecEncode(generateSecretKey()));
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Create your account", "signup");
+  const release = h.service.hold("/account/status");
+  h.button("Back").click();
+  assert.equal(h.button("Create account").disabled, true);
+  fillSignup(h);
+  submit(h.q("form"));
+  release();
+  await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
+  assert.ok(!h.service.calls.some((c) => c.path === "/account/link/request"), "no request for the forgotten key");
+});
+
 test("Back on Create your account never forgets a key whose account was confirmed meanwhile", async () => {
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);

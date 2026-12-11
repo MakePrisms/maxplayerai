@@ -447,12 +447,15 @@ export class App {
     // it, after asking once more: a code confirmed meanwhile (another tab, a late answer) made it one.
     const back = this.button("Back", async () => {
       if (!this.key) return this.welcome();
+      // Both buttons wait for the answer: a Create account sent meanwhile would lose its key to Back.
       back.disabled = true;
+      submit.disabled = true;
       let registered: boolean;
       try {
         registered = (await this.api!.status()).registered;
       } catch (e) {
         back.disabled = false;
+        submit.disabled = false;
         if (this.current(formId)) this.setError(err, errorText(e));
         return;
       }
