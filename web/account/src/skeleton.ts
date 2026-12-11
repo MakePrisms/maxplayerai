@@ -33,10 +33,25 @@ export function messagesSkeleton(doc: Document): HTMLElement {
   return h(doc, "div", { class: "sk-msgs", "aria-hidden": "true" }, msg("sk-w70"), msg("sk-w90"), msg("sk-w50"), msg("sk-w80"));
 }
 
+/**
+ * What goes in the room's header and composer while they load: a title and a Leave-sized pill, and
+ * a message box. Exactly the size of the real ones (46px: the Leave button, the box), so nothing
+ * moves when they arrive (bob, 2026-12-11: the skeleton must not jump).
+ */
+export function roomHeadSkeleton(doc: Document): HTMLElement[] {
+  return [bar(doc, "sk-title"), bar(doc, "sk-leave")];
+}
+export function composerSkeleton(doc: Document): HTMLElement {
+  return bar(doc, "sk-compose");
+}
+
 /** The chat page while it loads: the sidebar and room it will have, empty. Goes in main.chat-root. */
 export function chatSkeleton(doc: Document): HTMLElement {
   return h(doc, "div", { class: "chat skel", "aria-busy": "true" },
     status(doc, "Loading your teams"),
     h(doc, "aside", { class: "side", "aria-hidden": "true" }, h(doc, "div", { class: "side-title" }, "Teams"), teamRowsSkeleton(doc)),
-    h(doc, "section", { class: "room", "aria-hidden": "true" }, messagesSkeleton(doc), h(doc, "div", { class: "composer" }, bar(doc, "sk-compose"))));
+    h(doc, "section", { class: "room", "aria-hidden": "true" },
+      h(doc, "header", { class: "room-head" }, ...roomHeadSkeleton(doc)),
+      messagesSkeleton(doc),
+      h(doc, "div", { class: "composer" }, composerSkeleton(doc))));
 }

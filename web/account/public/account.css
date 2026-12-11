@@ -117,7 +117,9 @@ input[readonly] { color: var(--ink2); }
 .sk-msgs { flex: 1; min-height: 0; overflow: hidden; padding: 16px 18px; display: flex; flex-direction: column; gap: 20px; }
 .messages > .sk-msgs { padding: 0; }
 .sk-msg { display: flex; flex-direction: column; gap: 9px; }
-.chat.skel .room .sk-msgs { padding-top: 70px; }
+/* The room header's title and Leave pill, the message box: the real ones' sizes, so nothing moves. */
+.sk-title { height: 22px; width: 160px; border-radius: 11px; }
+.sk-leave { height: 46px; width: 92px; border-radius: 23px; }
 @media (prefers-reduced-motion: reduce) { .spinner, .sk { animation: none; } .btn { transition: none; } }
 
 /* ---------- footer (market.css .mfoot, legal.css .lfoot) ---------- */
@@ -133,7 +135,7 @@ input[readonly] { color: var(--ink2); }
 main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad) 28px; }
 .chat { width: 100%; max-width: 1200px; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; height: calc(100vh - var(--nav) - 36px); height: calc(100dvh - var(--nav) - 36px); min-height: 440px; }
 .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 18px 12px 14px; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); }
-.side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
+.side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
 .team-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .team a { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 20px; color: var(--ink2); font-size: 15.5px; letter-spacing: -0.01em; text-decoration: none; transition: color 0.2s, background-color 0.2s; }
 .team a:hover { color: #fff; background: rgba(255, 255, 255, 0.05); }
@@ -204,6 +206,8 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .chat { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 10px; height: calc(100vh - var(--nav) - 26px); height: calc(100dvh - var(--nav) - 26px); min-height: 420px; }
   .side { max-height: 28vh; }
   .room { min-height: 0; }
+  /* The team list sits above the room here, so its skeleton has the height of the usual one team. */
+  .sk-list .sk-row + .sk-row { display: none; }
 }
 @media (max-width: 359px) {
   .logo { font-size: 15px; }

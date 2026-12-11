@@ -15,7 +15,7 @@ import type { FetchLike } from "./api.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
-import { accountSkeleton, chatSkeleton, messagesSkeleton, teamRowsSkeleton } from "./skeleton.ts";
+import { accountSkeleton, chatSkeleton, composerSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
@@ -644,16 +644,23 @@ export class ChatPage {
     this.list.scrollTop = this.list.scrollHeight - keepFrom;
   }
 
+  /** Why the room is empty (an error), or null; while teams load with no reason, the room is a skeleton. */
+  private roomWhy: string | null = null;
+
   private renderRoom(why: string | null = null): void {
     if (!this.roomEl) return;
+    this.roomWhy = why;
     this.renderRoomHeader();
     this.renderMessages(true);
     clear(this.composer);
     if (!this.room) {
       clear(this.list);
       this.busy(this.list, !why && !this.discovered, "Loading messages");
-      if (!why && !this.discovered) this.list.appendChild(messagesSkeleton(this.env.doc));
-      else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
+      if (!why && !this.discovered) {
+        this.list.appendChild(messagesSkeleton(this.env.doc));
+        // The same shapes as chat.html's first paint, header and box included: nothing jumps.
+        this.composer.appendChild(composerSkeleton(this.env.doc));
+      } else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
       return;
     }
     const channel = this.room.channel;
@@ -692,7 +699,14 @@ export class ChatPage {
   private renderRoomHeader(): void {
     if (!this.header) return;
     clear(this.header);
-    if (!this.room) return;
+    if (!this.room) {
+      if (!this.discovered && !this.roomWhy) {
+        this.header.setAttribute("aria-hidden", "true");
+        this.header.append(...roomHeadSkeleton(this.env.doc));
+      }
+      return;
+    }
+    this.header.removeAttribute("aria-hidden");
     const channel = this.room.channel;
     const team = this.teams.find((t) => t.channel === channel);
     // The invite key only adds members (spec §5.2): it is not one.
