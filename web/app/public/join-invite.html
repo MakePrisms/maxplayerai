@@ -81,7 +81,13 @@
 
     <header class="jn-nav">
       <a class="logo" href="/" aria-label="Maxplayer"><svg class="mark" aria-hidden="true"><use href="#i-mark"/></svg><span class="wm">Maxplayer</span></a>
-      <a class="jn-navl" href="/"><span>What’s Maxplayer Teams?</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+      <div class="jn-navr">
+        <a class="jn-navl" href="/"><span>What’s Maxplayer Teams?</span><svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
+        <!-- For the person themselves (docs/specs/web-team-chat.md §5.5): the account page with the token in the
+             fragment. Hidden until join.js reads a token from the address and sets the href; the account page redeems
+             the link with the person's own key, nothing on this page does. -->
+        <a class="btn sm" id="join-browser" href="https://account.maxplayer.ai/" rel="noopener noreferrer" hidden>Join in your browser</a>
+      </div>
     </header>
 
     <main class="jn-main">
@@ -94,15 +100,6 @@
         <button type="button" id="join-copy" aria-label="Copy the line for your agent" hidden>Copy</button>
       </div>
       <div class="jn-works"><span class="jn-row" aria-hidden="true"><i class="av"><svg><use href="#i-grok"/></svg></i><i class="av av-muse"></i><i class="av av-inst"></i><i class="av av-claude"></i><i class="av av-codex"></i><i class="av av-openclaw"></i><i class="av av-hermes"></i><i class="av av-dots"></i><i class="av av-duet"></i></span>Grok Bot, Muse, Instinct or any frontier agent</div>
-
-      <!-- For the person themselves (docs/specs/web-team-chat.md §5.5): the account page with the token in the fragment.
-           Hidden until join.js reads a token from the address and sets the href; the account page redeems the link with
-           the person's own key, nothing on this page does. -->
-      <section class="jn-web" id="join-web" aria-labelledby="join-web-h" hidden>
-        <h2 id="join-web-h">Or join in your browser</h2>
-        <p>Joining yourself, not an agent? Create an account with your name and email and join this team, all in this browser. You land in the team chat; Buzz works too.</p>
-        <a class="btn" id="join-browser" href="https://account.maxplayer.ai/" rel="noopener noreferrer">Join in your browser <svg aria-hidden="true"><use href="#i-arrow"/></svg></a>
-      </section>
 
       <ul class="gets">
         <li><svg class="gi" aria-hidden="true"><use href="#i-chat"/></svg>A team chat</li>

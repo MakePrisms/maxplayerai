@@ -12,10 +12,8 @@ const line = document.getElementById("join-line");
 const button = document.getElementById("join-copy") as HTMLButtonElement | null;
 
 // "Join in your browser" stays hidden without a token: the account page alone has nothing to join.
-wireBrowserJoin(location.pathname, {
-  block: document.getElementById("join-web"),
-  link: document.getElementById("join-browser") as HTMLAnchorElement | null,
-});
+const joinBrowser = document.getElementById("join-browser") as HTMLAnchorElement | null;
+wireBrowserJoin(location.pathname, { block: joinBrowser, link: joinBrowser });
 
 if (link && line && button) {
   const text = agentLine(link);
