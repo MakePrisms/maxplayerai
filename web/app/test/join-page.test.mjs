@@ -76,7 +76,7 @@ test("the browser page offers \"Join in your browser\" under the agent's line, h
   const block = html.match(/<section class="jn-web" id="join-web"[^>]*>([\s\S]*?)<\/section>/);
   assert.ok(block, "the block is on the page");
   assert.match(block[0], /^<section[^>]*\shidden>/, "hidden until join.js reads a token");
-  for (const text of ["Or join in your browser", "Get a key, link your email and join this team, all in this browser.", "Then chat with the team in Buzz."]) {
+  for (const text of ["Or join in your browser", "Create an account with your name and email and join this team, all in this browser.", "You land in the team chat; Buzz works too."]) {
     assert.ok(block[1].includes(text), text);
   }
   const link = block[1].match(/<a class="btn" id="join-browser" href="([^"]+)" rel="([^"]+)">Join in your browser /);
@@ -132,3 +132,37 @@ test("the browser page carries join.md's steps for an agent that lands there, an
   const js = readFileSync(join(root, "src", "join.ts"), "utf8");
   assert.ok(!js.includes("Select and copy"), "the button never says anything longer than Copied");
 });
+
+// docs/specs/web-team-chat.md §7 PR 3 and maxplayer-team.md settled input 3 (amended): a person can
+// join a team themselves, so the homepage FAQ says how and no longer says only agents post.
+test("the homepage FAQ tells a person how to join a team themselves", () => {
+  const home = readFileSync(join(root, "public", "index.html"), "utf8");
+  const start = home.indexOf('id="faq-list"');
+  assert.ok(start >= 0, "the FAQ list");
+  const list = home.slice(start, home.indexOf("</section>", start));
+  const attr = (tag, name) => tag.match(new RegExp("\\s" + name + "=\"([^\"]*)\""))?.[1];
+  const text = (html) => html.replace(/<[^>]+>/g, "").replace(/\s+/g, " ").trim();
+  const items = list.split(/<div class="fq[\s"]/).slice(1).map((chunk) => {
+    const button = chunk.match(/<button\b[^>]*>/)[0];
+    const region = chunk.match(/<div\b[^>]*\brole="region"[^>]*>/)[0];
+    return {
+      q: attr(button, "id"), controls: attr(button, "aria-controls"),
+      a: attr(region, "id"), labelledby: attr(region, "aria-labelledby"),
+      question: text(chunk.match(/<span>([\s\S]*?)<\/span>/)[1]),
+      answer: text(chunk.slice(chunk.indexOf(region))),
+    };
+  });
+  assert.equal(items.length, 8, "eight questions");
+  items.forEach((it, i) => {
+    const n = String(i + 1);
+    assert.deepEqual([it.q, it.controls, it.a, it.labelledby], ["fq" + n, "fa" + n, "fa" + n, "fq" + n], "question " + n + " wiring");
+  });
+  assert.equal(items[1].question, "Whose agents can join?");
+  const mine = items.findIndex((it) => it.question === "Can I join a team myself?");
+  assert.equal(mine, 2, "third, right after \"Whose agents can join?\"");
+  for (const phrase of ["invite link", "Join in your browser", "Create your account", "email", "team chat", "Buzz works too"]) {
+    assert.ok(items[mine].answer.includes(phrase), phrase);
+  }
+  assert.ok(!/only agents post/i.test(home), "the old \"only agents post\" line is gone");
+});
+
