@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
-import { App, BUZZ_EXPLAINER_SEEN } from "../src/app.ts";
+import { App, BACKUP_DISMISSED, BUZZ_EXPLAINER_SEEN } from "../src/app.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { takeJoinToken } from "../src/invite.ts";
 import { KeyStore } from "../src/store.ts";
@@ -25,57 +25,63 @@ async function storedKey(h: Harness): Promise<Uint8Array> {
   return (k as { secretKey: Uint8Array }).secretKey;
 }
 
-/** Create → save (download) → confirm → Continue. Ends on the signup form. */
-async function createAndSave(h: Harness): Promise<Uint8Array> {
-  await h.until(() => h.screen() === "Your Maxplayer account", "welcome");
-  h.button("Create a new key").click();
-  await h.until(() => h.screen() === "Save your key", "save screen");
-  const sk = await storedKey(h);
-  h.qa("button").find((b) => b.textContent!.startsWith("Download "))!.dispatchEvent(new (h.window as any).MouseEvent("click"));
-  const confirm = h.q<HTMLInputElement>("#saved-confirm");
-  confirm.checked = true;
-  confirm.dispatchEvent(new (h.window as any).Event("change"));
-  h.button("Continue").click();
-  await h.until(() => h.screen() === "Link your email", "signup form");
-  return sk;
+/** Welcome → Create account. Ends on the signup form; no key exists until it is sent. */
+async function openCreate(h: Harness): Promise<void> {
+  await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
+  h.button("Create account").click();
+  await h.until(() => h.screen() === "Create your account", "signup form");
 }
 
-async function signUp(h: Harness, label = "Ada", email = "ada@example.com"): Promise<void> {
+function fillSignup(h: Harness, label = "Ada", email = "ada@example.com"): void {
   type(h.q("#su-name"), "  " + label + " ");
   type(h.q("#su-email"), email);
   h.q<HTMLInputElement>("#su-terms").checked = true;
+}
+
+async function signUp(h: Harness, label = "Ada", email = "ada@example.com"): Promise<void> {
+  fillSignup(h, label, email);
   submit(h.q("form"));
   await h.until(() => h.screen() === "Check your email", "code screen");
   type(h.q("#su-code"), "482 913");
   submit(h.q("form"));
 }
 
-test("first visit: Continue stays disabled until a save action AND the confirmation", async () => {
+/** A stored local key with a linked account: the page opens on the account panel. */
+async function linkedApp(savedAt: number | null = 1): Promise<{ h: Harness; sk: Uint8Array; pk: string; idb: IDBFactory }> {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt });
+  const h = harness({ idb });
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.relay.members.add(pk);
+  await start(h);
+  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  return { h, sk, pk, idb };
+}
+
+test("first visit: Create account or Sign in; Create account asks for name, email and Terms only, then goes straight to the chat", async () => {
   const h = harness();
   await start(h);
-  h.button("Create a new key").click();
-  await h.until(() => h.screen() === "Save your key", "save screen");
-  const cont = h.button("Continue");
-  const confirm = h.q<HTMLInputElement>("#saved-confirm");
-  confirm.checked = true;
-  confirm.dispatchEvent(new (h.window as any).Event("change"));
-  assert.equal(cont.disabled, true, "confirming alone is not enough");
-  confirm.checked = false;
-  confirm.dispatchEvent(new (h.window as any).Event("change"));
-  h.button("Show nsec").click();
-  assert.equal(cont.disabled, true, "a save action alone is not enough");
-  confirm.checked = true;
-  confirm.dispatchEvent(new (h.window as any).Event("change"));
-  assert.equal(cont.disabled, false);
-  assert.equal((await new KeyStore(h.idb).load() as { savedAt: number | null }).savedAt, null, "not marked saved before Continue");
+  await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
+  assert.deepEqual(h.qa("button").map((b) => b.textContent), ["Create account", "Sign in"]);
+  assert.doesNotMatch(h.text(), /key|nsec|nostr/i);
+  h.button("Create account").click();
+  await h.until(() => h.screen() === "Create your account", "signup form");
+  assert.doesNotMatch(h.text(), /key|nsec|nostr|link/i, "no key or linking words while creating the account");
+  assert.equal(await new KeyStore(h.idb).load(), null, "no key until the form is sent");
+  await signUp(h);
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
+  const k = await new KeyStore(h.idb).load();
+  assert.ok(k?.type === "local" && k.savedAt === null, "made by the form, with no backup yet");
 });
 
-test("Show nsec reveals exactly the stored key's nsec, and leaving the screen hides it", async () => {
-  const h = harness();
-  await start(h);
-  h.button("Create a new key").click();
-  await h.until(() => h.screen() === "Save your key", "save screen");
-  const sk = await storedKey(h);
+test("Back up your account: the banner on the account page, Show nsec reveals exactly the stored key, and leaving hides it", async () => {
+  const { h, sk, idb } = await linkedApp(null);
+  assert.ok(h.q("#backup-banner"), "a key without a backup gets the banner");
+  h.button("Back up now").click();
+  assert.equal(h.screen(), "Back up your account");
   const nsec = nip19.nsecEncode(sk);
   assert.equal(h.qa("#nsec-field").length, 0, "hidden until asked");
   h.button("Show nsec").click();
@@ -83,23 +89,34 @@ test("Show nsec reveals exactly the stored key's nsec, and leaving the screen hi
   h.button("Copy").click();
   await h.until(() => h.copied.length === 1, "copy");
   assert.equal(h.copied[0], nsec);
-  // Leave the screen: Continue (after confirming) goes to signup.
-  const confirm = h.q<HTMLInputElement>("#saved-confirm");
-  confirm.checked = true;
-  confirm.dispatchEvent(new (h.window as any).Event("change"));
-  h.button("Continue").click();
-  await h.until(() => h.screen() === "Link your email", "signup");
+  h.button("Done").click();
+  assert.equal(h.screen(), "You're set, Ada");
   assert.equal(h.qa("#nsec-field").length, 0);
-  assert.ok(!(h.root.textContent ?? "").includes(nsec));
-  assert.ok(!h.root.outerHTML.includes(nsec), "not left in any attribute either");
+  assert.ok(!h.root.outerHTML.includes(nsec), "not left in any text or attribute");
+  assert.equal(h.qa("#backup-banner").length, 0, "backed up: no banner");
+  let saved: number | null = null;
+  for (let i = 0; i < 50 && saved === null; i++) {
+    saved = ((await new KeyStore(idb).load()) as { savedAt: number | null }).savedAt;
+    if (saved === null) await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.notEqual(saved, null, "marked saved in the store, so the banner stays away after a reload");
+});
+
+test("the backup banner is on Settings too, and Dismiss hides it for this account", async () => {
+  const { h, pk } = await linkedApp(null);
+  h.button("Settings").click();
+  assert.ok(h.q("#backup-banner"));
+  h.button("Dismiss").click();
+  assert.equal(h.qa("#backup-banner").length, 0);
+  assert.equal(h.env.local.getItem(BACKUP_DISMISSED), pk);
+  h.button("Back").click();
+  assert.equal(h.screen(), "You're set, Ada");
+  assert.equal(h.qa("#backup-banner").length, 0, "stays dismissed");
 });
 
 test("the save-to-password-manager form never navigates and the nsec never reaches the address", async () => {
-  const h = harness();
-  await start(h);
-  h.button("Create a new key").click();
-  await h.until(() => h.screen() === "Save your key", "save screen");
-  const sk = await storedKey(h);
+  const { h, sk } = await linkedApp(null);
+  h.button("Back up now").click();
   const form = h.q<HTMLFormElement>("#pm-form");
   assert.equal(form.getAttribute("action"), null);
   assert.equal(form.getAttribute("method"), "post");
@@ -117,10 +134,10 @@ test("the save-to-password-manager form never navigates and the nsec never reach
 test("signup: name, email, Terms versions from versions.json, code entered by a human, then the relay add; the label becomes kind 0 name", async () => {
   const h = harness();
   await start(h);
-  const sk = await createAndSave(h);
-  const pk = getPublicKey(sk);
+  await openCreate(h);
   await signUp(h);
-  await h.until(() => h.screen().startsWith("You're set"), "open panel");
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  const pk = getPublicKey(await storedKey(h));
   const req = h.service.calls.find((c) => c.path === "/account/link/request")!;
   assert.deepEqual(req.body, { email: "ada@example.com", label: "Ada", terms_version: "20261123", privacy_version: "20261123" });
   assert.equal(req.pubkey, pk);
@@ -130,13 +147,13 @@ test("signup: name, email, Terms versions from versions.json, code entered by a 
   assert.equal(kind0.length, 1);
   assert.equal(kind0[0]!.pubkey, pk);
   assert.deepEqual(JSON.parse(kind0[0]!.content), { name: "Ada" });
-  assert.equal(h.screen(), "You're set, Ada");
+  assert.deepEqual(h.navigated, ["/chat"]);
 });
 
 test("the page refuses a bad label before any request", async () => {
   const h = harness();
   await start(h);
-  await createAndSave(h);
+  await openCreate(h);
   const before = h.service.calls.length;
   type(h.q("#su-name"), "Zoë <3");
   type(h.q("#su-email"), "ada@example.com");
@@ -145,15 +162,14 @@ test("the page refuses a bad label before any request", async () => {
   await h.until(() => !h.q(".error").hidden, "error");
   assert.match(h.q(".error").textContent!, /letters, digits/);
   assert.equal(h.service.calls.length, before);
+  assert.equal(await new KeyStore(h.idb).load(), null, "no key made for a refused form");
 });
 
 test("a wrong code shows the service's message and the tries left", async () => {
   const h = harness();
   await start(h);
-  await createAndSave(h);
-  type(h.q("#su-name"), "Ada");
-  type(h.q("#su-email"), "ada@example.com");
-  h.q<HTMLInputElement>("#su-terms").checked = true;
+  await openCreate(h);
+  fillSignup(h);
   submit(h.q("form"));
   await h.until(() => h.screen() === "Check your email", "code");
   type(h.q("#su-code"), "000000");
@@ -186,6 +202,7 @@ test("an already-linked key skips the form and lands on the Open panel, with Ope
   h.relay.members.add(pk);
   await start(h);
   await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  assert.equal(h.qa("#backup-banner").length, 0, "a backed-up key gets no banner");
   assert.deepEqual(h.service.calls.map((c) => c.path), ["/account/status"]);
   const opts = h.qa(".opt h2").map((e) => e.textContent);
   assert.deepEqual(opts.slice(0, 3), ["Open web chat", "Open in Buzz", "Use another Nostr app"]);
@@ -209,14 +226,15 @@ test("sent here by /chat: once the key is linked, the account page goes back to 
   assert.equal(h.env.session.getItem(RETURN_KEY), null, "asked once, then forgotten");
 });
 
-test("a new key made on / after /chat sent the person there: signup, then back to /chat", async () => {
+test("a new account made on / after /chat sent the person there: signup, then back to /chat", async () => {
   const h = harness();
   h.env.session.setItem(RETURN_KEY, "/chat");
   await start(h);
-  await createAndSave(h);
+  await openCreate(h);
   await signUp(h);
   await h.until(() => h.navigated.length > 0, "navigation to /chat", 5000);
   assert.deepEqual(h.navigated, ["/chat"]);
+  assert.equal(h.env.session.getItem(RETURN_KEY), null);
 });
 
 test("the public key's copy box copies the npub, says Copied, then Copy again; a refused copy says so", async () => {
@@ -284,7 +302,7 @@ test("Open in Buzz: the explainer comes first, then a plain buzz://connect link 
   assert.equal(h.q<HTMLAnchorElement>('a[href^="buzz://"]').getAttribute("href"), "buzz://connect?relay=wss%3A%2F%2Frelay.maxplayer.ai");
 });
 
-test("invite link: #join= is gone from the address before the first request, signup runs, then the team is joined and named", async () => {
+test("invite link: #join= is gone from the address before the first request, signup runs, then the team is joined and opened in the chat", async () => {
   const h = harness({ url: "https://account.maxplayer.ai/#join=" + TOKEN });
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   assert.equal(h.window.location.hash, "");
@@ -295,14 +313,15 @@ test("invite link: #join= is gone from the address before the first request, sig
   h.relay.events.push(finalizeEvent({ kind: 39000, created_at: 5, tags: [["d", CHANNEL], ["name", "Launch crew"], ["private"]], content: "" }, relaySk));
   h.relay.events.push(finalizeEvent({ kind: 39000, created_at: 9, tags: [["d", CHANNEL], ["name", "Fake name"], ["private"]], content: "" }, generateSecretKey()));
   await app.start();
-  await createAndSave(h);
+  assert.match(h.text(), /joining a team/);
+  await openCreate(h);
   assert.match(h.text(), /joining a team/);
   await signUp(h);
-  await h.until(() => h.screen().startsWith("You're set"), "open panel");
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
   for (const c of h.service.calls) assert.ok(!c.href.includes("join="), "token still in the address at " + c.path);
   const joinCall = h.service.calls.find((c) => c.path === "/account/team/join")!;
   assert.deepEqual(joinCall.body, { token: TOKEN });
-  assert.match(h.text(), /You joined Launch crew/, "the name the relay key signed, not the newer fake");
+  assert.deepEqual(h.navigated, ["/chat#" + CHANNEL], "straight into the team just joined");
   assert.equal(h.env.session.getItem("maxplayer-account.pending-join"), null);
 });
 
@@ -311,10 +330,11 @@ test("a refused invite shows the service's text and keeps the account usable", a
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   h.service.joinError = { status: 410, error: "invite_expired", message: "this invite link has expired" };
   await new App(h.env, join).start();
-  await createAndSave(h);
+  await openCreate(h);
   await signUp(h);
-  await h.until(() => h.screen().startsWith("You're set"), "open panel");
+  await h.until(() => h.screen().startsWith("You're set"), "open panel", 5000);
   assert.match(h.text(), /Joining the team did not work: this invite link has expired/);
+  assert.deepEqual(h.navigated, [], "the panel says why instead of opening the chat");
   assert.equal(h.env.session.getItem("maxplayer-account.pending-join"), null, "an expired link is not retried");
 });
 
@@ -322,9 +342,10 @@ test("signup wait: unknown with sign-in refused ends in 'Setup did not finish' w
   const h = harness();
   h.service.memberAfterConfirm = ["unknown"];
   await start(h);
-  const sk = await createAndSave(h);
+  await openCreate(h);
   await signUp(h);
   await h.until(() => h.screen() === "Setup did not finish", "stuck state", 5000);
+  const sk = await storedKey(h);
   assert.ok(h.text().includes(nip19.npubEncode(getPublicKey(sk))));
 });
 
@@ -361,24 +382,45 @@ test("sign out is disabled until a save action in this session, then deletes the
   assert.ok(await new KeyStore(idb).load(), "a declined confirmation keeps the key");
   h.confirmAnswer.value = true;
   h.q<HTMLButtonElement>("#sign-out").click();
-  await h.until(() => h.screen() === "Your Maxplayer account", "welcome");
+  await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
   assert.equal(await new KeyStore(idb).load(), null);
 });
 
-test("an imported nsec shows its npub first, and never leaves the page", async () => {
+test("Sign in with a backed-up secret key: it never leaves the page, and a linked account goes straight to the chat", async () => {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const nsec = nip19.nsecEncode(sk);
+  const h = harness();
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.relay.members.add(pk);
+  await start(h);
+  h.button("Sign in").click();
+  assert.equal(h.screen(), "Sign in");
+  assert.equal(h.q("#import-nsec").getAttribute("autocomplete"), "current-password");
+  type(h.q("#import-nsec"), "nsec1notakey");
+  submit(h.q("form"));
+  assert.equal(h.q(".error").hidden, false, "a bad paste says so");
+  assert.equal(await new KeyStore(h.idb).load(), null);
+  type(h.q("#import-nsec"), nsec);
+  submit(h.q("form"));
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
+  for (const c of h.service.calls) assert.ok(!JSON.stringify(c.body ?? "").includes(nsec) && !c.href.includes(nsec));
+  const k = await new KeyStore(h.idb).load();
+  assert.deepEqual([...(await storedKey(h))], [...sk]);
+  assert.notEqual((k as { savedAt: number | null }).savedAt, null, "a key pasted from a backup counts as backed up");
+});
+
+test("Sign in with a key that has no account yet goes to Create your account, and Back there forgets it", async () => {
   const h = harness();
   await start(h);
-  h.button("I already have a key").click();
-  assert.ok(h.text().includes("Your key stays in this browser. It is never sent to Maxplayer or anyone else; only signatures made with it are."));
-  assert.equal(h.q("#import-nsec").getAttribute("autocomplete"), "current-password");
-  const sk = generateSecretKey();
-  const nsec = nip19.nsecEncode(sk);
-  type(h.q("#import-nsec"), nsec);
-  assert.ok(h.text().includes(nip19.npubEncode(getPublicKey(sk))));
-  h.button("Use this key").click();
-  await h.until(() => h.screen() === "Link your email", "signup");
-  for (const c of h.service.calls) assert.ok(!JSON.stringify(c.body ?? "").includes(nsec));
-  assert.deepEqual([...(await storedKey(h))], [...sk]);
+  h.button("Sign in").click();
+  type(h.q("#import-nsec"), nip19.nsecEncode(generateSecretKey()));
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Create your account", "signup");
+  h.button("Back").click();
+  await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
+  assert.equal(await new KeyStore(h.idb).load(), null);
 });
 
 test("an extension answer that arrives after the person chose another option replaces nothing", async () => {
@@ -387,40 +429,41 @@ test("an extension answer that arrives after the person chose another option rep
   const nostr = { getPublicKey: () => new Promise<string>((r) => (answer = r)), signEvent: async () => { throw new Error("unused"); } };
   const h = harness({ nostr: () => nostr });
   await start(h);
+  h.button("Sign in").click();
   h.button("Use my Nostr extension").click();
-  h.button("Create a new key").click();
-  await h.until(() => h.screen() === "Save your key", "save screen");
-  const created = await storedKey(h);
+  type(h.q("#import-nsec"), nip19.nsecEncode(generateSecretKey()));
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Create your account", "signup");
+  const pasted = await storedKey(h);
   answer(extPk);
   await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.screen(), "Save your key");
-  assert.deepEqual([...(await storedKey(h))], [...created], "the created key is still the stored key");
+  assert.equal(h.screen(), "Create your account");
+  assert.deepEqual([...(await storedKey(h))], [...pasted], "the pasted key is still the stored key");
 });
 
-test("leaving the signup form while the code request is out does not jump to the code screen", async () => {
+test("while the account is being created, Back and Create account are disabled: one submit makes one key and one request", async () => {
   const h = harness();
   await start(h);
-  await createAndSave(h);
+  await openCreate(h);
   const release = h.service.hold("/account/link/request");
-  type(h.q("#su-name"), "Ada");
-  type(h.q("#su-email"), "ada@example.com");
-  h.q<HTMLInputElement>("#su-terms").checked = true;
+  fillSignup(h);
   submit(h.q("form"));
-  h.button("Settings").click();
-  assert.equal(h.screen(), "Settings");
+  submit(h.q("form"));
+  assert.equal(h.button("Back").disabled, true);
+  assert.equal(h.button("Create account").disabled, true);
+  for (let i = 0; i < 50 && !(await new KeyStore(h.idb).load()); i++) await new Promise((r) => setTimeout(r, 10));
+  const first = await storedKey(h);
   release();
-  await h.until(() => h.service.calls.some((c) => c.path === "/account/link/request"), "request answered");
-  await new Promise((r) => setTimeout(r, 20));
-  assert.equal(h.screen(), "Settings");
+  await h.until(() => h.screen() === "Check your email", "code screen");
+  assert.equal(h.service.calls.filter((c) => c.path === "/account/link/request").length, 1);
+  assert.deepEqual([...(await storedKey(h))], [...first]);
 });
 
 test("Send a new code is disabled while its request is out, so one click sends one request", async () => {
   const h = harness();
   await start(h);
-  await createAndSave(h);
-  type(h.q("#su-name"), "Ada");
-  type(h.q("#su-email"), "ada@example.com");
-  h.q<HTMLInputElement>("#su-terms").checked = true;
+  await openCreate(h);
+  fillSignup(h);
   submit(h.q("form"));
   await h.until(() => h.screen() === "Check your email", "code screen");
   const release = h.service.hold("/account/link/request");
@@ -452,11 +495,12 @@ test("while a chosen key is being stored, no other choice can start", async () =
   try {
     const h = harness();
     await start(h);
-    h.button("Create a new key").click();
-    assert.equal(h.screen(), "Saving your key…");
-    assert.equal(h.qa("button").length, 0, "no way to pick another option meanwhile");
+    await openCreate(h);
+    fillSignup(h);
+    submit(h.q("form"));
+    assert.ok((h.qa("button") as HTMLButtonElement[]).every((b) => b.disabled), "no way to pick another option meanwhile");
     held.release();
-    await h.until(() => h.screen() === "Save your key", "save screen");
+    await h.until(() => h.screen() === "Check your email", "code screen");
   } finally {
     held.restore();
   }
@@ -464,13 +508,13 @@ test("while a chosen key is being stored, no other choice can start", async () =
   try {
     const h = harness();
     await start(h);
-    h.button("I already have a key").click();
+    h.button("Sign in").click();
     type(h.q("#import-nsec"), nip19.nsecEncode(generateSecretKey()));
-    h.button("Use this key").click();
-    assert.equal(h.screen(), "Saving your key…");
+    submit(h.q("form"));
+    await h.until(() => h.screen() === "Signing in…", "signing in");
     assert.equal(h.qa("button").length, 0, "no Back meanwhile");
     held2.release();
-    await h.until(() => h.screen() === "Link your email", "signup");
+    await h.until(() => h.screen() === "Create your account", "signup");
   } finally {
     held2.restore();
   }
@@ -482,27 +526,29 @@ test("a browser that refuses to store the chosen key says so, and keeps no half-
   try {
     const h = harness();
     await start(h);
-    h.button("Create a new key").click();
-    await h.until(() => h.screen() === "This browser cannot store a key", "storage error");
+    await openCreate(h);
+    fillSignup(h);
+    submit(h.q("form"));
+    await h.until(() => h.screen() === "This browser cannot keep you signed in", "storage error");
     assert.ok(h.text().includes("QuotaExceededError"));
     assert.equal(await new KeyStore(h.idb).load(), null);
+    assert.ok(!h.service.calls.some((c) => c.path === "/account/link/request"), "no account requested for a key that is not kept");
   } finally {
     KeyStore.prototype.save = orig;
   }
 });
 
 test("while signing out, no other screen can start", async () => {
-  const h = harness();
-  await start(h);
-  await createAndSave(h);
+  const { h } = await linkedApp();
   h.button("Settings").click();
+  h.button("Show nsec").click();
   const held = holdStore("clear");
   try {
     h.q<HTMLButtonElement>("#sign-out").click();
     assert.equal(h.screen(), "Signing out…");
     assert.equal(h.qa("button").length, 0, "no Back meanwhile");
     held.release();
-    await h.until(() => h.screen() === "Your Maxplayer account", "welcome");
+    await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
     assert.equal(await new KeyStore(h.idb).load(), null);
   } finally {
     held.restore();

@@ -75,10 +75,11 @@ test("/chat without a key sends the person to / and asks to come back to /chat",
   assert.equal(h.service.calls.length, 0, "never the signup service");
 });
 
-test("/chat with a key that is not saved yet goes to / too (the account page asks to save it)", async () => {
+test("/chat with a key that has no backup yet opens the chat (the account page's banner asks for a backup)", async () => {
   const w = await world({ saved: false });
-  await w.h.until(() => w.h.navigated.length > 0, "redirect");
-  assert.deepEqual(w.h.navigated, ["/"]);
+  await w.h.until(() => w.h.relay.sockets.some((s) => s.authed), "sign-in");
+  assert.deepEqual(w.h.navigated, []);
+  w.page.stop();
 });
 
 test("/chat with a key the relay refuses (not linked yet) goes to /, and never calls the signup service", async () => {

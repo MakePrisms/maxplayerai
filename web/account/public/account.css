@@ -70,6 +70,9 @@ strong { color: #fff; font-weight: 600; }
 .note { padding: 12px 14px; border-radius: 14px; background: rgba(255, 223, 0, 0.06); box-shadow: inset 0 0 0 1px rgba(255, 223, 0, 0.22); color: var(--ink2); font-size: 15px; }
 .note.ok { background: rgba(18, 184, 134, 0.08); box-shadow: inset 0 0 0 1px rgba(18, 184, 134, 0.35); }
 .note.warn { background: rgba(255, 176, 32, 0.08); box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.35); color: #ffd9a0; }
+.note.backup { display: flex; flex-direction: column; gap: 12px; }
+.note.backup p { color: inherit; font-size: 15px; }
+.note.backup b { color: #fff; font-weight: 600; }
 .warn { color: #ffd9a0; }
 .error { color: var(--err); }
 .stack { display: flex; flex-direction: column; gap: 10px; }
