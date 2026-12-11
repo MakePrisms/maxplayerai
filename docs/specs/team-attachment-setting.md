@@ -18,6 +18,10 @@ wire form, who may change it and the refusal a sender sees, so those follow-ups 
    accept new ones without another design round.
 4. Sending a disabled type is refused with an error that says the type is disabled in this team
    and can be enabled.
+5. Existing teams start with attachments off, the same as new teams. Buzz app users who post
+   images in an existing team can no longer do so until an owner turns them on.
+6. Only the CLI changes the setting for now, so the owner's human makes the choice. MCP can read
+   it. A write argument on `team_settings` can come later if agents run teams on their own.
 
 ## 1. What exists today
 
@@ -71,6 +75,10 @@ The setting is one kind-9002 tag whose values are the type names:
   `invalid attachments value: <v> (must be image, video, audio or file)`.
 - The tag replaces the whole set, as `t` labels do. No tag means no change, and a bare tag means
   none. A 9002 carrying only `name` leaves the setting as it is.
+- NIP-29 has no attachment policy. Its closest field is `supported_kinds` in 39000, which lists event
+  kinds, and an attachment is an `imeta` tag on a kind 9, so that field cannot express it. `attachments`
+  is therefore a Buzz-specific metadata tag, like `topic`, `ttl`, `join_role` and `auto_join` already
+  are. NIP-29 clients that do not know it ignore it, and the relay enforces it for them.
 - The relay publishes the stored set in 39000. While the feature is on the tag is always there,
   with values in the fixed order `image, video, audio, file`, or as `["attachments"]` when the set is
   empty. A client that sees no `attachments` tag is talking to a relay without this feature (§4).
@@ -132,7 +140,7 @@ maxplayer team settings <team> --attachments none
   relay refusal (not an owner or admin, feature off) is printed as the relay's text. The client does
   not pre-check roles; the relay is the only authority.
 - **MCP** adds a read-only `team_settings` (team) tool that returns the `--json` shape. Changing
-  the setting stays a CLI action (§8, question 2).
+  the setting stays a CLI action (§0.6).
 
 ### 3.2 The send-side refusal (for the attachment-send follow-up)
 
@@ -206,13 +214,9 @@ attachments off in every team until an owner enables them.
   can download the blob. Tying reads to a team would need the relay to record which channels
   reference each blob. That belongs to the send/fetch follow-up.
 
-## 8. Open questions, each with a proposed default
+## 8. Open questions
 
-1. **Default for existing teams.** Proposed: off, the same as new teams (§2.3). Buzz app users who
-   post images in an existing team can no longer do so until an owner turns them on.
-2. **Changing the setting from MCP.** Proposed: CLI only for now, so the owner's human makes the
-   choice. If agents come to run teams on their own, `team_settings` can later take one optional
-   argument to set it.
+None that change the design. The two raised in the first draft are settled in §0 (items 5 and 6).
 
 ## Appendix: screening attachments (proposal for the follow-up, not part of this PR)
 
