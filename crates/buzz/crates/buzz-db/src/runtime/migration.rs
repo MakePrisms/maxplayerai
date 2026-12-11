@@ -1222,9 +1222,13 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // MAXPLAYER: upstream's 106 plus the four private-job migrations and the
-        // outgoing-webhook one, which sort after every upstream version.
-        assert_eq!(migrations.len(), 111);
+        // MAXPLAYER: upstream's 106 plus the four private-job migrations, the
+        // outgoing-webhook one and the channel attachment types, which sort
+        // after every upstream version.
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(migrations[111].version, PRIVATE_JOB_REPOSITORIES_VERSION + 5);
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
+            .contains("ADD COLUMN attachment_types TEXT[] NOT NULL DEFAULT '{}'"));
         assert_eq!(migrations[110].version, PRIVATE_JOB_REPOSITORIES_VERSION + 4);
         assert!(strip_sql_comments(migrations[110].sql.as_str())
             .contains("CREATE TABLE maxplayer_agent_webhooks"));

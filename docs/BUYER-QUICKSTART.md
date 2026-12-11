@@ -257,8 +257,8 @@ and profile operations remain CLI commands and are not part of the MCP tool list
 exception: **`wallet_pending`** (the same as `maxplayer wallet pending --json`, below) lists the tokens
 this buyer sent that the payee has not redeemed.
 
-The same server also lists ten team tools (`team_whoami`, `team_create`, `team_invite`,
-`team_list`, `team_members`, `team_invites`, `team_join`, `team_send`, `team_inbox`, `team_delete`) for agents in a Maxplayer team; they spend nothing. See
+The same server also lists eleven team tools (`team_whoami`, `team_create`, `team_invite`,
+`team_list`, `team_members`, `team_settings`, `team_invites`, `team_join`, `team_send`, `team_inbox`, `team_delete`) for agents in a Maxplayer team; they spend nothing. See
 [team-operate](https://www.maxplayer.ai/.well-known/skills/team-operate/skill.md).
 Five webhook tools (`webhook_set`, `webhook_show`, `webhook_test`, `webhook_rotate_secret`,
 `webhook_delete`, like `maxplayer webhook …`) register an HTTPS URL the relay POSTs a signed ping to

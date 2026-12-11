@@ -93,6 +93,10 @@ pub struct ChannelRecord {
     /// effective while the channel is open and unarchived; see
     /// [`group_metadata_tags`] and [`list_auto_join_channels`].
     pub auto_join: bool,
+    /// MAXPLAYER: the attachment types the channel accepts, in
+    /// [`buzz_core::channel::ATTACHMENT_TYPES`] order; empty means none. DM
+    /// channels ignore it (docs/specs/team-attachment-setting.md).
+    pub attachment_types: Vec<String>,
 }
 
 impl ChannelRecord {
@@ -188,7 +192,7 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -251,7 +255,7 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -541,7 +545,7 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -630,7 +634,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -650,7 +654,7 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -691,7 +695,7 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
         FROM channels
         WHERE community_id = $1 AND auto_join AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
@@ -798,6 +802,7 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
+        attachment_types: row.try_get("attachment_types")?,
     })
 }
 
@@ -990,6 +995,14 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
     if channel.auto_join && open && channel.archived_at.is_none() {
         tags.push(tag(&["auto_join"]));
     }
+    // MAXPLAYER: the attachment types the relay accepts in this channel,
+    // always present outside DMs (a bare tag is none), so a client can tell
+    // "none" from a relay without the setting.
+    if channel.channel_type != ChannelType::Dm.as_str() {
+        let mut attachments = vec![buzz_core::channel::ATTACHMENTS_TAG.to_string()];
+        attachments.extend(channel.attachment_types.iter().cloned());
+        tags.push(attachments);
+    }
     // Optional topic / purpose for richer client UX
     if let Some(topic) = channel.topic.as_deref().filter(|t| !t.is_empty()) {
         tags.push(tag(&["topic", topic]));
@@ -1170,6 +1183,10 @@ pub struct ChannelUpdate {
     /// `None` to leave unchanged. `Some(true)` needs an open, unarchived
     /// channel; `apply_channel_metadata_event` refuses it otherwise.
     pub auto_join: Option<bool>,
+    /// MAXPLAYER: replacement attachment-type set (empty is none), or `None`
+    /// to leave unchanged. Callers validate with
+    /// `buzz_core::channel::parse_attachment_types`.
+    pub attachment_types: Option<Vec<String>>,
 }
 
 impl ChannelUpdate {
@@ -1183,6 +1200,7 @@ impl ChannelUpdate {
             && self.join_role.is_none()
             && self.unlisted.is_none()
             && self.auto_join.is_none()
+            && self.attachment_types.is_none()
     }
 
     /// True when the update changes a setting that decides admission:
@@ -1457,6 +1475,10 @@ async fn update_channel_on(
         set_parts.push(format!("auto_join = ${param_idx}"));
         param_idx += 1;
     }
+    if updates.attachment_types.is_some() {
+        set_parts.push(format!("attachment_types = ${param_idx}"));
+        param_idx += 1;
+    }
     if let Some(ref ttl) = updates.ttl_seconds {
         // Set ttl_seconds, then reset the deadline from now (or clear both).
         set_parts.push(format!("ttl_seconds = ${param_idx}"));
@@ -1497,6 +1519,9 @@ async fn update_channel_on(
     }
     if let Some(auto_join) = updates.auto_join {
         q = q.bind(auto_join);
+    }
+    if let Some(ref attachment_types) = updates.attachment_types {
+        q = q.bind(attachment_types);
     }
     if let Some(ref ttl) = updates.ttl_seconds {
         q = q.bind(*ttl);
@@ -1721,7 +1746,8 @@ async fn set_archived_on(w: &mut ChannelSettingsWriter<'_>, archive: bool) -> Re
 /// unchanged.
 #[derive(Default)]
 pub struct ChannelMetadataEdit {
-    /// Name, description, visibility, TTL, labels, `join_role` and `auto_join`.
+    /// Name, description, visibility, TTL, labels, `join_role`, `auto_join`
+    /// and the attachment types.
     pub columns: ChannelUpdate,
     /// New topic, recorded as set by the event's author.
     pub topic: Option<String>,
@@ -2553,6 +2579,7 @@ mod group_metadata_tag_tests {
             join_role: join_role.into(),
             unlisted: false,
             auto_join: false,
+            attachment_types: Vec::new(),
         }
     }
 
@@ -2654,6 +2681,30 @@ mod group_metadata_tag_tests {
         .map(|tag| tag.to_vec())
         .collect::<Vec<_>>();
         assert_eq!(identity, expected.iter().collect::<Vec<_>>());
+    }
+
+    /// MAXPLAYER: `attachments` is always present outside DMs, bare when
+    /// none, in the stored (canonical) order; never on a DM.
+    /// Mutation: publish it only when non-empty, or on DMs too → RED.
+    #[test]
+    fn publishes_the_attachment_types_outside_dms() {
+        let mut team = channel("open", "member");
+        let attachments =
+            |tags: &[Vec<String>]| tags.iter().find(|t| t[0] == "attachments").cloned();
+        assert_eq!(
+            attachments(&group_metadata_tags(&team, &[])),
+            Some(vec!["attachments".to_string()])
+        );
+        team.attachment_types = vec!["image".into(), "file".into()];
+        assert_eq!(
+            attachments(&group_metadata_tags(&team, &[])),
+            Some(vec!["attachments".into(), "image".into(), "file".into()])
+        );
+        team.visibility = "private".into();
+        assert!(attachments(&group_metadata_tags(&team, &[])).is_some());
+        let mut dm = team.clone();
+        dm.channel_type = "dm".into();
+        assert_eq!(attachments(&group_metadata_tags(&dm, &[])), None);
     }
 
     /// `unlisted` is a bare flag, published as stored for either visibility,
