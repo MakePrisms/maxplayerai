@@ -77,7 +77,7 @@ test("the browser page offers \"Join in your browser\" as a pill at the top righ
   assert.ok(nav, "the header");
   const link = nav[1].match(/<a class="btn sm" id="join-browser" href="([^"]+)" rel="([^"]+)" hidden>Join in your browser<\/a>/);
   assert.ok(link, "a plain pill in the header, no arrow, hidden until join.js reads a token");
-  assert.ok(nav[1].indexOf('class="jn-navl"') < nav[1].indexOf('id="join-browser"'), "the last thing on the right");
+  assert.ok(!nav[1].includes("jn-navl") && !nav[1].includes("Maxplayer Teams?"), "the pill is the only thing on the right");
   assert.equal(link[1], "https://account.maxplayer.ai/", "no token in the markup: join.js adds it to the fragment");
   assert.deepEqual(link[2].split(" ").sort(), ["noopener", "noreferrer"]);
   assert.ok(!html.includes("jn-web") && !html.includes("Or join in your browser"), "the old card is gone");

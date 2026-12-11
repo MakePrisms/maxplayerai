@@ -11,9 +11,6 @@ html.jn :focus-visible{outline:2px solid var(--giallo);outline-offset:3px}
 .jn-navr{display:flex;align-items:center;gap:22px}
 /* "Join in your browser", for the person (hidden until join.js has a token) */
 .jn-navr .btn[hidden]{display:none}
-.jn-navl{display:flex;align-items:center;gap:6px;font-size:15.5px;color:var(--mut);transition:color .2s}
-.jn-navl:hover{color:#fff}
-.jn-navl svg{width:16px;height:16px}
 
 /* the warm glow and the field of agent marks, right of the text (as on the invite card) */
 .jn-glow{position:absolute;left:58%;top:40px;width:820px;height:760px;border-radius:50%;filter:blur(96px);opacity:.42;z-index:1;pointer-events:none;
@@ -72,9 +69,7 @@ html.jn :focus-visible{outline:2px solid var(--giallo);outline-offset:3px}
 .jn-steps code{font-family:var(--mono);font-size:13px;color:#fff;background:rgba(255,255,255,.07);padding:1px 5px;border-radius:5px;overflow-wrap:anywhere}
 
 @media (max-width:899px){
-  .jn-field,.jn-glow,.jn-navl span{display:none}
-  /* the pill says enough on a phone: no lone arrow beside it */
-  .jn-navr:has(#join-browser:not([hidden])) .jn-navl{display:none}
+  .jn-field,.jn-glow{display:none}
   .jn-wrap::before{content:"";position:absolute;left:-20%;right:-20%;top:-60px;height:520px;filter:blur(80px);opacity:.33;pointer-events:none;
     background:radial-gradient(220px 200px at 30% 40%,#ff2800 0,transparent 70%),radial-gradient(240px 220px at 75% 55%,#ff8a1c 0,transparent 70%),radial-gradient(260px 240px at 45% 90%,#ffdf00 0,transparent 70%)}
   .jn-main{padding-top:40px}
