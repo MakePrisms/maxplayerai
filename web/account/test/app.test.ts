@@ -230,9 +230,10 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
   await start(h);
   await h.until(() => h.screen() === "You're set, Ada", "open panel");
   // Hold the "Copied" moment until the test lets it go.
-  let release = () => {};
+  const timers: Array<() => void> = [];
+  const release = () => timers.shift()!();
   const env = h.env as { sleep: (ms: number) => Promise<void>; copy: (t: string) => Promise<boolean> };
-  env.sleep = () => new Promise<void>((r) => (release = r));
+  env.sleep = () => new Promise<void>((r) => timers.push(r));
   const box = h.q("#npub").closest(".copy")!;
   const btn = box.querySelector<HTMLButtonElement>("button.copy-btn")!;
   assert.equal(btn.textContent, "Copy");
@@ -247,6 +248,15 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
   btn.click();
   await h.until(() => btn.textContent === "Select and copy", "refused");
   assert.ok(!btn.classList.contains("ok"));
+  // A second click before the first one's moment is over: the first timer must not reset the label early.
+  env.copy = async () => true;
+  btn.click();
+  await h.until(() => btn.textContent === "Copied" && timers.length === 2, "second click");
+  release();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(btn.textContent, "Copied");
+  release();
+  await h.until(() => btn.textContent === "Copy", "back to Copy after the last click");
   // Settings is an ordinary button, like the others on the card.
   assert.equal(h.button("Settings").className, "btn");
 });

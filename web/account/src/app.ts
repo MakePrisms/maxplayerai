@@ -105,7 +105,9 @@ export class App {
    */
   private copyBox(value: HTMLElement, text: () => string, onCopied: () => void = () => {}): HTMLDivElement {
     const btn = this.el("button", { type: "button", class: "copy-btn", "aria-live": "polite" }, "Copy");
+    let clicks = 0;
     btn.onclick = async () => {
+      const click = ++clicks;
       const ok = await this.env.copy(text());
       if (!ok) {
         try {
@@ -119,6 +121,7 @@ export class App {
       btn.classList.toggle("ok", ok);
       onCopied();
       void this.env.sleep(1800).then(() => {
+        if (click !== clicks) return; // a later click owns the label now
         btn.textContent = "Copy";
         btn.classList.remove("ok");
       });

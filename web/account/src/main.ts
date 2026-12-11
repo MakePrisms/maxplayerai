@@ -40,21 +40,21 @@ if (root) {
         const el = document.createElement("span");
         el.className = "copysrc";
         el.textContent = text;
-        document.body.appendChild(el);
         const sel = getSelection();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel?.removeAllRanges();
-        sel?.addRange(range);
-        let ok = false;
         try {
-          ok = document.execCommand("copy");
+          document.body.appendChild(el);
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel?.removeAllRanges();
+          sel?.addRange(range);
+          return document.execCommand("copy");
         } catch {
-          ok = false;
+          return false;
+        } finally {
+          // The text may be the nsec: never leave it in the page, whatever threw.
+          sel?.removeAllRanges();
+          el.remove();
         }
-        sel?.removeAllRanges();
-        el.remove();
-        return ok;
       },
       download: (name, text) => {
         const url = URL.createObjectURL(new Blob([text], { type: "text/plain" }));
