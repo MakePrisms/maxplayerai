@@ -445,6 +445,7 @@ export class ChatPage {
     }
     this.names = profileNames([...this.profiles.values()]);
     this.renderMessages();
+    if (this.membersOpen) this.renderRoomHeader();
   }
 
   /** "You", the member's label-rule name, else a short npub (spec §5.2). */
@@ -467,6 +468,12 @@ export class ChatPage {
     this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
+    this.header.addEventListener("keydown", (ev) => {
+      if ((ev as KeyboardEvent).key !== "Escape" || !this.membersOpen) return;
+      this.membersOpen = null;
+      this.renderRoomHeader();
+      this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
+    });
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
     this.list.addEventListener("scroll", () => {
       if (this.list.scrollTop <= 0) void this.loadOlder();
@@ -679,17 +686,33 @@ export class ChatPage {
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
   }
 
+  /** The room whose member list is open under its header; another room starts closed. */
+  private membersOpen: string | null = null;
+
   private renderRoomHeader(): void {
     if (!this.header) return;
     clear(this.header);
     if (!this.room) return;
     const channel = this.room.channel;
     const team = this.teams.find((t) => t.channel === channel);
-    this.header.appendChild(this.el("div", { class: "room-title" },
-      this.el("h2", {}, this.teamLabel(team, channel)),
-      this.el("span", { class: "fine" }, (team?.members.filter(([pk]) => pk !== this.inviteKey).length ?? 0) + " members")));
+    // The invite key only adds members (spec §5.2): it is not one.
+    const members = (team?.members ?? []).map(([pk]) => pk).filter((pk) => pk !== this.inviteKey);
+    const open = this.membersOpen === channel && members.length > 0;
+    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": "members-list", disabled: members.length === 0,
+      onclick: () => {
+        this.membersOpen = open ? null : channel;
+        this.renderRoomHeader();
+        if (!open) this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
+      } }, members.length + (members.length === 1 ? " member" : " members"));
+    this.header.appendChild(this.el("div", { class: "room-title" }, this.el("h2", {}, this.teamLabel(team, channel)), toggle));
     this.header.appendChild(this.el("div", { class: "row" },
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
+    if (!open) return;
+    this.askProfiles(members);
+    // You first, then by name.
+    const sorted = [...members].sort((a, b) => (a === this.me ? -1 : b === this.me ? 1 : this.displayName(a).localeCompare(this.displayName(b))));
+    this.header.appendChild(this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
+      ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk)))));
   }
 
   private renderMessages(scrollToEnd = false): void {
