@@ -25,12 +25,19 @@ function headersFor(path) {
 }
 
 test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page", () => {
-  for (const p of ["/", "/index.html", "/account.js", "/chat", "/chat.html", "/chat.js", "/anything"]) {
+  for (const p of ["/", "/index.html", "/account", "/account.js", "/chat", "/chat.html", "/chat.js", "/anything"]) {
     const h = headersFor(p);
     assert.equal(h["Content-Security-Policy"], SPEC_CSP, p);
     assert.equal(h["Referrer-Policy"], "no-referrer", p);
     assert.equal(h["X-Frame-Options"], "DENY", p);
   }
+});
+
+test("/account is the account page (index.html), the chat's Account link points there, and nothing links to Buzz", () => {
+  const v = JSON.parse(read("vercel.json"));
+  assert.deepEqual(v.rewrites, [{ source: "/account", destination: "/" }]);
+  assert.match(read("public/chat.html"), /<a class="btn primary sm" href="\/account">Account<\/a>/);
+  for (const f of ["src/app.ts", "src/chat.ts", "src/config.ts", "public/index.html", "public/chat.html"]) assert.doesNotMatch(read(f), /buzz:\/\/|buzz\.xyz|Open in Buzz/i, f);
 });
 
 test("the production origins the page talks to are exactly the CSP's connect-src", () => {

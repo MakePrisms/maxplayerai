@@ -8,7 +8,7 @@
 import type { WindowNostr } from "nostr-tools/nip07";
 import type { Event } from "nostr-tools/pure";
 import type { Filter } from "nostr-tools/filter";
-import { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, buzzConnectUrl, CHAT_PATH, RETURN_KEY } from "./config.ts";
+import { CHAT_PATH, RETURN_KEY } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
 import type { FetchLike } from "./api.ts";
@@ -621,7 +621,7 @@ export class ChatPage {
       return;
     }
     const channel = this.room.channel;
-    const box = this.el("textarea", { id: "compose", rows: 2, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: "Message", "aria-label": "Message" }) as HTMLTextAreaElement;
+    const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: "Message", "aria-label": "Message" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
     const send = () => {
       const text = box.value;
@@ -656,13 +656,10 @@ export class ChatPage {
     if (!this.room) return;
     const channel = this.room.channel;
     const team = this.teams.find((t) => t.channel === channel);
-    const buzzSeen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
     this.header.appendChild(this.el("div", { class: "room-title" },
       this.el("h2", {}, this.teamLabel(team, channel)),
       this.el("span", { class: "fine" }, (team?.members.filter(([pk]) => pk !== this.inviteKey).length ?? 0) + " members")));
     this.header.appendChild(this.el("div", { class: "row" },
-      buzzSeen ? this.el("a", { class: "btn ghost", href: buzzConnectUrl(this.env.relayUrl), title: "Buzz must use this same key." }, "Open in Buzz") : null,
-      buzzSeen ? this.el("a", { class: "fine", href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "No Buzz yet?") : null,
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
   }
 

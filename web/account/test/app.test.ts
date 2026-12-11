@@ -7,7 +7,10 @@ import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
-import { App, BACKUP_DISMISSED, BUZZ_EXPLAINER_SEEN } from "../src/app.ts";
+import { App, BACKUP_DISMISSED } from "../src/app.ts";
+
+/** The account page itself (the chat's Account link); / opens the chat once the account is ready. */
+const ACCOUNT_URL = "https://account.maxplayer.ai/account";
 import { RETURN_KEY } from "../src/config.ts";
 import { takeJoinToken } from "../src/invite.ts";
 import { KeyStore } from "../src/store.ts";
@@ -52,7 +55,7 @@ async function linkedApp(savedAt: number | null = 1): Promise<{ h: Harness; sk: 
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
@@ -201,7 +204,7 @@ test("a profile made elsewhere keeps its name: no kind 0 is published", async ()
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.relay.events.push(finalizeEvent({ kind: 0, created_at: 100, tags: [], content: JSON.stringify({ name: "Buzz Ada" }) }, sk));
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
@@ -210,12 +213,25 @@ test("a profile made elsewhere keeps its name: no kind 0 is published", async ()
   assert.equal(h.relay.published.length, 0);
 });
 
-test("an already-linked key skips the form and lands on the Open panel, with Open web chat first", async () => {
+test("/ with an account that is ready opens the chat straight away", async () => {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: null });
+  const h = harness({ idb });
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.relay.members.add(pk);
+  await start(h);
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
+});
+
+test("/account with an account that is ready shows the account page, with Open web chat first and no Buzz", async () => {
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
@@ -223,7 +239,9 @@ test("an already-linked key skips the form and lands on the Open panel, with Ope
   assert.equal(h.qa("#backup-banner").length, 0, "a backed-up key gets no banner");
   assert.deepEqual(h.service.calls.map((c) => c.path), ["/account/status"]);
   const opts = h.qa(".opt h2").map((e) => e.textContent);
-  assert.deepEqual(opts.slice(0, 3), ["Open web chat", "Open in Buzz", "Use another Nostr app"]);
+  assert.deepEqual(opts.slice(0, 2), ["Open web chat", "Use another Nostr app"]);
+  assert.doesNotMatch(h.text(), /buzz/i);
+  assert.equal(h.qa('a[href^="buzz:"]').length, 0);
   assert.equal(h.q<HTMLAnchorElement>("#open-chat").getAttribute("href"), "/chat");
   assert.ok(h.text().includes(nip19.npubEncode(pk)), "npub shown for maxplayer team invite");
   assert.deepEqual(h.navigated, [], "no return to /chat was asked for");
@@ -234,7 +252,7 @@ test("sent here by /chat: once the key is linked, the account page goes back to 
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.env.session.setItem(RETURN_KEY, "/chat");
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
@@ -260,7 +278,7 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
@@ -295,29 +313,6 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
   await h.until(() => btn.textContent === "Copy", "back to Copy after the last click");
   // Settings is an ordinary button, like the others on the card.
   assert.equal(h.button("Settings").className, "btn");
-});
-
-test("Open in Buzz: the explainer comes first, then a plain buzz://connect link to our relay", async () => {
-  const sk = generateSecretKey();
-  const pk = getPublicKey(sk);
-  const idb = new IDBFactory();
-  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
-  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
-  h.relay.members.add(pk);
-  await start(h);
-  await h.until(() => h.screen() === "You're set, Ada", "open panel");
-  assert.equal(h.qa('a[href^="buzz://"]').length, 0, "no direct link before the explainer");
-  h.button("Open in Buzz").click();
-  assert.equal(h.screen(), "Buzz must use the same key");
-  h.button("Show nsec").click();
-  assert.equal(h.q<HTMLInputElement>("#nsec-field").value, nip19.nsecEncode(sk));
-  const go = h.q<HTMLAnchorElement>("#buzz-go");
-  assert.equal(go.getAttribute("href"), "buzz://connect?relay=wss%3A%2F%2Frelay.maxplayer.ai");
-  go.dispatchEvent(new (h.window as any).MouseEvent("click", { cancelable: true }));
-  assert.equal(h.env.local.getItem(BUZZ_EXPLAINER_SEEN), "1");
-  h.button("Back").click();
-  assert.equal(h.q<HTMLAnchorElement>('a[href^="buzz://"]').getAttribute("href"), "buzz://connect?relay=wss%3A%2F%2Frelay.maxplayer.ai");
 });
 
 test("invite link: #join= is gone from the address before the first request, signup runs, then the team is joined and opened in the chat", async () => {
@@ -371,7 +366,7 @@ test("an extension key whose extension is gone is never replaced by a new key", 
   const idb = new IDBFactory();
   const pk = "a".repeat(64);
   await new KeyStore(idb).save({ type: "extension", pubkey: pk });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   await start(h);
   await h.until(() => h.screen() === "Your Nostr extension is needed", "extension screen");
   assert.deepEqual(await new KeyStore(idb).load(), { type: "extension", pubkey: pk });
@@ -383,7 +378,7 @@ test("sign out is disabled until a save action in this session, then deletes the
   const pk = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb });
+  const h = harness({ idb, url: ACCOUNT_URL });
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);

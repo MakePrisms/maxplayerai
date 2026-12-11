@@ -145,7 +145,8 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .composer { border-top: 1px solid var(--edge); padding: 12px 14px 14px; display: flex; flex-direction: column; gap: 6px; }
 .composer:empty { display: none; }
 .send { display: flex; gap: 10px; align-items: flex-end; }
-.send textarea { flex: 1; min-width: 0; resize: vertical; max-height: 40vh; line-height: 1.45; }
+/* One line, as tall as Send; grows with the text where the browser can (field-sizing). */
+.send textarea { flex: 1; min-width: 0; min-height: 46px; max-height: 40vh; resize: none; line-height: 1.45; padding-top: 11px; padding-bottom: 11px; field-sizing: content; }
 
 /* ---------- phone-size pages (site.css, max-width 899px) ---------- */
 @media (max-width: 899px) {

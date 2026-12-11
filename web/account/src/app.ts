@@ -4,7 +4,7 @@
  */
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
-import { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, buzzConnectUrl, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
+import { ACCOUNT_PATH, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
 import { h, clear, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
 import { createKey, keyFileName, keyFileText, npubOf, nsecOf, parseKeyFile, parseNsec } from "./keys.ts";
@@ -42,7 +42,7 @@ export interface Env {
 export const SAVED_THIS_SESSION = "maxplayer-account.saved-this-session";
 /** localStorage: the public key whose "Back up your account" banner was dismissed. */
 export const BACKUP_DISMISSED = "maxplayer-account.backup-dismissed";
-export { BUZZ_DOWNLOAD_URL, BUZZ_EXPLAINER_SEEN, relaySelf };
+export { relaySelf };
 export const KEY_STAYS = "Your key stays in this browser. It is never sent to Maxplayer or anyone else; only signatures made with it are.";
 export const NSEC_WARNING = "Anyone who has this text can post as you. Never paste it into a chat or send it to anyone.";
 
@@ -282,7 +282,6 @@ export class App {
       file,
       err,
       extSlot,
-      this.p("Made your account in Buzz? Copy your private key there: Settings → Buzz → Identity.", "fine"),
       this.button("Back", () => this.welcome()));
     this.importKey = async (sk: Uint8Array) => {
       if (!this.current(id) || this.key) return;
@@ -642,8 +641,11 @@ export class App {
     }
     session?.close();
     if (!this.current(id)) return;
-    // Just created or signed in: straight to the chat, unless joining a team failed (the panel says why).
-    if (this.toChat && !this.joinError) {
+    // Straight to the chat: the default on /, and always just after Create account or Sign in.
+    // Not when joining a team failed (the panel says why), nor while the relay is still adding the
+    // key (the chat would send the person straight back). /account stays on the account page.
+    const relayReady = this.relayMember === null || this.relayMember === "added";
+    if ((this.toChat || !this.onAccountPage()) && !this.joinError && relayReady) {
       this.toChat = false;
       this.env.session.removeItem(RETURN_KEY);
       this.show("Opening chat…");
@@ -663,24 +665,16 @@ export class App {
       return this.env.navigate(CHAT_PATH);
     }
     const npub = npubOf(this.signer!.pubkey);
-    const seen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
     const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
     this.show(this.label ? "You're set, " + this.label : "You're set",
       this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it below.") : null,
       this.joinError ? this.el("div", { class: "note warn", role: "alert" }, "Joining the team did not work: " + this.joinError,
         retryJoin ? this.button("Try again", () => void this.finish(false), "btn ghost") : null) : null,
-      this.relayMember && this.relayMember !== "added" ? this.p("The relay is still adding your key; Buzz can sign in once it has.", "note") : null,
+      this.relayMember && this.relayMember !== "added" ? this.p("Your account is still being set up. The chat opens once it is ready.", "note") : null,
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Open web chat"),
         this.p("Chat with your teams here in the browser. Nothing to install."),
         this.el("a", { class: "btn primary", href: this.joined ? CHAT_PATH + "#" + this.joined.channel : CHAT_PATH, id: "open-chat" }, "Open web chat")),
-      this.el("div", { class: "opt" },
-        this.el("h2", {}, "Open in Buzz"),
-        this.p("Chat with your team in the Buzz desktop app, with this same key."),
-        seen
-          ? this.el("a", { class: "btn", href: buzzConnectUrl(this.env.relayUrl) }, "Open in Buzz")
-          : this.button("Open in Buzz", () => this.buzzExplainer(), "btn"),
-        this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ".")),
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Use another Nostr app"),
         this.key?.type === "local" ? this.p("Paste your nsec into the app's \"use an existing key\" option.") : this.p("Your Nostr extension holds this key; use it in that app."),
@@ -691,21 +685,6 @@ export class App {
         this.copyBox(this.el("code", { id: "npub" }, npub), () => npub)),
       this.button("Settings", () => this.settings()),
       this.backupBanner(() => this.openPanel()));
-  }
-
-  /** §3.4: shown before the first "Open in Buzz". */
-  private buzzExplainer(): void {
-    const local = this.key?.type === "local" ? this.key.secretKey : null;
-    this.show("Buzz must use the same key",
-      this.p("Buzz needs this same key to see your team. In Buzz, choose Join with an invite link, then Use an existing key, and paste your nsec or choose your key file. If Buzz already has a key of its own, that key is a different account."),
-      local ? this.showNsec(local) : this.p("Your key is in your Nostr extension. Buzz cannot use an extension; it needs the nsec from the app that made the key.", "note warn"),
-      local ? this.button("Download key file", () => {
-        this.env.download(keyFileName(this.signer!.pubkey), keyFileText(local));
-        this.env.session.setItem(SAVED_THIS_SESSION, "1");
-      }, "btn") : null,
-      this.el("a", { class: "btn primary", href: buzzConnectUrl(this.env.relayUrl), id: "buzz-go", onclick: () => this.env.local.setItem(BUZZ_EXPLAINER_SEEN, "1") }, "Open in Buzz"),
-      this.el("p", { class: "fine" }, "No Buzz yet? ", this.el("a", { href: BUZZ_DOWNLOAD_URL, target: "_blank", rel: "noopener noreferrer" }, "Download it from buzz.xyz"), ". Buzz on phones is not tested yet."),
-      this.button("Back", () => this.openPanel(), "btn ghost"));
   }
 
   // ---------------------------------------------------------------- settings
@@ -750,6 +729,10 @@ export class App {
     await this.store.clear();
     this.reset();
     this.welcome();
+  }
+
+  private onAccountPage(): boolean {
+    return this.env.location.pathname.replace(/\/+$/, "") === ACCOUNT_PATH;
   }
 
   private reset(): void {
