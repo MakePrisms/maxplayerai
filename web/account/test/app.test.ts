@@ -423,6 +423,23 @@ test("Sign in with a key that has no account yet goes to Create your account, an
   assert.equal(await new KeyStore(h.idb).load(), null);
 });
 
+test("Back on Create your account never forgets a key whose account was confirmed meanwhile", async () => {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const h = harness();
+  h.relay.members.add(pk);
+  await start(h);
+  h.button("Sign in").click();
+  type(h.q("#import-nsec"), nip19.nsecEncode(sk));
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Create your account", "signup");
+  // Confirmed in another tab while this form was open.
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.button("Back").click();
+  await h.until(() => h.navigated.length > 0 || h.screen().startsWith("You're set"), "account found", 5000);
+  assert.deepEqual([...(await storedKey(h))], [...sk], "the key is kept");
+});
+
 test("an extension answer that arrives after the person chose another option replaces nothing", async () => {
   let answer!: (pk: string) => void;
   const extPk = getPublicKey(generateSecretKey());

@@ -435,8 +435,23 @@ export class App {
     const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
     const submit = this.el("button", { type: "submit", class: "btn primary" }, "Create account");
     // No key yet on Create account: it is made when the form is sent. A key that is here already
-    // (signed in, or a reload during signup) has no account yet, so Back forgets it.
-    const back = this.button("Back", () => (this.key ? void this.forgetKey() : this.welcome()));
+    // (signed in, or a reload during signup) had no account when this form opened, so Back forgets
+    // it, after asking once more: a code confirmed meanwhile (another tab, a late answer) made it one.
+    const back = this.button("Back", async () => {
+      if (!this.key) return this.welcome();
+      back.disabled = true;
+      let registered: boolean;
+      try {
+        registered = (await this.api!.status()).registered;
+      } catch (e) {
+        back.disabled = false;
+        if (this.current(formId)) this.setError(err, errorText(e));
+        return;
+      }
+      if (!this.current(formId)) return;
+      if (registered) return void this.afterKey();
+      return void this.forgetKey();
+    });
     const form = this.el("form", { method: "post", class: "stack", novalidate: true },
       this.el("label", { for: "su-name" }, "Your name"),
       name,
