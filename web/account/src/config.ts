@@ -21,17 +21,15 @@ export const SITE_ORIGIN = "https://www.maxplayer.ai";
  * relay, as maxplayer team refuses MAXPLAYER_TEAM_INVITE_PUBKEY). Null: maxplayer-team's INVITE_PUBKEY.
  */
 export const INVITE_PUBKEY_OVERRIDE: string | null = typeof CONFIG_INVITE_PUBKEY === "string" && CONFIG_INVITE_PUBKEY ? CONFIG_INVITE_PUBKEY : null;
-/** Buzz adds the community without an invite code; the linked key is already a member. */
-export function buzzConnectUrl(relay: string = RELAY_URL): string {
-  return `buzz://connect?relay=${encodeURIComponent(relay)}`;
-}
 export const SUPPORT_EMAIL = "support@maxplayer.ai";
-/** Set once the §3.4 explainer was shown; until then neither page links straight to Buzz. */
-export const BUZZ_EXPLAINER_SEEN = "maxplayer-account.buzz-explainer-seen";
-export const BUZZ_DOWNLOAD_URL = "https://buzz.xyz/";
 /**
  * /chat sends a person without a usable key to / and sets this (this tab only), so the account
  * page comes back to /chat once the key is linked. A path on this origin, never a URL.
  */
 export const RETURN_KEY = "maxplayer-account.return";
 export const CHAT_PATH = "/chat";
+/**
+ * The account page itself. / opens the chat once the account is ready; /account (the chat's
+ * Account link) stays here. vercel.json serves index.html for it.
+ */
+export const ACCOUNT_PATH = "/account";

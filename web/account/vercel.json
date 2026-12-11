@@ -4,6 +4,7 @@
   "outputDirectory": "dist",
   "framework": null,
   "cleanUrls": true,
+  "rewrites": [{ "source": "/account", "destination": "/" }],
   "headers": [
     {
       "source": "/(.*)\\.(css|js|png)",
