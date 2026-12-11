@@ -219,6 +219,38 @@ test("a new key made on / after /chat sent the person there: signup, then back t
   assert.deepEqual(h.navigated, ["/chat"]);
 });
 
+test("the public key's copy box copies the npub, says Copied, then Copy again; a refused copy says so", async () => {
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  const idb = new IDBFactory();
+  await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
+  const h = harness({ idb });
+  h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  h.relay.members.add(pk);
+  await start(h);
+  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  // Hold the "Copied" moment until the test lets it go.
+  let release = () => {};
+  const env = h.env as { sleep: (ms: number) => Promise<void>; copy: (t: string) => Promise<boolean> };
+  env.sleep = () => new Promise<void>((r) => (release = r));
+  const box = h.q("#npub").closest(".copy")!;
+  const btn = box.querySelector<HTMLButtonElement>("button.copy-btn")!;
+  assert.equal(btn.textContent, "Copy");
+  btn.click();
+  await h.until(() => h.copied.length === 1, "copy");
+  assert.equal(h.copied[0], nip19.npubEncode(pk));
+  await h.until(() => btn.textContent === "Copied", "Copied");
+  assert.ok(btn.classList.contains("ok"));
+  release();
+  await h.until(() => btn.textContent === "Copy" && !btn.classList.contains("ok"), "back to Copy");
+  env.copy = async () => false;
+  btn.click();
+  await h.until(() => btn.textContent === "Select and copy", "refused");
+  assert.ok(!btn.classList.contains("ok"));
+  // Settings is an ordinary button, like the others on the card.
+  assert.equal(h.button("Settings").className, "btn");
+});
+
 test("Open in Buzz: the explainer comes first, then a plain buzz://connect link to our relay", async () => {
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
