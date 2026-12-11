@@ -698,11 +698,12 @@ export class ChatPage {
     // The invite key only adds members (spec §5.2): it is not one.
     const members = (team?.members ?? []).map(([pk]) => pk).filter((pk) => pk !== this.inviteKey);
     const open = this.membersOpen === channel && members.length > 0;
-    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": "members-list", disabled: members.length === 0,
+    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": open ? "members-list" : null, disabled: members.length === 0,
       onclick: () => {
         this.membersOpen = open ? null : channel;
         this.renderRoomHeader();
-        if (!open) this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
+        // The header is rebuilt: keep focus on the (new) toggle whether it opened or closed.
+        this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
       } }, members.length + (members.length === 1 ? " member" : " members"));
     this.header.appendChild(this.el("div", { class: "room-title" }, this.el("h2", {}, this.teamLabel(team, channel)), toggle));
     this.header.appendChild(this.el("div", { class: "row" },
