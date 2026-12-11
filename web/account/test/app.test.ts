@@ -102,6 +102,22 @@ test("Back up your account: the banner on the account page, Show nsec reveals ex
   assert.notEqual(saved, null, "marked saved in the store, so the banner stays away after a reload");
 });
 
+test("Show nsec in Settings counts as a backup: the banner goes, and the key is marked saved", async () => {
+  const { h, idb } = await linkedApp(null);
+  h.button("Settings").click();
+  assert.ok(h.q("#backup-banner"));
+  h.button("Show nsec").click();
+  assert.equal(h.qa("#backup-banner").length, 0);
+  h.button("Back").click();
+  assert.equal(h.qa("#backup-banner").length, 0, "not on the panel either");
+  let saved: number | null = null;
+  for (let i = 0; i < 50 && saved === null; i++) {
+    saved = ((await new KeyStore(idb).load()) as { savedAt: number | null }).savedAt;
+    if (saved === null) await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.notEqual(saved, null);
+});
+
 test("the backup banner is on Settings too, and Dismiss hides it for this account", async () => {
   const { h, pk } = await linkedApp(null);
   h.button("Settings").click();

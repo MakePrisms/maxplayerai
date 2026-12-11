@@ -318,14 +318,7 @@ export class App {
     if (this.key?.type !== "local") return back();
     const sk = this.key.secretKey;
     const pk = this.signer!.pubkey;
-    const onSaved = () => {
-      this.env.session.setItem(SAVED_THIS_SESSION, "1");
-      if (this.key?.type === "local" && this.key.savedAt === null) {
-        const at = this.env.now();
-        this.key = { ...this.key, savedAt: at };
-        void this.store.markSaved(at).catch(() => {});
-      }
-    };
+    const onSaved = () => this.markBackedUp();
     this.show("Back up your account",
       this.p("Your account lives in this browser. Keep a backup so you can sign in on another device, or again here if this browser's data is cleared. Any one of these works:"),
       this.passwordManagerForm(pk, sk, onSaved),
@@ -337,6 +330,21 @@ export class App {
         })),
       this.el("div", { class: "opt" }, this.el("h2", {}, "Copy your secret key"), this.showNsec(sk, onSaved)),
       this.button("Done", back));
+  }
+
+  /**
+   * Any backup action (password manager, file, revealing the nsec): sign out is allowed this
+   * session, the key is marked saved so the banner stays away after a reload, and the banner on
+   * this screen goes now.
+   */
+  private markBackedUp(): void {
+    this.env.session.setItem(SAVED_THIS_SESSION, "1");
+    if (this.key?.type === "local" && this.key.savedAt === null) {
+      const at = this.env.now();
+      this.key = { ...this.key, savedAt: at };
+      void this.store.markSaved(at).catch(() => {});
+    }
+    this.env.root.querySelector("#backup-banner")?.remove();
   }
 
   /** On the account page and Settings while a local key has no backup, until dismissed. */
@@ -708,7 +716,7 @@ export class App {
       local
         ? this.el("div", { class: "opt" }, this.el("h2", {}, "Backup"), this.button("Back up your account", () => this.backupScreen(() => this.settings())),
             this.showNsec(local, () => {
-              this.env.session.setItem(SAVED_THIS_SESSION, "1");
+              this.markBackedUp();
               const out = this.env.root.querySelector<HTMLButtonElement>("#sign-out");
               if (out) out.disabled = false;
               this.env.root.querySelector("#sign-out-hint")?.remove();
@@ -749,6 +757,7 @@ export class App {
     this.joined = null;
     this.joinError = null;
     this.draft = null;
+    this.toChat = false;
   }
 
   private retryScreen(title: string, why: string, retry: () => void): void {
