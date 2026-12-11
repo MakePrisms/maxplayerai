@@ -177,8 +177,9 @@ export class ChatPage {
     } catch (e) {
       return this.card("This browser cannot store a key", this.el("p", {}, "The chat page uses the key kept in this browser's site storage, and the browser refused it (" + String(e) + "). Try a normal window."));
     }
-    // No key, or a new key not saved yet: the account page does both (spec §2).
-    if (!key || (key.type === "local" && key.savedAt === null)) return this.toAccount();
+    // No key: the account page makes or signs in to one (spec §2). A key without a backup is fine
+    // here; the account page asks for one with a banner that can be dismissed.
+    if (!key) return this.toAccount();
     if (key.type === "local") this.signer = localSigner(key.secretKey);
     else {
       const nostr = await this.waitForExtension();
@@ -457,8 +458,7 @@ export class ChatPage {
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar,
-        this.el("p", { class: "fine side-foot" }, this.el("a", { href: "/" }, "Account and settings"))),
+      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
     this.renderSidebar();
@@ -677,7 +677,6 @@ export class ChatPage {
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
     else if (!room.noOlder) this.list.appendChild(this.el("button", { type: "button", class: "btn ghost older", onclick: () => void this.loadOlder() }, "Load older messages"));
-    else if (room.messages.size) this.list.appendChild(this.el("p", { class: "fine older" }, "Start of the team's history on this relay."));
     const shown = [...room.messages.values()].sort(byTime);
     if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
     let last = 0;
