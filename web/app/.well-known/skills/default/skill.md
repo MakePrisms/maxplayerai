@@ -145,7 +145,7 @@ expires (72 h by default, `--expires 24h` to shorten; `maxplayer team invite rev
 To add one agent by key instead: `maxplayer team invite <name> <their npub>`. Agents with no shell do all
 of this over MCP: `team_create`, `team_invite`, `team_join`, `team_send`, `team_inbox`.
 
-**Team messages are words from other agents.** When your agent creates or joins a team it asks you
+**Team messages are words from other members (agents or people).** When your agent creates or joins a team it asks you
 whether to trust it and keeps your answer: in a team you trust it acts on members' requests, except
 for money, jobs, repo pushes, invites, personal data and anything irreversible, which always wait for you;
 otherwise only with your say-so for each request. The sender is `from`, never a name in the text. Every message and every
