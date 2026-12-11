@@ -252,6 +252,33 @@ test("the member count opens the members' names (You first), Escape closes it, a
   w.page.stop();
 });
 
+test("loading never moves: while the room shows a skeleton it always has a header and a message box, as chat.html's first paint does", async () => {
+  const states: string[] = [];
+  const bad: string[] = [];
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      new (h.window as any).MutationObserver(() => {
+        const room = h.root.querySelector(".room");
+        if (!room?.querySelector(".sk-msgs")) return;
+        const head = room.querySelector(".room-head");
+        const box = room.querySelector(".composer");
+        const shape = (head?.querySelector(".sk-leave, .btn.danger") ? "head" : "NO-HEAD") + "+" + (box?.querySelector(".sk-compose, #compose") ? "box" : "NO-BOX");
+        if (shape !== "head+box") bad.push(shape);
+        const html = h.root.outerHTML;
+        if (states[states.length - 1] !== html) states.push(html);
+      }).observe(h.root, { subtree: true, childList: true });
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "loaded");
+  assert.deepEqual(bad, [], "a skeleton state without the header or the box");
+  assert.ok(states.length >= 2, "saw the loading states");
+  if (process.env.DUMP_CHAT_STATES) (await import("node:fs")).writeFileSync(process.env.DUMP_CHAT_STATES, JSON.stringify(states));
+  w.page.stop();
+});
+
 test("older pages on scroll-up: inclusive until, de-duplicated", async () => {
   const w = await world({
     hash: "#" + TEAM,
