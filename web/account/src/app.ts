@@ -191,8 +191,7 @@ export class App {
       this.button("Create a new key", () => void this.createKey(), "btn primary"),
       ext ? this.el("button", { type: "button", class: "btn", "data-ext": true, onclick: () => void this.useExtension(err, id) }, "Use my Nostr extension") : null,
       this.button("I already have a key", () => this.importScreen(), "btn"),
-      err,
-      this.p("Your key is a Nostr key: the same key works in Buzz and other Nostr apps.", "fine"));
+      err);
     if (!ext) {
       // An extension that injects late still gets its button.
       void this.waitForExtension().then((n) => {
@@ -319,7 +318,6 @@ export class App {
       this.passwordManagerForm(pk, sk, onSaved),
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Download key file"),
-        this.p("A small text file. Buzz can import it as is."),
         this.button("Download " + keyFileName(pk), () => {
           this.env.download(keyFileName(pk), keyFileText(sk));
           onSaved();

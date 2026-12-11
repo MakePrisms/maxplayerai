@@ -203,7 +203,9 @@ test("older pages on scroll-up: inclusive until, de-duplicated", async () => {
   // Found by shape, not as the last REQ: a profile lookup for the new authors can come after it.
   const older = w.h.relay.reqs.flatMap((r) => r.filters).find((f) => f["#h"]?.[0] === TEAM && f.kinds?.[0] === 9 && f.until !== undefined);
   assert.equal(typeof older?.until, "number");
-  await h.until(() => /Start of the team's history/.test(h.text()), "end of history");
+  // At the start of history the button goes away and nothing takes its place.
+  await h.until(() => h.qa("button.older").length === 0 && !/Loading older/.test(h.text()), "end of history");
+  assert.ok(!/history on this relay/.test(h.text()));
   w.page.stop();
 });
 

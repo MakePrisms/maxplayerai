@@ -6,9 +6,11 @@ import type { WindowNostr } from "nostr-tools/nip07";
 import { App } from "./app.ts";
 import { LEGAL_VERSIONS_URL, REGISTRATION_URL, RELAY_URL } from "./config.ts";
 import { takeJoinToken } from "./invite.ts";
+import { wireMenu } from "./menu.ts";
 
 // First statement: imported modules only define functions, so nothing has run before this.
 const join = takeJoinToken(location, history);
+wireMenu();
 
 const root = document.getElementById("app");
 if (root) {

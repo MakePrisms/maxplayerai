@@ -5,6 +5,9 @@
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
+import { wireMenu } from "./menu.ts";
+
+wireMenu();
 
 const root = document.getElementById("app");
 if (root) {
