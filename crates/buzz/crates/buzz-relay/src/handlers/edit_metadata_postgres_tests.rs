@@ -1203,3 +1203,90 @@ async fn bad_attachment_types_are_refused() {
     }
 }
 
+
+/// MAXPLAYER: the attachment check runs on real ingest, for a message and for
+/// an edit: a disabled type is refused with the restricted text and nothing is
+/// stored; once the type is enabled the same event passes the check and only
+/// fails the blob lookup (no blob was uploaded here).
+/// Mutation: pass `None` as the channel at either `validate_event_imeta` call
+/// site, or check after `verify_imeta_blobs` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ingest_refuses_disabled_attachment_types() {
+    let state = state().await;
+    let tenant = community(&state, "ingest-attachments").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let h = channel_id.to_string();
+    let hash = "ab".repeat(32);
+    let image = [
+        "imeta".to_string(),
+        format!("url /media/{hash}.png"),
+        "m image/png".into(),
+        format!("x {hash}"),
+        "size 10".into(),
+    ];
+    let file = [
+        "imeta".to_string(),
+        format!("url /media/{hash}.pdf"),
+        "m application/pdf".into(),
+        format!("x {hash}"),
+        "size 10".into(),
+    ];
+    let send = |kind: u16, tags: Vec<Vec<String>>| {
+        let state = state.clone();
+        let tenant = tenant.clone();
+        let owner = owner.clone();
+        async move {
+            let event = EventBuilder::new(Kind::Custom(kind), "see attached")
+                .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .sign_with_keys(&owner)
+                .expect("sign");
+            match ingest_event(&state, &tenant, event, http_auth(&owner)).await {
+                Ok(result) if result.accepted => Ok(result.event_id),
+                Ok(result) => Err(result.message),
+                Err(error) => Err(format!("{error:?}")),
+            }
+        }
+    };
+    let before = count_kind(&state, &tenant, channel_id, 9).await;
+    let refused = send(9, vec![vec!["h".into(), h.clone()], image.to_vec()])
+        .await
+        .expect_err("images are off");
+    assert!(
+        refused.contains("restricted: image attachments are disabled in this team"),
+        "{refused}"
+    );
+    assert_eq!(count_kind(&state, &tenant, channel_id, 9).await, before);
+
+    let message = send(9, vec![vec!["h".into(), h.clone()]])
+        .await
+        .expect("a message without attachments is accepted");
+    let refused = send(
+        40003,
+        vec![vec!["h".into(), h.clone()], vec!["e".into(), message.clone()], file.to_vec()],
+    )
+    .await
+    .expect_err("files are off for edits too");
+    assert!(
+        refused.contains("restricted: file attachments are disabled in this team"),
+        "{refused}"
+    );
+
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments", "image"]])
+        .await
+        .expect("enable images");
+    let past_check = send(9, vec![vec!["h".into(), h.clone()], image.to_vec()])
+        .await
+        .expect_err("no blob was uploaded");
+    assert!(!past_check.contains("restricted"), "{past_check}");
+    assert!(past_check.contains("invalid"), "{past_check}");
+    let refused = send(
+        40003,
+        vec![vec!["h".into(), h], vec!["e".into(), message], file.to_vec()],
+    )
+    .await
+    .expect_err("files are still off");
+    assert!(refused.contains("restricted: file attachments"), "{refused}");
+}
+

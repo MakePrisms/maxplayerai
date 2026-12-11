@@ -965,6 +965,12 @@ mod tests {
         assert_eq!(edits.len(), 1, "one edit, none for the refused lists");
         let tags: Vec<Vec<String>> = edits[0].tags.iter().map(|t| t.as_slice().to_vec()).collect();
         assert_eq!(tags, vec![vec!["h".to_string(), channel.clone()], vec!["attachments".into(), "image".into(), "file".into()]]);
+
+        // This relay never re-signs its team info, so a change it accepts stays unconfirmed: a
+        // warning on stderr, exit 0, and the set the relay still shows.
+        let (code, out, err) = settings(&["--attachments", "video"]);
+        assert_eq!((code, out.as_str()), (SUCCESS, "attachments: image, file\n"), "{err}");
+        assert!(err.starts_with("warning: the relay accepted the change, but its team info does not show it yet"), "{err}");
     }
 
     /// `join` prints the member list after joining, and `members` (readable and `--json`)

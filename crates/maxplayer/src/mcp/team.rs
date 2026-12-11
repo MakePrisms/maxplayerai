@@ -264,6 +264,8 @@ pub(super) async fn run(
             Ok(body)
         }
         "team_settings" => {
+            // No "untrusted" field: attachments holds only the four fixed type words (others are
+            // dropped by team_attachments) and label is this user's own local name for the team.
             let (t, attachments) = team.settings(arg("team").unwrap_or_default()).await.map_err(text)?;
             Ok(json!({ "team": t.channel, "label": t.name, "attachments": attachments }))
         }

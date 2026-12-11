@@ -2732,20 +2732,23 @@ async fn validate_event_imeta(
     if !imeta_tags.is_empty() {
         crate::api::validate_imeta_tags(&imeta_tags, tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
-        crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
-            .await
-            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        // MAXPLAYER: before the blob lookups, so a refused type costs no
+        // storage reads. Sound on the claimed `m`: `verify_imeta_blobs` then
+        // refuses any `m` that differs from the stored blob's MIME.
         if let Some(channel) = channel {
             check_attachment_types(channel, &imeta_tags)?;
         }
+        crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
+            .await
+            .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
     Ok(())
 }
 
 /// MAXPLAYER: refuse a channel event whose `imeta` tags name an attachment
 /// type the channel does not accept (docs/specs/team-attachment-setting.md).
-/// Runs after `verify_imeta_blobs`, so each `m` is the MIME the upload
-/// validator recorded for the stored blob. DM channels accept every type. A
+/// Runs on the claimed `m` before `verify_imeta_blobs`, which then holds each
+/// `m` to the MIME recorded for the stored blob. DM channels accept every type. A
 /// channel event without a channel row (none exists yet) accepts none.
 fn check_attachment_types(
     channel: Option<&buzz_db::channel::ChannelRecord>,

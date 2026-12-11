@@ -117,7 +117,10 @@ both start with attachments off**.
 
 ### 2.4 Enforcement
 
-The check goes in `validate_event_imeta`, after the existing checks. When the event has a channel
+The check goes in `validate_event_imeta`, after the tag shape check (`validate_imeta_tags`) and
+before the blob lookups (`verify_imeta_blobs`), so a refused type costs no storage reads. It reads
+the claimed `m`; that is sound because `verify_imeta_blobs` then refuses any `m` that differs from
+the stored blob's MIME, so the events that pass both checks are the same. When the event has a channel
 that is not a DM, the relay collects the type of every `imeta`. This is every channel on the relay
 except DMs, not only channels carrying the `maxplayer-team/1` marker: the relay does not read the
 marker. Any other channel on the relay (one made in the Buzz app, say) also starts at none and
