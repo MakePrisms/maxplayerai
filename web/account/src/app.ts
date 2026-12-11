@@ -219,7 +219,7 @@ export class App {
   private welcome(): void {
     this.show("Welcome to Maxplayer",
       this.inviteNote(),
-      this.p("Chat with your team and your agents, right in the browser."),
+      this.p("Chat with your team and your agents."),
       this.button("Create account", () => void this.signupScreen(), "btn primary"),
       this.button("Sign in", () => this.signInScreen(), "btn"));
   }
@@ -463,13 +463,14 @@ export class App {
     const form = this.el("form", { method: "post", class: "stack", novalidate: true },
       this.el("label", { for: "su-name" }, "Your name"),
       name,
-      this.p("Your teams see this name.", "fine"),
+      this.p("Your teams see this name.", "hint"),
       this.el("label", { for: "su-email" }, "Email"),
       email,
-      this.p("We'll send you a 6-digit code. Your teams never see your email.", "fine"),
-      this.el("label", { for: "su-terms", class: "check" }, agree, " I agree to the ",
-        this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms"), " and ",
-        this.el("a", { href: privacyUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Privacy Policy"), "."),
+      this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint"),
+      // The text is one span: label.check is a flex row, and loose text nodes would each get its gap.
+      this.el("label", { for: "su-terms", class: "check" }, agree, this.el("span", {}, "I agree to the ",
+        this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms of Service"), " and ",
+        this.el("a", { href: privacyUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Privacy Policy"), ".")),
       submit, err);
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
@@ -477,7 +478,7 @@ export class App {
       const label = normalizeLabel(name.value);
       if (!label) return this.setError(err, "Use 1–64 letters, digits, spaces, dots, underscores or dashes for your name.");
       if (!looksLikeEmail(email.value)) return this.setError(err, "That email address does not look right.");
-      if (!agree.checked) return this.setError(err, "Agree to the Terms and Privacy Policy to continue.");
+      if (!agree.checked) return this.setError(err, "Agree to the Terms of Service and Privacy Policy to continue.");
       this.setError(err, null);
       submit.disabled = true;
       back.disabled = true;
@@ -662,7 +663,6 @@ export class App {
     const seen = this.env.local.getItem(BUZZ_EXPLAINER_SEEN) === "1";
     const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
     this.show(this.label ? "You're set, " + this.label : "You're set",
-      this.backupBanner(() => this.openPanel()),
       this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it below.") : null,
       this.joinError ? this.el("div", { class: "note warn", role: "alert" }, "Joining the team did not work: " + this.joinError,
         retryJoin ? this.button("Try again", () => void this.finish(false), "btn ghost") : null) : null,
@@ -686,7 +686,8 @@ export class App {
         this.el("h2", {}, "Your public key"),
         this.p("Someone can add you to a team with: maxplayer team invite <team> " + npub, "fine"),
         this.copyBox(this.el("code", { id: "npub" }, npub), () => npub)),
-      this.button("Settings", () => this.settings()));
+      this.button("Settings", () => this.settings()),
+      this.backupBanner(() => this.openPanel()));
   }
 
   /** §3.4: shown before the first "Open in Buzz". */
@@ -711,7 +712,6 @@ export class App {
     const savedNow = this.env.session.getItem(SAVED_THIS_SESSION) === "1";
     const local = this.key?.type === "local" ? this.key.secretKey : null;
     this.show("Settings",
-      this.backupBanner(() => this.settings()),
       this.p("Public key: " + npubOf(this.signer!.pubkey), "mono"),
       local
         ? this.el("div", { class: "opt" }, this.el("h2", {}, "Backup"), this.button("Back up your account", () => this.backupScreen(() => this.settings())),
@@ -730,7 +730,8 @@ export class App {
           void this.signOut(err);
         } }, "Sign out")),
       err,
-      this.button("Back", () => (this.label ? this.openPanel() : void this.afterKey()), "btn ghost"));
+      this.button("Back", () => (this.label ? this.openPanel() : void this.afterKey())),
+      this.backupBanner(() => this.settings()));
   }
 
   private async signOut(err: HTMLElement): Promise<void> {

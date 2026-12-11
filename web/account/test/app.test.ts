@@ -69,6 +69,7 @@ test("first visit: Create account or Sign in; Create account asks for name, emai
   h.button("Create account").click();
   await h.until(() => h.screen() === "Create your account", "signup form");
   assert.doesNotMatch(h.text(), /key|nsec|nostr|link/i, "no key or linking words while creating the account");
+  assert.match(h.text(), /I agree to the Terms of Service and Privacy Policy\./);
   assert.equal(await new KeyStore(h.idb).load(), null, "no key until the form is sent");
   await signUp(h);
   await h.until(() => h.navigated.length > 0, "to the chat", 5000);
@@ -80,6 +81,7 @@ test("first visit: Create account or Sign in; Create account asks for name, emai
 test("Back up your account: the banner on the account page, Show nsec reveals exactly the stored key, and leaving hides it", async () => {
   const { h, sk, idb } = await linkedApp(null);
   assert.ok(h.q("#backup-banner"), "a key without a backup gets the banner");
+  assert.equal(h.q(".card")!.lastElementChild!.id, "backup-banner", "at the bottom of the card");
   h.button("Back up now").click();
   assert.equal(h.screen(), "Back up your account");
   const nsec = nip19.nsecEncode(sk);
