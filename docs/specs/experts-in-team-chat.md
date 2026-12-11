@@ -94,7 +94,7 @@ The web composer autocompletes `@` to bound experts and adds the `p` tag; Buzz u
 - **Session gone:** a `session_expired` answer to a reply, a seat that does not do sessions, or a
   session the bridge closed (below): the same tag goes out as a new offer, with no line in the chat.
   `at_capacity` and `turn_too_large` leave the session parked: the bridge posts one status line and
-  keeps the session (`docs/specs/session-jobs.md` §2.3).
+  keeps the session (`docs/specs/session-jobs.md` §2.3, §4).
 - Each turn is collected by the bridge itself, before the next queued turn goes out, because `reply`
   refuses a turn while the previous one is uncollected (`docs/specs/session-jobs.md` §0). A turn that
   cannot be collected (review refused or errored, no response by the deadline) closes the session
