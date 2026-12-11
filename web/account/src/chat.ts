@@ -493,9 +493,20 @@ export class ChatPage {
     line.hidden = !text;
   }
 
+  /**
+   * A part of the page showing a skeleton: aria-busy while it does, and a line only screen readers
+   * read (the grey shapes themselves are aria-hidden). Call right after clear(el).
+   */
+  private busy(el: HTMLElement, on: boolean, what: string): void {
+    if (!on) return el.removeAttribute("aria-busy");
+    el.setAttribute("aria-busy", "true");
+    el.appendChild(this.el("p", { class: "sr-only" }, what));
+  }
+
   private renderSidebar(): void {
     if (!this.sidebar) return;
     clear(this.sidebar);
+    this.busy(this.sidebar, !this.discovered, "Loading your teams");
     if (!this.discovered) {
       this.sidebar.appendChild(teamRowsSkeleton(this.env.doc));
       return;
@@ -633,6 +644,7 @@ export class ChatPage {
     clear(this.composer);
     if (!this.room) {
       clear(this.list);
+      this.busy(this.list, !why && !this.discovered, "Loading messages");
       if (!why && !this.discovered) this.list.appendChild(messagesSkeleton(this.env.doc));
       else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
       return;
@@ -685,6 +697,7 @@ export class ChatPage {
     const room = this.room;
     const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
     clear(this.list);
+    this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
       this.list.appendChild(messagesSkeleton(this.env.doc));
       return;

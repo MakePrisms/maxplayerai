@@ -187,6 +187,31 @@ test("messages signed by the invite key are dropped", async () => {
   page.stop();
 });
 
+test("the sidebar and messages skeletons are aria-busy with a screen-reader line, and stop being busy once loaded", async () => {
+  const seen = new Set<string>();
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      // Every state the page passes through, however briefly.
+      new (h.window as any).MutationObserver(() => {
+        for (const el of h.qa("[aria-busy=true]")) {
+          const line = el.querySelector(":scope > p.sr-only")?.textContent;
+          if (line && el.querySelector(".sk")) seen.add(el.className + ": " + line);
+        }
+      }).observe(h.root, { subtree: true, childList: true, attributes: true });
+    },
+  });
+  const h = w.h;
+  await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "loaded");
+  await new Promise((r) => setTimeout(r, 0));
+  assert.ok(seen.has("teams: Loading your teams"), [...seen].join(" | "));
+  assert.ok(seen.has("messages: Loading messages"), [...seen].join(" | "));
+  assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0, "not busy once loaded");
+  assert.equal(h.qa(".teams p.sr-only, .messages p.sr-only").length, 0);
+  w.page.stop();
+});
+
 test("older pages on scroll-up: inclusive until, de-duplicated", async () => {
   const w = await world({
     hash: "#" + TEAM,
@@ -251,9 +276,15 @@ test("sending: pending until OK; no OK re-sends the same event id after reconnec
   const h = w.h;
   await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "composer");
   h.relay.silent = true;
+  // The silent relay still echoes the stored event to live subscriptions, and an echo replaces the
+  // Sending row (review r2), sometimes before a poll of the text would see it: record it instead.
+  let sawSending = false;
+  const seen = new (h.window as any).MutationObserver(() => { sawSending ||= /Sending…/.test(h.text()); });
+  seen.observe(h.root, { subtree: true, childList: true, characterData: true });
   (h.q("#compose") as HTMLTextAreaElement).value = "hello team";
   submit(h.q("form.send"));
-  await h.until(() => /Sending…/.test(h.text()), "pending");
+  await h.until(() => sawSending, "pending");
+  seen.disconnect();
   await h.until(() => h.relay.received.length === 1, "first send");
   const first = h.relay.received[0]!;
   assert.deepEqual(first.tags, [["h", TEAM]]);
