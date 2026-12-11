@@ -1,0 +1,42 @@
+/**
+ * Placeholders while a page loads: grey shapes where the content will be, and no "Loading…" text
+ * (bob, 2026-12-11). index.html and chat.html start with the same markup, so the first paint, the
+ * script's first screen and every in-between step look the same (test/skeleton.test.ts checks).
+ */
+import { h } from "./dom.ts";
+
+function bar(doc: Document, cls: string): HTMLDivElement {
+  return h(doc, "div", { class: "sk " + cls });
+}
+
+/** For screen readers only: the shapes themselves are hidden from them. */
+function status(doc: Document, what: string): HTMLParagraphElement {
+  return h(doc, "p", { class: "sr-only", role: "status" }, what);
+}
+
+/** The account page while it loads: a card shaped like the account panel. */
+export function accountSkeleton(doc: Document): HTMLElement {
+  return h(doc, "section", { class: "card skel", "aria-busy": "true" },
+    status(doc, "Loading your account"),
+    h(doc, "div", { class: "sk-group", "aria-hidden": "true" },
+      bar(doc, "sk-h"), bar(doc, "sk-p"), bar(doc, "sk-p sk-w70"), bar(doc, "sk-btn"), bar(doc, "sk-p sk-w50"), bar(doc, "sk-btn")));
+}
+
+/** Team rows in the sidebar before the teams are known. */
+export function teamRowsSkeleton(doc: Document): HTMLElement {
+  return h(doc, "div", { class: "sk-list", "aria-hidden": "true" }, bar(doc, "sk-row"), bar(doc, "sk-row sk-w80"), bar(doc, "sk-row sk-w60"));
+}
+
+/** Messages in the room before they are loaded. */
+export function messagesSkeleton(doc: Document): HTMLElement {
+  const msg = (w: string) => h(doc, "div", { class: "sk-msg" }, bar(doc, "sk-who"), bar(doc, "sk-p " + w));
+  return h(doc, "div", { class: "sk-msgs", "aria-hidden": "true" }, msg("sk-w70"), msg("sk-w90"), msg("sk-w50"), msg("sk-w80"));
+}
+
+/** The chat page while it loads: the sidebar and room it will have, empty. Goes in main.chat-root. */
+export function chatSkeleton(doc: Document): HTMLElement {
+  return h(doc, "div", { class: "chat skel", "aria-busy": "true" },
+    status(doc, "Loading your teams"),
+    h(doc, "aside", { class: "side", "aria-hidden": "true" }, h(doc, "div", { class: "side-title" }, "Teams"), teamRowsSkeleton(doc)),
+    h(doc, "section", { class: "room", "aria-hidden": "true" }, messagesSkeleton(doc), h(doc, "div", { class: "composer" }, bar(doc, "sk-compose"))));
+}

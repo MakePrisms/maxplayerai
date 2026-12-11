@@ -15,6 +15,7 @@ import type { FetchLike } from "./api.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
+import { accountSkeleton, chatSkeleton, messagesSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
@@ -169,8 +170,16 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- start
 
+  /** The chat page's skeleton, the same as chat.html's first paint (no loading text). */
+  private skeleton(): void {
+    clear(this.env.root);
+    this.env.root.className = "chat-root";
+    this.env.root.appendChild(chatSkeleton(this.env.doc));
+    this.env.doc.title = "Chat · Maxplayer";
+  }
+
   async start(): Promise<void> {
-    this.card("Loading…");
+    this.skeleton();
     let key;
     try {
       key = await this.store.load();
@@ -216,12 +225,19 @@ export class ChatPage {
   private toAccount(): void {
     this.conn?.stop();
     this.env.session.setItem(RETURN_KEY, CHAT_PATH);
-    this.card("Opening your account…");
+    // The account page's skeleton, as index.html starts with: one placeholder across the switch.
+    clear(this.env.root);
+    this.env.root.className = "";
+    this.env.root.appendChild(accountSkeleton(this.env.doc));
+    this.env.doc.title = "Maxplayer account";
     this.env.navigate("/");
   }
 
+  private wasOnline = false;
+
   private onState(s: ConnState, why?: string): void {
     this.connState = s;
+    if (s === "online") this.wasOnline = true;
     this.connWhy = why ?? "";
     if (s === "not-member") return this.toAccount();
     this.renderState();
@@ -470,17 +486,29 @@ export class ChatPage {
     if (!line) return;
     const text =
       this.connState === "online" ? "" :
-      this.connState === "connecting" ? "Connecting to the relay…" :
+      // The first connect is the skeleton's job; a reconnect says so.
+      this.connState === "connecting" ? (this.wasOnline ? "Connecting to the relay…" : "") :
       this.connState === "offline" ? "Offline: " + (this.connWhy || "the connection dropped") + " Reconnecting…" : "";
     line.textContent = text;
     line.hidden = !text;
   }
 
+  /**
+   * A part of the page showing a skeleton: aria-busy while it does, and a line only screen readers
+   * read (the grey shapes themselves are aria-hidden). Call right after clear(el).
+   */
+  private busy(el: HTMLElement, on: boolean, what: string): void {
+    if (!on) return el.removeAttribute("aria-busy");
+    el.setAttribute("aria-busy", "true");
+    el.appendChild(this.el("p", { class: "sr-only" }, what));
+  }
+
   private renderSidebar(): void {
     if (!this.sidebar) return;
     clear(this.sidebar);
+    this.busy(this.sidebar, !this.discovered, "Loading your teams");
     if (!this.discovered) {
-      this.sidebar.appendChild(this.el("p", { class: "fine" }, "Loading your teams…"));
+      this.sidebar.appendChild(teamRowsSkeleton(this.env.doc));
       return;
     }
     const rows = this.sidebarOrder();
@@ -616,8 +644,9 @@ export class ChatPage {
     clear(this.composer);
     if (!this.room) {
       clear(this.list);
-      this.list.appendChild(this.el("div", { class: "empty" },
-        this.el("p", {}, why ?? (this.discovered ? (this.teams.length ? "Choose a team." : "No teams yet.") : "Loading…"))));
+      this.busy(this.list, !why && !this.discovered, "Loading messages");
+      if (!why && !this.discovered) this.list.appendChild(messagesSkeleton(this.env.doc));
+      else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
       return;
     }
     const channel = this.room.channel;
@@ -668,8 +697,9 @@ export class ChatPage {
     const room = this.room;
     const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
     clear(this.list);
+    this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
-      this.list.appendChild(this.el("p", { class: "fine empty" }, "Loading messages…"));
+      this.list.appendChild(messagesSkeleton(this.env.doc));
       return;
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));

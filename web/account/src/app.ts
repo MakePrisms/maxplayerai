@@ -12,6 +12,7 @@ import { looksLikeEmail, normalizeCode, normalizeLabel } from "./label.ts";
 import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal.ts";
 import { newest, profileWithName, relaySelf, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
+import { accountSkeleton, chatSkeleton } from "./skeleton.ts";
 import { KeyStore, type StoredKey } from "./store.ts";
 import { waitForMembership } from "./wait.ts";
 
@@ -77,8 +78,23 @@ export class App {
   private show(title: string, ...body: Child[]): number {
     const id = ++this.screen;
     clear(this.env.root);
+    this.env.root.className = "";
     this.env.root.appendChild(this.el("section", { class: "card", "aria-labelledby": "screen-title" }, this.el("h1", { id: "screen-title" }, title), ...body));
     this.env.doc.title = title + " · Maxplayer account";
+    return id;
+  }
+
+  /**
+   * A step with nothing to say (loading, checking the account, finishing up): the page's skeleton,
+   * the same as index.html's first paint. On the way to /chat (on /, with a key, the chat is where
+   * this ends), the chat page's skeleton instead, so the switch shows one placeholder and no text.
+   */
+  private skeleton(next: "account" | "chat" = this.key && !this.onAccountPage() ? "chat" : "account"): number {
+    const id = ++this.screen;
+    clear(this.env.root);
+    this.env.root.className = next === "chat" ? "chat-root" : "";
+    this.env.root.appendChild(next === "chat" ? chatSkeleton(this.env.doc) : accountSkeleton(this.env.doc));
+    this.env.doc.title = next === "chat" ? "Chat · Maxplayer" : "Maxplayer account";
     return id;
   }
 
@@ -136,7 +152,7 @@ export class App {
   // ---------------------------------------------------------------- start
 
   async start(): Promise<void> {
-    this.show("Loading…");
+    this.skeleton();
     try {
       this.key = await this.store.load();
     } catch (e) {
@@ -410,7 +426,7 @@ export class App {
   // ---------------------------------------------------------------- signup (§4)
 
   private async afterKey(): Promise<void> {
-    const id = this.show("Checking your account…");
+    const id = this.skeleton();
     let status;
     try {
       status = await this.api!.status();
@@ -427,7 +443,7 @@ export class App {
   }
 
   private async signupScreen(): Promise<void> {
-    const id = this.show("Loading…");
+    const id = this.skeleton("account");
     let versions: LegalVersions;
     try {
       versions = await fetchVersions(this.env.versionsUrl, this.env.fetch);
@@ -611,7 +627,7 @@ export class App {
 
   /** Name (kind 0), then the pending invite, then the Open panel. */
   private async finish(waited: boolean, session: RelaySession | null = null): Promise<void> {
-    const id = this.show("Almost done…");
+    const id = this.skeleton();
     if (!session && (waited || this.label)) {
       const r = await signIn(this.env.relayUrl, this.signer!, this.env.socket);
       if (r.ok) session = r.session;
@@ -648,7 +664,7 @@ export class App {
     if ((this.toChat || !this.onAccountPage()) && !this.joinError && relayReady) {
       this.toChat = false;
       this.env.session.removeItem(RETURN_KEY);
-      this.show("Opening chat…");
+      this.skeleton("chat");
       return this.env.navigate(this.joined ? CHAT_PATH + "#" + this.joined.channel : CHAT_PATH);
     }
     this.openPanel();
@@ -661,7 +677,7 @@ export class App {
     // while the relay is still adding it, or /chat would send the person straight back.
     if (this.env.session.getItem(RETURN_KEY) === CHAT_PATH && (this.relayMember === null || this.relayMember === "added")) {
       this.env.session.removeItem(RETURN_KEY);
-      this.show("Opening web chat…");
+      this.skeleton("chat");
       return this.env.navigate(CHAT_PATH);
     }
     const npub = npubOf(this.signer!.pubkey);
