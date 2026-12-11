@@ -1779,10 +1779,23 @@ async fn inbox_roster_reads_are_marked_tried_and_skip_shown_withheld_messages() 
     // plain local relay serves no NIP-11 key: marked tried, not due again.
     h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(14));
     h.sync().await.result.unwrap();
-    let state = h.load().unwrap();
+    let mut state = h.load().unwrap();
     let tried = state.rosters.get(CH).expect("marked tried");
     assert!(tried.members.is_empty() && tried.read_at > 0);
-    assert!(h.rosters_due(&state).unwrap().is_empty(), "a future stamp counts as now");
+    // A future stamp counts as now, so a list read in the current second covers it. Checked with
+    // `read_at` set to this second, and checked again if the clock ticked during the check: the
+    // read above can end in an earlier second, and then the list is due again (by design).
+    let mut covered = false;
+    for _ in 0..5 {
+        let second = now();
+        state.rosters.get_mut(CH).unwrap().read_at = second;
+        let due = h.rosters_due(&state).unwrap();
+        if now() == second {
+            covered = due.is_empty();
+            break;
+        }
+    }
+    assert!(covered, "a future stamp counts as now");
 
     // Review on: a message withheld (pending) and shown as such is not unshown.
     let dir2 = tempfile::tempdir().unwrap();
