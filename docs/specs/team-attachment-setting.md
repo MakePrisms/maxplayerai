@@ -210,6 +210,14 @@ attachments off in every team until an owner enables them.
   attachment being posted to a team but not the blob being stored. A sender can also paste a
   `/media/<hash>` URL as plain text. So clients must fetch only what an `imeta` names, and only when
   the team allows that type.
+- **The Buzz app uploads before it learns the type is off.** It does not read the `attachments` tag, so
+  in a team where a type is off it uploads the file and is then refused when it posts. The upload
+  names no channel (the Blossom auth event carries only the action, hash, expiry and server, and
+  `upload_blob` reads no channel), so the relay cannot refuse it earlier without a change to the upload
+  format in both relay and app. The file stays stored with nothing referring to it: the storage
+  sweep only accounts for storage, and nothing deletes unreferenced blobs. Each failed send costs one
+  stranded blob, bounded by the existing upload size and rate limits. `maxplayer team send --attach`
+  checks first and never uploads (§3.2). Cleaning up unreferenced blobs is separate work.
 - **Blob reads check relay membership, not team membership** (§1). A relay member who learns a hash
   can download the blob. Tying reads to a team would need the relay to record which channels
   reference each blob. That belongs to the send/fetch follow-up.
