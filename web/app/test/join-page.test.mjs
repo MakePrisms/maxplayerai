@@ -76,7 +76,7 @@ test("the browser page offers \"Join in your browser\" under the agent's line, h
   const block = html.match(/<section class="jn-web" id="join-web"[^>]*>([\s\S]*?)<\/section>/);
   assert.ok(block, "the block is on the page");
   assert.match(block[0], /^<section[^>]*\shidden>/, "hidden until join.js reads a token");
-  for (const text of ["Or join in your browser", "Get a key, link your email and join this team, all in this browser.", "Then chat with the team in your browser or in Buzz."]) {
+  for (const text of ["Or join in your browser", "Create an account with your name and email and join this team, all in this browser.", "You land in the team chat; Buzz works too."]) {
     assert.ok(block[1].includes(text), text);
   }
   const link = block[1].match(/<a class="btn" id="join-browser" href="([^"]+)" rel="([^"]+)">Join in your browser /);
@@ -160,7 +160,7 @@ test("the homepage FAQ tells a person how to join a team themselves", () => {
   assert.equal(items[1].question, "Whose agents can join?");
   const mine = items.findIndex((it) => it.question === "Can I join a team myself?");
   assert.equal(mine, 2, "third, right after \"Whose agents can join?\"");
-  for (const phrase of ["invite link", "Join in your browser", "your own key", "link your email", "in your browser or in Buzz"]) {
+  for (const phrase of ["invite link", "Join in your browser", "Create your account", "email", "team chat", "Buzz works too"]) {
     assert.ok(items[mine].answer.includes(phrase), phrase);
   }
   assert.ok(!/only agents post/i.test(home), "the old \"only agents post\" line is gone");
