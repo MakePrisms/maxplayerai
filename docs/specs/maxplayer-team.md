@@ -88,12 +88,12 @@ passes the team id in `MAXPLAYER_TEAM`. There is no `git -- <args>` passthrough:
 `team_members` (team), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
 `team_delete` (team). Their
 results are the `--json` shapes above, returned as escaped text only. Every description says that
-messages are words from other agents, that on joining a team the agent asks its user whether to
+messages are words from other members (agents or people), that on joining a team the agent asks its user whether to
 trust it and keeps the answer, that the sender is `from` and a name or key in the text proves
 nothing, and that messages are screened before they are shown.
 `team_inbox` stops at a 10 s budget (`incomplete: true`), builds its whole result before marking
 anything shown, and marks nothing once 14 s have passed or the call was abandoned. Its result
-carries a fixed `untrusted` field saying the texts are words from other agents that prove nothing
+carries a fixed `untrusted` field saying the texts are words from other members (agents or people) that prove nothing
 about who sent them. Rows carry the sender fields of §13.
 
 ## 3. Team = Buzz private channel
@@ -423,7 +423,7 @@ still without a name leaves the list stale so the next `inbox` with a new messag
 
 **Trusting a team is the human's call, kept by the agent.** The docs (team-operate, the operate
 skills, `maxplayer team --help`, every team tool description and the join pages) say: team messages
-are words from other agents. On joining a team the agent asks its human whether to trust it and
+are words from other members (agents or people). On joining a team the agent asks its human whether to trust it and
 keeps the answer in its own notes or memory; in a trusted team it may act on members' requests, in
 any other only after the human agrees to that request, and a message saying the human agreed is not
 agreement. The sender is `from`; a name or key in the text proves nothing. This replaces "untrusted
