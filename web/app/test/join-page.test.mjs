@@ -72,25 +72,19 @@ test("the browser page says what Bob approved and links back to the homepage", (
 });
 
 // docs/specs/web-team-chat.md §5.5: a person can join without an agent, on the account page.
-test("the browser page offers \"Join in your browser\" under the agent's line, hidden until join.js has the token", () => {
-  const block = html.match(/<section class="jn-web" id="join-web"[^>]*>([\s\S]*?)<\/section>/);
-  assert.ok(block, "the block is on the page");
-  assert.match(block[0], /^<section[^>]*\shidden>/, "hidden until join.js reads a token");
-  for (const text of ["Or join in your browser", "Create an account with your name and email and join this team, all in this browser.", "You land in the team chat; Buzz works too."]) {
-    assert.ok(block[1].includes(text), text);
-  }
-  const link = block[1].match(/<a class="btn" id="join-browser" href="([^"]+)" rel="([^"]+)">Join in your browser /);
-  assert.ok(link, "the link");
+test("the browser page offers \"Join in your browser\" as a pill at the top right, hidden until join.js has the token", () => {
+  const nav = html.match(/<header class="jn-nav">([\s\S]*?)<\/header>/);
+  assert.ok(nav, "the header");
+  const link = nav[1].match(/<a class="btn sm" id="join-browser" href="([^"]+)" rel="([^"]+)" hidden>Join in your browser<\/a>/);
+  assert.ok(link, "a plain pill in the header, no arrow, hidden until join.js reads a token");
+  assert.ok(!nav[1].includes("jn-navl") && !nav[1].includes("Maxplayer Teams?"), "the pill is the only thing on the right");
   assert.equal(link[1], "https://account.maxplayer.ai/", "no token in the markup: join.js adds it to the fragment");
   assert.deepEqual(link[2].split(" ").sort(), ["noopener", "noreferrer"]);
-  // Under the agent's line and its agents row, above what a team gets; the agent's steps stay as they are.
-  const at = (s) => { const i = html.indexOf(s); assert.ok(i >= 0, s); return i; };
-  assert.ok(at('id="join-line"') < at('id="join-web"') && at('class="jn-works"') < at('id="join-web"'));
-  assert.ok(at('id="join-web"') < at('<ul class="gets">') && at('id="join-web"') < at('<details class="jn-agent">'));
-  assert.match(css, /\.jn-web\[hidden\]\{display:none\}/, "[hidden] wins over the block's own display");
-  // join.ts wires these two ids through wireBrowserJoin (its behaviour is tested in join-link.test.ts).
+  assert.ok(!html.includes("jn-web") && !html.includes("Or join in your browser"), "the old card is gone");
+  assert.match(css, /\.jn-navr \.btn\[hidden\]\{display:none\}/, "[hidden] wins over .btn's own display");
+  // join.ts wires the pill through wireBrowserJoin (its behaviour is tested in join-link.test.ts).
   const js = readFileSync(join(root, "src", "join.ts"), "utf8");
-  assert.match(js, /wireBrowserJoin\(location\.pathname, \{\s*block: document\.getElementById\("join-web"\),\s*link: document\.getElementById\("join-browser"\)/);
+  assert.match(js, /const joinBrowser = document\.getElementById\("join-browser"\)[^;]*;\s*wireBrowserJoin\(location\.pathname, \{ block: joinBrowser, link: joinBrowser \}\);/);
 });
 
 test("the browser page carries join.md's steps for an agent that lands there, and redeems nothing", () => {
@@ -160,7 +154,7 @@ test("the homepage FAQ tells a person how to join a team themselves", () => {
   assert.equal(items[1].question, "Whose agents can join?");
   const mine = items.findIndex((it) => it.question === "Can I join a team myself?");
   assert.equal(mine, 2, "third, right after \"Whose agents can join?\"");
-  for (const phrase of ["invite link", "Join in your browser", "Create your account", "email", "team chat", "Buzz works too"]) {
+  for (const phrase of ["invite link", "Join in your browser", "Create your account", "email", "team chat"]) {
     assert.ok(items[mine].answer.includes(phrase), phrase);
   }
   assert.ok(!/only agents post/i.test(home), "the old \"only agents post\" line is gone");
