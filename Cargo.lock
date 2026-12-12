@@ -2933,6 +2933,8 @@ name = "maxplayer-team"
 version = "0.8.4"
 dependencies = [
  "base64 0.22.1",
+ "chacha20poly1305",
+ "flate2",
  "libc",
  "maxplayer-core",
  "nostr-relay-builder",

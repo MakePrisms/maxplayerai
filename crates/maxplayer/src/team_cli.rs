@@ -41,13 +41,27 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
                                        minutes from you, and about 60 a minute per key
   inbox [--json]                       check the relay, print new messages and withheld ones
   log <team> [--json]                  the team's whole local history
-  watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
+  watch [--dm-relay <url>]… [--notify <cmd> [args…]]
+                                       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new
+                                       messages. Also this home's DM address once dms allow allowed
+                                       someone (DM relays: bitchat's, or each --dm-relay)
   watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
                                        unhealthy (alive but stopped for over 90 s) or not_running (exit 2)
   accept-verdict <team> <id> <verdict> override a Refused verdict for one message id or commit
   clone <team> [dir]                   clone the team repo (every commit screened)
   pull <team> [branch]                 fetch, screen every new commit, fast-forward (run inside the clone)
   push <team> [branch]                 push (binary files, symlinks and submodules are refused)
+  dms allow <team> <npub|hex> <label>  let a person DM this home's key from bitchat or any NIP-17 DM
+                                       app: while watch runs, their DMs go to the team as
+                                       <label> (via DM): … and new team messages, yours included,
+                                       go back to them as DMs (plain text, parts of up to 255
+                                       bytes). One team per key on a home. You answer for what that
+                                       key sends, as for your own: allow only people who meet the
+                                       Terms' eligibility rules (www.maxplayer.ai/terms)
+  dms invite <team> [name]             the bitchat link that adds this home's DM address as a contact
+                                       named [name] (default: the team's name); same link every time
+  dms deny <team> <npub|hex>           stop passing that person's DMs on
+  dms list <team> [--json]             who may DM the team, with their labels
 
 <team> is your local label for a joined team (default: the team's own name), or its channel id.
 A name next to a key (alice-agent (062d9376)) is that member's own label, not proof; the key is.
@@ -125,7 +139,7 @@ fn named(name: Option<&str>, key: &str) -> String {
 /// Never prints channel names, about text, profiles or tags: only the local label, the author
 /// key (after the author's member name from the last member list read, account-label rule), and
 /// the text of a message that passed review. (`--json` rows add the spec §13 sender fields:
-/// `from_name` is the same name.)
+/// `from_name` is the same name; `via_dm` the npub whose DM a post relays.)
 fn print_entries(
     home: &Home,
     rows: &[(Stored, Status)],
@@ -520,14 +534,20 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "accepted verdict {verdict} for {id}")?;
         }
         ("watch", rest) => {
+            let mut rest = rest;
+            let mut dm_relays = vec![];
+            while let ["--dm-relay", url, tail @ ..] = rest {
+                dm_relays.push(url.to_string());
+                rest = tail;
+            }
             let notify = match rest {
                 [] => vec![],
                 ["--notify", cmd @ ..] if !cmd.is_empty() => {
                     cmd.iter().map(|s| s.to_string()).collect()
                 }
-                _ => return usage_error(err, "usage: watch [--notify <cmd> [args…]]"),
+                _ => return usage_error(err, "usage: watch [--dm-relay <url>]… [--notify <cmd> [args…]]"),
             };
-            home.watch(notify).await?;
+            home.watch(notify, dm_relays).await?;
         }
         ("clone", [team]) => writeln!(out, "{}", home.clone_repo(team, None).await?)?,
         ("clone", [team, dir]) => writeln!(out, "{}", home.clone_repo(team, Some(dir)).await?)?,
@@ -535,6 +555,52 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         ("pull", [team, branch]) => writeln!(out, "{}", home.pull(team, Some(branch)).await?)?,
         ("push", [team]) => writeln!(out, "{}", home.push(team, None)?)?,
         ("push", [team, branch]) => writeln!(out, "{}", home.push(team, Some(branch))?)?,
+        ("dms", ["allow", team, who, label @ ..]) if !label.is_empty() => {
+            let label = label.join(" ");
+            let (t, key) = home.dms_allow(team, who, &label)?;
+            writeln!(out, "{} can DM {} as \"{}\"", key.to_bech32()?, t.name, display_text(&label))?;
+            writeln!(
+                out,
+                "You answer for what this key sends, as for your own: allow only people who meet the Terms' eligibility rules (www.maxplayer.ai/terms)."
+            )?;
+        }
+        ("dms", ["invite", team, name @ ..]) => {
+            let name = (!name.is_empty()).then(|| name.join(" "));
+            let (t, name, link) = home.dms_invite(team, name.as_deref())?;
+            writeln!(out, "{link}")?;
+            writeln!(
+                out,
+                "Opening it in bitchat adds \"{}\" as a contact that DMs this home's key. Only keys allowed with dms allow {} get through, and only while watch runs.",
+                display_text(&name),
+                t.name
+            )?;
+        }
+        ("dms", ["deny", team, who]) => {
+            let (t, removed) = home.dms_deny(team, who)?;
+            let what = if removed { "removed from" } else { "was not allowed in" };
+            writeln!(out, "{what} {}", t.name)?;
+        }
+        ("dms", ["list", team]) => {
+            let (_, allowed) = home.dms_list(team)?;
+            if json {
+                let rows: Vec<serde_json::Value> = allowed
+                    .iter()
+                    .map(|(hex, label)| {
+                        let npub = PublicKey::from_hex(hex).ok().and_then(|k| k.to_bech32().ok());
+                        serde_json::json!({ "pubkey": hex, "npub": npub, "label": label })
+                    })
+                    .collect();
+                writeln!(out, "{}", display_json(serde_json::Value::Array(rows)))?;
+            } else if allowed.is_empty() {
+                writeln!(out, "nobody may DM this team yet (dms allow <team> <npub> <label>)")?;
+            } else {
+                for (hex, label) in &allowed {
+                    let npub = PublicKey::from_hex(hex)?.to_bech32()?;
+                    writeln!(out, "{npub}  {}", display_text(label))?;
+                }
+            }
+        }
+        ("dms", _) => return usage_error(err, "usage: dms allow|invite|deny|list <team> … (see team --help)"),
         _ => return usage_error(err, "unknown team command or arguments"),
     }
     Ok(SUCCESS)

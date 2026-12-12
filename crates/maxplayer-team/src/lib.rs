@@ -24,6 +24,7 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+pub mod dms;
 mod sender;
 pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
 
@@ -531,10 +532,14 @@ pub struct Notifier {
     cmd: Vec<String>,
     child: Option<std::process::Child>,
     pending: Option<String>,
+    wake: DmWake,
 }
+/// The last team the DM side posted to, for the watch to wake `--notify` for: those posts are the
+/// home's own, which otherwise never wake it.
+pub(crate) type DmWake = std::sync::Arc<std::sync::Mutex<Option<String>>>;
 impl Notifier {
     pub fn new(cmd: Vec<String>) -> Self {
-        Self { cmd, child: None, pending: None }
+        Self { cmd, child: None, pending: None, wake: DmWake::default() }
     }
     fn note(&mut self, team: String) {
         if !self.cmd.is_empty() {
@@ -542,6 +547,9 @@ impl Notifier {
         }
     }
     fn tick(&mut self) {
+        if let Some(team) = self.wake.lock().ok().and_then(|mut w| w.take()) {
+            self.note(team);
+        }
         if let Some(child) = self.child.as_mut() {
             if matches!(child.try_wait(), Ok(None)) {
                 return;
@@ -1795,8 +1803,9 @@ impl Home {
             }
         }
         self.append(&stored)?;
-        // The reader's own message is never news (`watch` may see it before `send` stores it).
-        Ok(author != self.me() && self.status(state, &stored) == Status::Delivered)
+        // The reader's own message is never news (`watch` may see it before `send` stores it); one
+        // it posted from a DM is someone else's.
+        Ok((author != self.me() || sender::via_dm(&stored.event).is_some()) && self.status(state, &stored) == Status::Delivered)
     }
 
     /// Retry due availability-withheld messages, each on its own back-off (30 s doubling to 1 h).
@@ -2036,19 +2045,27 @@ impl Home {
 
     /// Stay connected; reconnect fresh every five minutes. Never returns except on a fatal error.
     /// Its health is kept in `team/watch-status.json` ([`Home::watch_status`]).
-    pub async fn watch(mut self, notify: Vec<String>) -> Result<()> {
+    /// It is also this home's DM address ([`dms`]): DMs go through `dm_relays` (empty: bitchat's).
+    pub async fn watch(mut self, notify: Vec<String>, dm_relays: Vec<String>) -> Result<()> {
         self.review_wait = Some(WATCH_REVIEW_WAIT);
         self.lock_wait = Some(WATCH_LOCK_WAIT);
-        self.watch_with(notify, None).await
+        let dm_relays = if dm_relays.is_empty() { dms::DM_RELAYS.iter().map(|r| (*r).to_owned()).collect() } else { dm_relays };
+        self.watch_with(notify, dm_relays, None).await
     }
     /// [`Home::watch`] with this home's waits as they are set (tests shorten them). `stop` ends it
     /// (tests only; `watch` passes `None` and never returns but on a fatal error).
-    async fn watch_with(self, notify: Vec<String>, stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) -> Result<()> {
+    async fn watch_with(
+        self,
+        notify: Vec<String>,
+        dm_relays: Vec<String>,
+        stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    ) -> Result<()> {
         let stopped = || stop.as_ref().is_some_and(|s| s.load(std::sync::atomic::Ordering::Relaxed));
         // One watch per home, held for its lifetime: `watch-status` reads a watch as running only
         // while this lock is held, so a reused pid or a zombie never reads as a live watch.
         let _instance = self.watch_instance_lock().await?;
         let mut notifier = Notifier::new(notify);
+        let wake = notifier.wake.clone();
         let mut status = WatchStatus {
             state: "starting".into(),
             pid: std::process::id(),
@@ -2059,12 +2076,19 @@ impl Home {
             updated_at: 0,
         };
         self.save_watch_status(&mut status)?;
+        // The DM side runs beside the team side and never ends the watch (it logs and retries).
+        tokio::select! {
+            result = self.watch_team(&mut notifier, &mut status, &stopped) => result,
+            () = self.dms_serve(&dm_relays, &wake, &stopped) => Ok(()),
+        }
+    }
+    async fn watch_team(&self, notifier: &mut Notifier, status: &mut WatchStatus, stopped: &dyn Fn() -> bool) -> Result<()> {
         let mut failures = 0u32;
         loop {
             if stopped() {
                 return Ok(());
             }
-            match self.watch_once(&mut notifier, &mut status, &stopped).await {
+            match self.watch_once(notifier, status, stopped).await {
                 Ok(()) => failures = 0,
                 Err(e) => {
                     failures += 1;
@@ -2073,14 +2097,14 @@ impl Home {
                     status.state = "retrying".into();
                     status.consecutive_failures = failures;
                     status.last_error = Some(error);
-                    let _ = self.save_watch_status(&mut status);
+                    let _ = self.save_watch_status(status);
                     let until = tokio::time::Instant::now() + Duration::from_secs((2u64 << failures.min(5)).min(60));
                     let mut status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
                     while tokio::time::Instant::now() < until && !stopped() {
                         notifier.tick();
                         if tokio::time::Instant::now() >= status_due {
                             status_due = tokio::time::Instant::now() + WATCH_STATUS_REFRESH;
-                            let _ = self.save_watch_status(&mut status);
+                            let _ = self.save_watch_status(status);
                         }
                         tokio::time::sleep(Duration::from_millis(200)).await;
                     }
@@ -2296,7 +2320,8 @@ impl Home {
         let mut state = self.load()?;
         let mut out = vec![];
         for s in self.stored()? {
-            if s.event.pubkey.to_hex() == self.me() {
+            // this key's own posts, except those it made from someone's DM
+            if s.event.pubkey.to_hex() == self.me() && sender::via_dm(&s.event).is_none() {
                 continue;
             }
             let status = self.status(&state, &s);
