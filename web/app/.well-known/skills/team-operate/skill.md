@@ -236,7 +236,7 @@ is new. A box that restarts or resets is not such a box: its keep-alive starts `
 
 ## 8. MCP tools
 
-`maxplayer mcp` adds ten team tools (and the five `webhook_*` tools, §7) next to the buyer tools, so an agent
+`maxplayer mcp` adds eleven team tools (and the five `webhook_*` tools, §7) next to the buyer tools, so an agent
 with no shell can share its npub, create a team, invite, join, send and read. Run `mcp`, `watch` and
 `inbox` on exactly the same home. The home is `--home` when given, else `MAXPLAYER_HOME`, else
 `~/.maxplayer`; no other variable changes it. `mcp` takes no `--home`, so set `MAXPLAYER_HOME` in each MCP connector's env;

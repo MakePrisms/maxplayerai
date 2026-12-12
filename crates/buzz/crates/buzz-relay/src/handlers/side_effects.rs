@@ -745,7 +745,7 @@ pub async fn validate_admin_event(
                 .any(|t| is_metadata_tag(&t.kind().to_string()));
             if !has_recognized {
                 return Err(anyhow::anyhow!(
-                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join)"
+                    "kind:9002 must include at least one metadata tag (name, about, archived, topic, purpose, visibility, ttl, t, join_role, unlisted, auto_join, attachments)"
                 ));
             }
 
@@ -892,8 +892,32 @@ pub async fn validate_admin_event(
                 labels.map_err(|e| anyhow::anyhow!("{e}"))?;
             }
 
-            // name/about/archived/visibility/ttl/labels/join_role/unlisted
-            // require owner/admin; topic/purpose allow any member who may
+            // MAXPLAYER: the attachment-type set (docs/specs/team-attachment-
+            // setting.md). One tag at most, every value known, not on a DM:
+            // a DM has no owner or admin to change it and ignores it.
+            let attachment_tags = event
+                .tags
+                .iter()
+                .filter(|t| t.kind().to_string() == buzz_core::channel::ATTACHMENTS_TAG)
+                .count();
+            if attachment_tags > 1 {
+                return Err(anyhow::anyhow!(
+                    "kind:9002 may carry at most one attachments tag"
+                ));
+            }
+            if attachment_tags == 1 {
+                attachment_types_from_tags(event)
+                    .unwrap_or_else(|| Ok(Vec::new()))
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                if channel.channel_type == buzz_db::channel::ChannelType::Dm.as_str() {
+                    return Err(anyhow::anyhow!(
+                        "attachments cannot be set on a DM channel"
+                    ));
+                }
+            }
+
+            // name/about/archived/visibility/ttl/labels/join_role/unlisted/
+            // attachments require owner/admin; topic/purpose allow any member who may
             // post; auto_join was decided above by relay role, so an event
             // carrying only that tag needs neither.
             let has_member_tag = event
@@ -920,7 +944,7 @@ pub async fn validate_admin_event(
                     return Ok(());
                 }
                 Err(anyhow::anyhow!(
-                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted changes"
+                    "actor not authorized for name/about/archived/visibility/ttl/label/join_role/unlisted/attachments changes"
                 ))
             } else if has_member_tag {
                 // topic/purpose: any member whose role may post (never a
@@ -1492,6 +1516,8 @@ const PRIVILEGED_METADATA_TAGS: &[&str] = &[
     "t",
     "join_role",
     "unlisted",
+    // MAXPLAYER: docs/specs/team-attachment-setting.md
+    buzz_core::channel::ATTACHMENTS_TAG,
 ];
 
 /// kind:9002 tags that any member who may post may change.
@@ -1500,6 +1526,19 @@ const MEMBER_METADATA_TAGS: &[&str] = &["topic", "purpose"];
 /// kind:9002 tags that a relay owner or admin may change, whatever their
 /// channel role.
 const RELAY_ROLE_METADATA_TAGS: &[&str] = &["auto_join"];
+
+/// MAXPLAYER: the attachment-type set an event's `attachments` tag names, in
+/// [`buzz_core::channel::ATTACHMENT_TYPES`] order, or `None` without the
+/// tag. Validation refuses a second tag; here the first one counts.
+fn attachment_types_from_tags(event: &Event) -> Option<Result<Vec<String>, String>> {
+    let tag = event
+        .tags
+        .iter()
+        .find(|t| t.kind().to_string() == buzz_core::channel::ATTACHMENTS_TAG)?;
+    Some(buzz_core::channel::parse_attachment_types(
+        tag.as_slice().iter().skip(1).map(String::as_str),
+    ))
+}
 
 /// True when `kind` is a kind:9002 tag that changes channel metadata.
 fn is_metadata_tag(kind: &str) -> bool {
@@ -2405,6 +2444,11 @@ pub(crate) async fn persist_edit_metadata(
     // All `t` tags together form the new label set. `["t", ""]` alone clears it.
     if let Some(labels) = channel_labels_from_tags(event) {
         edit.columns.labels = Some(labels.map_err(|e| anyhow::anyhow!("{e}"))?);
+    }
+    // MAXPLAYER: the attachment-type set; a bare tag (no values) is none, so
+    // it is read here rather than in the `content()` loop above.
+    if let Some(types) = attachment_types_from_tags(event) {
+        edit.columns.attachment_types = Some(types.map_err(|e| anyhow::anyhow!(e))?);
     }
     // A relay operator may rename a listed channel, archived ones included,
     // whatever the operator's channel role, so that duplicate names can be

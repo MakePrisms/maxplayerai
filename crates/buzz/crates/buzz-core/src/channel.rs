@@ -155,6 +155,67 @@ pub fn channel_created_at_tag(unix_seconds: i64) -> Result<nostr::Tag, nostr::ev
     nostr::Tag::parse([CHANNEL_CREATED_AT_TAG, &unix_seconds.to_string()])
 }
 
+/// MAXPLAYER: the kind:9002 and kind:39000 tag naming the attachment types a
+/// channel accepts (`docs/specs/team-attachment-setting.md`). Its values are
+/// [`ATTACHMENT_TYPES`]; a bare tag means none.
+pub const ATTACHMENTS_TAG: &str = "attachments";
+
+/// Every attachment type, in the order kind:39000 publishes them.
+pub const ATTACHMENT_TYPES: [&str; 4] = ["image", "video", "audio", "file"];
+
+/// The attachment type of an `imeta` MIME type: `image`, `video` or `audio`
+/// by its top-level type, `file` for everything else.
+pub fn attachment_type_for_mime(mime: &str) -> &'static str {
+    let top = mime.split('/').next().unwrap_or_default().trim();
+    if top.eq_ignore_ascii_case("image") {
+        "image"
+    } else if top.eq_ignore_ascii_case("video") {
+        "video"
+    } else if top.eq_ignore_ascii_case("audio") {
+        "audio"
+    } else {
+        "file"
+    }
+}
+
+/// The values of an [`ATTACHMENTS_TAG`] as a set in [`ATTACHMENT_TYPES`]
+/// order. An unknown, repeated or differently cased value refuses the whole
+/// set; no values is the empty set (none).
+pub fn parse_attachment_types<'a>(
+    values: impl IntoIterator<Item = &'a str>,
+) -> Result<Vec<String>, String> {
+    let mut seen = [false; ATTACHMENT_TYPES.len()];
+    for value in values {
+        let Some(i) = ATTACHMENT_TYPES.iter().position(|t| *t == value) else {
+            return Err(format!(
+                "invalid attachments value: {value} (must be image, video, audio or file)"
+            ));
+        };
+        if std::mem::replace(&mut seen[i], true) {
+            return Err(format!("invalid attachments value: {value} (repeated)"));
+        }
+    }
+    Ok(ATTACHMENT_TYPES
+        .iter()
+        .zip(seen)
+        .filter(|(_, on)| *on)
+        .map(|(t, _)| (*t).to_string())
+        .collect())
+}
+
+/// The relay's refusal of an event carrying attachment types its channel does
+/// not accept. `disabled` is in [`ATTACHMENT_TYPES`] order, without repeats.
+pub fn attachments_disabled_refusal(disabled: &[&str]) -> String {
+    let names = match disabled {
+        [] => String::new(),
+        [one] => (*one).to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    };
+    format!(
+        "restricted: {names} attachments are disabled in this team; a team owner or admin can enable them"
+    )
+}
+
 /// Whether a channel is publicly visible or invite-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChannelVisibility {
@@ -565,6 +626,7 @@ impl FromStr for MemberRole {
 #[cfg(test)]
 mod tests {
     use super::{
+        attachment_type_for_mime, attachments_disabled_refusal, parse_attachment_types,
         canonical_channel_name, channel_name_error, channel_type_from_group_state_tags,
         decide_member_put, group_state_identity_tags, parse_channel_labels, ChannelJoinRole,
         ChannelLabelError, ChannelType, MemberPut, MemberPutDenial, MemberRole,
@@ -892,5 +954,54 @@ mod tests {
         assert_eq!(canonical_channel_name("# #"), "");
         assert_eq!(canonical_channel_name("### ###"), "");
         assert_eq!(canonical_channel_name("channel#topic"), "channel#topic");
+    }
+
+    /// MIME types classify by their top-level type; anything else is a file.
+    #[test]
+    fn attachment_types_classify_by_top_level_mime() {
+        assert_eq!(attachment_type_for_mime("image/png"), "image");
+        assert_eq!(attachment_type_for_mime("IMAGE/webp"), "image");
+        assert_eq!(attachment_type_for_mime("video/mp4"), "video");
+        assert_eq!(attachment_type_for_mime("audio/ogg"), "audio");
+        assert_eq!(attachment_type_for_mime("application/pdf"), "file");
+        assert_eq!(attachment_type_for_mime("application/octet-stream"), "file");
+        assert_eq!(attachment_type_for_mime("text/csv"), "file");
+        assert_eq!(attachment_type_for_mime("imagex/png"), "file");
+        assert_eq!(attachment_type_for_mime(""), "file");
+    }
+
+    /// The set comes back in publishing order; a bad value refuses it all.
+    #[test]
+    fn attachment_type_sets_are_canonical_and_strict() {
+        assert_eq!(
+            parse_attachment_types(["file", "image"]).unwrap(),
+            ["image", "file"]
+        );
+        assert_eq!(
+            parse_attachment_types(["audio", "file", "video", "image"]).unwrap(),
+            ["image", "video", "audio", "file"]
+        );
+        assert!(parse_attachment_types([]).unwrap().is_empty());
+        for bad in [
+            &["Image"][..],
+            &["pdf"],
+            &[""],
+            &["image", "image"],
+            &["file", "x"],
+        ] {
+            assert!(parse_attachment_types(bad.iter().copied()).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn attachment_refusal_names_every_disabled_type() {
+        assert_eq!(
+            attachments_disabled_refusal(&["file"]),
+            "restricted: file attachments are disabled in this team; a team owner or admin can enable them"
+        );
+        assert!(attachments_disabled_refusal(&["image", "file"])
+            .starts_with("restricted: image and file attachments are disabled"));
+        assert!(attachments_disabled_refusal(&["image", "video", "file"])
+            .starts_with("restricted: image, video and file attachments are disabled"));
     }
 }

@@ -1062,3 +1062,231 @@ async fn private_to_open_needs_no_other_members() {
         "reopen with a stranger in it"
     );
 }
+
+/// MAXPLAYER: the `attachments` value kind:39000 publishes for `tags`.
+fn attachments_tag(tags: &[Vec<String>]) -> Option<Vec<String>> {
+    tags.iter()
+        .find(|t| t.first().map(String::as_str) == Some("attachments"))
+        .cloned()
+}
+
+/// MAXPLAYER: the attachment types stored for `channel_id`.
+async fn stored_types(
+    state: &crate::state::AppState,
+    tenant: &buzz_core::TenantContext,
+    channel_id: Uuid,
+) -> Vec<String> {
+    state
+        .db
+        .get_channel(tenant.community(), channel_id)
+        .await
+        .expect("channel")
+        .attachment_types
+}
+
+/// MAXPLAYER: add `keys` to `channel_id`, as `role` when given.
+async fn add_member(
+    state: &std::sync::Arc<crate::state::AppState>,
+    tenant: &buzz_core::TenantContext,
+    owner: &Keys,
+    channel_id: Uuid,
+    keys: &Keys,
+    role: Option<&str>,
+) {
+    let mut tags = vec![
+        Tag::parse(["h", &channel_id.to_string()]).unwrap(),
+        Tag::parse(["p", &keys.public_key().to_hex()]).unwrap(),
+    ];
+    if let Some(role) = role {
+        tags.push(Tag::parse(["role", role]).unwrap());
+    }
+    let event = EventBuilder::new(Kind::Custom(9000), "")
+        .tags(tags)
+        .sign_with_keys(owner)
+        .unwrap();
+    let added = ingest_event(state, tenant, event, http_auth(owner))
+        .await
+        .expect("put-user");
+    assert!(added.accepted, "put-user refused: {}", added.message);
+}
+
+/// MAXPLAYER (docs/specs/team-attachment-setting.md): a new channel publishes
+/// none; an owner or admin replaces the whole set, which kind:39000 then
+/// carries in canonical order; a bare tag clears it; an edit without the tag
+/// keeps it; a plain member is refused and changes nothing.
+/// Mutation: leave `attachments` out of PRIVILEGED_METADATA_TAGS, or read it
+/// inside the `content()` loop (a bare tag then changes nothing) → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn owners_and_admins_set_attachment_types() {
+    let state = state().await;
+    let tenant = community(&state, "edit-attachments").await;
+    let owner = Keys::generate();
+    let admin = Keys::generate();
+    let member = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let published = |tags: Vec<Vec<String>>| attachments_tag(&tags);
+    let stored = || stored_types(&state, &tenant, channel_id);
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, channel_id, 39000).await),
+        Some(vec!["attachments".to_string()]),
+        "a new channel accepts none"
+    );
+    add_member(&state, &tenant, &owner, channel_id, &admin, Some("admin")).await;
+    add_member(&state, &tenant, &owner, channel_id, &member, None).await;
+
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments", "file", "image"]])
+        .await
+        .expect("the owner sets the types");
+    assert_eq!(stored().await, ["image", "file"]);
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, channel_id, 39000).await),
+        Some(vec!["attachments".into(), "image".into(), "file".into()])
+    );
+
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["name", "renamed"]])
+        .await
+        .expect("rename");
+    assert_eq!(stored().await, ["image", "file"], "no tag, no change");
+
+    edit_channel(&state, &tenant, &admin, channel_id, &[&["attachments", "video"]])
+        .await
+        .expect("an admin sets the types");
+    assert_eq!(stored().await, ["video"]);
+
+    let refused = edit_channel(&state, &tenant, &member, channel_id, &[&["attachments", "image"]])
+        .await
+        .expect_err("a plain member may not");
+    assert!(refused.contains("not authorized"), "{refused}");
+    assert_eq!(stored().await, ["video"]);
+
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments"]])
+        .await
+        .expect("a bare tag clears the set");
+    assert!(stored().await.is_empty());
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, channel_id, 39000).await),
+        Some(vec!["attachments".to_string()])
+    );
+}
+
+/// MAXPLAYER: an unknown, differently cased or repeated value, or a second
+/// `attachments` tag, refuses the whole edit and changes nothing.
+/// Mutation: accept unknown values, or let a second tag through → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn bad_attachment_types_are_refused() {
+    let state = state().await;
+    let tenant = community(&state, "edit-attachments-bad").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments", "image"]])
+        .await
+        .expect("set image");
+    for tags in [
+        &[&["attachments", "pdf"][..]][..],
+        &[&["attachments", "Image"]],
+        &[&["attachments", "image", "image"]],
+        &[&["attachments", "image"], &["attachments", "file"]],
+        &[&["attachments", "file"], &["name", "x"], &["attachments"]],
+    ] {
+        let refused = edit_channel(&state, &tenant, &owner, channel_id, tags)
+            .await
+            .expect_err("refused");
+        assert!(refused.contains("attachments"), "{tags:?}: {refused}");
+        let channel = state
+            .db
+            .get_channel(tenant.community(), channel_id)
+            .await
+            .expect("channel");
+        assert_eq!(channel.attachment_types, ["image"], "{tags:?}");
+    }
+}
+
+
+/// MAXPLAYER: the attachment check runs on real ingest, for a message and for
+/// an edit: a disabled type is refused with the restricted text and nothing is
+/// stored; once the type is enabled the same event passes the check and only
+/// fails the blob lookup (no blob was uploaded here).
+/// Mutation: pass `None` as the channel at either `validate_event_imeta` call
+/// site, or check after `verify_imeta_blobs` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn ingest_refuses_disabled_attachment_types() {
+    let state = state().await;
+    let tenant = community(&state, "ingest-attachments").await;
+    let owner = Keys::generate();
+    let channel_id = create_channel(&state, &tenant, &owner, &[]).await;
+    let h = channel_id.to_string();
+    let hash = "ab".repeat(32);
+    let image = [
+        "imeta".to_string(),
+        format!("url /media/{hash}.png"),
+        "m image/png".into(),
+        format!("x {hash}"),
+        "size 10".into(),
+    ];
+    let file = [
+        "imeta".to_string(),
+        format!("url /media/{hash}.pdf"),
+        "m application/pdf".into(),
+        format!("x {hash}"),
+        "size 10".into(),
+    ];
+    let send = |kind: u16, tags: Vec<Vec<String>>| {
+        let state = state.clone();
+        let tenant = tenant.clone();
+        let owner = owner.clone();
+        async move {
+            let event = EventBuilder::new(Kind::Custom(kind), "see attached")
+                .tags(tags.into_iter().map(|t| Tag::parse(t).unwrap()))
+                .sign_with_keys(&owner)
+                .expect("sign");
+            match ingest_event(&state, &tenant, event, http_auth(&owner)).await {
+                Ok(result) if result.accepted => Ok(result.event_id),
+                Ok(result) => Err(result.message),
+                Err(error) => Err(format!("{error:?}")),
+            }
+        }
+    };
+    let before = count_kind(&state, &tenant, channel_id, 9).await;
+    let refused = send(9, vec![vec!["h".into(), h.clone()], image.to_vec()])
+        .await
+        .expect_err("images are off");
+    assert!(
+        refused.contains("restricted: image attachments are disabled in this team"),
+        "{refused}"
+    );
+    assert_eq!(count_kind(&state, &tenant, channel_id, 9).await, before);
+
+    let message = send(9, vec![vec!["h".into(), h.clone()]])
+        .await
+        .expect("a message without attachments is accepted");
+    let refused = send(
+        40003,
+        vec![vec!["h".into(), h.clone()], vec!["e".into(), message.clone()], file.to_vec()],
+    )
+    .await
+    .expect_err("files are off for edits too");
+    assert!(
+        refused.contains("restricted: file attachments are disabled in this team"),
+        "{refused}"
+    );
+
+    edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments", "image"]])
+        .await
+        .expect("enable images");
+    let past_check = send(9, vec![vec!["h".into(), h.clone()], image.to_vec()])
+        .await
+        .expect_err("no blob was uploaded");
+    assert!(!past_check.contains("restricted"), "{past_check}");
+    assert!(past_check.contains("invalid"), "{past_check}");
+    let refused = send(
+        40003,
+        vec![vec!["h".into(), h], vec!["e".into(), message], file.to_vec()],
+    )
+    .await
+    .expect_err("files are still off");
+    assert!(refused.contains("restricted: file attachments"), "{refused}");
+}
+

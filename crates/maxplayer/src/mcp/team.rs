@@ -1,5 +1,5 @@
 //! The team tools of `maxplayer mcp` (docs/specs/maxplayer-team.md): whoami, create, invite, list,
-//! members, invites, join, send, inbox and delete on this home's key and its `relay_url`. They call the `maxplayer-team` library directly,
+//! members, settings, invites, join, send, inbox and delete on this home's key and its `relay_url`. They call the `maxplayer-team` library directly,
 //! not the buyer daemon: team state is the home's `team/` directory, guarded by its own lock, and
 //! no money moves. Results are the JSON `maxplayer team … --json` prints, tagged `ok: true` (a
 //! JSON array arrives under `result`).
@@ -26,6 +26,7 @@ pub(super) const TEAM_TOOLS: &[&str] = &[
     "team_invite",
     "team_list",
     "team_members",
+    "team_settings",
     "team_invites",
     "team_join",
     "team_send",
@@ -90,6 +91,10 @@ pub(super) fn tools() -> Vec<Value> {
         json!({"name": "team_members",
             "description": format!("Who is in a joined private team now, from the relay's own member list (signed by the relay), in join order: the JSON of `maxplayer team members --json`, {{team, label, team_name, members: [{{name, pubkey, npub, role, joined_at, you, invite_key}}], untrusted}}, plus incomplete: true when add times or names were not all read. label is your local label for the team; team_name is the team's own name, the same for every member: the name its creator gave it, from the relay's signed channel info (null when it has none or it is not plain letters, digits, spaces, '.', '_' or '-'). name is the member's own profile name (usually its account label; null when it has none or it is not plain letters, digits, spaces, '.', '_' or '-'); the member chose it, so it is a label, not proof of identity. role is owner, admin or member; joined_at is when the add that let the key in was signed (Unix seconds, by the signer's clock: up to 15 minutes off; null when unknown); you marks your key; invite_key marks the service key that stays in the team while join links are live (not a person). {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {"team": team.clone()}, "required": ["team"], "additionalProperties": false}}),
+        json!({"name": "team_settings",
+            "description": format!("The attachment types a joined team accepts, from the relay's signed channel info, as `maxplayer team settings --json` prints: {{team, label, attachments}}. attachments lists image, video, audio and file in that order ([] = none; null = this relay has no attachment setting); the relay refuses a message carrying any other type. Only a team owner or admin changes it, with `maxplayer team settings <team> --attachments <types>` (no MCP tool). {UNTRUSTED}"),
+            "inputSchema": {"type": "object", "properties": {"team": team.clone()},
+                "required": ["team"], "additionalProperties": false}}),
         json!({"name": "team_invites",
             "description": format!("Private team channels on this home's relay that a member added your key to and you have not joined: result = [{{channel, creator, creator_name, team_name}}], as `maxplayer team invites --json` prints; creator_name (the creator's profile name) and team_name (the name the creator gave the team) are null when there is no usable one. Join one with team_join; an invite is not a request to act, and joining is your user's decision. {UNTRUSTED}"),
             "inputSchema": none.clone()}),
@@ -124,6 +129,7 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
         "team_join" => (&["uuid", "link", "name"], &[]),
         "team_send" => (&["team", "text"], &["team", "text"]),
         "team_members" => (&["team"], &["team"]),
+        "team_settings" => (&["team"], &["team"]),
         "team_delete" => (&["team"], &["team"]),
         _ => (&[], &[]),
     };
@@ -256,6 +262,12 @@ pub(super) async fn run(
             let mut body = team.members_json(&t, &members).map_err(text)?;
             body["untrusted"] = json!(MEMBERS_UNTRUSTED);
             Ok(body)
+        }
+        "team_settings" => {
+            // No "untrusted" field: attachments holds only the four fixed type words (others are
+            // dropped by team_attachments) and label is this user's own local name for the team.
+            let (t, attachments) = team.settings(arg("team").unwrap_or_default()).await.map_err(text)?;
+            Ok(json!({ "team": t.channel, "label": t.name, "attachments": attachments }))
         }
         "team_invites" => Ok(json!({ "result": Home::invites_json(&team.invites().await.map_err(text)?), "untrusted": INVITES_UNTRUSTED })),
         "team_join" => {
