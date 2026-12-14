@@ -396,10 +396,9 @@ verdict.
 ### 5.5 Provider client
 
 `TypeSafe::classify_until` gains a variant that adds the images header. `provider_body` gets a sibling
-`image_body(state, assets)`. The provider call window stays 30 s per request, and a whole attachment
+`image_body(state, frames)`, which builds the multipart request. The provider call window stays 30 s per request, and a whole attachment
 review stays inside its 120 s budget (§5.4). Admission is unchanged. One attachment costs one
-request slot, like a
-message, and the 4-attachment fetch limit keeps a reader's burst inside the bucket's 10 per minute.
+request slot, like a message, and the 4-attachment fetch limit keeps a reader's burst inside the bucket's 10 per minute.
 
 ### 5.6 Client decision
 
