@@ -7,6 +7,13 @@
 //! signs registration requests. Only a relay member can call them; an agent only ever reads or
 //! changes its own registration.
 //!
+//! Presets: `generic` (the default, the v1 signed ping) or `claude-routine`, which has the relay
+//! fire a Claude Code cloud scheduled task's API trigger with that task's bearer token
+//! (`docs/specs/webhook-presets.md`). A [`Token`] is handled like a secret: read from a file
+//! ([`read_token_file`]) or a named variable ([`token_from_env`]), never printed, never returned.
+//! The preset and token fields are sent only when the caller chose them, so a `generic` request
+//! is byte-for-byte the v1 body and keeps working against relays that refuse unknown fields.
+//!
 //! Secrets: a webhook secret is never taken from a command-line value, never printed and never
 //! returned inline by the MCP tools. A caller supplies one from a file ([`read_secret_file`]) or a
 //! named environment variable ([`secret_from_env`]); otherwise the relay generates one and
@@ -45,6 +52,18 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 /// The variable `--secret-env` is meant for. It is reserved in the home's `MAXPLAYER_*` config
 /// layer, so exporting it does not make every `maxplayer` command refuse an unknown config field.
 pub const SECRET_ENV: &str = "MAXPLAYER_WEBHOOK_SECRET";
+/// The variable `--token-env` is meant for, reserved like [`SECRET_ENV`].
+pub const TOKEN_ENV: &str = "MAXPLAYER_WEBHOOK_TOKEN";
+/// The v1 preset: a signed ping to any https URL.
+pub const PRESET_GENERIC: &str = "generic";
+/// Fire a Claude Code cloud scheduled task's API trigger.
+pub const PRESET_CLAUDE_ROUTINE: &str = "claude-routine";
+/// Every preset, in help order.
+pub const PRESETS: &[&str] = &[PRESET_GENERIC, PRESET_CLAUDE_ROUTINE];
+/// Accepted token lengths and prefix, as the relay checks them.
+pub const MIN_TOKEN_LEN: usize = 16;
+pub const MAX_TOKEN_LEN: usize = 1024;
+pub const TOKEN_PREFIX: &str = "sk-ant-";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// `test` waits for the relay's own 10 s delivery attempt, so the whole call gets more than that.
@@ -71,6 +90,61 @@ impl std::fmt::Debug for Secret {
     }
 }
 
+/// A `claude-routine` bearer token (the task's API trigger token). `Debug` never shows it; read it
+/// with [`Token::expose`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Token(String);
+
+impl Token {
+    /// Validate a token: 16 to 1024 printable ASCII characters, no whitespace, `sk-ant-…`.
+    pub fn new(value: String) -> Result<Self, WebhookError> {
+        validate_token(&value).map_err(|why| WebhookError::Input(why.to_owned()))?;
+        Ok(Self(value))
+    }
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for Token {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Token(<redacted>)")
+    }
+}
+
+/// The relay's rule for a `claude-routine` token. The error never contains the token.
+pub fn validate_token(token: &str) -> Result<(), &'static str> {
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err(
+            "a claude-routine token must be 16 to 1024 printable characters with no spaces",
+        );
+    }
+    if !token.starts_with(TOKEN_PREFIX) {
+        return Err(
+            "a claude-routine token is the task's API trigger token, which starts with sk-ant-",
+        );
+    }
+    Ok(())
+}
+
+/// Read a token from `path`, with the same file rules as [`read_secret_file`].
+pub fn read_token_file(path: &Path) -> Result<Token, WebhookError> {
+    let raw = read_credential_file(path, "token")?;
+    Token::new(raw).map_err(|e| WebhookError::Input(format!("{e} (in {})", path.display())))
+}
+
+/// Read a token from the environment variable `name`.
+pub fn token_from_env(name: &str) -> Result<Token, WebhookError> {
+    let value = std::env::var(name).map_err(|_| {
+        WebhookError::Input(format!(
+            "the environment variable {name} is not set (or not UTF-8)"
+        ))
+    })?;
+    Token::new(value).map_err(|e| WebhookError::Input(format!("{e} (in ${name})")))
+}
+
 /// The relay's rule for a caller-supplied secret.
 pub fn validate_secret(secret: &str) -> Result<(), &'static str> {
     if !(MIN_SECRET_LEN..=MAX_SECRET_LEN).contains(&secret.len()) {
@@ -84,9 +158,15 @@ pub fn validate_secret(secret: &str) -> Result<(), &'static str> {
 
 /// Read a secret from `path`: the whole file, minus one trailing newline (`\n` or `\r\n`).
 pub fn read_secret_file(path: &Path) -> Result<Secret, WebhookError> {
+    let value = read_credential_file(path, "secret")?;
+    Secret::new(value).map_err(|e| WebhookError::Input(format!("{e} (in {})", path.display())))
+}
+
+/// The whole of a small regular file, minus one trailing newline. `what` names it in errors.
+fn read_credential_file(path: &Path, what: &str) -> Result<String, WebhookError> {
     let shown = path.display();
     let unreadable = |e: std::io::Error| {
-        WebhookError::Input(format!("cannot read the secret file {shown}: {e}"))
+        WebhookError::Input(format!("cannot read the {what} file {shown}: {e}"))
     };
     // Non-blocking open: a FIFO or a terminal would otherwise block `open` until a writer
     // appears, hanging the CLI or an MCP blocking thread before the regular-file check below.
@@ -98,12 +178,12 @@ pub fn read_secret_file(path: &Path) -> Result<Secret, WebhookError> {
     let meta = file.metadata().map_err(unreadable)?;
     if !meta.is_file() {
         return Err(WebhookError::Input(format!(
-            "the secret file {shown} is not a regular file"
+            "the {what} file {shown} is not a regular file"
         )));
     }
     if meta.len() > MAX_SECRET_FILE_BYTES {
         return Err(WebhookError::Input(format!(
-            "the secret file {shown} is larger than {MAX_SECRET_FILE_BYTES} bytes"
+            "the {what} file {shown} is larger than {MAX_SECRET_FILE_BYTES} bytes"
         )));
     }
     let mut raw = String::new();
@@ -112,12 +192,11 @@ pub fn read_secret_file(path: &Path) -> Result<Secret, WebhookError> {
         &mut raw,
     )
     .map_err(unreadable)?;
-    let value = raw
+    Ok(raw
         .strip_suffix("\r\n")
         .or_else(|| raw.strip_suffix('\n'))
         .unwrap_or(&raw)
-        .to_owned();
-    Secret::new(value).map_err(|e| WebhookError::Input(format!("{e} (in {shown})")))
+        .to_owned())
 }
 
 /// Read a secret from the environment variable `name` (the value, not the name, is the secret).
@@ -400,7 +479,9 @@ impl WebhookClient {
         format!("{}{path}", self.base)
     }
 
-    /// Register or update this key's webhook. `events: None` keeps the relay default (all);
+    /// Register or update this key's webhook. `events: None` sends no events: a new
+    /// registration gets the relay's default (all; `team.message` for `claude-routine`) and an
+    /// update keeps the stored events (a relay from before the presets resets them to all);
     /// `secret: None` lets the relay generate one when this call creates the registration, and
     /// keeps the stored one on an update.
     pub fn set(
@@ -409,12 +490,32 @@ impl WebhookClient {
         events: Option<&[String]>,
         secret: Option<&Secret>,
     ) -> Result<Reply, WebhookError> {
+        self.set_with_preset(url, events, secret, None, None)
+    }
+
+    /// [`Self::set`] with a preset. `preset` and `token` go in the body only when given, so
+    /// `(None, None)` sends exactly the v1 body. `preset: None` keeps the stored preset on a new
+    /// relay; `token: None` keeps a stored `claude-routine` token.
+    pub fn set_with_preset(
+        &self,
+        url: &str,
+        events: Option<&[String]>,
+        secret: Option<&Secret>,
+        preset: Option<&str>,
+        token: Option<&Token>,
+    ) -> Result<Reply, WebhookError> {
         let mut body = json!({ "url": url.trim() });
         if let Some(events) = events {
             body["events"] = json!(events);
         }
         if let Some(secret) = secret {
             body["secret"] = json!(secret.expose());
+        }
+        if let Some(preset) = preset {
+            body["preset"] = json!(preset);
+        }
+        if let Some(token) = token {
+            body["token"] = json!(token.expose());
         }
         self.post(PATH_SET, &body)
     }
@@ -537,6 +638,10 @@ impl WebhookClient {
             Some(body @ Value::Object(_)) => body,
             _ => return Err(bad()),
         };
+        // The relay never returns a token; should anything claim to, it is dropped unread.
+        if let Some(map) = body.as_object_mut() {
+            map.remove("token");
+        }
         let secret = match body.as_object_mut().and_then(|map| map.remove("secret")) {
             Some(Value::String(secret)) => Some(Secret::new(secret).map_err(|_| bad())?),
             Some(_) => return Err(bad()),
@@ -935,6 +1040,74 @@ mod tests {
             assert!(error.contains("cannot create a file"), "{error}");
         }
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    const TOKEN: &str = "sk-ant-oat01-tokentokentoken-0123";
+
+    /// A generic set sends exactly the v1 body; the preset fields appear only when chosen.
+    #[test]
+    fn preset_fields_are_sent_only_when_chosen() {
+        let (relay, server) = serve(
+            "200 OK",
+            r#"{"url":"https://hook.example/x","events":["team.message"],"created":false}"#,
+        );
+        WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .set_with_preset("https://hook.example/x", None, None, None, None)
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&server.join().unwrap().body).unwrap();
+        assert_eq!(sent, json!({"url": "https://hook.example/x"}));
+
+        let fire = "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire";
+        let (relay, server) = serve(
+            "200 OK",
+            r#"{"url":"x","preset":"claude-routine","token_set":true,"token":"sk-ant-echoed-by-a-bad-relay"}"#,
+        );
+        let token = Token::new(TOKEN.to_owned()).unwrap();
+        let reply = WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .set_with_preset(fire, None, None, Some(PRESET_CLAUDE_ROUTINE), Some(&token))
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&server.join().unwrap().body).unwrap();
+        assert_eq!(
+            sent,
+            json!({"url": fire, "preset": "claude-routine", "token": TOKEN})
+        );
+        assert!(reply.body.get("token").is_none(), "{}", reply.body);
+        assert!(!format!("{reply:?}").contains("sk-ant"));
+    }
+
+    #[test]
+    fn tokens_are_validated_read_like_secrets_and_never_shown() {
+        assert_eq!(
+            format!("{:?}", Token::new(TOKEN.to_owned()).unwrap()),
+            "Token(<redacted>)"
+        );
+        for bad in [
+            "sk-ant-short",
+            "mpwh_0123456789abcdef0123456789abcdef",
+            "sk-ant-oat01 with spaces",
+        ] {
+            let error = Token::new(bad.to_owned()).unwrap_err().to_string();
+            assert!(!error.contains(bad), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routine.token");
+        fs::write(&path, format!("{TOKEN}\n")).unwrap();
+        assert_eq!(read_token_file(&path).unwrap().expose(), TOKEN);
+        fs::write(&path, "not-a-token-at-all-0123456789\n").unwrap();
+        let error = read_token_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("sk-ant-") && error.contains("routine.token"),
+            "{error}"
+        );
+        let error = token_from_env("MAXPLAYER_WEBHOOK_TEST_TOKEN_UNSET_9c1d")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("MAXPLAYER_WEBHOOK_TEST_TOKEN_UNSET_9c1d"),
+            "{error}"
+        );
     }
 
     #[test]

@@ -7,8 +7,14 @@
 //! caller cannot use `webhook test` to map internal DNS. Only `https` is
 //! accepted, except `http` to a loopback address when the relay is configured for local
 //! tests (`MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`).
+//!
+//! A `claude-routine` request ([`Auth::RoutineToken`]) carries a bearer token, so its URL is
+//! checked again on every send against [`validate_routine_url`]: the token only ever goes to
+//! `https://api.anthropic.com/v1/claude_code/routines/<id>/fire` (or that path on a loopback
+//! address under the test switch).
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Total time allowed for one delivery, DNS included.
@@ -17,6 +23,46 @@ pub const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 /// Longest accepted URL.
 pub const MAX_URL_LEN: usize = 2048;
+/// The only host a `claude-routine` token is sent to.
+pub const ROUTINE_HOST: &str = "api.anthropic.com";
+/// `anthropic-version` sent with a routine fire; the endpoint accepts every version from
+/// this one on and behaves the same in each.
+pub const ANTHROPIC_VERSION: &str = "2023-06-01";
+/// `anthropic-beta` of the experimental routine fire endpoint (accepted with or without).
+pub const ANTHROPIC_BETA: &str = "experimental-cc-routine-2026-04-01";
+/// Longest routine trigger id accepted in a fire URL.
+const MAX_ROUTINE_ID_LEN: usize = 128;
+/// Longest session id or URL passed through from a routine fire's answer.
+const MAX_SESSION_FIELD_LEN: usize = 512;
+
+/// How a request authenticates to its receiver.
+#[derive(Clone, Copy)]
+pub enum Auth<'a> {
+    /// `generic`: the `X-Maxplayer-Signature` header value.
+    Signature(&'a str),
+    /// `claude-routine`: the per-task bearer token, sent with the Anthropic headers.
+    RoutineToken(&'a str),
+}
+
+// Hand-written so a debug log can never print a token.
+impl std::fmt::Debug for Auth<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signature(_) => f.write_str("Signature(..)"),
+            Self::RoutineToken(_) => f.write_str("RoutineToken(<redacted>)"),
+        }
+    }
+}
+
+/// The session a routine fire started, from a 2xx answer. Only these two fields of the
+/// answer are kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RoutineSession {
+    /// `claude_code_session_id`.
+    pub id: Option<String>,
+    /// `claude_code_session_url` (https only).
+    pub url: Option<String>,
+}
 
 /// What one POST produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,15 +75,48 @@ pub struct SendResult {
     pub error: Option<String>,
     /// Wall time of the attempt.
     pub latency_ms: u64,
+    /// The request surely never reached the receiver: it failed before it was handed to
+    /// the HTTP client (URL, DNS, refused address, client setup, or the deadline passing
+    /// first) or while connecting. A timeout or a broken connection after that is not
+    /// `not_sent`: the receiver may have acted on it.
+    pub not_sent: bool,
+    /// For [`Auth::RoutineToken`] with a 2xx answer: the session it started.
+    pub routine_session: Option<RoutineSession>,
 }
 
 impl SendResult {
+    /// For a routine fire: whether Anthropic may have started a session, and so counted the
+    /// fire: a 2xx, a 5xx, or a request that left without an answer (a timeout or broken
+    /// connection after sending). A 3xx or 4xx answer (`429` included), or a request that
+    /// never left or was refused before sending, started none.
+    pub fn may_have_started_session(&self) -> bool {
+        match self.status {
+            Some(status) => (200..300).contains(&status) || status >= 500,
+            None => {
+                !self.not_sent
+                    && !self
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("refused") || e.starts_with("url"))
+            }
+        }
+    }
+
     fn error(error: impl Into<String>, started: Instant) -> Self {
         Self {
             status: None,
             retry_after: None,
             error: Some(error.into()),
             latency_ms: started.elapsed().as_millis() as u64,
+            not_sent: false,
+            routine_session: None,
+        }
+    }
+
+    fn not_sent(error: impl Into<String>, started: Instant) -> Self {
+        Self {
+            not_sent: true,
+            ..Self::error(error, started)
         }
     }
 }
@@ -80,6 +159,38 @@ pub fn validate_url(raw: &str, allow_http_loopback: bool) -> Result<url::Url, &'
     Ok(url)
 }
 
+/// Check a `claude-routine` fire URL: [`validate_url`], then exactly
+/// `https://api.anthropic.com/v1/claude_code/routines/<id>/fire` (default port, no query or
+/// fragment; `<id>` is 1-128 of `A-Z a-z 0-9 _ -`). Under the test switch the same path on
+/// `http` to a loopback IP is also accepted, so a local fake can stand in for Anthropic.
+pub fn validate_routine_url(
+    raw: &str,
+    allow_http_loopback: bool,
+) -> Result<url::Url, &'static str> {
+    const WRONG: &str = "url for the claude-routine preset must be https://api.anthropic.com/v1/claude_code/routines/<trigger id>/fire (the Fire URL of the task's API trigger)";
+    let url = validate_url(raw, allow_http_loopback)?;
+    let host_ok = match (url.scheme(), url.host()) {
+        ("https", Some(url::Host::Domain(host))) => host == ROUTINE_HOST && url.port().is_none(),
+        // validate_url already allowed http only to a loopback IP under the switch.
+        ("http", Some(url::Host::Ipv4(_) | url::Host::Ipv6(_))) => allow_http_loopback,
+        _ => false,
+    };
+    if !host_ok || url.query().is_some() || url.fragment().is_some() {
+        return Err(WRONG);
+    }
+    let segments: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+    let id_ok = |id: &str| {
+        (1..=MAX_ROUTINE_ID_LEN).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    };
+    match segments.as_slice() {
+        ["v1", "claude_code", "routines", id, "fire"] if id_ok(id) => Ok(url),
+        _ => Err(WRONG),
+    }
+}
+
 /// A global unicast address; or, for `http` under the test switch, a loopback one.
 pub fn address_allowed(ip: IpAddr, scheme: &str, allow_http_loopback: bool) -> bool {
     if scheme == "http" {
@@ -88,39 +199,81 @@ pub fn address_allowed(ip: IpAddr, scheme: &str, allow_http_loopback: bool) -> b
     !buzz_core::network::is_not_global_unicast(&ip)
 }
 
-/// POST `body` with the signature header. Never follows a redirect. The whole attempt,
+/// POST `body` authenticated by `auth`. Never follows a redirect. The whole attempt,
 /// DNS included, ends after [`TIMEOUT`].
 pub async fn post(
     raw_url: &str,
     body: Vec<u8>,
-    signature: &str,
+    auth: Auth<'_>,
     allow_http_loopback: bool,
 ) -> SendResult {
     let started = Instant::now();
+    let dispatched = AtomicBool::new(false);
     match tokio::time::timeout(
         TIMEOUT,
-        post_inner(raw_url, body, signature, allow_http_loopback, started),
+        post_inner(
+            raw_url,
+            body,
+            auth,
+            allow_http_loopback,
+            started,
+            &dispatched,
+        ),
     )
     .await
     {
         Ok(result) => result,
+        // Out of time before the request was handed to the client (a slow DNS answer):
+        // nothing reached the receiver.
+        Err(_) if !dispatched.load(Ordering::SeqCst) => {
+            SendResult::not_sent("request timed out", started)
+        }
         Err(_) => SendResult::error("request timed out", started),
     }
+}
+
+/// The session fields of a routine fire's 2xx answer, and nothing else: an id of
+/// `A-Z a-z 0-9 _ -` and an https URL, each at most 512 characters.
+pub fn routine_session(body: &[u8]) -> Option<RoutineSession> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let field = |key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= MAX_SESSION_FIELD_LEN)
+    };
+    let id = field("claude_code_session_id")
+        .filter(|id| {
+            id.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        })
+        .map(str::to_owned);
+    let url = field("claude_code_session_url")
+        .and_then(|u| url::Url::parse(u).ok())
+        .filter(|u| u.scheme() == "https" && u.host_str().is_some())
+        .map(|u| u.to_string())
+        .filter(|u| u.len() <= MAX_SESSION_FIELD_LEN);
+    (id.is_some() || url.is_some()).then_some(RoutineSession { id, url })
 }
 
 async fn post_inner(
     raw_url: &str,
     body: Vec<u8>,
-    signature: &str,
+    auth: Auth<'_>,
     allow_http_loopback: bool,
     started: Instant,
+    dispatched: &AtomicBool,
 ) -> SendResult {
-    let url = match validate_url(raw_url, allow_http_loopback) {
+    let checked = match auth {
+        Auth::Signature(_) => validate_url(raw_url, allow_http_loopback),
+        Auth::RoutineToken(_) => validate_routine_url(raw_url, allow_http_loopback),
+    };
+    let url = match checked {
         Ok(url) => url,
-        Err(e) => return SendResult::error(e, started),
+        Err(e) => return SendResult::not_sent(e, started),
     };
     let Some(host) = url.host_str().map(str::to_owned) else {
-        return SendResult::error("url has no host", started);
+        return SendResult::not_sent("url has no host", started);
     };
     let port = url.port_or_known_default().unwrap_or(443);
     let lookup_host = host
@@ -129,17 +282,17 @@ async fn post_inner(
         .to_owned();
     let addrs: Vec<SocketAddr> = match tokio::net::lookup_host((lookup_host.as_str(), port)).await {
         Ok(addrs) => addrs.collect(),
-        Err(_) => return SendResult::error("DNS resolution failed", started),
+        Err(_) => return SendResult::not_sent("DNS resolution failed", started),
     };
     if addrs.is_empty() {
-        return SendResult::error("DNS resolution returned no addresses", started);
+        return SendResult::not_sent("DNS resolution returned no addresses", started);
     }
     if addrs
         .iter()
         .any(|a| !address_allowed(a.ip(), url.scheme(), allow_http_loopback))
     {
         // Not which address: the answer would let a caller map internal names.
-        return SendResult::error(
+        return SendResult::not_sent(
             "refused: host resolves to a private or reserved address",
             started,
         );
@@ -155,19 +308,33 @@ async fn post_inner(
         .build()
     {
         Ok(client) => client,
-        Err(_) => return SendResult::error("HTTP client initialization failed", started),
+        Err(_) => return SendResult::not_sent("HTTP client initialization failed", started),
     };
-    let sent = client
+    let request = client
         .post(url)
-        .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(super::signing::SIGNATURE_HEADER, signature)
-        .body(body)
-        .send()
-        .await;
+        .header(reqwest::header::CONTENT_TYPE, "application/json");
+    let request = match auth {
+        Auth::Signature(signature) => request.header(super::signing::SIGNATURE_HEADER, signature),
+        Auth::RoutineToken(token) => {
+            let Ok(mut bearer) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
+            else {
+                return SendResult::not_sent("stored token is not a valid header value", started);
+            };
+            // Kept out of any debug rendering of the request.
+            bearer.set_sensitive(true);
+            request
+                .header(reqwest::header::AUTHORIZATION, bearer)
+                .header("anthropic-version", ANTHROPIC_VERSION)
+                .header("anthropic-beta", ANTHROPIC_BETA)
+        }
+    };
+    dispatched.store(true, Ordering::SeqCst);
+    let sent = request.body(body).send().await;
     let mut response = match sent {
         Ok(response) => response,
         Err(e) if e.is_timeout() => return SendResult::error("request timed out", started),
-        Err(e) if e.is_connect() => return SendResult::error("connection failed", started),
+        // A connect error (TCP or TLS) means no request was written.
+        Err(e) if e.is_connect() => return SendResult::not_sent("connection failed", started),
         Err(_) => return SendResult::error("request failed", started),
     };
     let status = response.status().as_u16();
@@ -176,18 +343,30 @@ async fn post_inner(
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.trim().parse::<u64>().ok());
+    // A routine fire's 2xx answer names the session it started; anything else is read
+    // (up to the cap) and discarded.
+    let keep = matches!(auth, Auth::RoutineToken(_)) && (200..300).contains(&status);
+    let mut kept: Vec<u8> = Vec::new();
     let mut read = 0usize;
     while let Ok(Some(chunk)) = response.chunk().await {
         read += chunk.len();
         if read > MAX_RESPONSE_BYTES {
             break;
         }
+        if keep {
+            kept.extend_from_slice(&chunk);
+        }
     }
+    let routine_session = (keep && read <= MAX_RESPONSE_BYTES)
+        .then(|| routine_session(&kept))
+        .flatten();
     SendResult {
         status: Some(status),
         retry_after,
         error: None,
         latency_ms: started.elapsed().as_millis() as u64,
+        not_sent: false,
+        routine_session,
     }
 }
 
@@ -255,8 +434,15 @@ mod tests {
     /// (Advisor M3.)
     #[tokio::test]
     async fn send_refuses_a_name_resolving_to_loopback() {
-        let r = post("https://localhost:9/x", b"{}".to_vec(), "t=1,v1=00", false).await;
+        let r = post(
+            "https://localhost:9/x",
+            b"{}".to_vec(),
+            Auth::Signature("t=1,v1=00"),
+            false,
+        )
+        .await;
         assert_eq!(r.status, None);
+        assert!(r.not_sent, "refused before anything was sent");
         let error = r.error.unwrap();
         assert!(error.starts_with("refused"), "localhost must be refused");
         assert!(
@@ -281,7 +467,7 @@ mod tests {
         let r = post(
             &format!("http://{addr}/x"),
             b"{}".to_vec(),
-            "t=1,v1=00",
+            Auth::Signature("t=1,v1=00"),
             true,
         )
         .await;
@@ -289,6 +475,203 @@ mod tests {
         held.abort();
         assert_eq!(r.status, None);
         assert_eq!(r.error.as_deref(), Some("request timed out"));
+        assert!(
+            !r.not_sent,
+            "a request that was written and timed out may have been acted on"
+        );
         assert!(took < TIMEOUT + Duration::from_secs(2), "{took:?}");
+    }
+
+    const FIRE: &str =
+        "https://api.anthropic.com/v1/claude_code/routines/trig_01ABCDEFGHJKLMNOPQRSTUVW/fire";
+
+    /// The token only ever goes to Anthropic's fire path.
+    #[test]
+    fn routine_urls_are_only_the_anthropic_fire_path() {
+        assert!(validate_routine_url(FIRE, false).is_ok());
+        assert!(validate_routine_url(
+            "HTTPS://API.Anthropic.com/v1/claude_code/routines/trig_1/fire",
+            false
+        )
+        .is_ok());
+        for bad in [
+            "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire/",
+            "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire?x=1",
+            "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire#f",
+            "https://api.anthropic.com:8443/v1/claude_code/routines/trig_1/fire",
+            "https://api.anthropic.com/v1/claude_code/routines//fire",
+            "https://api.anthropic.com/v1/claude_code/routines/trig%2F1/fire",
+            "https://api.anthropic.com/v1/claude_code/routines/a/b/fire",
+            "https://api.anthropic.com/v1/messages",
+            "https://api.anthropic.com.evil.example/v1/claude_code/routines/trig_1/fire",
+            "https://evil.example/v1/claude_code/routines/trig_1/fire",
+            "https://u:p@api.anthropic.com/v1/claude_code/routines/trig_1/fire",
+            "http://api.anthropic.com/v1/claude_code/routines/trig_1/fire",
+            "http://127.0.0.1:9/v1/claude_code/routines/trig_1/fire",
+        ] {
+            assert!(validate_routine_url(bad, false).is_err(), "{bad}");
+        }
+        let long = format!(
+            "https://api.anthropic.com/v1/claude_code/routines/{}/fire",
+            "a".repeat(129)
+        );
+        assert!(validate_routine_url(&long, false).is_err());
+        // Loopback http with the same path only under the test switch.
+        assert!(validate_routine_url(
+            "http://127.0.0.1:9/v1/claude_code/routines/trig_1/fire",
+            true
+        )
+        .is_ok());
+        assert!(validate_routine_url("http://127.0.0.1:9/hook", true).is_err());
+        assert!(
+            validate_routine_url("http://10.0.0.1/v1/claude_code/routines/trig_1/fire", true)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn only_the_session_id_and_https_url_pass_through() {
+        let s = routine_session(
+            br#"{"type":"routine_fire","claude_code_session_id":"session_01HJK","claude_code_session_url":"https://claude.ai/code/session_01HJK","extra":"x"}"#,
+        )
+        .unwrap();
+        assert_eq!(s.id.as_deref(), Some("session_01HJK"));
+        assert_eq!(
+            s.url.as_deref(),
+            Some("https://claude.ai/code/session_01HJK")
+        );
+        let s = routine_session(
+            br#"{"claude_code_session_id":"bad id
+","claude_code_session_url":"javascript:alert(1)"}"#,
+        );
+        assert_eq!(s, None);
+        assert_eq!(routine_session(b"not json"), None);
+        assert_eq!(routine_session(br#"{"type":"routine_fire"}"#), None);
+    }
+
+    #[test]
+    fn auth_debug_never_prints_a_token() {
+        let shown = format!("{:?}", Auth::RoutineToken("sk-ant-oat01-plaintext"));
+        assert!(!shown.contains("plaintext"), "{shown}");
+        assert!(shown.contains("<redacted>"));
+    }
+
+    /// A one-request http server that records what it got and answers `answer`.
+    async fn record_one(
+        status: &'static str,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        let answer = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = socket.read(&mut buf).await.unwrap();
+                seen.extend_from_slice(&buf[..n]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(end) = text.find("\r\n\r\n") {
+                    let length = text[..end]
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= end + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            socket.write_all(answer.as_bytes()).await.unwrap();
+            String::from_utf8_lossy(&seen).to_string()
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    #[tokio::test]
+    async fn a_routine_fire_sends_the_anthropic_headers_and_no_signature() {
+        let body = br#"{"session":"x"}"#;
+        let answer = r#"{"type":"routine_fire","claude_code_session_id":"session_01ABC","claude_code_session_url":"https://claude.ai/code/session_01AB"}"#;
+        let (base, server) = record_one("200 OK", answer.to_owned()).await;
+        let url = format!("{base}/v1/claude_code/routines/trig_1/fire");
+        let r = post(
+            &url,
+            body.to_vec(),
+            Auth::RoutineToken("sk-ant-oat01-test"),
+            true,
+        )
+        .await;
+        let seen = server.await.unwrap();
+        let lower = seen.to_ascii_lowercase();
+        assert!(
+            seen.starts_with("POST /v1/claude_code/routines/trig_1/fire HTTP/1.1"),
+            "{seen}"
+        );
+        assert!(
+            lower.contains("authorization: bearer sk-ant-oat01-test\r\n"),
+            "{seen}"
+        );
+        assert!(
+            lower.contains("anthropic-version: 2023-06-01\r\n"),
+            "{seen}"
+        );
+        assert!(
+            lower.contains("anthropic-beta: experimental-cc-routine-2026-04-01\r\n"),
+            "{seen}"
+        );
+        assert!(
+            lower.contains("content-type: application/json\r\n"),
+            "{seen}"
+        );
+        assert!(!lower.contains("x-maxplayer-signature"), "{seen}");
+        assert!(seen.ends_with(r#"{"session":"x"}"#), "{seen}");
+        assert_eq!(r.status, Some(200));
+        let session = r.routine_session.unwrap();
+        assert_eq!(session.id.as_deref(), Some("session_01ABC"));
+        assert_eq!(
+            session.url.as_deref(),
+            Some("https://claude.ai/code/session_01AB")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_routine_token_never_goes_to_another_url_and_a_refused_connect_is_not_sent() {
+        let r = post(
+            "https://example.com/hook",
+            b"{}".to_vec(),
+            Auth::RoutineToken("t"),
+            true,
+        )
+        .await;
+        assert!(
+            r.not_sent
+                && r.error
+                    .unwrap()
+                    .starts_with("url for the claude-routine preset")
+        );
+        // A port nothing listens on: refused while connecting.
+        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = free.local_addr().unwrap().port();
+        drop(free);
+        let r = post(
+            &format!("http://127.0.0.1:{port}/v1/claude_code/routines/trig_1/fire"),
+            b"{}".to_vec(),
+            Auth::RoutineToken("t"),
+            true,
+        )
+        .await;
+        assert_eq!(r.error.as_deref(), Some("connection failed"));
+        assert!(r.not_sent);
     }
 }

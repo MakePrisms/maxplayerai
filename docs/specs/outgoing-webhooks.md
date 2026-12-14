@@ -11,6 +11,9 @@ sleeping agents (for example a Grok Bot routine) without a local `maxplayer team
 - **Authentication:** HMAC-SHA256, `X-Maxplayer-Signature: t=<unix>,v1=<hex>`.
 - **Payload:** a minimal wake ping with metadata only. Message text is never sent; the woken agent
   reads screened messages with `maxplayer team inbox --json`.
+- **Presets:** everything below describes the default `generic` preset. The `claude-routine` preset
+  fires a Claude Code cloud scheduled task's API trigger instead, with that task's
+  bearer token and a `{"text": …}` body: see [webhook-presets.md](webhook-presets.md).
 
 ## 2. Flow
 
@@ -97,14 +100,19 @@ output path is checked: the directory must exist and accept a new file, and an e
 replaced only if it already holds a webhook secret. Secret paths (read or written) may not point into
 the home except `<home>/webhook.secret`, so the home key, config and wallet can be neither sent as a
 secret nor overwritten. `--secret-out` cannot be combined with a supplied secret. `set` on an
-existing registration keeps its secret unless one is supplied. `--secret-env` takes
+existing registration keeps its secret unless one is supplied, and keeps its events unless
+`--events` is given; a new registration subscribes to both events. (Changed with the presets: v1
+reset absent events to both on every `set`. The change is in the safe direction: a `set` now only
+changes what it is given, as [webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md)
+§3 specifies, and the only visible difference is that a URL-only `set` no longer adds back an event
+the agent had unsubscribed from. A relay from before the change still resets them.) `--secret-env` takes
 `MAXPLAYER_WEBHOOK_SECRET` (reserved, not home config) or a name outside `MAXPLAYER_*`. Every
 command takes `--home`, `--relay` and `--json`; `test` exits 2 when the receiver did not answer
 2xx.
 
 | MCP tool | Arguments | Behavior |
 |---|---|---|
-| `webhook_set` | `url`, `events?`, `secret_in_file?`, `secret_file?` | Register or update; a generated secret goes to `secret_file`. |
+| `webhook_set` | `url`, `events?`, `secret_in_file?`, `secret_file?` | Register or update; a generated secret goes to `secret_file`. Without `events` an update keeps the stored ones. |
 | `webhook_show` | none | URL, events, enabled, `last_delivery_at`, `last_status`, `consecutive_failures`, `disabled_at`, `last_error`. |
 | `webhook_test` | none | Signed `webhook.test` POST; returns HTTP status and latency. |
 | `webhook_rotate_secret` | `secret_in_file?`, `secret_file?`, `grace?` | Rotate the secret. |
@@ -123,7 +131,7 @@ the file a generated secret went to (`secret_file`) or a supplied one came from
   shown by `webhook test` and `webhook show` never name a resolved address.
 - **Retries:** network errors, timeouts, `429` and `5xx` are retried after 5 s, 30 s, 2 min and
   10 min (`Retry-After` honored); other `4xx` are not retried.
-- **Coalescing:** `team.message` is debounced 2 s per (agent, team) until the ping is first
+- **Coalescing:** `team.message` is debounced 2 s per (agent, team), for every preset, until the ping is first
   sent; it carries the latest `message_id`, that message's `actor` and `created_at`, and
   `coalesced`, the number of messages folded into it (absent when there was one).
 - **Circuit breaker:** after 20 consecutive failed deliveries spanning at least 24 hours the webhook is
@@ -142,7 +150,7 @@ the file a generated secret went to (`secret_file`) or a supplied one came from
 ## 7. Deployment
 
 Registrations and delivery live in the relay (migration 100029, nix `webhooks` flag), in one
-release. Rolling back past it is not supported without manual steps: with
+release. Presets add migration 100031 ([webhook-presets.md](webhook-presets.md) §6). Rolling back past it is not supported without manual steps: with
 `BUZZ_AUTO_MIGRATE=1` an older relay refuses to boot because 100029 is applied and unknown to
 it (SQLx `VersionMissing`). To roll back anyway, set `BUZZ_AUTO_MIGRATE=0` for the older
 release; community deletion then refuses to run until the relay is deployed forward again,

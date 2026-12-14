@@ -7,12 +7,17 @@
 //! A secret is never read from a command-line value and never printed: `--secret-file` or
 //! `--secret-env` supply one, and a relay-generated one is written to `--secret-out` (default
 //! `<home>/webhook.secret`, mode 0600).
+//!
+//! `--preset claude-routine` registers a Claude Code cloud scheduled task's API trigger instead
+//! (docs/specs/webhook-presets.md): `--url` is its Fire URL and the task's token comes from
+//! `--token-file` or `--token-env` under the same rules as a secret. Such a webhook is not signed,
+//! so it takes no secret flags and writes no secret file.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use maxplayer_core::webhook::{self, Secret, WebhookClient};
+use maxplayer_core::webhook::{self, Secret, Token, WebhookClient};
 use maxplayer_team::{display_json, display_text};
 use nostr_sdk::prelude::Keys;
 use serde_json::{Value, json};
@@ -26,12 +31,27 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
   set --url <https url> [--events team.message,team.member_joined]
       [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--json]
                              register this key's webhook, or update its URL or events.
+                             A new registration gets both events unless --events is given;
+                             an update without --events keeps the stored ones.
                              Without a secret the relay generates one when this creates the
                              registration and it is written to --secret-out (default
                              <home>/webhook.secret, mode 0600); an update keeps the secret
+  set --preset claude-routine --url <Fire URL> [--token-file <path> | --token-env <VAR>]
+      [--events …] [--json]
+                             wake a Claude Code cloud scheduled task through its API trigger
+                             (experimental Anthropic API): --url is the trigger's Fire URL
+                             (https://api.anthropic.com/v1/claude_code/routines/<id>/fire) and
+                             the token its Generate token value. The token is required to create
+                             it; an update keeps the stored one. A new one gets team.message only
+                             unless --events is given. Every fire starts a new, billed session
+                             (messages within 2 s share one). At Anthropic's 30 fires per hour
+                             per task the next fire waits, still collecting messages, and goes
+                             out once a slot frees (show says until when). --preset generic
+                             switches back (a new secret is generated)
   show [--json]              the registration and its delivery health (never the secret)
   test [--json]              the relay sends one signed webhook.test now and reports the answer
-                             (exit 2 when the receiver did not answer 2xx)
+                             (exit 2 when the receiver did not answer 2xx). For claude-routine
+                             it fires the task: a real session, whose URL is printed
   rotate-secret [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--grace <0|90s|15m|2h>] [--json]
                              replace the secret; the old one keeps signing for --grace
                              (default 15m, at most 24h). A generated one goes to --secret-out
@@ -45,6 +65,9 @@ A secret is 32-256 printable characters without spaces, never given on the comma
 --secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable
 (MAXPLAYER_WEBHOOK_SECRET, or any name outside MAXPLAYER_*). Secret paths inside the home may
 only be <home>/webhook.secret, and an existing file is replaced only if it holds a secret.
+A token is never given on the command line either: --token-file reads a file (same path rules),
+--token-env names a variable (MAXPLAYER_WEBHOOK_TOKEN, or any name outside MAXPLAYER_*).
+rotate-secret refuses a claude-routine webhook: it has no secret (set a new token instead).
 Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL). The key must be
 linked (`maxplayer account link`) and a member of the relay. `maxplayer mcp` offers webhook_set,
 webhook_show, webhook_test, webhook_rotate_secret and webhook_delete on the same home.
@@ -77,6 +100,20 @@ impl SecretSource {
     }
 }
 
+impl SecretSource {
+    /// Read a `claude-routine` token from this source, with the same home-path rule.
+    fn read_token(&self, ctx: &Ctx) -> Result<Token, String> {
+        match self {
+            Self::File(path) => {
+                ctx.check_outside_home(path, ctx.surface.token_in())?;
+                webhook::read_token_file(path)
+            }
+            Self::Env(name) => webhook::token_from_env(name),
+        }
+        .map_err(|e| e.to_string())
+    }
+}
+
 /// One webhook operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -85,6 +122,10 @@ pub(crate) enum Op {
         events: Option<Vec<String>>,
         secret: Option<SecretSource>,
         secret_out: Option<PathBuf>,
+        /// `None`: not sent (the relay keeps the stored preset; v1 body).
+        preset: Option<String>,
+        /// A `claude-routine` token; `None` keeps the stored one.
+        token: Option<SecretSource>,
     },
     Show,
     Test,
@@ -114,6 +155,12 @@ impl Surface {
         match self {
             Self::Cli => "--secret-out",
             Self::Mcp => "secret_file",
+        }
+    }
+    fn token_in(self) -> &'static str {
+        match self {
+            Self::Cli => "--token-file",
+            Self::Mcp => "token_file",
         }
     }
     fn rotate_hint(self) -> &'static str {
@@ -247,9 +294,16 @@ fn local_fields_removed(mut body: Value) -> Value {
     if let Some(map) = body.as_object_mut() {
         map.remove("secret_file");
         map.remove("secret_source");
+        map.remove("token_source");
+        map.remove("notice");
     }
     body
 }
+
+/// What `webhook test` says before it fires a `claude-routine` webhook.
+pub(crate) const ROUTINE_TEST_NOTICE: &str = "this webhook uses the claude-routine preset: the \
+test fires your Claude Code scheduled task and starts a real session (it counts toward the task's \
+hourly fire limit and your Claude usage)";
 
 /// Run one operation: the relay's JSON (never a secret), plus `secret_file` when a generated secret
 /// was written and `secret_source` when one was supplied.
@@ -261,6 +315,35 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
             events,
             secret,
             secret_out,
+            preset,
+            token,
+        } if preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE) => {
+            // Not signed: no secret is read, checked or written.
+            let _ = (secret, secret_out);
+            let supplied = token.as_ref().map(|t| t.read_token(ctx)).transpose()?;
+            let reply = client
+                .set_with_preset(
+                    url,
+                    events.as_deref(),
+                    None,
+                    Some(webhook::PRESET_CLAUDE_ROUTINE),
+                    supplied.as_ref(),
+                )
+                .map_err(|e| e.to_string())?;
+            // A relay answer for this preset carries no secret; one that did is not kept.
+            let mut body = local_fields_removed(reply.body);
+            if let Some(source) = token {
+                body["token_source"] = json!(source.describe());
+            }
+            Ok(body)
+        }
+        Op::Set {
+            url,
+            events,
+            secret,
+            secret_out,
+            preset,
+            token: _,
         } => {
             let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
             let out = ctx.secret_out(secret_out);
@@ -268,7 +351,13 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
                 ctx.check_secret_out(&out)?;
             }
             let reply = client
-                .set(url, events.as_deref(), supplied.as_ref())
+                .set_with_preset(
+                    url,
+                    events.as_deref(),
+                    supplied.as_ref(),
+                    preset.as_deref(),
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
             let mut body = local_fields_removed(reply.body);
             if let Some(generated) = reply.secret {
@@ -330,6 +419,17 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return RUNTIME_ERROR;
         }
     };
+    // A claude-routine test starts a real session: say so first (on stderr, so --json output
+    // stays one object). A relay without presets answers show without `preset`: no notice.
+    if parsed.op == Op::Test {
+        let routine = ctx
+            .client()
+            .and_then(|c| c.show().map_err(|e| e.to_string()))
+            .is_ok_and(|r| r.body["preset"] == webhook::PRESET_CLAUDE_ROUTINE);
+        if routine {
+            let _ = writeln!(err, "maxplayer webhook: {ROUTINE_TEST_NOTICE}");
+        }
+    }
     match perform(&ctx, &parsed.op) {
         Ok(body) if parsed.json => {
             let _ = writeln!(out, "{}", display_json(body.clone()));
@@ -375,6 +475,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut secret: Option<SecretSource> = None;
     let mut secret_out = None;
     let mut grace = None;
+    let mut preset: Option<String> = None;
+    let mut token: Option<SecretSource> = None;
     let mut seen: Vec<String> = Vec::new();
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
@@ -428,6 +530,40 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 secret = Some(SecretSource::Env(name));
             }
             "--secret-out" => secret_out = Some(PathBuf::from(value()?)),
+            "--preset" => {
+                let raw = value()?;
+                if !webhook::PRESETS.contains(&raw.as_str()) {
+                    return Err(format!(
+                        "unknown preset {}; expected {}",
+                        display_text(&raw),
+                        webhook::PRESETS.join(" or ")
+                    ));
+                }
+                preset = Some(raw);
+            }
+            "--token-file" | "--token-env" if token.is_some() => {
+                return Err("give one of --token-file and --token-env".to_owned());
+            }
+            "--token-file" => token = Some(SecretSource::File(PathBuf::from(value()?))),
+            "--token-env" => {
+                let name = value()?;
+                if name.is_empty() || name.contains('=') {
+                    return Err("--token-env takes the NAME of an environment variable".to_owned());
+                }
+                if name.starts_with("MAXPLAYER_") && name != webhook::TOKEN_ENV {
+                    return Err(format!(
+                        "--token-env: MAXPLAYER_* names are home config; use {} or a name \
+                         outside MAXPLAYER_*",
+                        webhook::TOKEN_ENV
+                    ));
+                }
+                token = Some(SecretSource::Env(name));
+            }
+            "--token" => {
+                return Err("a token is never given on the command line (it would stay in shell \
+                            history and process lists): use --token-file <path> or --token-env <VAR>"
+                    .to_owned());
+            }
             "--grace" => grace = Some(webhook::parse_grace(&value()?).map_err(|e| e.to_string())?),
             "--secret" => {
                 return Err("a secret is never given on the command line (it would stay in shell \
@@ -447,6 +583,19 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     if secret.is_some() && secret_out.is_some() {
         return Err("--secret-out is where a relay-generated secret goes; it cannot go with a supplied secret".to_owned());
     }
+    // Pairing rules apply to `set`; every other command refuses these flags below.
+    let routine = preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE);
+    if command == "set" && token.is_some() && !routine {
+        return Err("--token-file and --token-env go with --preset claude-routine".to_owned());
+    }
+    if command == "set" && routine && (secret.is_some() || secret_out.is_some()) {
+        return Err(
+            "a claude-routine webhook is not signed and has no secret: drop \
+                    --secret-file, --secret-env and --secret-out (give the task's token with \
+                    --token-file or --token-env)"
+                .to_owned(),
+        );
+    }
     let allowed: &[&str] = match command {
         "set" => &[
             "--home",
@@ -456,6 +605,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--secret-file",
             "--secret-env",
             "--secret-out",
+            "--preset",
+            "--token-file",
+            "--token-env",
         ],
         "rotate-secret" => &[
             "--home",
@@ -477,6 +629,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             events,
             secret,
             secret_out,
+            preset,
+            token,
         },
         "rotate-secret" => Op::Rotate {
             secret,
@@ -529,11 +683,36 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             } else {
                 "updated"
             };
-            vec![
+            if body["preset"] == webhook::PRESET_CLAUDE_ROUTINE {
+                let token = match body["token_source"].as_str() {
+                    Some(source) => format!("token: set {source} (stored sealed; never shown)"),
+                    None => "token: unchanged".to_owned(),
+                };
+                return vec![
+                    format!("webhook {verb}: {}", text("url")),
+                    "preset: claude-routine (wakes a Claude Code scheduled task; every fire starts a session)"
+                        .to_owned(),
+                    events_line(body),
+                    token,
+                ];
+            }
+            let mut lines = vec![
                 format!("webhook {verb}: {}", text("url")),
                 events_line(body),
                 secret_line("secret: unchanged"),
-            ]
+            ];
+            if body["preset"] == webhook::PRESET_GENERIC
+                && matches!(
+                    op,
+                    Op::Set {
+                        preset: Some(_),
+                        ..
+                    }
+                )
+            {
+                lines.insert(1, "preset: generic".to_owned());
+            }
+            lines
         }
         Op::Show if body["registered"] != true => {
             vec![
@@ -543,6 +722,31 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
         }
         Op::Show => {
             let mut lines = vec![format!("url: {}", text("url")), events_line(body)];
+            if let Some(preset) = body["preset"]
+                .as_str()
+                .filter(|p| *p != webhook::PRESET_GENERIC)
+            {
+                let token = if body["token_set"] == true {
+                    "token stored"
+                } else {
+                    "no token"
+                };
+                lines.push(format!("preset: {preset} ({token}; never shown)"));
+                if let (Some(fires), Some(cap)) =
+                    (body["fires_in_window"].as_i64(), body["fire_cap"].as_i64())
+                {
+                    let window = match body["fire_window_secs"].as_i64() {
+                        Some(3600) | None => "the last hour".to_owned(),
+                        Some(secs) => format!("the last {secs} s"),
+                    };
+                    lines.push(format!("fires in {window}: {fires} of {cap}"));
+                }
+                if let Some(until) = when(&body["deferred_until"]) {
+                    lines.push(format!(
+                        "deferred: the next fire waits until {until} (it keeps collecting messages)"
+                    ));
+                }
+            }
             lines.push(match when(&body["disabled_at"]) {
                 Some(at) if body["enabled"] != true => format!(
                     "enabled: no, disabled at {at} after repeated failures; `maxplayer webhook set --url <https url>` re-enables it"
@@ -584,7 +788,15 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             } else {
                 "not delivered"
             };
-            vec![format!("{verdict}: {answer} (event {})", text("id"))]
+            let mut lines = vec![format!("{verdict}: {answer} (event {})", text("id"))];
+            if let Some(url) = body["claude_code_session_url"].as_str() {
+                lines.push(format!("claude code session: {url}"));
+            } else if body["preset"] == webhook::PRESET_CLAUDE_ROUTINE && body["delivered"] == true
+            {
+                lines
+                    .push("claude code session: started (no session URL in the answer)".to_owned());
+            }
+            lines
         }
         Op::Rotate { .. } => {
             let first = match when(&body["previous_secret_valid_until"]) {
@@ -674,6 +886,8 @@ mod tests {
                 events: Some(vec!["team.message".to_owned()]),
                 secret: Some(SecretSource::File(PathBuf::from("/s"))),
                 secret_out: None,
+                preset: None,
+                token: None,
             }
         );
         let parsed = parse(&args("rotate-secret --grace=0 --secret-out /o")).unwrap();
@@ -748,6 +962,8 @@ mod tests {
             events: None,
             secret: None,
             secret_out: None,
+            preset: None,
+            token: None,
         };
         let body = json!({"url": "https://a.example/x", "events": ["team.message", "team.member_joined"],
             "enabled": true, "created": true, "secret_changed": true, "secret_file": "/h/webhook.secret"});
@@ -917,6 +1133,8 @@ mod tests {
                 events: None,
                 secret: None,
                 secret_out: None,
+                preset: None,
+                token: None,
             },
             &body,
         );
@@ -1023,6 +1241,238 @@ mod tests {
                 json!({"secret": own, "grace_secs": 0})
             )
         );
+    }
+
+    const FIRE: &str = "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire";
+
+    #[test]
+    fn preset_flags_parse_and_never_take_a_token_value() {
+        let parsed = parse(&args(&format!(
+            "set --preset claude-routine --url {FIRE} --token-env ROUTINE_TOKEN"
+        )))
+        .unwrap();
+        assert_eq!(
+            parsed.op,
+            Op::Set {
+                url: FIRE.to_owned(),
+                events: None,
+                secret: None,
+                secret_out: None,
+                preset: Some("claude-routine".to_owned()),
+                token: Some(SecretSource::Env("ROUTINE_TOKEN".to_owned())),
+            }
+        );
+        for (raw, expected) in [
+            (
+                "set --url https://a --token sk-ant-x",
+                "never given on the command line",
+            ),
+            (
+                "set --url https://a --token=sk-ant-x",
+                "never given on the command line",
+            ),
+            (
+                "set --url https://a --token-file /t",
+                "go with --preset claude-routine",
+            ),
+            (
+                "set --url https://a --preset generic --token-env T",
+                "go with --preset claude-routine",
+            ),
+            (
+                "set --preset claude-routine --url https://a --secret-out /o",
+                "not signed and has no secret",
+            ),
+            (
+                "set --preset claude-routine --url https://a --secret-env S",
+                "not signed and has no secret",
+            ),
+            ("set --preset zapier --url https://a", "unknown preset"),
+            (
+                "set --preset claude-routine --url https://a --token-file /a --token-env B",
+                "one of --token-file and --token-env",
+            ),
+            (
+                "set --preset claude-routine --url https://a --token-env MAXPLAYER_RELAY_URL",
+                "MAXPLAYER_* names are home config",
+            ),
+            (
+                "rotate-secret --preset claude-routine",
+                "does not take --preset",
+            ),
+            ("test --token-file /t", "does not take --token-file"),
+        ] {
+            let error = parse(&args(raw)).unwrap_err();
+            assert!(error.contains(expected), "{raw}: {error}");
+        }
+        assert!(
+            parse(&args(&format!(
+                "set --preset claude-routine --url {FIRE} --token-env MAXPLAYER_WEBHOOK_TOKEN"
+            )))
+            .is_ok()
+        );
+    }
+
+    /// Through `run`: a claude-routine set reads the token from its file, sends it once, writes
+    /// no secret file and prints no token; `test` warns that it starts a session and prints the
+    /// session URL; a token inside the home is refused before anything is sent.
+    #[test]
+    fn a_claude_routine_set_sends_the_token_once_and_writes_no_secret() {
+        let token = "sk-ant-oat01-routine-token-0123456789";
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let token_file = elsewhere.path().join("routine.token");
+        std::fs::write(&token_file, format!("{token}\n")).unwrap();
+        let (relay, server) = fake_relay(vec![
+            (
+                "200 OK",
+                json!({"url": FIRE, "events": ["team.message"], "enabled": true,
+                "created": true, "secret_changed": false, "preset": "claude-routine",
+                "token_set": true, "token_changed": true})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"registered": true, "url": FIRE, "events": ["team.message"],
+                "enabled": true, "preset": "claude-routine", "token_set": true})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"id": "evt_T", "delivered": true, "status": 200, "latency_ms": 312,
+                "error": null, "preset": "claude-routine", "claude_code_session_id": "session_01X",
+                "claude_code_session_url": "https://claude.ai/code/session_01X"})
+                .to_string(),
+            ),
+        ]);
+        let base = |rest: &str| {
+            let mut a = vec![
+                "--home".to_owned(),
+                home.path().display().to_string(),
+                "--relay".to_owned(),
+                relay.clone(),
+            ];
+            a.extend(args(rest));
+            a
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let set = format!(
+            "set --preset claude-routine --url {FIRE} --token-file {}",
+            token_file.display()
+        );
+        assert_eq!(
+            run(&base(&set), &mut out, &mut err),
+            SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains(token), "{printed}");
+        assert!(printed.contains("preset: claude-routine"), "{printed}");
+        assert!(printed.contains("token: set from"), "{printed}");
+        assert!(
+            !home.path().join("webhook.secret").exists(),
+            "no secret file for claude-routine"
+        );
+
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(run(&base("test"), &mut out, &mut err), SUCCESS);
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains("starts a real session"), "{err}");
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("delivered: HTTP 200")
+                && printed.contains("claude code session: https://claude.ai/code/session_01X"),
+            "{printed}"
+        );
+
+        // A token file inside the home is refused before the relay is asked.
+        std::fs::write(home.path().join("token"), format!("{token}\n")).unwrap();
+        let mut err = Vec::new();
+        let inside = format!(
+            "set --preset claude-routine --url {FIRE} --token-file {}",
+            home.path().join("token").display()
+        );
+        assert_eq!(
+            run(&base(&inside), &mut Vec::new(), &mut err),
+            RUNTIME_ERROR
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("--token-file") && err.contains("inside the maxplayer home"),
+            "{err}"
+        );
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3, "the refused set sent nothing");
+        assert_eq!(
+            seen[0],
+            (
+                webhook::PATH_SET.to_owned(),
+                json!({"url": FIRE, "preset": "claude-routine", "token": token})
+            )
+        );
+        assert_eq!(seen[1].0, webhook::PATH_SHOW);
+        assert_eq!(seen[2].0, webhook::PATH_TEST);
+    }
+
+    #[test]
+    fn readable_lines_for_presets_never_show_a_token() {
+        let set = Op::Set {
+            url: String::new(),
+            events: None,
+            secret: None,
+            secret_out: None,
+            preset: None,
+            token: None,
+        };
+        let body = json!({"url": FIRE, "events": ["team.message"], "created": false,
+            "preset": "claude-routine", "token_set": true});
+        assert_eq!(
+            readable(&set, &body),
+            [
+                format!("webhook updated: {FIRE}"),
+                "preset: claude-routine (wakes a Claude Code scheduled task; every fire starts a session)".to_owned(),
+                "events: team.message".to_owned(),
+                "token: unchanged".to_owned(),
+            ]
+        );
+        let shown = json!({"registered": true, "url": FIRE, "events": ["team.message"],
+            "enabled": true, "consecutive_failures": 0, "preset": "claude-routine", "token_set": true});
+        let lines = readable(&Op::Show, &shown);
+        assert_eq!(
+            lines[2],
+            "preset: claude-routine (token stored; never shown)"
+        );
+        // The fire budget, and a fire waiting on it.
+        let mut capped = shown.clone();
+        capped["fires_in_window"] = json!(30);
+        capped["fire_cap"] = json!(30);
+        capped["fire_window_secs"] = json!(3600);
+        capped["deferred_until"] = json!(1_797_260_000);
+        capped["last_error"] =
+            json!("deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z");
+        let lines = readable(&Op::Show, &capped);
+        assert_eq!(lines[3], "fires in the last hour: 30 of 30");
+        assert_eq!(
+            lines[4],
+            "deferred: the next fire waits until 2026-12-14 14:53:20 UTC (it keeps collecting messages)"
+        );
+        assert!(lines.contains(
+            &"last error: deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z"
+                .to_owned()
+        ));
+        // A generic show is unchanged (no preset line).
+        let generic = json!({"registered": true, "url": "https://a", "events": [], "enabled": true,
+            "preset": "generic", "token_set": false});
+        assert!(
+            !readable(&Op::Show, &generic)
+                .iter()
+                .any(|l| l.starts_with("preset"))
+        );
+        // The relay cannot claim where a token came from.
+        let body = local_fields_removed(json!({"token_source": "from /evil", "notice": "x"}));
+        assert_eq!(body, json!({}));
     }
 
     #[test]

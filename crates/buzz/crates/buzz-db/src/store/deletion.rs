@@ -9821,6 +9821,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                         events: &events,
                         secret_enc: Some("sealed"),
                         fallback_secret_enc: None,
+                        keep_events: false,
                     },
                 )
                 .await
@@ -9862,6 +9863,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 events: &events,
                 secret_enc: Some("sealed"),
                 fallback_secret_enc: None,
+                keep_events: false,
             },
         )
         .await

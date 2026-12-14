@@ -74,6 +74,7 @@ async fn only_a_new_member_wakes_the_team() {
                 events: &events,
                 secret_enc: Some("sealed"),
                 fallback_secret_enc: None,
+                keep_events: false,
             },
         )
         .await
