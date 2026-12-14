@@ -230,6 +230,12 @@ to the production registration endpoint. Sign the upstream URL, method and body;
 cookies, refuse redirects and never cache the response. A custom registration origin needs
 direct browser access. The channel ID is public, not proof of ownership.
 
+The **+** beside Teams creates another private team with a user-entered team name.
+Use a fresh UUIDv4 and the client marker `web-team-v1`, not the automatic starter ID or
+marker. Retry the same name in the same dialog with the same ID. Open the room only
+after confirming private metadata and owner status. Show the same invite card only
+for the active, browser-created team while its owner is alone.
+
 ### 5.2 Teams, invites, names
 
 - Teams I'm in: candidate channels come from kind 9000 and 9001 `#p`=me plus the key's own 9007
