@@ -6,9 +6,9 @@ import type { WindowNostr } from "nostr-tools/nip07";
 import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
 import { ACCOUNT_PATH, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
 import { h, clear, type Child } from "./dom.ts";
-import { PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
+import { SKIP_STARTER_KEY, PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
 import { createKey, keyFileName, keyFileText, npubOf, nsecOf, parseKeyFile, parseNsec } from "./keys.ts";
-import { looksLikeEmail, normalizeCode, normalizeLabel } from "./label.ts";
+import { looksLikeEmail, normalizeCode, normalizeLabel, normalizeTeamName } from "./label.ts";
 import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal.ts";
 import { newest, profileWithName, relaySelf, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
@@ -632,6 +632,8 @@ export class App {
       const r = await signIn(this.env.relayUrl, this.signer!, this.env.socket);
       if (r.ok) session = r.session;
     }
+    // Carry only the public label through the redirect, even if kind 0 is not yet visible.
+    if (this.label && this.current(id)) this.env.session.setItem("maxplayer-label:" + this.signer!.pubkey, this.label);
     if (session && this.label) {
       try {
         const mine = await session.query([{ kinds: [0], authors: [this.signer!.pubkey], limit: 1 }], 5000);
@@ -642,6 +644,7 @@ export class App {
       }
     }
     const token = this.env.session.getItem(PENDING_JOIN_KEY);
+    if (token || this.inviteBroken) this.env.session.setItem(SKIP_STARTER_KEY, this.signer!.pubkey);
     if (token && this.current(id)) {
       try {
         const joined = await this.api!.teamJoin(token);
@@ -742,6 +745,10 @@ export class App {
   /** Like commitKey: no buttons while the key is deleted, so no screen can start over a half sign-out. */
   private async forgetKey(): Promise<void> {
     this.show("Signing out…");
+    for (let i = this.env.session.length - 1; i >= 0; i--) {
+      const key = this.env.session.key(i);
+      if (key?.startsWith("maxplayer-connect:")) this.env.session.removeItem(key);
+    }
     await this.store.clear();
     this.reset();
     this.welcome();
@@ -778,6 +785,6 @@ export async function teamName(session: RelaySession, channel: string, env: Pick
   if (!ev || !ev.tags.some((t) => t[0] === "private")) return null;
   const name = ev?.tags.find((t) => t[0] === "name")?.[1];
   // The same rule `maxplayer team` applies to a team name (team_name in maxplayer-team).
-  return typeof name === "string" ? normalizeLabel(name) : null;
+  return typeof name === "string" ? normalizeTeamName(name) : null;
 }
 

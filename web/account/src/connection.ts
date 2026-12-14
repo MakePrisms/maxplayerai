@@ -81,7 +81,7 @@ interface LiveSub {
 interface Query {
   filters: Filter[];
   events: Event[];
-  resolve: (events: Event[]) => void;
+  resolve: (events: Event[], complete: boolean) => void;
   serial: string | null;
 }
 
@@ -125,7 +125,7 @@ export class Connection {
     this.setState("stopped");
     this.timers.clearTimeout(this.retryTimer);
     this.drop();
-    for (const q of this.queries) q.resolve(q.events);
+    for (const q of this.queries) q.resolve(q.events, false);
     this.queries.clear();
     for (const p of this.pending.values()) {
       this.timers.clearTimeout(p.timer);
@@ -284,7 +284,7 @@ export class Connection {
         this.bySerial.delete(msg[1]);
         this.queries.delete(target.query);
         if (type === "EOSE") this.raw(["CLOSE", msg[1]]);
-        target.query.resolve(target.query.events);
+        target.query.resolve(target.query.events, type === "EOSE");
       } else if (target.live) {
         const s = this.live.get(target.live);
         if (type === "CLOSED") {
@@ -361,10 +361,10 @@ export class Connection {
   }
 
   /** Stored events until EOSE. Waits for a connection; a dropped one asks again after the reconnect. */
-  query(filters: Filter[]): Promise<Event[]> {
-    if (this.stopped) return Promise.resolve([]);
+  query(filters: Filter[], incomplete?: () => void): Promise<Event[]> {
+    if (this.stopped) { incomplete?.(); return Promise.resolve([]); }
     return new Promise((resolve) => {
-      const q: Query = { filters, events: [], resolve, serial: null };
+      const q: Query = { filters, events: [], resolve: (events, complete) => { if (!complete) incomplete?.(); resolve(events); }, serial: null };
       this.queries.add(q);
       if (this.authed) this.sendQuery(q);
     });

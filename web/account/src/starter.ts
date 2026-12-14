@@ -1,0 +1,172 @@
+/** The browser, never the signup service, signs team creation and member additions. */
+import type { Event } from "nostr-tools/pure";
+import type { TeamEntry } from "./teams.ts";
+import { normalizeLabel } from "./label.ts";
+import { h } from "./dom.ts";
+import type { TeamApi } from "./team-api.ts";
+import type { Connection, Timers } from "./connection.ts";
+import type { Signer } from "./signer.ts";
+
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
+// RFC 9562 UUIDv8 (application-defined SHA-256 namespace). An ID is not
+// authority: only our signed creation and the relay's owner roster count.
+export function starterId(pubkey: string): string {
+  const bytes = sha256(new TextEncoder().encode("maxplayer:starter:v1:" + pubkey)).slice(0, 16);
+  bytes[6] = (bytes[6]! & 15) | 0x80;
+  bytes[8] = (bytes[8]! & 63) | 0x80;
+  const id = bytesToHex(bytes);
+  return [id.slice(0,8), id.slice(8,12), id.slice(12,16), id.slice(16,20), id.slice(20)].join("-");
+}
+
+const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const MARKER = "starter-v1";
+
+export function starterTemplate(channel: string, me: string, label: string | null, created_at: number) {
+  const name = label && normalizeLabel(label);
+  if (!CHANNEL.test(channel)) throw new Error("Invalid starter team");
+  return { kind: 9007, created_at, content: "", tags: [
+    ["h", channel], ["name", name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team"],
+    ["visibility", "private"], ["channel_type", "stream"],
+    ["about", "maxplayer-team/1 " + me], ["client", MARKER],
+  ] };
+}
+
+/** Only our own signed creation, backed by the relay's private metadata and current owner role. */
+export function ownStarter(events: Event[], teams: TeamEntry[], me: string): TeamEntry | undefined {
+  return teams.find(t => t.members.some(([pk, role]) => pk === me && role === "owner") &&
+    events.some(e => e.kind === 9007 && e.pubkey === me &&
+      e.tags.some(([k,v]) => k === "h" && v === t.channel) &&
+      e.tags.some(([k,v]) => k === "client" && v === MARKER)));
+}
+
+interface Link { link: string; expires: number }
+
+/** Cache the bearer link only in this tab, scoped to signer and room, never in a team message. */
+export class ConnectCard {
+  private link: Link | null = null;
+  private state: "idle" | "loading" | "failed" | "expired" | "joined" = "idle";
+  private readonly key: string;
+  private hasInviteKey = false;
+  private expiry: unknown = null;
+
+  constructor(readonly channel: string, private signer: Signer, private inviteKey: string,
+              private api: TeamApi, private conn: Connection, private session: Storage,
+              private timers: Timers, private now: () => number, private refresh: () => void) {
+    this.key = "maxplayer-connect:" + signer.pubkey + ":" + channel;
+  }
+
+  private valid(l: Link): boolean {
+    return typeof l.link === "string" && /^https:\/\/www\.maxplayer\.ai\/join\/[A-Za-z0-9_-]{43}$/.test(l.link)
+      && Number.isFinite(l.expires) && l.expires > this.now();
+  }
+
+  private show(l: Link): void {
+    this.link = l;
+    this.state = "idle";
+    this.session.setItem(this.key, JSON.stringify(l));
+    this.expiry = this.timers.setTimeout(() => this.expire(), Math.max(0, Math.min(2147483647, l.expires - this.now())));
+    this.refresh();
+  }
+
+  stop(): void {
+    this.timers.clearTimeout(this.expiry);
+    this.state = "joined";
+    this.link = null;
+  }
+
+  private expire(): void {
+    if (!this.active()) return;
+    this.timers.clearTimeout(this.expiry);
+    this.link = null;
+    this.session.removeItem(this.key);
+    this.state = "expired";
+    this.refresh();
+  }
+
+  active(): boolean { return this.state !== "joined"; }
+
+  update(team: TeamEntry | undefined): void {
+    if (!this.active()) return;
+    if (!team || team.channel !== this.channel || team.members.some(([k]) => k !== this.signer.pubkey && k !== this.inviteKey)) {
+      this.stop();
+      this.session.removeItem(this.key);
+      this.refresh();
+      return;
+    }
+    this.hasInviteKey = team.members.some(([k]) => k === this.inviteKey);
+    if (this.state !== "idle" || this.link) return;
+    const saved = this.session.getItem(this.key);
+    if (saved) {
+      try {
+        const l = JSON.parse(saved);
+        if (this.valid(l) && this.hasInviteKey) return this.show(l);
+      } catch { /* corrupt or stale */ }
+      return this.expire();
+    }
+    void this.generate();
+  }
+
+  private async generate(): Promise<void> {
+    if (!this.active() || this.state === "loading") return;
+    this.timers.clearTimeout(this.expiry);
+    this.link = null;
+    this.state = "loading";
+    this.refresh();
+    try {
+      // The sweep removes the invite key when all links expire. Add it again if necessary.
+      if (!this.hasInviteKey) {
+        const event = await this.signer.sign({kind: 9000, created_at: Math.floor(this.now()/1000),
+          tags: [["h", this.channel], ["p", this.inviteKey]], content: ""});
+        if (!this.active()) return;
+        await this.conn.publish(event);
+      }
+      if (!this.active()) return;
+      // Even if already a member (or a concurrent add won), the service verifies both memberships.
+      const answer = await this.api.invite(this.channel);
+      if (!this.active()) return;
+      const link = {link: answer.link, expires: Date.parse(answer.expires_at)};
+      if (answer.channel !== this.channel || !this.valid(link)) throw new Error("Invalid invite");
+      this.show(link);
+    } catch {
+      if (!this.active()) return;
+      this.hasInviteKey = false;
+      this.state = "failed";
+      this.refresh();
+    }
+  }
+
+  render(doc: Document): HTMLElement {
+    const card = h(doc, "section", { class: "connect-card", "aria-label": "Connect your agent" },
+      h(doc, "h2", {}, "Connect your agent"));
+    const l = this.link;
+    if (!l || !this.valid(l)) {
+      if (this.state === "loading" || (!l && this.state === "idle")) {
+        card.append(h(doc, "p", { role: "status" }, "Creating your invite…"));
+      } else {
+        card.append(h(doc, "p", {}, this.state === "failed" ? "Could not create the invite." : "This invite has expired."),
+          h(doc, "button", {type: "button", class: "btn", onclick: () => void this.generate()}, "Create new invite"));
+      }
+      return card;
+    }
+    // Same prompt as web/app/src/site/join-link.ts. The linked page handles setup.
+    const instructions = `Read ${l.link} and join this team for me`;
+    const text = h(doc, "textarea", { readonly: true, rows: 3, "aria-label": "Invite instructions", value: instructions });
+    const button = h(doc, "button", {type: "button", class: "btn primary"}, "Copy instructions");
+    button.onclick = async () => {
+      if (!this.valid(l)) return this.expire();
+      try {
+        await doc.defaultView!.navigator.clipboard.writeText(instructions);
+        button.textContent = "Copied";
+      } catch {
+        text.focus();
+        text.select();
+        button.textContent = "Selected — copy manually";
+      }
+    };
+    card.append(h(doc, "p", {}, "Paste these instructions into your agent’s chat."), text, button,
+      h(doc, "p", {class:"fine"}, "Anyone with this link can join until " + new Date(l.expires).toLocaleString() + ". Share privately."));
+    return card;
+  }
+}
