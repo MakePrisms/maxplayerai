@@ -797,12 +797,22 @@ test("starter: private owner creation, invite key, then a live agent retires the
   }});
   const {h, me, relaySk, alice} = w;
   const channel = starterId(me);
+  // Record every inserted node: a message skeleton swapped out in the same tick never shows in a poll.
+  let sawMessageSkeleton = false;
+  const seen = new (h.window as any).MutationObserver((records: any[]) => {
+    for (const r of records) for (const n of r.addedNodes) {
+      if (n.nodeType === 1 && (n.matches(".sk-msg, .sk-msgs") || n.querySelector(".sk-msg"))) sawMessageSkeleton = true;
+    }
+  });
+  seen.observe(h.root, { subtree: true, childList: true });
   try {
     await h.until(() => !!h.root.querySelector(".invite-pending[aria-busy=true] .sk-invite"), "waiting on invite");
     assert.equal(h.qa(".connect-card, .sk-msg, .invite-pending button, .invite-pending textarea").length, 0);
     assert.doesNotMatch(h.text(), /Creating your invite|Connect your agent|Copy instructions|No messages yet/);
     release();
     await h.until(() => h.text().includes("Copy instructions"), "connect card");
+    seen.disconnect();
+    assert.equal(sawMessageSkeleton, false, "the starter room never paints a message skeleton");
     assert.equal(h.qa(".invite-pending, .sk-invite").length, 0);
     assert.match(waitingScreen, /Loading your teams/);
     assert.doesNotMatch(waitingScreen, /No teams yet|not in a team yet/);

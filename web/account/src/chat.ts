@@ -389,10 +389,13 @@ export class ChatPage {
     const channel = team.channel;
     const alone = !team.members.some(([pk]) => pk !== this.me && pk !== this.inviteKey);
     if (!alone) return;
-    if (!this.room && this.teams.length === 1) this.open(channel);
-    if (this.room?.channel !== channel) return;
+    // Build the card before opening the room so its first paint is the invite skeleton,
+    // not a message skeleton that is swapped a moment later.
+    const opening = !this.room && this.teams.length === 1;
+    if (!opening && this.room?.channel !== channel) return;
     this.connect = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
       this.env.timers, () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
+    if (opening) this.open(channel);
     this.connect.update(team);
     // A join names the new key, not the owner. Some relays do not push replacement
     // 39002s to an already-open subscription. A 9000 is a hint, never proof of a join.
