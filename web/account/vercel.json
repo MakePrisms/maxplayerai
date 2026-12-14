@@ -4,8 +4,15 @@
   "outputDirectory": "dist",
   "framework": null,
   "cleanUrls": true,
-  "rewrites": [{ "source": "/account", "destination": "/" }],
+  "rewrites": [
+    { "source": "/account", "destination": "/" },
+    { "source": "/account/team/invite", "destination": "https://relay.maxplayer.ai/account/team/invite" }
+  ],
   "headers": [
+    {
+      "source": "/account/team/invite",
+      "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
+    },
     {
       "source": "/(.*)\\.(css|js|png)",
       "has": [
@@ -27,7 +34,7 @@
       "headers": [
         {
           "key": "Content-Security-Policy",
-          "value": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+          "value": "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
         },
         {
           "key": "Referrer-Policy",

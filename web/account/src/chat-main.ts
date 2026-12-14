@@ -1,6 +1,6 @@
 /**
- * Entry for account.maxplayer.ai/chat (spec §5). The same key store as the account page; this page
- * never talks to the signup service.
+ * Entry for account.maxplayer.ai/chat (spec §5). The same key store as the account page; first-team setup
+ * uses the signup service and the browser signer.
  */
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ChatPage } from "./chat.ts";

@@ -29,6 +29,7 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   invite revoke <team>                 stop every live join link of the team
   remove <team> <npub|hex>             owner/admin: remove a member
   leave <team>                         leave the channel and stop reading it
+  rename <team> <label>                change your local label for a joined team (only on your side)
   delete <team>                        owner: delete the team for every member (revokes its
                                        join links first); cannot be undone
   invites [--json]                     private team channels you were added to and have not joined
@@ -564,6 +565,10 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "removed")?;
         }
         ("leave", [team]) => writeln!(out, "left {}", home.leave(team).await?)?,
+        ("rename", [team, label]) => {
+            let t = home.rename(team, label)?;
+            writeln!(out, "renamed {} to {}", t.channel, display_text(&t.name))?;
+        }
         ("delete", [team]) => {
             let (channel, n) = home.delete(team).await?;
             writeln!(out, "deleted {channel}; revoked {n} live link(s)")?;
@@ -1073,6 +1078,17 @@ mod tests {
         let (_, list, _) = captured(&["--home", &b_home, "list", "--json"]);
         let list: serde_json::Value = serde_json::from_str(&list).unwrap();
         assert_eq!(list["teams"][&first]["name"], "mine");
+
+        // Rename: the new label resolves the team, the old one no longer does.
+        let (code, out, err) = captured(&["--home", &b_home, "rename", "mine", "ours"]);
+        assert_eq!((code, out.as_str()), (SUCCESS, format!("renamed {first} to ours\n").as_str()), "{err}");
+        let (_, list, _) = captured(&["--home", &b_home, "list", "--json"]);
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        assert_eq!(list["teams"][&first]["name"], "ours");
+        let (code, _, err) = captured(&["--home", &b_home, "rename", "mine", "again"]);
+        assert_eq!(code, RUNTIME_ERROR, "{err}");
+        assert!(err.contains("no joined team named mine"), "{err}");
+        assert_eq!(captured(&["--home", &b_home, "rename", "ours"]).0, USAGE_ERROR);
 
         // Several: refused, every pending one listed, nothing joined.
         let (second, third) = (team("two", true), team("three", true));

@@ -31,7 +31,7 @@ exclude = ["crates/maxplayer-mint"]
 resolver = "3"
 
 [workspace.package]
-version = "0.8.4"
+version = "0.8.5-rc2"
 edition = "2024"
 description = "Maxplayer"
 repository = "https://github.com/MakePrisms/maxplayerai"
@@ -56,7 +56,10 @@ config = { version = "0.15.25", default-features = false, features = ["json"] }
 # The guard is `crates/maxplayer-core/tests/no_system_git.rs`: it puts a tripwire
 # `git` on PATH and fails if a production leg calls it. Its required-features are
 # `["git-delivery"]`, so it runs in the money-path CI job and nowhere else (#826).
-git2 = { version = "0.21", default-features = false }
+# vendored-libgit2 always builds the bundled libgit2. Without it libgit2-sys links a system
+# libgit2 that pkg-config finds; a release runner with Homebrew libgit2 1.9 produced a darwin
+# binary that loads /usr/local/opt/libgit2 and would not start on a clean mac.
+git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 # Blocking HTTP for the git smart subtransport; rustls-tls bundles Mozilla CA roots
 # (webpki-roots) so the seller needs no ambient SSL_CERT_FILE at runtime.
 # `http2` is what lets the credential proxy's upstream leg offer h2 in ALPN. Cursor's

@@ -680,11 +680,27 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
 /// A team's own name: the `name` tag of the newest channel metadata (NIP-29 kind 39000) of
 /// `channel` signed by `relay_pubkey` (hex). The relay copies it from the creator's 9007 (or a
 /// later metadata edit), so it is the creator's words: kept only when it passes the account-label
-/// rule (as [`profile_names`]), else `Some(None)`. `None` when there is no such metadata. Each
+/// rule plus ASCII apostrophes, else `Some(None)`. `None` when there is no such metadata. Each
 /// event's signature is checked here.
 pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<String>> {
     let newest = newest_metadata(events, relay_pubkey, channel)?;
-    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+    Some(tag_value(newest, "name").as_deref().and_then(normalize_team_name))
+}
+
+/// Team display names allow possessives. Profile labels and local CLI names do not.
+fn normalize_team_name(raw: &str) -> Option<String> {
+    maxplayer_core::registration::normalize_label(&raw.replace('\'', "_"))?;
+    Some(raw.trim().to_owned())
+}
+
+#[test]
+fn starter_team_name() {
+    let name = normalize_team_name(" Bob's Team ").unwrap();
+    assert_eq!(name, "Bob's Team");
+    assert_eq!(label_from_team_name(&name).as_deref(), Some("Bobs-Team"));
+    assert!(normalize_team_name("Bob's <Team>").is_none());
+    assert!(normalize_team_name(&"a".repeat(65)).is_none());
+    assert!(validate_name(&name).is_err());
 }
 
 /// The newest channel metadata (39000) of `channel` signed by `relay_pubkey`, its signature checked.
@@ -1338,6 +1354,9 @@ impl Home {
             )
             .into());
         }
+        if !self.load()?.label_is_free("", name) {
+            return Err("that name is the start of another team's channel id: pick another name".into());
+        }
         let bytes = Keys::generate().secret_key().to_secret_bytes();
         let mut random = [0u8; 16];
         random.copy_from_slice(&bytes[..16]);
@@ -1355,9 +1374,12 @@ impl Home {
         let result = self.publish(&client, 9007, "", tags).await;
         client.shutdown().await;
         result?;
-        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        // Checked again under the lock: a team joined meanwhile may use the name; the team exists
+        // on the relay now, so it keeps the default label instead of failing.
+        let label = if state.label_is_free(&channel, name) { name.to_owned() } else { default_label(&channel).to_owned() };
+        let team = Team { name: label, channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         state.teams.insert(channel, team.clone());
         self.save(&state)?;
         Ok(team)
@@ -1404,6 +1426,25 @@ impl Home {
         state.forget_team(&t.channel);
         self.save(&state)?;
         Ok(t.channel)
+    }
+    /// `rename <team> <label>`: a new local label for a joined team or open channel. Local state
+    /// only: the relay, the team's own name (`team_name`) and other members never see it. Refuses
+    /// a label that would make [`State::resolve`] ambiguous ([`State::label_is_free`]). A label set
+    /// here is kept when the team's own name is read later, unless it is the default label (the
+    /// channel id's first 8 characters, [`default_label`]), which that read still replaces.
+    pub fn rename(&self, team: &str, label: &str) -> Result<Team> {
+        validate_name(label)?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let channel = state.resolve(team)?.channel.clone();
+        if !state.label_is_free(&channel, label) {
+            return Err("another team already uses that label, or its channel id starts with it".into());
+        }
+        let t = state.teams.get_mut(&channel).ok_or("no joined team with that channel id")?;
+        t.name = label.to_owned();
+        let t = t.clone();
+        self.save(&state)?;
+        Ok(t)
     }
     /// `delete <team>`: the owner deletes the team for everyone (kind 9008; the relay accepts it
     /// from the owner only). The team's live invite links are revoked first, so the service keeps
@@ -1497,7 +1538,7 @@ impl Home {
         // Checked before the service adds this key, so a bad name never leaves it half-joined.
         if let Some(n) = name {
             validate_name(n)?;
-            if self.load()?.teams.values().any(|t| t.name == n) {
+            if !self.load()?.label_is_free("", n) {
                 return Err("you already use that name; pass --name".into());
             }
         }
@@ -1813,7 +1854,7 @@ impl Home {
         validate_name(&name)?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        if state.teams.values().any(|t| t.name == name) {
+        if !state.label_is_free(channel, &name) {
             return Err("you already use that name; pass --name".into());
         }
         let team = Team { name, channel: channel.into(), creator, open: false, team_name: None };
@@ -2754,10 +2795,10 @@ pub fn default_label(channel: &str) -> &str {
     &channel[..channel.len().min(8)]
 }
 
-/// A local label from a team's own name (already under the account-label rule): runs of spaces
+/// A local label from a team's own name (drop ASCII apostrophes): runs of spaces
 /// become one '-'; None unless [`validate_name`] accepts the result.
 pub fn label_from_team_name(name: &str) -> Option<String> {
-    let label = name.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    let label = name.replace('\'', "").split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
     validate_name(&label).ok().map(|()| label)
 }
 
