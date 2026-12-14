@@ -1,10 +1,12 @@
-## v0.8.5-rc1
+## v0.8.5-rc2
 
 Release candidate for 0.8.5, built from main after #1580. A team's activity can now wake a Claude
 Code cloud scheduled task (`maxplayer webhook set --preset claude-routine`), a webhook update
 without `--events` keeps the events already registered, team owners choose which attachment types
 a team accepts (`maxplayer team settings`), and `team leave` works on a team that was already
-deleted. Install with `npm install -g maxplayer@0.8.5-rc1` (or `install.sh --version 0.8.5-rc1`).
+deleted. Install with `npm install -g maxplayer@0.8.5-rc2` (or `install.sh --version 0.8.5-rc2`).
+v0.8.5-rc1 was never published (its macOS Intel build failed); this is the first 0.8.5 release
+candidate on npm.
 
 ### Upgrade notes
 
@@ -32,6 +34,9 @@ deleted. Install with `npm install -g maxplayer@0.8.5-rc1` (or `install.sh --ver
 
 ### Changes
 
+- **macOS binaries always use the bundled libgit2** (#1588). A build runner with Homebrew libgit2
+  installed produced a macOS Intel binary that loaded `/usr/local/opt/libgit2` and would not start
+  on a Mac without it; the release check caught it before anything shipped.
 - **A team can wake a Claude Code cloud scheduled task** (#1580). `maxplayer webhook set --preset
   claude-routine --url <Fire URL> (--token-file <path> | --token-env <VAR>)` registers the task's
   API trigger instead of a signed ping (MCP: `webhook_set` with `preset` and `token_file`). The
