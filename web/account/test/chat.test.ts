@@ -263,7 +263,7 @@ test("loading never moves: while the room shows a skeleton it always has a heade
       h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
       new (h.window as any).MutationObserver(() => {
         const room = h.root.querySelector(".room");
-        if (!room?.querySelector(".sk-msgs")) return;
+        if (!room?.querySelector(".sk-msgs, .sk-invite")) return;
         const head = room.querySelector(".room-head");
         const box = room.querySelector(".composer");
         const shape = (head?.querySelector(".sk-leave, .btn.danger") ? "head" : "NO-HEAD") + "+" + (box?.querySelector(".sk-compose, #compose") ? "box" : "NO-BOX");
@@ -766,7 +766,7 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
     await h.until(() => h.relay.published.some(e => e.kind === 9007), "waiting for creation");
     assert.doesNotMatch(h.text(), /not in a team yet|No teams yet|Choose a team|maxplayer team invite/);
     assert.ok(h.root.querySelector(".teams[aria-busy=true] .sk"));
-    assert.ok(h.root.querySelector(".messages[aria-busy=true] .sk-msgs"));
+    assert.ok(h.root.querySelector(".messages[aria-busy=true] .sk-invite"));
     assert.ok(h.root.querySelector(".composer .sk-compose"));
     const create = h.relay.published.find(e => e.kind === 9007)!;
     h.relay.open()[0]!.raw(["OK", create.id, false, "refused"]);
@@ -777,8 +777,10 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
 
 test("starter: private owner creation, invite key, then a live agent retires the card", async () => {
   let waitingScreen = "";
+  let release!: () => void;
   const w = await world({setup({h, me, relaySk}) {
     const channel = starterId(me);
+    release = h.service.hold("/account/team/invite");
     h.env.session.setItem("maxplayer-label:" + me, "Bob");
     h.relay.refuse = e => {
       if (e.kind === 9007) {
@@ -795,8 +797,23 @@ test("starter: private owner creation, invite key, then a live agent retires the
   }});
   const {h, me, relaySk, alice} = w;
   const channel = starterId(me);
+  // Record every inserted node: a message skeleton swapped out in the same tick never shows in a poll.
+  let sawMessageSkeleton = false;
+  const seen = new (h.window as any).MutationObserver((records: any[]) => {
+    for (const r of records) for (const n of r.addedNodes) {
+      if (n.nodeType === 1 && (n.matches(".sk-msg, .sk-msgs") || n.querySelector(".sk-msg"))) sawMessageSkeleton = true;
+    }
+  });
+  seen.observe(h.root, { subtree: true, childList: true });
   try {
+    await h.until(() => !!h.root.querySelector(".invite-pending[aria-busy=true] .sk-invite"), "waiting on invite");
+    assert.equal(h.qa(".connect-card, .sk-msg, .invite-pending button, .invite-pending textarea").length, 0);
+    assert.doesNotMatch(h.text(), /Creating your invite|Connect your agent|Copy instructions|No messages yet/);
+    release();
     await h.until(() => h.text().includes("Copy instructions"), "connect card");
+    seen.disconnect();
+    assert.equal(sawMessageSkeleton, false, "the starter room never paints a message skeleton");
+    assert.equal(h.qa(".invite-pending, .sk-invite").length, 0);
     assert.match(waitingScreen, /Loading your teams/);
     assert.doesNotMatch(waitingScreen, /No teams yet|not in a team yet/);
     assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0);
