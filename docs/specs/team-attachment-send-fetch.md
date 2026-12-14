@@ -545,6 +545,20 @@ features if the workspace build lacks them.
    - Expected: the mp4 shows as `cannot be screened` and is fetched after `accept-verdict`.
    - Also send an attachment-only message from the Buzz app and see it delivered.
 
+### Existing teams and older files
+
+- **Team file-type setting.** Since #1577, existing teams accept no attachments, the same as new
+  teams, until an owner or admin turns types on. `send --attach` then refuses locally with the
+  enable command (§2.3). A relay that sends no setting tag at all (older than #1577) is not an
+  error: the client uploads and lets the relay decide.
+- **Per-reader trust.** No entry means `screen`.
+- **Local state.** Every field of the team `State` is `#[serde(default)]`, and it has no
+  `deny_unknown_fields` (`crates/maxplayer-team/src/lib.rs:240`). The new fields (`attachment_verdicts`
+  and the per-team trust) follow the same rule, so:
+  - a state file from before this release loads with them empty;
+  - an older client reading a newer file ignores them.
+- **Old messages** keep their stored verdicts. Their attachments are screened when fetched (§10).
+
 ## 9. Tests
 
 Each must fail without its change.
@@ -587,6 +601,8 @@ Each must fail without its change.
     `trusted`, and still refuses a disabled type and a hash mismatch; after `trust <team> --attachments
     screen`, the next fetch of a new attachment asks for a verdict again;
   - `team trust` is not an MCP tool, and `team_list`/`team_inbox` show the mode;
+  - a state file written by the previous release loads, its teams are in `screen`, and inbox and
+    fetch work on it; a newer state file still parses in the previous release's `State` type;
   - no request is made for a withheld message, an invalid `imeta` (including a `url` with `?`, `#` or
     `%`), a disabled type, or a foreign host;
   - the download's 24242 carries the strict tags and `Get` content;
