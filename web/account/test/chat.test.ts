@@ -11,6 +11,7 @@ import * as nip19 from "nostr-tools/nip19";
 import { INVITE_PUBKEY } from "../src/teams.ts";
 import { starterId, starterTemplate } from "../src/starter.ts";
 import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
+import { EXPERTS } from "../src/expert.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
 import { KeyStore } from "../src/store.ts";
@@ -772,6 +773,30 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
     h.relay.open()[0]!.raw(["OK", create.id, false, "refused"]);
     await h.until(() => h.text().includes("Try again"), "retry after failed setup");
     assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0);
+  } finally { w.page.stop(); }
+});
+
+test("starter: beside the invite, offer Advisor and a way to see every expert", async () => {
+  const w = await world({setup({h, me, relaySk}) {
+    const channel = starterId(me);
+    h.relay.refuse = e => {
+      if (e.kind === 9007) {
+        h.relay.inject(relayEvent(relaySk, 39000, [["d", channel], ["name", "Bob's Team"], ["private"]]));
+        h.relay.inject(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"]]));
+      }
+      if (e.kind === 9000) h.relay.inject(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"], ["p", e.tags[1]![1]!]], T+1));
+      return null;
+    };
+  }});
+  const {h} = w;
+  try {
+    await h.until(() => h.text().includes("Or ask an expert"), "expert offer");
+    assert.ok(h.button("Add Advisor"));
+    assert.equal(h.qa("#experts-panel").length, 0);
+    h.button("See all " + EXPERTS.length + " experts").click();
+    assert.equal(h.qa("#experts-panel .expert-card").length, EXPERTS.length);
+    assert.equal(h.q("#experts-toggle").getAttribute("aria-expanded"), "true");
+    for (const e of EXPERTS) assert.match(h.q("#experts-panel").textContent!, new RegExp("@" + e.id + "\\."));
   } finally { w.page.stop(); }
 });
 

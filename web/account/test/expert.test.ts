@@ -4,10 +4,12 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
+import * as nip19 from "nostr-tools/nip19";
 import { Connection } from "../src/connection.ts";
 import { localSigner } from "../src/signer.ts";
-import { addressed, ExpertError, ExpertSession, splitAnswer, type Expert, type ExpertPort, type SessionState } from "../src/expert.ts";
+import { addressed, EXPERTS, ExpertError, ExpertSession, splitAnswer, type Expert, type ExpertPort, type SessionState } from "../src/expert.ts";
 import { hasTag, tag } from "../src/private-job.ts";
 import { FakeRelay, RELAY } from "./fakes.ts";
 import { FakeMarket, type MarketOptions } from "./market.ts";
@@ -26,6 +28,27 @@ test("addressed: @advisor anywhere asks Advisor (a leading mention is dropped); 
   assert.equal(addressed("hello", [A, R], true), null, "two experts: say which");
   assert.equal(addressed("@bob hello", [A], true), null, "a mention of someone else is not for the expert");
   assert.deepEqual(addressed("@researcher find papers", [A, R], false), { expert: R, ask: "find papers" });
+});
+
+test("addressed: a whole id only, so @advisor-2 is never Advisor and @advisor is never Advisor 2", () => {
+  const A2: Expert = { id: "advisor-2", name: "Advisor 2", pubkey: "c".repeat(64), about: "" };
+  assert.deepEqual(addressed("@advisor-2 review this", [A, A2], false), { expert: A2, ask: "review this" });
+  assert.deepEqual(addressed("@advisor review this", [A2, A], false), { expert: A, ask: "review this" });
+  assert.equal(addressed("@advisor-2 hi", [A], false), null, "Advisor 2 is not added here");
+  assert.equal(addressed("@advisors hi", [A], false), null);
+});
+
+test("catalog: every official expert by key, Advisor first, ids unique, each reachable by its own @id", () => {
+  const official = JSON.parse(readFileSync(new URL("../../app/src/site/official-experts.json", import.meta.url), "utf8")) as { npub: string }[];
+  const keys = official.map((o) => nip19.decode(o.npub).data as string);
+  assert.deepEqual(EXPERTS.map((e) => e.pubkey).sort(), keys.sort());
+  assert.equal(EXPERTS[0]!.id, "advisor");
+  assert.equal(new Set(EXPERTS.map((e) => e.id)).size, EXPERTS.length);
+  for (const e of EXPERTS) {
+    assert.match(e.id, /^[a-z][a-z0-9-]*$/);
+    assert.ok(e.name && e.about, e.id);
+    assert.equal(addressed("@" + e.id + " hi", EXPERTS, false)?.expert, e, "@" + e.id + " reaches " + e.name);
+  }
 });
 
 test("splitAnswer: short answers stay whole; long ones split at paragraph breaks into parts of at most max characters", () => {

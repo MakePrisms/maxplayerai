@@ -882,7 +882,7 @@ export class ChatPage {
           this.expertsOpen = expertsOpen ? null : channel;
           this.renderRoomHeader();
           this.header.querySelector<HTMLElement>("#experts-toggle")?.focus();
-        } }, added.length ? "Experts · " + added.map((e) => e.name).join(", ") : "Add an expert"),
+        } }, added.length === 0 ? "Add an expert" : added.length <= 2 ? "Experts · " + added.map((e) => e.name).join(", ") : "Experts · " + added.length),
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
     if (expertsOpen) this.header.appendChild(this.expertsPanel(channel));
     if (!open) return;
@@ -1255,13 +1255,23 @@ export class ChatPage {
 
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
-    const advisor = this.catalog()[0]!;
+    const experts = this.catalog();
+    const first = experts[0]!;
+    const browse = this.el("button", { type: "button", class: "btn ghost", onclick: () => {
+      this.expertsOpen = channel;
+      this.renderRoomHeader();
+      this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
+      this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
+    } }, experts.length > 1 ? "See all " + experts.length + " experts" : "About experts");
     return this.el("section", { class: "connect-card expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Or ask an expert"),
-      this.el("p", {}, advisor.name + ": " + advisor.about),
+      this.el("p", {}, experts.length > 1
+        ? "Free experts for second opinions, research, code and security reviews. " + first.name + ": " + first.about
+        : first.name + ": " + first.about),
       this.expertsNote(),
       this.secretKey
-        ? this.el("button", { type: "button", class: "btn primary", onclick: () => this.addExpert(channel, advisor) }, "Add " + advisor.name)
+        ? this.el("div", { class: "row" },
+          this.el("button", { type: "button", class: "btn primary", onclick: () => this.addExpert(channel, first) }, "Add " + first.name), browse)
         : this.el("p", { class: "note" }, "Experts need a key kept by this page; your key is in a browser extension."));
   }
 }

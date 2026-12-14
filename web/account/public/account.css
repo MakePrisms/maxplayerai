@@ -226,8 +226,9 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .experts-toggle[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--giallo); }
 .members-list li.expert { color: var(--giallo); }
 .experts-panel { flex-basis: 100%; display: flex; flex-direction: column; gap: 10px; margin-top: 4px; }
-.experts-list { margin: 0; padding: 0; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
-.expert-card { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; padding: 14px 16px; border-radius: 16px; background: rgba(255, 255, 255, 0.04); box-shadow: inset 0 0 0 1px var(--edge); }
+.experts-list { margin: 0; padding: 2px 4px 2px 2px; list-style: none; display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; max-height: min(52vh, 480px); overflow-y: auto; overscroll-behavior: contain; }
+.expert-card { display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; gap: 8px; padding: 14px 16px; border-radius: 16px; background: rgba(255, 255, 255, 0.04); box-shadow: inset 0 0 0 1px var(--edge); }
+.expert-card .fine { margin: 0; }
 .expert-head { display: flex; align-items: center; gap: 8px; color: #fff; font-size: 15.5px; }
 .msg.expert { padding-left: 12px; border-left: 2px solid rgba(255, 223, 0, 0.5); }
 .msg.expert .meta { align-items: center; }
@@ -238,3 +239,11 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 @media (prefers-reduced-motion: reduce) { .msg.asking .thinking { animation: none; } }
 .connect-card.expert-offer { margin-top: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
 .connect-card.expert-offer .fine { margin: 0 0 12px; }
+.connect-card.expert-offer .row { display: flex; flex-wrap: wrap; gap: 8px; }
+@media (max-width: 899px) {
+  /* Ten experts must not push the conversation off a phone: a shorter list of compact rows. */
+  .experts-list { max-height: 40vh; gap: 8px; }
+  .expert-card { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 12px; padding: 10px 12px; }
+  .expert-card .fine { grid-column: 1; font-size: 13.5px; }
+  .expert-card .btn { grid-column: 2; grid-row: 1 / span 2; }
+}

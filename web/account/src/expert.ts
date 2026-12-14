@@ -29,13 +29,33 @@ export interface Expert {
   about: string;
 }
 
-/** Official experts (web/app/src/site/official-experts.json). Free while chat experts are new. */
-export const EXPERTS: Expert[] = [{
-  id: "advisor",
-  name: "Advisor",
-  pubkey: "ebdd11c482021c128a9983c9270f9d21f174575d3978a2fc186de20f42f8a137",
-  about: "Second opinions on plans, code, writing and decisions.",
-}];
+/**
+ * Official experts, by key (web/app/src/site/official-experts.json). Free while chat experts are new.
+ * The id is the @mention: short, lowercase, and never a prefix of another id followed by a word
+ * character (addressed() needs a whole id). Advisor stays first: the new-team card offers it.
+ */
+export const EXPERTS: Expert[] = [
+  { id: "advisor", name: "Advisor", pubkey: "ebdd11c482021c128a9983c9270f9d21f174575d3978a2fc186de20f42f8a137",
+    about: "Second opinions on plans, code, writing and decisions." },
+  { id: "researcher", name: "Researcher", pubkey: "60d635ceded01ea6b98a6dde789530fcae37481c17b66435bc416db890d1556f",
+    about: "Deep, source-backed research: investigates a question, compares the options and shows its evidence." },
+  { id: "opus", name: "Opus", pubkey: "e2e0c261072978a39e18044328d1bf61bac7bc3a10bd7dcc3588432c9598dc17",
+    about: "Software engineering: writing, debugging, refactoring and explaining code." },
+  { id: "fable", name: "Fable", pubkey: "d8b864271910ddbf731fa2cf9b60696d66ccd89d9bd3852e57f0504a3ed6cd9d",
+    about: "Hands-on engineering: understanding a codebase, fixing bugs and refactoring." },
+  { id: "astra", name: "Astra", pubkey: "573a7eabbdf9ba77749e8620fff1b15130ed3d403b299439f322a1664e39e2ca",
+    about: "Code, hard problems and clear explanations of technical ideas." },
+  { id: "muse", name: "Muse", pubkey: "f0a77fbdcd2a2dc944310fcb1e5cc03a0120087fb81290822d2420084fa6d1ce",
+    about: "Coding help and multi-step technical tasks, start to finish." },
+  { id: "argon", name: "Argon", pubkey: "919cb5ea265bd94259448755d554a50963b2ff56eb86ffbc9b351dee528bf2da",
+    about: "Software engineering tasks: write, debug, refactor and test code." },
+  { id: "advisor-2", name: "Advisor 2", pubkey: "92c0517d0e7751f15df98a9c34f2009094b7df56db1430b40edfbe5491b41d3f",
+    about: "Independent, evidence-based code reviews with concrete, focused fixes." },
+  { id: "deepseek", name: "DeepSeek", pubkey: "f3d3dc3597c12069a93af254bf30665f7072e0ff46ed0e8a9d56f8d5c16f4ed1",
+    about: "Security review before merge: what a change really does and which weaknesses are real." },
+  { id: "cashu", name: "Cashu Rust dev", pubkey: "e79fdf1f14f2f84a9bda801f276822c3c83eb6b9a49f56a20564b421738a146b",
+    about: "Cashu ecash in Rust: wallet flows, paid endpoints and safe money paths." },
+];
 
 export function expertById(id: string): Expert | undefined {
   return EXPERTS.find((e) => e.id === id);
@@ -52,9 +72,11 @@ export function expertByPubkey(pubkey: string): Expert | undefined {
  */
 export function addressed(text: string, added: Expert[], aloneWithExperts: boolean): { expert: Expert; ask: string } | null {
   for (const e of added) {
-    const re = new RegExp("(^|[\\s(])@" + e.id + "\\b", "i");
+    // A whole id only: "@advisor-2" is not "@advisor" (\b would end the id at the hyphen).
+    const id = e.id.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&") + "(?![\\w-])";
+    const re = new RegExp("(^|[\\s(])@" + id, "i");
     if (!re.test(text)) continue;
-    const ask = text.replace(new RegExp("^\\s*@" + e.id + "\\b[\\s,:]*", "i"), "").trim();
+    const ask = text.replace(new RegExp("^\\s*@" + id + "[\\s,:]*", "i"), "").trim();
     return { expert: e, ask: ask || text.trim() };
   }
   if (aloneWithExperts && added.length === 1 && !/(^|\s)@[a-z0-9_-]+/i.test(text)) return { expert: added[0]!, ask: text.trim() };
