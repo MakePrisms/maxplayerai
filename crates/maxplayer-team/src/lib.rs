@@ -1372,6 +1372,24 @@ impl Home {
         self.save(&state)?;
         Ok(t.channel)
     }
+    /// `rename <team> <label>`: a new local label for a joined team or open channel. Local state
+    /// only: the relay, the team's own name (`team_name`) and other members never see it. Refuses
+    /// a label that would make [`State::resolve`] ambiguous ([`State::label_is_free`]). A label set
+    /// here is never replaced by the team's own name (that only replaces the default label).
+    pub fn rename(&self, team: &str, label: &str) -> Result<Team> {
+        validate_name(label)?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let channel = state.resolve(team)?.channel.clone();
+        if !state.label_is_free(&channel, label) {
+            return Err("another team already uses that label, or its channel id starts with it".into());
+        }
+        let t = state.teams.get_mut(&channel).ok_or("no joined team with that channel id")?;
+        t.name = label.to_owned();
+        let t = t.clone();
+        self.save(&state)?;
+        Ok(t)
+    }
     /// `delete <team>`: the owner deletes the team for everyone (kind 9008; the relay accepts it
     /// from the owner only). The team's live invite links are revoked first, so the service keeps
     /// no link or invite key for a deleted team; if that call fails, nothing is deleted. Then the

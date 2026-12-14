@@ -842,6 +842,32 @@ fn add_team(h: &Home, name: &str, channel: &str, open: bool) {
     s.cursors.insert(channel.into(), 1);
     h.save(&s).unwrap();
 }
+/// `rename` changes only the local label: the new one resolves the team, the old one no longer
+/// does, and a label another team uses (or a prefix of another team's channel id) is refused.
+#[test]
+fn rename_changes_the_local_label_and_refuses_an_ambiguous_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), "ws://127.0.0.1:9");
+    add_team(&h, "austria-trip", READDED, false);
+    add_team(&h, "crew", FORGED, false);
+    let t = h.rename("austria-trip", "austria").unwrap();
+    assert_eq!((t.name.as_str(), t.channel.as_str()), ("austria", READDED));
+    let state = h.load().unwrap();
+    assert_eq!(state.resolve("austria").unwrap().channel, READDED);
+    assert!(state.resolve("austria-trip").is_err());
+    assert_eq!(state.teams[READDED].team_name, None, "the team's own name is untouched");
+    // By channel id too; renaming to its own label is fine.
+    assert_eq!(h.rename(READDED, "austria").unwrap().name, "austria");
+    for taken in ["crew", &FORGED[..8]] {
+        assert!(h.rename("austria", taken).is_err(), "{taken}");
+    }
+    for bad in ["", "two words", ".hidden", "a/b"] {
+        assert!(h.rename("austria", bad).is_err(), "{bad:?}");
+    }
+    assert!(h.rename("nope", "x").is_err());
+    assert_eq!(listed(&h).len(), 2);
+    assert_eq!(h.load().unwrap().teams[READDED].name, "austria");
+}
 fn listed(h: &Home) -> Vec<String> {
     h.list_json().unwrap()["teams"].as_object().unwrap().values().map(|t| t["name"].as_str().unwrap().to_owned()).collect()
 }
