@@ -95,6 +95,8 @@ bitcoin = { version = "0.32", optional = true }
 uuid = { version = "1.23.5", optional = true }
 getrandom = "0.3"
 hex = "0.4.3"
+# The relay's own sniffer (buzz-media), so `team_attachments::classify` refuses what the relay would.
+infer = "0.19"
 # Exclusive home lock (flock) for the buyer daemon, and the exchange-file open flags and the process
 # reap of the delivery orchestrator. Gated to `git-delivery` (which `wallet` composes).
 libc = { version = "0.2", optional = true }
