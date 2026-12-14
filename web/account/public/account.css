@@ -154,7 +154,8 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .room { display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
 .room-head:empty { display: none; }
-.room-title { flex: 1; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+/* Grows to fill the row, but wraps the buttons below before the name gets narrower than 10rem. */
+.room-title { flex: 1 1 10rem; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .room-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* "5 members": opens the names under the header */
 .members-toggle { flex: none; padding: 0; border: 0; background: none; color: var(--mut); font: inherit; font-size: 14px; cursor: pointer; text-decoration: none; }
@@ -251,4 +252,39 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 }
 @container (max-width: 300px) {
   .connect-frame { --note-height: 63px; --box-height: 125px; }
+}
+
+/* ---------- experts in /chat (docs/specs/web-chat-experts.md): consultants, never members ---------- */
+.tag { font: 500 11.5px/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--giallo); white-space: nowrap; }
+.room-head .row .btn { min-height: 38px; padding: 0 16px; font-size: 15px; }
+.experts-toggle[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--giallo); }
+.members-list li.expert { color: var(--giallo); }
+/* One dark list with hairline rows, actions aligned on the right (as the market's lists). */
+.experts-panel { flex-basis: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
+.experts-panel > .fine { margin: 0; }
+.experts-list { margin: 0; padding: 0; list-style: none; background: var(--well); border: 1px solid var(--edge); border-radius: 16px; max-height: min(48vh, 440px); max-height: min(48dvh, 440px); overflow-y: auto; overscroll-behavior: contain; }
+.expert-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding: 14px 16px; }
+.expert-card + .expert-card { border-top: 1px solid var(--edge); }
+.expert-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; color: var(--ink); font-size: 16px; letter-spacing: -0.02em; }
+.expert-handle { font: 12px/1.4 var(--mono); letter-spacing: 0; color: var(--giallo); }
+.expert-card .fine { grid-column: 1; margin: 0; color: var(--ink2); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
+.expert-card .btn { grid-column: 2; grid-row: 1 / 3; min-width: 78px; }
+/* Answers read as chat messages: a bold name and a small mono label, no rail. */
+.msg.expert .meta { align-items: center; gap: 8px; flex-wrap: wrap; }
+.msg.expert .who { color: var(--ink); font-weight: 600; }
+.msg .via { color: var(--dim); }
+.msg.asking .thinking { color: var(--mut); font-size: 14.5px; animation: think 1.6s ease-in-out infinite; }
+.msg.asking .status .btn { min-height: 32px; padding: 0 13px; font-size: 13.5px; }
+@keyframes think { 50% { opacity: 0.45; } }
+@media (prefers-reduced-motion: reduce) { .msg.asking .thinking { animation: none; } }
+/* A quiet continuation under "Connect your agent", not a second card. */
+.expert-offer { flex: none; align-self: center; width: min(100%, 30rem); margin: 20px 0 auto; padding: 20px 0 0; border-top: 1px solid var(--edge); display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.expert-offer h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.035em; }
+.expert-offer p { margin: 0; color: var(--ink2); line-height: 1.45; }
+.expert-offer .btn.primary { min-height: 48px; border-radius: 24px; }
+@media (max-width: 600px) {
+  .experts-list { max-height: 40vh; max-height: 40dvh; }
+  .expert-card { padding: 12px; column-gap: 10px; }
+  .expert-card .btn { min-height: 44px; padding: 0 13px; }
+  .expert-offer .btn { width: 100%; }
 }
