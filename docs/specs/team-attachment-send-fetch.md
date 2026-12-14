@@ -38,7 +38,7 @@ every attachment in a non-DM channel would go out without the team setting being
     `duration` when known.
   - **What is accepted:**
     - images: JPEG, PNG and WebP up to 50 MB, and GIF up to 10 MB (`buzz-relay/src/config.rs:1241-1256`);
-    - `video/mp4` with a known mp4 major brand (`buzz-media/src/validation.rs:17`), up to 500 MB,
+    - `video/mp4` with a known mp4 major or compatible brand (`buzz-media/src/validation.rs:17`), up to 500 MB,
       through the video pipeline;
     - other files up to 100 MB (`validation.rs:184-212`). A file is refused if the relay's sniffer
       (`infer` 0.19) recognises it as another image, video or audio type, if it is any other ISO-BMFF
@@ -78,7 +78,7 @@ every attachment in a non-DM channel would go out without the team setting being
      refuse is refused before it is uploaded. It uses the same sniffer (`infer` 0.19) and the same
      mp4 brand list as the relay:
      - JPEG, PNG, GIF or WebP is `image`;
-     - an ISO-BMFF `ftyp` whose major brand is in the mp4 list is `video`;
+     - an ISO-BMFF `ftyp` whose major or a compatible brand is in the mp4 list is `video`;
      - any other ISO-BMFF, any other `image/*` or `video/*`, and any type on the relay's deny list is
        refused with `<filename>: this kind of file is not accepted by the relay (<mime>)`;
      - any `audio/*` is `audio`;
@@ -251,7 +251,7 @@ turn on the type for the team first.
 - Classifier:
   - magic bytes of each image type, mp4, mp3, ogg, wav, flac and a PDF;
   - a `.png` name over PDF bytes is a `file`;
-  - mov, heic, webm, BMP and an HTML file are refused before upload;
+  - mov, heic, webm, BMP and an ELF executable are refused before upload;
   - a GIF over the cap is refused before upload (tested with a small cap).
 - Send refuses before any request, with a local HTTP server that counts requests:
   - a disabled type, with the exact text and the suggested list;
