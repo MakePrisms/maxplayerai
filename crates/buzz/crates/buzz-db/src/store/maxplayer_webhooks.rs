@@ -6,7 +6,7 @@
 //! stored only as the relay's NIP-44 ciphertext; this module never sees plaintext.
 
 use buzz_core::CommunityId;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, DurationRound as _, TimeDelta, Utc};
 use serde_json::Value;
 use sqlx::{PgPool, Row as _};
 use uuid::Uuid;
@@ -69,6 +69,12 @@ pub struct WebhookRecord {
     pub preset: String,
     /// The sealed bearer token of a `claude-routine` registration; `None` for `generic`.
     pub token_enc: Option<String>,
+    /// `claude-routine`: fires of the last [`reserve_routine_fire`] window that may have
+    /// started a session, oldest first (older entries are trimmed on the next reservation).
+    pub routine_fires: Vec<DateTime<Utc>>,
+    /// `claude-routine`: a fire waiting on the hourly cap or on Anthropic's `429` is due then;
+    /// no fire goes out before it. Cleared by the next delivered fire.
+    pub deferred_until: Option<DateTime<Utc>>,
 }
 
 /// The preset half of a `set`. `generic` clears any stored token. `claude-routine` with
@@ -109,8 +115,11 @@ pub struct WebhookWritten {
 pub struct WebhookSet<'a> {
     /// Delivery URL.
     pub url: &'a str,
-    /// Subscribed event names.
+    /// Subscribed event names: stored on a create, and on an update unless `keep_events`.
     pub events: &'a [String],
+    /// On an update, keep the stored events and ignore `events` (a `set` that names no
+    /// events changes only what it is given). A create always takes `events`.
+    pub keep_events: bool,
     /// New sealed secret, or None to keep the stored one.
     pub secret_enc: Option<&'a str>,
     /// Sealed secret for a registration this call creates when `secret_enc` is None
@@ -131,8 +140,6 @@ pub struct Recipient {
     pub pubkey: Vec<u8>,
     /// Registration generation the delivery belongs to.
     pub generation: i64,
-    /// The registration's preset (decides the coalescing window).
-    pub preset: String,
 }
 
 /// One outbox row to enqueue.
@@ -187,6 +194,8 @@ pub struct ClaimedDelivery {
     pub preset: String,
     /// Sealed bearer token (`claude-routine` only).
     pub token_enc: Option<String>,
+    /// When the row was first queued (the oldest of any it was merged with).
+    pub queued_at: DateTime<Utc>,
 }
 
 fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
@@ -208,17 +217,21 @@ fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
         updated_at: row.try_get("updated_at")?,
         preset: row.try_get("preset")?,
         token_enc: row.try_get("token_enc")?,
+        routine_fires: row.try_get("routine_fires")?,
+        deferred_until: row.try_get("deferred_until")?,
     })
 }
 
 const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret_enc, \
      prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, last_error, \
-     consecutive_failures, generation, created_at, updated_at, preset, token_enc \
+     consecutive_failures, generation, created_at, updated_at, preset, token_enc, \
+     routine_fires, deferred_until \
      FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
 
 // One statement, so a concurrent create or delete cannot split the decision:
 // `$5` is an explicit new secret, `$6` the secret for a row this creates, `$7` the
-// preset and `$8` a new sealed token. A row switched from another preset back to
+// preset, `$8` a new sealed token and `$9` keeps the stored events on an update. A row
+// whose URL changes or that becomes 'generic' starts a fresh fire budget. A row switched from another preset back to
 // 'generic' without `$5` takes `$6` (the old one was never handed out) and drops any
 // grace secret. 'generic' stores no token; another preset keeps the stored one when
 // `$8` is NULL. `created` is true when the row was inserted (xmax = 0);
@@ -231,7 +244,14 @@ const UPSERT_RECORD: &str = r#"
         CASE WHEN $7::text = 'generic' THEN NULL ELSE $8::text END)
     ON CONFLICT (community_id, pubkey) DO UPDATE SET
         url = EXCLUDED.url,
-        events = EXCLUDED.events,
+        events = CASE WHEN $9::bool THEN maxplayer_agent_webhooks.events
+            ELSE EXCLUDED.events END,
+        routine_fires = CASE
+            WHEN $7::text = 'generic' OR maxplayer_agent_webhooks.url <> EXCLUDED.url THEN '{}'
+            ELSE maxplayer_agent_webhooks.routine_fires END,
+        deferred_until = CASE
+            WHEN $7::text = 'generic' OR maxplayer_agent_webhooks.url <> EXCLUDED.url THEN NULL
+            ELSE maxplayer_agent_webhooks.deferred_until END,
         secret_enc = CASE
             WHEN $5::text IS NOT NULL THEN $5::text
             WHEN maxplayer_agent_webhooks.preset <> 'generic' AND $7::text = 'generic' THEN $6::text
@@ -254,17 +274,21 @@ const UPSERT_RECORD: &str = r#"
         updated_at = now()
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at, preset, token_enc, (xmax = 0) AS created,
+        created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+        (xmax = 0) AS created,
         COALESCE(secret_enc = $6::text, FALSE) AS fallback_used
 "#;
 
 // A `claude-routine` set without a new token: only an existing `claude-routine` row is
 // updated (its token kept); anything else matches no row. Same re-enable, breaker reset
-// and generation bump as the upsert.
+// and generation bump as the upsert; `$6` keeps the stored events, and a URL change starts
+// a fresh fire budget.
 const UPDATE_KEEPING_TOKEN: &str = r#"
     UPDATE maxplayer_agent_webhooks SET
+        routine_fires = CASE WHEN url <> $3 THEN '{}' ELSE routine_fires END,
+        deferred_until = CASE WHEN url <> $3 THEN NULL ELSE deferred_until END,
         url = $3,
-        events = $4,
+        events = CASE WHEN $6::bool THEN events ELSE $4 END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -275,7 +299,8 @@ const UPDATE_KEEPING_TOKEN: &str = r#"
     WHERE community_id = $1 AND pubkey = $2 AND preset = $5 AND token_enc IS NOT NULL
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at, preset, token_enc, FALSE AS created, FALSE AS fallback_used
+        created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+        FALSE AS created, FALSE AS fallback_used
 "#;
 
 async fn read_conn(
@@ -342,6 +367,7 @@ pub async fn set_webhook_with_preset(
             .bind(set.url)
             .bind(set.events)
             .bind(preset.preset)
+            .bind(set.keep_events)
             .fetch_optional(tx.conn())
             .await?
     } else {
@@ -358,6 +384,7 @@ pub async fn set_webhook_with_preset(
                 .bind(set.fallback_secret_enc)
                 .bind(preset.preset)
                 .bind(preset.token_enc)
+                .bind(set.keep_events)
                 .fetch_one(tx.conn())
                 .await?,
         )
@@ -479,7 +506,7 @@ pub async fn subscribed_recipients(
     }
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
     let sql = format!(
-        "SELECT w.pubkey, w.generation, w.preset FROM maxplayer_agent_webhooks w \
+        "SELECT w.pubkey, w.generation FROM maxplayer_agent_webhooks w \
          WHERE w.community_id = $1 AND w.enabled AND w.pubkey = ANY($2) AND $3 = ANY(w.events) \
            AND {} \
          ORDER BY w.pubkey",
@@ -500,7 +527,6 @@ pub async fn subscribed_recipients(
             Ok(Recipient {
                 pubkey: row.try_get("pubkey")?,
                 generation: row.try_get("generation")?,
-                preset: row.try_get("preset")?,
             })
         })
         .collect()
@@ -662,7 +688,7 @@ pub async fn claim_due_deliveries(
          WHERE o.community_id = $1 AND o.id = c.id \
            AND w.community_id = o.community_id AND w.pubkey = o.pubkey \
            AND w.enabled AND w.generation = o.generation AND {} \
-         RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, \
+         RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, o.created_at, \
                    w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until, \
                    w.preset, w.token_enc",
         admitted_sql("$5", "$6", "$7")
@@ -696,6 +722,7 @@ pub async fn claim_due_deliveries(
                 prev_secret_until: row.try_get("prev_secret_until")?,
                 preset: row.try_get("preset")?,
                 token_enc: row.try_get("token_enc")?,
+                queued_at: row.try_get("created_at")?,
             })
         })
         .collect()
@@ -730,6 +757,21 @@ pub enum DeliveryOutcome {
         /// When it is due again.
         at: DateTime<Utc>,
     },
+    /// `claude-routine`: not sent (the hourly fire cap), or answered `429` before any
+    /// session started. The row is pending again until `at`, the attempt is not counted
+    /// and the breaker is untouched. A `team.message` ping coalesces again: it is merged
+    /// with one queued for the same team meanwhile, so the wait ends in one fire. The
+    /// registration shows a `note` as its last error and `at` as `deferred_until`, and
+    /// then no fire for it goes out before `at`. Without a note (the row only waits for an
+    /// earlier postponement) the registration is left as it is.
+    Postponed {
+        /// When it is due again.
+        at: DateTime<Utc>,
+        /// The HTTP status, when the request was sent and answered (`429`).
+        status: Option<i32>,
+        /// What `show` reports, e.g. "deferred: rate cap (30 fires per hour) until …".
+        note: Option<String>,
+    },
 }
 
 // A delivery that failed for good (retries exhausted or a final answer) counts toward
@@ -751,6 +793,47 @@ const FAILURE_HEALTH: &str = r#"
             THEN FALSE ELSE enabled END
     WHERE community_id = $1 AND pubkey = $2 AND generation = $7
     RETURNING enabled
+"#;
+
+// A postponed claude-routine fire: take the claimed row out (only while this claim holds it)…
+const POSTPONE_TAKE: &str = r#"
+    DELETE FROM maxplayer_webhook_outbox
+    WHERE community_id = $1 AND id = $2 AND claim_id = $3
+    RETURNING generation, event, team, payload, attempts, created_at
+"#;
+
+// …and queue it again, pending, its attempt given back. A team.message ping coalesces again;
+// if a newer one for the same team was queued while this one was out, the two merge into
+// that row: its newest message and id, both counts, the later due time, the older queue
+// time. One statement, so a concurrent enqueue folds into whichever row is there.
+const POSTPONE_REQUEUE: &str = r#"
+    INSERT INTO maxplayer_webhook_outbox
+        (community_id, id, pubkey, generation, event, team, payload, state, attempts,
+         coalescing, next_attempt_at, created_at)
+    VALUES ($1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, 'pending',
+        GREATEST($8::int - 1, 0), $5::text = 'team.message' AND $6::uuid IS NOT NULL,
+        $9::timestamptz, $10::timestamptz)
+    ON CONFLICT (community_id, pubkey, team)
+        WHERE state = 'pending' AND event = 'team.message' AND coalescing
+    DO UPDATE SET
+        payload = maxplayer_webhook_outbox.payload || jsonb_build_object('coalesced',
+            COALESCE((maxplayer_webhook_outbox.payload ->> 'coalesced')::int, 1)
+            + COALESCE((EXCLUDED.payload ->> 'coalesced')::int, 1)),
+        generation = GREATEST(maxplayer_webhook_outbox.generation, EXCLUDED.generation),
+        attempts = GREATEST(maxplayer_webhook_outbox.attempts, EXCLUDED.attempts),
+        next_attempt_at = GREATEST(maxplayer_webhook_outbox.next_attempt_at, EXCLUDED.next_attempt_at),
+        created_at = LEAST(maxplayer_webhook_outbox.created_at, EXCLUDED.created_at)
+"#;
+
+// A postponement with a note (`$4`) shows in the health and holds back every fire until
+// `$5`; it is not a failure. An answer (`$3`, a 429) counts as a delivery attempt.
+const POSTPONED_HEALTH: &str = r#"
+    UPDATE maxplayer_agent_webhooks SET
+        last_delivery_at = CASE WHEN $3::int IS NULL THEN last_delivery_at ELSE now() END,
+        last_status = COALESCE($3::int, last_status),
+        last_error = $4,
+        deferred_until = GREATEST(deferred_until, $5::timestamptz)
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $6 AND $4::text IS NOT NULL
 "#;
 
 // A failed attempt that will be retried shows in the health but does not count yet.
@@ -780,10 +863,45 @@ pub async fn finish_delivery(
         DeliveryOutcome::Delivered { .. } => ("done", None, 0),
         DeliveryOutcome::Retry { at, .. } => ("pending", Some(*at), 0),
         DeliveryOutcome::Failed { .. } => ("failed", None, 0),
-        DeliveryOutcome::Deferred { at } => ("pending", Some(*at), 1),
+        DeliveryOutcome::Deferred { at } | DeliveryOutcome::Postponed { at, .. } => {
+            ("pending", Some(*at), 1)
+        }
     };
-    let held = sqlx::query(
-        r#"
+    let held = if matches!(outcome, DeliveryOutcome::Postponed { .. }) {
+        let taken = sqlx::query(POSTPONE_TAKE)
+            .bind(delivery.community.as_uuid())
+            .bind(&delivery.id)
+            .bind(delivery.claim_id)
+            .fetch_optional(tx.conn())
+            .await?;
+        match taken {
+            None => 0,
+            Some(row) => {
+                let generation: i64 = row.try_get("generation")?;
+                let event: String = row.try_get("event")?;
+                let team: Option<Uuid> = row.try_get("team")?;
+                let payload: Value = row.try_get("payload")?;
+                let attempts: i32 = row.try_get("attempts")?;
+                let created_at: DateTime<Utc> = row.try_get("created_at")?;
+                sqlx::query(POSTPONE_REQUEUE)
+                    .bind(delivery.community.as_uuid())
+                    .bind(&delivery.id)
+                    .bind(&delivery.pubkey)
+                    .bind(generation)
+                    .bind(event)
+                    .bind(team)
+                    .bind(payload)
+                    .bind(attempts)
+                    .bind(next_at)
+                    .bind(created_at)
+                    .execute(tx.conn())
+                    .await?;
+                1
+            }
+        }
+    } else {
+        sqlx::query(
+            r#"
         UPDATE maxplayer_webhook_outbox SET
             state = $4,
             next_attempt_at = COALESCE($5, next_attempt_at),
@@ -792,26 +910,38 @@ pub async fn finish_delivery(
             lease_until = NULL
         WHERE community_id = $1 AND id = $2 AND claim_id = $3
         "#,
-    )
-    .bind(delivery.community.as_uuid())
-    .bind(&delivery.id)
-    .bind(delivery.claim_id)
-    .bind(state)
-    .bind(next_at)
-    .bind(uncount)
-    .execute(tx.conn())
-    .await?
-    .rows_affected();
+        )
+        .bind(delivery.community.as_uuid())
+        .bind(&delivery.id)
+        .bind(delivery.claim_id)
+        .bind(state)
+        .bind(next_at)
+        .bind(uncount)
+        .execute(tx.conn())
+        .await?
+        .rows_affected()
+    };
     let mut disabled = false;
     if held == 1 {
         match outcome {
             DeliveryOutcome::Deferred { .. } => {}
+            DeliveryOutcome::Postponed { at, status, note } => {
+                sqlx::query(POSTPONED_HEALTH)
+                    .bind(delivery.community.as_uuid())
+                    .bind(&delivery.pubkey)
+                    .bind(*status)
+                    .bind(note)
+                    .bind(*at)
+                    .bind(delivery.generation)
+                    .execute(tx.conn())
+                    .await?;
+            }
             DeliveryOutcome::Delivered { status } => {
                 sqlx::query(
                     r#"
                     UPDATE maxplayer_agent_webhooks SET
                         last_delivery_at = now(), last_status = $3, last_error = NULL,
-                        consecutive_failures = 0, first_failure_at = NULL
+                        consecutive_failures = 0, first_failure_at = NULL, deferred_until = NULL
                     WHERE community_id = $1 AND pubkey = $2 AND generation = $4
                     "#,
                 )
@@ -904,6 +1034,133 @@ pub async fn prune_outbox(pool: &PgPool, community: CommunityId) -> Result<u64> 
     .rows_affected();
     tx.commit().await?;
     Ok(n)
+}
+
+/// The answer of [`reserve_routine_fire`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FireSlot {
+    /// The fire is counted at this time; [`release_routine_fire`] gives it back when the
+    /// request started no session.
+    Reserved(DateTime<Utc>),
+    /// The window is full: the next slot opens at this time.
+    Full(DateTime<Utc>),
+    /// An earlier postponement (`deferred_until`) holds until this time.
+    Deferred(DateTime<Utc>),
+}
+
+/// The rolling-window rule behind [`reserve_routine_fire`]: keep the fires still inside
+/// `window` and add `now` while fewer than `cap` are, unless `deferred_until` is still ahead.
+/// When full, the next slot opens as the fire `cap` places from the newest leaves the
+/// window. `enforce: false` counts `now` regardless (a `webhook test` fire: Anthropic
+/// counts it, and it was asked for explicitly).
+pub fn next_fire_slot(
+    fires: &[DateTime<Utc>],
+    deferred_until: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+    cap: usize,
+    window: TimeDelta,
+    enforce: bool,
+) -> std::result::Result<Vec<DateTime<Utc>>, FireSlot> {
+    let mut recent: Vec<DateTime<Utc>> = fires
+        .iter()
+        .copied()
+        .filter(|t| *t > now - window)
+        .collect();
+    recent.sort();
+    if enforce {
+        if let Some(until) = deferred_until.filter(|until| *until > now) {
+            return Err(FireSlot::Deferred(until));
+        }
+        let cap = cap.max(1);
+        if recent.len() >= cap {
+            return Err(FireSlot::Full(recent[recent.len() - cap] + window));
+        }
+    }
+    recent.push(now);
+    Ok(recent)
+}
+
+/// `claude-routine`: count one fire for the agent's registration if its rolling window
+/// (`cap` fires per `window`) has room and no deferral holds; see [`next_fire_slot`]. The
+/// row is locked for the decision, so concurrent sends cannot overrun the cap. A registration
+/// that is gone answers `Reserved` and stores nothing (the send's outcome is then dropped).
+pub async fn reserve_routine_fire(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    now: DateTime<Utc>,
+    cap: usize,
+    window: TimeDelta,
+    enforce: bool,
+) -> Result<FireSlot> {
+    // Postgres keeps microseconds; the reserved time must round-trip for a release.
+    let now = now
+        .duration_trunc(TimeDelta::microseconds(1))
+        .unwrap_or(now);
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    let row = sqlx::query(
+        "SELECT routine_fires, deferred_until FROM maxplayer_agent_webhooks \
+         WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .fetch_optional(tx.conn())
+    .await?;
+    let Some(row) = row else {
+        tx.commit().await?;
+        return Ok(FireSlot::Reserved(now));
+    };
+    let fires: Vec<DateTime<Utc>> = row.try_get("routine_fires")?;
+    let deferred_until: Option<DateTime<Utc>> = row.try_get("deferred_until")?;
+    let slot = match next_fire_slot(&fires, deferred_until, now, cap, window, enforce) {
+        Err(wait) => wait,
+        Ok(fires) => {
+            sqlx::query(
+                "UPDATE maxplayer_agent_webhooks SET routine_fires = $3 \
+                 WHERE community_id = $1 AND pubkey = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .bind(&fires)
+            .execute(tx.conn())
+            .await?;
+            FireSlot::Reserved(now)
+        }
+    };
+    tx.commit().await?;
+    Ok(slot)
+}
+
+/// Give back a fire reserved at `at` that started no session (`429`, another `4xx`, or a
+/// request that never left).
+pub async fn release_routine_fire(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    at: DateTime<Utc>,
+) -> Result<()> {
+    let mut tx = crate::begin_community_write_transaction(
+        pool,
+        community,
+        crate::observability::WriterOperation::Maintenance,
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE maxplayer_agent_webhooks SET routine_fires = array_remove(routine_fires, $3) \
+         WHERE community_id = $1 AND pubkey = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .bind(at)
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 impl Db {
@@ -1025,9 +1282,102 @@ impl Db {
         prunable_communities(&self.pool, after).await
     }
 
+    /// MAXPLAYER: count a `claude-routine` fire against the registration's rolling cap.
+    #[datastore_span(name = "maxplayer_reserve_routine_fire", system = "postgresql")]
+    pub async fn maxplayer_reserve_routine_fire(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        now: DateTime<Utc>,
+        cap: usize,
+        window: TimeDelta,
+        enforce: bool,
+    ) -> Result<FireSlot> {
+        reserve_routine_fire(&self.pool, community, pubkey, now, cap, window, enforce).await
+    }
+
+    /// MAXPLAYER: give back a reserved `claude-routine` fire that started no session.
+    #[datastore_span(name = "maxplayer_release_routine_fire", system = "postgresql")]
+    pub async fn maxplayer_release_routine_fire(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        release_routine_fire(&self.pool, community, pubkey, at).await
+    }
+
     /// MAXPLAYER: prune one batch of old delivered/failed webhook rows.
     #[datastore_span(name = "maxplayer_prune_webhook_outbox", system = "postgresql")]
     pub async fn maxplayer_prune_webhook_outbox(&self, community: CommunityId) -> Result<u64> {
         prune_outbox(&self.pool, community).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The rolling-window rule on its own: the cap, the slot time, the deferral and a
+    /// test fire.
+    #[test]
+    fn next_fire_slot_counts_a_rolling_window() {
+        let now = Utc::now();
+        let hour = TimeDelta::hours(1);
+        let ago = |m: i64| now - TimeDelta::minutes(m);
+        // Old fires fall out; room left: now is added, oldest first.
+        assert_eq!(
+            next_fire_slot(&[ago(30), ago(90), ago(5)], None, now, 3, hour, true),
+            Ok(vec![ago(30), ago(5), now])
+        );
+        // Full: the next slot opens when the oldest of the last `cap` leaves the window.
+        assert_eq!(
+            next_fire_slot(&[ago(10), ago(50), ago(30)], None, now, 3, hour, true),
+            Err(FireSlot::Full(ago(50) + hour))
+        );
+        assert_eq!(
+            next_fire_slot(
+                &[ago(10), ago(50), ago(30), ago(20)],
+                None,
+                now,
+                3,
+                hour,
+                true
+            ),
+            Err(FireSlot::Full(ago(30) + hour)),
+            "over the cap (test fires): the slot waits for enough to leave"
+        );
+        // A fire exactly one window old has left it.
+        assert!(next_fire_slot(&[ago(60), ago(1), ago(2)], None, now, 3, hour, true).is_ok());
+        // A deferral holds until it ends; a past one does not.
+        let later = now + TimeDelta::minutes(5);
+        assert_eq!(
+            next_fire_slot(&[], Some(later), now, 3, hour, true),
+            Err(FireSlot::Deferred(later))
+        );
+        assert!(next_fire_slot(&[], Some(ago(1)), now, 3, hour, true).is_ok());
+        // A test fire is counted regardless.
+        assert_eq!(
+            next_fire_slot(
+                &[ago(10), ago(50), ago(30)],
+                Some(later),
+                now,
+                3,
+                hour,
+                false
+            )
+            .map(|f| f.len()),
+            Ok(4)
+        );
+        // The thirtieth fire of an hour fits, the thirty-first waits.
+        let thirty: Vec<_> = (0..30).map(|m| ago(59 - m)).collect();
+        assert_eq!(
+            next_fire_slot(&thirty[..29], None, now, 30, hour, true).map(|f| f.len()),
+            Ok(30)
+        );
+        assert_eq!(
+            next_fire_slot(&thirty, None, now, 30, hour, true),
+            Err(FireSlot::Full(ago(59) + hour))
+        );
     }
 }

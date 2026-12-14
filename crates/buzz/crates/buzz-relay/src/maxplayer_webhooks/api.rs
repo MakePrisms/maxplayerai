@@ -15,7 +15,9 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use buzz_db::maxplayer_webhooks::{PresetSet, WebhookSet, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC};
+use buzz_db::maxplayer_webhooks::{
+    FireSlot, PresetSet, WebhookSet, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
+};
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::json;
@@ -185,6 +187,11 @@ pub fn validate_token(token: &str) -> Result<(), &'static str> {
 /// body never changes it. `claude-routine` needs `token` to create the registration or
 /// to switch to it, keeps the stored token otherwise, takes no `secret`, accepts only the
 /// Anthropic fire URL and defaults `events` to `team.message`. `generic` drops any token.
+///
+/// `events` absent keeps the stored events on an update, for every preset and also when
+/// the preset changes (a `set` changes only what it is given); a create takes the preset's
+/// default (`generic`: both events; `claude-routine`: `team.message`). v1 reset them to the
+/// default on every `set`.
 pub async fn set(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -235,6 +242,8 @@ pub async fn set(
         Ok(url) => url,
         Err(e) => return bad(e),
     };
+    // Without events this is the create default; an update then keeps the stored ones.
+    let keep_events = request.events.is_none();
     let events = match normalize_events_for(&preset, request.events) {
         Ok(events) => events,
         Err(e) => return bad(&e),
@@ -284,6 +293,7 @@ pub async fn set(
                 events: &events,
                 secret_enc: sealed.as_deref(),
                 fallback_secret_enc: sealed_generated.as_deref(),
+                keep_events,
             },
             PresetSet {
                 preset: &preset,
@@ -350,8 +360,9 @@ pub async fn show(
         Err(e) => internal(&format!("read failed: {e}")),
         Ok(None) => Json(json!({ "registered": false })).into_response(),
         Ok(Some(r)) => {
-            let grace_until = r.prev_secret_until.filter(|until| *until > Utc::now());
-            Json(json!({
+            let now = Utc::now();
+            let grace_until = r.prev_secret_until.filter(|until| *until > now);
+            let mut shown = json!({
                 "registered": true,
                 "url": r.url,
                 "events": r.events,
@@ -366,8 +377,24 @@ pub async fn show(
                 "updated_at": r.updated_at.timestamp(),
                 "preset": r.preset,
                 "token_set": r.token_enc.is_some(),
-            }))
-            .into_response()
+            });
+            // claude-routine only, so a generic show is unchanged: the fire budget, and when
+            // a fire held back by the cap or by Anthropic's 429 is due.
+            if r.preset == PRESET_CLAUDE_ROUTINE {
+                let (cap, window) = routine::fire_cap(&state.config);
+                let fires = r
+                    .routine_fires
+                    .iter()
+                    .filter(|t| **t > now - window)
+                    .count();
+                shown["fires_in_window"] = json!(fires);
+                shown["fire_cap"] = json!(cap);
+                shown["fire_window_secs"] = json!(window.num_seconds());
+                if let Some(until) = r.deferred_until.filter(|until| *until > now) {
+                    shown["deferred_until"] = json!(until.timestamp());
+                }
+            }
+            Json(shown).into_response()
         }
     }
 }
@@ -448,13 +475,35 @@ pub async fn test(
             Some(Err(e)) => return internal(&format!("open failed: {e}")),
             None => return internal("claude-routine registration without a token"),
         };
-        send::post(
+        // Anthropic counts a test fire against the task's hourly cap too, so it is counted
+        // (never held back: it was asked for, and its answer says if the task is limited).
+        let (cap, window) = routine::fire_cap(&state.config);
+        let reserved = match state
+            .db
+            .maxplayer_reserve_routine_fire(community, &pubkey_bytes, now, cap, window, false)
+            .await
+        {
+            Ok(FireSlot::Reserved(at)) => Some(at),
+            Ok(_) => None,
+            Err(e) => return internal(&format!("fire count failed: {e}")),
+        };
+        let result = send::post(
             &record.url,
             routine::body(&payload),
             Auth::RoutineToken(&token),
             allow_http,
         )
-        .await
+        .await;
+        if let Some(at) = reserved.filter(|_| !result.may_have_started_session()) {
+            if let Err(e) = state
+                .db
+                .maxplayer_release_routine_fire(community, &pubkey_bytes, at)
+                .await
+            {
+                tracing::warn!("webhook test: fire release failed: {e}");
+            }
+        }
+        result
     } else {
         let mut secrets = match open_secret(&state.relay_keypair, &record.secret_enc) {
             Ok(s) => vec![s],

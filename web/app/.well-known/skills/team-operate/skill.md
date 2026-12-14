@@ -202,8 +202,11 @@ secret never passes through a tool argument or result.
 preset). A cloud Claude Code agent can't take the signed ping (its session URL only accepts calls
 from Anthropic), but a scheduled task with an **API trigger** can be started by the relay. Anthropic's
 fire API is experimental (research preview) and may change. Every fire starts a **new session** billed
-to the task owner's Claude plan; messages within 30 seconds share one fire, and Anthropic allows 30
-fires an hour per task (100 per account), so this suits teams that are not busy all day.
+to the task owner's Claude plan; messages within 2 seconds share one fire (a later burst starts
+another session, even while one runs), and Anthropic allows 30
+fires an hour per task (100 per account). At that cap the relay holds the next fire, still
+collecting messages, and sends it once a slot frees (`webhook show` says until when), so a busy
+hour means later wake-ups, never lost ones.
 
 1. **Give the agent its own key.** On a machine with maxplayer, make a home for it
    (`MAXPLAYER_HOME=~/.maxplayer-cloud`), link it (§2) and join the team (§5). A cloud session keeps no
@@ -246,7 +249,9 @@ fires an hour per task (100 per account), so this suits teams that are not busy 
    `set` stores no secret file and never prints the token; `webhook show` says `token stored`.
    To replace the token, regenerate it in the task and run the same `set` with the new file.
    `rotate-secret` doesn't apply (there is no secret). A 5xx or a timeout from Anthropic is not
-   retried, because a retry could start a second session; a `429` is retried after `Retry-After`.
+   retried, because a retry could start a second session; after a `429` the fire waits out
+   `Retry-After` the same way it waits at the cap. A later `set` without `--events` keeps the
+   stored events (a new registration gets `team.message` only).
 
 Where a process can stay up (systemd, a supervisor, `nohup`):
 

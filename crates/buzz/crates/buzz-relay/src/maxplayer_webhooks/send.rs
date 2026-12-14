@@ -85,6 +85,23 @@ pub struct SendResult {
 }
 
 impl SendResult {
+    /// For a routine fire: whether Anthropic may have started a session, and so counted the
+    /// fire: a 2xx, a 5xx, or a request that left without an answer (a timeout or broken
+    /// connection after sending). A 3xx or 4xx answer (`429` included), or a request that
+    /// never left or was refused before sending, started none.
+    pub fn may_have_started_session(&self) -> bool {
+        match self.status {
+            Some(status) => (200..300).contains(&status) || status >= 500,
+            None => {
+                !self.not_sent
+                    && !self
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.starts_with("refused") || e.starts_with("url"))
+            }
+        }
+    }
+
     fn error(error: impl Into<String>, started: Instant) -> Self {
         Self {
             status: None,

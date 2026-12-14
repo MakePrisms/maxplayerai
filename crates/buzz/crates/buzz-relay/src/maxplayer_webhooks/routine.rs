@@ -8,16 +8,60 @@
 //! payload (never message text, labels or any other member-controlled string), and tells the
 //! task how to read its inbox.
 //!
-//! Every accepted fire starts a new, billed session, so this preset coalesces longer
-//! ([`COALESCE_SECS`]) and is retried only when no session can have started
-//! (`worker::classify_routine`).
+//! Every accepted fire starts a new, billed session. `team.message` pings coalesce exactly as
+//! for `generic` (`super::COALESCE_SECS`, 2 s per agent and team, until first claimed); a burst
+//! after that starts another session, which is accepted. A fire is retried only when no
+//! session can have started (`worker::classify_routine`).
+//!
+//! Anthropic allows [`FIRES_PER_HOUR`] fires per task per hour, so the relay never loses a
+//! wake-up to that cap: it counts this registration's fires over a rolling hour and, at
+//! the cap, keeps the ping queued (still coalescing) and fires once when a slot frees. A
+//! `429` waits out `Retry-After` the same way instead of giving up after the retry ladder,
+//! for at most [`MAX_DEFER_SECS`] from when the ping was queued.
 
+use chrono::TimeDelta;
 use serde_json::{json, Value};
 
 use super::{EVENT_MEMBER_JOINED, EVENT_TEAM_MESSAGE, EVENT_TEST};
 
-/// A `team.message` fire waits this long, so a burst of messages starts one session.
-pub const COALESCE_SECS: i64 = 30;
+/// Fires per scheduled task per hour. Claude Code docs, "Usage and limits"
+/// (https://code.claude.com/docs/en/routines, 2026-12-14): "Run now, API fires, and setting a
+/// one-off task to run again | 30 per hour | Each scheduled task, one count shared by all
+/// three | The action fails until the limit resets". Run now clicks share it, which the
+/// relay cannot see; their 429s are handled like the cap.
+pub const FIRES_PER_HOUR: usize = 30;
+/// The rolling window [`FIRES_PER_HOUR`] is counted over.
+pub const FIRE_WINDOW_SECS: i64 = 3600;
+/// The wait after a `429` without a usable `Retry-After`.
+pub const RATE_LIMITED_BACKOFF_SECS: i64 = 300;
+/// Shortest wait taken from a `429`'s `Retry-After`.
+pub const MIN_RETRY_AFTER_SECS: i64 = 5;
+/// Longest wait taken from a `429`'s `Retry-After`.
+pub const MAX_RETRY_AFTER_SECS: i64 = 3600;
+/// A ping deferred for this long since it was queued is given up (and counts as one failed
+/// delivery): the outbox retention, so a deferral never outlives the rows around it.
+pub const MAX_DEFER_SECS: i64 = buzz_db::maxplayer_webhooks::OUTBOX_RETENTION_SECS;
+
+/// The fire cap and its window: [`FIRES_PER_HOUR`] per hour, or the local-test override
+/// (`MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP`).
+pub fn fire_cap(config: &crate::config::Config) -> (usize, TimeDelta) {
+    match config.maxplayer_webhooks_test_routine_cap {
+        Some((fires, secs)) => (
+            fires,
+            TimeDelta::seconds(i64::try_from(secs).unwrap_or(FIRE_WINDOW_SECS)),
+        ),
+        None => (FIRES_PER_HOUR, TimeDelta::seconds(FIRE_WINDOW_SECS)),
+    }
+}
+
+/// How the cap reads in `show` ("30 fires per hour", or the test override's window).
+pub fn cap_label(cap: usize, window: TimeDelta) -> String {
+    if window == TimeDelta::seconds(FIRE_WINDOW_SECS) {
+        format!("{cap} fires per hour")
+    } else {
+        format!("{cap} fires per {} s", window.num_seconds())
+    }
+}
 /// The command the woken task runs.
 pub const INBOX_COMMAND: &str = "maxplayer team inbox --json";
 /// Longest single value copied from the payload into the text.

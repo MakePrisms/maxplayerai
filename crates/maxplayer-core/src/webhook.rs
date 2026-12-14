@@ -479,7 +479,9 @@ impl WebhookClient {
         format!("{}{path}", self.base)
     }
 
-    /// Register or update this key's webhook. `events: None` keeps the relay default (all);
+    /// Register or update this key's webhook. `events: None` sends no events: a new
+    /// registration gets the relay's default (all; `team.message` for `claude-routine`) and an
+    /// update keeps the stored events (a relay from before the presets resets them to all);
     /// `secret: None` lets the relay generate one when this call creates the registration, and
     /// keeps the stored one on an update.
     pub fn set(

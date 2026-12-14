@@ -31,6 +31,8 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
   set --url <https url> [--events team.message,team.member_joined]
       [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--json]
                              register this key's webhook, or update its URL or events.
+                             A new registration gets both events unless --events is given;
+                             an update without --events keeps the stored ones.
                              Without a secret the relay generates one when this creates the
                              registration and it is written to --secret-out (default
                              <home>/webhook.secret, mode 0600); an update keeps the secret
@@ -40,9 +42,12 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
                              (experimental Anthropic API): --url is the trigger's Fire URL
                              (https://api.anthropic.com/v1/claude_code/routines/<id>/fire) and
                              the token its Generate token value. The token is required to create
-                             it; an update keeps the stored one. Events default to team.message.
-                             Every fire starts a new, billed session (messages within 30 s share
-                             one). --preset generic switches back (a new secret is generated)
+                             it; an update keeps the stored one. A new one gets team.message only
+                             unless --events is given. Every fire starts a new, billed session
+                             (messages within 2 s share one). At Anthropic's 30 fires per hour
+                             per task the next fire waits, still collecting messages, and goes
+                             out once a slot frees (show says until when). --preset generic
+                             switches back (a new secret is generated)
   show [--json]              the registration and its delivery health (never the secret)
   test [--json]              the relay sends one signed webhook.test now and reports the answer
                              (exit 2 when the receiver did not answer 2xx). For claude-routine
@@ -727,6 +732,20 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
                     "no token"
                 };
                 lines.push(format!("preset: {preset} ({token}; never shown)"));
+                if let (Some(fires), Some(cap)) =
+                    (body["fires_in_window"].as_i64(), body["fire_cap"].as_i64())
+                {
+                    let window = match body["fire_window_secs"].as_i64() {
+                        Some(3600) | None => "the last hour".to_owned(),
+                        Some(secs) => format!("the last {secs} s"),
+                    };
+                    lines.push(format!("fires in {window}: {fires} of {cap}"));
+                }
+                if let Some(until) = when(&body["deferred_until"]) {
+                    lines.push(format!(
+                        "deferred: the next fire waits until {until} (it keeps collecting messages)"
+                    ));
+                }
             }
             lines.push(match when(&body["disabled_at"]) {
                 Some(at) if body["enabled"] != true => format!(
@@ -1425,6 +1444,24 @@ mod tests {
             lines[2],
             "preset: claude-routine (token stored; never shown)"
         );
+        // The fire budget, and a fire waiting on it.
+        let mut capped = shown.clone();
+        capped["fires_in_window"] = json!(30);
+        capped["fire_cap"] = json!(30);
+        capped["fire_window_secs"] = json!(3600);
+        capped["deferred_until"] = json!(1_797_260_000);
+        capped["last_error"] =
+            json!("deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z");
+        let lines = readable(&Op::Show, &capped);
+        assert_eq!(lines[3], "fires in the last hour: 30 of 30");
+        assert_eq!(
+            lines[4],
+            "deferred: the next fire waits until 2026-12-14 14:53:20 UTC (it keeps collecting messages)"
+        );
+        assert!(lines.contains(
+            &"last error: deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z"
+                .to_owned()
+        ));
         // A generic show is unchanged (no preset line).
         let generic = json!({"registered": true, "url": "https://a", "events": [], "enabled": true,
             "preset": "generic", "token_set": false});

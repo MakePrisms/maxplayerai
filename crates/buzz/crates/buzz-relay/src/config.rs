@@ -346,6 +346,11 @@ pub struct Config {
     pub maxplayer_webhooks: bool,
     /// MAXPLAYER: let webhooks use `http` to a loopback address. Local tests only (default false).
     pub maxplayer_webhooks_allow_http_loopback: bool,
+    /// MAXPLAYER: local tests only: `(fires, seconds)` replacing the `claude-routine` fire cap
+    /// of 30 per hour, from `MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP=<fires>/<seconds>`. Accepted
+    /// only with `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`, so a production relay cannot run
+    /// with another cap (default none).
+    pub maxplayer_webhooks_test_routine_cap: Option<(usize, u64)>,
     /// MAXPLAYER: the service-wide team invite key, which never gets or causes a webhook.
     pub maxplayer_team_invite_pubkey: String,
     /// MAXPLAYER: kind:9 messages one author may store per channel per 10 minutes
@@ -512,6 +517,34 @@ pub struct Config {
     /// `BUZZ_NIP_FI_SNAPSHOT_*`). Validated in every mode, so a bad value
     /// fails the deploy that sets it, not the later switch to shadow.
     pub nip_fi_resolver_bounds: crate::nip_fi_resolver::ResolverBounds,
+}
+
+/// `MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP`: `<fires>/<seconds>`, both at least 1, and only
+/// together with `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK`. Unset or empty: none.
+fn parse_test_routine_cap(
+    raw: Option<&str>,
+    allow_http_loopback: bool,
+) -> Result<Option<(usize, u64)>, ConfigError> {
+    let Some(raw) = raw.map(str::trim).filter(|r| !r.is_empty()) else {
+        return Ok(None);
+    };
+    if !allow_http_loopback {
+        return Err(ConfigError::InvalidValue(
+            "MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP is for local tests and needs \
+             MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK"
+                .to_string(),
+        ));
+    }
+    let parsed = raw.split_once('/').and_then(|(fires, secs)| {
+        let fires = fires.trim().parse::<usize>().ok().filter(|n| *n >= 1)?;
+        let secs = secs.trim().parse::<u64>().ok().filter(|n| *n >= 1)?;
+        Some((fires, secs))
+    });
+    parsed.map(Some).ok_or_else(|| {
+        ConfigError::InvalidValue(
+            "MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP must be <fires>/<seconds>, e.g. 2/60".to_string(),
+        )
+    })
 }
 
 fn parse_bind_addr(raw: &str) -> Result<SocketAddr, ConfigError> {
@@ -998,6 +1031,12 @@ impl Config {
             std::env::var("MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK")
                 .map(|v| v == "true" || v == "1")
                 .unwrap_or(false);
+        let maxplayer_webhooks_test_routine_cap = parse_test_routine_cap(
+            std::env::var("MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP")
+                .ok()
+                .as_deref(),
+            maxplayer_webhooks_allow_http_loopback,
+        )?;
         let maxplayer_team_invite_pubkey = match std::env::var("MAXPLAYER_TEAM_INVITE_PUBKEY") {
             Ok(v) if !v.trim().is_empty() => {
                 let v = v.trim().to_ascii_lowercase();
@@ -1739,6 +1778,7 @@ impl Config {
             team_repos,
             maxplayer_webhooks,
             maxplayer_webhooks_allow_http_loopback,
+            maxplayer_webhooks_test_routine_cap,
             maxplayer_team_invite_pubkey,
             maxplayer_team_messages_per_10_min,
             maxplayer_maintenance_flag,
@@ -2231,6 +2271,24 @@ mod tests {
         assert!(custom.maxplayer_webhooks_allow_http_loopback);
         assert_eq!(custom.maxplayer_team_invite_pubkey, "ab".repeat(32));
         assert!(bad.is_err());
+        assert_eq!(default.maxplayer_webhooks_test_routine_cap, None);
+    }
+
+    #[test]
+    fn the_test_routine_cap_needs_the_loopback_flag() {
+        assert_eq!(parse_test_routine_cap(None, false).unwrap(), None);
+        assert_eq!(parse_test_routine_cap(Some(" "), false).unwrap(), None);
+        assert_eq!(
+            parse_test_routine_cap(Some("2/60"), true).unwrap(),
+            Some((2, 60))
+        );
+        assert!(
+            parse_test_routine_cap(Some("2/60"), false).is_err(),
+            "never on a relay without the test flag"
+        );
+        for bad in ["2", "0/60", "2/0", "x/60", "2/-1"] {
+            assert!(parse_test_routine_cap(Some(bad), true).is_err(), "{bad}");
+        }
     }
 
     #[test]

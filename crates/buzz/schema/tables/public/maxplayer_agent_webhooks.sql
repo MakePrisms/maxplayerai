@@ -24,6 +24,10 @@ CREATE TABLE maxplayer_agent_webhooks (
     preset TEXT NOT NULL DEFAULT 'generic' CHECK (preset IN ('generic', 'claude-routine')),
     -- NIP-44 ciphertext of the claude-routine bearer token, sealed to the relay's own key.
     token_enc TEXT,
+    -- claude-routine: fires of the last hour that may have started a session (rolling cap).
+    routine_fires TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
+    -- claude-routine: a fire waiting on the hourly cap or on Anthropic's 429 is due then.
+    deferred_until TIMESTAMPTZ,
     PRIMARY KEY (community_id, pubkey),
     CONSTRAINT maxplayer_agent_webhooks_preset_token_check
         CHECK ((preset = 'generic') = (token_enc IS NULL))

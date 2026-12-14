@@ -1,6 +1,6 @@
 # Webhook presets: `claude-routine`
 
-**Status:** proof of concept (draft PR, not deployed). Extends [outgoing-webhooks.md](outgoing-webhooks.md)
+**Status:** built in PR #1580, not deployed yet. Extends [outgoing-webhooks.md](outgoing-webhooks.md)
 (v1). The Anthropic endpoint it calls is **experimental** (Claude Code scheduled tasks are a research
 preview; the fire API's shapes, limits and token semantics may change).
 
@@ -34,7 +34,7 @@ All additive; every request body stays `deny_unknown_fields`.
 | Route | Change |
 |---|---|
 | `set` | new optional `preset` (`generic` \| `claude-routine`) and `token`; response adds `preset`, `token_set`, `token_changed` |
-| `show` | adds `preset`, `token_set` |
+| `show` | adds `preset`, `token_set`; for `claude-routine` also `fires_in_window`, `fire_cap`, `fire_window_secs` and, while a fire is held back, `deferred_until` (§4.1) |
 | `test` | for `claude-routine`: fires the task (a real session); adds `preset`, and `claude_code_session_id` / `claude_code_session_url` from a 2xx answer (nothing else of it) |
 | `rotate-secret` | `409` on a `claude-routine` registration ("no secret to rotate; set a new token") |
 
@@ -47,9 +47,14 @@ All additive; every request body stays `deny_unknown_fields`.
   (default port, no query or fragment, `<id>` 1-128 of `A-Z a-z 0-9 _ -`). Under
   `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK` the same path on `http` to a loopback IP is accepted, for
   tests. The rule is checked at `set` **and again on every send**, so the token only goes to Anthropic.
-- `claude-routine` `events` default to `team.message` only. As in v1, an absent `events` means the
-  default on every `set`, updates included: a URL-only update of a claude-routine registration that
-  had `team.member_joined` drops it (pass `--events` again to keep it).
+- `events` absent: a create takes the preset's default (`generic`: both events; `claude-routine`:
+  `team.message` only); an update keeps the stored events, for every preset and also when the
+  preset changes. A `set` changes only what it is given, as
+  [webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md) §3 specifies. **Behaviour
+  change from v1** (safe direction): v1 reset absent events to the default on every `set`, so a
+  URL-only update of a `claude-routine` registration dropped `team.member_joined`, and one of a
+  `generic` registration re-added an event the agent had dropped. A relay from before this change
+  still resets them.
 - `token`: 16-1024 printable characters, no whitespace, starting `sk-ant-` (tokens are `sk-ant-oat01-…`).
 - Switching to `generic` drops the token. If no `secret` is supplied, a new one is generated and
   returned once (the stored one was never shown).
@@ -89,16 +94,56 @@ Anthropic also caps fires: 30 per hour per task (shared with **Run now**), 100 A
 account; over the cap it answers `429` with `Retry-After`. So, for `claude-routine`:
 
 - **Events:** `team.message` only unless `--events` says otherwise.
-- **Coalescing:** a `team.message` fire waits **30 s** (`routine::COALESCE_SECS`; v1 waits 2 s) per
-  (agent, team); messages in that window fold into it (`coalesced`, newest id). A later burst starts
-  another session even if the first is still running; `team inbox` marks rows read, so the second
-  session only sees what is still unread.
-- **Retries** only where no session can have started: `429` (after `Retry-After`, capped at 1 h, at
-  least the v1 schedule 5 s / 30 s / 2 min / 10 min), and a request that was surely not sent (DNS
-  failure, connection refused or failed TLS, the 10 s deadline passing before the request went out).
+- **Coalescing:** exactly as v1: a `team.message` fire waits **2 s** per (agent, team)
+  (`COALESCE_SECS`, shared with `generic`); messages in that window fold into it (`coalesced`, newest
+  id). A later burst starts another session, even if the first is still running. That is accepted
+  (no cooldown): `team inbox` marks rows read, so the second session only sees what is still unread.
+  An earlier draft waited 30 s for claude-routine; it was dropped on 14 Dec 2026 so both presets
+  behave the same.
+- **Retries** only where no session can have started: a request that was surely not sent (DNS
+  failure, connection refused or failed TLS, the 10 s deadline passing before the request went out),
+  on the v1 schedule (5 s / 30 s / 2 min / 10 min). `429` is not retried but postponed (§4.1).
   **Not retried:** a timeout or broken connection after sending, `5xx`, any other `4xx`. A refused
   address or invalid URL is not retried either (as v1). Failures count toward the v1 breaker.
-- The relay's 30 deliveries per agent per minute, the queue cap and the breaker are unchanged.
+- The relay's 30 deliveries per agent per minute, the queue cap and the breaker are unchanged (a
+  routine ping held by the per-minute limit keeps coalescing, as in §4.1).
+
+### 4.1 The fire cap: deferred, never dropped
+
+The Claude Code docs ("Usage and limits", read 14 Dec 2026) allow **30** "Run now, API fires, and
+setting a one-off task to run again" per hour per scheduled task, "one count shared by all three";
+over it "the action fails until the limit resets" (a `429`). API fires are also capped at 100 per
+hour per account. The relay must never lose a wake-up to this:
+
+- **Counting.** The registration keeps the times of its fires over a rolling hour
+  (`routine_fires`; `routine::FIRES_PER_HOUR` = 30, `FIRE_WINDOW_SECS` = 3600). A fire is counted
+  before it is sent, under a row lock, so concurrent sends never overrun the cap. It gives its slot
+  back when it cannot have started a session (a 3xx/4xx answer, `429` included, or a request that
+  never left); a 2xx, a `5xx` or a timeout after sending keeps it, since Anthropic may have counted
+  it. `webhook test` fires are counted too, but never held back.
+- **At the cap** the due ping is not sent. It goes back to pending until the next slot opens (the
+  oldest of the last 30 fires turns an hour old) and **keeps coalescing**: a ping queued for the same
+  team meanwhile is merged into it, and later messages fold in. When the slot opens it goes out as
+  **one fire** naming every message that arrived (`coalesced`, newest id). Pings for other teams
+  take the following slots.
+- **`429`** (for example after **Run now** clicks, which the relay cannot see, or the account cap):
+  postponed the same way for `Retry-After` (5 s to 1 h; 5 min without one), however often it
+  happens. The v1 retry ladder does not apply.
+- **Not a failure.** A deferral gives the attempt back and never touches the breaker. A waiting
+  `team.message` ping stays one row per team, so it does not fill the 200-ping queue cap.
+- **Bound.** A ping still waiting 24 h after it was first queued (the outbox retention,
+  `routine::MAX_DEFER_SECS`) is given up as one failed delivery, which counts toward the breaker.
+  The cap alone never delays a ping past the hour; only `429`s that keep coming can reach the bound.
+- **`show`** reports the deferral: `last_error` is `deferred: rate cap (30 fires per hour) until
+  <RFC 3339>` or `deferred: HTTP 429 from Anthropic (rate limited) until …` (with `last_status`
+  429), `deferred_until` is the time (Unix seconds), and `fires_in_window` / `fire_cap` show the
+  budget. No fire of the registration goes out before `deferred_until`. The next delivered fire
+  clears both. The CLI prints `fires in the last hour: n of 30` and `deferred: the next fire waits
+  until …`.
+- A `set` with a new URL (another task) starts a fresh count; a set with the same URL keeps it. A
+  `set` still cancels queued pings, as in v1 (the generation bump).
+- **Local tests only:** `MAXPLAYER_WEBHOOKS_TEST_ROUTINE_CAP=<fires>/<seconds>` replaces the cap and
+  window. The relay refuses to start with it unless `MAXPLAYER_WEBHOOKS_ALLOW_HTTP_LOOPBACK` is set.
 
 ## 5. Compatibility
 
@@ -116,16 +161,21 @@ from 100030 to 100031.
 ## 6. Relay changes
 
 - Migration **100030** (`maxplayer_webhook_presets`): `preset TEXT NOT NULL DEFAULT 'generic' CHECK
-  (preset IN ('generic','claude-routine'))`, `token_enc TEXT`, and `CHECK ((preset = 'generic') =
-  (token_enc IS NULL))`. Forward-only like 100029: with `BUZZ_AUTO_MIGRATE=1` an older relay refuses
+  (preset IN ('generic','claude-routine'))`, `token_enc TEXT`, `CHECK ((preset = 'generic') =
+  (token_enc IS NULL))`, and the fire budget: `routine_fires TIMESTAMPTZ[] NOT NULL DEFAULT '{}'`
+  and `deferred_until TIMESTAMPTZ` (§4.1). Forward-only like 100029: with `BUZZ_AUTO_MIGRATE=1` an older relay refuses
   to boot once 100030 is applied. Manual rollback: delete `claude-routine` rows, drop the two columns
-  and the migration record.
+  and the migration record. The desired-state parity test now also compares both webhook tables.
 - Store: `set_webhook_with_preset` (one upsert, or an update-only statement when a `claude-routine`
   set keeps its token); `Recipient`, `ClaimedDelivery` and `WebhookRecord` carry `preset`/`token_enc`;
-  `rotate_webhook_secret` touches `generic` rows only.
+  `rotate_webhook_secret` touches `generic` rows only; `WebhookSet::keep_events`;
+  `reserve_routine_fire` / `release_routine_fire` (the rolling count, `next_fire_slot`), and the
+  `DeliveryOutcome::Postponed` outcome (back to pending, attempt given back, merged into a newer
+  coalescing row in one `INSERT … ON CONFLICT`, deferral shown, breaker untouched).
 - Relay: `send::Auth::{Signature, RoutineToken}`, `send::validate_routine_url`,
-  `SendResult::{not_sent, routine_session}`; `routine.rs` (text, body, 30 s window);
-  `worker::classify_routine`.
+  `SendResult::{not_sent, routine_session, may_have_started_session}`; `routine.rs` (text, body,
+  fire cap constants); `worker::{classify_routine, deliver_routine}`; config
+  `maxplayer_webhooks_test_routine_cap`.
 
 ## 7. CLI and MCP
 
@@ -145,13 +195,8 @@ maxplayer webhook set --preset generic --url https://… [secret flags]   # swit
 
 ## 8. Open questions
 
-- **Absent `events` on update:** v1 resets to the default; with presets, that default depends on the
-  preset, so a URL-only update can narrow the events (seen in the E2E). Keeping the stored events
-  when `events` is absent on an update would be friendlier, but changes v1 behavior for generic too.
-- **Fire caps vs. busy teams:** 30 s coalescing still allows ~120 fires an hour per team; Anthropic
-  stops at 30 per task. Deferred `429` rows stop coalescing once claimed, so a backlog can fire
-  together when the window resets (then hit the cap again). A per-agent hourly budget (or longer,
-  growing windows) in the relay would be cheaper; not built in the POC.
+- **Decided (14 Dec 2026):** absent `events` on an update keeps the stored ones (§2), and the fire
+  cap defers instead of dropping (§4.1).
 - **Concurrent sessions:** a burst while a session still runs starts a second one. Could the relay hold
   fires until the previous session ends? Only by polling Anthropic, which the token cannot do (no read
   access).

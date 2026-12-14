@@ -3772,6 +3772,9 @@ mod postgres_tests {
             "workflow_runs",
             "push_gateway_installations",
             "search_outbox",
+            // MAXPLAYER: outgoing webhooks (100029, presets and the fire budget in 100030).
+            "maxplayer_agent_webhooks",
+            "maxplayer_webhook_outbox",
         ] {
             assert_eq!(
                 columns(&desired, table).await,

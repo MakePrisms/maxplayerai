@@ -647,7 +647,8 @@ async fn anthropic_receiver(status: Arc<AtomicU16>) -> (String, Received) {
                 let n = sink.lock().unwrap().len();
                 (
                     StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap(),
-                    [("content-type", "application/json")],
+                    // Read only with a 429 (the hourly limit).
+                    [("content-type", "application/json"), ("retry-after", "3000")],
                     json!({"type": "routine_fire", "claude_code_session_id": format!("session_{n}"),
                         "claude_code_session_url": format!("https://claude.ai/code/session_{n}"),
                         "internal": "never passed through"})
@@ -837,8 +838,8 @@ async fn claude_routine_preset_fires_with_the_token_and_coalesces_longer() {
     assert_eq!(queued[0].0["coalesced"], 3);
     let wait = queued[0].1 - chrono::Utc::now();
     assert!(
-        wait > chrono::TimeDelta::seconds(20),
-        "due after ~30 s, got {wait:?}"
+        wait <= chrono::TimeDelta::seconds(super::COALESCE_SECS),
+        "due within the generic 2 s window, got {wait:?}"
     );
     // Skip the wait; the worker sends one fire naming three messages and the newest id.
     sqlx::query(
@@ -861,7 +862,7 @@ async fn claude_routine_preset_fires_with_the_token_and_coalesces_longer() {
     // A 5xx is not retried: one request, then the delivery is failed.
     status.store(503, Ordering::SeqCst);
     h.message(&bob, team);
-    // Fan-out is asynchronous: wait for the new row, then skip its 30 s window.
+    // Fan-out is asynchronous: wait for the new row, then skip its 2 s window.
     let mut moved = 0;
     for _ in 0..100 {
         moved = sqlx::query("UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE community_id = $1 AND state = 'pending'")
@@ -912,4 +913,278 @@ async fn claude_routine_preset_fires_with_the_token_and_coalesces_longer() {
         .post(&alice, super::api::PATH_ROTATE, json!({ "grace_secs": 0 }))
         .await;
     assert_eq!(code, StatusCode::OK, "a generic webhook rotates again");
+}
+
+/// The routine's outbox rows for `agent`: (state, coalescing, attempts, payload, due).
+async fn routine_rows(
+    h: &Harness,
+    agent: &Keys,
+) -> Vec<(String, bool, i32, Value, chrono::DateTime<chrono::Utc>)> {
+    sqlx::query_as(
+        "SELECT state, coalescing, attempts, payload, next_attempt_at FROM maxplayer_webhook_outbox \
+         WHERE community_id = $1 AND pubkey = $2 ORDER BY created_at",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .bind(agent.public_key().to_bytes().as_slice())
+    .fetch_all(&h.pool)
+    .await
+    .unwrap()
+}
+
+/// Wait for the agent's one pending row to have `coalesced` messages, then make it due now.
+async fn pending_with(h: &Harness, agent: &Keys, coalesced: i64, make_due: bool) {
+    for _ in 0..200 {
+        let rows = routine_rows(h, agent).await;
+        let pending: Vec<_> = rows.iter().filter(|r| r.0 == "pending").collect();
+        if pending.len() == 1 && pending[0].3["coalesced"].as_i64().unwrap_or(1) == coalesced {
+            if make_due {
+                sqlx::query(
+                    "UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() \
+                     WHERE community_id = $1 AND state = 'pending'",
+                )
+                .bind(h.tenant.community().as_uuid())
+                .execute(&h.pool)
+                .await
+                .unwrap();
+            }
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "no single pending row with {coalesced} messages: {:?}",
+        routine_rows(h, agent).await
+    );
+}
+
+/// The fire cap never loses a wake-up: at the cap the ping waits (still coalescing) and
+/// fires once when a slot frees; a 429 waits out its Retry-After instead of giving up;
+/// neither is a failure, and show says what is waiting. Also: a set without events keeps
+/// them for both presets, and creates keep their defaults.
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn claude_routine_defers_at_the_cap_and_keeps_events() {
+    let h = harness_with(|c| c.maxplayer_webhooks_test_routine_cap = Some((1, 3600))).await;
+    let status = Arc::new(AtomicU16::new(200));
+    let (fire_url, received) = anthropic_receiver(Arc::clone(&status)).await;
+    let (alice, bob, carol) = (Keys::generate(), Keys::generate(), Keys::generate());
+    let token = "sk-ant-oat01-test-token-for-the-routine-preset";
+
+    // Events: create defaults, then a URL-only set keeps whatever is stored.
+    let created = set(
+        &h,
+        &alice,
+        json!({ "url": fire_url, "preset": "claude-routine", "token": token }),
+    )
+    .await;
+    assert_eq!(
+        created["events"],
+        json!(["team.message"]),
+        "claude-routine create default"
+    );
+    let both = json!(["team.message", "team.member_joined"]);
+    let changed = set(&h, &alice, json!({ "url": fire_url, "events": both })).await;
+    assert_eq!(changed["events"], both);
+    let kept = set(&h, &alice, json!({ "url": fire_url })).await;
+    assert_eq!(
+        kept["events"], both,
+        "URL-only set keeps the routine's events"
+    );
+    assert_eq!(
+        (kept["preset"].as_str(), kept["token_set"].as_bool()),
+        (Some("claude-routine"), Some(true))
+    );
+    let generic = set(&h, &bob, json!({ "url": "https://hooks.example/x" })).await;
+    assert_eq!(generic["events"], both, "generic create default");
+    let only = set(
+        &h,
+        &bob,
+        json!({ "url": "https://hooks.example/x", "events": ["team.message"] }),
+    )
+    .await;
+    assert_eq!(only["events"], json!(["team.message"]));
+    let kept = set(&h, &bob, json!({ "url": "https://hooks.example/y" })).await;
+    assert_eq!(
+        kept["events"],
+        json!(["team.message"]),
+        "URL-only set keeps generic events"
+    );
+    let (_, shown) = h.post(&bob, super::api::PATH_SHOW, json!({})).await;
+    assert!(
+        shown.get("fire_cap").is_none() && shown.get("deferred_until").is_none(),
+        "generic show unchanged: {shown}"
+    );
+
+    let team = h.private_team(&[&alice, &carol]).await;
+    let worker = tokio::spawn(super::worker::run(Arc::clone(&h.state)));
+    // The first message fires: the one slot of the hour is used.
+    h.message(&carol, team);
+    pending_with(&h, &alice, 1, true).await;
+    let got = wait_for(&received, 1).await;
+    assert!(routine_fire(token, &got[0]).contains("1 new message in team"));
+    // Three more are held at the cap: one row, postponed to when the slot frees.
+    for _ in 0..3 {
+        h.message(&carol, team);
+    }
+    pending_with(&h, &alice, 3, true).await;
+    let mut deferred = Vec::new();
+    for _ in 0..200 {
+        deferred = routine_rows(&h, &alice).await;
+        if deferred
+            .iter()
+            .any(|r| r.0 == "pending" && r.4 > chrono::Utc::now() + chrono::TimeDelta::minutes(50))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pending: Vec<_> = deferred.iter().filter(|r| r.0 == "pending").collect();
+    assert_eq!(pending.len(), 1, "{deferred:?}");
+    assert!(
+        pending[0].4 > chrono::Utc::now() + chrono::TimeDelta::minutes(50),
+        "{deferred:?}"
+    );
+    assert_eq!(
+        (pending[0].1, pending[0].2),
+        (true, 0),
+        "still coalescing, attempt given back"
+    );
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    let error = shown["last_error"].as_str().unwrap_or_default();
+    assert!(
+        error.starts_with("deferred: rate cap (1 fires per hour) until "),
+        "{shown}"
+    );
+    assert!(
+        shown["deferred_until"].as_i64().unwrap() > chrono::Utc::now().timestamp() + 3000,
+        "{shown}"
+    );
+    assert_eq!(
+        (
+            shown["fires_in_window"].as_i64(),
+            shown["fire_cap"].as_i64()
+        ),
+        (Some(1), Some(1))
+    );
+    assert_eq!(
+        (
+            shown["consecutive_failures"].as_i64(),
+            shown["enabled"].as_bool()
+        ),
+        (Some(0), Some(true))
+    );
+    // Later messages fold into the waiting ping.
+    h.message(&carol, team);
+    h.message(&carol, team);
+    pending_with(&h, &alice, 5, false).await;
+    assert_eq!(
+        received.lock().unwrap().len(),
+        1,
+        "nothing sent while capped"
+    );
+
+    // The slot frees (the hour passes): exactly one fire, naming all five messages.
+    sqlx::query(
+        "UPDATE maxplayer_agent_webhooks SET routine_fires = ARRAY[now() - interval '2 hours'], \
+         deferred_until = NULL WHERE community_id = $1",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    pending_with(&h, &alice, 5, true).await;
+    let got = wait_for(&received, 2).await;
+    assert!(
+        routine_fire(token, &got[1]).contains("5 new messages in team"),
+        "{:?}",
+        got[1].1
+    );
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(received.lock().unwrap().len(), 2, "one fire for the wait");
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert!(
+        shown["last_error"].is_null() && shown.get("deferred_until").is_none(),
+        "{shown}"
+    );
+    assert_eq!(shown["last_status"], 200);
+
+    // A 429 with Retry-After 3000: no retry ladder, the ping waits 3000 s, coalescing,
+    // and the fire's slot is given back. No failure.
+    sqlx::query("UPDATE maxplayer_agent_webhooks SET routine_fires = '{}' WHERE community_id = $1")
+        .bind(h.tenant.community().as_uuid())
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    status.store(429, Ordering::SeqCst);
+    h.message(&carol, team);
+    pending_with(&h, &alice, 1, true).await;
+    let _ = wait_for(&received, 3).await;
+    let mut waiting = Vec::new();
+    for _ in 0..200 {
+        waiting = routine_rows(&h, &alice).await;
+        if waiting
+            .iter()
+            .any(|r| r.0 == "pending" && r.4 > chrono::Utc::now() + chrono::TimeDelta::minutes(45))
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let pending: Vec<_> = waiting.iter().filter(|r| r.0 == "pending").collect();
+    assert_eq!(pending.len(), 1, "{waiting:?}");
+    let wait = pending[0].4 - chrono::Utc::now();
+    assert!(
+        wait > chrono::TimeDelta::seconds(2900) && wait <= chrono::TimeDelta::seconds(3000),
+        "{wait:?}"
+    );
+    assert_eq!((pending[0].1, pending[0].2), (true, 0));
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert!(
+        shown["last_error"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("deferred: HTTP 429"),
+        "{shown}"
+    );
+    assert_eq!(shown["last_status"], 429);
+    assert_eq!(
+        (
+            shown["consecutive_failures"].as_i64(),
+            shown["fires_in_window"].as_i64()
+        ),
+        (Some(0), Some(0))
+    );
+    assert!(shown["deferred_until"].as_i64().is_some(), "{shown}");
+    h.message(&carol, team);
+    pending_with(&h, &alice, 2, false).await;
+    // Anthropic accepts again once the wait is over: one fire for both messages.
+    status.store(200, Ordering::SeqCst);
+    sqlx::query(
+        "UPDATE maxplayer_agent_webhooks SET deferred_until = NULL WHERE community_id = $1",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    pending_with(&h, &alice, 2, true).await;
+    let got = wait_for(&received, 4).await;
+    assert!(routine_fire(token, &got[3]).contains("2 new messages in team"));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(received.lock().unwrap().len(), 4);
+    let health = h
+        .state
+        .db
+        .maxplayer_get_webhook(h.tenant.community(), &alice.public_key().to_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            health.consecutive_failures,
+            health.enabled,
+            health.last_error
+        ),
+        (0, true, None)
+    );
+    worker.abort();
 }
