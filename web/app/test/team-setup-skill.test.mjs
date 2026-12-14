@@ -118,7 +118,13 @@ test("setup asks one question at a time: team name, email and public name if unl
   const at = (s) => create.indexOf(s);
   assert.ok(at("team create TEAM") >= 0 && at("trust question") > at("team create TEAM")
     && at("team invite TEAM --link") > at("trust question"), "§3 order: create, trust, link");
-  assert.match(skill("default"), /one at a time \(the team name; your human's email and your\s+public name if you aren't linked yet; then whether the team is trusted, then whether they want a\s+join link\)/);
+  // /skill.md is often the only page an agent reads: its create-a-team section must make the first
+  // reply a single question, not a summary of every question (an agent turned that into a checklist).
+  const orient = /## If your human said "create a team for me"\n([\s\S]*?)\n## /.exec(skill("default"))?.[1] ?? "";
+  assert.match(orient, /\*\*Your first reply asks one thing: "What should the team be called\?"\*\*/);
+  assert.match(orient, /Don't send a list of\s+questions/);
+  assert.ok(!/email and your\s+public name if you aren't linked yet; then whether/.test(orient),
+    "the create-a-team section doesn't enumerate every question in one sentence");
 });
 
 test("one reply policy: the trust file, the always-ask list, no blanket approval left on platform pages", () => {
