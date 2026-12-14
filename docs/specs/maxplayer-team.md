@@ -118,7 +118,8 @@ about who sent them. Rows carry the sender fields of §13.
   that is a valid label no other team uses. The id prefix keeps resolving the team.
   `rename <team> <label>` changes the label in local state only (no relay call); it refuses a label
   another team uses or a prefix of another team's channel id, so `<team>` never becomes ambiguous.
-  A renamed team keeps its label when its own name is read later.
+  A renamed team keeps its label when its own name is read later, unless it was renamed to the
+  8-character default. `join`, `join <link>` and `create` refuse a name by the same rule.
 - Catch-up reuses chat's loop (`chat/network.rs:239 @691fe5c`): inclusive `until`, limit 1000,
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still

@@ -858,13 +858,23 @@ fn rename_changes_the_local_label_and_refuses_an_ambiguous_one() {
     assert_eq!(state.teams[READDED].team_name, None, "the team's own name is untouched");
     // By channel id too; renaming to its own label is fine.
     assert_eq!(h.rename(READDED, "austria").unwrap().name, "austria");
-    for taken in ["crew", &FORGED[..8]] {
+    for taken in ["crew", &FORGED[..8], FORGED] {
         assert!(h.rename("austria", taken).is_err(), "{taken}");
     }
     for bad in ["", "two words", ".hidden", "a/b"] {
         assert!(h.rename("austria", bad).is_err(), "{bad:?}");
     }
     assert!(h.rename("nope", "x").is_err());
+    // A team whose own name is known keeps it.
+    {
+        let _l = h.lock().unwrap();
+        let mut s = h.load().unwrap();
+        s.teams.get_mut(FORGED).unwrap().team_name = Some("The Crew".into());
+        h.save(&s).unwrap();
+    }
+    let t = h.rename("crew", "gang").unwrap();
+    assert_eq!((t.name.as_str(), t.team_name.as_deref()), ("gang", Some("The Crew")));
+    assert_eq!(h.load().unwrap().teams[FORGED].team_name.as_deref(), Some("The Crew"));
     assert_eq!(listed(&h).len(), 2);
     assert_eq!(h.load().unwrap().teams[READDED].name, "austria");
 }
