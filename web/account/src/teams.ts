@@ -5,7 +5,7 @@
  * (crates/maxplayer-team/tests/web_rules.rs).
  */
 import { verifyEvent, type Event } from "nostr-tools/pure";
-import { normalizeLabel } from "./label.ts";
+import { normalizeLabel, normalizeTeamName } from "./label.ts";
 
 /** The service-wide team invite key (maxplayer-team INVITE_PUBKEY). It only adds members; its messages are never shown. */
 export const INVITE_PUBKEY = "632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c";
@@ -104,7 +104,7 @@ export function teamName(events: Event[], relay: string, channel: string): strin
   const meta = relayAddressable(events, CHANNEL_METADATA_KIND, relay, channel);
   if (!meta) return undefined;
   const name = tagValue(meta, "name");
-  return name === undefined ? null : normalizeLabel(name);
+  return name === undefined ? null : normalizeTeamName(name);
 }
 
 function plainRole(role: string): boolean {

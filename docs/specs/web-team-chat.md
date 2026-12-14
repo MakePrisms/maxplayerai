@@ -213,6 +213,18 @@ the sign-in check of §4 step 4 and for the Open panel's team list. It reconnect
 from the last seen `created_at` minus 900 s, de-duplicating by event id (the same catch-up rule as
 `maxplayer team`).
 
+### First-team onboarding
+
+On direct browser signup the verified key reserves one starter channel per email. A link signup
+does not. The chat also requests a reservation for an existing user after an empty membership
+read, including unopened invitations. The reservation survives retries; email is never in relay
+events. The browser signs a private 9007 with the team marker, a `client` tag of `starter-v1`,
+and the signup label (at most 57 characters) plus `'s Team`. The owner opens the room, adds
+the invite key and requests a standard expiring invite. Only the owner's card shows the
+copyable instructions, never a chat message. The tab can reuse the link until expiry. A new
+member in the relay-signed roster retires the card; this does not revoke the underlying link.
+The signed starter and invite requests are exceptions to relay-only chat reads.
+
 ### 5.2 Teams, invites, names
 
 - Teams I'm in: candidate channels come from kind 9000 and 9001 `#p`=me plus the key's own 9007

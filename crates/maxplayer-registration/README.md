@@ -28,6 +28,7 @@ accepted once.
 | POST | `/account/marketing` | NIP-98 | `{enabled: bool, notice_version?}` → `{marketing:"subscribed"\|"unsubscribed"}` (for `maxplayer account marketing on\|off`) |
 | POST | `/account/webhooks/resend` | Svix signature | Resend events: `email.bounced`, `email.complained`, `contact.updated` (unsubscribed) |
 | GET | `/account/health` | none | `{ok:true}` after a database ping |
+| POST | `/account/team/starter` | NIP-98 | `{created: boolean}` → `{channel: string or null, label}` (reserve with false, acknowledge with true) |
 | POST | `/account/team/invite` | NIP-98 | `{channel, expires_in_secs?}` → `{link, channel, expires_at, expires_in_secs}` (a linked team member; the invite key must already be in the team) |
 | POST | `/account/team/join` | NIP-98 | `{token}` → `{status:"joined", channel}` (a linked key; the invite key adds it with kind 9000) |
 | POST | `/account/team/revoke` | NIP-98 | `{channel}` → `{revoked, channel}` (a linked team member; the invite key then leaves) |
@@ -62,6 +63,16 @@ wss://relay.maxplayer.ai`); set `services.maxplayer.registration.inviteKeyFile` 
 `nix/relay-host.nix` and deploy; check that `journalctl -u maxplayer-registration -g 'team invite
 key loaded'` shows that pubkey. A test deployment with its own invite key sets
 `MAXPLAYER_TEAM_INVITE_PUBKEY=<its hex>` for the clients that use it.
+
+### First web team
+
+The browser adds optional `web_signup` (`direct` or `invite`) to link confirmation. On first
+registration, direct reserves a random channel for this key, unique per normalized email;
+invite marks just this key ineligible. Omitting the field leaves agent linking unchanged.
+The hint is not proof of identity or membership. On an empty chat the signed starter endpoint
+can reserve for a legacy key or resume a reservation. Other keys never receive its channel.
+Acknowledging creation stops further creation even after leaving. The human signs the relay
+events, not the service. Deploy the registration migration and service before the web page.
 
 ### Rules
 
@@ -239,8 +250,8 @@ rate-limit bucket.
 
 `cors_allowed_origins` (module option `corsAllowedOrigins`, default `["https://account.maxplayer.ai"]`;
 the crate's own default is empty) lists the browser origins whose pages may call
-`/account/link/request`, `/account/link/confirm`, `/account/status` and `/account/team/join`. For a
-listed origin those four routes answer the `OPTIONS` preflight and add
+`/account/link/request`, `/account/link/confirm`, `/account/status`, `/account/team/starter`, `/account/team/invite` and `/account/team/join`. For a
+listed origin these routes answer the `OPTIONS` preflight and add
 `Access-Control-Allow-Origin: <origin>` and `Vary: Origin` to every answer, errors included, with
 `GET, POST`, `authorization, content-type`, a 600 s max-age and no credentials. Every other route,
 and every other origin, gets no CORS header. With the list empty the service sends none at all. It

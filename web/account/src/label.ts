@@ -36,3 +36,8 @@ export function normalizeCode(raw: string): string | null {
   const code = raw.replace(/[ -]/g, "");
   return /^[0-9]{6}$/.test(code) ? code : null;
 }
+
+/** Only team display names can have ASCII apostrophes. */
+export function normalizeTeamName(raw: string): string | null {
+  return normalizeLabel(raw.replaceAll("'", "_")) ? trimUnicodeWhitespace(raw) : null;
+}

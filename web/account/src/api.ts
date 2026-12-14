@@ -1,5 +1,5 @@
 /**
- * The signup service (crates/maxplayer-registration), over the four routes the page uses. Every
+ * The signup service (crates/maxplayer-registration), over the routes the page uses. Every
  * call is signed with NIP-98 for `<REGISTRATION_URL><path>` exactly; the service's CORS layer only
  * lets the browser read the answers. Errors are `{"error", "message"}` and the page shows
  * `message` as it is: it never contains an email address (reg/api.rs).
@@ -95,8 +95,16 @@ export class Registration {
   }
 
   /** The person typed the code, so `entered_by` is "human" (spec §4 step 3). */
-  linkConfirm(code: string): Promise<Linked> {
-    return this.call<Linked>(PATH_LINK_CONFIRM, "POST", { code, entered_by: "human" });
+  linkConfirm(code: string, invited = false): Promise<Linked> {
+    return this.call<Linked>(PATH_LINK_CONFIRM, "POST", { code, entered_by: "human", web_signup: invited ? "invite" : "direct" });
+  }
+
+  starter(created: boolean): Promise<{channel: string | null; label: string}> {
+    return this.call("/account/team/starter", "POST", { created });
+  }
+
+  invite(channel: string): Promise<{channel: string; link: string; expires_at: string}> {
+    return this.call("/account/team/invite", "POST", { channel });
   }
 
   teamJoin(token: string): Promise<Joined> {

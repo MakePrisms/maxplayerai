@@ -23,6 +23,7 @@ export const TOKEN = "AbC-dEf_0123456789abcdefghijklmnopqrstuvwxy";
 export interface Call { path: string; method: string; body: any; pubkey: string; href: string }
 
 export class FakeService {
+  starter: string | null = null;
   linked = new Map<string, { label: string; email: string; member: RelayMember }>();
   pendingCode = new Map<string, { code: string; label: string; email: string }>();
   calls: Call[] = [];
@@ -93,6 +94,11 @@ export class FakeService {
         this.linked.set(pk, { label: p.label, email: p.email, member: "pending" });
         return json(200, { status: "linked", label: p.label, relay_member: "pending", first_link: true });
       }
+      case "/account/team/starter":
+        if (body.created) this.starter = null;
+        return json(200, {channel: this.starter, label: "Bob"});
+      case "/account/team/invite":
+        return json(200, {channel: body.channel, link: "https://www.maxplayer.ai/join/" + TOKEN, expires_at: "2026-12-12T00:00:00Z"});
       case "/account/team/join":
         if (!reg) return json(403, { error: "not_registered", message: "link this key to an email first" });
         if (this.joinError) return json(this.joinError.status, this.joinError);

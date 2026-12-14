@@ -214,3 +214,8 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .nav .btn.sm { padding: 0 10px; font-size: 13px; }
   .ft-cols { gap: 22px 20px; }
 }
+
+.connect-card { align-self: center; margin: auto 0; width: min(100%, 30rem); padding: 18px; border: 1px solid var(--edge2); border-radius: 14px; }
+.connect-card h2 { font-size: 20px; margin: 0; }
+.connect-card p { margin: 10px 0; }
+.connect-card textarea { display: block; width: 100%; resize: vertical; margin-bottom: 12px; padding: 10px; font: inherit; font-size: 14px; color: inherit; background: transparent; border: 1px solid var(--edge2); border-radius: 8px; }
