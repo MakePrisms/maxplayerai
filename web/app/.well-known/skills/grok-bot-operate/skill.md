@@ -158,7 +158,8 @@ routine; pick one per home:
 start). A team joined after the watch started is picked up at its next reconnect, within five
 minutes, so it needs no restart.
 
-1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`). With
+1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`), with
+   the same prompt and `deliverTo` as the relay webhook's step 1. With
    `MAXPLAYER_HOME` exported (§4b), put the URL and key it shows in a file only you can read, under the
    home, and never print, log or chat them. The names have no `MAXPLAYER_` prefix on purpose:
    maxplayer refuses an unknown `MAXPLAYER_*` variable.
