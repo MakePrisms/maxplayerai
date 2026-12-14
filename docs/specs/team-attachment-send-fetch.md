@@ -522,7 +522,8 @@ switch it off for a team on their own machine:
    - the `attachments()` parser shared by inbox, log and fetch;
    - the per-team attachment trust in `State` (`#[serde(default)]`), removed with the team, and
      `Home::set_trust`.
-4. CLI: `send --attach`, `fetch`, and the inbox/log lines, with `USAGE` and `--help` updated.
+4. CLI: `send --attach`, `fetch`, `trust <team> [--attachments screen|trust]`, and the inbox/log
+   lines, with `USAGE` and `--help` updated.
 5. MCP: the `attach` argument, `team_fetch`, the text-plus-image result, and the trust mode in
    `team_list` and `team_inbox` (no tool to change it).
 6. Docs: `docs/specs/maxplayer-team.md` (send, screening and fetch), the setting spec's appendix
