@@ -571,6 +571,10 @@ fn pdf_names(bytes: &[u8]) -> Result<(), String> {
         }
         if name == b"Filter" {
             let value = pdf_skip(bytes, next);
+            // A single name or a one-name array; a reference could name a chain elsewhere.
+            if bytes.get(value) != Some(&b'/') && bytes.get(value) != Some(&b'[') {
+                return Err("unsupported_input".into());
+            }
             if bytes.get(value) == Some(&b'[') {
                 let (mut i, mut names) = (value + 1, 0);
                 loop {
@@ -1049,6 +1053,7 @@ mod tests {
             b"<< /Filter [/FlateDecode %c\n /FlateDecode] >>",
             b"<< /Fil#74er [/FlateDecode /FlateDecode] >>",
             b"<< /Filter [7 0 R] >>",
+            b"<< /Filter 7 0 R >>",
             b"<< /Type /EmbeddedFile >>",
         ] {
             assert_eq!(ok(bad), Err("unsupported_input".into()), "{}", String::from_utf8_lossy(bad));
