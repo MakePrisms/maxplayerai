@@ -474,7 +474,11 @@ switch it off for a team on their own machine:
   agent being talked into fetching something by a message in the chat, and to tell a
   well-behaved agent what to ask.
 - **Switching back.** Going from `trust` to `screen` affects later fetches only. Files already on
-  disk stay there, and their journal entry keeps `trusted`.
+  disk stay there, and their journal entry keeps `trusted` as history. `trusted` is never a
+  verdict: a later fetch in `screen` mode, even one that reuses the file on disk (§4.6), needs a
+  passing or accepted verdict first.
+- **Leaving a team.** When a team leaves the local state (`leave`, or removal), its trust entry is
+  removed with it.
 
 ## 6. MCP
 
@@ -515,9 +519,12 @@ switch it off for a team on their own machine:
    - `Home::fetch` with screening;
    - `attachment_verdicts` in the journal, and `accept_verdict` for attachment verdicts and the two
      error codes;
-   - the `attachments()` parser shared by inbox, log and fetch.
+   - the `attachments()` parser shared by inbox, log and fetch;
+   - the per-team attachment trust in `State` (`#[serde(default)]`), removed with the team, and
+     `Home::set_trust`.
 4. CLI: `send --attach`, `fetch`, and the inbox/log lines, with `USAGE` and `--help` updated.
-5. MCP: the `attach` argument, `team_fetch`, and the text-plus-image result.
+5. MCP: the `attach` argument, `team_fetch`, the text-plus-image result, and the trust mode in
+   `team_list` and `team_inbox` (no tool to change it).
 6. Docs: `docs/specs/maxplayer-team.md` (send, screening and fetch), the setting spec's appendix
    replaced by a pointer here, the team-operate skill, the tool counts, and the reviewer's operator
    notes (membership, images header).
