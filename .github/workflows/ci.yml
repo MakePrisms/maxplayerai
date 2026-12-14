@@ -358,6 +358,7 @@ jobs:
 
   # Planned-maintenance signal on the relay box (nix/maintenance.nix): runs the relay's real generated
   # nginx.conf and the maxplayer-maintenance CLI in the Nix build sandbox (nix/tests/maintenance.sh).
+  # Also the loopback-only admin API lockdown on the same nginx.conf (nix/tests/admin-lockdown.sh).
   # Builds only nginx.conf and the CLI, never the relay's Rust packages, so it stays short.
   relay-maintenance:
     name: relay maintenance signal (nginx + CLI)
@@ -371,6 +372,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-maintenance'
+      - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-admin-lockdown'
 
   # The email registration service (crates/maxplayer-registration; spec: email signup v2.12). Its
   # OWN cargo workspace with its own Cargo.lock, like the mint sidecar, so axum/sqlx

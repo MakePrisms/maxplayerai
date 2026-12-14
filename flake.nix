@@ -256,7 +256,60 @@
             ];
           }
           ''
-            bash ${./nix/tests/maintenance.sh} ${pkgs.lib.escapeShellArg relay.systemd.services.nginx.serviceConfig.ExecStart}
+            bash ${./nix/tests}/maintenance.sh ${pkgs.lib.escapeShellArg relay.systemd.services.nginx.serviceConfig.ExecStart}
+            touch $out
+          '';
+
+      # Loopback-only deployment-admin API (services.maxplayer.relay.adminHost): the relay box's real
+      # nginx.conf refuses /api/admin and closes foreign Host headers (nix/tests/admin-lockdown.sh), the
+      # relay unit pins NIP-98 auth, the module refuses a non-loopback adminHost or a malformed operator
+      # key, and scripts/relay-admin defaults to the configured adminHost. Evaluation plus nginx only,
+      # never the relay packages. CI: the relay-maintenance job.
+      checks.x86_64-linux.relay-admin-lockdown =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          lib = pkgs.lib;
+          relay = self.nixosConfigurations.relay.config;
+          env = relay.systemd.services.buzz-relay.environment;
+          adminHost = relay.services.maxplayer.relay.adminHost;
+          # Assertion messages that fail for the relay box with `settings` merged into the relay module.
+          failedWith =
+            settings:
+            map (a: a.message) (
+              lib.filter (a: !a.assertion)
+                (self.nixosConfigurations.relay.extendModules {
+                  modules = [ { services.maxplayer.relay = lib.mapAttrs (_: lib.mkForce) settings; } ];
+                }).config.assertions
+            );
+          refused = settings: lib.any (lib.hasPrefix "services.maxplayer.relay.") (failedWith settings);
+        in
+        assert lib.assertMsg (adminHost == "admin.localhost:3000") "relay-host.nix: adminHost changed; update scripts/relay-admin and docs/DEPLOYMENT.md";
+        assert lib.assertMsg (env.BUZZ_ADMIN_HOST == adminHost) "BUZZ_ADMIN_HOST is not adminHost";
+        assert lib.assertMsg (env.BUZZ_ADMIN_AUTH == "nip98") "BUZZ_ADMIN_AUTH must be nip98";
+        assert lib.assertMsg (!(env ? RELAY_OPERATOR_PUBKEYS) || relay.services.maxplayer.relay.operatorPubkeys != [ ]) "RELAY_OPERATOR_PUBKEYS set without operatorPubkeys";
+        assert lib.assertMsg (failedWith { } == [ ]) "the relay box config fails its own assertions";
+        assert lib.assertMsg (refused { adminHost = "relay.maxplayer.ai"; }) "a public adminHost was accepted";
+        assert lib.assertMsg (refused { adminHost = "admin.example.com:443"; }) "a public adminHost was accepted";
+        assert lib.assertMsg (refused { adminHost = "admin.localhost"; }) "an adminHost without a port was accepted";
+        assert lib.assertMsg (refused { adminHost = "localhost.evil.example:3000"; }) "a localhost-prefixed public name was accepted";
+        assert lib.assertMsg (!refused { adminHost = "localhost:3000"; }) "localhost:3000 was refused";
+        assert lib.assertMsg (refused { operatorPubkeys = [ "npub1notahexkey" ]; }) "a non-hex operator key was accepted";
+        assert lib.assertMsg (refused { operatorPubkeys = [ (lib.toUpper "5b7e1904788349f3a9280a9714c6904e6069b6d92194b95eb62d6fd33f20758f") ]; }) "an upper-case operator key was accepted";
+        assert lib.assertMsg (!refused { operatorPubkeys = [ "5b7e1904788349f3a9280a9714c6904e6069b6d92194b95eb62d6fd33f20758f" ]; }) "a valid operator key was refused";
+        pkgs.runCommand "relay-admin-lockdown-check"
+          {
+            nativeBuildInputs = [
+              relay.services.nginx.package
+              pkgs.curl
+              pkgs.python3
+            ];
+          }
+          ''
+            grep -qF 'http://${adminHost}' ${./scripts/relay-admin} || {
+              echo "scripts/relay-admin does not default to http://${adminHost}" >&2
+              exit 1
+            }
+            bash ${./nix/tests}/admin-lockdown.sh ${lib.escapeShellArg relay.systemd.services.nginx.serviceConfig.ExecStart} ${lib.escapeShellArg adminHost}
             touch $out
           '';
 

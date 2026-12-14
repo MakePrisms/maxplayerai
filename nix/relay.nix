@@ -71,6 +71,16 @@ let
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
   // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; }
+  # Deployment-admin API (bans, timeouts, deletes, staff roster), served only for requests whose Host
+  # header is exactly adminHost. BUZZ_ADMIN_AUTH is pinned to nip98 so every request must be signed by
+  # a staff key; "disabled" (unauthenticated reads) is never reachable from this module.
+  // lib.optionalAttrs (cfg.adminHost != null) {
+    BUZZ_ADMIN_HOST = cfg.adminHost;
+    BUZZ_ADMIN_AUTH = "nip98";
+  }
+  // lib.optionalAttrs (cfg.operatorPubkeys != [ ]) {
+    RELAY_OPERATOR_PUBKEYS = lib.concatStringsSep "," cfg.operatorPubkeys;
+  }
   // lib.optionalAttrs (cfg.maintenanceFlag != null) { MAXPLAYER_MAINTENANCE_FLAG = cfg.maintenanceFlag; };
 in
 {
@@ -312,6 +322,36 @@ in
       description = "64-hex relay owner pubkey, bootstrapped as owner on first start. Optional for an open relay.";
     };
 
+    adminHost = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      example = "admin.localhost:3000";
+      description = ''
+        Turns on buzz's deployment-admin API (ban, timeout, delete, staff roster) and names the exact
+        Host header (`host:port`, compared case-insensitively, port included) it answers on. Wires
+        BUZZ_ADMIN_HOST, with BUZZ_ADMIN_AUTH=nip98: every request carries a NIP-98 event signed by a
+        staff key (operatorPubkeys, else the ownerPubkey break-glass operator while operatorPubkeys is
+        empty, else a relay_operators row).
+
+        Must be a loopback name (`localhost` or `<name>.localhost`, with a port), so the API is
+        reached only from the box itself or through an SSH tunnel to bindAddr. The host's nginx
+        forwards `Host $host`, which never carries a port, so a public request cannot present this
+        value; the host config also refuses /api/admin on the public vhost and drops unknown Host
+        headers. null (the default) leaves the admin routes absent.
+      '';
+    };
+
+    operatorPubkeys = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      description = ''
+        64-hex pubkeys of deployment operators (RELAY_OPERATOR_PUBKEYS). An operator may ban, time
+        out and delete through the admin API and add or remove moderators. Empty keeps ownerPubkey as
+        the only operator (buzz's break-glass fallback). Use dedicated keys, not everyday npubs, and
+        put only the public keys here. Config entries outrank relay_operators rows.
+      '';
+    };
+
     privateKeyFile = lib.mkOption {
       type = lib.types.path;
       description = ''
@@ -416,6 +456,19 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion =
+          cfg.adminHost == null
+          || builtins.match "(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?\\.localhost):[0-9]+" cfg.adminHost != null;
+        message = "services.maxplayer.relay.adminHost must be a loopback name with a port (localhost:<port> or <name>.localhost:<port>), got ${toString cfg.adminHost}";
+      }
+      {
+        assertion = lib.all (k: builtins.match "[0-9a-f]{64}" k != null) cfg.operatorPubkeys;
+        message = "services.maxplayer.relay.operatorPubkeys entries must be 64 lowercase hex characters";
+      }
+    ];
+
     users.users = lib.mkIf (cfg.user == "buzz") {
       buzz = {
         isSystemUser = true;
