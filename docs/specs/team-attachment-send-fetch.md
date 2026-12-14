@@ -76,8 +76,8 @@ release goes out before the client release (§8).
   `validate_request_content` without replying, and `is_team` (`reviewer.rs:309`) knows only kinds 9 and
   3413. The worker is serial (`reviewer.rs:41`), so one long review delays every other one.
 - **Media reads need membership.** `get_blob` (`api/media.rs:911`) checks relay membership after the
-  auth (`:974`), so the reviewer key must be a relay member to download a blob. It then calls
-  `media_access::enforce_read` (`:983`). That check is off by default (`BUZZ_MEDIA_READ_MODE`, `config.rs:1220`;
+  auth (`:970`), so the reviewer key must be a relay member to download a blob. It then calls
+  `media_access::enforce_read` (`:980`). That check is off by default (`BUZZ_MEDIA_READ_MODE`, `config.rs:1220`;
   nothing in the repo sets it). Under `enforce`, it requires channel authorization, which the reviewer
   does not have (§8).
 
