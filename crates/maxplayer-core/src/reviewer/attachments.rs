@@ -103,7 +103,8 @@ pub(super) async fn screen(
         "mime": first.mime,
         "size": first.size,
     });
-    let file = download(config, keys, &first, deadline).await?;
+    let origin = media_origin(&config.relay).ok_or("input_unavailable")?;
+    let file = download(&origin, &config.relay, keys, &first, deadline).await?;
     let std_deadline = deadline.into_std();
     let mime = first.mime.clone();
     let prepared = tokio::task::spawn_blocking(move || {
@@ -135,7 +136,8 @@ pub(super) async fn screen(
         let (content_type, body) = image_request(&context, batch, &config.model)?;
         take(provider.classify_images_until(subject, &body, &content_type, deadline).await?)?;
     }
-    worst.ok_or_else(|| "invalid_input".into())
+    // Nothing that could be screened (an animation without frames): unreadable, not retryable.
+    worst.ok_or_else(|| "unsupported_input".into())
 }
 
 /// Worker tests serve media from a local fixture instead of the test relay's origin.
@@ -153,16 +155,16 @@ fn media_origin(relay: &str) -> Option<String> {
 /// Step 2: the blob from the configured relay only, streamed into a private spool, cut off at the
 /// declared size, then checked for hash, length and type.
 async fn download(
-    config: &ServiceConfig,
+    origin: &str,
+    relay: &str,
     keys: &Keys,
     imeta: &Imeta,
     deadline: tokio::time::Instant,
 ) -> Result<std::fs::File, String> {
     use sha2::{Digest, Sha256};
-    let origin = media_origin(&config.relay).ok_or("input_unavailable")?;
     let ext = imeta.url.rsplit('.').next().unwrap_or("bin");
     let url = format!("{origin}/media/{}.{ext}", imeta.sha256);
-    let auth = ta::blossom_auth(keys, ta::Verb::Get, &imeta.sha256, &config.relay)
+    let auth = ta::blossom_auth(keys, ta::Verb::Get, &imeta.sha256, relay)
         .map_err(|_| "input_unavailable")?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -240,6 +242,14 @@ fn check_deadline(deadline: std::time::Instant) -> Result<(), String> {
     if std::time::Instant::now() >= deadline { Err("input_unavailable".into()) } else { Ok(()) }
 }
 
+/// A decoder's error: over the allocation limit is `input_too_large`, anything else unreadable.
+fn image_error(e: ::image::ImageError) -> String {
+    match e {
+        ::image::ImageError::Limits(_) => "input_too_large".into(),
+        _ => "unsupported_input".into(),
+    }
+}
+
 fn limits() -> ::image::Limits {
     let mut limits = ::image::Limits::default();
     limits.max_alloc = Some(MAX_ALLOC);
@@ -271,13 +281,15 @@ fn sample(count: usize) -> Vec<usize> {
 fn image_frames(bytes: &[u8], mime: &str, deadline: std::time::Instant) -> Result<Vec<Frame>, String> {
     let animated = match mime {
         "image/gif" => {
-            let decoder = ::image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+            let mut decoder = ::image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+            decoder.set_limits(limits()).map_err(image_error)?;
             let (w, h) = decoder.dimensions();
             check_pixels(w, h)?;
             Some(())
         }
         "image/webp" => {
-            let decoder = ::image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+            let mut decoder = ::image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+            decoder.set_limits(limits()).map_err(image_error)?;
             let (w, h) = decoder.dimensions();
             check_pixels(w, h)?;
             decoder.has_animation().then_some(())
@@ -285,31 +297,39 @@ fn image_frames(bytes: &[u8], mime: &str, deadline: std::time::Instant) -> Resul
         _ => None,
     };
     let images: Vec<DynamicImage> = if animated.is_some() {
+        /// The frames of an animation, decoded under the same allocation limit as a still.
         fn frames<'a>(bytes: &'a [u8], mime: &str) -> Result<::image::Frames<'a>, String> {
             Ok(match mime {
-                "image/gif" => ::image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| "unsupported_input")?
-                    .into_frames(),
-                _ => ::image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
-                    .map_err(|_| "unsupported_input")?
-                    .into_frames(),
+                "image/gif" => {
+                    let mut d = ::image::codecs::gif::GifDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+                    d.set_limits(limits()).map_err(image_error)?;
+                    d.into_frames()
+                }
+                _ => {
+                    let mut d = ::image::codecs::webp::WebPDecoder::new(Cursor::new(bytes)).map_err(|_| "unsupported_input")?;
+                    d.set_limits(limits()).map_err(image_error)?;
+                    d.into_frames()
+                }
             })
         }
         // First pass counts, second keeps the sampled frames: nothing else is held in memory.
         let mut count = 0usize;
         for frame in frames(bytes, mime)? {
             check_deadline(deadline)?;
-            frame.map_err(|_| "unsupported_input")?;
+            frame.map_err(image_error)?;
             count += 1;
             if count > MAX_ANIMATION_FRAMES {
                 return Err("input_too_large".into());
             }
         }
+        if count == 0 {
+            return Err("unsupported_input".into());
+        }
         let picks = sample(count);
         let mut kept = Vec::new();
         for (i, frame) in frames(bytes, mime)?.enumerate() {
             check_deadline(deadline)?;
-            let frame = frame.map_err(|_| "unsupported_input")?;
+            let frame = frame.map_err(image_error)?;
             if picks.contains(&i) {
                 kept.push(DynamicImage::ImageRgba8(frame.into_buffer()));
             }
@@ -345,10 +365,7 @@ fn decode_still(bytes: &[u8], format: ImageFormat) -> Result<DynamicImage, Strin
     let (w, h) = decoder.dimensions();
     check_pixels(w, h)?;
     let orientation = decoder.orientation().map_err(|_| "unsupported_input")?;
-    let mut image = DynamicImage::from_decoder(decoder).map_err(|e| match e {
-        ::image::ImageError::Limits(_) => "input_too_large",
-        _ => "unsupported_input",
-    })?;
+    let mut image = DynamicImage::from_decoder(decoder).map_err(image_error)?;
     image.apply_orientation(orientation);
     Ok(image)
 }
@@ -496,30 +513,142 @@ async fn text_plan(
     .map_err(|_| "input_unavailable")?
 }
 
-/// Every zlib stream in the raw file, inflated with a shared budget before any parser runs: a
-/// small PDF must not expand into gigabytes inside the worker.
-fn inflate_budget(bytes: &[u8]) -> Result<(), String> {
+/// Names whose presence makes lopdf decrypt or decode beyond what [`flate_budget`] measures
+/// while it loads the file (object streams are unpacked during `load`): refused before parsing.
+/// An embedded file is unreadable here, so the PDF is too.
+const PDF_REFUSED_NAMES: &[&[u8]] = &[b"Encrypt", b"LZWDecode", b"ASCII85Decode", b"EmbeddedFile"];
+
+fn pdf_space(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+fn pdf_delimiter(b: u8) -> bool {
+    pdf_space(b) || b"()<>[]{}/%".contains(&b)
+}
+/// The name starting after a `/` at `at`, with `#xx` escapes decoded (as lopdf reads it), and
+/// the index after it.
+fn pdf_name(bytes: &[u8], mut at: usize) -> (Vec<u8>, usize) {
+    let mut name = Vec::new();
+    while at < bytes.len() && !pdf_delimiter(bytes[at]) {
+        let hex = |b: u8| (b as char).to_digit(16);
+        match (bytes[at], bytes.get(at + 1).and_then(|b| hex(*b)), bytes.get(at + 2).and_then(|b| hex(*b))) {
+            (b'#', Some(h), Some(l)) => {
+                name.push((h * 16 + l) as u8);
+                at += 3;
+            }
+            (b, _, _) => {
+                name.push(b);
+                at += 1;
+            }
+        }
+    }
+    (name, at)
+}
+/// Whitespace and comments.
+fn pdf_skip(bytes: &[u8], mut at: usize) -> usize {
+    while at < bytes.len() {
+        if pdf_space(bytes[at]) {
+            at += 1;
+        } else if bytes[at] == b'%' {
+            while at < bytes.len() && !matches!(bytes[at], b'\r' | b'\n') {
+                at += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+/// The checks before lopdf sees a byte (§5.4): no encryption, no LZW or ASCII85 (which lopdf
+/// decodes during load), no embedded file, and every `/Filter` a single filter, so a chain cannot
+/// hide a second expansion behind the first. Every name in the raw file is read, escapes decoded.
+fn pdf_names(bytes: &[u8]) -> Result<(), String> {
+    let mut at = 0;
+    while let Some(found) = bytes[at..].iter().position(|b| *b == b'/') {
+        let (name, next) = pdf_name(bytes, at + found + 1);
+        if PDF_REFUSED_NAMES.contains(&name.as_slice()) {
+            return Err("unsupported_input".into());
+        }
+        if name == b"Filter" {
+            let value = pdf_skip(bytes, next);
+            if bytes.get(value) == Some(&b'[') {
+                let (mut i, mut names) = (value + 1, 0);
+                loop {
+                    i = pdf_skip(bytes, i);
+                    match bytes.get(i) {
+                        Some(b']') => break,
+                        Some(b'/') => {
+                            names += 1;
+                            i = pdf_name(bytes, i + 1).1;
+                        }
+                        // A reference, a number, or the end of the file: not a plain filter list.
+                        _ => return Err("unsupported_input".into()),
+                    }
+                }
+                if names != 1 {
+                    return Err("unsupported_input".into());
+                }
+            }
+        }
+        at = next.max(at + found + 1);
+    }
+    Ok(())
+}
+
+/// Output bytes of one compressed stream, counted up to `left + 1`, read the way lopdf reads it:
+/// zlib, else raw deflate after the 2-byte header when zlib gave nothing. Partial output before an
+/// error counts. Returns (bytes out, input consumed).
+fn inflated(data: &[u8], left: u64) -> (u64, usize) {
+    fn count<R: Read>(mut r: R, left: u64) -> (u64, bool) {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut n = 0u64;
+        loop {
+            match r.read(&mut buf) {
+                Ok(0) => return (n, false),
+                Ok(k) => {
+                    n += k as u64;
+                    if n > left {
+                        return (n, false);
+                    }
+                }
+                Err(_) => return (n, true),
+            }
+        }
+    }
+    let mut zlib = flate2::bufread::ZlibDecoder::new(data);
+    let (n, failed) = count(&mut zlib, left);
+    if failed && n == 0 && data.len() > 2 {
+        let mut raw = flate2::bufread::DeflateDecoder::new(&data[2..]);
+        let (n, _) = count(&mut raw, left);
+        return (n, 2 + raw.total_in() as usize);
+    }
+    (n, zlib.total_in() as usize)
+}
+
+/// Every stream in the raw file, inflated with one shared budget before any parser runs, so a
+/// small PDF cannot expand into gigabytes inside the worker. The stream data is read from its start
+/// to the end of its compressed data, not to the first `endstream` text, which a sender could
+/// place inside it.
+fn flate_budget(bytes: &[u8], deadline: std::time::Instant) -> Result<(), String> {
     let mut total = 0u64;
     let mut at = 0usize;
     while let Some(found) = find(&bytes[at..], b"stream") {
-        let mut start = at + found + b"stream".len();
-        if bytes.get(start) == Some(&b'\r') {
-            start += 1;
-        }
-        if bytes.get(start) != Some(&b'\n') {
+        let keyword = at + found;
+        let mut start = keyword + b"stream".len();
+        if keyword >= 3 && &bytes[keyword - 3..keyword] == b"end" {
             at = start;
             continue;
         }
-        start += 1;
-        let end = find(&bytes[start..], b"endstream").map_or(bytes.len(), |e| start + e);
-        let mut decoder = flate2::read::ZlibDecoder::new(&bytes[start..end]);
-        let budget = PDF_INFLATE_BUDGET - total;
-        let read = std::io::copy(&mut (&mut decoder).take(budget + 1), &mut std::io::sink()).unwrap_or(0);
-        total += read;
+        while start < bytes.len() && start - keyword < b"stream".len() + 4 && pdf_space(bytes[start]) {
+            start += 1;
+        }
+        check_deadline(deadline)?;
+        let (out, consumed) = inflated(&bytes[start..], PDF_INFLATE_BUDGET - total);
+        total += out;
         if total > PDF_INFLATE_BUDGET {
             return Err("input_too_large".into());
         }
-        at = end;
+        at = start + consumed.max(1);
     }
     Ok(())
 }
@@ -530,12 +659,22 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 
 fn pdf(bytes: &[u8], deadline: std::time::Instant) -> Result<Prepared, String> {
     use pdf_extract::{Document, Object};
-    inflate_budget(bytes)?;
+    pdf_names(bytes)?;
+    flate_budget(bytes, deadline)?;
     check_deadline(deadline)?;
-    let mut doc = Document::load_mem(bytes).map_err(|_| "unsupported_input")?;
-    if doc.is_encrypted() {
-        // An empty user password is what a reader would open it with; anything else is unreadable.
-        doc.decrypt("").map_err(|_| "unsupported_input")?;
+    let doc = Document::load_mem(bytes).map_err(|_| "unsupported_input")?;
+    // Encryption is refused (§5.4); the raw check above already did, this is the parser's view.
+    if doc.is_encrypted() || doc.was_encrypted() {
+        return Err("unsupported_input".into());
+    }
+    // An inline image in a page's content cannot be screened like an image XObject: fail closed.
+    for page in doc.get_pages().into_values() {
+        check_deadline(deadline)?;
+        let content = doc.get_page_content(page).map_err(|_| "unsupported_input")?;
+        let ops = pdf_extract::content::Content::decode(&content).map_err(|_| "unsupported_input")?;
+        if ops.operations.iter().any(|op| op.operator == "BI") {
+            return Err("unsupported_input".into());
+        }
     }
     let mut text = String::new();
     {
@@ -544,22 +683,7 @@ fn pdf(bytes: &[u8], deadline: std::time::Instant) -> Result<Prepared, String> {
     }
     check_deadline(deadline)?;
     // Every string in the object tree: annotations, form values, document info, outlines,
-    // JavaScript. An embedded file is unreadable here, so the PDF is too.
-    let mut masks = std::collections::BTreeSet::new();
-    for object in doc.objects.values() {
-        if let Object::Stream(stream) = object {
-            if let Ok(t) = stream.dict.get(b"Type").and_then(Object::as_name) {
-                if t == b"EmbeddedFile" {
-                    return Err("unsupported_input".into());
-                }
-            }
-            for key in [b"SMask".as_slice(), b"Mask".as_slice()] {
-                if let Ok(id) = stream.dict.get(key).and_then(Object::as_reference) {
-                    masks.insert(id);
-                }
-            }
-        }
-    }
+    // JavaScript.
     for object in doc.objects.values() {
         collect_strings(object, &mut text);
         if text.len() > MAX_TEXT_BYTES {
@@ -571,9 +695,11 @@ fn pdf(bytes: &[u8], deadline: std::time::Instant) -> Result<Prepared, String> {
     }
     let mut frames = Vec::new();
     let mut images = 0usize;
-    for (id, object) in &doc.objects {
+    // Every image XObject, soft masks and masks included: a mask is screened as an image of its
+    // own, so text drawn only in an alpha channel is seen too.
+    for object in doc.objects.values() {
         let Object::Stream(stream) = object else { continue };
-        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image".as_slice()) || masks.contains(id) {
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Image".as_slice()) {
             continue;
         }
         images += 1;
@@ -626,7 +752,11 @@ fn pdf_image(doc: &pdf_extract::Document, stream: &pdf_extract::Stream) -> Resul
     check_pixels(w, h)?;
     let filters: Vec<Vec<u8>> = match stream.dict.get(b"Filter") {
         Ok(Object::Name(name)) => vec![name.clone()],
-        Ok(Object::Array(items)) => items.iter().filter_map(|o| o.as_name().ok().map(<[u8]>::to_vec)).collect(),
+        // Every entry must be a name: anything else is not a filter list this path can read.
+        Ok(Object::Array(items)) => items
+            .iter()
+            .map(|o| o.as_name().map(<[u8]>::to_vec).map_err(|_| "unsupported_input"))
+            .collect::<std::result::Result<_, _>>()?,
         Ok(_) => return Err("unsupported_input".into()),
         Err(_) => vec![],
     };
@@ -857,6 +987,185 @@ mod tests {
         assert!(prepared.frames.is_empty());
         let with_image = pdf(&hidden_text_pdf(true), later()).unwrap();
         assert_eq!(with_image.frames.len(), 1);
+    }
+
+    /// A one-shot HTTP server answering every request with `status` and `body`.
+    async fn serve(status: u16, body: Vec<u8>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let mut b = [0u8; 4096];
+                let _ = socket.read(&mut b).await;
+                let head = format!("HTTP/1.1 {status} x\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&body).await;
+            }
+        });
+        origin
+    }
+
+    #[tokio::test]
+    async fn downloads_fail_closed_on_refusal_other_bytes_and_type() {
+        use sha2::{Digest, Sha256};
+        let relay = "ws://127.0.0.1:9";
+        let bytes = png(300, 300, false);
+        let x = hex::encode(Sha256::digest(&bytes));
+        let meta = |mime: &str, size: u64| Imeta { url: format!("/media/{x}.png"), mime: mime.into(), sha256: x.clone(), size, dim: None, filename: None };
+        let later = tokio::time::Instant::now() + Duration::from_secs(30);
+        let got = |origin: String, imeta: Imeta, deadline| async move {
+            download(&origin, relay, &Keys::generate(), &imeta, deadline).await.map(|_| ())
+        };
+        // Not a relay member: the relay answers 401.
+        assert_eq!(got(serve(401, vec![]).await, meta("image/png", bytes.len() as u64), later).await, Err("input_unavailable".into()));
+        // Other bytes of the same length, and more bytes than the message names.
+        let mut other = bytes.clone();
+        other[100] ^= 1;
+        assert_eq!(got(serve(200, other).await, meta("image/png", bytes.len() as u64), later).await, Err("input_integrity".into()));
+        let mut longer = bytes.clone();
+        longer.extend_from_slice(b"tail");
+        assert_eq!(got(serve(200, longer).await, meta("image/png", bytes.len() as u64), later).await, Err("input_integrity".into()));
+        // The right bytes under another type in the message.
+        assert_eq!(got(serve(200, bytes.clone()).await, meta("image/jpeg", bytes.len() as u64), later).await, Err("input_integrity".into()));
+        // The 120 s budget: a download past its deadline is unavailable, not a pass.
+        let past = tokio::time::Instant::now();
+        assert_eq!(got(serve(200, bytes.clone()).await, meta("image/png", bytes.len() as u64), past).await, Err("input_unavailable".into()));
+        assert_eq!(got(serve(200, bytes.clone()).await, meta("image/png", bytes.len() as u64), later).await, Ok(()));
+    }
+
+    #[test]
+    fn pdf_names_refuse_encryption_other_decoders_and_filter_chains() {
+        let ok = |b: &[u8]| pdf_names(b);
+        assert!(ok(b"<< /Filter /FlateDecode /Length 3 >>").is_ok());
+        assert!(ok(b"<< /Filter [ /FlateDecode ] >>").is_ok());
+        for bad in [
+            &b"trailer << /Encrypt 5 0 R >>"[..],
+            b"<< /Filter /LZWDecode >>",
+            b"<< /Filter /LZW#44ecode >>",
+            b"<< /Filter /ASCII85Decode >>",
+            b"<< /Filter [/ASCII85Decode /FlateDecode] >>",
+            b"<< /Filter [/FlateDecode /FlateDecode] >>",
+            b"<< /Filter [/FlateDecode %c\n /FlateDecode] >>",
+            b"<< /Fil#74er [/FlateDecode /FlateDecode] >>",
+            b"<< /Filter [7 0 R] >>",
+            b"<< /Type /EmbeddedFile >>",
+        ] {
+            assert_eq!(ok(bad), Err("unsupported_input".into()), "{}", String::from_utf8_lossy(bad));
+        }
+    }
+
+    fn deflate(level: u32, n: usize, zlib: bool) -> Vec<u8> {
+        let zeros = vec![0u8; 1024 * 1024];
+        let mut out = Vec::new();
+        if zlib {
+            let mut e = flate2::write::ZlibEncoder::new(&mut out, flate2::Compression::new(level));
+            for _ in 0..n {
+                e.write_all(&zeros).unwrap();
+            }
+            e.finish().unwrap();
+        } else {
+            let mut e = flate2::write::DeflateEncoder::new(&mut out, flate2::Compression::new(level));
+            for _ in 0..n {
+                e.write_all(&zeros).unwrap();
+            }
+            e.finish().unwrap();
+        }
+        out
+    }
+    fn wrap(data: &[u8]) -> Vec<u8> {
+        let mut file = b"%PDF-1.5\n1 0 obj\n<< /Filter /FlateDecode >>\nstream\n".to_vec();
+        file.extend_from_slice(data);
+        file.extend_from_slice(b"\nendstream\nendobj\n");
+        file
+    }
+
+    #[test]
+    fn the_inflate_budget_counts_what_lopdf_would_inflate() {
+        let bomb = deflate(9, 300, true);
+        assert_eq!(flate_budget(&wrap(&bomb), later()), Err("input_too_large".into()));
+        // A bomb whose tail is cut off still counts what it produced before the error.
+        assert_eq!(flate_budget(&wrap(&bomb[..bomb.len() - 64]), later()), Err("input_too_large".into()));
+        // A broken zlib header: lopdf falls back to raw deflate after 2 bytes, and so does the count.
+        let mut raw = vec![0x78, 0x00];
+        raw.extend_from_slice(&deflate(9, 300, false));
+        assert_eq!(flate_budget(&wrap(&raw), later()), Err("input_too_large".into()));
+        // Small streams pass; a past deadline does not.
+        assert_eq!(flate_budget(&wrap(&deflate(6, 1, true)), later()), Ok(()));
+        assert_eq!(flate_budget(&wrap(&deflate(6, 1, true)), std::time::Instant::now()), Err("input_unavailable".into()));
+    }
+
+    /// A one-page PDF; `build` may add objects and operations, and returns raw bytes to append to
+    /// the page content.
+    fn doc_with(build: impl FnOnce(&mut pdf_extract::Document, &mut Vec<pdf_extract::content::Operation>, &mut pdf_extract::Dictionary) -> Vec<u8>) -> Vec<u8> {
+        use pdf_extract::content::{Content, Operation};
+        use pdf_extract::{Document, Object, Stream, dictionary};
+        let mut doc = Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {"Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica"});
+        let mut ops = vec![
+            Operation::new("BT", vec![]),
+            Operation::new("Tf", vec!["F1".into(), 12.into()]),
+            Operation::new("Td", vec![50.into(), 700.into()]),
+            Operation::new("Tj", vec![Object::string_literal("Hello")]),
+            Operation::new("ET", vec![]),
+        ];
+        let mut xobjects = pdf_extract::Dictionary::new();
+        let tail = build(&mut doc, &mut ops, &mut xobjects);
+        let mut content = Content { operations: ops }.encode().unwrap();
+        content.extend_from_slice(&tail);
+        let content_id = doc.add_object(Stream::new(dictionary! {}, content));
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page", "Parent" => pages_id, "Contents" => content_id,
+            "Resources" => dictionary! {"Font" => dictionary! {"F1" => font_id}, "XObject" => xobjects},
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        });
+        doc.objects.insert(pages_id, Object::Dictionary(dictionary! {"Type" => "Pages", "Kids" => vec![page_id.into()], "Count" => 1}));
+        let catalog = doc.add_object(dictionary! {"Type" => "Catalog", "Pages" => pages_id});
+        doc.trailer.set("Root", catalog);
+        let mut out = Vec::new();
+        doc.save_to(&mut out).unwrap();
+        out
+    }
+
+    #[test]
+    fn pdf_masks_are_screened_and_inline_images_and_big_text_are_refused() {
+        use pdf_extract::content::Operation;
+        use pdf_extract::{Object, Stream, dictionary};
+        // An image with a soft mask: both are screened, the mask as an image of its own.
+        let masked = doc_with(|doc, ops, xobjects| {
+            let mask = doc.add_object(Stream::new(
+                dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 300, "Height" => 300,
+                    "ColorSpace" => "DeviceGray", "BitsPerComponent" => 8},
+                vec![200u8; 300 * 300],
+            ));
+            let image = doc.add_object(Stream::new(
+                dictionary! {"Type" => "XObject", "Subtype" => "Image", "Width" => 300, "Height" => 300,
+                    "ColorSpace" => "DeviceRGB", "BitsPerComponent" => 8, "SMask" => mask},
+                vec![10u8; 300 * 300 * 3],
+            ));
+            xobjects.set("Im1", image);
+            ops.push(Operation::new("Do", vec!["Im1".into()]));
+            vec![]
+        });
+        assert_eq!(pdf(&masked, later()).unwrap().frames.len(), 2);
+        // An inline image in the page content.
+        let inline = doc_with(|_, _, _| b"\nq 10 0 0 10 50 50 cm BI /W 1 /H 1 /CS /G /BPC 8 ID \x00 EI Q\n".to_vec());
+        assert_eq!(pdf(&inline, later()).err(), Some("unsupported_input".into()));
+        // Over 2 MB of text, hidden in the document info.
+        let big = doc_with(|doc, _, _| {
+            let info = doc.add_object(dictionary! {"Title" => Object::string_literal("a".repeat(2_100_000))});
+            doc.trailer.set("Info", info);
+            vec![]
+        });
+        assert_eq!(pdf(&big, later()).err(), Some("input_too_large".into()));
+    }
+
+    #[test]
+    fn an_animation_without_frames_is_unreadable_not_retryable() {
+        let mut gif = b"GIF89a".to_vec();
+        gif.extend_from_slice(&[44, 1, 44, 1, 0, 0, 0, 0x3b]);
+        assert_eq!(image_frames(&gif, "image/gif", later()).err(), Some("unsupported_input".into()));
     }
 
     #[test]

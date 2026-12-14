@@ -22,6 +22,8 @@ struct Media {
     puts: Arc<AtomicUsize>,
     gets: Arc<AtomicUsize>,
     tamper: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Fields to overwrite in the next upload descriptors (a lying relay).
+    descriptor: Arc<Mutex<Option<serde_json::Value>>>,
 }
 fn media() -> Media {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -29,7 +31,8 @@ fn media() -> Media {
     let (puts, gets) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
     let blobs: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
     let tamper: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
-    let (p, g, t) = (puts.clone(), gets.clone(), tamper.clone());
+    let descriptor: Arc<Mutex<Option<serde_json::Value>>> = Arc::default();
+    let (p, g, t, d) = (puts.clone(), gets.clone(), tamper.clone(), descriptor.clone());
     std::thread::spawn(move || {
         for conn in listener.incoming() {
             let Ok(mut conn) = conn else { continue };
@@ -72,7 +75,12 @@ fn media() -> Media {
                     ta::Sniff::Refused(m) => (415, format!(r#"{{"error":"disallowed content type: {m}"}}"#).into_bytes()),
                     ta::Sniff::Accepted { mime, .. } => {
                         let url = format!("/media/{x}.{}", ta::extension(&mime));
-                        let reply = serde_json::json!({"url": url, "sha256": x, "size": body.len(), "type": mime, "uploaded": 0});
+                        let mut reply = serde_json::json!({"url": url, "sha256": x, "size": body.len(), "type": mime, "uploaded": 0});
+                        if let Some(serde_json::Value::Object(fields)) = d.lock().unwrap().clone() {
+                            for (k, v) in fields {
+                                reply[k] = v;
+                            }
+                        }
                         blobs.lock().unwrap().insert(x, body);
                         (200, reply.to_string().into_bytes())
                     }
@@ -91,7 +99,7 @@ fn media() -> Media {
             let _ = conn.write_all(&payload);
         }
     });
-    Media { origin, puts, gets, tamper }
+    Media { origin, puts, gets, tamper, descriptor }
 }
 
 fn png(seed: u8) -> Vec<u8> {
@@ -227,6 +235,17 @@ impl World {
         let at = Some(std::time::Instant::now() + Duration::from_secs(5));
         self.sender.sync_deadline = at;
         self.reader.sync_deadline = at;
+    }
+    /// A message the sender signs with these `imeta` tags as given (for shapes `send` never
+    /// makes), delivered to the reader with a passing message verdict.
+    fn post_raw(&self, imetas: Vec<Vec<String>>) -> Event {
+        let mut tags = vec![Tag::parse(["h", CH]).unwrap()];
+        tags.extend(imetas.into_iter().map(|t| Tag::parse(t).unwrap()));
+        let event = EventBuilder::new(Kind::Custom(9), "").tags(tags).sign_with_keys(&self.sender.keys).unwrap();
+        let verdict = message_verdict(&self.reviewer, &event, 0.01);
+        let _l = self.reader.lock().unwrap();
+        self.reader.append(&Stored { channel: CH.into(), event: event.clone(), verdict: Some(verdict), error: None }).unwrap();
+        event
     }
     fn dir(&self) -> PathBuf {
         self.reader.root.join("team").join("files").join(CH)
@@ -445,4 +464,87 @@ fn a_state_without_the_attachment_fields_loads_and_leaving_forgets_trust() {
     s.forget_team(CH);
     assert!(s.attachment_trust.is_empty() && s.attachment_settings.is_empty() && s.teams.is_empty());
     assert!(Trust::parse("both").is_err());
+}
+
+fn imeta(x: &str, ext: &str, mime: &str, size: usize, name: &str) -> Vec<String> {
+    vec![
+        "imeta".into(),
+        format!("url /media/{x}.{ext}"),
+        format!("m {mime}"),
+        format!("x {x}"),
+        format!("size {size}"),
+        format!("filename {name}"),
+    ]
+}
+
+#[tokio::test]
+async fn fetch_names_one_of_more_than_four_and_downloads_a_repeated_file_once() {
+    let mut w = World::new().await;
+    let photo = png(7);
+    // Uploaded once by a normal send, so the blob is on the relay.
+    w.deliver("", &[("photo.png", photo.clone())], 0.01).await;
+    let x = sha(&photo);
+    let five = w.post_raw((0..5).map(|i| imeta(&x, "png", "image/png", photo.len(), &format!("p{i}.png"))).collect());
+    let id = five.id.to_hex();
+    w.verdict(&five, &x, &x, Ok(0.01));
+    w.go();
+    let err = w.reader.fetch("crew", &id, None, None).await.unwrap_err().to_string();
+    assert!(err.contains("fetch takes at most 4 at once, so name one with <index> (1 to 5)"), "{err}");
+    w.go();
+    let got = w.reader.fetch("crew", &id, Some(5), None).await.unwrap();
+    assert_eq!((got.files.len(), got.files[0].index), (1, 5));
+    // The same blob twice in one message: one download, one file.
+    let twice = w.post_raw(vec![imeta(&x, "png", "image/png", photo.len(), "a.png"), imeta(&x, "png", "image/png", photo.len(), "b.png")]);
+    w.verdict(&twice, &x, &x, Ok(0.01));
+    let before = w.media.gets.load(Ordering::SeqCst);
+    w.go();
+    let got = w.reader.fetch("crew", &twice.id.to_hex(), None, None).await.unwrap();
+    assert_eq!(got.files.len(), 1, "{:?}", got.held);
+    assert!(w.media.gets.load(Ordering::SeqCst) <= before + 1);
+}
+
+#[tokio::test]
+async fn an_over_long_or_mislabelled_download_leaves_no_file() {
+    let mut w = World::new().await;
+    let photo = png(8);
+    w.deliver("", &[("photo.png", photo.clone())], 0.01).await;
+    let x = sha(&photo);
+    // The relay sends more bytes than the message names: cut off, nothing placed.
+    let event = w.post_raw(vec![imeta(&x, "png", "image/png", photo.len(), "photo.png")]);
+    w.verdict(&event, &x, &x, Ok(0.01));
+    let mut longer = photo.clone();
+    longer.extend_from_slice(b"more");
+    w.media.tamper.lock().unwrap().insert(x.clone(), longer);
+    w.go();
+    let got = w.reader.fetch("crew", &event.id.to_hex(), None, None).await.unwrap();
+    assert!(got.held[0].reason.contains("sent more bytes than the message names"), "{:?}", got.held);
+    w.media.tamper.lock().unwrap().clear();
+    // A PNG named as a plain file in the message: the bytes are not what the message says.
+    let mislabelled = w.post_raw(vec![imeta(&x, "bin", "application/octet-stream", photo.len(), "notes.txt")]);
+    w.verdict(&mislabelled, &x, &x, Ok(0.01));
+    w.go();
+    let got = w.reader.fetch("crew", &mislabelled.id.to_hex(), None, None).await.unwrap();
+    assert_eq!(got.held[0].reason, "attachment 1: type mismatch");
+    let left = fs::read_dir(w.dir()).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(left, 0, "no file and no partial file is left");
+}
+
+#[tokio::test]
+async fn send_stops_when_the_relay_describes_other_bytes_or_a_disabled_type() {
+    let mut w = World::new().await;
+    let photo = w.file("photo.png", &png(9));
+    let sent_before = w.sender.stored().unwrap().len();
+    let x = sha(&png(9));
+    for (fields, want) in [
+        (serde_json::json!({"size": 1}), "the relay stored different bytes"),
+        (serde_json::json!({"sha256": "aa".repeat(32)}), "the relay stored different bytes"),
+        (serde_json::json!({"url": format!("https://cdn.example/media/{x}.png")}), "a media URL outside this relay"),
+        (serde_json::json!({"type": "video/mp4"}), "video attachments are disabled in team crew"),
+    ] {
+        *w.media.descriptor.lock().unwrap() = Some(fields);
+        w.go();
+        let err = w.sender.send_with("crew", "look", std::slice::from_ref(&photo)).await.unwrap_err().to_string();
+        assert!(err.contains(want), "{err}");
+    }
+    assert_eq!(w.sender.stored().unwrap().len(), sent_before, "no message was posted");
 }

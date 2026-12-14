@@ -1749,6 +1749,22 @@ async fn team_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A message with files is cached under `team-v2`: a verdict cached for the same subject before
+    /// file names were part of the review input is not reused (team-attachment-send-fetch.md §5.7).
+    #[test]
+    fn team_messages_with_files_use_their_own_cache_domain() {
+        let reviewer = Keys::generate().public_key();
+        let event = EventBuilder::new(Kind::Custom(9), "hi")
+            .tag(Tag::parse(["h", "0b0e5f1c-9d4a-4c3e-8f21-6a7b8c9d0e1f"]).unwrap())
+            .sign_with_keys(&Keys::generate())
+            .unwrap();
+        let subject = crate::review::team::Request::message(event).unwrap().subject;
+        let old = team_cache_key(&reviewer, "m", &subject, false).unwrap();
+        let new = team_cache_key(&reviewer, "m", &subject, true).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(new, team_cache_key(&reviewer, "m", &subject, true).unwrap());
+    }
     pub(super) fn subject() -> Subject {
         Subject {
             offer: "a".repeat(64),

@@ -210,15 +210,24 @@ pub async fn check(
             .filter(|id| hex_id(id))
             .ok_or("review: refused verdict without an event id")?
             .to_owned(),
-        // An attachment's error verdict is returned signed, so the journal can keep it and
-        // `accept-verdict` can name it (team-attachment-send-fetch.md §5.3). With none (a timeout,
-        // an older reviewer), the error stands.
+        // An attachment's final error verdict (`unsupported_input`, `input_too_large`) is returned
+        // signed, so the journal can keep it and `accept-verdict` can name it
+        // (team-attachment-send-fetch.md §5.3). Only one bound to this blob counts: a pre-branch
+        // refusal (`rate_limited`, `queue_full`, …) is bound to the request instead, and a
+        // retryable error from an earlier attempt must not stand in for this attempt's outcome.
+        // With none, this attempt's error stands.
         Err(e) if subject.kind == TEAM_ATTACHMENT_SUBJECT_KIND => {
             let newest = transport
                 .fetch(subject, &reviewer)
                 .await?
                 .into_iter()
-                .filter(|ev| wire::verify(ev, &reviewer, subject).is_ok_and(|r| r.status == "error"))
+                .filter(|ev| {
+                    wire::verify(ev, &reviewer, subject).is_ok_and(|r| {
+                        r.status == "error"
+                            && Some(&r.input_sha256) == subject.commit.as_ref()
+                            && r.error_code.as_deref().is_some_and(|c| ACCEPTABLE_ATTACHMENT_ERRORS.contains(&c))
+                    })
+                })
                 .max_by_key(|ev| ev.created_at);
             return newest.map(Some).ok_or(e);
         }

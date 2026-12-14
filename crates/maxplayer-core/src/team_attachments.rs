@@ -233,7 +233,9 @@ fn media_path(url: &str, relay: Option<&str>, sha256: &str) -> bool {
                     after
                 }
                 None => {
-                    let Some(rest) = url.strip_prefix("https://") else { return false };
+                    // `http://` too: a `ws://` relay serves media over plain HTTP (tests, local
+                    // relays). The reviewer still checks the URL against its own relay.
+                    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else { return false };
                     let Some(slash) = rest.find('/') else { return false };
                     let authority = &rest[..slash];
                     if authority.is_empty() || authority.contains(['@', '?', '#', '%']) {

@@ -216,10 +216,24 @@ pub fn destination_dir(home_team_dir: &Path, channel: &str, out: Option<&Path>) 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Existing {
     None,
-    /// A regular file with exactly these bytes.
-    Same,
+    /// A regular file with exactly these bytes; `head` is its first bytes, read from the same open
+    /// file as the hash, for the type check.
+    Same { head: Vec<u8> },
     /// A symlink, a directory or other bytes: never overwritten.
     Other,
+}
+
+/// The bytes of a regular file at `path` (no symlink followed) when they are exactly `size`
+/// bytes with this SHA-256; read once, from one open file.
+pub fn read_verified(path: &Path, sha256: &str, size: u64) -> Option<Vec<u8>> {
+    let mut file = OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() || meta.len() != size {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    (&mut file).take(size + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 == size && hex::encode(Sha256::digest(&bytes)) == sha256).then_some(bytes)
 }
 
 /// Inspect `path` without following a symlink.
@@ -237,10 +251,24 @@ pub fn existing(path: &Path, sha256: &str, size: u64) -> Existing {
         Ok(m) if m.file_type().is_file() && m.len() == size => {}
         _ => return Existing::Other,
     }
-    match hash(&mut file) {
-        Ok((h, n)) if h == sha256 && n == size => Existing::Same,
-        _ => Existing::Other,
+    let mut hasher = Sha256::new();
+    let mut head = Vec::with_capacity(ta::SNIFF_BYTES);
+    let mut buf = vec![0u8; 256 * 1024];
+    let mut n = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(k) => {
+                if head.len() < ta::SNIFF_BYTES {
+                    head.extend_from_slice(&buf[..k.min(ta::SNIFF_BYTES - head.len())]);
+                }
+                hasher.update(&buf[..k]);
+                n += k as u64;
+            }
+            Err(_) => return Existing::Other,
+        }
     }
+    if n == size && hex::encode(hasher.finalize()) == sha256 { Existing::Same { head } } else { Existing::Other }
 }
 
 /// A downloaded attachment.
@@ -284,7 +312,7 @@ pub async fn download(
     let expected = imeta.class();
     let guess = dir.join(format!("{}.{}", imeta.sha256, ta::extension(&imeta.mime)));
     match existing(&guess, &imeta.sha256, imeta.size) {
-        Existing::Same => return reuse(&guess, expected),
+        Existing::Same { head } => return reuse(&guess, &head, expected),
         Existing::Other => return Err(format!("{} exists and is not this attachment", maxplayer_display(&guess))),
         Existing::None => {}
     }
@@ -342,7 +370,7 @@ pub async fn download(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             // Something appeared there meanwhile: reuse only the very same bytes.
-            if existing(&path, &imeta.sha256, imeta.size) != Existing::Same {
+            if !matches!(existing(&path, &imeta.sha256, imeta.size), Existing::Same { .. }) {
                 return Err(format!("{} exists and is not this attachment", maxplayer_display(&path)));
             }
         }
@@ -352,15 +380,9 @@ pub async fn download(
     Ok(Placed { path, mime, reused: false })
 }
 
-fn reuse(path: &Path, expected: Class) -> Result<Placed> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|e| format!("{}: {e}", maxplayer_display(path)))?;
-    let mut head = Vec::with_capacity(ta::SNIFF_BYTES);
-    (&mut file).take(ta::SNIFF_BYTES as u64).read_to_end(&mut head).map_err(|e| e.to_string())?;
-    let Some((_, mime)) = sniffed_class(&head).filter(|(c, _)| *c == expected) else {
+/// An identical file already in place: its type, from the bytes [`existing`] hashed.
+fn reuse(path: &Path, head: &[u8], expected: Class) -> Result<Placed> {
+    let Some((_, mime)) = sniffed_class(head).filter(|(c, _)| *c == expected) else {
         return Err("type mismatch".into());
     };
     Ok(Placed { path: path.to_path_buf(), mime, reused: true })
@@ -452,7 +474,9 @@ mod tests {
         let path = dir.join(format!("{x}.bin"));
         assert_eq!(existing(&path, &x, 3), Existing::None);
         fs::write(&path, b"abc").unwrap();
-        assert_eq!(existing(&path, &x, 3), Existing::Same);
+        assert_eq!(existing(&path, &x, 3), Existing::Same { head: b"abc".to_vec() });
+        assert_eq!(read_verified(&path, &x, 3).as_deref(), Some(&b"abc"[..]));
+        assert_eq!(read_verified(&path, &x, 4), None);
         fs::write(&path, b"abd").unwrap();
         assert_eq!(existing(&path, &x, 3), Existing::Other);
         fs::remove_file(&path).unwrap();

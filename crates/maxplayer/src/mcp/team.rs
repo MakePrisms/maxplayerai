@@ -409,8 +409,9 @@ pub(super) async fn joined_json(team: &Home, joined: &maxplayer_team::Team, cuto
 }
 
 /// `team_fetch`'s image blocks (§6): each fetched image of at most [`IMAGE_BLOCK_BYTES`] whose
-/// re-sniffed type is in [`IMAGE_BLOCK_TYPES`], read back from the file just placed. A file that
-/// cannot be read again is left to its path.
+/// re-sniffed type is in [`IMAGE_BLOCK_TYPES`], read back from the file just placed without
+/// following a symlink, and only when its bytes still hash to the attachment's `sha256`. A file
+/// that cannot be read again that way is left to its path.
 fn image_blocks(fetched: &maxplayer_team::Fetched) -> Vec<Value> {
     use nostr_sdk::base64::Engine as _;
     fetched
@@ -418,7 +419,7 @@ fn image_blocks(fetched: &maxplayer_team::Fetched) -> Vec<Value> {
         .iter()
         .filter(|f| f.kind == "image" && f.size <= IMAGE_BLOCK_BYTES && IMAGE_BLOCK_TYPES.contains(&f.mime.as_str()))
         .filter_map(|f| {
-            let bytes = std::fs::read(&f.path).ok().filter(|b| b.len() as u64 == f.size)?;
+            let bytes = maxplayer_team::blossom::read_verified(Path::new(&f.path), &f.sha256, f.size)?;
             Some(json!({"type": "image", "data": nostr_sdk::base64::engine::general_purpose::STANDARD.encode(bytes), "mimeType": f.mime}))
         })
         .collect()
@@ -462,6 +463,10 @@ mod attachment_tests {
 
     #[test]
     fn fetch_results_carry_small_images_as_blocks_after_the_text() {
+        let sha = |b: &[u8]| {
+            use sha2::Digest as _;
+            hex::encode(sha2::Sha256::digest(b))
+        };
         let dir = tempfile::tempdir().unwrap();
         let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
         png.resize(100, 1);
@@ -473,7 +478,7 @@ mod attachment_tests {
             kind: kind.into(),
             mime: mime.into(),
             size,
-            sha256: "aa".repeat(32),
+            sha256: sha(&png),
             filename: None,
             screening: "passed".into(),
             verdict: None,
@@ -486,7 +491,12 @@ mod attachment_tests {
             held: vec![],
         };
         let blocks = image_blocks(&fetched);
-        assert_eq!(blocks.len(), 1, "only the image whose size still matches");
+        assert_eq!(blocks.len(), 1, "only the image whose size and hash still match");
+        // Swapped for a symlink, or for other bytes: no block.
+        let elsewhere = dir.path().join("elsewhere.png");
+        std::fs::rename(&path, &elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &path).unwrap();
+        assert!(image_blocks(&fetched).is_empty(), "a symlink is not followed");
         assert_eq!(blocks[0]["mimeType"], "image/png");
         let mut body = fetched.json();
         body[IMAGES_KEY] = json!(blocks);

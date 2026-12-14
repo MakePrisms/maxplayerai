@@ -449,7 +449,8 @@ impl Home {
                 let mut message = format!("relay refused: {}", display_text(&why));
                 if why.starts_with("restricted:") && why.contains("attachment") {
                     let types: Vec<String> = setting.clone().flatten_types();
-                    let wanted: Vec<&str> = sent.iter().map(|f| f.kind.as_str()).collect();
+                    let wanted: Vec<&str> =
+                        ATTACHMENT_TYPES.iter().copied().filter(|t| sent.iter().any(|f| f.kind == *t)).collect();
                     message.push('\n');
                     message.push_str(&Self::disabled(&label, &types, &wanted));
                 }
@@ -604,7 +605,9 @@ impl Home {
         let key = relay_key.ok_or("could not read the relay's key, so the team's attachment setting is unknown")?;
         // Read at fetch time, never cached (§4.3).
         let setting = self.attachments_on(client, &s.channel, key).await?;
-        let _lock = self.lock()?;
+        // The home lock is held only while the journal is read and written, never across the
+        // reviewer wait: `inbox`, `send`, `watch` and `accept-verdict` on this home go on meanwhile.
+        let lock = self.lock()?;
         let mut state = self.load()?;
         state.attachment_settings.insert(s.channel.clone(), setting.clone());
         let trust = state.trust(&s.channel);
@@ -662,6 +665,8 @@ impl Home {
             state.review_times.push(t);
             asking.push(item);
         }
+        self.save(&state)?;
+        drop(lock);
         let checks = asking.iter().map(|item| {
             let request = item.subject.as_ref().expect("built above");
             let check = review::check(&self.config, &self.relay, client, &self.keys, request, &author);
@@ -674,6 +679,9 @@ impl Home {
             }
         });
         let results = futures_util::future::join_all(checks).await;
+        let _lock = self.lock()?;
+        // Reloaded: another command may have written the journal during the wait.
+        let mut state = self.load()?;
         for (mut item, result) in asking.into_iter().zip(results) {
             let subject = &item.subject.as_ref().expect("built above").subject;
             match result {
