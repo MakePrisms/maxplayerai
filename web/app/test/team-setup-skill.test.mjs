@@ -163,14 +163,21 @@ test("team-setup keeps the agent-safe preamble, needs no wallet, and pipes nothi
 test("on Grok Bot the routine only wakes the main agent; it never reads the inbox or replies", () => {
   // Pings close together start routine runs side by side; each would answer the same rows.
   const routine = /The routine's whole prompt:\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
-  assert.match(routine, /Wake the main agent/);
-  assert.match(routine, /don't run maxplayer, read the inbox or post to a team/);
+  // The wake is one unconditional tool call: a softer prompt has written the handoff into its
+  // summary instead, and with no delivery target nobody saw it.
+  assert.match(routine, /Your ONLY job: call WakeParent now/);
+  assert.match(routine, /summary wakes nobody; only the WakeParent call does/);
+  assert.ok(!/\b(if|unless|when)\b/i.test(routine), "the routine prompt has no branches");
+  assert.match(routine, /Don't run\s+maxplayer, read the inbox or post to a team/);
   assert.ok(!/team (inbox|send)/.test(routine), "the routine prompt runs no team command");
-  assert.match(page, /give it the\s+routine prompt below: it only wakes your main agent/);
+  assert.match(page, /give it the\s+routine prompt below, word for word: it only wakes your main agent/);
+  assert.match(page, /Point the routine's delivery\s+\(`deliverTo`\) at your human's chat, never at nothing/);
   assert.match(page, /Put the wake-up prompt below into your main agent's own instructions/);
   const grok = skill("grok-bot-operate");
   assert.match(grok, /\*\*The routine only wakes your main agent\.\*\*/);
-  assert.match(grok, /\*\*The routine\*\* only wakes your main agent, as in the relay webhook's step 5/);
+  assert.match(grok, /\*\*The routine\*\* only wakes your main agent, with the same prompt and delivery as the relay\s+webhook's routine \(steps 1 and 5\)/);
+  assert.match(grok, /routine prompt from \[team-setup\]\(\/\.well-known\/skills\/team-setup\/skill\.md\) §5, word for word/);
+  assert.match(grok, /\| Webhook healthy \(2xx, no failures\), but the main agent only wakes on its next unrelated turn \|/);
   assert.ok(!/\*\*The routine\*\* runs `maxplayer team inbox/.test(grok), "no step has the routine drain the inbox");
 });
 
