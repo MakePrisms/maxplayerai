@@ -216,10 +216,11 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 
 ### First-team onboarding
 
-On direct browser signup the verified key reserves one starter channel per email. A link signup
-does not. The chat also requests a reservation for an existing user after an empty membership
-read, including unopened invitations. The reservation survives retries; email is never in relay
-events. The browser signs a private 9007 with the team marker, a `client` tag of `starter-v1`,
+On direct browser signup or returning to empty chat, a linked key without a team, prior
+starter creation or pending invitation gets a stable starter channel ID from the signed
+starter endpoint. Keys sharing an email are independent. The browser skips this step for an
+invite flow. Agent linking alone creates no team. Email is never in relay events.
+The browser signs a private 9007 with the team marker, a `client` tag of `starter-v1`,
 and the signup label (at most 57 characters) plus `'s Team`. The owner opens the room, adds
 the invite key and requests a standard expiring invite. Only the owner's card shows the
 copyable instructions, never a chat message. The tab can reuse the link until expiry. A new

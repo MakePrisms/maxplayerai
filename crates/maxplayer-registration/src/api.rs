@@ -462,7 +462,6 @@ struct LinkConfirm {
     /// `human` or `agent`, as reported by the CLI (spec §5 `code_entered_by`).
     #[serde(default)]
     entered_by: Option<String>,
-    web_signup: Option<db::WebSignup>,
 }
 
 async fn link_confirm(
@@ -506,7 +505,7 @@ async fn link_confirm(
         &state.pepper,
         &pk_hex,
         code.as_deref(),
-        (entered_by, req.web_signup),
+        entered_by,
         limits.max_attempts,
         state.now(),
     )
@@ -736,20 +735,18 @@ struct InviteReq {
     expires_in_secs: Option<i64>,
 }
 
-#[derive(Deserialize)]
-struct StarterRequest {
-    created: bool,
-}
-
 async fn starter(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> ApiResult {
     let pk = authenticate(&state, &headers, PATH_STARTER, "POST", &body)
         .await?
         .to_hex();
-    let req: StarterRequest = parse_json(&body)?;
     let Some(reg) = db::get_registration(&state.db, &pk).await? else {
-        return Err(ApiError::bad("not_registered", "link this key first"));
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_registered",
+            "this key is not linked; run `maxplayer account link` first",
+        ));
     };
-    let channel = db::starter_team(&state.db, &pk, req.created).await?;
+    let channel = validate::starter_channel(&state.pepper, &pk);
     ok(
         StatusCode::OK,
         json!({ "channel": channel, "label": reg.label }),

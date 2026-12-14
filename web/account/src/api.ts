@@ -51,8 +51,8 @@ export class Registration {
   }
 
   /** The person typed the code, so `entered_by` is "human" (spec §4 step 3). */
-  linkConfirm(code: string, invited = false): Promise<Linked> {
-    return this.call<Linked>(PATH_LINK_CONFIRM, "POST", { code, entered_by: "human", web_signup: invited ? "invite" : "direct" });
+  linkConfirm(code: string): Promise<Linked> {
+    return this.call<Linked>(PATH_LINK_CONFIRM, "POST", { code, entered_by: "human" });
   }
 
   teamJoin(token: string): Promise<Joined> {

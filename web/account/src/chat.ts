@@ -11,7 +11,7 @@ import type { Filter } from "nostr-tools/filter";
 import { CHAT_PATH, RETURN_KEY, REGISTRATION_URL } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
-import { PENDING_JOIN_KEY } from "./invite.ts";
+import { PENDING_JOIN_KEY, SKIP_STARTER_KEY } from "./invite.ts";
 import { ownStarter, ConnectCard, starterTemplate } from "./starter.ts";
 import { TeamApi } from "./team-api.ts";
 import type { FetchLike } from "./signed-call.ts";
@@ -336,6 +336,10 @@ export class ChatPage {
   private canStart(): boolean {
     if (this.stopped || this.teams.length || this.env.session.getItem(PENDING_JOIN_KEY)) return false;
     const events = [...this.memberEvents.values()];
+    if (this.env.session.getItem(SKIP_STARTER_KEY) === this.me) return false;
+    // Do not recreate a starter the user previously left, even after a service key rotation.
+    if (events.some(e => e.kind === 9007 && e.pubkey === this.me &&
+      e.tags.some(([k, v]) => k === "client" && v === "starter-v1"))) return false;
     const removed = removedChannels(events, this.relayKey, this.me);
     return !events.some(e => (e.kind === 9000 || (e.kind === MEMBER_ADDED_NOTICE_KIND && e.pubkey === this.relayKey))
       && e.tags.some(([k, v]) => k === "p" && v === this.me)
@@ -348,10 +352,10 @@ export class ChatPage {
     if (!team) {
       if (wanted || !this.canStart()) return;
       try {
-        const { channel, label } = await api.starter(false);
+        const { channel, label } = await api.starter();
         if (!channel || this.stopped) return;
         // A pending invite may have arrived while the service answered. Do not create on
-        // an incomplete read or over an existing membership. Reuse the reserved UUID on retry.
+        // an incomplete read or over an existing membership. Reuse the key-specific UUID on retry.
         if (!await this.readMembership(true)) return;
         this.recompute();
         if (!this.canStart()) return;
@@ -378,7 +382,6 @@ export class ChatPage {
     if (!alone) return;
     if (!this.room && this.teams.length === 1) this.open(channel);
     if (this.room?.channel !== channel) return;
-    void api.starter(true).catch(() => { /* next visit can acknowledge the same channel */ });
     this.connect = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
       this.env.timers, () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
     this.connect.update(team);

@@ -1,5 +1,5 @@
 /**
- * The chat page's only calls to the signup service: the first-team reservation and a standard
+ * The chat page's only calls to the signup service: the key-specific team ID and a standard
  * expiring invite link (docs/specs/web-team-chat.md, First-team onboarding). No signup routes.
  */
 import { signedCall, type FetchLike } from "./signed-call.ts";
@@ -15,8 +15,8 @@ export class TeamApi {
     private readonly fetchImpl: FetchLike = (i, r) => fetch(i, r),
   ) {}
 
-  starter(created: boolean): Promise<{channel: string | null; label: string}> {
-    return signedCall(this.base, this.signer, this.fetchImpl, PATH_TEAM_STARTER, "POST", { created });
+  starter(): Promise<{channel: string; label: string}> {
+    return signedCall(this.base, this.signer, this.fetchImpl, PATH_TEAM_STARTER, "POST", {});
   }
 
   invite(channel: string): Promise<{channel: string; link: string; expires_at: string}> {

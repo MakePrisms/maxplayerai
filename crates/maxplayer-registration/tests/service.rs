@@ -236,7 +236,7 @@ async fn service_runs_as_a_non_superuser_role() {
     let migrations: i64 = app
         .count("SELECT count(*) FROM _sqlx_migrations WHERE success")
         .await;
-    assert_eq!(migrations, 4);
+    assert_eq!(migrations, 3);
 }
 
 // ------------------------------------------------------------------ wrong code, expiry
@@ -1228,62 +1228,27 @@ async fn cleanup_drops_old_codes_counters_and_replay_records() {
 }
 
 #[tokio::test]
-async fn starter_team_is_for_first_direct_browser_not_agent_or_invite() {
-    let app = TestApp::start().await;
-    let agent = Keys::generate();
-    app.link(&agent, EMAIL, "agent").await;
-    assert_eq!(app.count("SELECT count(*) FROM starter_teams").await, 0);
-    let invited = Keys::generate();
-    let direct = Keys::generate();
-    let other = Keys::generate();
-    for (key, mode) in [
-        (&invited, "invite"),
-        (&direct, "direct"),
-        (&other, "direct"),
-    ] {
-        app.request_link(key, EMAIL, "Alice").await;
-        let r = app
-            .post(
-                key,
-                api::PATH_LINK_CONFIRM,
-                json!({
-                    "code": app.last_code(EMAIL), "entered_by": "human", "web_signup": mode
-                }),
-            )
-            .await;
-        assert_eq!(r.status, 200, "{:?}", r.body);
-        if mode == "invite" {
-            let r = app
-                .post(key, api::PATH_STARTER, json!({"created":false}))
-                .await;
-            assert_eq!(r.body["channel"], json!(null));
-        }
-    }
-    let claim = || app.post(&direct, api::PATH_STARTER, json!({"created":false}));
-    let first = claim().await;
-    assert!(first.body["channel"].is_string(), "{:?}", first.body);
-    assert_eq!(claim().await.body, first.body);
-    let r = app
-        .post(&other, api::PATH_STARTER, json!({"created":false}))
-        .await;
-    assert_eq!(r.body["channel"], json!(null));
-    app.post(&direct, api::PATH_STARTER, json!({"created":true}))
-        .await;
-    assert_eq!(claim().await.body["channel"], json!(null));
-}
-
-#[tokio::test]
-async fn starter_team_existing_keys_race() {
+async fn starter_team_is_per_key_even_on_the_same_email() {
     let app = TestApp::start().await;
     let a = Keys::generate();
     let b = Keys::generate();
-    app.link(&a, EMAIL, "A").await;
-    app.link(&b, EMAIL, "B").await;
-    let (a, b) = tokio::join!(
-        app.post(&a, api::PATH_STARTER, json!({"created":false})),
-        app.post(&b, api::PATH_STARTER, json!({"created":false}))
-    );
-    assert_eq!((a.status, b.status), (200, 200));
-    assert_ne!(a.body["channel"].is_string(), b.body["channel"].is_string());
-    assert_eq!(app.count("SELECT count(*) FROM starter_teams").await, 1);
+    let unlinked = app.post(&a, api::PATH_STARTER, json!({})).await;
+    assert_eq!(unlinked.status, 403);
+    app.link(&a, EMAIL, "Browser").await;
+    app.link(&b, EMAIL, "Grok").await;
+    let get = || app.post(&a, api::PATH_STARTER, json!({}));
+    let (first, retry) = tokio::join!(get(), get());
+    let other = app.post(&b, api::PATH_STARTER, json!({})).await;
+    assert_eq!((first.status, retry.status, other.status), (200, 200, 200));
+    assert_eq!(first.body, retry.body);
+    assert_ne!(first.body["channel"], other.body["channel"]);
+    assert_eq!(first.body["label"], "Browser");
+    assert_eq!(other.body["label"], "Grok");
+    for r in [first, other] {
+        let id = r.body["channel"].as_str().unwrap();
+        assert!(maxplayer_registration::validate::is_channel_id(id));
+        assert_eq!(id.as_bytes()[14], b'4');
+        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
+        assert!(r.body.get("email").is_none());
+    }
 }

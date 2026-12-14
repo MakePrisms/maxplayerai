@@ -28,7 +28,7 @@ accepted once.
 | POST | `/account/marketing` | NIP-98 | `{enabled: bool, notice_version?}` → `{marketing:"subscribed"\|"unsubscribed"}` (for `maxplayer account marketing on\|off`) |
 | POST | `/account/webhooks/resend` | Svix signature | Resend events: `email.bounced`, `email.complained`, `contact.updated` (unsubscribed) |
 | GET | `/account/health` | none | `{ok:true}` after a database ping |
-| POST | `/account/team/starter` | NIP-98 | `{created: boolean}` → `{channel: string or null, label}` (reserve with false, acknowledge with true) |
+| POST | `/account/team/starter` | NIP-98 | `{}` → `{channel, label}` (linked signing key only) |
 | POST | `/account/team/invite` | NIP-98 | `{channel, expires_in_secs?}` → `{link, channel, expires_at, expires_in_secs}` (a linked team member; the invite key must already be in the team) |
 | POST | `/account/team/join` | NIP-98 | `{token}` → `{status:"joined", channel}` (a linked key; the invite key adds it with kind 9000) |
 | POST | `/account/team/revoke` | NIP-98 | `{channel}` → `{revoked, channel}` (a linked team member; the invite key then leaves) |
@@ -66,13 +66,11 @@ key loaded'` shows that pubkey. A test deployment with its own invite key sets
 
 ### First web team
 
-The browser adds optional `web_signup` (`direct` or `invite`) to link confirmation. On first
-registration, direct reserves a random channel for this key, unique per normalized email;
-invite marks just this key ineligible. Omitting the field leaves agent linking unchanged.
-The hint is not proof of identity or membership. On an empty chat the signed starter endpoint
-can reserve for a legacy key or resume a reservation. Other keys never receive its channel.
-Acknowledging creation stops further creation even after leaving. The human signs the relay
-events, not the service. Deploy the registration migration and service before the web page.
+On empty chat the signed starter endpoint derives an opaque UUID from the verified public
+key and the service pepper. It performs no team or registration writes. Keys on the same
+email are independent. Retries use the same ID while the service key is stable. Chat reads
+the relay first and skips prior starter creations, existing memberships and pending invites.
+Only the browser signs team events. Deploy the service before the web page; no new migration.
 
 ### Rules
 

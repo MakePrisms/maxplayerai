@@ -6,7 +6,7 @@ import type { WindowNostr } from "nostr-tools/nip07";
 import { ApiError, Registration, errorText, type FetchLike, type RelayMember } from "./api.ts";
 import { ACCOUNT_PATH, CHAT_PATH, RETURN_KEY, SUPPORT_EMAIL } from "./config.ts";
 import { h, clear, type Child } from "./dom.ts";
-import { PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
+import { SKIP_STARTER_KEY, PENDING_JOIN_KEY, type HistoryLike, type JoinFragment, type LocationLike } from "./invite.ts";
 import { createKey, keyFileName, keyFileText, npubOf, nsecOf, parseKeyFile, parseNsec } from "./keys.ts";
 import { looksLikeEmail, normalizeCode, normalizeLabel, normalizeTeamName } from "./label.ts";
 import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal.ts";
@@ -547,7 +547,7 @@ export class App {
       submit.disabled = true;
       let linked;
       try {
-        linked = await this.api!.linkConfirm(c, this.inviteBroken || !!this.env.session.getItem(PENDING_JOIN_KEY));
+        linked = await this.api!.linkConfirm(c);
       } catch (e) {
         submit.disabled = false;
         if (!this.current(codeId)) return;
@@ -642,6 +642,7 @@ export class App {
       }
     }
     const token = this.env.session.getItem(PENDING_JOIN_KEY);
+    if (token || this.inviteBroken) this.env.session.setItem(SKIP_STARTER_KEY, this.signer!.pubkey);
     if (token && this.current(id)) {
       try {
         const joined = await this.api!.teamJoin(token);

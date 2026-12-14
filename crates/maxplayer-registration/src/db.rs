@@ -230,47 +230,6 @@ pub enum ConfirmOutcome {
     },
 }
 
-#[derive(serde::Deserialize, Clone, Copy)]
-#[serde(rename_all = "snake_case")]
-pub enum WebSignup {
-    Direct,
-    Invite,
-}
-
-/// Only the owning key can see the reserved channel. No other key or email is returned.
-pub async fn starter_team(db: &PgPool, pubkey: &str, created: bool) -> Result<Option<String>> {
-    let mut tx = db.begin().await?;
-    if created {
-        sqlx::query("UPDATE starter_teams SET created = true WHERE pubkey = $1 AND NOT created")
-            .bind(pubkey)
-            .execute(&mut *tx)
-            .await?;
-    } else {
-        // Existing web users arrive here after a complete, empty membership read.
-        reserve_starter(&mut tx, pubkey).await?;
-    }
-    let channel = sqlx::query_scalar(
-        "SELECT channel::text FROM starter_teams WHERE pubkey = $1 AND NOT created",
-    )
-    .bind(pubkey)
-    .fetch_optional(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(channel)
-}
-
-async fn reserve_starter(tx: &mut PgConnection, pubkey: &str) -> Result<()> {
-    sqlx::query(
-        "INSERT INTO starter_teams (email, pubkey)
-         SELECT email, pubkey FROM registrations WHERE pubkey = $1 AND NOT invite_signup
-         ON CONFLICT DO NOTHING",
-    )
-    .bind(pubkey)
-    .execute(tx)
-    .await?;
-    Ok(())
-}
-
 /// Check a code against the key's newest live code and, on a match, link the key:
 /// registration row (insert, or idempotent update for the same email), marketing
 /// consent row (automatic opt-in, only if this email has none), and a pending NIP-43
@@ -280,11 +239,10 @@ pub async fn confirm_code(
     pepper: &[u8; 32],
     pubkey: &str,
     code: Option<&str>,
-    source: (&str, Option<WebSignup>),
+    entered_by: &str,
     max_attempts: i32,
     now: DateTime<Utc>,
 ) -> Result<ConfirmOutcome> {
-    let (entered_by, web) = source;
     let mut tx = db.begin().await?;
     let row = sqlx::query(
         "SELECT id, email, code_hash, label, terms_version, privacy_version, notice_version, attempts, expires_at \
@@ -364,18 +322,6 @@ pub async fn confirm_code(
     };
     let registration = reg_from_row(&reg_row)?;
     let inserted: bool = reg_row.try_get("inserted")?;
-    if inserted {
-        match web {
-            Some(WebSignup::Direct) => reserve_starter(&mut tx, pubkey).await?,
-            Some(WebSignup::Invite) => {
-                sqlx::query("UPDATE registrations SET invite_signup = true WHERE pubkey = $1")
-                    .bind(pubkey)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            None => {}
-        }
-    }
 
     sqlx::query(
         "INSERT INTO marketing_consents (email, opted_in_at, method, notice_version, updated_at) \

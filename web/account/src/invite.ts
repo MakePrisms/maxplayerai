@@ -31,3 +31,6 @@ export function takeJoinToken(loc: LocationLike, hist: HistoryLike): JoinFragmen
 
 /** The pending token survives a reload during signup, but only in this tab. */
 export const PENDING_JOIN_KEY = "maxplayer-account.pending-join";
+
+/** An expired or incomplete invite should not fall through to team creation in this tab. */
+export const SKIP_STARTER_KEY = "maxplayer-account.invite-key";

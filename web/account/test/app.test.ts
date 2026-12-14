@@ -163,7 +163,7 @@ test("signup: name, email, Terms versions from versions.json, code entered by a 
   assert.deepEqual(req.body, { email: "ada@example.com", label: "Ada", terms_version: "20261123", privacy_version: "20261123" });
   assert.equal(req.pubkey, pk);
   const conf = h.service.calls.find((c) => c.path === "/account/link/confirm")!;
-  assert.deepEqual(conf.body, { code: "482913", entered_by: "human", web_signup: "direct" });
+  assert.deepEqual(conf.body, { code: "482913", entered_by: "human" });
   const kind0 = h.relay.published.filter((e) => e.kind === 0);
   assert.equal(kind0.length, 1);
   assert.equal(kind0[0]!.pubkey, pk);
@@ -331,7 +331,6 @@ test("invite link: #join= is gone from the address before the first request, sig
   assert.match(h.text(), /joining a team/);
   await signUp(h);
   await h.until(() => h.navigated.length > 0, "to the chat", 5000);
-  assert.equal(h.service.calls.find(c => c.path === "/account/link/confirm")!.body.web_signup, "invite");
   for (const c of h.service.calls) assert.ok(!c.href.includes("join="), "token still in the address at " + c.path);
   const joinCall = h.service.calls.find((c) => c.path === "/account/team/join")!;
   assert.deepEqual(joinCall.body, { token: TOKEN });

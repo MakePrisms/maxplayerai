@@ -19,6 +19,27 @@ pub fn token_hash(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }
 
+/// One opaque UUID per verified signing key, independent of email and label. A separate
+/// domain keeps this distinct from code hashes; a public key alone cannot predict a
+/// channel and claim it before the owner. The relay still enforces ownership.
+pub fn starter_channel(pepper: &[u8; 32], pubkey_hex: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(pepper).expect("hmac key");
+    mac.update(b"starter-channel-v1:");
+    mac.update(pubkey_hex.as_bytes());
+    let mut bytes = mac.finalize().into_bytes();
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let id = hex::encode(&bytes[..16]);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &id[..8],
+        &id[8..12],
+        &id[12..16],
+        &id[16..20],
+        &id[20..]
+    )
+}
+
 /// A canonical lowercase UUID, the form team channel ids take.
 pub fn is_channel_id(s: &str) -> bool {
     s.len() == 36

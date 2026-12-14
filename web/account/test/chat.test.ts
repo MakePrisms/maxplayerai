@@ -827,3 +827,17 @@ for (const expired of [false, true]) {
     } finally { w.page.stop(); }
   });
 }
+
+test("starter: do not recreate a previous starter after leaving", async () => {
+  const w = await world({setup({h, me, sk, relaySk}) {
+    h.service.starter = TEAM2;
+    h.relay.events.push(finalizeEvent(starterTemplate(TEAM, me, "Bob", T), sk),
+      relayEvent(relaySk, 39000, [["d", TEAM], ["name", "Bob's Team"], ["private"]]),
+      relayEvent(relaySk, 39002, [["d", TEAM]]));
+  }});
+  try {
+    await w.h.until(() => w.h.text().includes("No teams yet"), "empty chat");
+    assert.equal(w.h.service.calls.length, 0);
+    assert.equal(w.h.relay.published.length, 0);
+  } finally { w.page.stop(); }
+});

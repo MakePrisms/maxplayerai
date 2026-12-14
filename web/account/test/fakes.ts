@@ -95,7 +95,6 @@ export class FakeService {
         return json(200, { status: "linked", label: p.label, relay_member: "pending", first_link: true });
       }
       case "/account/team/starter":
-        if (body.created) this.starter = null;
         return json(200, {channel: this.starter, label: "Bob"});
       case "/account/team/invite":
         return json(200, {channel: body.channel, link: "https://www.maxplayer.ai/join/" + TOKEN, expires_at: "2026-12-12T00:00:00Z"});

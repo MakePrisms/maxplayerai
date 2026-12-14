@@ -12,7 +12,7 @@ const MARKER = "starter-v1";
 
 export function starterTemplate(channel: string, me: string, label: string, created_at: number) {
   const name = normalizeLabel(label);
-  if (!name || !CHANNEL.test(channel)) throw new Error("Invalid team reservation");
+  if (!name || !CHANNEL.test(channel)) throw new Error("Invalid starter team");
   return { kind: 9007, created_at, content: "", tags: [
     ["h", channel], ["name", name.slice(0, 57).trimEnd() + "'s Team"],
     ["visibility", "private"], ["channel_type", "stream"],
