@@ -4,7 +4,7 @@
 //! (`api::bridge::authenticate_member_post`: NIP-98 with a payload hash, rate limit, replay
 //! guard, relay membership). An agent only ever reads or changes its own registration.
 //! A secret is returned once, only when the relay generated it; it is never logged and never
-//! shown again.
+//! shown again. A `claude-routine` registration's bearer token is never returned at all.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -15,12 +15,16 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use buzz_db::maxplayer_webhooks::WebhookSet;
+use buzz_db::maxplayer_webhooks::{PresetSet, WebhookSet, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC};
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
 use serde_json::json;
 
-use super::{new_event_id, open_secret, seal_secret, send, signing, EVENT_TEST, SUBSCRIBABLE};
+use super::send::Auth;
+use super::{
+    new_event_id, open_secret, routine, seal_secret, send, signing, EVENT_TEAM_MESSAGE, EVENT_TEST,
+    SUBSCRIBABLE,
+};
 use crate::access::AccessSlot;
 use crate::api::api_error;
 use crate::api::bridge::authenticate_member_post;
@@ -37,6 +41,11 @@ pub const DEFAULT_GRACE_SECS: u64 = 900;
 pub const MAX_GRACE_SECS: u64 = 86_400;
 /// One `webhook.test` per agent per this long.
 const TEST_INTERVAL: Duration = Duration::from_secs(10);
+/// Accepted `claude-routine` token lengths.
+const MIN_TOKEN_LEN: usize = 16;
+const MAX_TOKEN_LEN: usize = 1024;
+/// Claude Code routine tokens are Anthropic OAuth tokens (`sk-ant-oat01-…`).
+const TOKEN_PREFIX: &str = "sk-ant-";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,15 +55,23 @@ struct SetRequest {
     events: Option<Vec<String>>,
     #[serde(default)]
     secret: Option<String>,
+    /// `generic` or `claude-routine`. Absent keeps the stored preset (`generic` on create).
+    #[serde(default)]
+    preset: Option<String>,
+    /// The `claude-routine` bearer token. Absent keeps the stored one.
+    #[serde(default)]
+    token: Option<String>,
 }
 
-// Hand-written so a debug log can never print a plaintext secret.
+// Hand-written so a debug log can never print a plaintext secret or token.
 impl std::fmt::Debug for SetRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SetRequest")
             .field("url", &self.url)
             .field("events", &self.events)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
+            .field("preset", &self.preset)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -132,10 +149,42 @@ pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, Stri
     Ok(out)
 }
 
-/// `POST /api/maxplayer/webhook/set` `{url, events?, secret?}`: create or update this agent's
-/// webhook. A first registration without `secret` gets a generated one, returned once.
+/// [`normalize_events`], except that a `claude-routine` registration defaults to
+/// `team.message` only: every fire starts a billed session.
+pub fn normalize_events_for(
+    preset: &str,
+    events: Option<Vec<String>>,
+) -> Result<Vec<String>, String> {
+    match (preset, events) {
+        (PRESET_CLAUDE_ROUTINE, None) => Ok(vec![EVENT_TEAM_MESSAGE.to_owned()]),
+        (_, events) => normalize_events(events),
+    }
+}
+
+/// A `claude-routine` token: 16-1024 printable ASCII characters, no whitespace, starting
+/// `sk-ant-`. The error never contains the token.
+pub fn validate_token(token: &str) -> Result<(), &'static str> {
+    if !(MIN_TOKEN_LEN..=MAX_TOKEN_LEN).contains(&token.len())
+        || !token.bytes().all(|b| b.is_ascii_graphic())
+    {
+        return Err("token must be 16-1024 printable characters without spaces");
+    }
+    if !token.starts_with(TOKEN_PREFIX) {
+        return Err("token must be the task's API trigger token (it starts with sk-ant-)");
+    }
+    Ok(())
+}
+
+/// `POST /api/maxplayer/webhook/set` `{url, events?, secret?, preset?, token?}`: create or
+/// update this agent's webhook. A first `generic` registration without `secret` gets a
+/// generated one, returned once; so does a switch back to `generic` from another preset.
 /// An update without `secret` keeps the stored one. Create-or-update is decided by the
 /// write itself, so a racing set or delete cannot hand out a secret that is not stored.
+///
+/// `preset` absent keeps the stored preset (`generic` for a new registration), so a v1
+/// body never changes it. `claude-routine` needs `token` to create the registration or
+/// to switch to it, keeps the stored token otherwise, takes no `secret`, accepts only the
+/// Anthropic fire URL and defaults `events` to `team.message`. `generic` drops any token.
 pub async fn set(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -154,12 +203,39 @@ pub async fn set(
         Ok(r) => r,
         Err(response) => return response,
     };
+    let community = tenant.community();
+    let pubkey_bytes = pubkey.to_bytes();
+    let preset = match request.preset.as_deref() {
+        Some(p @ (PRESET_GENERIC | PRESET_CLAUDE_ROUTINE)) => p.to_owned(),
+        Some(_) => return bad("unknown preset; expected generic or claude-routine"),
+        None => match state
+            .db
+            .maxplayer_get_webhook(community, &pubkey_bytes)
+            .await
+        {
+            Ok(Some(record)) => record.preset,
+            Ok(None) => PRESET_GENERIC.to_owned(),
+            Err(e) => return internal(&format!("read failed: {e}")),
+        },
+    };
+    let is_routine = preset == PRESET_CLAUDE_ROUTINE;
+    if is_routine && request.secret.is_some() {
+        return bad("a claude-routine webhook is not signed: it takes a token, not a secret");
+    }
+    if !is_routine && request.token.is_some() {
+        return bad("token is used only by the claude-routine preset");
+    }
     let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
-    let url = match send::validate_url(request.url.trim(), allow_http) {
+    let checked = if is_routine {
+        send::validate_routine_url(request.url.trim(), allow_http)
+    } else {
+        send::validate_url(request.url.trim(), allow_http)
+    };
+    let url = match checked {
         Ok(url) => url,
         Err(e) => return bad(e),
     };
-    let events = match normalize_events(request.events) {
+    let events = match normalize_events_for(&preset, request.events) {
         Ok(events) => events,
         Err(e) => return bad(&e),
     };
@@ -168,8 +244,21 @@ pub async fn set(
             return bad(e);
         }
     }
-    let community = tenant.community();
-    let pubkey_bytes = pubkey.to_bytes();
+    if let Some(token) = &request.token {
+        if let Err(e) = validate_token(token) {
+            return bad(e);
+        }
+    }
+    let token_changed = request.token.is_some();
+    let sealed_token = match request
+        .token
+        .as_deref()
+        .map(|t| seal_secret(&state.relay_keypair, t))
+        .transpose()
+    {
+        Ok(sealed) => sealed,
+        Err(e) => return internal(&format!("seal failed: {e}")),
+    };
     // An explicit secret replaces the stored one. Without one, a generated candidate is
     // stored only if this write creates the registration.
     let (explicit, generated) = match request.secret {
@@ -185,9 +274,9 @@ pub async fn set(
         (Ok(a), Ok(b)) => (a, b),
         (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
     };
-    let (record, created) = match state
+    let written = match state
         .db
-        .maxplayer_set_webhook(
+        .maxplayer_set_webhook_with_preset(
             community,
             &pubkey_bytes,
             WebhookSet {
@@ -196,19 +285,37 @@ pub async fn set(
                 secret_enc: sealed.as_deref(),
                 fallback_secret_enc: sealed_generated.as_deref(),
             },
+            PresetSet {
+                preset: &preset,
+                token_enc: sealed_token.as_deref(),
+            },
         )
         .await
     {
-        Ok(written) => written,
+        Ok(Some(written)) => written,
+        Ok(None) => {
+            return bad(
+                "a claude-routine webhook needs a token when it is created or switched from \
+                 generic",
+            )
+        }
         Err(e) => return internal(&format!("write failed: {e}")),
     };
-    let returned = generated.filter(|_| created);
+    let record = written.record;
+    let created = written.created;
+    // Only a generic registration that now holds the generated secret gets it back: one
+    // just created, or switched back from another preset (whose secret was never shown).
+    let returned =
+        generated.filter(|_| written.fallback_secret_used && record.preset == PRESET_GENERIC);
     let mut response = json!({
         "url": record.url,
         "events": record.events,
         "enabled": record.enabled,
         "created": created,
         "secret_changed": explicit.is_some() || returned.is_some(),
+        "preset": record.preset,
+        "token_set": record.token_enc.is_some(),
+        "token_changed": token_changed,
     });
     if let Some(secret) = returned {
         response["secret"] = json!(secret);
@@ -216,7 +323,8 @@ pub async fn set(
     Json(response).into_response()
 }
 
-/// `POST /api/maxplayer/webhook/show` `{}`: this agent's registration and health, never the secret.
+/// `POST /api/maxplayer/webhook/show` `{}`: this agent's registration and health, never the
+/// secret or token (`token_set` says whether one is stored).
 pub async fn show(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -256,6 +364,8 @@ pub async fn show(
                 "previous_secret_valid_until": grace_until.map(|t| t.timestamp()),
                 "created_at": r.created_at.timestamp(),
                 "updated_at": r.updated_at.timestamp(),
+                "preset": r.preset,
+                "token_set": r.token_enc.is_some(),
             }))
             .into_response()
         }
@@ -278,7 +388,9 @@ fn test_allowed(key: &[u8]) -> bool {
 }
 
 /// `POST /api/maxplayer/webhook/test` `{}`: send one signed `webhook.test` now and report the
-/// answer. Not retried, and not counted in the webhook's health.
+/// answer. Not retried, and not counted in the webhook's health. For `claude-routine` this
+/// fires the task (a real session); a 2xx answer's `claude_code_session_id` and
+/// `claude_code_session_url` are passed through, nothing else of it.
 pub async fn test(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -323,38 +435,70 @@ pub async fn test(
         .into_response();
     }
     let now = Utc::now();
-    let mut secrets = match open_secret(&state.relay_keypair, &record.secret_enc) {
-        Ok(s) => vec![s],
-        Err(e) => return internal(&format!("open failed: {e}")),
-    };
-    if let (Some(prev), Some(until)) = (&record.prev_secret_enc, record.prev_secret_until) {
-        if until > now {
-            match open_secret(&state.relay_keypair, prev) {
-                Ok(s) => secrets.push(s),
-                Err(e) => return internal(&format!("open failed: {e}")),
-            }
-        }
-    }
+    let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
     let id = new_event_id();
     let payload = json!({ "id": id, "event": EVENT_TEST, "created_at": now.timestamp() });
-    let body = payload.to_string().into_bytes();
-    let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
-    let header = signing::signature_header(now.timestamp(), &body, &refs);
-    let result = send::post(
-        &record.url,
-        body,
-        &header,
-        state.config.maxplayer_webhooks_allow_http_loopback,
-    )
-    .await;
+    let result = if record.preset == PRESET_CLAUDE_ROUTINE {
+        let token = match record
+            .token_enc
+            .as_deref()
+            .map(|sealed| open_secret(&state.relay_keypair, sealed))
+        {
+            Some(Ok(token)) => token,
+            Some(Err(e)) => return internal(&format!("open failed: {e}")),
+            None => return internal("claude-routine registration without a token"),
+        };
+        send::post(
+            &record.url,
+            routine::body(&payload),
+            Auth::RoutineToken(&token),
+            allow_http,
+        )
+        .await
+    } else {
+        let mut secrets = match open_secret(&state.relay_keypair, &record.secret_enc) {
+            Ok(s) => vec![s],
+            Err(e) => return internal(&format!("open failed: {e}")),
+        };
+        if let (Some(prev), Some(until)) = (&record.prev_secret_enc, record.prev_secret_until) {
+            if until > now {
+                match open_secret(&state.relay_keypair, prev) {
+                    Ok(s) => secrets.push(s),
+                    Err(e) => return internal(&format!("open failed: {e}")),
+                }
+            }
+        }
+        let body = payload.to_string().into_bytes();
+        let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
+        let header = signing::signature_header(now.timestamp(), &body, &refs);
+        send::post(&record.url, body, Auth::Signature(&header), allow_http).await
+    };
     let delivered = result.status.is_some_and(|s| (200..300).contains(&s));
-    Json(json!({
+    let mut response = json!({
         "id": id,
         "delivered": delivered,
         "status": result.status,
         "latency_ms": result.latency_ms,
         "error": result.error,
-    }))
+    });
+    if record.preset != PRESET_GENERIC {
+        response["preset"] = json!(record.preset);
+    }
+    if let Some(session) = result.routine_session {
+        response["claude_code_session_id"] = json!(session.id);
+        response["claude_code_session_url"] = json!(session.url);
+    }
+    Json(response).into_response()
+}
+
+/// The refusal for `rotate-secret` on a registration that is not signed.
+fn not_signed() -> Response {
+    api_error(
+        StatusCode::CONFLICT,
+        "this webhook uses the claude-routine preset: its requests carry the task's token, not a \
+         signature, so it has no secret to rotate. To replace the token, run \
+         `maxplayer webhook set --preset claude-routine --url <fire URL> --token-file <path>`",
+    )
     .into_response()
 }
 
@@ -400,23 +544,29 @@ pub async fn rotate_secret(
         Err(e) => return internal(&format!("seal failed: {e}")),
     };
     let grace_until = (grace > 0).then(|| Utc::now() + TimeDelta::seconds(grace as i64));
+    let community = tenant.community();
+    let pubkey_bytes = pubkey.to_bytes();
     match state
         .db
-        .maxplayer_rotate_webhook_secret(
-            tenant.community(),
-            &pubkey.to_bytes(),
-            &sealed,
-            grace_until,
-        )
+        .maxplayer_rotate_webhook_secret(community, &pubkey_bytes, &sealed, grace_until)
         .await
     {
         Ok(true) => {}
+        // Only a generic registration is rotated; say why when the key has another kind.
         Ok(false) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "no webhook is registered for this key",
-            )
-            .into_response()
+            return match state
+                .db
+                .maxplayer_get_webhook(community, &pubkey_bytes)
+                .await
+            {
+                Ok(Some(record)) if record.preset != PRESET_GENERIC => not_signed(),
+                Ok(_) => api_error(
+                    StatusCode::NOT_FOUND,
+                    "no webhook is registered for this key",
+                )
+                .into_response(),
+                Err(e) => internal(&format!("read failed: {e}")),
+            }
         }
         Err(e) => return internal(&format!("write failed: {e}")),
     }
@@ -485,8 +635,71 @@ mod tests {
         assert!(parse::<EmptyRequest>(br#"{"x":1}"#).is_err());
     }
 
+    /// A v1 body (no preset, no token) still parses; the new fields are optional and still
+    /// refuse anything unknown.
+    #[test]
+    fn v1_set_bodies_still_parse_and_presets_are_optional() {
+        let v1: SetRequest = parse(br#"{"url":"https://x.example","events":["team.message"]}"#)
+            .ok()
+            .unwrap();
+        assert!(v1.preset.is_none() && v1.token.is_none() && v1.secret.is_none());
+        let routine: SetRequest = parse(
+            br#"{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_1/fire","preset":"claude-routine","token":"sk-ant-oat01-abcdefghijklmnop"}"#,
+        )
+        .ok()
+        .unwrap();
+        assert_eq!(routine.preset.as_deref(), Some("claude-routine"));
+        assert!(parse::<SetRequest>(br#"{"url":"https://x.example","token_file":"/x"}"#).is_err());
+    }
+
+    #[test]
+    fn claude_routine_defaults_to_messages_only() {
+        assert_eq!(
+            normalize_events_for(PRESET_CLAUDE_ROUTINE, None).unwrap(),
+            vec!["team.message".to_owned()]
+        );
+        assert_eq!(
+            normalize_events_for(PRESET_GENERIC, None).unwrap(),
+            normalize_events(None).unwrap()
+        );
+        assert_eq!(
+            normalize_events_for(
+                PRESET_CLAUDE_ROUTINE,
+                Some(vec!["team.message".into(), "team.member_joined".into()])
+            )
+            .unwrap()
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn tokens_are_checked_without_echoing_them() {
+        assert!(validate_token("sk-ant-oat01-abcdefghijklmnop").is_ok());
+        for bad in [
+            "sk-ant-short",
+            "sk-ant-oat01-abc defghijklmnop",
+            "mpwh_0123456789abcdef0123456789abcdef",
+            "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire",
+        ] {
+            let error = validate_token(bad).unwrap_err();
+            assert!(!error.contains(bad), "{error}");
+        }
+        assert!(validate_token(&format!("sk-ant-{}", "a".repeat(1100))).is_err());
+    }
+
     #[test]
     fn request_debug_never_prints_a_secret() {
+        let routine: SetRequest = parse(
+            br#"{"url":"https://api.anthropic.com/v1/claude_code/routines/trig_1/fire","preset":"claude-routine","token":"sk-ant-oat01-plaintexttokenvalue"}"#,
+        )
+        .ok()
+        .unwrap();
+        let shown = format!("{routine:?}");
+        assert!(
+            !shown.contains("plaintext") && shown.contains("<redacted>"),
+            "{shown}"
+        );
         let set: SetRequest =
             parse(br#"{"url":"https://x.example","secret":"plaintext-secret-value-0123456789"}"#)
                 .ok()

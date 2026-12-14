@@ -5,6 +5,8 @@
 //! A secret never travels in a tool argument or result: one is read from `secret_in_file`, and a
 //! relay-generated one is written to `secret_file` (default `<home>/webhook.secret`, mode 0600);
 //! the result names the file. Results are TEXT only, rendered by `display_json` like the team tools.
+//! `webhook_set` with `preset: "claude-routine"` registers a Claude Code scheduled task's API
+//! trigger; its token is read from `token_file` and never returned either.
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -31,7 +33,8 @@ const REQUEST_BUDGET: Duration = Duration::from_secs(13);
 /// The sentence every webhook tool description ends with.
 pub(super) const NO_SECRET_INLINE: &str = "A webhook secret is never passed in an argument or \
 returned in a result: it is read from secret_in_file, or a relay-generated one is written to \
-secret_file (mode 0600) and only the path is returned.";
+secret_file (mode 0600) and only the path is returned. A claude-routine token is likewise only \
+read from token_file and never returned.";
 
 pub(super) fn tools() -> Vec<Value> {
     let none = json!({"type": "object", "properties": {}, "additionalProperties": false});
@@ -39,21 +42,23 @@ pub(super) fn tools() -> Vec<Value> {
     let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600), outside the maxplayer home except <home>/webhook.secret. An existing file there is replaced only if it holds a webhook secret. Default: <home>/webhook.secret."});
     vec![
         json!({"name": "webhook_set",
-            "description": format!("Register this agent's webhook on its relay, or change its URL or events, as `maxplayer webhook set` does: the relay then POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. Returns {{url, events, enabled, created, secret_changed, secret_file?, secret_source?}} (secret_file: where a generated secret was written; secret_source: the file a supplied one was read from). {NO_SECRET_INLINE}"),
+            "description": format!("Register this agent's webhook on its relay, or change its URL or events, as `maxplayer webhook set` does: the relay then POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. With preset \"claude-routine\" the relay instead fires a Claude Code cloud scheduled task (experimental Anthropic API): url is the task's API trigger Fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire), token_file holds its token (required to create; an update keeps the stored one), no secret is used, events default to team.message, and every fire starts a new billed session (messages within 30 s share one). Returns {{url, events, enabled, created, secret_changed, preset?, token_set?, secret_file?, secret_source?, token_source?}} (secret_file: where a generated secret was written; secret_source/token_source: where a supplied one was read from). {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
-                "url": {"type": "string", "description": "The https URL the relay POSTs to (public address; no credentials; at most 2048 characters)."},
-                "events": {"type": "array", "items": {"type": "string", "enum": webhook::EVENTS}, "description": "Events to receive (default: all)."},
+                "url": {"type": "string", "description": "The https URL the relay POSTs to (public address; no credentials; at most 2048 characters). For claude-routine, the task's Fire URL."},
+                "events": {"type": "array", "items": {"type": "string", "enum": webhook::EVENTS}, "description": "Events to receive (default: all; team.message for claude-routine)."},
                 "secret_in_file": secret_in_file.clone(),
-                "secret_file": secret_file.clone()},
+                "secret_file": secret_file.clone(),
+                "preset": {"type": "string", "enum": webhook::PRESETS, "description": "generic (signed ping, the default for a new webhook) or claude-routine (fire a Claude Code scheduled task's API trigger). Omit to keep the current preset."},
+                "token_file": {"type": "string", "description": "claude-routine only: absolute path of a file holding the task's API trigger token (sk-ant-…; one trailing newline ignored), outside the maxplayer home. Omit on an update to keep the stored token."}},
                 "required": ["url"], "additionalProperties": false}}),
         json!({"name": "webhook_show",
-            "description": format!("This agent's webhook registration and its delivery health, as `maxplayer webhook show --json`: {{registered, url, events, enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, previous_secret_valid_until, created_at, updated_at}} (Unix seconds), or {{registered: false}}. After repeated failures the relay disables it; webhook_set re-enables it. {NO_SECRET_INLINE}"),
+            "description": format!("This agent's webhook registration and its delivery health, as `maxplayer webhook show --json`: {{registered, url, events, enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, previous_secret_valid_until, created_at, updated_at, preset, token_set}} (Unix seconds), or {{registered: false}}. After repeated failures the relay disables it; webhook_set re-enables it. {NO_SECRET_INLINE}"),
             "inputSchema": none.clone()}),
         json!({"name": "webhook_test",
-            "description": format!("Have the relay send one signed webhook.test ping to the registered URL now (at most one per 10 seconds) and report the answer: {{id, delivered, status, latency_ms, error}}. {NO_SECRET_INLINE}"),
+            "description": format!("Have the relay send one signed webhook.test ping to the registered URL now (at most one per 10 seconds) and report the answer: {{id, delivered, status, latency_ms, error}}. For a claude-routine webhook this fires the scheduled task and starts a real Claude Code session (counted against its hourly fire limit and your usage); the result then adds preset and claude_code_session_id/claude_code_session_url when Anthropic returned them. {NO_SECRET_INLINE}"),
             "inputSchema": none.clone()}),
         json!({"name": "webhook_rotate_secret",
-            "description": format!("Replace the webhook secret, as `maxplayer webhook rotate-secret` does: with secret_in_file the relay uses yours, otherwise it generates one, written to secret_file. The previous secret keeps signing (a second v1 in the header) for grace (default 15m; 0 stops it at once; at most 24h). Returns {{rotated, previous_secret_valid_until, secret_file?, secret_source?}}. {NO_SECRET_INLINE}"),
+            "description": format!("Replace the webhook secret (generic webhooks only; a claude-routine webhook has none: call webhook_set with a new token_file instead), as `maxplayer webhook rotate-secret` does: with secret_in_file the relay uses yours, otherwise it generates one, written to secret_file. The previous secret keeps signing (a second v1 in the header) for grace (default 15m; 0 stops it at once; at most 24h). Returns {{rotated, previous_secret_valid_until, secret_file?, secret_source?}}. {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
                 "secret_in_file": secret_in_file,
                 "secret_file": secret_file,
@@ -68,7 +73,14 @@ pub(super) fn tools() -> Vec<Value> {
 /// Validate a webhook tool's arguments before the home is opened, and turn them into an [`Op`].
 fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
     let allowed: &[&str] = match tool {
-        "webhook_set" => &["url", "events", "secret_in_file", "secret_file"],
+        "webhook_set" => &[
+            "url",
+            "events",
+            "secret_in_file",
+            "secret_file",
+            "preset",
+            "token_file",
+        ],
         "webhook_rotate_secret" => &["secret_in_file", "secret_file", "grace"],
         _ => &[],
     };
@@ -94,6 +106,29 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
     };
     let secret = path("secret_in_file")?.map(SecretSource::File);
     let secret_out = path("secret_file")?;
+    let token = path("token_file")?.map(SecretSource::File);
+    let preset = match map.get("preset").and_then(Value::as_str) {
+        None => None,
+        Some(p) if webhook::PRESETS.contains(&p) => Some(p.to_owned()),
+        Some(p) => {
+            return Err(format!(
+                "{tool}: unknown preset {}; expected {}",
+                display_text(p),
+                webhook::PRESETS.join(" or ")
+            ));
+        }
+    };
+    let routine = preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE);
+    if token.is_some() && !routine {
+        return Err(format!(
+            "{tool}: token_file goes with preset \"claude-routine\""
+        ));
+    }
+    if routine && (secret.is_some() || secret_out.is_some()) {
+        return Err(format!(
+            "{tool}: a claude-routine webhook is not signed and has no secret; drop secret_in_file and secret_file"
+        ));
+    }
     if secret.is_some() && secret_out.is_some() {
         return Err(format!(
             "{tool}: secret_file is where a relay-generated secret goes; give it or secret_in_file, not both"
@@ -126,6 +161,8 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
                 events,
                 secret,
                 secret_out,
+                preset,
+                token,
             })
         }
         "webhook_rotate_secret" => {
@@ -210,6 +247,31 @@ mod tests {
                 "grace period",
             ),
             ("webhook_show", json!({"x": "y"}), "unknown argument x"),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "token_file": "/t"}),
+                "token_file goes with preset",
+            ),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "preset": "claude-routine", "secret_file": "/s"}),
+                "not signed",
+            ),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "preset": "zapier"}),
+                "unknown preset",
+            ),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "preset": "claude-routine", "token_file": "rel"}),
+                "must be an absolute path",
+            ),
+            (
+                "webhook_set",
+                json!({"url": "https://a", "token": "sk-ant-x"}),
+                "unknown argument token",
+            ),
             ("webhook_delete", json!([]), "arguments must be an object"),
         ] {
             let error = op(tool, &args).unwrap_err();
@@ -226,6 +288,8 @@ mod tests {
                 events: Some(vec!["team.message".to_owned()]),
                 secret: None,
                 secret_out: Some(PathBuf::from("/o")),
+                preset: None,
+                token: None,
             }
         );
         assert_eq!(
@@ -241,6 +305,22 @@ mod tests {
             }
         );
         assert_eq!(op("webhook_test", &Value::Null).unwrap(), Op::Test);
+        assert_eq!(
+            op(
+                "webhook_set",
+                &json!({"url": "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire",
+                    "preset": "claude-routine", "token_file": "/t"})
+            )
+            .unwrap(),
+            Op::Set {
+                url: "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire".to_owned(),
+                events: None,
+                secret: None,
+                secret_out: None,
+                preset: Some("claude-routine".to_owned()),
+                token: Some(SecretSource::File(PathBuf::from("/t"))),
+            }
+        );
     }
 
     /// `call` end to end on a real home under a Tokio runtime, as `maxplayer mcp` runs it: a

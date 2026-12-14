@@ -1051,3 +1051,176 @@ async fn pruning_discovery_and_the_queue_cap() {
     let folded = queued.iter().find(|(e, ..)| e == "team.message").unwrap();
     assert_eq!(folded.3["message_id"], "m2", "a fold is taken at the cap");
 }
+
+/// Presets: claude-routine needs a token to be created or switched to, keeps it on a
+/// token-less update, and a switch back to generic drops it and takes the fallback secret
+/// (flagged, so the relay hands it out once). Rotation only touches generic rows, and the
+/// table refuses a token on generic or none on claude-routine.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn presets_keep_and_clear_the_token() {
+    use crate::maxplayer_webhooks::{PresetSet, PRESET_CLAUDE_ROUTINE};
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [42u8; 32];
+    let events = vec!["team.message".to_owned()];
+    let set = |url: &'static str, secret: Option<&'static str>, fallback: Option<&'static str>| {
+        WebhookSet {
+            url,
+            events: &events,
+            secret_enc: secret,
+            fallback_secret_enc: fallback,
+        }
+    };
+    let routine = |token: Option<&'static str>| PresetSet {
+        preset: PRESET_CLAUDE_ROUTINE,
+        token_enc: token,
+    };
+    let fire = "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire";
+
+    // No token, no row: nothing is created.
+    assert!(db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-0")),
+            routine(None)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .is_none());
+
+    let created = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-1")),
+            routine(Some("tok-1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(created.record.preset, PRESET_CLAUDE_ROUTINE);
+    assert_eq!(created.record.token_enc.as_deref(), Some("tok-1"));
+    assert!(
+        created.fallback_secret_used,
+        "the unused secret column holds the fallback"
+    );
+
+    // A token-less update keeps the token and bumps the generation.
+    let kept = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-2")),
+            routine(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!kept.created && !kept.fallback_secret_used);
+    assert_eq!(kept.record.token_enc.as_deref(), Some("tok-1"));
+    assert_eq!(kept.record.generation, created.record.generation + 1);
+    // A new token replaces it.
+    let replaced = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-3")),
+            routine(Some("tok-2")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.record.token_enc.as_deref(), Some("tok-2"));
+    assert!(!replaced.fallback_secret_used);
+    // Not rotatable.
+    assert!(!db
+        .maxplayer_rotate_webhook_secret(community, &agent, "rot", None)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.maxplayer_get_webhook(community, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .secret_enc,
+        "fb-1"
+    );
+
+    // Back to generic (the v1 entry point): the token goes, the fallback is taken.
+    let generic = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set("https://a.example", None, Some("fb-4")),
+            PresetSet::GENERIC,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generic.record.preset, "generic");
+    assert_eq!(generic.record.token_enc, None);
+    assert_eq!(generic.record.secret_enc, "fb-4");
+    assert!(generic.fallback_secret_used && !generic.created);
+    // A later generic update keeps that secret, as v1 does.
+    let (again, created_again) = set_with(&db, community, &agent, None, Some("fb-5")).await;
+    assert!(!created_again);
+    assert_eq!(again.secret_enc, "fb-4");
+    assert!(db
+        .maxplayer_rotate_webhook_secret(community, &agent, "rot", None)
+        .await
+        .unwrap());
+
+    // generic -> claude-routine without a token is refused and changes nothing.
+    assert!(db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-6")),
+            routine(None)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.maxplayer_get_webhook(community, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .preset,
+        "generic"
+    );
+
+    // The table itself refuses a mismatched preset and token.
+    for sql in [
+        "UPDATE maxplayer_agent_webhooks SET token_enc = 'x' WHERE community_id = $1",
+        "UPDATE maxplayer_agent_webhooks SET preset = 'claude-routine' WHERE community_id = $1",
+        "UPDATE maxplayer_agent_webhooks SET preset = 'zapier', token_enc = 'x' WHERE community_id = $1",
+    ] {
+        assert!(sqlx::query(sql).bind(community.as_uuid()).execute(db.pool()).await.is_err(), "{sql}");
+    }
+
+    // Recipients carry the preset, for the coalescing window.
+    db.maxplayer_set_webhook_with_preset(
+        community,
+        &agent,
+        set(fire, None, Some("fb-7")),
+        routine(Some("tok-3")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let recipients = db
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.message", OPEN)
+        .await
+        .unwrap();
+    assert_eq!(recipients.len(), 1);
+    assert_eq!(recipients[0].preset, PRESET_CLAUDE_ROUTINE);
+}

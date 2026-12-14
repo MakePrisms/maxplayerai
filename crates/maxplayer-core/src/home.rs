@@ -2613,6 +2613,8 @@ const RESERVED_ENV_VARS: &[&str] = &[
     "MAXPLAYER_LEGAL_VERSIONS_URL",
     // `maxplayer webhook --secret-env MAXPLAYER_WEBHOOK_SECRET`: a webhook secret, not config.
     "MAXPLAYER_WEBHOOK_SECRET",
+    // `maxplayer webhook --token-env MAXPLAYER_WEBHOOK_TOKEN`: a claude-routine token, not config.
+    "MAXPLAYER_WEBHOOK_TOKEN",
 ];
 
 /// [`MaxplayerConfig`] fields whose env value is a comma-separated list. The env source must be told
@@ -4337,6 +4339,7 @@ mod tests {
     #[test]
     fn the_webhook_secret_variable_is_reserved() {
         assert!(RESERVED_ENV_VARS.contains(&crate::webhook::SECRET_ENV));
+        assert!(RESERVED_ENV_VARS.contains(&crate::webhook::TOKEN_ENV));
     }
 
     #[test]

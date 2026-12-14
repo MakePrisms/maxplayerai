@@ -2,8 +2,8 @@
 //!
 //! One registration per (community, agent pubkey) in `maxplayer_agent_webhooks`, and a
 //! durable delivery outbox in `maxplayer_webhook_outbox`. Every write goes through
-//! community admission. Secrets are stored only as the relay's NIP-44 ciphertext;
-//! this module never sees plaintext.
+//! community admission. Secrets (and a `claude-routine` registration's bearer token) are
+//! stored only as the relay's NIP-44 ciphertext; this module never sees plaintext.
 
 use buzz_core::CommunityId;
 use chrono::{DateTime, Utc};
@@ -27,6 +27,10 @@ pub const PRUNE_BATCH: i64 = 1000;
 /// Most queued (pending or sending) deliveries per agent; further pings are dropped
 /// until the queue drains. A `team.message` that folds into a queued ping is still taken.
 pub const MAX_QUEUED_PER_AGENT: i64 = 200;
+/// The v1 preset: a signed JSON ping to any https URL.
+pub const PRESET_GENERIC: &str = "generic";
+/// A Claude Code cloud scheduled task's API trigger, fired with a bearer token.
+pub const PRESET_CLAUDE_ROUTINE: &str = "claude-routine";
 
 /// A stored registration. `secret_enc` / `prev_secret_enc` are ciphertext.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +65,42 @@ pub struct WebhookRecord {
     pub created_at: DateTime<Utc>,
     /// Last change time.
     pub updated_at: DateTime<Utc>,
+    /// [`PRESET_GENERIC`] or [`PRESET_CLAUDE_ROUTINE`].
+    pub preset: String,
+    /// The sealed bearer token of a `claude-routine` registration; `None` for `generic`.
+    pub token_enc: Option<String>,
+}
+
+/// The preset half of a `set`. `generic` clears any stored token. `claude-routine` with
+/// `token_enc: None` keeps the stored token and only updates an existing
+/// `claude-routine` registration (see [`set_webhook_with_preset`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PresetSet<'a> {
+    /// [`PRESET_GENERIC`] or [`PRESET_CLAUDE_ROUTINE`].
+    pub preset: &'a str,
+    /// New sealed token, or None to keep the stored one.
+    pub token_enc: Option<&'a str>,
+}
+
+impl PresetSet<'static> {
+    /// The v1 behaviour.
+    pub const GENERIC: Self = Self {
+        preset: PRESET_GENERIC,
+        token_enc: None,
+    };
+}
+
+/// What a preset-aware `set` wrote.
+#[derive(Debug, Clone)]
+pub struct WebhookWritten {
+    /// The registration after the write.
+    pub record: WebhookRecord,
+    /// The write created the registration.
+    pub created: bool,
+    /// The registration now holds `fallback_secret_enc`: it was created without an explicit
+    /// secret, or switched from another preset back to `generic` without one. Only then may a
+    /// relay-generated secret be handed out.
+    pub fallback_secret_used: bool,
 }
 
 /// What `set` changes. `secret_enc: None` keeps the stored secret; a new
@@ -91,6 +131,8 @@ pub struct Recipient {
     pub pubkey: Vec<u8>,
     /// Registration generation the delivery belongs to.
     pub generation: i64,
+    /// The registration's preset (decides the coalescing window).
+    pub preset: String,
 }
 
 /// One outbox row to enqueue.
@@ -141,6 +183,10 @@ pub struct ClaimedDelivery {
     pub prev_secret_enc: Option<String>,
     /// End of the grace window.
     pub prev_secret_until: Option<DateTime<Utc>>,
+    /// The registration's preset.
+    pub preset: String,
+    /// Sealed bearer token (`claude-routine` only).
+    pub token_enc: Option<String>,
 }
 
 fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
@@ -160,26 +206,45 @@ fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
         generation: row.try_get("generation")?,
         created_at: row.try_get("created_at")?,
         updated_at: row.try_get("updated_at")?,
+        preset: row.try_get("preset")?,
+        token_enc: row.try_get("token_enc")?,
     })
 }
 
 const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret_enc, \
      prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, last_error, \
-     consecutive_failures, generation, created_at, updated_at \
+     consecutive_failures, generation, created_at, updated_at, preset, token_enc \
      FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
 
 // One statement, so a concurrent create or delete cannot split the decision:
-// `$5` is an explicit new secret, `$6` the secret for a row this creates.
-// `created` is true when the row was inserted (xmax = 0).
+// `$5` is an explicit new secret, `$6` the secret for a row this creates, `$7` the
+// preset and `$8` a new sealed token. A row switched from another preset back to
+// 'generic' without `$5` takes `$6` (the old one was never handed out) and drops any
+// grace secret. 'generic' stores no token; another preset keeps the stored one when
+// `$8` is NULL. `created` is true when the row was inserted (xmax = 0);
+// `fallback_used` when the row now holds `$6` (a fresh NIP-44 ciphertext, so equality
+// means it was taken here).
 const UPSERT_RECORD: &str = r#"
-    INSERT INTO maxplayer_agent_webhooks (community_id, pubkey, url, events, secret_enc)
-    VALUES ($1, $2, $3, $4, COALESCE($5::text, $6::text))
+    INSERT INTO maxplayer_agent_webhooks
+        (community_id, pubkey, url, events, secret_enc, preset, token_enc)
+    VALUES ($1, $2, $3, $4, COALESCE($5::text, $6::text), $7::text,
+        CASE WHEN $7::text = 'generic' THEN NULL ELSE $8::text END)
     ON CONFLICT (community_id, pubkey) DO UPDATE SET
         url = EXCLUDED.url,
         events = EXCLUDED.events,
-        secret_enc = COALESCE($5::text, maxplayer_agent_webhooks.secret_enc),
-        prev_secret_enc = CASE WHEN $5::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_enc END,
-        prev_secret_until = CASE WHEN $5::text IS NULL THEN maxplayer_agent_webhooks.prev_secret_until END,
+        secret_enc = CASE
+            WHEN $5::text IS NOT NULL THEN $5::text
+            WHEN maxplayer_agent_webhooks.preset <> 'generic' AND $7::text = 'generic' THEN $6::text
+            ELSE maxplayer_agent_webhooks.secret_enc END,
+        prev_secret_enc = CASE
+            WHEN $5::text IS NULL AND NOT (maxplayer_agent_webhooks.preset <> 'generic' AND $7::text = 'generic')
+            THEN maxplayer_agent_webhooks.prev_secret_enc END,
+        prev_secret_until = CASE
+            WHEN $5::text IS NULL AND NOT (maxplayer_agent_webhooks.preset <> 'generic' AND $7::text = 'generic')
+            THEN maxplayer_agent_webhooks.prev_secret_until END,
+        preset = EXCLUDED.preset,
+        token_enc = CASE WHEN $7::text = 'generic' THEN NULL
+            ELSE COALESCE($8::text, maxplayer_agent_webhooks.token_enc) END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -189,7 +254,28 @@ const UPSERT_RECORD: &str = r#"
         updated_at = now()
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at, (xmax = 0) AS created
+        created_at, updated_at, preset, token_enc, (xmax = 0) AS created,
+        COALESCE(secret_enc = $6::text, FALSE) AS fallback_used
+"#;
+
+// A `claude-routine` set without a new token: only an existing `claude-routine` row is
+// updated (its token kept); anything else matches no row. Same re-enable, breaker reset
+// and generation bump as the upsert.
+const UPDATE_KEEPING_TOKEN: &str = r#"
+    UPDATE maxplayer_agent_webhooks SET
+        url = $3,
+        events = $4,
+        enabled = TRUE,
+        disabled_at = NULL,
+        last_error = NULL,
+        consecutive_failures = 0,
+        first_failure_at = NULL,
+        generation = generation + 1,
+        updated_at = now()
+    WHERE community_id = $1 AND pubkey = $2 AND preset = $5 AND token_enc IS NOT NULL
+    RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
+        disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
+        created_at, updated_at, preset, token_enc, FALSE AS created, FALSE AS fallback_used
 "#;
 
 async fn read_conn(
@@ -225,30 +311,73 @@ pub async fn set_webhook(
     pubkey: &[u8],
     set: WebhookSet<'_>,
 ) -> Result<(WebhookRecord, bool)> {
+    let written = set_webhook_with_preset(pool, community, pubkey, set, PresetSet::GENERIC)
+        .await?
+        .ok_or_else(|| crate::DbError::InvalidData("generic set wrote no row".to_owned()))?;
+    Ok((written.record, written.created))
+}
+
+/// [`set_webhook`] with a preset. `generic` behaves as v1 and clears a stored token.
+/// Another preset with a new `token_enc` creates or updates in one statement. Another
+/// preset without one keeps the stored token and only updates an existing registration
+/// of that preset; it returns `None` when there is none (nothing is written), because a
+/// token is required to create one or to switch to it.
+pub async fn set_webhook_with_preset(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    set: WebhookSet<'_>,
+    preset: PresetSet<'_>,
+) -> Result<Option<WebhookWritten>> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    // Postgres checks NOT NULL on the proposed INSERT row before ON CONFLICT, so the
-    // inserted secret is never NULL when a fallback is given, even for an update.
-    let row = sqlx::query(UPSERT_RECORD)
-        .bind(community.as_uuid())
-        .bind(pubkey)
-        .bind(set.url)
-        .bind(set.events)
-        .bind(set.secret_enc)
-        .bind(set.fallback_secret_enc)
-        .fetch_one(tx.conn())
-        .await?;
+    let row = if preset.preset != PRESET_GENERIC && preset.token_enc.is_none() {
+        sqlx::query(UPDATE_KEEPING_TOKEN)
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .bind(set.url)
+            .bind(set.events)
+            .bind(preset.preset)
+            .fetch_optional(tx.conn())
+            .await?
+    } else {
+        // Postgres checks NOT NULL and CHECK on the proposed INSERT row before ON
+        // CONFLICT, so the inserted secret is never NULL when a fallback is given, and
+        // the proposed token is present for any preset but 'generic', even for an update.
+        Some(
+            sqlx::query(UPSERT_RECORD)
+                .bind(community.as_uuid())
+                .bind(pubkey)
+                .bind(set.url)
+                .bind(set.events)
+                .bind(set.secret_enc)
+                .bind(set.fallback_secret_enc)
+                .bind(preset.preset)
+                .bind(preset.token_enc)
+                .fetch_one(tx.conn())
+                .await?,
+        )
+    };
     tx.commit().await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
     let created: bool = row.try_get("created")?;
-    Ok((row_to_record(row)?, created))
+    let fallback_secret_used: bool = row.try_get("fallback_used")?;
+    Ok(Some(WebhookWritten {
+        record: row_to_record(row)?,
+        created,
+        fallback_secret_used,
+    }))
 }
 
 /// Replace the secret, keeping the old one valid until `prev_until` (or not at
-/// all when `None`). Returns `false` when the agent has no registration.
+/// all when `None`). Returns `false` when the agent has no `generic` registration (a
+/// `claude-routine` one is not signed, so it has no secret to rotate).
 pub async fn rotate_webhook_secret(
     pool: &PgPool,
     community: CommunityId,
@@ -269,7 +398,7 @@ pub async fn rotate_webhook_secret(
             prev_secret_until = $4,
             secret_enc = $3,
             updated_at = now()
-        WHERE community_id = $1 AND pubkey = $2
+        WHERE community_id = $1 AND pubkey = $2 AND preset = 'generic'
         "#,
     )
     .bind(community.as_uuid())
@@ -350,7 +479,7 @@ pub async fn subscribed_recipients(
     }
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
     let sql = format!(
-        "SELECT w.pubkey, w.generation FROM maxplayer_agent_webhooks w \
+        "SELECT w.pubkey, w.generation, w.preset FROM maxplayer_agent_webhooks w \
          WHERE w.community_id = $1 AND w.enabled AND w.pubkey = ANY($2) AND $3 = ANY(w.events) \
            AND {} \
          ORDER BY w.pubkey",
@@ -371,6 +500,7 @@ pub async fn subscribed_recipients(
             Ok(Recipient {
                 pubkey: row.try_get("pubkey")?,
                 generation: row.try_get("generation")?,
+                preset: row.try_get("preset")?,
             })
         })
         .collect()
@@ -533,7 +663,8 @@ pub async fn claim_due_deliveries(
            AND w.community_id = o.community_id AND w.pubkey = o.pubkey \
            AND w.enabled AND w.generation = o.generation AND {} \
          RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, \
-                   w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until",
+                   w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until, \
+                   w.preset, w.token_enc",
         admitted_sql("$5", "$6", "$7")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(claim))
@@ -563,6 +694,8 @@ pub async fn claim_due_deliveries(
                 secret_enc: row.try_get("secret_enc")?,
                 prev_secret_enc: row.try_get("prev_secret_enc")?,
                 prev_secret_until: row.try_get("prev_secret_until")?,
+                preset: row.try_get("preset")?,
+                token_enc: row.try_get("token_enc")?,
             })
         })
         .collect()
@@ -793,6 +926,19 @@ impl Db {
         set: WebhookSet<'_>,
     ) -> Result<(WebhookRecord, bool)> {
         set_webhook(&self.pool, community, pubkey, set).await
+    }
+
+    /// MAXPLAYER: create or update an agent's webhook registration with a preset;
+    /// `None` when a token-keeping set found no registration of that preset.
+    #[datastore_span(name = "maxplayer_set_webhook_with_preset", system = "postgresql")]
+    pub async fn maxplayer_set_webhook_with_preset(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        set: WebhookSet<'_>,
+        preset: PresetSet<'_>,
+    ) -> Result<Option<WebhookWritten>> {
+        set_webhook_with_preset(&self.pool, community, pubkey, set, preset).await
     }
 
     /// MAXPLAYER: replace an agent's webhook secret.

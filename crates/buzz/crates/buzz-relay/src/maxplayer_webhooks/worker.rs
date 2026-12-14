@@ -7,6 +7,10 @@
 //! agent per minute (the rest wait for the window), and the 20-failed-deliveries-over-24-
 //! hours breaker in the store.
 //!
+//! A `claude-routine` delivery fires a Claude Code task's API trigger instead
+//! ([`super::routine`]); every accepted fire starts a new session, so it is retried only
+//! when none can have started ([`classify_routine`]).
+//!
 //! One worker per relay process. The per-agent rate limit (and the `webhook test`
 //! throttle in `api`) are kept in memory, so they hold per process: the production relay
 //! runs one process. Claims are leased, so a second worker never sends a row twice
@@ -21,8 +25,10 @@ use buzz_db::maxplayer_webhooks::{ClaimedDelivery, DeliveryOutcome};
 use chrono::{DateTime, TimeDelta, Utc};
 use tracing::{info, warn};
 
-use super::send::{self, SendResult};
-use super::{open_secret, signing};
+use buzz_db::maxplayer_webhooks::PRESET_CLAUDE_ROUTINE;
+
+use super::send::{self, Auth, SendResult};
+use super::{open_secret, routine, signing};
 use crate::state::AppState;
 
 /// Delay before retry n (1-based); after the last one a failure is final.
@@ -82,6 +88,27 @@ pub fn classify(attempt: i32, result: &SendResult, now: DateTime<Utc>) -> Delive
             }
         }
         _ => DeliveryOutcome::Failed { status, error },
+    }
+}
+
+/// [`classify`] for a `claude-routine` fire. A retried fire that had reached Anthropic could
+/// start a second session (the endpoint has no idempotency key), so only two failures are
+/// retried: `429` (the hourly fire limit; no session started; `Retry-After` honored) and a
+/// request that surely was not sent (DNS failure, refused connection, deadline passing
+/// before the request went out). A timeout or broken connection after sending, `5xx` and
+/// every other answer fail at once. A refused address or an invalid URL is not retried,
+/// as for `generic`.
+pub fn classify_routine(attempt: i32, result: &SendResult, now: DateTime<Utc>) -> DeliveryOutcome {
+    let generic = classify(attempt, result, now);
+    let safe_to_retry = match result.status {
+        Some(status) => status == 429,
+        None => result.not_sent,
+    };
+    match generic {
+        DeliveryOutcome::Retry { status, error, .. } if !safe_to_retry => {
+            DeliveryOutcome::Failed { status, error }
+        }
+        other => other,
     }
 }
 
@@ -269,6 +296,28 @@ async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
     if now + TimeDelta::from_std(send::TIMEOUT).unwrap_or_default() >= delivery.lease_until {
         return;
     }
+    let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
+    if delivery.preset == PRESET_CLAUDE_ROUTINE {
+        let token = delivery
+            .token_enc
+            .as_deref()
+            .ok_or_else(|| "no token".to_owned())
+            .and_then(|sealed| open_secret(&state.relay_keypair, sealed));
+        let outcome = match token {
+            Err(_) => DeliveryOutcome::Failed {
+                status: None,
+                error: "stored token is unreadable; set the webhook again".to_owned(),
+            },
+            Ok(token) => {
+                let body = routine::body(&delivery.payload);
+                let result =
+                    send::post(&delivery.url, body, Auth::RoutineToken(&token), allow_http).await;
+                classify_routine(delivery.attempt, &result, Utc::now())
+            }
+        };
+        finish(state, &delivery, outcome).await;
+        return;
+    }
     let outcome = match signing_secrets(&state.relay_keypair, &delivery, now) {
         Err(_) => DeliveryOutcome::Failed {
             status: None,
@@ -278,13 +327,8 @@ async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
             let body = serde_json::to_vec(&delivery.payload).unwrap_or_default();
             let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
             let header = signing::signature_header(now.timestamp(), &body, &refs);
-            let result = send::post(
-                &delivery.url,
-                body,
-                &header,
-                state.config.maxplayer_webhooks_allow_http_loopback,
-            )
-            .await;
+            let result =
+                send::post(&delivery.url, body, Auth::Signature(&header), allow_http).await;
             classify(delivery.attempt, &result, Utc::now())
         }
     };
@@ -316,7 +360,62 @@ mod tests {
             retry_after,
             error: error.map(str::to_owned),
             latency_ms: 1,
+            not_sent: false,
+            routine_session: None,
         }
+    }
+
+    fn not_sent(error: &str) -> SendResult {
+        SendResult {
+            not_sent: true,
+            ..result(None, Some(error), None)
+        }
+    }
+
+    /// A routine fire is retried only when no session can have started.
+    #[test]
+    fn routine_fires_retry_only_on_429_and_unsent_requests() {
+        let now = Utc::now();
+        for r in [
+            result(Some(429), None, None),
+            not_sent("DNS resolution failed"),
+            not_sent("connection failed"),
+            not_sent("request timed out"),
+        ] {
+            assert!(
+                matches!(classify_routine(1, &r, now), DeliveryOutcome::Retry { .. }),
+                "{r:?}"
+            );
+        }
+        for r in [
+            result(Some(500), None, None),
+            result(Some(503), None, None),
+            result(None, Some("request timed out"), None),
+            result(None, Some("request failed"), None),
+            result(Some(400), None, None),
+            result(Some(401), None, None),
+            result(Some(404), None, None),
+            not_sent("refused: host resolves to a private or reserved address"),
+            not_sent("url for the claude-routine preset must be https://api.anthropic.com/…"),
+        ] {
+            assert!(
+                matches!(classify_routine(1, &r, now), DeliveryOutcome::Failed { .. }),
+                "{r:?}"
+            );
+        }
+        assert_eq!(
+            classify_routine(1, &result(Some(200), None, None), now),
+            DeliveryOutcome::Delivered { status: 200 }
+        );
+        // Retry-After is honored, and the schedule still ends.
+        match classify_routine(1, &result(Some(429), None, Some(900)), now) {
+            DeliveryOutcome::Retry { at, .. } => assert_eq!(at, now + TimeDelta::seconds(900)),
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            classify_routine(5, &result(Some(429), None, None), now),
+            DeliveryOutcome::Failed { .. }
+        ));
     }
 
     #[test]

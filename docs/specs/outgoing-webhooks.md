@@ -11,6 +11,9 @@ sleeping agents (for example a Grok Bot routine) without a local `maxplayer team
 - **Authentication:** HMAC-SHA256, `X-Maxplayer-Signature: t=<unix>,v1=<hex>`.
 - **Payload:** a minimal wake ping with metadata only. Message text is never sent; the woken agent
   reads screened messages with `maxplayer team inbox --json`.
+- **Presets:** everything below describes the default `generic` preset. The `claude-routine` preset
+  (proof of concept) fires a Claude Code cloud scheduled task's API trigger instead, with that task's
+  bearer token and a `{"text": …}` body: see [webhook-presets.md](webhook-presets.md).
 
 ## 2. Flow
 
@@ -142,7 +145,7 @@ the file a generated secret went to (`secret_file`) or a supplied one came from
 ## 7. Deployment
 
 Registrations and delivery live in the relay (migration 100029, nix `webhooks` flag), in one
-release. Rolling back past it is not supported without manual steps: with
+release. Presets add migration 100030 ([webhook-presets.md](webhook-presets.md) §6). Rolling back past it is not supported without manual steps: with
 `BUZZ_AUTO_MIGRATE=1` an older relay refuses to boot because 100029 is applied and unknown to
 it (SQLx `VersionMissing`). To roll back anyway, set `BUZZ_AUTO_MIGRATE=0` for the older
 release; community deletion then refuses to run until the relay is deployed forward again,

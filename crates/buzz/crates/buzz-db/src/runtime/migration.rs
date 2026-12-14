@@ -52,10 +52,10 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// MAXPLAYER: our private-job table (100025, 100027 session column, 100028 FK drop)
 /// sorts after upstream's four-digit sequence, so a run stopped at 0089 never has
 /// it, although production databases already did before upgrading. 100029 adds the
-/// outgoing-webhook tables.
+/// outgoing-webhook tables, 100030 their preset columns.
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 5] =
-    [106, 100_025, 100_027, 100_028, 100_029];
+const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 6] =
+    [106, 100_025, 100_027, 100_028, 100_029, 100_030];
 
 /// Create the tenant tables added since the fence retirement, without
 /// recording their migrations. For tests that stop before the retirement but
@@ -1222,12 +1222,21 @@ mod postgres_tests {
         let mut migrations: Vec<_> = MIGRATOR.iter().collect();
         migrations.sort_by_key(|migration| migration.version);
 
-        // MAXPLAYER: upstream's 106 plus the four private-job migrations and the
-        // outgoing-webhook one, which sort after every upstream version.
-        assert_eq!(migrations.len(), 111);
-        assert_eq!(migrations[110].version, PRIVATE_JOB_REPOSITORIES_VERSION + 4);
+        // MAXPLAYER: upstream's 106 plus the four private-job migrations and the two
+        // outgoing-webhook ones, which sort after every upstream version.
+        assert_eq!(migrations.len(), 112);
+        assert_eq!(
+            migrations[110].version,
+            PRIVATE_JOB_REPOSITORIES_VERSION + 4
+        );
         assert!(strip_sql_comments(migrations[110].sql.as_str())
             .contains("CREATE TABLE maxplayer_agent_webhooks"));
+        assert_eq!(
+            migrations[111].version,
+            PRIVATE_JOB_REPOSITORIES_VERSION + 5
+        );
+        assert!(strip_sql_comments(migrations[111].sql.as_str())
+            .contains("ADD COLUMN preset TEXT NOT NULL DEFAULT 'generic'"));
         assert_eq!(migrations[106].version, PRIVATE_JOB_REPOSITORIES_VERSION);
         assert_eq!(migrations[107].version, PRIVATE_JOB_WRITE_FENCE_VERSION);
         assert!(!strip_sql_comments(migrations[107].sql.as_str())

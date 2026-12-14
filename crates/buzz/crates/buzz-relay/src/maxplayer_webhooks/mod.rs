@@ -8,6 +8,7 @@
 //! `maxplayer_webhooks` store.
 
 pub(crate) mod api;
+pub mod routine;
 pub mod send;
 pub mod signing;
 pub mod worker;
@@ -21,7 +22,7 @@ use std::sync::Arc;
 
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::maxplayer_webhooks::{DeliveryAdmission, NewDelivery};
+use buzz_db::maxplayer_webhooks::{DeliveryAdmission, NewDelivery, PRESET_CLAUDE_ROUTINE};
 use chrono::{TimeDelta, Utc};
 use nostr::nips::nip44;
 use nostr::ToBech32 as _;
@@ -43,8 +44,18 @@ pub const SUBSCRIBABLE: [&str; 2] = [EVENT_TEAM_MESSAGE, EVENT_MEMBER_JOINED];
 /// it gets no webhooks and is never an actor.
 pub const DEFAULT_INVITE_PUBKEY: &str =
     "632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c";
-/// A `team.message` ping waits this long, so a burst folds into one wake.
+/// A `team.message` ping waits this long, so a burst folds into one wake. A
+/// `claude-routine` registration waits [`routine::COALESCE_SECS`] instead.
 pub const COALESCE_SECS: i64 = 2;
+
+/// How long a new ping for `event` waits before its first attempt, by preset.
+pub fn first_attempt_delay(event: &str, preset: &str) -> i64 {
+    match (event, preset) {
+        (EVENT_TEAM_MESSAGE, PRESET_CLAUDE_ROUTINE) => routine::COALESCE_SECS,
+        (EVENT_TEAM_MESSAGE, _) => COALESCE_SECS,
+        _ => 0,
+    }
+}
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 
@@ -255,15 +266,11 @@ async fn fan_out(
     if recipients.is_empty() {
         return Ok(());
     }
-    let delay = if event == EVENT_TEAM_MESSAGE {
-        COALESCE_SECS
-    } else {
-        0
-    };
-    let due_at = Utc::now() + TimeDelta::seconds(delay);
+    let now = Utc::now();
     let deliveries: Vec<NewDelivery> = recipients
         .into_iter()
         .map(|r| {
+            let due_at = now + TimeDelta::seconds(first_attempt_delay(event, &r.preset));
             let id = new_event_id();
             let payload = team_payload(&id, event, created_at, channel, actor_hex, message_id);
             NewDelivery {
@@ -288,6 +295,21 @@ async fn fan_out(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_routine_messages_wait_longer_so_a_burst_starts_one_session() {
+        assert_eq!(first_attempt_delay(EVENT_TEAM_MESSAGE, "generic"), 2);
+        assert_eq!(
+            first_attempt_delay(EVENT_TEAM_MESSAGE, PRESET_CLAUDE_ROUTINE),
+            routine::COALESCE_SECS
+        );
+        const { assert!(routine::COALESCE_SECS > COALESCE_SECS) };
+        assert_eq!(
+            first_attempt_delay(EVENT_MEMBER_JOINED, PRESET_CLAUDE_ROUTINE),
+            0
+        );
+        assert_eq!(first_attempt_delay(EVENT_MEMBER_JOINED, "generic"), 0);
+    }
 
     #[test]
     fn only_private_streams_are_teams() {

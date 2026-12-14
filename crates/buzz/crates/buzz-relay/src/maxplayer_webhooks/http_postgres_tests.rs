@@ -631,3 +631,285 @@ async fn scoping_slow_receivers_redirects_and_validation() {
     assert!(fresh["secret"].as_str().unwrap().starts_with("mpwh_"));
     worker.abort();
 }
+
+/// A local stand-in for Anthropic's fire endpoint: records every request and answers
+/// `status` with a routine_fire body.
+async fn anthropic_receiver(status: Arc<AtomicU16>) -> (String, Received) {
+    let received: Received = Arc::default();
+    let sink = Arc::clone(&received);
+    let app = Router::new().route(
+        "/v1/claude_code/routines/trig_test/fire",
+        axum::routing::post(move |headers: HeaderMap, body: Bytes| {
+            let sink = Arc::clone(&sink);
+            let status = Arc::clone(&status);
+            async move {
+                sink.lock().unwrap().push((headers, body));
+                let n = sink.lock().unwrap().len();
+                (
+                    StatusCode::from_u16(status.load(Ordering::SeqCst)).unwrap(),
+                    [("content-type", "application/json")],
+                    json!({"type": "routine_fire", "claude_code_session_id": format!("session_{n}"),
+                        "claude_code_session_url": format!("https://claude.ai/code/session_{n}"),
+                        "internal": "never passed through"})
+                    .to_string(),
+                )
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!(
+        "http://{}/v1/claude_code/routines/trig_test/fire",
+        listener.local_addr().unwrap()
+    );
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, received)
+}
+
+/// What a routine fire must look like: bearer token, Anthropic headers, no signature, and a
+/// body of exactly one `text` field. Returns the text.
+fn routine_fire(token: &str, (headers, body): &(HeaderMap, Bytes)) -> String {
+    assert_eq!(headers["authorization"], format!("Bearer {token}"));
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert_eq!(
+        headers["anthropic-beta"],
+        "experimental-cc-routine-2026-04-01"
+    );
+    assert_eq!(headers["content-type"], "application/json");
+    assert!(headers.get(signing::SIGNATURE_HEADER).is_none());
+    let body: Value = serde_json::from_slice(body).unwrap();
+    let map = body.as_object().unwrap();
+    assert_eq!(map.len(), 1, "{body}");
+    map["text"].as_str().unwrap().to_owned()
+}
+
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn claude_routine_preset_fires_with_the_token_and_coalesces_longer() {
+    let h = harness().await;
+    let status = Arc::new(AtomicU16::new(200));
+    let (fire_url, received) = anthropic_receiver(Arc::clone(&status)).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let token = "sk-ant-oat01-test-token-for-the-routine-preset";
+    let routine = |body: Value| {
+        let mut b = json!({ "url": fire_url, "preset": "claude-routine" });
+        for (k, v) in body.as_object().unwrap() {
+            b[k] = v.clone();
+        }
+        b
+    };
+
+    // The token only ever goes to the fire path; a token is required to create; no secret.
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "url": "https://hooks.example/x", "preset": "claude-routine", "token": token }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("api.anthropic.com"), "{err}");
+    let (code, err) = h
+        .post(&alice, super::api::PATH_SET, routine(json!({})))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("needs a token"), "{err}");
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            routine(json!({ "token": token, "secret": "s".repeat(40) })),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "url": "https://hooks.example/x", "token": token }),
+        )
+        .await;
+    assert_eq!(
+        code,
+        StatusCode::BAD_REQUEST,
+        "a token without the preset: {err}"
+    );
+    assert!(
+        h.state
+            .db
+            .maxplayer_get_webhook(h.tenant.community(), &alice.public_key().to_bytes())
+            .await
+            .unwrap()
+            .is_none(),
+        "nothing was written"
+    );
+
+    let (code, set) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            routine(json!({ "token": token })),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{set}");
+    assert!(
+        set.get("secret").is_none() && !set.to_string().contains(token),
+        "{set}"
+    );
+    assert_eq!(set["preset"], "claude-routine");
+    assert_eq!(set["token_set"], true);
+    assert_eq!(set["created"], true);
+    assert_eq!(
+        set["events"],
+        json!(["team.message"]),
+        "messages only by default"
+    );
+
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert_eq!(shown["preset"], "claude-routine");
+    assert_eq!(shown["token_set"], true);
+    assert!(!shown.to_string().contains("sk-ant"), "{shown}");
+    let stored = h
+        .state
+        .db
+        .maxplayer_get_webhook(h.tenant.community(), &alice.public_key().to_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        !stored.token_enc.as_deref().unwrap().contains(token),
+        "sealed at rest"
+    );
+
+    // rotate-secret is refused with a reason.
+    let (code, err) = h.post(&alice, super::api::PATH_ROTATE, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT, "{err}");
+    assert!(err.to_string().contains("claude-routine"), "{err}");
+
+    // webhook test fires the task and passes through only the session id and URL.
+    let (code, tested) = h.post(&alice, super::api::PATH_TEST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    assert_eq!(tested["delivered"], true);
+    assert_eq!(tested["preset"], "claude-routine");
+    assert_eq!(tested["claude_code_session_id"], "session_1");
+    assert_eq!(
+        tested["claude_code_session_url"],
+        "https://claude.ai/code/session_1"
+    );
+    assert!(
+        !tested.to_string().contains("never passed through"),
+        "{tested}"
+    );
+    let got = wait_for(&received, 1).await;
+    let text = routine_fire(token, &got[0]);
+    assert!(text.starts_with("Maxplayer webhook.test:"), "{text}");
+
+    // A set without a token keeps it (a v1-shaped body keeps the stored preset too).
+    let (code, kept) = h
+        .post(&alice, super::api::PATH_SET, json!({ "url": fire_url }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{kept}");
+    assert_eq!(kept["preset"], "claude-routine");
+    assert_eq!(kept["token_set"], true);
+    assert_eq!(kept["token_changed"], false);
+
+    // A burst of three messages queues one fire, due after the longer window.
+    let team = h.private_team(&[&alice, &bob]).await;
+    h.message(&bob, team);
+    h.message(&bob, team);
+    let last = h.message(&bob, team);
+    let mut queued = Vec::new();
+    for _ in 0..100 {
+        queued = sqlx::query_as::<_, (Value, chrono::DateTime<chrono::Utc>)>(
+            "SELECT payload, next_attempt_at FROM maxplayer_webhook_outbox \
+             WHERE community_id = $1 AND pubkey = $2 AND event = 'team.message'",
+        )
+        .bind(h.tenant.community().as_uuid())
+        .bind(alice.public_key().to_bytes().as_slice())
+        .fetch_all(&h.pool)
+        .await
+        .unwrap();
+        if queued.first().is_some_and(|(p, _)| p["coalesced"] == 3) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(queued.len(), 1, "{queued:?}");
+    assert_eq!(queued[0].0["coalesced"], 3);
+    let wait = queued[0].1 - chrono::Utc::now();
+    assert!(
+        wait > chrono::TimeDelta::seconds(20),
+        "due after ~30 s, got {wait:?}"
+    );
+    // Skip the wait; the worker sends one fire naming three messages and the newest id.
+    sqlx::query(
+        "UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE community_id = $1",
+    )
+    .bind(h.tenant.community().as_uuid())
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let worker = tokio::spawn(super::worker::run(Arc::clone(&h.state)));
+    let got = wait_for(&received, 2).await;
+    let text = routine_fire(token, &got[1]);
+    assert!(text.contains("3 new messages in team"), "{text}");
+    assert!(text.contains(&last.id.to_hex()), "{text}");
+    assert!(
+        !text.contains("secret words"),
+        "message text never leaves: {text}"
+    );
+
+    // A 5xx is not retried: one request, then the delivery is failed.
+    status.store(503, Ordering::SeqCst);
+    h.message(&bob, team);
+    // Fan-out is asynchronous: wait for the new row, then skip its 30 s window.
+    let mut moved = 0;
+    for _ in 0..100 {
+        moved = sqlx::query("UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE community_id = $1 AND state = 'pending'")
+            .bind(h.tenant.community().as_uuid())
+            .execute(&h.pool)
+            .await
+            .unwrap()
+            .rows_affected();
+        if moved > 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(moved, 1);
+    let _ = wait_for(&received, 3).await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    assert_eq!(
+        received.lock().unwrap().len(),
+        3,
+        "a 503 after sending is not retried"
+    );
+    worker.abort();
+
+    // Back to generic: the token is dropped and a new secret is generated and returned once.
+    let (code, generic) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "url": "https://hooks.example/x", "preset": "generic" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::OK, "{generic}");
+    assert_eq!(generic["preset"], "generic");
+    assert_eq!(generic["token_set"], false);
+    assert!(
+        generic["secret"].as_str().unwrap().starts_with("mpwh_"),
+        "{generic}"
+    );
+    let stored = h
+        .state
+        .db
+        .maxplayer_get_webhook(h.tenant.community(), &alice.public_key().to_bytes())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.token_enc, None);
+    let (code, _) = h
+        .post(&alice, super::api::PATH_ROTATE, json!({ "grace_secs": 0 }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "a generic webhook rotates again");
+}
