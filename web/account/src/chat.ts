@@ -314,15 +314,23 @@ export class ChatPage {
     this.membershipSince = this.liveSince();
     const complete = await this.readMembership(true);
     this.recompute();
-    this.discovered = true;
     this.subscribeMembership();
     await this.loadNewest();
     this.subscribeInbox();
-    this.renderSidebar();
     const wanted = this.hashTeam();
-    if (wanted) this.open(wanted);
-    else this.renderRoom();
-    if (complete && !this.stopped) await this.onboard(wanted);
+    // Empty membership is provisional until setup finishes. Live membership updates
+    // can redraw the sidebar during creation, so keep the loading flag until then.
+    if (!wanted && complete && !this.stopped) await this.onboard(null);
+    if (this.stopped) return;
+    this.discovered = true;
+    this.renderSidebar();
+    const target = this.hashTeam();
+    if (target && target !== this.room?.channel) {
+      this.open(target);
+      if (complete) await this.onboard(target);
+    } else if (!this.room && !this.roomWhy) {
+      this.renderRoom();
+    }
   }
 
   private connect: ConnectCard | null = null;

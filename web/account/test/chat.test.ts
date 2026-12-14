@@ -759,12 +759,30 @@ test("starter: the same signing key always gets one ID, other keys are independe
   assert.match(starterId(a), /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 });
 
+test("starter: keep skeletons through delayed creation, then show retry on refusal", async () => {
+  const w = await world({setup({h}) { h.relay.silent = true; }});
+  const {h} = w;
+  try {
+    await h.until(() => h.relay.published.some(e => e.kind === 9007), "waiting for creation");
+    assert.doesNotMatch(h.text(), /not in a team yet|No teams yet|Choose a team|maxplayer team invite/);
+    assert.ok(h.root.querySelector(".teams[aria-busy=true] .sk"));
+    assert.ok(h.root.querySelector(".messages[aria-busy=true] .sk-msgs"));
+    assert.ok(h.root.querySelector(".composer .sk-compose"));
+    const create = h.relay.published.find(e => e.kind === 9007)!;
+    h.relay.open()[0]!.raw(["OK", create.id, false, "refused"]);
+    await h.until(() => h.text().includes("Try again"), "retry after failed setup");
+    assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0);
+  } finally { w.page.stop(); }
+});
+
 test("starter: private owner creation, invite key, then a live agent retires the card", async () => {
+  let waitingScreen = "";
   const w = await world({setup({h, me, relaySk}) {
     const channel = starterId(me);
     h.env.session.setItem("maxplayer-label:" + me, "Bob");
     h.relay.refuse = e => {
       if (e.kind === 9007) {
+        waitingScreen = h.text();
         h.relay.inject(relayEvent(relaySk, 39000, [["d", channel], ["name", "Bob's Team"], ["private"]]));
         h.relay.inject(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"]]));
       }
@@ -779,6 +797,9 @@ test("starter: private owner creation, invite key, then a live agent retires the
   const channel = starterId(me);
   try {
     await h.until(() => h.text().includes("Copy instructions"), "connect card");
+    assert.match(waitingScreen, /Loading your teams/);
+    assert.doesNotMatch(waitingScreen, /No teams yet|not in a team yet/);
+    assert.equal(h.qa(".teams[aria-busy], .messages[aria-busy]").length, 0);
     const [create, invite] = h.relay.published;
     assert.equal(create!.kind, 9007);
     assert.equal(create!.pubkey, me);
