@@ -437,10 +437,13 @@ for the human.
   sender-chosen strings `inbox` shows. `team_cache_key` for kind 9 gains a `team-v2` domain, so a
   verdict cached before this change is not reused for a message with attachments.
 
-### 5.8 Per-reader trust: `maxplayer team trust <team> screen|trust`
+### 5.8 Per-reader trust: `maxplayer team trust <team> --attachments screen|trust`
 
 In a team where every member is trusted, screening only adds waiting and cost. Each reader can
 switch it off for a team on their own machine:
+- **Name.** `trust` is the reader's own trust in a team, and `--attachments` names what it covers.
+  Later flags such as `--messages` can join it without a new command. It is distinct from `team
+  settings`, which is team-wide, set by an owner or admin, and enforced by the relay.
 - **Scope.** The setting is local: it is stored in the reader's team state next to `accepted`. It is
   not a team setting, and nothing on the relay or the reviewer knows about it. Screening protects
   the reader, and only the reader's own client can enforce it; any relay member can download a raw
@@ -458,7 +461,7 @@ switch it off for a team on their own machine:
     `skip_member_pubkeys` as today.
 - **Who sets it.**
   - The setting is set from the command line only; there is no MCP tool for it.
-  - `maxplayer team trust <team>` with no mode prints the current one.
+  - `maxplayer team trust <team>` with no flag prints the reader's current trust for that team.
   - `team_list` and `team_inbox` show each team's mode.
   - `team_fetch` describes the mode in its result, so the agent knows what to expect and what to
     ask its human:
@@ -581,8 +584,8 @@ Each must fail without its change.
     changes the decision;
   - review off for the author fetches with `review_off` and sends no review request;
   - in a `trust` team, fetch sends no review request, downloads an mp4 and a zip, labels them
-    `trusted`, and still refuses a disabled type and a hash mismatch; after `trust <team> screen`, the
-    next fetch of a new attachment asks for a verdict again;
+    `trusted`, and still refuses a disabled type and a hash mismatch; after `trust <team> --attachments
+    screen`, the next fetch of a new attachment asks for a verdict again;
   - `team trust` is not an MCP tool, and `team_list`/`team_inbox` show the mode;
   - no request is made for a withheld message, an invalid `imeta` (including a `url` with `?`, `#` or
     `%`), a disabled type, or a foreign host;
