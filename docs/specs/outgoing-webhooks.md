@@ -150,7 +150,7 @@ the file a generated secret went to (`secret_file`) or a supplied one came from
 ## 7. Deployment
 
 Registrations and delivery live in the relay (migration 100029, nix `webhooks` flag), in one
-release. Presets add migration 100030 ([webhook-presets.md](webhook-presets.md) §6). Rolling back past it is not supported without manual steps: with
+release. Presets add migration 100031 ([webhook-presets.md](webhook-presets.md) §6). Rolling back past it is not supported without manual steps: with
 `BUZZ_AUTO_MIGRATE=1` an older relay refuses to boot because 100029 is applied and unknown to
 it (SQLx `VersionMissing`). To roll back anyway, set `BUZZ_AUTO_MIGRATE=0` for the older
 release; community deletion then refuses to run until the relay is deployed forward again,

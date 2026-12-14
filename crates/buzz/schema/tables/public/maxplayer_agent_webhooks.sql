@@ -1,4 +1,4 @@
--- MAXPLAYER: outgoing agent webhooks, created by migration 100029; presets added by 100030
+-- MAXPLAYER: outgoing agent webhooks, created by migration 100029; presets added by 100031
 -- (maxplayerai docs/specs/outgoing-webhooks.md). Keep desired-state parity with the
 -- embedded SQLx migration path. No foreign keys (docs/database.md Rule 2).
 CREATE TABLE maxplayer_agent_webhooks (

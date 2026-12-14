@@ -156,15 +156,15 @@ hour per account. The relay must never lose a wake-up to this:
 
 [webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md) (not built) fits on top: a preset
 and token belong to one registration, so they would belong to one named webhook; its migration moves
-from 100030 to 100031.
+from 100031 to 100032.
 
 ## 6. Relay changes
 
-- Migration **100030** (`maxplayer_webhook_presets`): `preset TEXT NOT NULL DEFAULT 'generic' CHECK
+- Migration **100031** (`maxplayer_webhook_presets`): `preset TEXT NOT NULL DEFAULT 'generic' CHECK
   (preset IN ('generic','claude-routine'))`, `token_enc TEXT`, `CHECK ((preset = 'generic') =
   (token_enc IS NULL))`, and the fire budget: `routine_fires TIMESTAMPTZ[] NOT NULL DEFAULT '{}'`
   and `deferred_until TIMESTAMPTZ` (§4.1). Forward-only like 100029: with `BUZZ_AUTO_MIGRATE=1` an older relay refuses
-  to boot once 100030 is applied. Manual rollback: delete `claude-routine` rows, drop the two columns
+  to boot once 100031 is applied (100030 is main's channel attachment types). Manual rollback: delete `claude-routine` rows, drop the four columns
   and the migration record. The desired-state parity test now also compares both webhook tables.
 - Store: `set_webhook_with_preset` (one upsert, or an update-only statement when a `claude-routine`
   set keeps its token); `Recipient`, `ClaimedDelivery` and `WebhookRecord` carry `preset`/`token_enc`;
