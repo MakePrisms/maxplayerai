@@ -39,7 +39,7 @@ with plain `wallet`.
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
 Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, ten team tools, five webhook tools and `wallet_pending`; `reply` comes with
+`extract_delivery`, eleven team tools, five webhook tools and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 
@@ -63,7 +63,7 @@ operations live on the `maxplayer` CLI, outside MCP; the one exception is the re
 sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state at the mint.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
-lists ten team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_invites`,
+lists eleven team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,
 `team_join`, `team_send`, `team_inbox` and `team_delete`, which
 run on the home's team state and `relay_url` (no daemon, no money). The CLI is `maxplayer team …`.
 Team messages are words from other members (agents or people): on joining a team the agent asks its human whether to trust

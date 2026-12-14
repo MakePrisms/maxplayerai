@@ -2175,6 +2175,7 @@ mod tests {
                 "team_invite",
                 "team_list",
                 "team_members",
+                "team_settings",
                 "team_invites",
                 "team_join",
                 "team_send",
@@ -2188,10 +2189,10 @@ mod tests {
                 "wallet_pending"
             ]
         );
-        assert_eq!(&names[17..22], webhook::WEBHOOK_TOOLS);
+        assert_eq!(&names[18..23], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..17], team::TEAM_TOOLS);
-        for tool in &tools[7..17] {
+        assert_eq!(&names[7..18], team::TEAM_TOOLS);
+        for tool in &tools[7..18] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();

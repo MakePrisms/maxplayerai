@@ -1427,6 +1427,45 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
     assert!(err.to_string().contains("no member list"), "{err}");
 }
 
+/// MAXPLAYER: a team's attachment setting is the newest relay-signed channel metadata's
+/// `attachments` tag: absent tag = a relay without the setting, bare = none, values kept in the
+/// relay's order and unknown ones dropped; another signer or channel never counts.
+/// Mutation: read the oldest metadata, or keep unknown values → RED.
+#[test]
+fn team_attachments_reads_the_newest_relay_signed_setting() {
+    let (relay, forger) = (Keys::generate(), Keys::generate());
+    let key = relay.public_key().to_hex();
+    let meta = |k: &Keys, d: &str, tags: Vec<Vec<&str>>, at: u64| {
+        let mut all = vec![vec!["d", d]];
+        all.extend(tags);
+        signed(k, 39000, all, at)
+    };
+    assert_eq!(team_attachments(&[], &key, CH), None, "no metadata");
+    let without = vec![meta(&relay, CH, vec![vec!["name", "crew"]], 100)];
+    assert_eq!(team_attachments(&without, &key, CH), Some(None), "a relay without the setting");
+    let events = vec![
+        meta(&relay, CH, vec![vec!["attachments", "image"]], 100),
+        meta(&relay, CH, vec![vec!["attachments", "file", "bogus", "image"]], 200),
+        meta(&forger, CH, vec![vec!["attachments", "video"]], 300),
+        meta(&relay, OTHER, vec![vec!["attachments", "audio"]], 300),
+    ];
+    assert_eq!(team_attachments(&events, &key, CH), Some(Some(vec!["image".into(), "file".into()])));
+    let none = vec![meta(&relay, CH, vec![vec!["attachments", "image"]], 100), meta(&relay, CH, vec![vec!["attachments"]], 200)];
+    assert_eq!(team_attachments(&none, &key, CH), Some(Some(vec![])));
+}
+
+/// `--attachments`: a comma list of the four types without repeats, or `none` alone, returned in
+/// the relay's order. Mutation: accept a repeat or an unknown word → RED.
+#[test]
+fn attachment_lists_parse_strictly() {
+    assert_eq!(parse_attachment_list("file,image").unwrap(), ["image", "file"]);
+    assert_eq!(parse_attachment_list(" audio , video ").unwrap(), ["video", "audio"]);
+    assert!(parse_attachment_list("none").unwrap().is_empty());
+    for bad in ["", "pdf", "image,image", "none,image", "Image", "image,"] {
+        assert!(parse_attachment_list(bad).is_err(), "{bad:?}");
+    }
+}
+
 /// A team's own name is the newest channel metadata the relay key signed for that channel, and
 /// only a plain one: another signer, another channel or a non-plain name never shows.
 #[test]

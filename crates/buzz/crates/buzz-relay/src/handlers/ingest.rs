@@ -2714,11 +2714,14 @@ struct ChannelCreateRequest {
     members: Vec<Vec<u8>>,
 }
 
+/// `channel` is `None` for an event with no channel, `Some(None)` for a
+/// channel event whose channel row does not exist (yet).
 async fn validate_event_imeta(
     tenant: &TenantContext,
     state: &AppState,
     event: &Event,
     tenant_media_base: &str,
+    channel: Option<Option<&buzz_db::channel::ChannelRecord>>,
 ) -> Result<(), IngestError> {
     let imeta_tags: Vec<Vec<String>> = event
         .tags
@@ -2729,11 +2732,55 @@ async fn validate_event_imeta(
     if !imeta_tags.is_empty() {
         crate::api::validate_imeta_tags(&imeta_tags, tenant_media_base)
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
+        // MAXPLAYER: before the blob lookups, so a refused type costs no
+        // storage reads. Sound on the claimed `m`: `verify_imeta_blobs` then
+        // refuses any `m` that differs from the stored blob's MIME.
+        if let Some(channel) = channel {
+            check_attachment_types(channel, &imeta_tags)?;
+        }
         crate::api::verify_imeta_blobs(tenant, &imeta_tags, &state.media_storage)
             .await
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
     Ok(())
+}
+
+/// MAXPLAYER: refuse a channel event whose `imeta` tags name an attachment
+/// type the channel does not accept (docs/specs/team-attachment-setting.md).
+/// Runs on the claimed `m` before `verify_imeta_blobs`, which then holds each
+/// `m` to the MIME recorded for the stored blob. DM channels accept every type. A
+/// channel event without a channel row (none exists yet) accepts none.
+fn check_attachment_types(
+    channel: Option<&buzz_db::channel::ChannelRecord>,
+    imeta_tags: &[Vec<String>],
+) -> Result<(), IngestError> {
+    use buzz_core::channel::{attachment_type_for_mime, ATTACHMENT_TYPES};
+    if channel.is_some_and(|c| c.channel_type == buzz_db::channel::ChannelType::Dm.as_str()) {
+        return Ok(());
+    }
+    let allowed = channel.map(|c| c.attachment_types.as_slice()).unwrap_or_default();
+    let used: Vec<&str> = imeta_tags
+        .iter()
+        .map(|tag| {
+            let mime = tag
+                .iter()
+                .skip(1)
+                .find_map(|part| part.strip_prefix("m "))
+                .unwrap_or_default();
+            attachment_type_for_mime(mime)
+        })
+        .collect();
+    let disabled: Vec<&str> = ATTACHMENT_TYPES
+        .into_iter()
+        .filter(|t| used.contains(t) && !allowed.iter().any(|a| a == t))
+        .collect();
+    if disabled.is_empty() {
+        Ok(())
+    } else {
+        Err(IngestError::Rejected(
+            buzz_core::channel::attachments_disabled_refusal(&disabled),
+        ))
+    }
 }
 
 async fn ingest_event_inner(
@@ -3381,7 +3428,8 @@ async fn ingest_event_inner(
     if kind_u32 == buzz_core::kind::KIND_ARTIFACT {
         let base =
             crate::api::media::media_base_url_for_tenant(&state.config.relay_url, tenant.host());
-        validate_event_imeta(tenant, state, &event, &base).await?;
+        let channel = channel_id.map(|_| channel_row.as_ref());
+        validate_event_imeta(tenant, state, &event, &base, channel).await?;
         let result = super::artifact::accept(state, tenant, &event, &auth).await?;
         if let Some(ch_id) = channel_id {
             emit(
@@ -3645,7 +3693,8 @@ async fn ingest_event_inner(
             .map_err(|e| IngestError::Rejected(format!("invalid: {e}")))?;
     }
 
-    validate_event_imeta(tenant, state, &event, &tenant_media_base).await?;
+    let channel = channel_id.map(|_| channel_row.as_ref());
+    validate_event_imeta(tenant, state, &event, &tenant_media_base, channel).await?;
 
     // A pin command's `e` tag names its target, not a thread parent.
     let thread_meta = if kind_u32 != KIND_SOLO_MEMBER_ROLE
@@ -9076,3 +9125,110 @@ mod postgres_tests {
             .await;
     }
 }
+
+/// MAXPLAYER: the per-channel attachment-type check
+/// (docs/specs/team-attachment-setting.md).
+#[cfg(test)]
+mod attachment_type_tests {
+    use super::check_attachment_types;
+    use buzz_db::channel::ChannelRecord;
+
+    fn channel(channel_type: &str, types: &[&str]) -> ChannelRecord {
+        let now = chrono::Utc::now();
+        ChannelRecord {
+            id: uuid::Uuid::nil(),
+            name: "team".into(),
+            channel_type: channel_type.into(),
+            visibility: "private".into(),
+            description: None,
+            canvas: None,
+            created_by: vec![1; 32],
+            created_at: now,
+            updated_at: now,
+            archived_at: None,
+            deleted_at: None,
+            nip29_group_id: None,
+            topic_required: false,
+            max_members: None,
+            topic: None,
+            topic_set_by: None,
+            topic_set_at: None,
+            purpose: None,
+            purpose_set_by: None,
+            purpose_set_at: None,
+            ttl_seconds: None,
+            ttl_deadline: None,
+            labels: Vec::new(),
+            join_role: "member".into(),
+            unlisted: false,
+            auto_join: false,
+            attachment_types: types.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    fn imeta(mime: &str) -> Vec<String> {
+        vec![
+            "imeta".into(),
+            "url https://relay.example/media/aa.bin".into(),
+            format!("m {mime}"),
+            "x aa".into(),
+            "size 1".into(),
+        ]
+    }
+
+    fn refusal(channel: Option<&ChannelRecord>, tags: &[Vec<String>]) -> Option<String> {
+        check_attachment_types(channel, tags)
+            .err()
+            .map(|e| format!("{e:?}"))
+    }
+
+    /// A team with none refuses every type, naming it; enabled types pass;
+    /// a mixed event names only the disabled types, in publishing order.
+    /// Mutation: skip the check, or classify by the url extension → RED.
+    #[test]
+    fn refuses_types_the_channel_does_not_accept() {
+        let none = channel("stream", &[]);
+        let msg = refusal(Some(&none), &[imeta("image/png")]).expect("refused");
+        assert!(
+            msg.contains(
+                "restricted: image attachments are disabled in this team; a team owner or admin can enable them"
+            ),
+            "{msg}"
+        );
+        let images = channel("stream", &["image"]);
+        assert_eq!(refusal(Some(&images), &[imeta("image/png")]), None);
+        let msg = refusal(Some(&images), &[imeta("application/pdf")]).expect("refused");
+        assert!(msg.contains("restricted: file attachments are disabled"), "{msg}");
+        let msg = refusal(
+            Some(&none),
+            &[imeta("application/pdf"), imeta("video/mp4"), imeta("image/png")],
+        )
+        .expect("refused");
+        assert!(
+            msg.contains("restricted: image, video and file attachments are disabled"),
+            "{msg}"
+        );
+        let msg = refusal(Some(&images), &[imeta("image/png"), imeta("video/mp4")])
+            .expect("refused");
+        assert!(msg.contains("restricted: video attachments are disabled"), "{msg}");
+        let all = channel("forum", &["image", "video", "audio", "file"]);
+        assert_eq!(
+            refusal(
+                Some(&all),
+                &[imeta("image/gif"), imeta("video/mp4"), imeta("text/csv")]
+            ),
+            None
+        );
+    }
+
+    /// DMs keep today's behavior; a channel event with no channel row (a
+    /// create) accepts none. Mutation: drop the DM exemption, or treat a
+    /// missing row as "all" → RED.
+    #[test]
+    fn dms_accept_everything_and_a_missing_row_nothing() {
+        let dm = channel("dm", &[]);
+        assert_eq!(refusal(Some(&dm), &[imeta("application/zip")]), None);
+        assert!(refusal(None, &[imeta("image/png")]).is_some());
+    }
+}
+

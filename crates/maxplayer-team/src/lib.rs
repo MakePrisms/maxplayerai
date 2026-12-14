@@ -97,6 +97,8 @@ pub const WATCH_REVIEW_WAIT: Duration = Duration::from_secs(5);
 pub const WATCH_LOCK_WAIT: Duration = Duration::from_secs(30);
 /// A relay client's shutdown is bounded: a half-open socket must not keep a watch from retrying.
 const CLIENT_SHUTDOWN_WAIT: Duration = Duration::from_secs(2);
+/// How long `settings --attachments` waits for the relay's channel metadata to show the new set.
+const SETTINGS_CONFIRM_WAIT: Duration = Duration::from_secs(10);
 const LOCK_BUSY: &str =
     "team state is busy (another `maxplayer team` command, such as `watch`, holds it); retry shortly";
 /// `watch` rewrites `team/watch-status.json` at least this often while it runs.
@@ -663,7 +665,13 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
 /// rule (as [`profile_names`]), else `Some(None)`. `None` when there is no such metadata. Each
 /// event's signature is checked here.
 pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<String>> {
-    let newest = events
+    let newest = newest_metadata(events, relay_pubkey, channel)?;
+    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+}
+
+/// The newest channel metadata (39000) of `channel` signed by `relay_pubkey`, its signature checked.
+fn newest_metadata<'a>(events: &'a [Event], relay_pubkey: &str, channel: &str) -> Option<&'a Event> {
+    events
         .iter()
         .filter(|e| {
             e.kind.as_u16() == CHANNEL_METADATA_KIND
@@ -674,8 +682,43 @@ pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<
         .fold(None::<&Event>, |best, e| match best {
             Some(b) if !newer(e, b) => Some(b),
             _ => Some(e),
-        })?;
-    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+        })
+}
+
+/// The relay's channel-metadata tag naming the attachment types a team accepts
+/// (`docs/specs/team-attachment-setting.md`); a bare tag means none.
+pub const ATTACHMENTS_TAG: &str = "attachments";
+/// Every attachment type, in the order the relay publishes them.
+pub const ATTACHMENT_TYPES: [&str; 4] = ["image", "video", "audio", "file"];
+
+/// A team's attachment setting from its newest relay-signed channel metadata (39000): `None` when
+/// there is no such metadata, `Some(None)` when it has no attachments tag (a relay without the
+/// setting), else the types it names, in [`ATTACHMENT_TYPES`] order. A value this client does not
+/// know is left out, so only the four fixed words are ever shown. Each event's signature is checked.
+pub fn team_attachments(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<Vec<String>>> {
+    let newest = newest_metadata(events, relay_pubkey, channel)?;
+    let tag = newest.tags.iter().find(|t| t.as_slice().first().map(String::as_str) == Some(ATTACHMENTS_TAG));
+    Some(tag.map(|t| {
+        let values = &t.as_slice()[1..];
+        ATTACHMENT_TYPES.iter().filter(|ty| values.iter().any(|v| v == *ty)).map(|ty| ty.to_string()).collect()
+    }))
+}
+
+/// `--attachments`: a comma list of [`ATTACHMENT_TYPES`] (no repeats), or `none` alone; returned in
+/// the relay's order.
+pub fn parse_attachment_list(arg: &str) -> Result<Vec<String>> {
+    const USAGE: &str = "--attachments takes a comma list of image, video, audio and file, or none";
+    if arg == "none" {
+        return Ok(Vec::new());
+    }
+    let mut seen = [false; ATTACHMENT_TYPES.len()];
+    for value in arg.split(',').map(str::trim) {
+        match ATTACHMENT_TYPES.iter().position(|t| *t == value) {
+            Some(i) if !seen[i] => seen[i] = true,
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(ATTACHMENT_TYPES.iter().zip(seen).filter(|(_, on)| *on).map(|(t, _)| t.to_string()).collect())
 }
 
 /// A role as the relay names it, when it is plain lowercase text (at most 16 of `a-z` or `_`).
@@ -1588,6 +1631,66 @@ impl Home {
         // time shown, the list reads in order. Stable, so equal times keep the relay's order.
         members.sort_by_key(|m| m.joined_at.unwrap_or(u64::MAX));
         Ok((Roster { members, incomplete, team_name: None }, team_name(&lists, relay_key, channel)))
+    }
+    /// `settings <team>`: the team's attachment setting as the relay publishes it in its signed
+    /// channel metadata (39000). `None`: the relay does not publish one (a relay without the setting).
+    pub async fn settings(&self, team: &str) -> Result<(Team, Option<Vec<String>>)> {
+        let t = self.load()?.resolve(team)?.clone();
+        if self.past_deadline() {
+            return Err("ran out of time; the settings were not read".into());
+        }
+        let (key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        let client = client?;
+        let read = match key {
+            Ok(key) => self.attachments_on(&client, &t.channel, &key).await,
+            Err(e) => Err(format!("could not read the relay's key: {e}").into()),
+        };
+        close(client).await;
+        Ok((t, read?))
+    }
+    /// `settings <team> --attachments <types>`: ask the relay to accept exactly `types` (a kind 9002
+    /// `attachments` tag; the relay allows only a team owner or admin), then wait up to 10 s for its
+    /// signed channel metadata to show the new set. Returns the set it then shows (`None`: no setting
+    /// published) and whether that is `types`.
+    pub async fn set_attachments(&self, team: &str, types: &[String]) -> Result<(Team, Option<Vec<String>>, bool)> {
+        let t = self.load()?.resolve(team)?.clone();
+        let (key, client) = tokio::join!(
+            maxplayer_core::relay_info::fetch_relay_pubkey(&self.relay, self.read_wait()),
+            self.connected()
+        );
+        let client = client?;
+        let result = async {
+            let key = key.map_err(|e| format!("could not read the relay's key: {e}"))?;
+            let mut tag = vec![ATTACHMENTS_TAG.to_string()];
+            tag.extend(types.iter().cloned());
+            self.publish(&client, 9002, "", vec![vec!["h".into(), t.channel.clone()], tag]).await?;
+            let until = std::time::Instant::now() + SETTINGS_CONFIRM_WAIT;
+            loop {
+                let shown = self.attachments_on(&client, &t.channel, &key).await?;
+                if shown.as_deref() == Some(types) || std::time::Instant::now() >= until || self.past_deadline() {
+                    let confirmed = shown.as_deref() == Some(types);
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>((shown, confirmed));
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+        }
+        .await;
+        close(client).await;
+        let (shown, confirmed) = result?;
+        Ok((t, shown, confirmed))
+    }
+    async fn attachments_on(&self, client: &Client, channel: &str, relay_key: &str) -> Result<Option<Vec<String>>> {
+        let author = PublicKey::from_hex(relay_key).map_err(|_| "the relay's key is not a public key")?;
+        let events: Vec<Event> = client
+            .fetch_events(Filter::new().kind(Kind::Custom(CHANNEL_METADATA_KIND)).author(author).identifier(channel), self.read_wait())
+            .await?
+            .into_iter()
+            .collect();
+        team_attachments(&events, relay_key, channel)
+            .ok_or_else(|| "the relay returned no metadata for this team: it was deleted or you are no longer in it".into())
     }
     /// Keep a joined team's relay name (`read`, from [`team_name`]) in local state for `list`,
     /// and return the name to show: the one read, or, when the relay returned no metadata (e.g.

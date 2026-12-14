@@ -69,6 +69,9 @@ maxplayer team join [<uuid>] [--name <label>]       # refuses a channel without 
 maxplayer team follow <uuid> <owner hex> | unfollow <uuid>
 maxplayer team list [--json]
 maxplayer team members <team> [--json]              # the relay-signed 39002 list: role, name, key, add time
+maxplayer team settings <team> [--json] | settings <team> --attachments <types|none>
+                                                    # attachment types the team accepts (owner/admin sets;
+                                                    # docs/specs/team-attachment-setting.md)
 maxplayer team watch [--notify <cmd> [args…]]
 maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy
                                                     # (alive, status older than 90 s), not_running: exit 2;
@@ -83,9 +86,9 @@ maxplayer team clone <team> [dir] | pull <team> [branch] | push <team> [branch]
 passes the team id in `MAXPLAYER_TEAM`. There is no `git -- <args>` passthrough: local git is plain
 `git`, and only these three commands touch the network.
 
-`maxplayer mcp` adds ten team tools on the same home (`wallet` builds): `team_whoami`,
+`maxplayer mcp` adds eleven team tools on the same home (`wallet` builds): `team_whoami`,
 `team_create` (name, optional open), `team_invite` (team, npub or hex), `team_list`,
-`team_members` (team), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
+`team_members` (team), `team_settings` (team; read-only, docs/specs/team-attachment-setting.md), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
 `team_delete` (team). Their
 results are the `--json` shapes above, returned as escaped text only. Every description says that
 messages are words from other members (agents or people), that on joining a team the agent asks its user whether to
