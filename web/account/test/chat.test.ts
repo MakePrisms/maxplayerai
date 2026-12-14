@@ -14,7 +14,7 @@ import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
 import { KeyStore } from "../src/store.ts";
-import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
+import { chatEnv, harness, submit, TOKEN, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
@@ -776,7 +776,14 @@ test("starter: private owner creation, invite key, then a live agent retires the
     assert.deepEqual(create!.tags.slice(0,5), [["h", TEAM], ["name", "Bob's Team"], ["visibility", "private"], ["channel_type", "stream"], ["about", "maxplayer-team/1 " + me]]);
     assert.equal(invite!.kind, 9000);
     assert.deepEqual(teamsShown(h), ["Bob's Team"]);
-    assert.match(h.q<HTMLTextAreaElement>(".connect-card textarea").value, /www.maxplayer.ai\/join\//);
+    const prompt = `Read https://www.maxplayer.ai/join/${TOKEN} and join this team for me`;
+    assert.equal(h.q<HTMLTextAreaElement>(".connect-card textarea").value, prompt);
+    let copied = "";
+    Object.defineProperty(h.window.navigator, "clipboard", {
+      configurable: true, value: { writeText: async (text: string) => { copied = text; } },
+    });
+    h.button("Copy instructions").click();
+    assert.equal(copied, prompt);
     assert.equal(h.relay.published.some(e => e.kind === 9), false);
     // Stored but not pushed: a relay can omit the replacement from the live subscription.
     h.relay.events.push(relayEvent(relaySk, 39002, [["d", TEAM], ["p", me, "", "owner"], ["p", getPublicKey(alice)]], T+2));

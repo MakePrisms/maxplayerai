@@ -137,9 +137,9 @@ export class ConnectCard {
       }
       return card;
     }
-    const instructions = "Join my Maxplayer team using this link: " + l.link +
-      "\nIf your agent key isn't linked yet, walk me through Maxplayer account linking first. Then join and say hello.";
-    const text = h(doc, "textarea", { readonly: true, rows: 4, "aria-label": "Invite instructions", value: instructions });
+    // Same prompt as web/app/src/site/join-link.ts. The linked page handles setup.
+    const instructions = `Read ${l.link} and join this team for me`;
+    const text = h(doc, "textarea", { readonly: true, rows: 3, "aria-label": "Invite instructions", value: instructions });
     const button = h(doc, "button", {type: "button", class: "btn primary"}, "Copy instructions");
     button.onclick = async () => {
       if (!this.valid(l)) return this.expire();
