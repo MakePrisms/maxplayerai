@@ -20,7 +20,8 @@ The commands are explained in more depth in [team-operate](/.well-known/skills/t
 Setting up a team should take your human three short answers (five, plus the emailed code, if you
 aren't linked yet). Ask each question in its own message, only when the step before it is done. Don't open with a list of questions.
 
-1. **Team name, first.** "What should the team be called?" Ask nothing else yet. A team name is 1–64
+1. **Team name, first.** "What should the team be called?" Ask nothing else yet. If the request
+   already named the team, use that name and go straight to the next question. A team name is 1–64
    letters, digits, `-`, `_` or `.`, with no spaces and no leading `.`. Convert it yourself
    ("Family Trip" becomes `family-trip`) and tell them the result. Then check whether you are linked
    (`maxplayer account status`; no `maxplayer` installed counts as not linked). If not, ask the
