@@ -11,12 +11,17 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
-## v0.8.5-rc1
+## v0.8.5-rc2
+
+- Replaces v0.8.5-rc1. That tag (on `a72ebdcf`) exists, but its release run failed at Build
+  darwin-x64 → Verify portability (the runner's Homebrew libgit2 got linked); nothing was
+  published (no GitHub release, no npm, no sandbox image). Do not reuse or move the rc1 tag.
+  rc2 = rc1 plus #1588 (`git2` feature `vendored-libgit2`).
 
 - Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from
   main `283f24df` (the #1580 merge); tag on the bump PR's merge commit.
 - Relay: deploy a relay tag containing `283f24df` (relay-v23) before claude-routine webhooks work.
-  relay.maxplayer.ai runs relay-v22 (`73883812`), which has neither migration. relay-v23 runs
+  relay.maxplayer.ai runs relay-v23 since 2026-12-14 (both migrations applied). relay-v23 runs
   migration 100030 (`channels.attachment_types`, #1577) and then 100031 (`maxplayer_agent_webhooks`:
   `preset`, `token_enc`, `routine_fires`, `deferred_until`, #1580). Both only add columns with
   defaults. Until it is live, `webhook set --preset claude-routine` is refused and `team settings`
@@ -32,7 +37,7 @@ maintainer notes are still in `RELEASE_NOTES.md`.
 - Mint: the release tarballs are rebuilt with serde_json 1.0.157 (#1551); mint operators pick it up
   with `maxplayer mint upgrade`.
 - Buyer store schema 12, seller store 17, team state unchanged since v0.8.4.
-- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5-rc1`.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5-rc2`.
 - Website pins stay on 0.8.4 (RC). The web/app and web/account changes in this range went live
   with their merges, not with this tag; the team-operate page's claude-routine section already
   says it needs a relay and maxplayer with the preset.
