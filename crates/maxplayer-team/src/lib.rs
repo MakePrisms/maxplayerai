@@ -662,11 +662,27 @@ pub fn profile_names(events: &[Event]) -> BTreeMap<String, String> {
 /// A team's own name: the `name` tag of the newest channel metadata (NIP-29 kind 39000) of
 /// `channel` signed by `relay_pubkey` (hex). The relay copies it from the creator's 9007 (or a
 /// later metadata edit), so it is the creator's words: kept only when it passes the account-label
-/// rule (as [`profile_names`]), else `Some(None)`. `None` when there is no such metadata. Each
+/// rule plus ASCII apostrophes, else `Some(None)`. `None` when there is no such metadata. Each
 /// event's signature is checked here.
 pub fn team_name(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Option<String>> {
     let newest = newest_metadata(events, relay_pubkey, channel)?;
-    Some(tag_value(newest, "name").as_deref().and_then(maxplayer_core::registration::normalize_label))
+    Some(tag_value(newest, "name").as_deref().and_then(normalize_team_name))
+}
+
+/// Team display names allow possessives. Profile labels and local CLI names do not.
+fn normalize_team_name(raw: &str) -> Option<String> {
+    maxplayer_core::registration::normalize_label(&raw.replace('\'', "_"))?;
+    Some(raw.trim().to_owned())
+}
+
+#[test]
+fn starter_team_name() {
+    let name = normalize_team_name(" Bob's Team ").unwrap();
+    assert_eq!(name, "Bob's Team");
+    assert_eq!(label_from_team_name(&name).as_deref(), Some("Bobs-Team"));
+    assert!(normalize_team_name("Bob's <Team>").is_none());
+    assert!(normalize_team_name(&"a".repeat(65)).is_none());
+    assert!(validate_name(&name).is_err());
 }
 
 /// The newest channel metadata (39000) of `channel` signed by `relay_pubkey`, its signature checked.
@@ -2751,10 +2767,10 @@ pub fn default_label(channel: &str) -> &str {
     &channel[..channel.len().min(8)]
 }
 
-/// A local label from a team's own name (already under the account-label rule): runs of spaces
+/// A local label from a team's own name (drop ASCII apostrophes): runs of spaces
 /// become one '-'; None unless [`validate_name`] accepts the result.
 pub fn label_from_team_name(name: &str) -> Option<String> {
-    let label = name.split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
+    let label = name.replace('\'', "").split(' ').filter(|w| !w.is_empty()).collect::<Vec<_>>().join("-");
     validate_name(&label).ok().map(|()| label)
 }
 

@@ -8,6 +8,7 @@
 //! `maxplayer_webhooks` store.
 
 pub(crate) mod api;
+pub mod routine;
 pub mod send;
 pub mod signing;
 pub mod worker;
@@ -43,7 +44,7 @@ pub const SUBSCRIBABLE: [&str; 2] = [EVENT_TEAM_MESSAGE, EVENT_MEMBER_JOINED];
 /// it gets no webhooks and is never an actor.
 pub const DEFAULT_INVITE_PUBKEY: &str =
     "632471e931d6d82aa4c0db89f7d97817ff020fe46d48cd30c93495b5d67b870c";
-/// A `team.message` ping waits this long, so a burst folds into one wake.
+/// A `team.message` ping waits this long, so a burst folds into one wake (every preset).
 pub const COALESCE_SECS: i64 = 2;
 
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";

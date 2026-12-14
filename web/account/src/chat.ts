@@ -1,17 +1,20 @@
 /**
  * The chat page, account.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
  * team's messages live from the relay, names, send and leave. It shares the account page's key
- * (same origin, same IndexedDB) and never calls the signup service: without a key, or with a key
+ * (same origin, same IndexedDB) and uses signed registration calls for first-team setup: without a key, or with a key
  * the relay does not know yet, it sends the person to / and comes back after signup.
  * Everything is injected through ChatEnv so tests can run the real page against fakes.
  */
 import type { WindowNostr } from "nostr-tools/nip07";
 import type { Event } from "nostr-tools/pure";
 import type { Filter } from "nostr-tools/filter";
-import { CHAT_PATH, RETURN_KEY } from "./config.ts";
+import { CHAT_PATH, RETURN_KEY, REGISTRATION_URL } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
-import type { FetchLike } from "./api.ts";
+import { PENDING_JOIN_KEY, SKIP_STARTER_KEY } from "./invite.ts";
+import { ownStarter, ConnectCard, starterId, starterTemplate } from "./starter.ts";
+import { TeamApi } from "./team-api.ts";
+import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
@@ -19,7 +22,7 @@ import { accountSkeleton, chatSkeleton, composerSkeleton, messagesSkeleton, room
 import { KeyStore } from "./store.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
-  MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, validText, candidateChannels,
+  MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, validText, candidateChannels, removedChannels,
   type TeamEntry,
 } from "./teams.ts";
 
@@ -31,7 +34,7 @@ export interface ChatEnv {
   session: Storage;
   local: Storage;
   idb: IDBFactory;
-  /** Only for the relay's NIP-11 document. */
+  /** Relay information and signed onboarding requests. */
   fetch: FetchLike;
   socket: SocketFactory;
   nostr(): WindowNostr | undefined;
@@ -41,6 +44,7 @@ export interface ChatEnv {
   navigate(path: string): void;
   now(): number;
   relayUrl: string;
+  registrationUrl?: string;
   /** maxplayer-team INVITE_PUBKEY, or a test deployment's own invite key. */
   inviteKey?: string;
 }
@@ -254,14 +258,17 @@ export class ChatPage {
     ];
   }
 
-  private async readMembership(all: boolean): Promise<void> {
+  private async readMembership(all: boolean): Promise<boolean> {
+    let complete = true;
+    const incomplete = () => { complete = false; };
     const conn = this.conn!;
-    for (const e of await conn.query(this.mineFilters())) this.memberEvents.set(e.id, e);
+    for (const e of await conn.query(this.mineFilters(), incomplete)) this.memberEvents.set(e.id, e);
     const have = new Set([...this.memberEvents.values()].filter((e) => e.kind === CHANNEL_METADATA_KIND || e.kind === MEMBER_LIST_KIND).map((e) => e.tags.find((t) => t[0] === "d")?.[1]));
     const candidates = [...candidateChannels([...this.memberEvents.values()], this.me)].filter((c) => all || !have.has(c));
     for (const part of chunks(candidates, 100)) {
-      for (const e of await conn.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": part, authors: [this.relayKey] }])) this.memberEvents.set(e.id, e);
+      for (const e of await conn.query([{ kinds: [CHANNEL_METADATA_KIND, MEMBER_LIST_KIND], "#d": part, authors: [this.relayKey] }], incomplete)) this.memberEvents.set(e.id, e);
     }
+    return complete;
   }
 
   private membershipSince = 0;
@@ -305,7 +312,7 @@ export class ChatPage {
 
   private async discover(): Promise<void> {
     this.membershipSince = this.liveSince();
-    await this.readMembership(true);
+    const complete = await this.readMembership(true);
     this.recompute();
     this.discovered = true;
     this.subscribeMembership();
@@ -315,6 +322,112 @@ export class ChatPage {
     const wanted = this.hashTeam();
     if (wanted) this.open(wanted);
     else this.renderRoom();
+    if (complete && !this.stopped) await this.onboard(wanted);
+  }
+
+  private connect: ConnectCard | null = null;
+  private stopped = false;
+
+  private starterRoom(): TeamEntry | undefined {
+    return ownStarter([...this.memberEvents.values()], this.teams, this.me);
+  }
+
+  /** A pending add without readable metadata is not proof of an empty account. */
+  private canStart(): boolean {
+    if (this.stopped || this.teams.length || this.env.session.getItem(PENDING_JOIN_KEY)) return false;
+    const events = [...this.memberEvents.values()];
+    if (this.env.session.getItem(SKIP_STARTER_KEY) === this.me) return false;
+    // Do not recreate a starter the user previously left, even after a previous visit.
+    if (events.some(e => e.kind === 9007 && e.pubkey === this.me &&
+      e.tags.some(([k, v]) => k === "client" && v === "starter-v1"))) return false;
+    const removed = removedChannels(events, this.relayKey, this.me);
+    return !events.some(e => (e.kind === 9000 || (e.kind === MEMBER_ADDED_NOTICE_KIND && e.pubkey === this.relayKey))
+      && e.tags.some(([k, v]) => k === "p" && v === this.me)
+      && e.tags.some(([k, v]) => k === "h" && v && !removed.has(v)));
+  }
+
+  private async onboard(wanted: string | null): Promise<void> {
+    const api = new TeamApi(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
+    let team = this.starterRoom();
+    if (!team) {
+      if (wanted || !this.canStart()) return;
+      try {
+        const channel = starterId(this.me);
+        const label = this.env.session.getItem("maxplayer-label:" + this.me) ??
+          profileNames(await this.conn!.query([{kinds: [0], authors: [this.me], limit: 1}])).get(this.me) ?? null;
+        // A pending invite may have arrived while reading the profile. Do not create on
+        // an incomplete read or over an existing membership. Reuse the key-specific UUID on retry.
+        if (!await this.readMembership(true)) return;
+        this.recompute();
+        if (!this.canStart()) return;
+        const create = await this.signer!.sign(starterTemplate(channel, this.me, label, Math.floor(this.env.now()/1000)));
+        if (!this.canStart()) return;
+        const result = await this.conn!.publish(create);
+        if (this.stopped) return;
+        if (result.ok) this.memberEvents.set(create.id, create);
+        this.requery = true;
+        await this.afterMembershipChange();
+        team = this.starterRoom();
+        if (team?.channel !== channel) throw new Error("Team not visible yet");
+      } catch {
+        if (!this.room && !this.stopped && !this.teams.length) {
+          this.renderRoom("Could not finish setting up your team.");
+          this.list.append(this.el("button", {class:"btn", type:"button", onclick: () => this.env.navigate(CHAT_PATH)}, "Try again"));
+        }
+        return;
+      }
+    }
+    if (this.stopped || (wanted && wanted !== team.channel)) return;
+    const channel = team.channel;
+    const alone = !team.members.some(([pk]) => pk !== this.me && pk !== this.inviteKey);
+    if (!alone) return;
+    if (!this.room && this.teams.length === 1) this.open(channel);
+    if (this.room?.channel !== channel) return;
+    this.connect = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
+      this.env.timers, () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
+    this.connect.update(team);
+    // A join names the new key, not the owner. Some relays do not push replacement
+    // 39002s to an already-open subscription. A 9000 is a hint, never proof of a join.
+    this.conn!.subscribe("starter-add", [{kinds: [9000], "#h": [channel], since: this.membershipSince}],
+      () => this.scheduleStarterRead(channel, 300));
+    this.scheduleStarterRead(channel, 5000);
+  }
+
+  private starterTimer: unknown = null;
+
+  private scheduleStarterRead(channel: string, delay: number): void {
+    this.env.timers.clearTimeout(this.starterTimer);
+    if (!this.connect?.active() || this.stopped) return;
+    this.starterTimer = this.env.timers.setTimeout(() => void this.readStarter(channel), delay);
+  }
+
+  private async readStarter(channel: string): Promise<void> {
+    if (this.stopped || !this.connect?.active()) return;
+    const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [channel], authors: [this.relayKey] }]);
+    if (this.stopped || !this.connect.active()) return;
+    // Rebuild the header only when the poll brought a new roster event: an unchanged rebuild
+    // would close an open member list every 15 s.
+    const known = this.memberEvents.size;
+    for (const e of events) this.memberEvents.set(e.id, e);
+    this.recompute();
+    this.updateStarter();
+    if (this.memberEvents.size !== known) this.renderRoomHeader();
+    this.scheduleStarterRead(channel, 15000);
+  }
+
+  private joinedStarter: string | null = null;
+  private updateStarter(): void {
+    if (!this.connect?.active()) return;
+    const team = this.starterRoom();
+    this.connect.update(team);
+    if (!this.connect.active()) {
+      this.env.timers.clearTimeout(this.starterTimer);
+      this.conn!.unsubscribe("starter-add");
+      if (team) {
+        this.joinedStarter = team.channel;
+        if (this.room?.channel === team.channel) this.renderMessages();
+      }
+    }
   }
 
   private scheduleRecompute(): void {
@@ -330,6 +443,7 @@ export class ChatPage {
     this.subscribeMembership();
     const before = this.teams.map((t) => t.channel).join();
     this.recompute();
+    this.updateStarter();
     if (this.teams.map((t) => t.channel).join() !== before) {
       await this.loadNewest();
       this.subscribeInbox();
@@ -743,7 +857,9 @@ export class ChatPage {
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
     else if (!room.noOlder) this.list.appendChild(this.el("button", { type: "button", class: "btn ghost older", onclick: () => void this.loadOlder() }, "Load older messages"));
     const shown = [...room.messages.values()].sort(byTime);
-    if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
+    if (this.connect?.channel === room.channel && this.connect.active()) this.list.append(this.connect.render(this.env.doc));
+    else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
+    else if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
     let last = 0;
     for (const e of shown) {
       this.list.appendChild(this.messageRow(e, null));
@@ -858,6 +974,9 @@ export class ChatPage {
   }
 
   stop(): void {
+    this.stopped = true;
+    this.env.timers.clearTimeout(this.starterTimer);
+    this.connect?.stop();
     this.conn?.stop();
   }
 }

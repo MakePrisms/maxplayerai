@@ -8,11 +8,13 @@ import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
+import { INVITE_PUBKEY } from "../src/teams.ts";
+import { starterId, starterTemplate } from "../src/starter.ts";
 import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
 import { KeyStore } from "../src/store.ts";
-import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
+import { chatEnv, harness, submit, TOKEN, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
@@ -749,3 +751,100 @@ test("review r3: a refused leave shows the relay's reason with bidi characters e
   w.page.stop();
 });
 
+
+test("starter: the same signing key always gets one ID, other keys are independent", () => {
+  const a = "ab".repeat(32);
+  assert.equal(starterId(a), "4b78157f-57ea-82d7-a99a-cbb2e606b64c");
+  assert.notEqual(starterId(a), starterId("cd".repeat(32)));
+  assert.match(starterId(a), /^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
+test("starter: private owner creation, invite key, then a live agent retires the card", async () => {
+  const w = await world({setup({h, me, relaySk}) {
+    const channel = starterId(me);
+    h.env.session.setItem("maxplayer-label:" + me, "Bob");
+    h.relay.refuse = e => {
+      if (e.kind === 9007) {
+        h.relay.inject(relayEvent(relaySk, 39000, [["d", channel], ["name", "Bob's Team"], ["private"]]));
+        h.relay.inject(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"]]));
+      }
+      if (e.kind === 9000) {
+        const inviteKey = e.tags[1]![1]!;
+        h.relay.inject(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"], ["p", inviteKey]], T+1));
+      }
+      return null;
+    };
+  }});
+  const {h, me, relaySk, alice} = w;
+  const channel = starterId(me);
+  try {
+    await h.until(() => h.text().includes("Copy instructions"), "connect card");
+    const [create, invite] = h.relay.published;
+    assert.equal(create!.kind, 9007);
+    assert.equal(create!.pubkey, me);
+    assert.deepEqual(create!.tags.slice(0,5), [["h", channel], ["name", "Bob's Team"], ["visibility", "private"], ["channel_type", "stream"], ["about", "maxplayer-team/1 " + me]]);
+    assert.equal(invite!.kind, 9000);
+    assert.deepEqual(teamsShown(h), ["Bob's Team"]);
+    const prompt = `Read https://www.maxplayer.ai/join/${TOKEN} and join this team for me`;
+    assert.equal(h.q<HTMLTextAreaElement>(".connect-card textarea").value, prompt);
+    let copied = "";
+    Object.defineProperty(h.window.navigator, "clipboard", {
+      configurable: true, value: { writeText: async (text: string) => { copied = text; } },
+    });
+    h.button("Copy instructions").click();
+    assert.equal(copied, prompt);
+    assert.equal(h.relay.published.some(e => e.kind === 9), false);
+    // Stored but not pushed: a relay can omit the replacement from the live subscription.
+    h.relay.events.push(relayEvent(relaySk, 39002, [["d", channel], ["p", me, "", "owner"], ["p", getPublicKey(alice)]], T+2));
+    await h.until(() => !h.text().includes("Connect your agent"), "agent joined");
+    assert.match(h.text(), /new member joined/);
+    assert.equal(h.service.calls.filter(c => c.path.endsWith("/invite")).length, 1);
+  } finally { w.page.stop(); }
+});
+
+test("starter: an unopened team invite suppresses automatic creation", async () => {
+  const w = await world({setup({h, me, relaySk}) {
+    h.relay.events.push(...team(relaySk, OTHER, "Invited", [me]));
+  }});
+  try {
+    await w.h.until(() => teamsShown(w.h).includes("Invited"), "pending invite");
+    assert.equal(w.h.service.calls.length, 0);
+    assert.equal(w.h.relay.published.length, 0);
+  } finally { w.page.stop(); }
+});
+
+for (const expired of [false, true]) {
+  test("starter: reload reuses the team with an " + (expired ? "expired" : "active") + " link", async () => {
+    const w = await world({setup({h, me, sk, relaySk}) {
+      h.relay.events.push(finalizeEvent(starterTemplate(TEAM, me, "Bob", T), sk),
+        relayEvent(relaySk, 39000, [["d", TEAM], ["name", "Bob's Team"], ["private"]]),
+        relayEvent(relaySk, 39002, [["d", TEAM], ["p", me, "", "owner"], ["p", INVITE_PUBKEY]]));
+      h.env.session.setItem("maxplayer-connect:" + me + ":" + TEAM, JSON.stringify({
+        link: "https://www.maxplayer.ai/join/" + "x".repeat(43), expires: h.env.now() + (expired ? -500 : 100000),
+      }));
+    }});
+    const {h} = w;
+    try {
+      if (expired) {
+        await h.until(() => h.text().includes("Create new invite"), "expired");
+        h.button("Create new invite").click();
+      }
+      await h.until(() => h.text().includes("Copy instructions"), "copy");
+      assert.equal(h.service.calls.filter(c => c.path.endsWith("/invite")).length, expired ? 1 : 0);
+      assert.equal(h.relay.published.length, 0);
+    } finally { w.page.stop(); }
+  });
+}
+
+test("starter: do not recreate a previous starter after leaving", async () => {
+  const w = await world({setup({h, me, sk, relaySk}) {
+    h.relay.events.push(finalizeEvent(starterTemplate(TEAM, me, "Bob", T), sk),
+      relayEvent(relaySk, 39000, [["d", TEAM], ["name", "Bob's Team"], ["private"]]),
+      relayEvent(relaySk, 39002, [["d", TEAM]]));
+  }});
+  try {
+    await w.h.until(() => w.h.text().includes("No teams yet"), "empty chat");
+    assert.equal(w.h.service.calls.length, 0);
+    assert.equal(w.h.relay.published.length, 0);
+  } finally { w.page.stop(); }
+});

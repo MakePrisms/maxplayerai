@@ -8,7 +8,7 @@ use crate::maxplayer_webhooks::{
 };
 use crate::{Db, DbConfig};
 use buzz_core::CommunityId;
-use chrono::{TimeDelta, Utc};
+use chrono::{DurationRound as _, TimeDelta, Utc};
 use serde_json::json;
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -60,6 +60,7 @@ async fn register(db: &Db, community: CommunityId, pubkey: &[u8], url: &str) -> 
             events: &events,
             secret_enc: Some("sealed-1"),
             fallback_secret_enc: None,
+            keep_events: false,
         },
     )
     .await
@@ -140,6 +141,7 @@ async fn registration_lifecycle() {
                 events: &only_messages,
                 secret_enc: None,
                 fallback_secret_enc: Some("unused-fallback"),
+                keep_events: false,
             },
         )
         .await
@@ -175,6 +177,7 @@ async fn registration_lifecycle() {
                 events: &only_messages,
                 secret_enc: Some("sealed-3"),
                 fallback_secret_enc: None,
+                keep_events: false,
             },
         )
         .await
@@ -251,6 +254,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
             events: &only_joins,
             secret_enc: Some("s"),
             fallback_secret_enc: None,
+            keep_events: false,
         },
     )
     .await
@@ -594,6 +598,7 @@ async fn set_with(
             events: &events,
             secret_enc,
             fallback_secret_enc,
+            keep_events: false,
         },
     )
     .await
@@ -1050,4 +1055,676 @@ async fn pruning_discovery_and_the_queue_cap() {
     assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT);
     let folded = queued.iter().find(|(e, ..)| e == "team.message").unwrap();
     assert_eq!(folded.3["message_id"], "m2", "a fold is taken at the cap");
+}
+
+/// Presets: claude-routine needs a token to be created or switched to, keeps it on a
+/// token-less update, and a switch back to generic drops it and takes the fallback secret
+/// (flagged, so the relay hands it out once). Rotation only touches generic rows, and the
+/// table refuses a token on generic or none on claude-routine.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn presets_keep_and_clear_the_token() {
+    use crate::maxplayer_webhooks::{PresetSet, PRESET_CLAUDE_ROUTINE};
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [42u8; 32];
+    let events = vec!["team.message".to_owned()];
+    let set = |url: &'static str, secret: Option<&'static str>, fallback: Option<&'static str>| {
+        WebhookSet {
+            url,
+            events: &events,
+            secret_enc: secret,
+            fallback_secret_enc: fallback,
+            keep_events: false,
+        }
+    };
+    let routine = |token: Option<&'static str>| PresetSet {
+        preset: PRESET_CLAUDE_ROUTINE,
+        token_enc: token,
+    };
+    let fire = "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire";
+
+    // No token, no row: nothing is created.
+    assert!(db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-0")),
+            routine(None)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .is_none());
+
+    let created = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-1")),
+            routine(Some("tok-1")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(created.created);
+    assert_eq!(created.record.preset, PRESET_CLAUDE_ROUTINE);
+    assert_eq!(created.record.token_enc.as_deref(), Some("tok-1"));
+    assert!(
+        created.fallback_secret_used,
+        "the unused secret column holds the fallback"
+    );
+
+    // A token-less update keeps the token and bumps the generation.
+    let kept = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-2")),
+            routine(None),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!kept.created && !kept.fallback_secret_used);
+    assert_eq!(kept.record.token_enc.as_deref(), Some("tok-1"));
+    assert_eq!(kept.record.generation, created.record.generation + 1);
+    // A new token replaces it.
+    let replaced = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-3")),
+            routine(Some("tok-2")),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(replaced.record.token_enc.as_deref(), Some("tok-2"));
+    assert!(!replaced.fallback_secret_used);
+    // Not rotatable.
+    assert!(!db
+        .maxplayer_rotate_webhook_secret(community, &agent, "rot", None)
+        .await
+        .unwrap());
+    assert_eq!(
+        db.maxplayer_get_webhook(community, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .secret_enc,
+        "fb-1"
+    );
+
+    // Back to generic (the v1 entry point): the token goes, the fallback is taken.
+    let generic = db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set("https://a.example", None, Some("fb-4")),
+            PresetSet::GENERIC,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(generic.record.preset, "generic");
+    assert_eq!(generic.record.token_enc, None);
+    assert_eq!(generic.record.secret_enc, "fb-4");
+    assert!(generic.fallback_secret_used && !generic.created);
+    // A later generic update keeps that secret, as v1 does.
+    let (again, created_again) = set_with(&db, community, &agent, None, Some("fb-5")).await;
+    assert!(!created_again);
+    assert_eq!(again.secret_enc, "fb-4");
+    assert!(db
+        .maxplayer_rotate_webhook_secret(community, &agent, "rot", None)
+        .await
+        .unwrap());
+
+    // generic -> claude-routine without a token is refused and changes nothing.
+    assert!(db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set(fire, None, Some("fb-6")),
+            routine(None)
+        )
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        db.maxplayer_get_webhook(community, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+            .preset,
+        "generic"
+    );
+
+    // The table itself refuses a mismatched preset and token.
+    for sql in [
+        "UPDATE maxplayer_agent_webhooks SET token_enc = 'x' WHERE community_id = $1",
+        "UPDATE maxplayer_agent_webhooks SET preset = 'claude-routine' WHERE community_id = $1",
+        "UPDATE maxplayer_agent_webhooks SET preset = 'zapier', token_enc = 'x' WHERE community_id = $1",
+    ] {
+        assert!(sqlx::query(sql).bind(community.as_uuid()).execute(db.pool()).await.is_err(), "{sql}");
+    }
+
+    // A claude-routine registration is a recipient like a generic one (same 2 s window).
+    db.maxplayer_set_webhook_with_preset(
+        community,
+        &agent,
+        set(fire, None, Some("fb-7")),
+        routine(Some("tok-3")),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let recipients = db
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.message", OPEN)
+        .await
+        .unwrap();
+    assert_eq!(recipients.len(), 1);
+}
+
+const FIRE_URL: &str = "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire";
+
+/// A claude-routine registration with these events.
+async fn register_routine(db: &Db, community: CommunityId, agent: &[u8], events: &[String]) -> i64 {
+    use crate::maxplayer_webhooks::{PresetSet, PRESET_CLAUDE_ROUTINE};
+    db.maxplayer_set_webhook_with_preset(
+        community,
+        agent,
+        WebhookSet {
+            url: FIRE_URL,
+            events,
+            secret_enc: None,
+            fallback_secret_enc: Some("fb"),
+            keep_events: false,
+        },
+        PresetSet {
+            preset: PRESET_CLAUDE_ROUTINE,
+            token_enc: Some("tok"),
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .record
+    .generation
+}
+
+/// The rolling hour: fires inside the window count, the cap holds until the oldest of
+/// the last 30 (here 3) leaves it, a released fire gives its slot back, a test fire
+/// (`enforce: false`) is always counted, a deferral holds every fire, and a URL change
+/// starts a fresh budget.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn routine_fires_count_over_a_rolling_window() {
+    use crate::maxplayer_webhooks::FireSlot;
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [50u8; 32];
+    register_routine(&db, community, &agent, &["team.message".to_owned()]).await;
+    let hour = TimeDelta::hours(1);
+    let t0 = Utc::now() - TimeDelta::minutes(50);
+    let at = |m: i64| t0 + TimeDelta::minutes(m);
+    let reserve =
+        |now, enforce| db.maxplayer_reserve_routine_fire(community, &agent, now, 3, hour, enforce);
+    for m in [0, 20, 40] {
+        assert!(
+            matches!(reserve(at(m), true).await.unwrap(), FireSlot::Reserved(_)),
+            "{m}"
+        );
+    }
+    let FireSlot::Full(free) = reserve(at(45), true).await.unwrap() else {
+        panic!("a fourth fire within the hour is held");
+    };
+    assert_eq!(
+        free,
+        at(0).duration_trunc(TimeDelta::microseconds(1)).unwrap() + hour
+    );
+    // A test fire is counted anyway (Anthropic counts it), so the next slot moves on.
+    assert!(matches!(
+        reserve(at(46), false).await.unwrap(),
+        FireSlot::Reserved(_)
+    ));
+    let FireSlot::Full(free) = reserve(at(61), true).await.unwrap() else {
+        panic!("still four fires in the window after the first left");
+    };
+    assert_eq!(
+        free,
+        at(20).duration_trunc(TimeDelta::microseconds(1)).unwrap() + hour
+    );
+    // 81 min: the fires at 0 and 20 have left the window; one slot opens.
+    let FireSlot::Reserved(reserved) = reserve(at(81), true).await.unwrap() else {
+        panic!("a slot opened");
+    };
+    let stored = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.routine_fires.len(),
+        3,
+        "trimmed to the window: {:?}",
+        stored.routine_fires
+    );
+    // A fire that started no session gives its slot back.
+    db.maxplayer_release_routine_fire(community, &agent, reserved)
+        .await
+        .unwrap();
+    let stored = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.routine_fires.len(), 2);
+    assert!(matches!(
+        reserve(at(82), true).await.unwrap(),
+        FireSlot::Reserved(_)
+    ));
+
+    // A postponement holds every fire until it ends.
+    sqlx::query("UPDATE maxplayer_agent_webhooks SET deferred_until = $3, routine_fires = '{}' WHERE community_id = $1 AND pubkey = $2")
+        .bind(community.as_uuid())
+        .bind(agent.as_slice())
+        .bind(Utc::now() + TimeDelta::minutes(5))
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        reserve(Utc::now(), true).await.unwrap(),
+        FireSlot::Deferred(_)
+    ));
+    assert!(matches!(
+        reserve(Utc::now() + TimeDelta::minutes(6), true)
+            .await
+            .unwrap(),
+        FireSlot::Reserved(_)
+    ));
+
+    // The same URL keeps the budget; another URL (another task) starts afresh.
+    register_routine(&db, community, &agent, &["team.message".to_owned()]).await;
+    let stored = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.routine_fires.len(), 1);
+    assert!(stored.deferred_until.is_some());
+    sqlx::query("UPDATE maxplayer_agent_webhooks SET url = 'https://api.anthropic.com/v1/claude_code/routines/trig_old/fire' WHERE community_id = $1 AND pubkey = $2")
+        .bind(community.as_uuid())
+        .bind(agent.as_slice())
+        .execute(db.pool())
+        .await
+        .unwrap();
+    register_routine(&db, community, &agent, &["team.message".to_owned()]).await;
+    let stored = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(stored.routine_fires.is_empty() && stored.deferred_until.is_none());
+}
+
+/// A routine ping postponed at the cap goes back to coalescing: it merges with the ping
+/// queued for its team while it was out, takes every later message (250, past the
+/// 200-row queue cap, stay one row), shows the deferral, and never touches the breaker.
+/// Its wait ends in one claim; a delivered fire clears the deferral.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_postponed_routine_ping_coalesces_into_one_fire() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [51u8; 32];
+    let generation = register_routine(&db, community, &agent, &events()).await;
+    let (team, other_team) = (Uuid::new_v4(), Uuid::new_v4());
+    let enqueue = |team, message: String| {
+        let d = ping(&agent, generation, "team.message", team, &message);
+        let db = &db;
+        async move {
+            db.maxplayer_enqueue_webhook_deliveries(community, &[d])
+                .await
+                .unwrap()
+        }
+    };
+    enqueue(team, "m1".into()).await;
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 1);
+    assert!(claimed[0].queued_at <= Utc::now());
+    // Queued while m1 was out: a second, coalescing row.
+    enqueue(team, "m2".into()).await;
+    let at = Utc::now() + TimeDelta::minutes(40);
+    let note = "deferred: rate cap (30 fires per hour) until later".to_owned();
+    let disabled = db
+        .maxplayer_finish_webhook_delivery(
+            &claimed[0],
+            &DeliveryOutcome::Postponed {
+                at,
+                status: None,
+                note: Some(note.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!disabled);
+    let queued = rows(db.pool(), community).await;
+    assert_eq!(queued.len(), 1, "merged into one row: {queued:?}");
+    assert_eq!(queued[0].1, "pending");
+    assert_eq!(queued[0].2, 0, "the attempt is given back");
+    assert_eq!(queued[0].3["message_id"], "m2", "the newest message");
+    assert_eq!(queued[0].3["coalesced"], 2);
+    for i in 3..=250 {
+        enqueue(team, format!("m{i}")).await;
+    }
+    let (state, coalescing, due, count): (String, bool, chrono::DateTime<Utc>, i64) = sqlx::query_as(
+        "SELECT state, coalescing, next_attempt_at, (SELECT count(*) FROM maxplayer_webhook_outbox \
+         WHERE community_id = $1) FROM maxplayer_webhook_outbox WHERE community_id = $1",
+    )
+    .bind(community.as_uuid())
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!((state.as_str(), coalescing, count), ("pending", true, 1));
+    assert!(
+        (due - at).num_milliseconds().abs() <= 1,
+        "due when the slot frees: {due} vs {at}"
+    );
+    let queued = rows(db.pool(), community).await;
+    assert_eq!(queued[0].3["coalesced"], 250);
+    assert_eq!(queued[0].3["message_id"], "m250");
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.last_error.as_deref(), Some(note.as_str()));
+    assert_eq!(
+        health.deferred_until.map(|t| t.timestamp()),
+        Some(at.timestamp())
+    );
+    assert_eq!(
+        (
+            health.consecutive_failures,
+            health.enabled,
+            health.last_status
+        ),
+        (0, true, None)
+    );
+    assert!(
+        claim(&db, community).await.is_empty(),
+        "not due before the slot"
+    );
+
+    // A 429 on another team's ping: same postponement, the answer recorded, no failure,
+    // however often it happens.
+    enqueue(other_team, "o1".into()).await;
+    sqlx::query("UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE community_id = $1 AND team = $2")
+        .bind(community.as_uuid())
+        .bind(other_team)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    for _ in 0..(BREAKER_FAILURES + 5) {
+        let claimed = claim(&db, community).await;
+        assert_eq!(claimed.len(), 1);
+        db.maxplayer_finish_webhook_delivery(
+            &claimed[0],
+            &DeliveryOutcome::Postponed {
+                at: Utc::now() - TimeDelta::seconds(1),
+                status: Some(429),
+                note: Some("deferred: HTTP 429".to_owned()),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    enqueue(other_team, "o2".into()).await;
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            health.consecutive_failures,
+            health.enabled,
+            health.last_status
+        ),
+        (0, true, Some(429))
+    );
+    assert_eq!(
+        health.deferred_until.map(|t| t.timestamp()),
+        Some(at.timestamp()),
+        "the later deferral holds"
+    );
+    let queued = rows(db.pool(), community).await;
+    assert_eq!(queued.len(), 2, "{queued:?}");
+    let other = queued
+        .iter()
+        .find(|(_, _, _, p)| p["team"] == other_team.to_string())
+        .unwrap();
+    assert_eq!(
+        (
+            other.2,
+            other.3["coalesced"].as_i64(),
+            other.3["message_id"].as_str()
+        ),
+        (0, Some(2), Some("o2"))
+    );
+
+    // A postponement without a note (waiting on an earlier one) leaves the health alone.
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 1);
+    db.maxplayer_finish_webhook_delivery(
+        &claimed[0],
+        &DeliveryOutcome::Postponed {
+            at: Utc::now() - TimeDelta::seconds(1),
+            status: None,
+            note: None,
+        },
+    )
+    .await
+    .unwrap();
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(health.last_error.as_deref(), Some("deferred: HTTP 429"));
+
+    // The slot frees: one claim per team, each a single fire; delivering clears the deferral.
+    sqlx::query(
+        "UPDATE maxplayer_webhook_outbox SET next_attempt_at = now() WHERE community_id = $1",
+    )
+    .bind(community.as_uuid())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 2);
+    for d in &claimed {
+        db.maxplayer_finish_webhook_delivery(d, &DeliveryOutcome::Delivered { status: 200 })
+            .await
+            .unwrap();
+    }
+    let health = db
+        .maxplayer_get_webhook(community, &agent)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((health.last_error, health.deferred_until), (None, None));
+    let main = rows(db.pool(), community)
+        .await
+        .into_iter()
+        .find(|(_, _, _, p)| p["team"] == team.to_string())
+        .unwrap();
+    assert_eq!(
+        (main.1.as_str(), main.3["coalesced"].as_i64()),
+        ("done", Some(250))
+    );
+}
+
+/// A set without events (`keep_events`) keeps the stored ones on an update, for both
+/// presets and across a preset switch; a create still takes the events it is given.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_set_without_events_keeps_them() {
+    use crate::maxplayer_webhooks::{PresetSet, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC};
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let (generic, routine) = ([52u8; 32], [53u8; 32]);
+    let messages = vec!["team.message".to_owned()];
+    let both = events();
+    let write = |agent: [u8; 32],
+                 url: &'static str,
+                 events: Vec<String>,
+                 keep: bool,
+                 preset: &'static str,
+                 token: Option<&'static str>| {
+        let db = &db;
+        async move {
+            db.maxplayer_set_webhook_with_preset(
+                community,
+                &agent,
+                WebhookSet {
+                    url,
+                    events: &events,
+                    secret_enc: None,
+                    fallback_secret_enc: Some("fb"),
+                    keep_events: keep,
+                },
+                PresetSet {
+                    preset,
+                    token_enc: token,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .events
+        }
+    };
+    // generic: a create takes the given (default) events even when asked to keep.
+    assert_eq!(
+        write(
+            generic,
+            "https://a.example/1",
+            both.clone(),
+            true,
+            PRESET_GENERIC,
+            None
+        )
+        .await,
+        both
+    );
+    assert_eq!(
+        write(
+            generic,
+            "https://a.example/2",
+            messages.clone(),
+            true,
+            PRESET_GENERIC,
+            None
+        )
+        .await,
+        both,
+        "URL-only update keeps both"
+    );
+    assert_eq!(
+        write(
+            generic,
+            "https://a.example/2",
+            messages.clone(),
+            false,
+            PRESET_GENERIC,
+            None
+        )
+        .await,
+        messages,
+        "explicit events replace"
+    );
+    assert_eq!(
+        write(
+            generic,
+            "https://a.example/3",
+            both.clone(),
+            true,
+            PRESET_GENERIC,
+            None
+        )
+        .await,
+        messages,
+        "and are kept after"
+    );
+    // claude-routine: both write paths (with and without a new token) keep them.
+    assert_eq!(
+        write(
+            routine,
+            FIRE_URL,
+            both.clone(),
+            false,
+            PRESET_CLAUDE_ROUTINE,
+            Some("tok")
+        )
+        .await,
+        both
+    );
+    assert_eq!(
+        write(
+            routine,
+            FIRE_URL,
+            messages.clone(),
+            true,
+            PRESET_CLAUDE_ROUTINE,
+            None
+        )
+        .await,
+        both,
+        "token kept, events kept"
+    );
+    assert_eq!(
+        write(
+            routine,
+            FIRE_URL,
+            messages.clone(),
+            true,
+            PRESET_CLAUDE_ROUTINE,
+            Some("tok-2")
+        )
+        .await,
+        both,
+        "new token, events kept"
+    );
+    assert_eq!(
+        write(
+            routine,
+            "https://a.example/g",
+            both.clone(),
+            true,
+            PRESET_GENERIC,
+            None
+        )
+        .await,
+        both,
+        "a preset switch keeps them too"
+    );
+    assert_eq!(
+        write(
+            routine,
+            FIRE_URL,
+            messages.clone(),
+            false,
+            PRESET_CLAUDE_ROUTINE,
+            Some("tok-3")
+        )
+        .await,
+        messages
+    );
 }

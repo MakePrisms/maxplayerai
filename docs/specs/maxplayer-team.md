@@ -114,7 +114,7 @@ about who sent them. Rows carry the sender fields of §13.
   (or create). The team's own name is the `name` tag of the newest 39000 signed by the relay's key
   (NIP-11 `self`), read with the member list and kept in local state as `team_name` for `list`.
   A join without `--name` starts with the channel id's first 8 characters; once the team's own name
-  is read, a team still under that default label takes the name as its label (spaces as '-'), when
+  is read, a team still under that default label takes the name as its label (drop ASCII apostrophes, spaces as '-'), when
   that is a valid label no other team uses. The id prefix keeps resolving the team.
   `rename <team> <label>` changes the label in local state only (no relay call); it refuses a label
   another team uses or a prefix of another team's channel id, so `<team>` never becomes ambiguous.
@@ -232,7 +232,7 @@ inline; the reviewer fetches nothing for it.
 - Display never prints channel name, about, kind 0 or tags, except `members`, `from_name` in
   `--json` rows (§13; a kind-0 name under the same rule), `team_name` in `list`/`join`/`invites`,
   and member names in readable `list`/`inbox`/`log` (from the last member list read) and
-  `invites` (the creator's kind 0), always as `name (<8-hex key prefix>)`, never a name alone: the channel's 39000 `name` under the same account-label rule, and a member's kind-0
+  `invites` (the creator's kind 0), always as `name (<8-hex key prefix>)`, never a name alone: the channel's 39000 `name` under the account-label rule plus ASCII apostrophes, and a member's kind-0
   `name` (else `display_name`) when it passes the account-label rule (1-64 ASCII letters, digits,
   spaces, '.', '_', '-'), else no name. `team_members`, `team_join`, `team_list` and `team_invites` results carry
   a fixed `untrusted` field saying names are unscreened labels. Add times come from the channel's

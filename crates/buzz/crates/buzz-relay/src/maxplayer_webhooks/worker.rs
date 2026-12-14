@@ -7,6 +7,12 @@
 //! agent per minute (the rest wait for the window), and the 20-failed-deliveries-over-24-
 //! hours breaker in the store.
 //!
+//! A `claude-routine` delivery fires a Claude Code task's API trigger instead
+//! ([`super::routine`]); every accepted fire starts a new session, so it is retried only
+//! when none can have started ([`classify_routine`]). Its fires are counted against the
+//! task's hourly cap first ([`deliver_routine`]): at the cap, and after a `429`, the ping is
+//! postponed, not failed, and keeps coalescing until one fire goes out.
+//!
 //! One worker per relay process. The per-agent rate limit (and the `webhook test`
 //! throttle in `api`) are kept in memory, so they hold per process: the production relay
 //! runs one process. Claims are leased, so a second worker never sends a row twice
@@ -17,12 +23,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use buzz_core::CommunityId;
-use buzz_db::maxplayer_webhooks::{ClaimedDelivery, DeliveryOutcome};
-use chrono::{DateTime, TimeDelta, Utc};
+use buzz_db::maxplayer_webhooks::{ClaimedDelivery, DeliveryOutcome, FireSlot};
+use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use tracing::{info, warn};
 
-use super::send::{self, SendResult};
-use super::{open_secret, signing};
+use buzz_db::maxplayer_webhooks::PRESET_CLAUDE_ROUTINE;
+
+use super::send::{self, Auth, SendResult};
+use super::{open_secret, routine, signing};
 use crate::state::AppState;
 
 /// Delay before retry n (1-based); after the last one a failure is final.
@@ -82,6 +90,80 @@ pub fn classify(attempt: i32, result: &SendResult, now: DateTime<Utc>) -> Delive
             }
         }
         _ => DeliveryOutcome::Failed { status, error },
+    }
+}
+
+/// A time as `show` prints it in a deferral note.
+fn label(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// Postpone a `claude-routine` ping to `at`, unless that is more than
+/// [`routine::MAX_DEFER_SECS`] after it was queued: then it is given up, one failed delivery.
+pub fn postpone_or_give_up(
+    queued_at: DateTime<Utc>,
+    at: DateTime<Utc>,
+    status: Option<i32>,
+    note: Option<String>,
+) -> DeliveryOutcome {
+    if at - queued_at > TimeDelta::seconds(routine::MAX_DEFER_SECS) {
+        let why = note.unwrap_or_else(|| "deferred".to_owned());
+        return DeliveryOutcome::Failed {
+            status,
+            error: format!(
+                "gave up {} h after it was queued, still rate limited ({why})",
+                routine::MAX_DEFER_SECS / 3600
+            ),
+        };
+    }
+    DeliveryOutcome::Postponed { at, status, note }
+}
+
+/// [`classify`] for a `claude-routine` fire. A retried fire that had reached Anthropic could
+/// start a second session (the endpoint has no idempotency key), so only two failures are
+/// retried. `429` (the hourly fire limit; no session started) is postponed rather than
+/// retried: it waits `Retry-After` (5 s to 1 h; 5 min without one), however often, until the
+/// ping is [`routine::MAX_DEFER_SECS`] old, and it never counts toward the breaker. A
+/// request that surely was not sent (DNS failure, refused connection, deadline passing
+/// before the request went out) follows the generic retry schedule. A timeout or broken
+/// connection after sending, `5xx` and every other answer fail at once. A refused address
+/// or an invalid URL is not retried, as for `generic`.
+pub fn classify_routine(
+    attempt: i32,
+    result: &SendResult,
+    now: DateTime<Utc>,
+    queued_at: DateTime<Utc>,
+) -> DeliveryOutcome {
+    if result.status == Some(429) {
+        let wait = result
+            .retry_after
+            .map(|s| {
+                i64::try_from(s)
+                    .unwrap_or(i64::MAX)
+                    .clamp(routine::MIN_RETRY_AFTER_SECS, routine::MAX_RETRY_AFTER_SECS)
+            })
+            .unwrap_or(routine::RATE_LIMITED_BACKOFF_SECS);
+        let at = now + TimeDelta::seconds(wait);
+        return postpone_or_give_up(
+            queued_at,
+            at,
+            Some(429),
+            Some(format!(
+                "deferred: HTTP 429 from Anthropic (rate limited) until {}",
+                label(at)
+            )),
+        );
+    }
+    let generic = classify(attempt, result, now);
+    let safe_to_retry = match result.status {
+        Some(status) => status == 429,
+        None => result.not_sent,
+    };
+    match generic {
+        DeliveryOutcome::Retry { status, error, .. } if !safe_to_retry => {
+            DeliveryOutcome::Failed { status, error }
+        }
+        other => other,
     }
 }
 
@@ -256,7 +338,17 @@ async fn deliver_batch(
                 let at = Utc::now()
                     + TimeDelta::from_std(wait).unwrap_or(TimeDelta::seconds(60))
                     + TimeDelta::milliseconds(50);
-                finish(state, &delivery, DeliveryOutcome::Deferred { at }).await;
+                // A routine ping keeps coalescing while it waits.
+                let outcome = if delivery.preset == PRESET_CLAUDE_ROUTINE {
+                    DeliveryOutcome::Postponed {
+                        at,
+                        status: None,
+                        note: None,
+                    }
+                } else {
+                    DeliveryOutcome::Deferred { at }
+                };
+                finish(state, &delivery, outcome).await;
             }
         }
     }
@@ -269,6 +361,13 @@ async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
     if now + TimeDelta::from_std(send::TIMEOUT).unwrap_or_default() >= delivery.lease_until {
         return;
     }
+    let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
+    if delivery.preset == PRESET_CLAUDE_ROUTINE {
+        if let Some(outcome) = deliver_routine(state, &delivery, allow_http).await {
+            finish(state, &delivery, outcome).await;
+        }
+        return;
+    }
     let outcome = match signing_secrets(&state.relay_keypair, &delivery, now) {
         Err(_) => DeliveryOutcome::Failed {
             status: None,
@@ -278,17 +377,87 @@ async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
             let body = serde_json::to_vec(&delivery.payload).unwrap_or_default();
             let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
             let header = signing::signature_header(now.timestamp(), &body, &refs);
-            let result = send::post(
-                &delivery.url,
-                body,
-                &header,
-                state.config.maxplayer_webhooks_allow_http_loopback,
-            )
-            .await;
+            let result =
+                send::post(&delivery.url, body, Auth::Signature(&header), allow_http).await;
             classify(delivery.attempt, &result, Utc::now())
         }
     };
     finish(state, &delivery, outcome).await;
+}
+
+/// One `claude-routine` fire. The fire is counted against the task's rolling cap first
+/// (atomically, so concurrent sends cannot overrun it); at the cap, or while an earlier
+/// postponement holds, nothing is sent and the ping is postponed to the next slot. A fire
+/// that started no session gives its slot back. `None` when the count could not be read
+/// or written: the row is left to its lease and claimed again.
+async fn deliver_routine(
+    state: &AppState,
+    delivery: &ClaimedDelivery,
+    allow_http: bool,
+) -> Option<DeliveryOutcome> {
+    let token = delivery
+        .token_enc
+        .as_deref()
+        .ok_or_else(|| "no token".to_owned())
+        .and_then(|sealed| open_secret(&state.relay_keypair, sealed));
+    let Ok(token) = token else {
+        return Some(DeliveryOutcome::Failed {
+            status: None,
+            error: "stored token is unreadable; set the webhook again".to_owned(),
+        });
+    };
+    let (cap, window) = routine::fire_cap(&state.config);
+    let slot = state
+        .db
+        .maxplayer_reserve_routine_fire(
+            delivery.community,
+            &delivery.pubkey,
+            Utc::now(),
+            cap,
+            window,
+            true,
+        )
+        .await;
+    let reserved = match slot {
+        Ok(FireSlot::Reserved(at)) => at,
+        Ok(FireSlot::Full(at)) => {
+            info!(community = %delivery.community, until = %label(at), "routine fire deferred at the fire cap");
+            return Some(postpone_or_give_up(
+                delivery.queued_at,
+                at,
+                None,
+                Some(format!(
+                    "deferred: rate cap ({}) until {}",
+                    routine::cap_label(cap, window),
+                    label(at)
+                )),
+            ));
+        }
+        Ok(FireSlot::Deferred(at)) => {
+            return Some(postpone_or_give_up(delivery.queued_at, at, None, None));
+        }
+        Err(e) => {
+            warn!(community = %delivery.community, "routine fire count failed: {e}");
+            return None;
+        }
+    };
+    let body = routine::body(&delivery.payload);
+    let result = send::post(&delivery.url, body, Auth::RoutineToken(&token), allow_http).await;
+    if !result.may_have_started_session() {
+        if let Err(e) = state
+            .db
+            .maxplayer_release_routine_fire(delivery.community, &delivery.pubkey, reserved)
+            .await
+        {
+            warn!(community = %delivery.community, "routine fire release failed: {e}");
+        }
+    }
+    Some(classify_routine(
+        delivery.attempt,
+        &result,
+        Utc::now(),
+        delivery.queued_at,
+    ))
 }
 
 async fn finish(state: &AppState, delivery: &ClaimedDelivery, outcome: DeliveryOutcome) {
@@ -316,6 +485,142 @@ mod tests {
             retry_after,
             error: error.map(str::to_owned),
             latency_ms: 1,
+            not_sent: false,
+            routine_session: None,
+        }
+    }
+
+    fn not_sent(error: &str) -> SendResult {
+        SendResult {
+            not_sent: true,
+            ..result(None, Some(error), None)
+        }
+    }
+
+    /// A routine fire is retried only when no session can have started; a 429 is postponed.
+    #[test]
+    fn routine_fires_retry_only_unsent_requests_and_postpone_429() {
+        let now = Utc::now();
+        for r in [
+            not_sent("DNS resolution failed"),
+            not_sent("connection failed"),
+            not_sent("request timed out"),
+        ] {
+            assert!(
+                matches!(
+                    classify_routine(1, &r, now, now),
+                    DeliveryOutcome::Retry { .. }
+                ),
+                "{r:?}"
+            );
+        }
+        for r in [
+            result(Some(500), None, None),
+            result(Some(503), None, None),
+            result(None, Some("request timed out"), None),
+            result(None, Some("request failed"), None),
+            result(Some(400), None, None),
+            result(Some(401), None, None),
+            result(Some(404), None, None),
+            not_sent("refused: host resolves to a private or reserved address"),
+            not_sent("url for the claude-routine preset must be https://api.anthropic.com/…"),
+        ] {
+            assert!(
+                matches!(
+                    classify_routine(1, &r, now, now),
+                    DeliveryOutcome::Failed { .. }
+                ),
+                "{r:?}"
+            );
+        }
+        assert_eq!(
+            classify_routine(1, &result(Some(200), None, None), now, now),
+            DeliveryOutcome::Delivered { status: 200 }
+        );
+    }
+
+    /// A 429 waits its Retry-After (bounded), or 5 min without one, on every attempt: the
+    /// generic ladder's end does not apply, and it is never a failure until the ping is a
+    /// day old.
+    #[test]
+    fn routine_429_postpones_however_often_until_the_day_is_up() {
+        let now = Utc::now();
+        let postponed = |r: &SendResult, attempt: i32, queued: DateTime<Utc>| match classify_routine(
+            attempt, r, now, queued,
+        ) {
+            DeliveryOutcome::Postponed { at, status, note } => {
+                assert_eq!(status, Some(429));
+                let note = note.unwrap();
+                assert!(note.starts_with("deferred: HTTP 429"), "{note}");
+                assert!(note.contains(&label(at)), "{note}");
+                at - now
+            }
+            other => panic!("{other:?}"),
+        };
+        let rate_limited = |after| result(Some(429), None, after);
+        assert_eq!(
+            postponed(&rate_limited(Some(3000)), 1, now),
+            TimeDelta::seconds(3000)
+        );
+        assert_eq!(
+            postponed(&rate_limited(Some(99_999)), 1, now),
+            TimeDelta::seconds(3600)
+        );
+        assert_eq!(
+            postponed(&rate_limited(Some(0)), 1, now),
+            TimeDelta::seconds(5)
+        );
+        assert_eq!(
+            postponed(&rate_limited(None), 1, now),
+            TimeDelta::seconds(300)
+        );
+        // Long past the four generic retries, still postponed.
+        assert_eq!(
+            postponed(&rate_limited(Some(3000)), 40, now - TimeDelta::hours(20)),
+            TimeDelta::seconds(3000)
+        );
+        // Once the next wait would end more than 24 h after the ping was queued: given up.
+        match classify_routine(
+            3,
+            &rate_limited(Some(3600)),
+            now,
+            now - TimeDelta::hours(23) - TimeDelta::minutes(30),
+        ) {
+            DeliveryOutcome::Failed { status, error } => {
+                assert_eq!(status, Some(429));
+                assert!(
+                    error.starts_with("gave up 24 h after it was queued"),
+                    "{error}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_routine_slot_is_kept_only_when_a_session_may_have_started() {
+        for r in [
+            result(Some(200), None, None),
+            result(Some(201), None, None),
+            result(Some(500), None, None),
+            result(Some(503), None, None),
+            result(None, Some("request timed out"), None),
+        ] {
+            assert!(r.may_have_started_session(), "{r:?}");
+        }
+        for r in [
+            result(Some(429), None, Some(60)),
+            result(Some(401), None, None),
+            result(Some(404), None, None),
+            result(Some(302), None, None),
+            not_sent("connection failed"),
+            result(
+                None,
+                Some("refused: host resolves to a private or reserved address"),
+                None,
+            ),
+        ] {
+            assert!(!r.may_have_started_session(), "{r:?}");
         }
     }
 

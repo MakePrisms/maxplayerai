@@ -59,6 +59,9 @@ export class FakeService {
   fetch = async (input: string, init: RequestInit): Promise<Response> => {
     if (input === VERSIONS) return json(200, { current: { terms: "20261123", privacy: "20261123" }, terms: ["20261123"], privacy: ["20261123"] });
     if (input === "https://relay.maxplayer.ai" && (init.headers as Record<string, string>)?.accept === "application/nostr+json") return json(200, { name: "test", self: this.relaySelf });
+    if (input === "/account/team/invite" && init.mode === "same-origin" && init.redirect === "error" && init.credentials === "omit") {
+      input = REG + input;
+    } else if (input.endsWith("/account/team/invite")) throw new Error("invite must use the site rewrite");
     if (!input.startsWith(REG + "/account/")) throw new Error("unexpected fetch " + input);
     const path = input.slice(REG.length);
     await this.holds.get(path);
@@ -93,6 +96,8 @@ export class FakeService {
         this.linked.set(pk, { label: p.label, email: p.email, member: "pending" });
         return json(200, { status: "linked", label: p.label, relay_member: "pending", first_link: true });
       }
+      case "/account/team/invite":
+        return json(200, {channel: body.channel, link: "https://www.maxplayer.ai/join/" + TOKEN, expires_at: "2026-12-12T00:00:00Z"});
       case "/account/team/join":
         if (!reg) return json(403, { error: "not_registered", message: "link this key to an email first" });
         if (this.joinError) return json(this.joinError.status, this.joinError);

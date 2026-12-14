@@ -1,4 +1,4 @@
--- MAXPLAYER: outgoing agent webhooks, created by migration 100029
+-- MAXPLAYER: outgoing agent webhooks, created by migration 100029; presets added by 100031
 -- (maxplayerai docs/specs/outgoing-webhooks.md). Keep desired-state parity with the
 -- embedded SQLx migration path. No foreign keys (docs/database.md Rule 2).
 CREATE TABLE maxplayer_agent_webhooks (
@@ -20,5 +20,15 @@ CREATE TABLE maxplayer_agent_webhooks (
     generation BIGINT NOT NULL DEFAULT 1,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-    PRIMARY KEY (community_id, pubkey)
+    -- 'generic' (signed v1 ping) or 'claude-routine' (Claude Code API trigger, bearer token).
+    preset TEXT NOT NULL DEFAULT 'generic' CHECK (preset IN ('generic', 'claude-routine')),
+    -- NIP-44 ciphertext of the claude-routine bearer token, sealed to the relay's own key.
+    token_enc TEXT,
+    -- claude-routine: fires of the last hour that may have started a session (rolling cap).
+    routine_fires TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
+    -- claude-routine: a fire waiting on the hourly cap or on Anthropic's 429 is due then.
+    deferred_until TIMESTAMPTZ,
+    PRIMARY KEY (community_id, pubkey),
+    CONSTRAINT maxplayer_agent_webhooks_preset_token_check
+        CHECK ((preset = 'generic') = (token_enc IS NULL))
 );
