@@ -106,17 +106,19 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   }
 });
 
-test("the chat page's bundle makes no request to /account/ (spec §2: no signup code on /chat)", () => {
+test("the chat page's bundle calls only the starter and invite routes (spec §2: no signup code on /chat)", () => {
   // Built by the test above; build again in case it runs alone.
   const env = { ...process.env };
   for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL", "INVITE_PUBKEY"]) delete env[k];
   execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env });
   const chat = read("dist/chat.js");
-  assert.ok(!chat.includes("/account/"), "an /account/ path in chat.js");
+  const paths = [...chat.matchAll(/\/account\/[A-Za-z0-9_/-]*/g)].map((m) => m[0]);
+  assert.deepEqual([...new Set(paths)].sort(), ["/account/team/invite", "/account/team/starter"], "only the first-team routes in chat.js");
+  for (const p of ["/account/link/", "/account/status", "/account/team/join"]) assert.ok(!chat.includes(p), "a signup path in chat.js: " + p);
   assert.ok(!chat.includes("versions.json"), "the legal versions file in chat.js");
   assert.ok(read("dist/account.js").includes("/account/link/request"), "the check would see the signup paths if they were bundled");
   // And by source: chat.ts and its entry import nothing that calls the signup service.
-  for (const f of ["src/chat.ts", "src/chat-main.ts", "src/connection.ts", "src/teams.ts"]) {
+  for (const f of ["src/chat.ts", "src/chat-main.ts", "src/connection.ts", "src/teams.ts", "src/starter.ts", "src/team-api.ts", "src/signed-call.ts"]) {
     const src = read(f);
     assert.ok(!/from "\.\/(api|app|wait|legal)\.ts"/.test(src.replace(/import type [^;]+;/g, "")), f + " imports signup code");
   }

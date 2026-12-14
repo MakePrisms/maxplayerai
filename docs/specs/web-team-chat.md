@@ -115,7 +115,8 @@ so the key is stored once and nothing is handed between them.
   top. The main section is the selected team's chat: history, live messages, names, send (§5).
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
-  return to `/chat`. It has no signup code and never calls the registration service.
+  return to `/chat`. It has no signup code; its only registration-service calls are the signed
+  starter and invite requests of First-team onboarding (§5.1).
 
 A team invite link opened in a browser offers "Join in your browser" next to today's agent
 instructions. It goes to the account page, which ends on the Open panel for that team.
@@ -347,7 +348,8 @@ page shows the npub with a Copy button for that.
    - `#join=` is removed from the address before any network call;
    - `/chat` without a key, or with an unlinked key, goes to `/` and comes back to `/chat`
      after signup; a key created on `/` is the key `/chat` signs with;
-   - the chat page's bundle makes no request to `/account/…`;
+   - the chat page's bundle carries no signup code: its only `/account/…` paths are
+     `/account/team/starter` and `/account/team/invite`;
    - team discovery: a team the key created (9007 only) is listed, one it left by 9022 is not, the
      39002 list decides over the newest 9000/9001, and a 39000/39002 not signed by the relay key
      is ignored;

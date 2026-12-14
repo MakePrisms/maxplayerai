@@ -13,7 +13,8 @@ import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connec
 import { clear, h, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY } from "./invite.ts";
 import { ownStarter, ConnectCard, starterTemplate } from "./starter.ts";
-import { Registration, type FetchLike } from "./api.ts";
+import { TeamApi } from "./team-api.ts";
+import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
@@ -342,7 +343,7 @@ export class ChatPage {
   }
 
   private async onboard(wanted: string | null): Promise<void> {
-    const api = new Registration(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
+    const api = new TeamApi(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
     let team = this.starterRoom();
     if (!team) {
       if (wanted || !this.canStart()) return;
@@ -379,7 +380,7 @@ export class ChatPage {
     if (this.room?.channel !== channel) return;
     void api.starter(true).catch(() => { /* next visit can acknowledge the same channel */ });
     this.connect = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
-      () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
+      this.env.timers, () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
     this.connect.update(team);
     // A join names the new key, not the owner. Some relays do not push replacement
     // 39002s to an already-open subscription. A 9000 is a hint, never proof of a join.
@@ -400,10 +401,13 @@ export class ChatPage {
     if (this.stopped || !this.connect?.active()) return;
     const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [channel], authors: [this.relayKey] }]);
     if (this.stopped || !this.connect.active()) return;
+    // Rebuild the header only when the poll brought a new roster event: an unchanged rebuild
+    // would close an open member list every 15 s.
+    const known = this.memberEvents.size;
     for (const e of events) this.memberEvents.set(e.id, e);
     this.recompute();
     this.updateStarter();
-    this.renderRoomHeader();
+    if (this.memberEvents.size !== known) this.renderRoomHeader();
     this.scheduleStarterRead(channel, 15000);
   }
 

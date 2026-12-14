@@ -3,8 +3,8 @@ import type { Event } from "nostr-tools/pure";
 import type { TeamEntry } from "./teams.ts";
 import { normalizeLabel } from "./label.ts";
 import { h } from "./dom.ts";
-import type { Registration } from "./api.ts";
-import type { Connection } from "./connection.ts";
+import type { TeamApi } from "./team-api.ts";
+import type { Connection, Timers } from "./connection.ts";
 import type { Signer } from "./signer.ts";
 
 const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -36,11 +36,11 @@ export class ConnectCard {
   private state: "idle" | "loading" | "failed" | "expired" | "joined" = "idle";
   private readonly key: string;
   private hasInviteKey = false;
-  private expiry?: ReturnType<typeof setTimeout>;
+  private expiry: unknown = null;
 
   constructor(readonly channel: string, private signer: Signer, private inviteKey: string,
-              private api: Registration, private conn: Connection, private session: Storage,
-              private now: () => number, private refresh: () => void) {
+              private api: TeamApi, private conn: Connection, private session: Storage,
+              private timers: Timers, private now: () => number, private refresh: () => void) {
     this.key = "maxplayer-connect:" + signer.pubkey + ":" + channel;
   }
 
@@ -53,19 +53,19 @@ export class ConnectCard {
     this.link = l;
     this.state = "idle";
     this.session.setItem(this.key, JSON.stringify(l));
-    this.expiry = setTimeout(() => this.expire(), Math.min(2147483647, l.expires - this.now()));
+    this.expiry = this.timers.setTimeout(() => this.expire(), Math.max(0, Math.min(2147483647, l.expires - this.now())));
     this.refresh();
   }
 
   stop(): void {
-    clearTimeout(this.expiry);
+    this.timers.clearTimeout(this.expiry);
     this.state = "joined";
     this.link = null;
   }
 
   private expire(): void {
     if (!this.active()) return;
-    clearTimeout(this.expiry);
+    this.timers.clearTimeout(this.expiry);
     this.link = null;
     this.session.removeItem(this.key);
     this.state = "expired";
@@ -97,7 +97,7 @@ export class ConnectCard {
 
   private async generate(): Promise<void> {
     if (!this.active() || this.state === "loading") return;
-    clearTimeout(this.expiry);
+    this.timers.clearTimeout(this.expiry);
     this.link = null;
     this.state = "loading";
     this.refresh();
