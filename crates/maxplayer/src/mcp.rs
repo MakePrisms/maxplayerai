@@ -2180,6 +2180,7 @@ mod tests {
                 "team_join",
                 "team_send",
                 "team_inbox",
+                "team_fetch",
                 "team_delete",
                 "webhook_set",
                 "webhook_show",
@@ -2189,10 +2190,10 @@ mod tests {
                 "wallet_pending"
             ]
         );
-        assert_eq!(&names[18..23], webhook::WEBHOOK_TOOLS);
+        assert_eq!(&names[19..24], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..18], team::TEAM_TOOLS);
-        for tool in &tools[7..18] {
+        assert_eq!(&names[7..19], team::TEAM_TOOLS);
+        for tool in &tools[7..19] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();
@@ -2210,7 +2211,14 @@ mod tests {
         assert!(schema("team_join")["properties"]["name"].is_object());
         assert_eq!(schema("team_join")["properties"]["link"]["type"], "string");
         assert_eq!(schema("team_invite")["properties"]["link"]["type"], "boolean");
-        assert_eq!(schema("team_send")["required"], json!(["team", "text"]));
+        assert_eq!(schema("team_send")["required"], json!(["team"]), "text or attach");
+        assert_eq!(schema("team_send")["properties"]["attach"]["maxItems"], 4);
+        assert_eq!(schema("team_fetch")["required"], json!(["team", "message"]));
+        assert_eq!(schema("team_fetch")["properties"]["index"]["minimum"], 1);
+        let fetch = tools.iter().find(|t| t["name"] == "team_fetch").unwrap()["description"].as_str().unwrap();
+        assert!(fetch.contains("only they decide whether to accept it") && fetch.contains("image blocks"), "{fetch}");
+        // Trust is set by the user only: no tool changes it.
+        assert!(!names.iter().any(|n| n.contains("trust")));
         let send = tools.iter().find(|t| t["name"] == "team_send").unwrap()["description"].as_str().unwrap();
         assert!(
             send.contains("1000 posts per team per 10 minutes") && send.contains("about 60 messages a minute"),

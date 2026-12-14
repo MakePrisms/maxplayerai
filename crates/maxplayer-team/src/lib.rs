@@ -1060,6 +1060,7 @@ impl Home {
                         v["text"] = s.event.content.clone().into();
                         if maxplayer_core::team_attachments::has_imeta(&s.event) {
                             v["attachments"] = serde_json::to_value(self.attachments(&state, s)).unwrap_or_default();
+                            v["attachments_trust"] = state.trust(&s.channel).as_str().into();
                         }
                     }
                     Status::Withheld { state, unsafe_ppm, verdict } => {
