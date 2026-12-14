@@ -118,7 +118,7 @@ input[readonly] { color: var(--ink2); }
 .messages > .sk-msgs { padding: 0; }
 .sk-msg { display: flex; flex-direction: column; gap: 9px; }
 /* The room header's title and Leave pill, the message box: the real ones' sizes, so nothing moves. */
-.sk-title { height: 22px; width: 160px; border-radius: 11px; }
+.sk-title { height: 22px; width: min(160px, 50%); border-radius: 11px; }
 .sk-leave { height: 46px; width: 92px; border-radius: 23px; }
 @media (prefers-reduced-motion: reduce) { .spinner, .sk { animation: none; } .btn { transition: none; } }
 
@@ -146,7 +146,7 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .room { display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
 .room-head:empty { display: none; }
-.room-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.room-title { flex: 1; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .room-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* "5 members": opens the names under the header */
 .members-toggle { flex: none; padding: 0; border: 0; background: none; color: var(--mut); font: inherit; font-size: 14px; cursor: pointer; text-decoration: none; }
@@ -206,8 +206,6 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .chat { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 10px; height: calc(100vh - var(--nav) - 26px); height: calc(100dvh - var(--nav) - 26px); min-height: 420px; }
   .side { max-height: 28vh; }
   .room { min-height: 0; }
-  /* The team list sits above the room here, so its skeleton has the height of the usual one team. */
-  .sk-list .sk-row + .sk-row { display: none; }
 }
 @media (max-width: 359px) {
   .logo { font-size: 15px; }
@@ -215,7 +213,34 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .ft-cols { gap: 22px 20px; }
 }
 
-.connect-card { align-self: center; margin: auto 0; width: min(100%, 30rem); padding: 18px; border: 1px solid var(--edge2); border-radius: 14px; }
-.connect-card h2 { font-size: 20px; margin: 0; }
-.connect-card p { margin: 10px 0; }
-.connect-card textarea { display: block; width: 100%; resize: vertical; margin-bottom: 12px; padding: 10px; font: inherit; font-size: 14px; color: inherit; background: transparent; border: 1px solid var(--edge2); border-radius: 8px; }
+/* First paint, discovery and the signed invite share one responsive frame. */
+.side-title { display: flex; align-items: center; min-height: 38px; }
+.messages { container-type: inline-size; }
+.invite-pending { display: contents; }
+.connect-frame {
+  flex: none; align-self: center; margin: auto 0; width: min(100%, 30rem);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+  padding: 22px; border: 1px solid var(--edge2); border-radius: 20px;
+  background: linear-gradient(145deg, #20201f, #181818);
+  --hint-height: 25px; --box-height: 85px; --note-height: 42px;
+}
+.connect-card h2 { font-size: 20px; line-height: 26px; margin: 0; }
+.connect-card .invite-hint { min-height: var(--hint-height); line-height: 25px; }
+.connect-frame .invite-box { height: var(--box-height); border-radius: 12px; }
+.connect-card textarea { display: block; resize: vertical; padding: 12px; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+.connect-card .fine { min-height: var(--note-height); }
+.sk-invite-title { height: 20px; margin: 3px 0; width: min(70%, 185px); }
+.sk-invite-hint { width: 85%; height: 14px; margin: 5px 0 calc(var(--hint-height) - 19px); }
+@media (prefers-reduced-motion: no-preference) {
+  .invite-reveal > * { animation: invite-in 180ms ease-out; }
+  @keyframes invite-in { from { opacity: .35; } to { opacity: 1; } }
+}
+.sk-invite-note { height: var(--note-height); display: grid; align-content: center; gap: 9px; }
+.sk-invite-note .sk { height: 11px; }
+@container (max-width: 405px) {
+  .sk-invite-hint::after { content: ""; display: block; position: relative; top: 25px; width: 40%; height: 100%; background: inherit; border-radius: inherit; }
+  .connect-frame { padding: 16px; --hint-height: 50px; --box-height: 105px; }
+}
+@container (max-width: 300px) {
+  .connect-frame { --note-height: 63px; --box-height: 125px; }
+}

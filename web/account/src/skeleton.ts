@@ -24,7 +24,14 @@ export function accountSkeleton(doc: Document): HTMLElement {
 
 /** Team rows in the sidebar before the teams are known. */
 export function teamRowsSkeleton(doc: Document): HTMLElement {
-  return h(doc, "div", { class: "sk-list", "aria-hidden": "true" }, bar(doc, "sk-row"), bar(doc, "sk-row sk-w80"), bar(doc, "sk-row sk-w60"));
+  return h(doc, "div", { class: "sk-list", "aria-hidden": "true" }, bar(doc, "sk-row"));
+}
+
+/** Same five slots as the finished invite. Never show a partially usable card. */
+export function inviteSkeleton(doc: Document): HTMLElement {
+  return h(doc, "div", { class: "connect-frame sk-invite", "aria-hidden": "true" },
+    bar(doc, "sk-invite-title"), bar(doc, "sk-invite-hint"), bar(doc, "invite-box"),
+    bar(doc, "sk-btn"), h(doc, "div", { class: "sk-invite-note" }, bar(doc, "sk-w90"), bar(doc, "sk-w60")));
 }
 
 /** Messages in the room before they are loaded. */
@@ -52,6 +59,6 @@ export function chatSkeleton(doc: Document): HTMLElement {
     h(doc, "aside", { class: "side", "aria-hidden": "true" }, h(doc, "div", { class: "side-title" }, "Teams"), teamRowsSkeleton(doc)),
     h(doc, "section", { class: "room", "aria-hidden": "true" },
       h(doc, "header", { class: "room-head" }, ...roomHeadSkeleton(doc)),
-      messagesSkeleton(doc),
+      h(doc, "div", { class: "messages" }, inviteSkeleton(doc)),
       h(doc, "div", { class: "composer" }, composerSkeleton(doc))));
 }

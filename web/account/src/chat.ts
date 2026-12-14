@@ -18,7 +18,7 @@ import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
-import { accountSkeleton, chatSkeleton, composerSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
+import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
@@ -779,7 +779,7 @@ export class ChatPage {
       clear(this.list);
       this.busy(this.list, !why && !this.discovered, "Loading messages");
       if (!why && !this.discovered) {
-        this.list.appendChild(messagesSkeleton(this.env.doc));
+        this.list.appendChild(inviteSkeleton(this.env.doc));
         // The same shapes as chat.html's first paint, header and box included: nothing jumps.
         this.composer.appendChild(composerSkeleton(this.env.doc));
       } else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
@@ -859,7 +859,8 @@ export class ChatPage {
     clear(this.list);
     this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
-      this.list.appendChild(messagesSkeleton(this.env.doc));
+      const connecting = this.connect?.channel === room.channel && this.connect.active();
+      this.list.appendChild(connecting ? inviteSkeleton(this.env.doc) : messagesSkeleton(this.env.doc));
       return;
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
@@ -876,7 +877,8 @@ export class ChatPage {
     room.lastShown = shown.at(-1) ?? null;
     for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
     if (last) this.markRead(room.channel, last);
-    if (scrollToEnd || atEnd) this.list.scrollTop = this.list.scrollHeight;
+    // On short screens keep the top of the invite visible instead of jumping to its footer.
+    if ((shown.length || room.outgoing.size) && (scrollToEnd || atEnd)) this.list.scrollTop = this.list.scrollHeight;
   }
 
   private messageRow(e: Event, out: Outgoing | null): HTMLElement {

@@ -31,6 +31,10 @@ test("chat.html starts with the chat skeleton the script shows, in main.chat-roo
   const p = firstPaint("chat.html");
   assert.equal(p.html, chatSkeleton(doc).outerHTML);
   assert.equal(p.cls, "chat-root");
+  const chat = chatSkeleton(doc);
+  assert.equal(chat.querySelectorAll(".sk-row").length, 1);
+  assert.equal(chat.querySelectorAll(".sk-msg").length, 0);
+  assert.ok(chat.querySelector(".messages .sk-invite .invite-box"));
   assert.doesNotMatch(p.html, /<h1|…/);
 });
 
