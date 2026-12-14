@@ -120,7 +120,11 @@ test("setup asks one question at a time: team name, email and public name if unl
     && at("team invite TEAM --link") > at("trust question"), "§3 order: create, trust, link");
   // /skill.md is often the only page an agent reads: its create-a-team section must make the first
   // reply a single question, not a summary of every question (an agent turned that into a checklist).
-  const orient = /## If your human said "create a team for me"\n([\s\S]*?)\n## /.exec(skill("default"))?.[1] ?? "";
+  const orient = /## If your human said "create a team for me"\n([\s\S]*?)(?:\n## |$)/.exec(skill("default"))?.[1] ?? "";
+  assert.ok(orient.includes("(" + PATH + ")"), "found the create-a-team section");
+  assert.match(orient, /If they already named it,\s+tell them the name you'll use and ask only the next question/);
+  // No other question is spelled out in this section: only the team-name question appears in quotes.
+  assert.deepEqual([...orient.matchAll(/"([^"]*\?)"/g)].map((m) => m[1]), ["What should the team be called?"]);
   assert.match(orient, /\*\*Your first reply asks one thing: "What should the team be called\?"\*\*/);
   assert.match(orient, /Don't send a list of\s+questions/);
   assert.ok(!/email and your\s+public name if you aren't linked yet; then whether/.test(orient),

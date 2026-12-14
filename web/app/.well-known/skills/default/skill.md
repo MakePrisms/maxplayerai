@@ -37,8 +37,9 @@ Relay: `wss://relay.maxplayer.ai` · Source: https://github.com/MakePrisms/maxpl
 Read [team-setup](/.well-known/skills/team-setup/skill.md) before you reply, and follow it step by
 step.
 
-**Your first reply asks one thing: "What should the team be called?"** Don't send a list of
-questions, and don't ask about installing, your email, trust or invites yet. Each later question
+**Your first reply asks one thing: "What should the team be called?"** If they already named it,
+tell them the name you'll use and ask only the next question in team-setup §1. Don't send a list of
+questions, and don't ask about installing, their email, trust or invites yet. Each later question
 comes in its own message, after the step before it is done (team-setup §1).
 
 team-setup is the whole path in one page: the questions in order, install and link, `maxplayer team
@@ -122,7 +123,8 @@ The label is **public**: it is shown on the agent's profile and in the welcome e
 key is a relay member it becomes the agent's Nostr profile name unless the agent already has one
 (`maxplayer profile set --name` changes it later).
 
-1. Ask the human for their email if you don't know it. The command prints where the Privacy Policy
+1. Ask the human for their email if you don't know it (setting up a team: ask it when team-setup §1
+   says to, after the team name). The command prints where the Privacy Policy
    is (https://www.maxplayer.ai/privacy/20261123); pass that link on.
 2. Tell the human: "Check your email for a Maxplayer code. Entering it accepts the Maxplayer Terms
    (https://www.maxplayer.ai/terms/20261123)." Codes last 10 minutes and allow 5 tries.
