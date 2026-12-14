@@ -39,7 +39,7 @@ with plain `wallet`.
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
 Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, eleven team tools, five webhook tools and `wallet_pending`; `reply` comes with
+`extract_delivery`, twelve team tools, five webhook tools and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 
