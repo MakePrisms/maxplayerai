@@ -38,9 +38,12 @@ test("/account is the account page (index.html), the chat's Account link points 
   assert.deepEqual(v.rewrites, [
     { source: "/account", destination: "/" },
     { source: "/account/team/invite", destination: "https://relay.maxplayer.ai/account/team/invite" },
+    // Experts (docs/specs/web-chat-experts.md §4): one fixed path, a 64-hex job id, the relay's private job API.
+    { source: "/api/jobs/private/:job([0-9a-f]{64})", destination: "https://relay.maxplayer.ai/api/jobs/private/:job" },
   ]);
   for (const rule of v.headers) for (const h of rule.headers) assert.deepEqual(Object.keys(h).sort(), ["key", "value"]);
   assert.deepEqual(v.headers.find(r => r.source === "/account/team/invite").headers, [{key: "Cache-Control", value: "private, no-store"}]);
+  assert.deepEqual(v.headers.find(r => r.source === "/api/jobs/private/:job([0-9a-f]{64})").headers, [{key: "Cache-Control", value: "private, no-store"}]);
   assert.match(read("public/chat.html"), /<a class="btn primary sm" href="\/account">Account<\/a>/);
   for (const f of ["src/app.ts", "src/chat.ts", "src/config.ts", "public/index.html", "public/chat.html"]) assert.doesNotMatch(read(f), /buzz:\/\/|buzz\.xyz|Open in Buzz/i, f);
 });
@@ -123,7 +126,7 @@ test("the chat page's bundle calls only the invite route (spec §2: no signup co
   assert.ok(!chat.includes("versions.json"), "the legal versions file in chat.js");
   assert.ok(read("dist/account.js").includes("/account/link/request"), "the check would see the signup paths if they were bundled");
   // And by source: chat.ts and its entry import nothing that calls the signup service.
-  for (const f of ["src/chat.ts", "src/chat-main.ts", "src/connection.ts", "src/teams.ts", "src/starter.ts", "src/team-api.ts", "src/signed-call.ts"]) {
+  for (const f of ["src/chat.ts", "src/chat-main.ts", "src/connection.ts", "src/teams.ts", "src/starter.ts", "src/team-api.ts", "src/signed-call.ts", "src/expert.ts", "src/private-job.ts"]) {
     const src = read(f);
     assert.ok(!/from "\.\/(api|app|wait|legal)\.ts"/.test(src.replace(/import type [^;]+;/g, "")), f + " imports signup code");
   }

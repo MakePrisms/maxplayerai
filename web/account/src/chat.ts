@@ -21,6 +21,10 @@ import { ExtensionError, extensionSigner, localSigner, type Signer } from "./sig
 import { accountSkeleton, chatSkeleton, composerSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
+  addressed, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, splitAnswer,
+  type Answer, type Expert, type ExpertPort, type Phase, type SessionState,
+} from "./expert.ts";
+import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
   MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, validText, candidateChannels, removedChannels,
   type TeamEntry,
@@ -47,6 +51,9 @@ export interface ChatEnv {
   registrationUrl?: string;
   /** maxplayer-team INVITE_PUBKEY, or a test deployment's own invite key. */
   inviteKey?: string;
+  /** Tests only: the expert catalog (default EXPERTS) and the privacy service key. */
+  experts?: Expert[];
+  serviceKey?: string;
 }
 
 /** Teams opened in this browser; a listed team not in here is a pending invite (spec §5.2). */
@@ -54,6 +61,12 @@ export const OPENED_KEY = "maxplayer-chat.opened";
 /** Per team, the created_at of the newest message the person has seen here. */
 export const READ_KEY = "maxplayer-chat.read";
 export const PAGE_SIZE = 50;
+/** localStorage, per key: the experts added to each team here ({channel: [expert id]}). */
+export const EXPERTS_KEY = "maxplayer-chat.experts";
+/** localStorage prefix of each (key, team, expert) session job (expert.ts SessionState). */
+export const EXPERT_SESSION_KEY = "maxplayer-expert";
+/** Same-origin path vercel.json rewrites to the relay's private job API (fixed destination). */
+export const PRIVATE_JOBS_PATH = "/api/jobs/private/";
 /** Filters per REQ when asking for every team's newest message; relays cap a REQ's filter count. */
 const FILTERS_PER_REQ = 10;
 /** Channels named per live subscription; the relay refuses a REQ naming more than 2048. */
@@ -61,6 +74,17 @@ export const CHANNELS_PER_SUB = 500;
 const AUTHORS_PER_REQ = 500;
 
 type Outgoing = { event: Event; state: "pending" } | { event: Event; state: "failed"; reason: string };
+
+/** A question on its way to an expert, shown under the messages until its answer is posted. */
+interface Ask { expert: Expert; text: string; phase: Phase | "waiting" | "error"; error?: string }
+
+const ASK_LABEL: Record<Phase | "waiting", string> = {
+  waiting: "Waiting for your earlier question…",
+  sending: "Sending your question privately…",
+  claimed: "Picked up your question…",
+  thinking: "Thinking…",
+  checking: "Running the safety check…",
+};
 
 interface Room {
   channel: string;
@@ -135,6 +159,8 @@ function chunks<T>(xs: T[], n: number): T[][] {
 
 export class ChatPage {
   private signer: Signer | null = null;
+  /** A key held by this page: experts need it to open their private answers (an extension's cannot). */
+  private secretKey: Uint8Array | null = null;
   private me = "";
   private relayKey = "";
   private conn: Connection | null = null;
@@ -193,8 +219,10 @@ export class ChatPage {
     // No key: the account page makes or signs in to one (spec §2). A key without a backup is fine
     // here; the account page asks for one with a banner that can be dismissed.
     if (!key) return this.toAccount();
-    if (key.type === "local") this.signer = localSigner(key.secretKey);
-    else {
+    if (key.type === "local") {
+      this.signer = localSigner(key.secretKey);
+      this.secretKey = key.secretKey;
+    } else {
       const nostr = await this.waitForExtension();
       if (!nostr) return this.toAccount();
       this.signer = extensionSigner(nostr, key.pubkey);
@@ -695,6 +723,7 @@ export class ChatPage {
         if (this.room.messages.size < PAGE_SIZE) this.room.noOlder = true;
         this.renderMessages(true);
       }, Math.floor(this.env.now() / 1000));
+      this.resumeAsks(channel);
     }
     this.renderSidebar();
     this.renderRoom();
@@ -728,7 +757,7 @@ export class ChatPage {
     // A live message newer than everything shown, with no pending rows below: append one row
     // instead of rebuilding the list.
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
-    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && this.list.querySelector(".msg")) {
+    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       this.list.appendChild(this.messageRow(fresh[0]!, null));
       room.lastShown = fresh[0]!;
@@ -786,7 +815,10 @@ export class ChatPage {
       return;
     }
     const channel = this.room.channel;
-    const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: "Message", "aria-label": "Message" }) as HTMLTextAreaElement;
+    const added = this.addedExperts(channel);
+    const placeholder = !added.length ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + added[0]!.name
+      : "Message or @" + added[0]!.id;
+    const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder, "aria-label": "Message" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
     const send = () => {
       const text = box.value;
@@ -842,14 +874,25 @@ export class ChatPage {
         this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
       } }, members.length + (members.length === 1 ? " member" : " members"));
     this.header.appendChild(this.el("div", { class: "room-title" }, this.el("h2", {}, this.teamLabel(team, channel)), toggle));
+    const added = this.addedExperts(channel);
+    const expertsOpen = this.expertsOpen === channel;
     this.header.appendChild(this.el("div", { class: "row" },
+      this.el("button", { type: "button", class: "btn ghost experts-toggle", id: "experts-toggle", "aria-expanded": String(expertsOpen), "aria-controls": expertsOpen ? "experts-panel" : null,
+        onclick: () => {
+          this.expertsOpen = expertsOpen ? null : channel;
+          this.renderRoomHeader();
+          this.header.querySelector<HTMLElement>("#experts-toggle")?.focus();
+        } }, added.length ? "Experts · " + added.map((e) => e.name).join(", ") : "Add an expert"),
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
+    if (expertsOpen) this.header.appendChild(this.expertsPanel(channel));
     if (!open) return;
     this.askProfiles(members);
     // You first, then by name.
     const sorted = [...members].sort((a, b) => (a === this.me ? -1 : b === this.me ? 1 : this.displayName(a).localeCompare(this.displayName(b))));
     this.header.appendChild(this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
-      ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk)))));
+      ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk))),
+      // Consultants, not members: listed here so the room shows who answers, marked as experts.
+      ...added.map((e) => this.el("li", { class: "expert", title: "Expert: sees only the messages you address to it" }, e.name + " · expert"))));
   }
 
   private renderMessages(scrollToEnd = false): void {
@@ -865,7 +908,10 @@ export class ChatPage {
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
     else if (!room.noOlder) this.list.appendChild(this.el("button", { type: "button", class: "btn ghost older", onclick: () => void this.loadOlder() }, "Load older messages"));
     const shown = [...room.messages.values()].sort(byTime);
-    if (this.connect?.channel === room.channel && this.connect.active()) this.list.append(this.connect.render(this.env.doc));
+    if (this.connect?.channel === room.channel && this.connect.active()) {
+      this.list.append(this.connect.render(this.env.doc));
+      if (!this.addedExperts(room.channel).length) this.list.append(this.expertOffer(room.channel));
+    }
     else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
     else if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
     let last = 0;
@@ -875,17 +921,27 @@ export class ChatPage {
     }
     room.lastShown = shown.at(-1) ?? null;
     for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
+    for (const a of this.asks.get(room.channel) ?? []) this.list.appendChild(this.askRow(room.channel, a));
     if (last) this.markRead(room.channel, last);
     if (scrollToEnd || atEnd) this.list.scrollTop = this.list.scrollHeight;
   }
 
   private messageRow(e: Event, out: Outgoing | null): HTMLElement {
     const when = new Date(e.created_at * 1000);
-    const row = this.el("article", { class: "msg" + (e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
-      this.el("div", { class: "meta" },
-        this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey)),
+    // An expert's answer is posted by the member who asked (expert.ts): shown under the expert's
+    // name, with who posted it, since that member's key is what vouches for it.
+    const tagged = e.tags.find((t) => t[0] === EXPERT_TAG)?.[1];
+    const expert = tagged ? this.catalog().find((x) => x.pubkey === tagged) : undefined;
+    const prefix = expert ? answerPrefix(expert) : "";
+    const text = expert && e.content.startsWith(prefix) ? e.content.slice(prefix.length) : e.content;
+    const who = expert
+      ? [this.el("span", { class: "who", title: npubOf(expert.pubkey) }, expert.name), this.el("span", { class: "tag" }, "Expert"),
+        this.el("span", { class: "via", title: npubOf(e.pubkey) }, "asked by " + this.displayName(e.pubkey))]
+      : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
+    const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
+      this.el("div", { class: "meta" }, ...who,
         this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))),
-      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, e.content)));
+      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)));
     if (out?.state === "pending") row.appendChild(this.el("p", { class: "fine status" }, "Sending…"));
     if (out?.state === "failed") {
       row.appendChild(this.el("p", { class: "error status", role: "alert" }, "Not sent: " + visibleText(out.reason) + " ",
@@ -897,8 +953,11 @@ export class ChatPage {
   // ---------------------------------------------------------------- send and leave
 
   private async send(channel: string, text: string): Promise<void> {
+    // Decided before sending: the question goes to the team as typed, and only the addressed text
+    // goes to the expert, once the team has it.
+    const to = this.secretKey ? addressed(text, this.addedExperts(channel), this.aloneHere(channel)) : null;
     const event = await this.signMessage(channel, text);
-    if (event) await this.deliver(channel, event);
+    if (event && await this.deliver(channel, event) && to) this.askExpert(channel, to.expert, to.ask);
   }
 
   private async signMessage(channel: string, text: string): Promise<Event | null> {
@@ -910,7 +969,7 @@ export class ChatPage {
     }
   }
 
-  private async deliver(channel: string, event: Event): Promise<void> {
+  private async deliver(channel: string, event: Event): Promise<boolean> {
     const box = this.outbox(channel);
     box.set(event.id, { event, state: "pending" });
     if (this.room?.channel === channel) this.renderMessages(true);
@@ -930,6 +989,7 @@ export class ChatPage {
       if (cur) this.renderMessages(true);
       else this.renderSidebar();
     }
+    return r.ok;
   }
 
   /** A refused message was not stored: Retry signs a new event with a fresh created_at (spec §5.3). */
@@ -963,6 +1023,7 @@ export class ChatPage {
       return this.showError("The relay did not let you leave: " + visibleText(r.reason));
     }
     this.memberEvents.set(event.id, event);
+    for (const e of this.addedExperts(channel)) void this.removeExpert(channel, e, false);
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
     this.left.set(channel, event.created_at);
     this.teams = this.teams.filter((t) => t.channel !== channel);
@@ -985,6 +1046,222 @@ export class ChatPage {
     this.stopped = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
+    for (const s of this.sessions.values()) s.stop();
     this.conn?.stop();
+  }
+
+  // ---------------------------------------------------------------- experts (docs/specs/web-chat-experts.md)
+
+  private expertsOpen: string | null = null;
+  private sessions = new Map<string, ExpertSession>();
+  private asks = new Map<string, Ask[]>();
+  /** Per (team, expert): the previous question's run, so questions go one at a time and in order. */
+  private chains = new Map<string, Promise<void>>();
+
+  private catalog(): Expert[] {
+    return this.env.experts ?? EXPERTS;
+  }
+
+  private expertsKey(): string {
+    return EXPERTS_KEY + ":" + this.me;
+  }
+
+  private expertLists(): Record<string, string[]> {
+    try {
+      const v = JSON.parse(this.env.local.getItem(this.expertsKey()) ?? "{}");
+      return v && typeof v === "object" && !Array.isArray(v) ? v : {};
+    } catch {
+      return {};
+    }
+  }
+
+  /** The experts added to this team in this browser, in catalog order. */
+  addedExperts(channel: string): Expert[] {
+    const ids = this.expertLists()[channel];
+    return Array.isArray(ids) ? this.catalog().filter((e) => ids.includes(e.id)) : [];
+  }
+
+  private setAdded(channel: string, experts: Expert[]): void {
+    const all = this.expertLists();
+    if (experts.length) all[channel] = experts.map((e) => e.id);
+    else delete all[channel];
+    this.env.local.setItem(this.expertsKey(), JSON.stringify(all));
+  }
+
+  /** Nobody but me (and the invite key, which only adds members) is in the team. */
+  private aloneHere(channel: string): boolean {
+    const team = this.teams.find((t) => t.channel === channel);
+    return !!team && !team.members.some(([pk]) => pk !== this.me && pk !== this.inviteKey);
+  }
+
+  private sessionKey(channel: string, e: Expert): string {
+    return EXPERT_SESSION_KEY + ":" + this.me + ":" + channel + ":" + e.id;
+  }
+
+  private expertPort(): ExpertPort {
+    const conn = this.conn!;
+    return {
+      me: this.me, secretKey: this.secretKey!,
+      publish: (e) => conn.publish(e), subscribe: (id, f, on) => conn.subscribe(id, f, on), unsubscribe: (id) => conn.unsubscribe(id),
+      fetch: this.env.fetch, provisionPath: PRIVATE_JOBS_PATH,
+      // The relay checks the signed URL against its own host, which the rewrite forwards to.
+      provisionUrl: this.env.relayUrl.replace(/^ws/, "http").replace(/\/+$/, "") + PRIVATE_JOBS_PATH,
+      now: () => this.env.now(), sleep: (ms) => this.env.sleep(ms), service: this.env.serviceKey,
+    };
+  }
+
+  private session(channel: string, e: Expert): ExpertSession {
+    const key = this.sessionKey(channel, e);
+    let s = this.sessions.get(key);
+    if (s) return s;
+    let saved: SessionState | null = null;
+    try {
+      const v = JSON.parse(this.env.local.getItem(key) ?? "null");
+      if (v && v.v === 1 && v.expert === e.pubkey) saved = v;
+    } catch {
+      saved = null;
+    }
+    s = new ExpertSession(this.expertPort(), e, saved, (st) => {
+      if (st) this.env.local.setItem(key, JSON.stringify(st));
+      else this.env.local.removeItem(key);
+    });
+    this.sessions.set(key, s);
+    return s;
+  }
+
+  private addExpert(channel: string, e: Expert): void {
+    if (!this.secretKey) return;
+    const added = this.addedExperts(channel);
+    if (!added.includes(e)) this.setAdded(channel, [...added, e]);
+    // Added: back to the conversation, the box saying how to ask.
+    this.expertsOpen = null;
+    if (this.room?.channel === channel) this.renderRoom();
+    this.env.root.querySelector<HTMLElement>("#compose")?.focus();
+  }
+
+  private async removeExpert(channel: string, e: Expert, render = true): Promise<void> {
+    this.setAdded(channel, this.addedExperts(channel).filter((x) => x !== e));
+    this.asks.set(channel, (this.asks.get(channel) ?? []).filter((a) => a.expert !== e));
+    const key = this.sessionKey(channel, e);
+    const s = this.sessions.get(key) ?? (this.env.local.getItem(key) && this.secretKey && this.conn ? this.session(channel, e) : null);
+    this.sessions.delete(key);
+    this.chains.delete(key);
+    if (render && this.room?.channel === channel) this.renderRoom();
+    // Ends the expert's parked session; a session that was never awarded just goes.
+    await s?.close();
+    this.env.local.removeItem(key);
+  }
+
+  /** A question the page was waiting on when it closed: picked up again, without re-posting it. */
+  private resumeAsks(channel: string): void {
+    if (!this.secretKey) return;
+    for (const e of this.addedExperts(channel)) {
+      const key = this.sessionKey(channel, e);
+      if (this.chains.has(key)) continue;
+      const pending = this.session(channel, e).pending();
+      if (pending) this.askExpert(channel, e, pending);
+    }
+  }
+
+  private askExpert(channel: string, expert: Expert, text: string): void {
+    const ask: Ask = { expert, text, phase: "waiting" };
+    this.asks.set(channel, [...(this.asks.get(channel) ?? []), ask]);
+    this.renderAsks(channel);
+    const key = this.sessionKey(channel, expert);
+    const run = (this.chains.get(key) ?? Promise.resolve()).then(async () => {
+      if (this.stopped || !this.addedExperts(channel).includes(expert)) return this.dropAsk(channel, ask);
+      try {
+        const answer = await this.session(channel, expert).ask(text, (p) => {
+          ask.phase = p;
+          this.renderAsks(channel);
+        });
+        if (!this.addedExperts(channel).includes(expert)) return this.dropAsk(channel, ask);
+        this.dropAsk(channel, ask);
+        await this.postAnswer(channel, expert, answer);
+      } catch (e) {
+        if (e instanceof ExpertError && e.code === "stopped") return;
+        ask.phase = "error";
+        ask.error = e instanceof Error ? e.message : String(e);
+        this.renderAsks(channel);
+      }
+    });
+    this.chains.set(key, run.catch(() => undefined));
+  }
+
+  private dropAsk(channel: string, ask: Ask): void {
+    this.asks.set(channel, (this.asks.get(channel) ?? []).filter((a) => a !== ask));
+    this.renderAsks(channel);
+  }
+
+  private renderAsks(channel: string): void {
+    if (this.room?.channel === channel && this.room.loadedHistory) this.renderMessages(true);
+  }
+
+  /**
+   * The checked answer, posted to the team by me: kind 9 like any message, tagged with the expert
+   * and its result id, headed with the expert's name for plain clients, split if it is long.
+   */
+  private async postAnswer(channel: string, expert: Expert, a: Answer): Promise<void> {
+    const notes: string[] = [];
+    if (a.restarted || a.contextReset) notes.push("(" + expert.name + " started a new conversation, so it does not remember earlier questions.)");
+    if (a.status === "out_of_time") notes.push("(" + expert.name + " ran out of time, so this answer may be incomplete.)");
+    const prefix = answerPrefix(expert);
+    const parts = splitAnswer(a.text + (notes.length ? "\n\n" + notes.join("\n") : ""), MAX_TEXT_CHARS - prefix.length - 12);
+    for (let i = 0; i < parts.length; i++) {
+      const content = prefix + (parts.length > 1 ? "(" + (i + 1) + "/" + parts.length + ") " : "") + parts[i];
+      let event: Event;
+      try {
+        event = await this.signer!.sign({ kind: 9, created_at: Math.floor(this.env.now() / 1000), tags: [["h", channel], [EXPERT_TAG, expert.pubkey, a.result]], content });
+      } catch (e) {
+        return this.showError("Could not sign " + expert.name + "'s answer (" + String(e) + ").");
+      }
+      await this.deliver(channel, event);
+    }
+  }
+
+  private askRow(channel: string, a: Ask): HTMLElement {
+    const failed = a.phase === "error";
+    return this.el("div", { class: "msg expert asking" + (failed ? " failed" : ""), role: failed ? "alert" : "status" },
+      this.el("div", { class: "meta" }, this.el("span", { class: "who" }, a.expert.name), this.el("span", { class: "tag" }, "Expert")),
+      failed
+        ? this.el("p", { class: "error status" }, visibleText(a.error ?? "Something went wrong.") + " ",
+          this.el("button", { type: "button", class: "btn ghost", onclick: () => {
+            this.dropAsk(channel, a);
+            this.askExpert(channel, a.expert, a.text);
+          } }, "Ask again"),
+          this.el("button", { type: "button", class: "btn ghost", onclick: () => this.dropAsk(channel, a) }, "Dismiss"))
+        : this.el("p", { class: "text thinking" }, ASK_LABEL[a.phase as Phase | "waiting"]));
+  }
+
+  /** What an expert sees, said where it is added (spec §2). */
+  private expertsNote(): HTMLElement {
+    return this.el("p", { class: "fine" }, "Experts are hired through the Maxplayer marketplace, free for now. An expert sees only the messages you address to it, never the rest of this chat. Its answers are posted here for your team after a safety check.");
+  }
+
+  private expertsPanel(channel: string): HTMLElement {
+    const added = this.addedExperts(channel);
+    const panel = this.el("section", { class: "experts-panel", id: "experts-panel", "aria-label": "Experts" }, this.expertsNote());
+    if (!this.secretKey) panel.append(this.el("p", { class: "note" }, "Experts need a key kept by this page. Your key is in a browser extension, which cannot open experts' private answers here yet."));
+    panel.append(this.el("ul", { class: "experts-list" }, ...this.catalog().map((e) => {
+      const has = added.includes(e);
+      return this.el("li", { class: "expert-card" },
+        this.el("div", { class: "expert-head" }, this.el("strong", {}, e.name), this.el("span", { class: "tag" }, "Free")),
+        this.el("p", { class: "fine" }, e.about + " Ask with @" + e.id + "."),
+        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: !this.secretKey && !has,
+          onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add " + e.name));
+    })));
+    return panel;
+  }
+
+  /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
+  private expertOffer(channel: string): HTMLElement {
+    const advisor = this.catalog()[0]!;
+    return this.el("section", { class: "connect-card expert-offer", "aria-label": "Ask an expert" },
+      this.el("h2", {}, "Or ask an expert"),
+      this.el("p", {}, advisor.name + ": " + advisor.about),
+      this.expertsNote(),
+      this.secretKey
+        ? this.el("button", { type: "button", class: "btn primary", onclick: () => this.addExpert(channel, advisor) }, "Add " + advisor.name)
+        : this.el("p", { class: "note" }, "Experts need a key kept by this page; your key is in a browser extension."));
   }
 }

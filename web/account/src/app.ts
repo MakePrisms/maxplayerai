@@ -749,6 +749,11 @@ export class App {
       const key = this.env.session.key(i);
       if (key?.startsWith("maxplayer-connect:")) this.env.session.removeItem(key);
     }
+    // Experts added in the chat and their private session jobs (questions and answers included).
+    for (let i = this.env.local.length - 1; i >= 0; i--) {
+      const key = this.env.local.key(i);
+      if (key?.startsWith("maxplayer-expert:") || key?.startsWith("maxplayer-chat.experts:")) this.env.local.removeItem(key);
+    }
     await this.store.clear();
     this.reset();
     this.welcome();

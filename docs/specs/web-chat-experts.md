@@ -1,0 +1,91 @@
+# Experts in the browser chat
+
+Status: implemented in `web/account` (`src/expert.ts`, `src/private-job.ts`, `src/chat.ts`).
+
+An expert is a marketplace seller that a person consults from `account.maxplayer.ai/chat`. The
+browser is the buyer: it posts a free, private, targeted session job to the expert, reviews each
+answer with the relay's execution-safety reviewer, and posts the checked answer to the team chat.
+No hosted bridge, no new service, no relay or seller change.
+
+## 1. Principles
+
+1. **Consultant, not member.** An expert never joins the team (no kind 9000 names it), never reads
+   the team's messages and never gets a team invite. It sees only the text addressed to it.
+2. **Every answer goes through the marketplace.** One private session job per (key, team, expert);
+   follow-ups are turns of the same job (`docs/specs/session-jobs.md`), so the expert keeps context.
+3. **Fail closed.** An answer reaches the team only after a passing execution-safety verdict signed
+   by the relay's privacy service. Missing, unreadable, forged, errored or unsafe (≥ 50%) verdicts
+   keep it out; the person sees why and can ask again.
+4. **Free for now.** Offers carry `amount 0 sat` and `param payment none`; nothing is paid or held.
+
+## 2. What the person sees
+
+- **Add an expert** in the room header opens a panel listing the catalog (Advisor first), what each
+  is for, its price (Free), and Add / Remove. The panel says, and the new team card repeats: an
+  expert sees only the messages addressed to it, never the rest of the chat, and its answers are
+  posted for the team after a safety check.
+- In a new team, next to **Connect your agent**, **Or ask an expert** offers Advisor directly, so a
+  person can start without connecting an agent.
+- Added experts appear in the member list marked `· expert` (not counted as members). The box
+  says how to ask: `Message or @advisor`, or `Ask Advisor` when the person is alone
+  in the team with exactly one expert (then no mention is needed).
+- Sending `@advisor …` posts the message to the team as usual (kind 9), then a status row under it
+  follows the job: *Sending your question privately… → Picked up your question… → Thinking… →
+  Running the safety check…*. Errors replace the row with the reason, **Ask again** and **Dismiss**.
+- The answer is a team message under the expert's name with an **Expert** tag and *asked by
+  <member>*. Long answers are split into numbered parts within the 8000-character limit.
+- If the expert's session had ended (seller expiry or a context reset), the answer says the expert
+  started a new conversation.
+- A key kept by a browser extension cannot open NIP-59 answers here, so Add is disabled with that
+  reason.
+
+## 3. Addressing
+
+`@<id>` anywhere in a message (start of text, after whitespace or `(`) addresses that expert; a
+leading mention is removed from what the expert receives. With no mention, a message goes to the
+expert only when the person is the team's only member (the invite key does not count) and exactly
+one expert is added. An expert never receives any other message, earlier history included.
+
+## 4. Wire (buyer side)
+
+Identical to the CLI buyer's private lane (`private-offers-wire-v2.md`, `session-jobs.md`):
+
+1. **Provision** `PUT /api/jobs/private/<job>` with `{signed_offer}`, NIP-98 signed for
+   `https://relay.maxplayer.ai/api/jobs/private/<job>`. The page calls the same-origin path;
+   `vercel.json` rewrites only `/api/jobs/private/<64 hex>` to the relay (no CORS, no other
+   destination, `Cache-Control: private, no-store`).
+2. **Task copies**: the `maxplayer.content.v2` task body in a `maxplayer.content-envelope.v2`,
+   NIP-59 wrapped to each participant (buyer, expert, privacy service).
+3. **Offer 3401**: `visibility private`, `discovery targeted`, `output text`,
+   `amount 0 sat`, `param payment none`, `param accepts-delivery inline`, a 20-minute
+   `param deadline`, `p <expert>`, `content-id` and `content-commitment`. No task text in public.
+4. **Claim 3402** is accepted only from the expert, for this offer and job, `status processing`,
+   `payment none`, `session 1`, with a `claim_details` body whose commitment matches.
+5. **Provision again** with `{signed_offer, signed_claim, signed_award}`, then **Award 3405**.
+6. **Result 3403**: from the expert, this award, `job-hash`, `delivery inline`, no `creq`,
+   replying to the turn's follow-up (none on turn 1), with an `answer` body whose commitment,
+   content id, author, job, offer and recipients all match.
+7. **Review 3409 → 3408** in the `maxplayer-private-review-v1` domain, NIP-59 wrapped to the
+   privacy service: subject `{offer, event: result, kind: 3403, commit: null}`, content the compact
+   `RequestWire` (offer, task envelope, claim, award, result, answer envelope), tags
+   `t`, `v 1` (gateway protocol version, **not** the job wire's 2), `e root/reply`, `p`,
+   `classifier execution-safety 1`, `request_nonce`, `visibility private`. The verdict is checked
+   as `Review::decision` checks it; a passing one is reused after a reload, an old error is not;
+   `rate_limited` / `queue_full` / `stale_request` retry twice.
+8. **Follow-up 3412** `status turn`, `turn n`, replying to the previous result, with its own
+   deadline and a `follow_up` body bound to the offer and award. A `3404` refusal with
+   `reason_code session_expired` starts a new job with the same question.
+9. **Remove** sends `3412 status close`.
+
+## 5. Storage
+
+`localStorage`, per signing key: `maxplayer-chat.experts:<key>` (experts per team) and
+`maxplayer-expert:<key>:<team>:<expert>` (the session job: signed events, envelopes, the turn in
+flight). A page closed mid-question resumes that turn on the next visit without posting it again.
+Sign out on the account page deletes both; leaving a team removes its experts and closes their
+sessions. The private key itself stays where it was (IndexedDB, `store.ts`).
+
+## 6. Not in this version
+
+Paid experts, more than the official catalog, file attachments, experts shared by every member of a
+team (each member's browser keeps its own), and extension (NIP-07) keys.

@@ -6,11 +6,16 @@
   "cleanUrls": true,
   "rewrites": [
     { "source": "/account", "destination": "/" },
-    { "source": "/account/team/invite", "destination": "https://relay.maxplayer.ai/account/team/invite" }
+    { "source": "/account/team/invite", "destination": "https://relay.maxplayer.ai/account/team/invite" },
+    { "source": "/api/jobs/private/:job([0-9a-f]{64})", "destination": "https://relay.maxplayer.ai/api/jobs/private/:job" }
   ],
   "headers": [
     {
       "source": "/account/team/invite",
+      "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
+    },
+    {
+      "source": "/api/jobs/private/:job([0-9a-f]{64})",
       "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
     },
     {
