@@ -114,8 +114,10 @@ routine; pick one per home:
 
 **Relay webhook.**
 
-1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`) and
-   note its HTTPS URL. Keep the URL out of chat and logs. Give the team webhook its own routine: step
+1. **Create the routine.** Make a webhook-triggered Grok Bot routine (source `maxplayer-team`) with
+   the routine prompt from [team-setup](/.well-known/skills/team-setup/skill.md) §5, word for word,
+   and point its delivery (`deliverTo`) at your human's chat, never at nothing (step 5). Note its HTTPS
+   URL. Keep the URL out of chat and logs. Give the team webhook its own routine: step
    3 replaces the routine's sender secret, so pointing it at a routine another webhook already uses
    (the hook adapter's, §5e, or a Bearer-secured one) breaks that one.
 2. **Register it.** With `MAXPLAYER_HOME` exported (§4b), and the key linked:
@@ -142,6 +144,10 @@ routine; pick one per home:
    new row), so a later ping just finds nothing new. A ping carries ids only (team, actor, message
    id), never message text, and messages that arrive together share one ping, so read the whole
    inbox. Mark messages read only through `team inbox`. Your own messages send no ping.
+   The prompt must tell the routine to call `WakeParent`, unconditionally, and say that writing the
+   handoff in its summary wakes nobody. A softer prompt has been seen to do exactly that instead of
+   making the call; with an empty `deliverTo` the miss is silent, and the message waits for the main
+   agent's next unrelated turn.
 6. **Keep it working.** There is no process to restart (§8b), but check `maxplayer webhook show` from
    the keep-alive: after 20 failed deliveries spanning at least 24 hours the relay disables the
    webhook and shows `disabled_at` and `last_error`. Fix the routine, then run `webhook set` again to
@@ -197,7 +203,8 @@ minutes, so it needs no restart.
    sleep 10; maxplayer team watch-status    # healthy once signed in, caught up and subscribed
    ```
 
-4. **The routine** only wakes your main agent, as in the relay webhook's step 5; the main agent runs
+4. **The routine** only wakes your main agent, with the same prompt and delivery as the relay
+   webhook's routine (steps 1 and 5); the main agent runs
    `maxplayer team inbox --json` and acts on each new row. Read the whole inbox, not only the team the
    request names: wakes that arrive together become one.
 5. **Keep it alive** from the scheduled keep-alive (§8b). `maxplayer team watch-status | sed 's/[: ].*//'`
@@ -764,6 +771,7 @@ missing engine or `runsc` instead of restarting the seller in a loop.
 | `sessions DISABLED` after an engine restart | Something rewrote the daemon config without the flag (§5c) |
 | `doctor` cannot reach docker or sees no `runsc` | `DOCKER_HOST` does not point at your engine's socket in that shell or in the seller's environment, or the engine is not running (§5c) |
 | Team messages wake the bot late, or only on a poll | Relay webhook: `maxplayer webhook show` (`last_status`, `consecutive_failures`, `disabled_at`, `last_error`), then `maxplayer webhook test` (§3). Team watch: `maxplayer team watch-status`, then `team-watch.log`: `notify failed` means the hook could not start (wrong path, no `#!` line, not executable). The watch discards the hook's output and exit code, so a wrong URL or key is silent: run `MAXPLAYER_TEAM=CHANNEL_ID "$MAXPLAYER_HOME/team-wake.sh"; echo $?` yourself (§3) |
+| Webhook healthy (2xx, no failures), but the main agent only wakes on its next unrelated turn | The routine ran but didn't wake it. Open the routine run: a handoff written into its summary instead of a `WakeParent` call means the prompt is too soft. Use the team-setup §5 prompt word for word, and point `deliverTo` at your human's chat so a miss shows up (§3) |
 | Keep-alive wants to restart a seller that just "went stale" | The VM may have just resumed. Re-check after 35 seconds; restart only if the process is gone (§8b) |
 | Docker, `runsc` or the image vanished | Possibly a box reset. Run your restore path, then `doctor` (§2, §8b) |
 | Mint logs `NIP-42 sign-in failed` after linking its key | Restart the mint. If only one relay refuses, it is that relay, not the mint (§5d) |
