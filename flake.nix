@@ -293,6 +293,10 @@
         assert lib.assertMsg (refused { adminHost = "admin.localhost"; }) "an adminHost without a port was accepted";
         assert lib.assertMsg (refused { adminHost = "localhost.evil.example:3000"; }) "a localhost-prefixed public name was accepted";
         assert lib.assertMsg (!refused { adminHost = "localhost:3000"; }) "localhost:3000 was refused";
+        assert lib.assertMsg (!refused { adminHost = "a.b.localhost:65535"; }) "a.b.localhost:65535 was refused";
+        assert lib.assertMsg (refused { adminHost = "admin.localhost:0"; }) "port 0 was accepted";
+        assert lib.assertMsg (refused { adminHost = "admin.localhost:65536"; }) "port 65536 was accepted";
+        assert lib.assertMsg (refused { adminHost = "admin.localhost:03000"; }) "a zero-padded port was accepted";
         assert lib.assertMsg (refused { operatorPubkeys = [ "npub1notahexkey" ]; }) "a non-hex operator key was accepted";
         assert lib.assertMsg (refused { operatorPubkeys = [ (lib.toUpper "5b7e1904788349f3a9280a9714c6904e6069b6d92194b95eb62d6fd33f20758f") ]; }) "an upper-case operator key was accepted";
         assert lib.assertMsg (!refused { operatorPubkeys = [ "5b7e1904788349f3a9280a9714c6904e6069b6d92194b95eb62d6fd33f20758f" ]; }) "a valid operator key was refused";

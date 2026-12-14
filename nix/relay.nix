@@ -460,8 +460,13 @@ in
       {
         assertion =
           cfg.adminHost == null
-          || builtins.match "(localhost|[a-z0-9]([a-z0-9-]*[a-z0-9])?\\.localhost):[0-9]+" cfg.adminHost != null;
-        message = "services.maxplayer.relay.adminHost must be a loopback name with a port (localhost:<port> or <name>.localhost:<port>), got ${toString cfg.adminHost}";
+          || (
+            let
+              m = builtins.match "(([a-z0-9]([a-z0-9-]*[a-z0-9])?\\.)*localhost):([1-9][0-9]{0,4})" cfg.adminHost;
+            in
+            m != null && lib.toInt (lib.last m) <= 65535
+          );
+        message = "services.maxplayer.relay.adminHost must be a loopback name with a port 1-65535 (localhost:<port> or <name>.localhost:<port>), got ${toString cfg.adminHost}";
       }
       {
         assertion = lib.all (k: builtins.match "[0-9a-f]{64}" k != null) cfg.operatorPubkeys;

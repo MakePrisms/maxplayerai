@@ -280,11 +280,14 @@ secret. Needs `nak`, `curl` and `jq`:
 ssh -N -L 3000:127.0.0.1:3000 <user>@34.225.223.145
 
 # terminal 2
-export RELAY_ADMIN_SIGNER='bunker://…'          # or an nsec; read by nak from its environment
+export RELAY_ADMIN_SIGNER='bunker://…'          # read by nak from its environment
 scripts/relay-admin ban <npub|hex> "leaked key"  # -> banned <hex> on relay.maxplayer.ai (requestId …)
 scripts/relay-admin restrictions                 # active bans and timeouts
 scripts/relay-admin unban <npub|hex>
 ```
+
+Prefer a `bunker://` signer. With a raw nsec, keep it out of shell history:
+`read -rs RELAY_ADMIN_SIGNER && export RELAY_ADMIN_SIGNER`, then paste it.
 
 A ban writes the restriction, drops the relay's cached copy, closes the key's open connections, refuses
 its NIP-42 sign-ins and NIP-98 requests from then on, records the action in the moderation audit
@@ -296,8 +299,20 @@ the target is staff, or (unban) not banned. If local port 3000 is taken, tunnel 
 signed URL and the Host against `admin.localhost:3000`.
 
 A ban does not remove the key from the relay member list or from teams. A banned key can neither
-write nor read private channels, so that is cleanup: `maxplayer-registration remove <npub|hex>` on the
-box for the member list, and `maxplayer team remove <team> <hex>` by each team's owner.
+write nor read private channels, so that is cleanup: each team's owner runs
+`maxplayer team remove <team> <hex>`, and the member list is cleaned on the box. The registration CLI is
+not on the box's PATH and its config is a store file, so take both from the running unit and run it
+as the service user (its Postgres role and its copy of the admin key):
+
+```sh
+unit=$(systemctl show -p ExecStart --value maxplayer-registration)
+sudo -u maxplayer_registration \
+  "$(grep -o '/nix/store/[^ ;]*/bin/maxplayer-registration' <<<"$unit" | head -1)" remove <npub|hex> \
+  --config "$(grep -o '/nix/store/[^ ;]*-maxplayer-registration.toml' <<<"$unit" | head -1)"
+```
+
+With `adminHost` set, the relay's public NIP-11 document lists `"admin_api": "http://admin.localhost:3000"`.
+That is expected: the name only ever resolves to the reader's own loopback.
 
 Adding an operator: put the new key's hex pubkey in `operatorPubkeys` and deploy. Use a dedicated key,
 not an everyday npub. Once the list is non-empty the owner key stops being an operator.

@@ -48,15 +48,14 @@ done
 
 base="${RELAY_ADMIN_URL:-http://admin.localhost:3000}"
 base="${base%/}"
-case "$base" in
-http://*:*) ;;
-*) die "RELAY_ADMIN_URL must be http://<adminHost> with its port, got $base" ;;
-esac
 authority="${base#http://}"
+[[ "$base" == http://* && "$authority" =~ ^[a-z0-9.-]+:[0-9]+$ ]] ||
+  die "RELAY_ADMIN_URL must be http://<adminHost> with its port and no path, got $base"
 host="${authority%:*}"
 port="${authority##*:}"
 tunnel="${RELAY_ADMIN_TUNNEL_PORT:-$port}"
 community="${RELAY_ADMIN_COMMUNITY:-relay.maxplayer.ai}"
+[[ "$community" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "RELAY_ADMIN_COMMUNITY must be a host name, got $community"
 
 hexkey() {
   local key="$1"
@@ -130,7 +129,11 @@ ban)
   202)
     echo "ban of $key accepted and still being applied (requestId $id)."
     echo "Check with: scripts/relay-admin restrictions"
-    echo "Retry the same ban with: RELAY_ADMIN_REQUEST_ID=$id scripts/relay-admin ban $key $reason"
+    retry=(scripts/relay-admin ban "$key")
+    [ -z "$reason" ] || retry+=("$reason")
+    printf 'Retry the same ban with: RELAY_ADMIN_REQUEST_ID=%s' "$id"
+    printf ' %q' "${retry[@]}"
+    echo
     ;;
   *) refused ban ;;
   esac
