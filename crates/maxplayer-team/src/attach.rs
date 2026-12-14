@@ -228,6 +228,15 @@ impl Home {
         self.save(&state)?;
         Ok(t)
     }
+    /// Tests in the `maxplayer` crate: record a joined private team locally, without a relay.
+    #[doc(hidden)]
+    pub fn join_local_for_tests(&self, channel: &str, name: &str) {
+        let _lock = self.lock().expect("lock");
+        let mut state = self.load().expect("state");
+        let team = Team { name: name.into(), channel: channel.into(), creator: "ab".repeat(32), open: false, team_name: None };
+        state.teams.insert(channel.into(), team);
+        self.save(&state).expect("save");
+    }
     /// `trust <team>`: the current setting.
     pub fn trust(&self, team: &str) -> Result<(Team, Trust)> {
         let state = self.load()?;
