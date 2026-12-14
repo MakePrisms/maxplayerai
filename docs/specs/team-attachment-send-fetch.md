@@ -147,10 +147,11 @@ release goes out before the client release (§8).
 - **Readable output.** Each attachment of a delivered message gets one line under its text:
   `  [image] photo.png 96×96 12 KB  sha256:3700349e…  <screening>`, where `<screening>` is the
   stored state from §5.6: `screened when fetched`, `passed`, `refused`, `cannot be screened`,
-  `accepted` or `review off`.
+  `accepted`, `review off`, or `not screened (team trusted)` (§5.8).
 - **JSON.** The message gets an `attachments` array of
   `{"index", "type", "mime", "size", "sha256", "filename", "dim", "allowed", "screening"}`, with
   `screening` one of `unchecked`, `passed`, `refused`, `unscreenable`, `accepted`, `review_off`,
+  `trusted`,
   and, when a verdict exists, `verdict` (its event id) and `unsafe_ppm` or `error_code`.
 - **`inbox` does not ask for screening.** Screening an attachment makes the reviewer download it (up
   to 100 MB), so it happens when a reader fetches (§4), not for every message listed. The state shown
@@ -245,10 +246,11 @@ and `accept-verdict` override apply. This section replaces the setting spec's ap
   retryable error.
 - No screening is asked for:
   - the reader's own messages;
-  - an author for whom the reader turned review off: `review.skip_member_pubkeys`, or the new switch
-    `review.team_attachment = false` (default `true`, next to `team_message` and `team_commit`).
-  
-  These attachments are fetched with `screening: review_off`.
+  - an author for whom the reader turned review off: `review.skip_member_pubkeys`, or
+    `review.team_message = false`, the existing switch, which now covers a message's attachments
+    too. These are fetched with `screening: review_off`.
+  - any message in a team the reader marked `trust` (§5.8). These are fetched with
+    `screening: trusted`.
 
 ### 5.2 Subject: one per message and attachment
 
@@ -281,7 +283,7 @@ a message. `Request::check` for kind 3414 requires:
   given for it.
 
 The client sends it through `review::team::check` as for a message. `ReviewConfig::enabled` handles
-kind 3414 (`team_attachment` and `skip_member_pubkeys`).
+kind 3414 with the same rule as kind 9 (`team_message` and `skip_member_pubkeys`).
 
 Today `check` returns the signed event only for `Passed` and `Refused`: for an error verdict,
 `wire::check_detailed` returns only the code (`review.rs:631`). For kind 3414, `check` also returns the
@@ -435,6 +437,42 @@ for the human.
   sender-chosen strings `inbox` shows. `team_cache_key` for kind 9 gains a `team-v2` domain, so a
   verdict cached before this change is not reused for a message with attachments.
 
+### 5.8 Per-reader trust: `maxplayer team trust <team> screen|trust`
+
+In a team where every member is trusted, screening only adds waiting and cost. Each reader can
+switch it off for a team on their own machine:
+- **Scope.** The setting is local: it is stored in the reader's team state next to `accepted`. It is
+  not a team setting, and nothing on the relay or the reviewer knows about it. Screening protects
+  the reader, and only the reader's own client can enforce it; any relay member can download a raw
+  blob with their own key anyway.
+- **`screen` (default).**
+  - Every attachment needs a passing verdict (§5.6).
+  - Files that cannot be screened (video, archives, office files) are held back until a person
+    runs `accept-verdict`.
+- **`trust`.**
+  - `fetch` asks for no verdict in that team and downloads every allowed attachment, video and
+    archives included.
+  - Each result is labelled `screening: trusted`.
+  - The team's file-type setting, the hash and type checks and safe placement (§4) still apply.
+  - Message text review is unchanged. To stop screening one member's text, use
+    `skip_member_pubkeys` as today.
+- **Who sets it.**
+  - The setting is set from the command line only; there is no MCP tool for it.
+  - `maxplayer team trust <team>` with no mode prints the current one.
+  - `team_list` and `team_inbox` show each team's mode.
+  - `team_fetch` describes the mode in its result, so the agent knows what to expect and what to
+    ask its human:
+    - in `screen`, a held-back attachment means "ask your human; only they decide whether to accept
+      it";
+    - in `trust`, "your human trusts this team; attachments are not screened".
+- **Trust model.** The command line enforces the setting, not the agent. An agent with a shell
+  could change it, or run `accept-verdict` itself. That is an accepted risk (Petar, 14 Dec): a
+  person whose own agent works against them has bigger problems. The setting exists to stop an
+  agent being talked into fetching something by a message in the chat, and to tell a
+  well-behaved agent what to ask.
+- **Switching back.** Going from `trust` to `screen` affects later fetches only. Files already on
+  disk stay there, and their journal entry keeps `trusted`.
+
 ## 6. MCP
 
 - `team_send` gains an optional `attach` argument: an array of up to 4 absolute paths on the machine
@@ -459,7 +497,7 @@ for the human.
 
 1. `maxplayer-core`, review side:
    - `TEAM_ATTACHMENT_SUBJECT_KIND`, `team_attachment_event`, `Subject::validate` and
-     `ReviewConfig::enabled` (with the `team_attachment` switch);
+     `ReviewConfig::enabled` (kind 3414 follows `team_message`);
    - `team::Request` for kind 3414, and `message_repo` relaxed (§5.7);
    - a shared `attachments` module: the §3 `imeta` rules, the §2.2 classifier (`infer` 0.19 and the
      mp4 brand list) and the strict kind 24242 builder. It is used by the reviewer and by
@@ -542,6 +580,10 @@ Each must fail without its change.
   - a stored passing verdict is re-decided offline and sends no request; raising the threshold
     changes the decision;
   - review off for the author fetches with `review_off` and sends no review request;
+  - in a `trust` team, fetch sends no review request, downloads an mp4 and a zip, labels them
+    `trusted`, and still refuses a disabled type and a hash mismatch; after `trust <team> screen`, the
+    next fetch of a new attachment asks for a verdict again;
+  - `team trust` is not an MCP tool, and `team_list`/`team_inbox` show the mode;
   - no request is made for a withheld message, an invalid `imeta` (including a `url` with `?`, `#` or
     `%`), a disabled type, or a foreign host;
   - the download's 24242 carries the strict tags and `Get` content;
