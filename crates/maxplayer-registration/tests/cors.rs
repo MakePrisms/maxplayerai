@@ -1,5 +1,5 @@
 //! CORS for the browser account page: off by default; when `cors_allowed_origins` lists an origin,
-//! the four browser routes (link request, confirm, status, team join) answer its preflight and
+//! the browser routes answer its preflight and
 //! carry `Access-Control-Allow-Origin` on every answer, errors included. Other routes and other
 //! origins never get one.
 
@@ -14,20 +14,21 @@ use serde_json::{Value, json};
 
 const PAGE: &str = "https://account.maxplayer.ai";
 
-/// The four routes and the method the page uses on each.
-const BROWSER_ROUTES: [(&str, &str); 4] = [
+/// The browser routes and the method the page uses on each.
+const BROWSER_ROUTES: [(&str, &str); 6] = [
     (api::PATH_LINK_REQUEST, "POST"),
     (api::PATH_LINK_CONFIRM, "POST"),
     (api::PATH_STATUS, "GET"),
+    (api::PATH_TEAM_INVITE, "POST"),
+    (api::PATH_STARTER, "POST"),
     (api::PATH_TEAM_JOIN, "POST"),
 ];
 
 /// Everything else the service routes.
-const OTHER_ROUTES: [(&str, &str); 5] = [
+const OTHER_ROUTES: [(&str, &str); 4] = [
     (api::PATH_MARKETING, "POST"),
     (api::PATH_WEBHOOK, "POST"),
     (api::PATH_HEALTH, "GET"),
-    (api::PATH_TEAM_INVITE, "POST"),
     (api::PATH_TEAM_REVOKE, "POST"),
 ];
 
@@ -310,7 +311,7 @@ async fn other_routes_never_answer_a_page() {
     assert_eq!(r.status, 200);
     assert!(no_cors_headers(&r.headers), "{:?}", r.headers);
     let body = json!({ "channel": "x" });
-    let r = post_from(&app, PAGE, &Keys::generate(), api::PATH_TEAM_INVITE, body).await;
+    let r = post_from(&app, PAGE, &Keys::generate(), api::PATH_TEAM_REVOKE, body).await;
     assert!(r.status >= 400, "{:?}", r.body);
     assert!(no_cors_headers(&r.headers), "{:?}", r.headers);
 }

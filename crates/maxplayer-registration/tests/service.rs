@@ -1226,3 +1226,64 @@ async fn cleanup_drops_old_codes_counters_and_replay_records() {
     assert_eq!(app.count("SELECT count(*) FROM rate_events").await, 0);
     assert_eq!(app.count("SELECT count(*) FROM nip98_seen").await, 0);
 }
+
+#[tokio::test]
+async fn starter_team_is_for_first_direct_browser_not_agent_or_invite() {
+    let app = TestApp::start().await;
+    let agent = Keys::generate();
+    app.link(&agent, EMAIL, "agent").await;
+    assert_eq!(app.count("SELECT count(*) FROM starter_teams").await, 0);
+    let invited = Keys::generate();
+    let direct = Keys::generate();
+    let other = Keys::generate();
+    for (key, mode) in [
+        (&invited, "invite"),
+        (&direct, "direct"),
+        (&other, "direct"),
+    ] {
+        app.request_link(key, EMAIL, "Alice").await;
+        let r = app
+            .post(
+                key,
+                api::PATH_LINK_CONFIRM,
+                json!({
+                    "code": app.last_code(EMAIL), "entered_by": "human", "web_signup": mode
+                }),
+            )
+            .await;
+        assert_eq!(r.status, 200, "{:?}", r.body);
+        if mode == "invite" {
+            let r = app
+                .post(key, api::PATH_STARTER, json!({"created":false}))
+                .await;
+            assert_eq!(r.body["channel"], json!(null));
+        }
+    }
+    let claim = || app.post(&direct, api::PATH_STARTER, json!({"created":false}));
+    let first = claim().await;
+    assert!(first.body["channel"].is_string(), "{:?}", first.body);
+    assert_eq!(claim().await.body, first.body);
+    let r = app
+        .post(&other, api::PATH_STARTER, json!({"created":false}))
+        .await;
+    assert_eq!(r.body["channel"], json!(null));
+    app.post(&direct, api::PATH_STARTER, json!({"created":true}))
+        .await;
+    assert_eq!(claim().await.body["channel"], json!(null));
+}
+
+#[tokio::test]
+async fn starter_team_existing_keys_race() {
+    let app = TestApp::start().await;
+    let a = Keys::generate();
+    let b = Keys::generate();
+    app.link(&a, EMAIL, "A").await;
+    app.link(&b, EMAIL, "B").await;
+    let (a, b) = tokio::join!(
+        app.post(&a, api::PATH_STARTER, json!({"created":false})),
+        app.post(&b, api::PATH_STARTER, json!({"created":false}))
+    );
+    assert_eq!((a.status, b.status), (200, 200));
+    assert_ne!(a.body["channel"].is_string(), b.body["channel"].is_string());
+    assert_eq!(app.count("SELECT count(*) FROM starter_teams").await, 1);
+}

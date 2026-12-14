@@ -48,6 +48,7 @@ pub const PATH_STATUS: &str = "/account/status";
 pub const PATH_MARKETING: &str = "/account/marketing";
 pub const PATH_WEBHOOK: &str = "/account/webhooks/resend";
 pub const PATH_HEALTH: &str = "/account/health";
+pub const PATH_STARTER: &str = "/account/team/starter";
 pub const PATH_TEAM_INVITE: &str = "/account/team/invite";
 pub const PATH_TEAM_JOIN: &str = "/account/team/join";
 pub const PATH_TEAM_REVOKE: &str = "/account/team/revoke";
@@ -154,12 +155,13 @@ fn cors_layer(origins: &[String]) -> Option<CorsLayer> {
 pub const CORS_MAX_AGE_SECS: u64 = 600;
 
 pub fn router(state: Arc<AppState>) -> Router {
-    // The four routes a browser page uses (link request, confirm, status, team join) get the CORS
-    // layer; the operator, webhook and invite-management routes never answer a cross-origin page.
+    // Only browser-facing routes get CORS. Revocation remains outside this set.
     let browser = Router::new()
         .route(PATH_LINK_REQUEST, post(link_request))
         .route(PATH_LINK_CONFIRM, post(link_confirm))
         .route(PATH_STATUS, get(status))
+        .route(PATH_STARTER, post(starter))
+        .route(PATH_TEAM_INVITE, post(team_invite))
         .route(PATH_TEAM_JOIN, post(team_join));
     let browser = match cors_layer(&state.cfg.cors_allowed_origins) {
         Some(cors) => browser.layer(cors),
@@ -170,7 +172,6 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(PATH_MARKETING, post(marketing))
         .route(PATH_WEBHOOK, post(resend_webhook))
         .route(PATH_HEALTH, get(health))
-        .route(PATH_TEAM_INVITE, post(team_invite))
         .route(PATH_TEAM_REVOKE, post(team_revoke))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
@@ -461,6 +462,7 @@ struct LinkConfirm {
     /// `human` or `agent`, as reported by the CLI (spec §5 `code_entered_by`).
     #[serde(default)]
     entered_by: Option<String>,
+    web_signup: Option<db::WebSignup>,
 }
 
 async fn link_confirm(
@@ -504,7 +506,7 @@ async fn link_confirm(
         &state.pepper,
         &pk_hex,
         code.as_deref(),
-        entered_by,
+        (entered_by, req.web_signup),
         limits.max_attempts,
         state.now(),
     )
@@ -732,6 +734,26 @@ struct InviteReq {
     channel: String,
     #[serde(default)]
     expires_in_secs: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct StarterRequest {
+    created: bool,
+}
+
+async fn starter(State(state): State<Arc<AppState>>, headers: HeaderMap, body: Bytes) -> ApiResult {
+    let pk = authenticate(&state, &headers, PATH_STARTER, "POST", &body)
+        .await?
+        .to_hex();
+    let req: StarterRequest = parse_json(&body)?;
+    let Some(reg) = db::get_registration(&state.db, &pk).await? else {
+        return Err(ApiError::bad("not_registered", "link this key first"));
+    };
+    let channel = db::starter_team(&state.db, &pk, req.created).await?;
+    ok(
+        StatusCode::OK,
+        json!({ "channel": channel, "label": reg.label }),
+    )
 }
 
 /// The inviter's client has already added the invite key to the team (kind 9000, which the relay
