@@ -936,3 +936,68 @@ test("create team: dismiss a pending request without switching rooms on a late r
     assert.equal(h.service.calls.length, 0);
   } finally { page.stop(); }
 });
+
+test("create team: rejected retry recovers the stored creation by channel, then clears join notice on switch", async () => {
+  const {h, page, me, relaySk, alice} = await world({hash: "#" + TEAM, setup({h, me, relaySk}) {
+    h.relay.events.push(...team(relaySk, TEAM, "Existing", [me]));
+  }});
+  try {
+    await h.until(() => !!h.qa(".team-plus:not([disabled])").length, "ready");
+    const socket = h.relay.open()[0]!;
+    const send = socket.send.bind(socket);
+    socket.send = data => {
+      const [kind, id, ...filters] = JSON.parse(data);
+      // The broad history query misses our creation; the exact lookup can still find it.
+      if (kind === "REQ" && filters.some((f: {kinds: number[]; "#h"?: string[]}) => f.kinds.includes(9007) && !f["#h"])) {
+        socket.raw(["EOSE", id]);
+        return;
+      }
+      send(data);
+    };
+    h.relay.refuse = e => {
+      if (e.kind !== 9007) return null;
+      const id = e.tags[0]![1]!;
+      h.relay.events.push(e, relayEvent(relaySk, 39000, [["d", id], ["name", "New"], ["private"]]),
+        relayEvent(relaySk, 39002, [["d", id], ["p", me, "", "owner"]]));
+      return "channel already exists";
+    };
+    h.q(".team-plus").click();
+    h.q<HTMLInputElement>("#team-name").value = "New";
+    submit(h.q("dialog form"));
+    await h.until(() => h.text().includes("Copy instructions"), "recovered card");
+    const id = h.relay.received[0]!.tags[0]![1]!;
+    assert.equal(h.q(".team.current a").getAttribute("data-channel"), id);
+    h.relay.inject(relayEvent(relaySk, 39002, [["d", id], ["p", me, "", "owner"], ["p", getPublicKey(alice)]], T+2));
+    await h.until(() => h.text().includes("A new member joined"), "joined");
+    page.open(TEAM);
+    page.open(id);
+    await h.until(() => h.text().includes("No messages yet"), "notice cleared");
+  } finally { page.stop(); }
+});
+
+test("create team: a member is not the owner, and stopping while pending keeps + disabled", async () => {
+  const {h, page} = await world({hash: "#" + TEAM, setup({h, me, relaySk}) {
+    h.relay.events.push(...team(relaySk, TEAM, "Existing", [me]));
+    h.relay.refuse = e => {
+      if (e.kind === 9007) h.relay.events.push(...team(relaySk, e.tags[0]![1]!, "New", [me]));
+      return null;
+    };
+  }});
+  try {
+    await h.until(() => !!h.qa(".team-plus:not([disabled])").length, "ready");
+    h.q(".team-plus").click();
+    const input = h.q<HTMLInputElement>("#team-name");
+    input.value = "New";
+    submit(h.q("dialog form"));
+    await h.until(() => h.text().includes("Try again"), "owner required");
+    assert.equal(h.service.calls.length, 0);
+    assert.equal(h.q(".team.current a").getAttribute("data-channel"), TEAM);
+    h.relay.silent = true;
+    input.value = "Another";
+    submit(h.q("dialog form"));
+    await h.until(() => h.relay.received.length === 2, "pending");
+    page.stop();
+    await new Promise(r => setTimeout(r, 0));
+    assert.ok(h.q<HTMLButtonElement>(".team-plus").disabled);
+  } finally { page.stop(); }
+});

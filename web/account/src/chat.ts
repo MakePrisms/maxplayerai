@@ -216,7 +216,7 @@ export class ChatPage {
     this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s, why) => this.onState(s, why) });
     this.conn.start();
     await this.discover();
-    this.addTeam.disabled = false;
+    if (!this.stopped) this.addTeam.disabled = false;
   }
 
   private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
@@ -386,6 +386,7 @@ export class ChatPage {
   }
 
   private stopCard(): void {
+    this.joinedStarter = null;
     this.env.timers.clearTimeout(this.starterTimer);
     this.conn?.unsubscribe("starter-add");
     this.connect?.stop();
@@ -648,7 +649,7 @@ export class ChatPage {
           create.textContent = "Try again";
           input.focus();
         } finally {
-          button.disabled = false;
+          if (!this.stopped) button.disabled = false;
         }
       };
       dialog.showModal();
@@ -664,6 +665,17 @@ export class ChatPage {
     if (this.stopped) return;
     // Even a rejected retry can mean the first publish succeeded but its reply was lost.
     if (result.ok) this.memberEvents.set(event.id, event);
+    else {
+      // Broad membership history can be truncated. Look up this exact channel
+      // before querying its roster. Never count the rejected event itself.
+      const stored = await this.conn!.query([{ kinds: [9007], authors: [this.me], "#h": [channel] }]);
+      if (this.stopped) return;
+      for (const e of stored) {
+        if (e.kind === 9007 && e.pubkey === this.me && e.tags.some(([k,v]) => k === "h" && v === channel)) {
+          this.memberEvents.set(e.id, e);
+        }
+      }
+    }
     this.requery = true;
     await this.afterMembershipChange();
     if (this.stopped) return;
@@ -1072,6 +1084,7 @@ export class ChatPage {
 
   stop(): void {
     this.stopped = true;
+    if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
     this.conn?.stop();
