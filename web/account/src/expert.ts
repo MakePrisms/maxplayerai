@@ -66,20 +66,28 @@ export function expertByPubkey(pubkey: string): Expert | undefined {
 }
 
 /**
- * Who a message is for. "@advisor ..." anywhere in it addresses Advisor; a leading mention is
- * dropped from what Advisor receives. With no mention, a room where the person is alone with
- * exactly one expert sends to that expert (nobody else is there to talk to).
+ * Who a message is for. "@advisor ..." anywhere in it addresses Advisor; several mentions ask each
+ * of those experts, in the order they are mentioned. Leading mentions are dropped from what the
+ * experts receive. With no mention, a room where the person is alone with exactly one expert sends
+ * to that expert (nobody else is there to talk to).
  */
-export function addressed(text: string, added: Expert[], aloneWithExperts: boolean): { expert: Expert; ask: string } | null {
+export function addressed(text: string, added: Expert[], aloneWithExperts: boolean): { experts: Expert[]; ask: string } | null {
+  // A whole id only: "@advisor-2" is not "@advisor" (\b would end the id at the hyphen).
+  const idRe = (e: Expert) => e.id.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&") + "(?![\\w-])";
+  const found: Array<{ e: Expert; at: number }> = [];
   for (const e of added) {
-    // A whole id only: "@advisor-2" is not "@advisor" (\b would end the id at the hyphen).
-    const id = e.id.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&") + "(?![\\w-])";
-    const re = new RegExp("(^|[\\s(])@" + id, "i");
-    if (!re.test(text)) continue;
-    const ask = text.replace(new RegExp("^\\s*@" + id + "[\\s,:]*", "i"), "").trim();
-    return { expert: e, ask: ask || text.trim() };
+    const m = new RegExp("(^|[\\s(])@" + idRe(e), "i").exec(text);
+    if (m) found.push({ e, at: m.index + m[1]!.length });
   }
-  if (aloneWithExperts && added.length === 1 && !/(^|\s)@[a-z0-9_-]+/i.test(text)) return { expert: added[0]!, ask: text.trim() };
+  if (found.length) {
+    found.sort((a, b) => a.at - b.at);
+    const lead = new RegExp("^\\s*@(?:" + found.map((f) => idRe(f.e)).join("|") + ")[\\s,:]*", "i");
+    let ask = text;
+    for (let prev = ""; prev !== ask;) { prev = ask; ask = ask.replace(lead, ""); }
+    ask = ask.trim();
+    return { experts: found.map((f) => f.e), ask: ask || text.trim() };
+  }
+  if (aloneWithExperts && added.length === 1 && !/(^|\s)@[a-z0-9_-]+/i.test(text)) return { experts: [added[0]!], ask: text.trim() };
   return null;
 }
 
@@ -190,8 +198,12 @@ export class ExpertSession {
   private events = new Map<string, Event>();
   private contents = new Map<string, { body: ContentBody; envelope: string }>();
   private verdicts: Array<{ subject: string; verdict: Verdict }> = [];
+  /** The reviewer's messages that came before this turn's answer (a reload replays stored ones first). */
+  private early = new Map<string, NonNullable<ReturnType<typeof unwrap>>>();
   private subscribed: string | null = null;
   private stopped = false;
+  /** Closed (Remove): nothing may write this session back to storage. */
+  private discarded = false;
   private readonly service: string;
   private readonly peers: string[];
 
@@ -220,6 +232,7 @@ export class ExpertSession {
   }
 
   private persist(): void {
+    if (this.discarded) return;
     this.save(this.state);
   }
 
@@ -254,7 +267,7 @@ export class ExpertSession {
         const subject = this.subjectOf(cur.result);
         const v = readVerdict(opened, subject, this.service);
         if (v) this.verdicts.push({ subject: subject.event, verdict: v });
-      }
+      } else if (this.early.size < 64) this.early.set(e.id, opened);
       return;
     }
     if (opened.author !== this.expert.pubkey) return;
@@ -467,6 +480,11 @@ export class ExpertSession {
   /** The execution-safety review of this turn's answer, over the private lane only. */
   private async review(s: SessionState, cur: Turn): Promise<string> {
     const subject = this.subjectOf(cur.result!);
+    for (const m of this.early.values()) {
+      const v = readVerdict(m, subject, this.service);
+      if (v) this.verdicts.push({ subject: subject.event, verdict: v });
+    }
+    this.early.clear();
     const verdictFor = () => this.verdicts.find((v) => v.subject === subject.event)?.verdict;
     // A verdict already stored for this answer (a reload after the review) is used as it is; an
     // old error is not an answer to a new request (core review::wire::check_detailed).
@@ -502,6 +520,7 @@ export class ExpertSession {
   async close(): Promise<void> {
     const s = this.state;
     this.stop();
+    this.discarded = true;
     this.state = null;
     this.save(null);
     if (!s || s.closed || !s.awarded) return;

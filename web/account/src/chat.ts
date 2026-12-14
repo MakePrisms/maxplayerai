@@ -726,10 +726,14 @@ export class ChatPage {
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.header.addEventListener("keydown", (ev) => {
-      if ((ev as KeyboardEvent).key !== "Escape" || !this.membersOpen) return;
-      this.membersOpen = null;
+      if ((ev as KeyboardEvent).key !== "Escape") return;
+      // Escape closes an open disclosure (experts first: it sits below the members' names).
+      const which = this.expertsOpen ? "#experts-toggle" : this.membersOpen ? "#members-toggle" : null;
+      if (!which) return;
+      if (this.expertsOpen) this.expertsOpen = null;
+      else this.membersOpen = null;
       this.renderRoomHeader();
-      this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
+      this.header.querySelector<HTMLElement>(which)?.focus();
     });
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
     this.list.addEventListener("scroll", () => {
@@ -1068,7 +1072,7 @@ export class ChatPage {
     // goes to the expert, once the team has it.
     const to = this.secretKey ? addressed(text, this.addedExperts(channel), this.aloneHere(channel)) : null;
     const event = await this.signMessage(channel, text);
-    if (event && await this.deliver(channel, event) && to) this.askExpert(channel, to.expert, to.ask);
+    if (event && await this.deliver(channel, event) && to) for (const e of to.experts) this.askExpert(channel, e, to.ask);
   }
 
   private async signMessage(channel: string, text: string): Promise<Event | null> {
@@ -1134,12 +1138,14 @@ export class ChatPage {
       return this.showError("The relay did not let you leave: " + visibleText(r.reason));
     }
     this.memberEvents.set(event.id, event);
-    for (const e of this.addedExperts(channel)) void this.removeExpert(channel, e, false);
+    const closing = this.addedExperts(channel).map((e) => this.removeExpert(channel, e, false));
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
     this.left.set(channel, event.created_at);
     this.teams = this.teams.filter((t) => t.channel !== channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
     this.closeRoom("You left " + this.teamLabel(team, channel) + ".");
+    // The experts' close follow-ups (close() never throws: a relay failure only leaves a parked session).
+    await Promise.all(closing);
   }
 
   private showError(text: string): void {
@@ -1261,7 +1267,8 @@ export class ChatPage {
     if (render && this.room?.channel === channel) this.renderRoom();
     // Ends the expert's parked session; a session that was never awarded just goes.
     await s?.close();
-    this.env.local.removeItem(key);
+    // Re-added while closing: the new session owns the key now.
+    if (!this.sessions.has(key)) this.env.local.removeItem(key);
   }
 
   /** A question the page was waiting on when it closed: picked up again, without re-posting it. */
@@ -1280,14 +1287,16 @@ export class ChatPage {
     this.asks.set(channel, [...(this.asks.get(channel) ?? []), ask]);
     this.renderAsks(channel);
     const key = this.sessionKey(channel, expert);
+    // Removing the expert drops its asks; a dropped ask never runs, even if the expert is added again.
+    const live = () => !this.stopped && this.addedExperts(channel).includes(expert) && (this.asks.get(channel) ?? []).includes(ask);
     const run = (this.chains.get(key) ?? Promise.resolve()).then(async () => {
-      if (this.stopped || !this.addedExperts(channel).includes(expert)) return this.dropAsk(channel, ask);
+      if (!live()) return this.dropAsk(channel, ask);
       try {
         const answer = await this.session(channel, expert).ask(text, (p) => {
           ask.phase = p;
           this.renderAsks(channel);
         });
-        if (!this.addedExperts(channel).includes(expert)) return this.dropAsk(channel, ask);
+        if (!live()) return this.dropAsk(channel, ask);
         this.dropAsk(channel, ask);
         await this.postAnswer(channel, expert, answer);
       } catch (e) {
@@ -1371,7 +1380,7 @@ export class ChatPage {
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
     const n = this.catalog().length;
-    return this.el("section", { class: "connect-card expert-offer", "aria-label": "Ask an expert" },
+    return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {

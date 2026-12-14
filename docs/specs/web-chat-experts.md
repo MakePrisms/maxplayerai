@@ -45,7 +45,8 @@ No hosted bridge, no new service, no relay or seller change.
 ## 3. Addressing
 
 `@<id>` anywhere in a message (start of text, after whitespace or `(`) addresses that expert; a
-leading mention is removed from what the expert receives. The whole id must match: `@advisor-2` is
+message that mentions several asks each of them, in the order mentioned, each in its own session.
+Leading mentions are removed from what the experts receive. The whole id must match: `@advisor-2` is
 not `@advisor` (the id ends only where neither a word character nor `-` follows). With no mention, a message goes to the
 expert only when the person is the team's only member (the invite key does not count) and exactly
 one expert is added. An expert never receives any other message, earlier history included.

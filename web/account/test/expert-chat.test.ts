@@ -10,7 +10,7 @@ import { ChatPage, EXPERTS_KEY } from "../src/chat.ts";
 import { KeyStore } from "../src/store.ts";
 import { tag } from "../src/private-job.ts";
 import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
-import { FakeMarket } from "./market.ts";
+import { FakeMarket, type MarketOptions } from "./market.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
@@ -24,7 +24,7 @@ function teamEvents(relaySk: Uint8Array, members: string[]): Event[] {
   ];
 }
 
-async function open(opts: { others?: number; extension?: boolean } = {}) {
+async function open(opts: { others?: number; extension?: boolean; market?: MarketOptions } = {}) {
   const sk = generateSecretKey();
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
@@ -39,7 +39,7 @@ async function open(opts: { others?: number; extension?: boolean } = {}) {
   h.relay.members.add(me);
   const others = Array.from({ length: opts.others ?? 0 }, () => getPublicKey(generateSecretKey()));
   h.relay.events.push(...teamEvents(relaySk, [me, ...others]));
-  const market = new FakeMarket(h.relay);
+  const market = new FakeMarket(h.relay, opts.market);
   const env = chatEnv(h);
   env.experts = [market.expert];
   env.serviceKey = market.service;
@@ -111,6 +111,33 @@ test("experts: alone in a team with one expert, every message goes to it; Remove
   await h.until(() => rows(h).some((r) => r.text === "after removal" && !r.cls.includes("pending")), "plain message");
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(market.questions, ["first question", "second question"]);
+  page.stop();
+});
+
+test("experts: a question queued behind a running one is dropped by Remove and never runs after Add again", async () => {
+  const { h, page, market } = await open({ others: 1, market: { delayMs: 600 } });
+  h.button("Add an expert").click();
+  h.button("Add Advisor").click();
+  say(h, "@advisor first");
+  await h.until(() => market.questions.length === 1, "first question sent", 8000);
+  say(h, "@advisor second");
+  await h.until(() => rows(h).filter((r) => r.cls.includes("asking")).length === 2, "second queued");
+  h.button("Experts · Advisor").click();
+  h.button("Remove").click();
+  h.button("Add Advisor").click();
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.deepEqual(market.questions, ["first"], "the queued question went nowhere");
+  assert.equal(rows(h).filter((r) => r.cls.includes("expert")).length, 0, "no answer from the removed session is posted");
+  page.stop();
+});
+
+test("experts: Escape closes the experts panel and returns focus to its button", async () => {
+  const { h, page } = await open();
+  h.button("Add an expert").click();
+  assert.equal(h.qa("#experts-panel").length, 1);
+  h.q("#experts-panel button").dispatchEvent(new (h.window as any).KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+  assert.equal(h.qa("#experts-panel").length, 0);
+  assert.equal(h.window.document.activeElement?.id, "experts-toggle");
   page.stop();
 });
 

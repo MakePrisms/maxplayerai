@@ -18,24 +18,30 @@ const A: Expert = { id: "advisor", name: "Advisor", pubkey: "a".repeat(64), abou
 const R: Expert = { id: "researcher", name: "Researcher", pubkey: "b".repeat(64), about: "" };
 
 test("addressed: @advisor anywhere asks Advisor (a leading mention is dropped); alone with one expert, no mention is needed", () => {
-  assert.deepEqual(addressed("@advisor is this plan sound?", [A], false), { expert: A, ask: "is this plan sound?" });
-  assert.deepEqual(addressed("@Advisor, thoughts?", [A], false), { expert: A, ask: "thoughts?" });
-  assert.deepEqual(addressed("what does @advisor think?", [A], false), { expert: A, ask: "what does @advisor think?" });
+  assert.deepEqual(addressed("@advisor is this plan sound?", [A], false), { experts: [A], ask: "is this plan sound?" });
+  assert.deepEqual(addressed("@Advisor, thoughts?", [A], false), { experts: [A], ask: "thoughts?" });
+  assert.deepEqual(addressed("what does @advisor think?", [A], false), { experts: [A], ask: "what does @advisor think?" });
   assert.equal(addressed("hello team", [A], false), null, "not addressed with other members here");
   assert.equal(addressed("me@advisor.com", [A], false), null, "an email address is not a mention");
   assert.equal(addressed("@advisor hi", [], false), null, "an expert not added here is not asked");
-  assert.deepEqual(addressed("hello", [A], true), { expert: A, ask: "hello" });
+  assert.deepEqual(addressed("hello", [A], true), { experts: [A], ask: "hello" });
   assert.equal(addressed("hello", [A, R], true), null, "two experts: say which");
   assert.equal(addressed("@bob hello", [A], true), null, "a mention of someone else is not for the expert");
-  assert.deepEqual(addressed("@researcher find papers", [A, R], false), { expert: R, ask: "find papers" });
+  assert.deepEqual(addressed("@researcher find papers", [A, R], false), { experts: [R], ask: "find papers" });
 });
 
 test("addressed: a whole id only, so @advisor-2 is never Advisor and @advisor is never Advisor 2", () => {
   const A2: Expert = { id: "advisor-2", name: "Advisor 2", pubkey: "c".repeat(64), about: "" };
-  assert.deepEqual(addressed("@advisor-2 review this", [A, A2], false), { expert: A2, ask: "review this" });
-  assert.deepEqual(addressed("@advisor review this", [A2, A], false), { expert: A, ask: "review this" });
+  assert.deepEqual(addressed("@advisor-2 review this", [A, A2], false), { experts: [A2], ask: "review this" });
+  assert.deepEqual(addressed("@advisor review this", [A2, A], false), { experts: [A], ask: "review this" });
   assert.equal(addressed("@advisor-2 hi", [A], false), null, "Advisor 2 is not added here");
   assert.equal(addressed("@advisors hi", [A], false), null);
+});
+
+test("addressed: several mentions ask each of those experts, in the order mentioned; leading mentions are dropped", () => {
+  assert.deepEqual(addressed("@researcher @advisor compare these", [A, R], false), { experts: [R, A], ask: "compare these" });
+  assert.deepEqual(addressed("@researcher and @advisor compare these", [A, R], false), { experts: [R, A], ask: "and @advisor compare these" });
+  assert.deepEqual(addressed("what do @advisor and @researcher think?", [R, A], false)?.experts, [A, R]);
 });
 
 test("catalog: every official expert by key, Advisor first, ids unique, each reachable by its own @id", () => {
@@ -47,7 +53,7 @@ test("catalog: every official expert by key, Advisor first, ids unique, each rea
   for (const e of EXPERTS) {
     assert.match(e.id, /^[a-z][a-z0-9-]*$/);
     assert.ok(e.name && e.about, e.id);
-    assert.equal(addressed("@" + e.id + " hi", EXPERTS, false)?.expert, e, "@" + e.id + " reaches " + e.name);
+    assert.equal(addressed("@" + e.id + " hi", EXPERTS, false)?.experts[0], e, "@" + e.id + " reaches " + e.name);
   }
 });
 
