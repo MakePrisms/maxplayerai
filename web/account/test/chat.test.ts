@@ -795,6 +795,9 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
     assert.equal(h.qa("#experts-panel").length, 0);
     h.button("See all " + EXPERTS.length + " experts").click();
     assert.equal(h.qa("#experts-panel .expert-card").length, EXPERTS.length);
+    // Short visible label; the accessible name says which expert.
+    assert.deepEqual([...new Set(h.qa("#experts-panel .expert-card button").map((b) => b.textContent))], ["Add"]);
+    assert.equal(h.q("#experts-panel .expert-card button").getAttribute("aria-label"), "Add Advisor");
     assert.equal(h.q("#experts-toggle").getAttribute("aria-expanded"), "true");
     for (const e of EXPERTS) assert.match(h.q("#experts-panel").textContent!, new RegExp("@" + e.id + "\\."));
   } finally { w.page.stop(); }

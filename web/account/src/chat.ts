@@ -1247,8 +1247,10 @@ export class ChatPage {
       return this.el("li", { class: "expert-card" },
         this.el("div", { class: "expert-head" }, this.el("strong", {}, e.name), this.el("span", { class: "tag" }, "Free")),
         this.el("p", { class: "fine" }, e.about + " Ask with @" + e.id + "."),
+        // The card names the expert; the visible label stays short, the accessible name says who.
         this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: !this.secretKey && !has,
-          onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add " + e.name));
+          "aria-label": (has ? "Remove " : "Add ") + e.name,
+          onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add"));
     })));
     return panel;
   }

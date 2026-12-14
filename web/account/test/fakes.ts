@@ -335,7 +335,7 @@ export function harness(opts: { url?: string; idb?: IDBFactory; nostr?: () => an
     },
     qa: (sel) => [...root.querySelectorAll(sel)] as unknown as Element[],
     button: (text) => {
-      const b = [...root.querySelectorAll("button, a.btn")].find((x) => x.textContent?.trim() === text);
+      const b = [...root.querySelectorAll("button, a.btn")].find((x) => x.textContent?.trim() === text || x.getAttribute("aria-label") === text);
       if (!b) throw new Error(`no button "${text}" on screen "${h.screen()}"`);
       return b as unknown as HTMLButtonElement;
     },
