@@ -138,6 +138,18 @@ pub(super) async fn screen(
     worst.ok_or_else(|| "invalid_input".into())
 }
 
+/// Worker tests serve media from a local fixture instead of the test relay's origin.
+#[cfg(test)]
+pub(super) static TEST_MEDIA_ORIGIN: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn media_origin(relay: &str) -> Option<String> {
+    #[cfg(test)]
+    if let Some(origin) = TEST_MEDIA_ORIGIN.lock().ok().and_then(|g| g.clone()) {
+        return Some(origin);
+    }
+    ta::media_origin(relay)
+}
+
 /// Step 2: the blob from the configured relay only, streamed into a private spool, cut off at the
 /// declared size, then checked for hash, length and type.
 async fn download(
@@ -147,7 +159,7 @@ async fn download(
     deadline: tokio::time::Instant,
 ) -> Result<std::fs::File, String> {
     use sha2::{Digest, Sha256};
-    let origin = ta::media_origin(&config.relay).ok_or("input_unavailable")?;
+    let origin = media_origin(&config.relay).ok_or("input_unavailable")?;
     let ext = imeta.url.rsplit('.').next().unwrap_or("bin");
     let url = format!("{origin}/media/{}.{ext}", imeta.sha256);
     let auth = ta::blossom_auth(keys, ta::Verb::Get, &imeta.sha256, &config.relay)
