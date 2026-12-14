@@ -29,8 +29,8 @@ pub struct Config {
     /// Use nginx's `X-Real-IP` for per-IP rate limits. Only enable behind a proxy
     /// that sets it; otherwise any client could pick its own rate-limit bucket.
     pub trust_x_real_ip: bool,
-    /// Browser origins (e.g. `https://account.maxplayer.ai`) that may call the routes a web
-    /// page needs: link request, link confirm, status, team starter, invite and join. Empty (the default) sends no
+    /// Browser origins (e.g. `https://account.maxplayer.ai`) that may call the four routes a web
+    /// page needs: link request, link confirm, status and team join. Empty (the default) sends no
     /// CORS headers at all. Each entry is a bare origin exactly as a browser sends it in `Origin`
     /// (scheme, host, optional port; no path, no trailing slash, no `*`). NIP-98 stays the only
     /// authentication: CORS only lets the listed page read the answers.

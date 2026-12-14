@@ -632,6 +632,8 @@ export class App {
       const r = await signIn(this.env.relayUrl, this.signer!, this.env.socket);
       if (r.ok) session = r.session;
     }
+    // Carry only the public label through the redirect, even if kind 0 is not yet visible.
+    if (this.label && this.current(id)) this.env.session.setItem("maxplayer-label:" + this.signer!.pubkey, this.label);
     if (session && this.label) {
       try {
         const mine = await session.query([{ kinds: [0], authors: [this.signer!.pubkey], limit: 1 }], 5000);

@@ -12,7 +12,7 @@ const read = (p) => readFileSync(new URL(p, root), "utf8");
 
 // docs/specs/web-team-chat.md §6, verbatim.
 const SPEC_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 function headersFor(path) {
   const v = JSON.parse(read("vercel.json"));
@@ -35,7 +35,12 @@ test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page",
 
 test("/account is the account page (index.html), the chat's Account link points there, and nothing links to Buzz", () => {
   const v = JSON.parse(read("vercel.json"));
-  assert.deepEqual(v.rewrites, [{ source: "/account", destination: "/" }]);
+  assert.deepEqual(v.rewrites, [
+    { source: "/account", destination: "/" },
+    { source: "/account/team/invite", destination: "https://relay.maxplayer.ai/account/team/invite" },
+  ]);
+  for (const rule of v.headers) for (const h of rule.headers) assert.deepEqual(Object.keys(h).sort(), ["key", "value"]);
+  assert.deepEqual(v.headers.find(r => r.source === "/account/team/invite").headers, [{key: "Cache-Control", value: "private, no-store"}]);
   assert.match(read("public/chat.html"), /<a class="btn primary sm" href="\/account">Account<\/a>/);
   for (const f of ["src/app.ts", "src/chat.ts", "src/config.ts", "public/index.html", "public/chat.html"]) assert.doesNotMatch(read(f), /buzz:\/\/|buzz\.xyz|Open in Buzz/i, f);
 });
@@ -106,14 +111,14 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   }
 });
 
-test("the chat page's bundle calls only the starter and invite routes (spec §2: no signup code on /chat)", () => {
+test("the chat page's bundle calls only the invite route (spec §2: no signup code on /chat)", () => {
   // Built by the test above; build again in case it runs alone.
   const env = { ...process.env };
   for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL", "INVITE_PUBKEY"]) delete env[k];
   execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env });
   const chat = read("dist/chat.js");
   const paths = [...chat.matchAll(/\/account\/[A-Za-z0-9_/-]*/g)].map((m) => m[0]);
-  assert.deepEqual([...new Set(paths)].sort(), ["/account/team/invite", "/account/team/starter"], "only the first-team routes in chat.js");
+  assert.deepEqual([...new Set(paths)].sort(), ["/account/team/invite"], "only the invite route in chat.js");
   for (const p of ["/account/link/", "/account/status", "/account/team/join"]) assert.ok(!chat.includes(p), "a signup path in chat.js: " + p);
   assert.ok(!chat.includes("versions.json"), "the legal versions file in chat.js");
   assert.ok(read("dist/account.js").includes("/account/link/request"), "the check would see the signup paths if they were bundled");

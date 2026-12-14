@@ -12,7 +12,7 @@ import { CHAT_PATH, RETURN_KEY, REGISTRATION_URL } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY, SKIP_STARTER_KEY } from "./invite.ts";
-import { ownStarter, ConnectCard, starterTemplate } from "./starter.ts";
+import { ownStarter, ConnectCard, starterId, starterTemplate } from "./starter.ts";
 import { TeamApi } from "./team-api.ts";
 import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
@@ -337,7 +337,7 @@ export class ChatPage {
     if (this.stopped || this.teams.length || this.env.session.getItem(PENDING_JOIN_KEY)) return false;
     const events = [...this.memberEvents.values()];
     if (this.env.session.getItem(SKIP_STARTER_KEY) === this.me) return false;
-    // Do not recreate a starter the user previously left, even after a service key rotation.
+    // Do not recreate a starter the user previously left, even after a previous visit.
     if (events.some(e => e.kind === 9007 && e.pubkey === this.me &&
       e.tags.some(([k, v]) => k === "client" && v === "starter-v1"))) return false;
     const removed = removedChannels(events, this.relayKey, this.me);
@@ -352,9 +352,10 @@ export class ChatPage {
     if (!team) {
       if (wanted || !this.canStart()) return;
       try {
-        const { channel, label } = await api.starter();
-        if (!channel || this.stopped) return;
-        // A pending invite may have arrived while the service answered. Do not create on
+        const channel = starterId(this.me);
+        const label = this.env.session.getItem("maxplayer-label:" + this.me) ??
+          profileNames(await this.conn!.query([{kinds: [0], authors: [this.me], limit: 1}])).get(this.me) ?? null;
+        // A pending invite may have arrived while reading the profile. Do not create on
         // an incomplete read or over an existing membership. Reuse the key-specific UUID on retry.
         if (!await this.readMembership(true)) return;
         this.recompute();

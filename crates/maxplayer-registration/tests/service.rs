@@ -1226,29 +1226,3 @@ async fn cleanup_drops_old_codes_counters_and_replay_records() {
     assert_eq!(app.count("SELECT count(*) FROM rate_events").await, 0);
     assert_eq!(app.count("SELECT count(*) FROM nip98_seen").await, 0);
 }
-
-#[tokio::test]
-async fn starter_team_is_per_key_even_on_the_same_email() {
-    let app = TestApp::start().await;
-    let a = Keys::generate();
-    let b = Keys::generate();
-    let unlinked = app.post(&a, api::PATH_STARTER, json!({})).await;
-    assert_eq!(unlinked.status, 403);
-    app.link(&a, EMAIL, "Browser").await;
-    app.link(&b, EMAIL, "Grok").await;
-    let get = || app.post(&a, api::PATH_STARTER, json!({}));
-    let (first, retry) = tokio::join!(get(), get());
-    let other = app.post(&b, api::PATH_STARTER, json!({})).await;
-    assert_eq!((first.status, retry.status, other.status), (200, 200, 200));
-    assert_eq!(first.body, retry.body);
-    assert_ne!(first.body["channel"], other.body["channel"]);
-    assert_eq!(first.body["label"], "Browser");
-    assert_eq!(other.body["label"], "Grok");
-    for r in [first, other] {
-        let id = r.body["channel"].as_str().unwrap();
-        assert!(maxplayer_registration::validate::is_channel_id(id));
-        assert_eq!(id.as_bytes()[14], b'4');
-        assert!(matches!(id.as_bytes()[19], b'8' | b'9' | b'a' | b'b'));
-        assert!(r.body.get("email").is_none());
-    }
-}

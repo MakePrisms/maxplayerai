@@ -115,8 +115,8 @@ so the key is stored once and nothing is handed between them.
   top. The main section is the selected team's chat: history, live messages, names, send (§5).
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
-  return to `/chat`. It has no signup code; its only registration-service calls are the signed
-  starter and invite requests of First-team onboarding (§5.1).
+  return to `/chat`. It has no signup code; its only registration-service call is the signed
+  invite request of First-team onboarding (§5.1).
 
 A team invite link opened in a browser offers "Join in your browser" next to today's agent
 instructions. It goes to the account page, which ends on the Open panel for that team.
@@ -217,15 +217,18 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 ### First-team onboarding
 
 On direct browser signup or returning to empty chat, a linked key without a team, prior
-starter creation or pending invitation gets a stable starter channel ID from the signed
-starter endpoint. Keys sharing an email are independent. The browser skips this step for an
+starter creation or pending invitation gets a stable starter channel ID computed locally
+(UUIDv8 using the first 16 bytes of SHA-256 over `maxplayer:starter:v1:` plus the lowercase hex public key, with version and variant bits set). Keys sharing an email are independent. The browser skips this step for an
 invite flow. Agent linking alone creates no team. Email is never in relay events.
 The browser signs a private 9007 with the team marker, a `client` tag of `starter-v1`,
 and the signup label (at most 57 characters) plus `'s Team`. The owner opens the room, adds
 the invite key and requests a standard expiring invite. Only the owner's card shows the
 copyable instructions, never a chat message. The tab can reuse the link until expiry. A new
 member in the relay-signed roster retires the card; this does not revoke the underlying link.
-The signed starter and invite requests are exceptions to relay-only chat reads.
+Only invite creation calls registration. The site rewrites exactly `/account/team/invite`
+to the production registration endpoint. Sign the upstream URL, method and body; send no
+cookies, refuse redirects and never cache the response. A custom registration origin needs
+direct browser access. The channel ID is public, not proof of ownership.
 
 ### 5.2 Teams, invites, names
 
@@ -291,7 +294,7 @@ page shows the npub with a Copy button for that.
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
 - **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
-  data:; connect-src wss://relay.maxplayer.ai https://relay.maxplayer.ai
+  data:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
   frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. The https relay origin covers the
   registration service (`/account/…`) and the relay's NIP-11 document (§5.2). `connect-src` stops
@@ -349,8 +352,7 @@ page shows the npub with a Copy button for that.
    - `#join=` is removed from the address before any network call;
    - `/chat` without a key, or with an unlinked key, goes to `/` and comes back to `/chat`
      after signup; a key created on `/` is the key `/chat` signs with;
-   - the chat page's bundle carries no signup code: its only `/account/…` paths are
-     `/account/team/starter` and `/account/team/invite`;
+   - the chat page's bundle carries no signup code: its only `/account/…` path is `/account/team/invite`;
    - team discovery: a team the key created (9007 only) is listed, one it left by 9022 is not, the
      39002 list decides over the newest 9000/9001, and a 39000/39002 not signed by the relay key
      is ignored;

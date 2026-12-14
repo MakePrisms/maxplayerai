@@ -7,14 +7,27 @@ import type { TeamApi } from "./team-api.ts";
 import type { Connection, Timers } from "./connection.ts";
 import type { Signer } from "./signer.ts";
 
-const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+
+// RFC 9562 UUIDv8 (application-defined SHA-256 namespace). An ID is not
+// authority: only our signed creation and the relay's owner roster count.
+export function starterId(pubkey: string): string {
+  const bytes = sha256(new TextEncoder().encode("maxplayer:starter:v1:" + pubkey)).slice(0, 16);
+  bytes[6] = (bytes[6]! & 15) | 0x80;
+  bytes[8] = (bytes[8]! & 63) | 0x80;
+  const id = bytesToHex(bytes);
+  return [id.slice(0,8), id.slice(8,12), id.slice(12,16), id.slice(16,20), id.slice(20)].join("-");
+}
+
+const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const MARKER = "starter-v1";
 
-export function starterTemplate(channel: string, me: string, label: string, created_at: number) {
-  const name = normalizeLabel(label);
-  if (!name || !CHANNEL.test(channel)) throw new Error("Invalid starter team");
+export function starterTemplate(channel: string, me: string, label: string | null, created_at: number) {
+  const name = label && normalizeLabel(label);
+  if (!CHANNEL.test(channel)) throw new Error("Invalid starter team");
   return { kind: 9007, created_at, content: "", tags: [
-    ["h", channel], ["name", name.slice(0, 57).trimEnd() + "'s Team"],
+    ["h", channel], ["name", name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team"],
     ["visibility", "private"], ["channel_type", "stream"],
     ["about", "maxplayer-team/1 " + me], ["client", MARKER],
   ] };

@@ -78,7 +78,7 @@ in
       type = lib.types.listOf lib.types.str;
       default = [ "https://account.maxplayer.ai" ];
       description = ''
-        Browser origins whose pages may call link request, link confirm, status, team starter, invite and join
+        Browser origins whose pages may call link request, link confirm, status and team join
         (preflight answered, Access-Control-Allow-Origin on every answer). Bare origins, no trailing
         slash. [] = no CORS headers. NIP-98 stays the only authentication.
       '';
