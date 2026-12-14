@@ -20,14 +20,15 @@ No hosted bridge, no new service, no relay or seller change.
 
 ## 2. What the person sees
 
-- **Add an expert** in the room header opens a panel listing the catalog, what each is for, its
-  price (Free), its `@id` and Add / Remove. The catalog is every official expert
+- **Add an expert** in the room header opens a panel: one line saying experts are free for now and
+  what they see, then a single list with one row per expert (name, `@id`, what it is for, and Add /
+  Remove; the button's accessible name includes the expert). The catalog is every official expert
   (`web/app/src/site/official-experts.json`, matched by key), Advisor first; the list scrolls inside
   the panel. With more than two added, the header button reads `Experts · <count>`. The panel says, and the new team card repeats: an
   expert sees only the messages addressed to it, never the rest of the chat, and its answers are
   posted for the team after a safety check.
-- In a new team, next to **Connect your agent**, **Or ask an expert** offers **Add Advisor** and
-  **See all N experts** (opens the panel), so a person can start without connecting an agent.
+- In a new team, under **Connect your agent**, **Ask an expert** has one action, **Browse N
+  experts**, which opens the panel, so a person can start without connecting an agent.
 - Added experts appear in the member list marked `· expert` (not counted as members). The box
   says how to ask: `Message or @advisor`, or `Ask Advisor` when the person is alone
   in the team with exactly one expert (then no mention is needed).

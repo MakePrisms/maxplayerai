@@ -790,16 +790,19 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
   }});
   const {h} = w;
   try {
-    await h.until(() => h.text().includes("Or ask an expert"), "expert offer");
-    assert.ok(h.button("Add Advisor"));
+    await h.until(() => !!h.root.querySelector(".expert-offer"), "expert offer");
+    assert.equal(h.q(".expert-offer h2").textContent, "Ask an expert");
+    // One action, beside the invite: browse, not a default expert.
+    assert.equal(h.qa(".expert-offer button").length, 1);
     assert.equal(h.qa("#experts-panel").length, 0);
-    h.button("See all " + EXPERTS.length + " experts").click();
+    h.button("Browse " + EXPERTS.length + " experts").click();
     assert.equal(h.qa("#experts-panel .expert-card").length, EXPERTS.length);
     // Short visible label; the accessible name says which expert.
     assert.deepEqual([...new Set(h.qa("#experts-panel .expert-card button").map((b) => b.textContent))], ["Add"]);
     assert.equal(h.q("#experts-panel .expert-card button").getAttribute("aria-label"), "Add Advisor");
     assert.equal(h.q("#experts-toggle").getAttribute("aria-expanded"), "true");
-    for (const e of EXPERTS) assert.match(h.q("#experts-panel").textContent!, new RegExp("@" + e.id + "\\."));
+    assert.deepEqual(h.qa("#experts-panel .expert-handle").map((x) => x.textContent), EXPERTS.map((e) => "@" + e.id));
+    assert.doesNotMatch(h.q("#experts-panel").textContent!, /Ask with|\bFree\b(?! for now)/);
   } finally { w.page.stop(); }
 });
 

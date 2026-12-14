@@ -1235,7 +1235,7 @@ export class ChatPage {
 
   /** What an expert sees, said where it is added (spec §2). */
   private expertsNote(): HTMLElement {
-    return this.el("p", { class: "fine" }, "Experts are hired through the Maxplayer marketplace, free for now. An expert sees only the messages you address to it, never the rest of this chat. Its answers are posted here for your team after a safety check.");
+    return this.el("p", { class: "fine" }, "Free for now, through the Maxplayer marketplace. An expert sees only the messages you address to it, never the rest of this chat, and its answers are posted here after a safety check.");
   }
 
   private expertsPanel(channel: string): HTMLElement {
@@ -1245,8 +1245,8 @@ export class ChatPage {
     panel.append(this.el("ul", { class: "experts-list" }, ...this.catalog().map((e) => {
       const has = added.includes(e);
       return this.el("li", { class: "expert-card" },
-        this.el("div", { class: "expert-head" }, this.el("strong", {}, e.name), this.el("span", { class: "tag" }, "Free")),
-        this.el("p", { class: "fine" }, e.about + " Ask with @" + e.id + "."),
+        this.el("div", { class: "expert-head" }, this.el("strong", {}, e.name), this.el("span", { class: "expert-handle" }, "@" + e.id)),
+        this.el("p", { class: "fine" }, e.about),
         // The card names the expert; the visible label stays short, the accessible name says who.
         this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: !this.secretKey && !has,
           "aria-label": (has ? "Remove " : "Add ") + e.name,
@@ -1257,23 +1257,16 @@ export class ChatPage {
 
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
-    const experts = this.catalog();
-    const first = experts[0]!;
-    const browse = this.el("button", { type: "button", class: "btn ghost", onclick: () => {
-      this.expertsOpen = channel;
-      this.renderRoomHeader();
-      this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
-      this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
-    } }, experts.length > 1 ? "See all " + experts.length + " experts" : "About experts");
+    // One action: the panel lists every expert, says what they see and lets you add one.
+    const n = this.catalog().length;
     return this.el("section", { class: "connect-card expert-offer", "aria-label": "Ask an expert" },
-      this.el("h2", {}, "Or ask an expert"),
-      this.el("p", {}, experts.length > 1
-        ? "Free experts for second opinions, research, code and security reviews. " + first.name + ": " + first.about
-        : first.name + ": " + first.about),
-      this.expertsNote(),
-      this.secretKey
-        ? this.el("div", { class: "row" },
-          this.el("button", { type: "button", class: "btn primary", onclick: () => this.addExpert(channel, first) }, "Add " + first.name), browse)
-        : this.el("p", { class: "note" }, "Experts need a key kept by this page; your key is in a browser extension."));
+      this.el("h2", {}, "Ask an expert"),
+      this.el("p", {}, "Get a second opinion on code, security or research."),
+      this.el("button", { type: "button", class: "btn primary", onclick: () => {
+        this.expertsOpen = channel;
+        this.renderRoomHeader();
+        this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
+        this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
+      } }, n === 1 ? "Browse experts" : "Browse " + n + " experts"));
   }
 }
