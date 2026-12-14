@@ -1,7 +1,7 @@
 /** The browser, never the signup service, signs team creation and member additions. */
 import type { Event } from "nostr-tools/pure";
 import type { TeamEntry } from "./teams.ts";
-import { normalizeLabel } from "./label.ts";
+import { normalizeLabel, normalizeTeamName } from "./label.ts";
 import { h } from "./dom.ts";
 import type { TeamApi } from "./team-api.ts";
 import type { Connection, Timers } from "./connection.ts";
@@ -22,24 +22,30 @@ export function starterId(pubkey: string): string {
 }
 
 const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const MARKER = "starter-v1";
+export const MARKER = "starter-v1";
 
 export function starterTemplate(channel: string, me: string, label: string | null, created_at: number) {
   const name = label && normalizeLabel(label);
-  if (!CHANNEL.test(channel)) throw new Error("Invalid starter team");
+  return teamTemplate(channel, me, name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team", created_at, MARKER);
+}
+
+export const MANUAL = "web-team-v1";
+
+export function teamTemplate(channel: string, me: string, name: string, created_at: number, marker = MANUAL) {
+  if (!CHANNEL.test(channel) || normalizeTeamName(name) !== name) throw new Error("Invalid team");
   return { kind: 9007, created_at, content: "", tags: [
-    ["h", channel], ["name", name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team"],
+    ["h", channel], ["name", name],
     ["visibility", "private"], ["channel_type", "stream"],
-    ["about", "maxplayer-team/1 " + me], ["client", MARKER],
+    ["about", "maxplayer-team/1 " + me], ["client", marker],
   ] };
 }
 
 /** Only our own signed creation, backed by the relay's private metadata and current owner role. */
-export function ownStarter(events: Event[], teams: TeamEntry[], me: string): TeamEntry | undefined {
+export function ownWebTeam(events: Event[], teams: TeamEntry[], me: string, markers = [MARKER, MANUAL]): TeamEntry | undefined {
   return teams.find(t => t.members.some(([pk, role]) => pk === me && role === "owner") &&
     events.some(e => e.kind === 9007 && e.pubkey === me &&
       e.tags.some(([k,v]) => k === "h" && v === t.channel) &&
-      e.tags.some(([k,v]) => k === "client" && v === MARKER)));
+      e.tags.some(([k,v]) => k === "client" && v && markers.includes(v))));
 }
 
 interface Link { link: string; expires: number }

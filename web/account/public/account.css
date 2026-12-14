@@ -135,6 +135,14 @@ input[readonly] { color: var(--ink2); }
 main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad) 28px; }
 .chat { width: 100%; max-width: 1200px; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; height: calc(100vh - var(--nav) - 36px); height: calc(100dvh - var(--nav) - 36px); min-height: 440px; }
 .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 18px 12px 14px; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); }
+.team-heading { display: flex; align-items: center; justify-content: space-between; }
+.team-plus { width: 38px; height: 38px; border: 0; border-radius: 50%; background: transparent; color: var(--ink2); font-size: 25px; line-height: 1; cursor: pointer; }
+.team-plus:hover, .team-plus:focus-visible { background: var(--panel); color: var(--giallo); }
+.team-plus:disabled { opacity: .45; cursor: default; }
+.create-team { width: min(390px, 94vw); padding: 24px; border: 1px solid var(--edge2); border-radius: 22px; background: var(--panel); color: var(--ink); }
+.create-team::backdrop { background: rgba(0, 0, 0, .65); }
+.create-team form { display: grid; gap: 12px; }
+.create-team .row { justify-content: flex-end; flex-wrap: wrap; }
 .side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
 .team-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .team a { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 20px; color: var(--ink2); font-size: 15.5px; letter-spacing: -0.01em; text-decoration: none; transition: color 0.2s, background-color 0.2s; }

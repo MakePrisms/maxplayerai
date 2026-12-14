@@ -1319,6 +1319,9 @@ impl Home {
             )
             .into());
         }
+        if !self.load()?.label_is_free("", name) {
+            return Err("that name is the start of another team's channel id: pick another name".into());
+        }
         let bytes = Keys::generate().secret_key().to_secret_bytes();
         let mut random = [0u8; 16];
         random.copy_from_slice(&bytes[..16]);
@@ -1336,9 +1339,12 @@ impl Home {
         let result = self.publish(&client, 9007, "", tags).await;
         client.shutdown().await;
         result?;
-        let team = Team { name: name.into(), channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         let _lock = self.lock()?;
         let mut state = self.load()?;
+        // Checked again under the lock: a team joined meanwhile may use the name; the team exists
+        // on the relay now, so it keeps the default label instead of failing.
+        let label = if state.label_is_free(&channel, name) { name.to_owned() } else { default_label(&channel).to_owned() };
+        let team = Team { name: label, channel: channel.clone(), creator: self.me(), open, team_name: Some(name.into()) };
         state.teams.insert(channel, team.clone());
         self.save(&state)?;
         Ok(team)
@@ -1387,6 +1393,25 @@ impl Home {
         state.rosters.remove(&t.channel);
         self.save(&state)?;
         Ok(t.channel)
+    }
+    /// `rename <team> <label>`: a new local label for a joined team or open channel. Local state
+    /// only: the relay, the team's own name (`team_name`) and other members never see it. Refuses
+    /// a label that would make [`State::resolve`] ambiguous ([`State::label_is_free`]). A label set
+    /// here is kept when the team's own name is read later, unless it is the default label (the
+    /// channel id's first 8 characters, [`default_label`]), which that read still replaces.
+    pub fn rename(&self, team: &str, label: &str) -> Result<Team> {
+        validate_name(label)?;
+        let _lock = self.lock()?;
+        let mut state = self.load()?;
+        let channel = state.resolve(team)?.channel.clone();
+        if !state.label_is_free(&channel, label) {
+            return Err("another team already uses that label, or its channel id starts with it".into());
+        }
+        let t = state.teams.get_mut(&channel).ok_or("no joined team with that channel id")?;
+        t.name = label.to_owned();
+        let t = t.clone();
+        self.save(&state)?;
+        Ok(t)
     }
     /// `delete <team>`: the owner deletes the team for everyone (kind 9008; the relay accepts it
     /// from the owner only). The team's live invite links are revoked first, so the service keeps
@@ -1482,7 +1507,7 @@ impl Home {
         // Checked before the service adds this key, so a bad name never leaves it half-joined.
         if let Some(n) = name {
             validate_name(n)?;
-            if self.load()?.teams.values().any(|t| t.name == n) {
+            if !self.load()?.label_is_free("", n) {
                 return Err("you already use that name; pass --name".into());
             }
         }
@@ -1798,7 +1823,7 @@ impl Home {
         validate_name(&name)?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        if state.teams.values().any(|t| t.name == name) {
+        if !state.label_is_free(channel, &name) {
             return Err("you already use that name; pass --name".into());
         }
         let team = Team { name, channel: channel.into(), creator, open: false, team_name: None };

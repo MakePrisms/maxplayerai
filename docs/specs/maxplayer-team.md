@@ -61,6 +61,7 @@ maxplayer team create <name> [--open]               # private team (or open feed
 maxplayer team invite <team> <npub|hex>             # any member: kind 9000
 maxplayer team remove <team> <npub|hex>             # owner/admin: kind 9001
 maxplayer team leave <team>                         # kind 9001 on self
+maxplayer team rename <team> <label>                # local label only; nothing is sent
 maxplayer team delete <team>                        # owner: revoke join links, then kind 9008
 maxplayer team invites [--json]                     # private channels I was added to, not joined
 maxplayer team join [<uuid>] [--name <label>]       # refuses a channel without the private tag;
@@ -115,6 +116,10 @@ about who sent them. Rows carry the sender fields of §13.
   A join without `--name` starts with the channel id's first 8 characters; once the team's own name
   is read, a team still under that default label takes the name as its label (drop ASCII apostrophes, spaces as '-'), when
   that is a valid label no other team uses. The id prefix keeps resolving the team.
+  `rename <team> <label>` changes the label in local state only (no relay call); it refuses a label
+  another team uses or a prefix of another team's channel id, so `<team>` never becomes ambiguous.
+  A renamed team keeps its label when its own name is read later, unless it was renamed to the
+  8-character default. `join`, `join <link>` and `create` refuse a name by the same rule.
 - Catch-up reuses chat's loop (`chat/network.rs:239 @691fe5c`): inclusive `until`, limit 1000,
   dedupe by id; a saturated second steps back one second and warns. It reads from 900 s before
   the cursor (the relay's accepted clock skew), so a late message with an older stamp is still
