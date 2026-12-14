@@ -118,7 +118,7 @@ input[readonly] { color: var(--ink2); }
 .messages > .sk-msgs { padding: 0; }
 .sk-msg { display: flex; flex-direction: column; gap: 9px; }
 /* The room header's title and Leave pill, the message box: the real ones' sizes, so nothing moves. */
-.sk-title { height: 22px; width: 160px; border-radius: 11px; }
+.sk-title { height: 22px; width: min(160px, 50%); border-radius: 11px; }
 .sk-leave { height: 46px; width: 92px; border-radius: 23px; }
 @media (prefers-reduced-motion: reduce) { .spinner, .sk { animation: none; } .btn { transition: none; } }
 
@@ -135,6 +135,14 @@ input[readonly] { color: var(--ink2); }
 main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad) 28px; }
 .chat { width: 100%; max-width: 1200px; display: grid; grid-template-columns: 280px minmax(0, 1fr); gap: 14px; height: calc(100vh - var(--nav) - 36px); height: calc(100dvh - var(--nav) - 36px); min-height: 440px; }
 .side { display: flex; flex-direction: column; gap: 12px; min-height: 0; overflow: auto; padding: 18px 12px 14px; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); }
+.team-heading { display: flex; align-items: center; justify-content: space-between; }
+.team-plus { width: 38px; height: 38px; border: 0; border-radius: 50%; background: transparent; color: var(--ink2); font-size: 25px; line-height: 1; cursor: pointer; }
+.team-plus:hover, .team-plus:focus-visible { background: var(--panel); color: var(--giallo); }
+.team-plus:disabled { opacity: .45; cursor: default; }
+.create-team { width: min(390px, 94vw); padding: 24px; border: 1px solid var(--edge2); border-radius: 22px; background: var(--panel); color: var(--ink); }
+.create-team::backdrop { background: rgba(0, 0, 0, .65); }
+.create-team form { display: grid; gap: 12px; }
+.create-team .row { justify-content: flex-end; flex-wrap: wrap; }
 .side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }
 .team-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .team a { display: flex; align-items: center; gap: 8px; min-height: 40px; padding: 0 12px; border-radius: 20px; color: var(--ink2); font-size: 15.5px; letter-spacing: -0.01em; text-decoration: none; transition: color 0.2s, background-color 0.2s; }
@@ -146,7 +154,7 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .room { display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 14px 18px; border-bottom: 1px solid var(--edge); flex-wrap: wrap; }
 .room-head:empty { display: none; }
-.room-title { display: flex; align-items: baseline; gap: 10px; min-width: 0; }
+.room-title { flex: 1; display: flex; align-items: baseline; gap: 10px; min-width: 0; }
 .room-title h2 { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* "5 members": opens the names under the header */
 .members-toggle { flex: none; padding: 0; border: 0; background: none; color: var(--mut); font: inherit; font-size: 14px; cursor: pointer; text-decoration: none; }
@@ -206,8 +214,6 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .chat { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 10px; height: calc(100vh - var(--nav) - 26px); height: calc(100dvh - var(--nav) - 26px); min-height: 420px; }
   .side { max-height: 28vh; }
   .room { min-height: 0; }
-  /* The team list sits above the room here, so its skeleton has the height of the usual one team. */
-  .sk-list .sk-row + .sk-row { display: none; }
 }
 @media (max-width: 359px) {
   .logo { font-size: 15px; }
@@ -215,10 +221,37 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
   .ft-cols { gap: 22px 20px; }
 }
 
-.connect-card { align-self: center; margin: auto 0; width: min(100%, 30rem); padding: 18px; border: 1px solid var(--edge2); border-radius: 14px; }
-.connect-card h2 { font-size: 20px; margin: 0; }
-.connect-card p { margin: 10px 0; }
-.connect-card textarea { display: block; width: 100%; resize: vertical; margin-bottom: 12px; padding: 10px; font: inherit; font-size: 14px; color: inherit; background: transparent; border: 1px solid var(--edge2); border-radius: 8px; }
+/* First paint, discovery and the signed invite share one responsive frame. */
+.side-title { display: flex; align-items: center; min-height: 38px; }
+.messages { container-type: inline-size; }
+.invite-pending { display: contents; }
+.connect-frame {
+  flex: none; align-self: center; margin: auto 0; width: min(100%, 30rem);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px;
+  padding: 22px; border: 1px solid var(--edge2); border-radius: 20px;
+  background: linear-gradient(145deg, #20201f, #181818);
+  --hint-height: 25px; --box-height: 85px; --note-height: 42px;
+}
+.connect-card h2 { font-size: 20px; line-height: 26px; margin: 0; }
+.connect-card .invite-hint { min-height: var(--hint-height); line-height: 25px; }
+.connect-frame .invite-box { height: var(--box-height); border-radius: 12px; }
+.connect-card textarea { display: block; resize: vertical; padding: 12px; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
+.connect-card .fine { min-height: var(--note-height); }
+.sk-invite-title { height: 20px; margin: 3px 0; width: min(70%, 185px); }
+.sk-invite-hint { width: 85%; height: 14px; margin: 5px 0 calc(var(--hint-height) - 19px); }
+@media (prefers-reduced-motion: no-preference) {
+  .invite-reveal > * { animation: invite-in 180ms ease-out; }
+  @keyframes invite-in { from { opacity: .35; } to { opacity: 1; } }
+}
+.sk-invite-note { height: var(--note-height); display: grid; align-content: center; gap: 9px; }
+.sk-invite-note .sk { height: 11px; }
+@container (max-width: 405px) {
+  .sk-invite-hint::after { content: ""; display: block; position: relative; top: 25px; width: 40%; height: 100%; background: inherit; border-radius: inherit; }
+  .connect-frame { padding: 16px; --hint-height: 50px; --box-height: 105px; }
+}
+@container (max-width: 300px) {
+  .connect-frame { --note-height: 63px; --box-height: 125px; }
+}
 
 /* ---------- experts in /chat (docs/specs/web-chat-experts.md): consultants, never members ---------- */
 .tag { font: 500 11.5px/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--giallo); white-space: nowrap; }
@@ -244,13 +277,13 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 @keyframes think { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .msg.asking .thinking { animation: none; } }
 /* A quiet continuation under "Connect your agent", not a second card. */
-.connect-card.expert-offer { margin-top: 0; padding: 20px 0 0; border: 0; border-top: 1px solid var(--edge); border-radius: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
-.connect-card.expert-offer h2 { font-size: 22px; font-weight: 600; letter-spacing: -0.035em; }
-.connect-card.expert-offer p { margin: 0; color: var(--ink2); line-height: 1.45; }
-.connect-card.expert-offer .btn.primary { min-height: 48px; border-radius: 24px; }
+.expert-offer { flex: none; align-self: center; width: min(100%, 30rem); margin: 20px 0 auto; padding: 20px 0 0; border-top: 1px solid var(--edge); display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
+.expert-offer h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.035em; }
+.expert-offer p { margin: 0; color: var(--ink2); line-height: 1.45; }
+.expert-offer .btn.primary { min-height: 48px; border-radius: 24px; }
 @media (max-width: 600px) {
   .experts-list { max-height: 40vh; max-height: 40dvh; }
   .expert-card { padding: 12px; column-gap: 10px; }
   .expert-card .btn { min-height: 44px; padding: 0 13px; }
-  .connect-card.expert-offer .btn { width: 100%; }
+  .expert-offer .btn { width: 100%; }
 }

@@ -12,13 +12,14 @@ import { CHAT_PATH, RETURN_KEY, REGISTRATION_URL } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
 import { clear, h, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY, SKIP_STARTER_KEY } from "./invite.ts";
-import { ownStarter, ConnectCard, starterId, starterTemplate } from "./starter.ts";
+import { ownWebTeam, MARKER, MANUAL, teamTemplate, ConnectCard, starterId, starterTemplate } from "./starter.ts";
+import { normalizeTeamName } from "./label.ts";
 import { TeamApi } from "./team-api.ts";
 import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
-import { accountSkeleton, chatSkeleton, composerSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
+import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
   addressed, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, splitAnswer,
@@ -243,6 +244,7 @@ export class ChatPage {
     this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s, why) => this.onState(s, why) });
     this.conn.start();
     await this.discover();
+    if (!this.stopped) this.addTeam.disabled = false;
   }
 
   private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
@@ -365,7 +367,7 @@ export class ChatPage {
   private stopped = false;
 
   private starterRoom(): TeamEntry | undefined {
-    return ownStarter([...this.memberEvents.values()], this.teams, this.me);
+    return ownWebTeam([...this.memberEvents.values()], this.teams, this.me, [MARKER]);
   }
 
   /** A pending add without readable metadata is not proof of an empty account. */
@@ -375,7 +377,7 @@ export class ChatPage {
     if (this.env.session.getItem(SKIP_STARTER_KEY) === this.me) return false;
     // Do not recreate a starter the user previously left, even after a previous visit.
     if (events.some(e => e.kind === 9007 && e.pubkey === this.me &&
-      e.tags.some(([k, v]) => k === "client" && v === "starter-v1"))) return false;
+      e.tags.some(([k, v]) => k === "client" && v === MARKER))) return false;
     const removed = removedChannels(events, this.relayKey, this.me);
     return !events.some(e => (e.kind === 9000 || (e.kind === MEMBER_ADDED_NOTICE_KIND && e.pubkey === this.relayKey))
       && e.tags.some(([k, v]) => k === "p" && v === this.me)
@@ -383,7 +385,6 @@ export class ChatPage {
   }
 
   private async onboard(wanted: string | null): Promise<void> {
-    const api = new TeamApi(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
     let team = this.starterRoom();
     if (!team) {
       if (wanted || !this.canStart()) return;
@@ -418,29 +419,50 @@ export class ChatPage {
     const alone = !team.members.some(([pk]) => pk !== this.me && pk !== this.inviteKey);
     if (!alone) return;
     if (!this.room && this.teams.length === 1) this.open(channel);
-    if (this.room?.channel !== channel) return;
+  }
+
+  private stopCard(): void {
+    this.joinedStarter = null;
+    this.env.timers.clearTimeout(this.starterTimer);
+    this.conn?.unsubscribe("starter-add");
+    this.connect?.stop();
+    this.connect = null;
+  }
+
+  private cardTeam(): TeamEntry | undefined {
+    const team = this.teams.find(t => t.channel === this.room?.channel);
+    return team && ownWebTeam([...this.memberEvents.values()], [team], this.me);
+  }
+
+  private startCard(): void {
+    this.stopCard();
+    const team = this.cardTeam();
+    if (!team || this.stopped || team.members.some(([pk]) => pk !== this.me && pk !== this.inviteKey)) return;
+    const channel = team.channel;
+    const api = new TeamApi(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
     this.connect = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
       this.env.timers, () => this.env.now(), () => { if (this.room?.channel === channel) this.renderMessages(); });
-    this.connect.update(team);
+    // The invite key may have been added just before switching away, before
+    // our cached roster caught up. Read it before deciding a saved link expired.
+    void this.readStarter(channel);
     // A join names the new key, not the owner. Some relays do not push replacement
     // 39002s to an already-open subscription. A 9000 is a hint, never proof of a join.
     this.conn!.subscribe("starter-add", [{kinds: [9000], "#h": [channel], since: this.membershipSince}],
       () => this.scheduleStarterRead(channel, 300));
-    this.scheduleStarterRead(channel, 5000);
   }
 
   private starterTimer: unknown = null;
 
   private scheduleStarterRead(channel: string, delay: number): void {
     this.env.timers.clearTimeout(this.starterTimer);
-    if (!this.connect?.active() || this.stopped) return;
+    if (!this.connect?.active() || this.connect.channel !== channel || this.stopped) return;
     this.starterTimer = this.env.timers.setTimeout(() => void this.readStarter(channel), delay);
   }
 
   private async readStarter(channel: string): Promise<void> {
-    if (this.stopped || !this.connect?.active()) return;
+    if (this.stopped || !this.connect?.active() || this.connect.channel !== channel) return;
     const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [channel], authors: [this.relayKey] }]);
-    if (this.stopped || !this.connect.active()) return;
+    if (this.stopped || !this.connect?.active() || this.connect.channel !== channel) return;
     // Rebuild the header only when the poll brought a new roster event: an unchanged rebuild
     // would close an open member list every 15 s.
     const known = this.memberEvents.size;
@@ -454,7 +476,7 @@ export class ChatPage {
   private joinedStarter: string | null = null;
   private updateStarter(): void {
     if (!this.connect?.active()) return;
-    const team = this.starterRoom();
+    const team = this.cardTeam();
     this.connect.update(team);
     if (!this.connect.active()) {
       this.env.timers.clearTimeout(this.starterTimer);
@@ -612,6 +634,91 @@ export class ChatPage {
   private list!: HTMLElement;
   private composer!: HTMLElement;
 
+  private addTeam!: HTMLButtonElement;
+
+  private teamHeading(): HTMLElement {
+    const button = this.addTeam = this.el("button", {
+      class: "team-plus", type: "button", title: "Create team", "aria-label": "Create team",
+      "aria-haspopup": "dialog", disabled: true,
+    }, "+");
+    button.onclick = () => {
+      const input = this.el("input", { type: "text", id: "team-name", maxlength: 64, autocomplete: "off", autofocus: true });
+      const error = this.el("p", { class: "error", role: "alert", hidden: true });
+      const cancel = this.el("button", { type: "button", class: "btn sm" }, "Cancel");
+      const create = this.el("button", { type: "submit", class: "btn sm primary" }, "Create team");
+      const form = this.el("form", {}, this.el("h2", { id: "create-title" }, "Create a private team"),
+        this.el("label", { for: "team-name" }, "Team name"), input, error,
+        this.el("div", { class: "row" }, cancel, create));
+      const dialog = this.el("dialog", { class: "create-team", "aria-labelledby": "create-title" }, form);
+      this.env.root.append(dialog);
+      dialog.onclose = () => dialog.remove();
+      cancel.onclick = () => dialog.close();
+
+      let attempt: { name: string; channel: string } | undefined;
+      form.onsubmit = async ev => {
+        ev.preventDefault();
+        if (create.disabled) return;
+        const name = normalizeTeamName(input.value);
+        if (!name) {
+          error.textContent = "Use 1–64 letters (A–Z), numbers, spaces, periods, apostrophes, underscores or hyphens.";
+          error.hidden = false;
+          input.focus();
+          return;
+        }
+        error.hidden = true;
+        input.disabled = button.disabled = create.disabled = true;
+        cancel.textContent = "Dismiss";
+        create.textContent = "Creating…";
+        try {
+          if (attempt?.name !== name) attempt = { name, channel: crypto.randomUUID() };
+          await this.createTeam(attempt.channel, name);
+          if (dialog.open && !this.stopped) {
+            dialog.close();
+            this.open(attempt.channel);
+          }
+        } catch {
+          error.textContent = "Could not confirm the team. Check your connection and try again.";
+          error.hidden = false;
+          if (!dialog.open) return;
+          cancel.textContent = "Cancel";
+          input.disabled = create.disabled = false;
+          create.textContent = "Try again";
+          input.focus();
+        } finally {
+          if (!this.stopped) button.disabled = false;
+        }
+      };
+      dialog.showModal();
+      input.focus();
+    };
+    return this.el("div", { class: "team-heading" }, this.el("h1", { class: "side-title" }, "Teams"), button);
+  }
+
+  private async createTeam(channel: string, name: string): Promise<void> {
+    const event = await this.signer!.sign(teamTemplate(channel, this.me, name, Math.floor(this.env.now() / 1000)));
+    if (this.stopped) return;
+    const result = await this.conn!.publish(event);
+    if (this.stopped) return;
+    // Even a rejected retry can mean the first publish succeeded but its reply was lost.
+    if (result.ok) this.memberEvents.set(event.id, event);
+    else {
+      // Broad membership history can be truncated. Look up this exact channel
+      // before querying its roster. Never count the rejected event itself.
+      const stored = await this.conn!.query([{ kinds: [9007], authors: [this.me], "#h": [channel] }]);
+      if (this.stopped) return;
+      for (const e of stored) {
+        if (e.kind === 9007 && e.pubkey === this.me && e.tags.some(([k,v]) => k === "h" && v === channel)) {
+          this.memberEvents.set(e.id, e);
+        }
+      }
+    }
+    this.requery = true;
+    await this.afterMembershipChange();
+    if (this.stopped) return;
+    const candidates = this.teams.filter(t => t.channel === channel);
+    if (!ownWebTeam([...this.memberEvents.values()], candidates, this.me, [MANUAL])) throw new Error("Team not confirmed");
+  }
+
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
@@ -631,7 +738,7 @@ export class ChatPage {
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side" }, this.el("h1", { class: "side-title" }, "Teams"), this.sidebar),
+      this.el("aside", { class: "side" }, this.teamHeading(), this.sidebar),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
     this.renderSidebar();
@@ -713,6 +820,7 @@ export class ChatPage {
     }
     if (this.room?.channel !== channel) {
       this.room = { channel, messages: new Map(), outgoing: this.outbox(channel), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false, lastShown: null };
+      this.startCard();
       // Newest 50, then live on the same subscription.
       this.conn!.subscribe("room", [{ kinds: [9], "#h": [channel], limit: PAGE_SIZE }], (e) => {
         if (this.room?.channel !== channel) return;
@@ -730,6 +838,7 @@ export class ChatPage {
   }
 
   private closeRoom(why: string | null): void {
+    this.stopCard();
     this.conn?.unsubscribe("room");
     this.room = null;
     this.renderSidebar();
@@ -808,7 +917,7 @@ export class ChatPage {
       clear(this.list);
       this.busy(this.list, !why && !this.discovered, "Loading messages");
       if (!why && !this.discovered) {
-        this.list.appendChild(messagesSkeleton(this.env.doc));
+        this.list.appendChild(inviteSkeleton(this.env.doc));
         // The same shapes as chat.html's first paint, header and box included: nothing jumps.
         this.composer.appendChild(composerSkeleton(this.env.doc));
       } else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
@@ -902,7 +1011,8 @@ export class ChatPage {
     clear(this.list);
     this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
-      this.list.appendChild(messagesSkeleton(this.env.doc));
+      const connecting = this.connect?.channel === room.channel && this.connect.active();
+      this.list.appendChild(connecting ? inviteSkeleton(this.env.doc) : messagesSkeleton(this.env.doc));
       return;
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
@@ -923,7 +1033,8 @@ export class ChatPage {
     for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
     for (const a of this.asks.get(room.channel) ?? []) this.list.appendChild(this.askRow(room.channel, a));
     if (last) this.markRead(room.channel, last);
-    if (scrollToEnd || atEnd) this.list.scrollTop = this.list.scrollHeight;
+    // On short screens keep the top of the invite visible instead of jumping to its footer.
+    if ((shown.length || room.outgoing.size) && (scrollToEnd || atEnd)) this.list.scrollTop = this.list.scrollHeight;
   }
 
   private messageRow(e: Event, out: Outgoing | null): HTMLElement {
@@ -1044,6 +1155,7 @@ export class ChatPage {
 
   stop(): void {
     this.stopped = true;
+    if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
     for (const s of this.sessions.values()) s.stop();

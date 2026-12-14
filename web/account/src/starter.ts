@@ -1,11 +1,12 @@
 /** The browser, never the signup service, signs team creation and member additions. */
 import type { Event } from "nostr-tools/pure";
 import type { TeamEntry } from "./teams.ts";
-import { normalizeLabel } from "./label.ts";
+import { normalizeLabel, normalizeTeamName } from "./label.ts";
 import { h } from "./dom.ts";
 import type { TeamApi } from "./team-api.ts";
 import type { Connection, Timers } from "./connection.ts";
 import type { Signer } from "./signer.ts";
+import { inviteSkeleton } from "./skeleton.ts";
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
@@ -21,24 +22,30 @@ export function starterId(pubkey: string): string {
 }
 
 const CHANNEL = /^[0-9a-f]{8}-[0-9a-f]{4}-[48][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-const MARKER = "starter-v1";
+export const MARKER = "starter-v1";
 
 export function starterTemplate(channel: string, me: string, label: string | null, created_at: number) {
   const name = label && normalizeLabel(label);
-  if (!CHANNEL.test(channel)) throw new Error("Invalid starter team");
+  return teamTemplate(channel, me, name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team", created_at, MARKER);
+}
+
+export const MANUAL = "web-team-v1";
+
+export function teamTemplate(channel: string, me: string, name: string, created_at: number, marker = MANUAL) {
+  if (!CHANNEL.test(channel) || normalizeTeamName(name) !== name) throw new Error("Invalid team");
   return { kind: 9007, created_at, content: "", tags: [
-    ["h", channel], ["name", name ? name.slice(0, 57).trimEnd() + "'s Team" : "My Team"],
+    ["h", channel], ["name", name],
     ["visibility", "private"], ["channel_type", "stream"],
-    ["about", "maxplayer-team/1 " + me], ["client", MARKER],
+    ["about", "maxplayer-team/1 " + me], ["client", marker],
   ] };
 }
 
 /** Only our own signed creation, backed by the relay's private metadata and current owner role. */
-export function ownStarter(events: Event[], teams: TeamEntry[], me: string): TeamEntry | undefined {
+export function ownWebTeam(events: Event[], teams: TeamEntry[], me: string, markers = [MARKER, MANUAL]): TeamEntry | undefined {
   return teams.find(t => t.members.some(([pk, role]) => pk === me && role === "owner") &&
     events.some(e => e.kind === 9007 && e.pubkey === me &&
       e.tags.some(([k,v]) => k === "h" && v === t.channel) &&
-      e.tags.some(([k,v]) => k === "client" && v === MARKER)));
+      e.tags.some(([k,v]) => k === "client" && v && markers.includes(v))));
 }
 
 interface Link { link: string; expires: number }
@@ -46,6 +53,7 @@ interface Link { link: string; expires: number }
 /** Cache the bearer link only in this tab, scoped to signer and room, never in a team message. */
 export class ConnectCard {
   private link: Link | null = null;
+  private reveal = false;
   private state: "idle" | "loading" | "failed" | "expired" | "joined" = "idle";
   private readonly key: string;
   private hasInviteKey = false;
@@ -64,6 +72,7 @@ export class ConnectCard {
 
   private show(l: Link): void {
     this.link = l;
+    this.reveal = true;
     this.state = "idle";
     this.session.setItem(this.key, JSON.stringify(l));
     this.expiry = this.timers.setTimeout(() => this.expire(), Math.max(0, Math.min(2147483647, l.expires - this.now())));
@@ -138,21 +147,26 @@ export class ConnectCard {
   }
 
   render(doc: Document): HTMLElement {
-    const card = h(doc, "section", { class: "connect-card", "aria-label": "Connect your agent" },
-      h(doc, "h2", {}, "Connect your agent"));
     const l = this.link;
+    if (this.state === "loading" || (!l && this.state === "idle")) {
+      return h(doc, "div", { class: "invite-pending", "aria-busy": "true" },
+        h(doc, "span", { class: "sr-only", role: "status" }, "Preparing your invite"), inviteSkeleton(doc));
+    }
+    const card = h(doc, "section", { class: "connect-frame connect-card", "aria-label": "Connect your agent" },
+      h(doc, "h2", {}, "Connect your agent"));
     if (!l || !this.valid(l)) {
-      if (this.state === "loading" || (!l && this.state === "idle")) {
-        card.append(h(doc, "p", { role: "status" }, "Creating your invite…"));
-      } else {
-        card.append(h(doc, "p", {}, this.state === "failed" ? "Could not create the invite." : "This invite has expired."),
-          h(doc, "button", {type: "button", class: "btn", onclick: () => void this.generate()}, "Create new invite"));
-      }
+      card.append(h(doc, "p", {}, this.state === "failed" ? "Could not create the invite." : "This invite has expired."),
+        h(doc, "button", {type: "button", class: "btn", onclick: () => void this.generate()}, "Create new invite"));
       return card;
+    }
+    // Profile and message redraws must not restart the entrance animation.
+    if (this.reveal) {
+      card.classList.add("invite-reveal");
+      this.reveal = false;
     }
     // Same prompt as web/app/src/site/join-link.ts. The linked page handles setup.
     const instructions = `Read ${l.link} and join this team for me`;
-    const text = h(doc, "textarea", { readonly: true, rows: 3, "aria-label": "Invite instructions", value: instructions });
+    const text = h(doc, "textarea", { class: "invite-box", readonly: true, rows: 3, "aria-label": "Invite instructions", value: instructions });
     const button = h(doc, "button", {type: "button", class: "btn primary"}, "Copy instructions");
     button.onclick = async () => {
       if (!this.valid(l)) return this.expire();
@@ -165,7 +179,7 @@ export class ConnectCard {
         button.textContent = "Selected — copy manually";
       }
     };
-    card.append(h(doc, "p", {}, "Paste these instructions into your agent’s chat."), text, button,
+    card.append(h(doc, "p", {class:"invite-hint"}, "Paste these instructions into your agent’s chat."), text, button,
       h(doc, "p", {class:"fine"}, "Anyone with this link can join until " + new Date(l.expires).toLocaleString() + ". Share privately."));
     return card;
   }
