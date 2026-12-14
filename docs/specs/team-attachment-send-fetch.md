@@ -70,9 +70,16 @@ release goes out before the client release (§8).
   TypeSafe's `systemone` endpoint (`reviewer.rs:76`). The client finds a verdict by its subject's `e`
   tag (`review/private.rs:708`), and two different verdicts for one subject are refused as
   `conflicting results` (`review.rs:599`). So anything reviewed separately needs its own subject, as
-  team commits already have (`TEAM_COMMIT_SUBJECT_KIND`, `review.rs:114`).
-- **Media reads need membership.** `get_blob` checks relay membership after the auth
-  (`api/media.rs:800`), so the reviewer key must be a relay member to download a blob.
+  team commits already have (`TEAM_COMMIT_SUBJECT_KIND`, `kinds.rs:71`, with `team_commit_event` at
+  `review.rs:114`).
+- **The reviewer drops what it cannot parse.** Intake (`reviewer.rs:1328`) drops a request that fails
+  `validate_request_content` without replying, and `is_team` (`reviewer.rs:309`) knows only kinds 9 and
+  3413. The worker is serial (`reviewer.rs:41`), so one long review delays every other one.
+- **Media reads need membership.** `get_blob` (`api/media.rs:911`) checks relay membership after the
+  auth (`:974`), so the reviewer key must be a relay member to download a blob. It then calls
+  `media_access::enforce_read` (`:983`). That check is off by default (`BUZZ_MEDIA_READ_MODE`, `config.rs:1220`;
+  nothing in the repo sets it). Under `enforce`, it requires channel authorization, which the reviewer
+  does not have (§8).
 
 ## 2. Sending: `maxplayer team send <team> [--attach <path>]... [<text>]`
 
@@ -268,15 +275,26 @@ verdicts never meet the `conflicting results` rule.
 a message. `Request::check` for kind 3414 requires:
 - `message_repo(message)` equals `offer` (§5.7);
 - `event` equals `team_attachment_event(offer, message.id, commit)`;
-- the message has exactly one `imeta` whose `x` equals `commit`, and that `imeta` passes the §3 rules
-  against the reviewer's configured relay.
+- the message has at least one `imeta` whose `x` equals `commit`. Every such `imeta` passes the §3
+  rules against the reviewer's configured relay, and all of them agree on `m` and `size`. Repeats of
+  one blob are allowed, as §4.1 deduplicates them, and the screening input lists every `filename`
+  given for it.
 
-The client sends it through `review::team::check` exactly as for a message. `ReviewConfig::enabled`
-handles kind 3414 (`team_attachment` and `skip_member_pubkeys`).
+The client sends it through `review::team::check` as for a message. `ReviewConfig::enabled` handles
+kind 3414 (`team_attachment` and `skip_member_pubkeys`).
 
-**An older reviewer** fails kind 3414 at `Subject::validate` and signs an `invalid_subject` error. For
-an attachment subject the client shows that as `the content service does not screen attachments
-yet`, holds the attachment back, and offers no override. So no version check is needed.
+Today `check` returns the signed event only for `Passed` and `Refused`: for an error verdict,
+`wire::check_detailed` returns only the code (`review.rs:631`). For kind 3414, `check` also returns the
+signed error verdict, looked up through `transport.fetch` the same way a refused one is
+(`review/team.rs:165`). The journal can then store it, and `accept-verdict` can name its id (§5.6).
+
+**An older reviewer** does not recognise kind 3414 (`is_team`, `reviewer.rs:309`). Its intake drops the
+request without a reply (`reviewer.rs:1328`), so the client waits `review.timeout_seconds` and gets no
+verdict.
+- For an attachment subject, a timeout is shown as `no screening verdict yet (the content service
+  may not screen attachments yet); try again later`. It is retryable, and no override is offered.
+- That only happens if the client is released before the reviewer. §8 orders the release to avoid
+  it, so no capability check is added.
 
 ### 5.4 Reviewer
 
@@ -288,6 +306,10 @@ yet`, holds the attachment back, and offers no override. So no version check is 
    - a size over that path's cap is answered `input_too_large`.
 
    In both cases nothing is downloaded.
+
+   An attachment review has its own budget of 120 s for download, preparation and every provider
+   call, inside `window_seconds`. Running out is `input_unavailable` (retryable). The worker is
+   serial, so this bounds how long one attachment can delay other reviews.
 2. **Download** from the configured relay only: `GET https://<relay host>/media/<x>.<ext>`, refusing
    any other host as `validate_git_destination` does for git. Its own kind 24242 is built as in §4.5
    (content `Get <x>`, `t get`, `x`, `server`, 55 s expiry). There are no redirects, and the body is
@@ -303,23 +325,31 @@ yet`, holds the attachment back, and offers no override. So no version check is 
      - Decode with the `image` crate (0.25, already in the lockfile), with decoder limits of
        40 megapixels and 512 MiB of allocation. Larger is `input_too_large`, and a decode failure
        is `unsupported_input`.
+     - An EXIF orientation, if any, is applied before anything else. The relay refuses images with
+       metadata today, so this is only a safeguard.
      - An animation is sampled at up to 4 frames, evenly spaced and including the first and the
        last.
      - Each frame is scaled with Lanczos3 so its longer side is at most 1568 px. If a side is still
        under 280 px, it is padded (not scaled up) with mid-grey to 280.
      - A frame with any transparent pixel is sent twice, flattened once on white and once on black,
        so text hidden in the alpha channel is visible in one of them.
-     - Each prepared frame is encoded as PNG. There are no metadata to carry, because the relay
-       refuses images that have any.
+     - Each prepared frame is encoded as PNG. A frame whose PNG is over 4 MiB is encoded instead as
+       baseline JPEG at quality 90, which is well under TypeSafe's 16 MiB per image. Encoding drops
+       all metadata.
      - **Provider request:** the same `safety` question and `INSTRUCTIONS` as today. The `state`
        is `{"team_attachment": {"message": <text>, "author", "filename", "mime", "size", "frames":
        [<ref>, …]}}`. The `assets` map holds one fresh UUID reference per frame, each used exactly
        once (<https://docs.typesafe.ai/images.md>).
+     - The request is `multipart/form-data`: the JSON with each asset's `part`, then one file part
+       per image. Multipart avoids base64's third more bytes.
      - The header `TypeSafe-Danger-Zone-Images: true` is sent.
-     - At most 4 images go in one request. More are split over several requests, each carrying the
-       same text.
-     - A request body may be up to 30 MiB, under TypeSafe's 32 MiB. `MAX_INPUT_BYTES` (128 KiB) stays
-       the cap for text requests only.
+     - Frames are packed in order into requests of at most 4 images and at most 12 MiB of image
+       bytes. That leaves room under TypeSafe's 32 MiB limits for the body and for re-encoded
+       images, which TypeSafe says can grow. Each request carries the same text.
+     - A frame never fails for size: at 4 MiB at most, it always fits a request on its own.
+     - `MAX_INPUT_BYTES` (128 KiB) stays the cap for text requests only.
+     - A provider refusal of an image request is `provider_rejected`, as today. It is held back with
+       no override (§5.6), because it points at a reviewer bug, not at the file.
    - **PDF** (`application/pdf`; cap 50 MB):
      - **Text.** Extract the text of every page, with the text an agent's PDF reader could see but a
        person may not:
@@ -329,7 +359,8 @@ yet`, holds the attachment back, and offers no override. So no version check is 
        - annotations and form-field values;
        - the document info fields (title, subject, keywords, author).
 
-       The extracted text is reviewed through the existing text path:
+       Extracted text over 2 MB is `input_too_large`. Otherwise it is reviewed through the existing
+       text path:
        `Plan::from_parts` with a one-file manifest `attachment.txt` and metadata
        `{"schema": 2, "subject", "team_attachment": {message, author, filename, mime, size}}`,
        batched like a large diff.
@@ -340,24 +371,34 @@ yet`, holds the attachment back, and offers no override. So no version check is 
        closed: a part that cannot be read is never treated as empty.
      - **Isolation.** Parsing runs in `spawn_blocking` with the review deadline and the spool as its
        only input. The library is picked in the implementation PR; the hidden-text tests in §9 decide.
-   - **Text files** (class `file`, valid UTF-8, no NUL bytes; cap
-     20 MB, about 5 M tokens or $0.21 at today's price): the same text path as a PDF, with the file
-     itself as `attachment.txt`. This covers Markdown, JSON, CSV, source code and logs.
+   - **Text files** (class `file`, valid UTF-8, no NUL bytes; cap 2 MB): the same text path as a
+     PDF, with the file itself as `attachment.txt`. This covers Markdown, JSON, CSV, source code and
+     logs.
+     - 2 MB is about 90 batches of 24 KiB, which is roughly 0.5 M tokens or $0.02 at today's price,
+       and well inside the 120 s budget.
+     - A larger file is `input_too_large`, which a person can accept (§5.6).
    - **Everything else** is `unsupported_input` with no download:
      - video (`video/mp4`): frame sampling would need ffmpeg on the reviewer host, and the sound
        would still go unscreened;
      - archives;
      - office files;
      - other binaries.
-4. **Sign.** `input_sha256` of an attachment verdict, `ok` or error, is `x`, the blob's own hash.
-   The client checks it as one more binding. The verdict is stored and published to the requester
-   only, as today.
+4. **Sign.** Every verdict the kind 3414 branch signs has `x`, the blob's own hash, as
+   `input_sha256`: `ok`, and the errors from steps 1–3 (`unsupported_input`, `input_too_large`,
+   `input_integrity`, `input_unavailable`, `provider_*`). It does not reuse the error path's
+   `input_digest(request.content)` (`reviewer.rs:1594`).
+   - Refusals sent before that branch runs (`invalid_subject`, `rate_limited`, `queue_full`,
+     `stale_request`, from `reply_refusal`) keep today's digest. All of them are retryable or
+     invalid.
+   - The client stores a verdict, or accepts one, only when its `input_sha256` is `x` (§5.6).
+   - The verdict is stored and published to the requester only, as today.
 
 ### 5.5 Provider client
 
 `TypeSafe::classify_until` gains a variant that adds the images header. `provider_body` gets a sibling
-`image_body(state, assets)`. The provider call window stays 30 s per request, and the whole review
-stays inside `window_seconds`. Admission is unchanged. One attachment costs one request slot, like a
+`image_body(state, assets)`. The provider call window stays 30 s per request, and a whole attachment
+review stays inside its 120 s budget (§5.4). Admission is unchanged. One attachment costs one
+request slot, like a
 message, and the 4-attachment fetch limit keeps a reader's burst inside the bucket's 10 per minute.
 
 ### 5.6 Client decision
@@ -375,8 +416,12 @@ For each attachment, the stored or new verdict is decided with `review::team::de
     gets the same answer. Holding the file back for good would make video and archives useless, so
     a person may take the risk for one attachment.
   - `accept-verdict` accepts an error verdict only with one of these two codes.
-- **Any other error** (`input_unavailable`, `provider_unavailable`, `rate_limited`, …): held back with
-  the code. It cannot be overridden, and the next fetch asks again.
+- **Any other error** (`input_unavailable`, `provider_unavailable`, `provider_rejected`,
+  `rate_limited`, `queue_full`, …), or a timeout with no verdict: held back with the code. It cannot be
+  overridden, and the next fetch asks again.
+- **Binding.** A verdict whose `input_sha256` is not `x` is never stored and never accepted. For
+  `ok`, `Refused`, `unsupported_input`, `input_too_large` and `input_integrity`, it is treated as an
+  invalid verdict, and the attachment is held back.
 - **`input_integrity`**: held back, with no override. The blob does not match its `imeta`.
 
 There is no MCP override tool, as today. `team_fetch` returns the held-back reasons with the command
@@ -446,11 +491,14 @@ features if the workspace build lacks them.
    - a signed `t get` from the reviewer host for a known blob returns 200, so the key is a relay
      member;
    - one TypeSafe request with the images header and a 300×300 PNG is accepted, so the organisation
-     may send images ("dreamer-ready" in TypeSafe's docs).
+     may send images ("dreamer-ready" in TypeSafe's docs);
+   - the production relay's `BUZZ_MEDIA_READ_MODE` is unset or `off`/`shadow`. Under `enforce`,
+     `media_access::enforce_read` refuses the reviewer, which is in no channel. That would need a relay
+     change (a read grant for the configured content-service key), which this spec does not include.
 
-   If either fails, it is fixed before release; the feature does not ship without it.
-2. Deploy the reviewer, then release the client. A client that meets an older reviewer holds every
-   attachment back (§5.3) and fails no other way.
+   If any check fails, it is fixed before release; the feature does not ship without it.
+2. Deploy the reviewer, then release the client. A client that meets an older reviewer waits out
+   the timeout and holds every attachment back as retryable (§5.3). It fails no other way.
 3. Live test on the attach-test team: send an image, a PDF with hidden text, a text file and an mp4.
    - Expected: the image and the text file pass and are fetched.
    - Expected: the PDF is refused.
@@ -483,14 +531,15 @@ Each must fail without its change.
     `%`, and a `type` that reclassifies to a disabled type;
   - a foreign `thumb` is left out.
 - Fetch, against a fake reviewer and a local Blossom fixture:
-  - a refused verdict, an unscreenable error, a retryable error and an `invalid_subject` (older
+  - a refused verdict, an unscreenable error, a retryable error and a timeout with no verdict (older
     reviewer) each hold the attachment back with no download, and the others in the message are
     still fetched;
+  - `check` returns the signed `unsupported_input` verdict, which is stored in the journal;
   - after `accept-verdict` on the refused verdict, and on the `unsupported_input` verdict, the file is
     fetched and shows `accepted`; `accept-verdict` on a `provider_unavailable` or `input_integrity`
     verdict is refused;
-  - a verdict with another subject `event` (other message, other blob) or an `input_sha256` other than
-    `x` is not used;
+  - a verdict with another subject `event` (other message, other blob) is not used, and neither is an
+    `ok` or `unsupported_input` verdict whose `input_sha256` is not `x`;
   - a stored passing verdict is re-decided offline and sends no request; raising the threshold
     changes the decision;
   - review off for the author fetches with `review_off` and sends no review request;
@@ -516,21 +565,28 @@ Each must fail without its change.
   - `team_fetch` JSON carries `untrusted`, `screening` and `held`;
   - a small PNG returns an image block; a 6 MB PNG and a PDF return none.
 - Reviewer, with a fake provider and a local Blossom fixture:
-  - kind 3414 binding: a wrong `event`, an `x` not in the message, two `imeta` with that `x`, a
-    foreign `url` host, and a non-team `offer` are each `invalid_subject`, with no download;
+  - kind 3414 binding: a wrong `event`, an `x` not in the message, two `imeta` with that `x` that
+    disagree on `m` or `size`, a foreign `url` host, and a non-team `offer` are each `invalid_subject`,
+    with no download. Two agreeing `imeta` with one `x` are screened once, with both file names;
+  - every kind 3414 verdict from the branch, `ok` and each error, has `input_sha256` = `x`;
+  - a provider that never answers ends the attachment review at the 120 s budget with
+    `input_unavailable`;
   - video, zip and an oversized file are answered with no download;
   - the 24242 carries the strict tags and `Get` content; a 401 is `input_unavailable`; a wrong hash and
     a re-sniff mismatch are `input_integrity`;
   - image preparation: a 4000×3000 JPEG becomes 1568×1176; a 96×96 PNG is padded to 280×280 and not
     scaled; a 10-frame GIF gives 4 frames including the first and last; a PNG with alpha is sent twice;
-    a 50-megapixel image is `input_too_large`;
-  - the image request carries the header, one asset per reference, each reference used exactly once,
-    at most 4 images and the message text; 6 frames make two requests, and the verdict takes the
-    higher `unsafe`;
+    a 50-megapixel image is `input_too_large`; a noisy 1568×1568 frame whose PNG is over 4 MiB is
+    sent as JPEG;
+  - the image request is multipart and carries the header, one asset part per reference, each
+    reference used exactly once, at most 4 images and 12 MiB of image bytes, and the message text;
+    6 frames make two requests, and the verdict takes the higher `unsafe`;
   - PDF: text in render mode 3, white-on-white text, an annotation and a title field each reach the
     provider input; an embedded JPEG reaches the image path; a JBIG2 image or an encrypted PDF is
     `unsupported_input`;
   - a UTF-8 file over one batch is split as a diff is; a file with a NUL byte is `unsupported_input`;
+    a 3 MB text file and a PDF with 3 MB of text are `input_too_large`, and the text file is not
+    downloaded;
   - the verdict's `input_sha256` is `x`; a second request for the same subject is answered from the
     cache with no download;
   - the message input lists the `imeta` file names; a message verdict cached under the old key is not
