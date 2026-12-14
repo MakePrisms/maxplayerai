@@ -2,11 +2,11 @@
 import type { Event } from "nostr-tools/pure";
 import type { TeamEntry } from "./teams.ts";
 import { normalizeLabel } from "./label.ts";
-import { inviteSkeleton } from "./skeleton.ts";
 import { h } from "./dom.ts";
 import type { TeamApi } from "./team-api.ts";
 import type { Connection, Timers } from "./connection.ts";
 import type { Signer } from "./signer.ts";
+import { inviteSkeleton } from "./skeleton.ts";
 
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
