@@ -255,6 +255,48 @@ test("the member count opens the members' names (You first), Escape closes it, a
   w.page.stop();
 });
 
+test("pinch zoom releases keyboard sizing, and stop detaches the viewport", async () => {
+  const viewport = Object.assign(new EventTarget(), { height: 420, offsetTop: 40, scale: 1 });
+  const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    Object.defineProperty(h.window, "visualViewport", { value: viewport });
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
+  } });
+  const value = (name: string) => h.root.style.getPropertyValue("--chat-" + name);
+  try {
+    await h.until(() => !!h.root.querySelector("#compose"), "room");
+    assert.equal(value("height"), "420px");
+    assert.equal(value("offset"), "40px");
+    viewport.scale = 2;
+    viewport.dispatchEvent(new Event("resize"));
+    assert.equal(value("height"), "");
+    assert.equal(value("offset"), "");
+    Object.assign(viewport, { height: 844, offsetTop: 0, scale: 1 });
+    viewport.dispatchEvent(new Event("scroll"));
+    assert.equal(value("height"), "844px");
+    assert.equal(value("offset"), "0px");
+  } finally { page.stop(); }
+  viewport.dispatchEvent(new Event("resize"));
+  assert.equal(value("height"), "");
+});
+
+test("a new room starts pinned even after reading history in the last one", async () => {
+  const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]), ...team(relaySk, TEAM2, "Other", [me]));
+  } });
+  try {
+    await h.until(() => !!h.root.querySelector("#compose"), "room");
+    const list = h.q<HTMLElement>(".messages");
+    Object.defineProperty(list, "scrollHeight", { value: 1000 });
+    list.scrollTop = 50;
+    list.dispatchEvent(new h.window.Event("scroll") as never);
+    assert.equal(page["pinned"], false);
+    page.open(TEAM2);
+    assert.equal(page["pinned"], true);
+    assert.equal(h.q("#send-button").getAttribute("aria-label"), "Send");
+    assert.equal(h.q("#send-button").textContent, "↑");
+  } finally { page.stop(); }
+});
+
 test("chat disclosures are exclusive, keep the draft and dismiss on outside click or Escape", async () => {
   const w = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
     h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));

@@ -692,6 +692,22 @@ export class ChatPage {
   // ---------------------------------------------------------------- layout
 
   private feedResize?: ResizeObserver;
+  private pinned = true;
+
+  // Safari's keyboard can shrink only the visual viewport. Release the override
+  // during pinch zoom so a keyboard-sized height cannot outlive the keyboard.
+  private fitViewport = (): void => {
+    const viewport = this.env.doc.defaultView?.visualViewport;
+    const style = this.env.root.style;
+    if (!viewport || viewport.scale !== 1 || this.stopped) {
+      style.removeProperty("--chat-height");
+      style.removeProperty("--chat-offset");
+      return;
+    }
+    style.setProperty("--chat-height", viewport.height + "px");
+    style.setProperty("--chat-offset", viewport.offsetTop + "px");
+  };
+
   private sidebar!: HTMLElement;
   private roomEl!: HTMLElement;
   private header!: HTMLElement;
@@ -803,19 +819,24 @@ export class ChatPage {
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
     // Keep the latest message in view when the keyboard or composer resizes the
     // feed, but never pull someone reading older history back to the bottom.
-    let pinned = true, width = 0, height = 0;
+    const viewport = this.env.doc.defaultView?.visualViewport;
+    viewport?.addEventListener("resize", this.fitViewport);
+    viewport?.addEventListener("scroll", this.fitViewport);
+    this.fitViewport();
+    this.feedResize?.disconnect();
+    let width = this.list.clientWidth, height = this.list.clientHeight;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
         width = this.list.clientWidth;
         height = this.list.clientHeight;
-        if (pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
+        if (this.pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
       });
       this.feedResize.observe(this.list);
     }
     this.list.addEventListener("scroll", () => {
       // Scroll anchoring can fire before the resize observer.
-      if (width === this.list.clientWidth && height === this.list.clientHeight) {
-        pinned = this.list.scrollHeight - this.list.scrollTop - height < 40;
+      if (!this.feedResize || (width === this.list.clientWidth && height === this.list.clientHeight)) {
+        this.pinned = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       }
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
@@ -1092,7 +1113,7 @@ export class ChatPage {
     this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
       ev.preventDefault();
       send();
-    } }, clip, picker, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" }, "Send")));
+    } }, clip, picker, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" })));
     this.composer.appendChild(err);
     this.refreshSend(channel);
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
@@ -1195,7 +1216,13 @@ export class ChatPage {
         this.el("button", { type: "button", class: "danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
     }
     if (this.panel === "experts") this.header.appendChild(this.expertsPanel(channel));
-    if (this.panel === "files") this.header.appendChild(this.el("div", { class: "files-panel", id: "files-panel", tabindex: "-1" }, this.settingForm(channel)));
+    if (this.panel === "files") {
+      this.header.appendChild(this.el("section", { class: "files-panel", id: "files-panel", tabindex: "-1", "aria-labelledby": "files-title" },
+        this.el("div", { class: "row" }, this.el("h2", { id: "files-title" }, "Files"),
+          this.el("button", { type: "button", id: "files-close", class: "btn sm", "aria-label": "Close files",
+            onclick: () => this.togglePanel("files") }, "Close")),
+        this.settingForm(channel)));
+    }
     if (!open) return;
     this.askProfiles(members);
     // You first, then by name.
@@ -1246,24 +1273,31 @@ export class ChatPage {
 
   /**
    * The header again (a name loaded, an expert came or went), keeping the focus where it was: the
-   * same control by id or accessible name, else the experts button.
+   * same form control, id or accessible name, else a fallback within the current disclosure.
    */
   private renderHeaderQuietly(): void {
     if (!this.header) return;
     const a = this.env.doc.activeElement as HTMLElement | null;
     const inside = !!a && a !== this.header && this.header.contains(a);
+    const inFiles = inside && a!.closest("#files-panel");
     const id = inside ? a!.id : "", label = inside ? a!.getAttribute("aria-label") : null;
     this.renderRoomHeader();
     if (!inside) return;
+    // The cached settings form is reattached, unless permissions or allowed types changed.
+    if (inFiles && this.header.contains(a) && !a!.matches(":disabled")) {
+      a!.focus();
+      return;
+    }
     const same = (id ? this.header.querySelector<HTMLElement>("#" + id) : null)
       ?? [...this.header.querySelectorAll<HTMLElement>("button")].find((b) => label !== null && b.getAttribute("aria-label") === label);
     // A control the invite box no longer has (a link came or went): back to its button.
-    const fallback = a!.closest("#invite-members") ? "#invite-toggle" : "#experts-toggle";
+    const fallback = inFiles ? "#files-panel" : a!.closest("#invite-members") ? "#invite-toggle" : "#experts-toggle";
     (same ?? this.header.querySelector<HTMLElement>(fallback) ?? this.header.querySelector<HTMLElement>("#experts-toggle"))?.focus();
   }
 
   private renderMessages(scrollToEnd = false): void {
     if (!this.list || !this.room) return;
+    if (scrollToEnd) this.pinned = true;
     const room = this.room;
     const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
     this.files.detach();
@@ -1557,6 +1591,10 @@ export class ChatPage {
 
   stop(): void {
     this.stopped = true;
+    const viewport = this.env.doc.defaultView?.visualViewport;
+    viewport?.removeEventListener("resize", this.fitViewport);
+    viewport?.removeEventListener("scroll", this.fitViewport);
+    this.fitViewport();
     this.feedResize?.disconnect();
     this.env.doc.removeEventListener("click", this.dismissOutside, true);
     this.env.doc.removeEventListener("keydown", this.escapePanel);

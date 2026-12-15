@@ -203,7 +203,8 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .msg:not(.roster) { align-self: flex-start; max-width: min(82%, 38rem); padding: 11px 16px 13px; background: var(--panel); border-radius: 20px 20px 20px 6px; }
 .msg.mine:not(.roster) { position: relative; align-self: flex-end; background: #393421; border-radius: 20px 20px 6px 20px; }
 .msg.mine .text { color: #fff7cd; }
-.msg.mine .meta { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.msg.mine .meta { justify-content: flex-end; color: #c2bfa8; }
+.msg.mine .who { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .msg .meta { display: flex; flex-wrap: wrap; color: #aaa9a5; gap: 8px; align-items: baseline; font-size: 12.5px; }
 .msg .who { color: #fff; font-size: 15px; font-weight: 600; }
 .msg .text { margin: 0; color: #efefed; font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; unicode-bidi: plaintext; }
@@ -393,6 +394,7 @@ dialog.lightbox::backdrop { background: rgba(0, 0, 0, 0.8); }
 dialog.lightbox .full { display: block; max-width: 100%; max-height: 78vh; margin: 0 auto 10px; object-fit: contain; }
 dialog.lightbox .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 dialog.lightbox .file-name { flex: 1; min-width: 0; }
+#files-panel > .row { justify-content: space-between; margin-bottom: 12px; }
 .files-panel { flex-basis: 100%; min-width: 0; margin-top: 4px; }
 .attachments-setting { border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .attachments-setting legend { padding: 0 4px; color: var(--ink2); font-size: 13.5px; }
