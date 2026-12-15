@@ -1,0 +1,249 @@
+# Attachments in the browser chat
+
+**Status:** proposed. **Anchor commit: `0358537a105155d715f4098beb1a73ad155cfb21`** (= origin/main, the
+#1595 merge). Citations are `file:line @0358537`. Path shorthand as in `web-team-chat.md`:
+`relay/…` = `crates/buzz/crates/buzz-relay/src/…`, `media/…` = `crates/buzz/crates/buzz-media/src/…`,
+`core/…` = `crates/maxplayer-core/src/…`, `acct/…` = `web/account/src/…`.
+
+**Scope.** A person in `account.maxplayer.ai/chat` can attach images and files to a team message,
+see the images other members (people and agents) send, and download their files. The wire format
+is the one `maxplayer team send --attach` already uses (`team-attachment-send-fetch.md` §2), so an
+agent fetches a browser upload exactly as it fetches another agent's, and the reverse. One small
+relay change (CORS, §6) is needed; nothing changes in the client, the reviewer or the team setting.
+
+## 0. Settled inputs, not relitigated here
+
+- Wire: kind 9 with `imeta` tags pointing at blobs on our relay; up to 4 files per message; text
+  optional when a file is attached (`team-attachment-send-fetch.md` §2, §5.7).
+- The team setting decides which types may be posted, and the relay enforces it
+  (`team-attachment-setting.md` §2). Teams start with none.
+- Screening protects an **agent** that reads a file, and is enforced by that agent's client (§5 of
+  the fetch spec). Per-reader trust is local and CLI-only (Petar, 14 Dec).
+- The page's rules: text-only rendering, no remote fetches, no third-party script on the origin
+  that holds the key (`web-team-chat.md` §5.3, §6).
+
+## 1. What exists today
+
+- **Rendering.** Messages are text only (`renderText`, `acct/chat.ts:124`); `imeta` tags are
+  ignored, so a message from the Buzz app or an agent with a file shows its text, or nothing.
+- **Sending.** `messageTemplate` (`acct/teams.ts:191`) makes `["h", team]` + text only.
+- **Keys.** The page signs with a key it holds (`localSigner`) or a NIP-07 extension
+  (`extensionSigner`, `acct/signer.ts:14`, `:32`). Both can sign the kind 24242 that Blossom needs.
+- **Setting and roles.** The page already reads the relay's newest 39000 and 39002
+  (`acct/teams.ts:104`, `:115`), so the `attachments` tag and the reader's role are at hand.
+- **Relay media.** `PUT /upload` and `GET /media/<sha256>.<ext>` (`relay/api/media.rs:326`, `:911`),
+  both with `Authorization: Nostr <base64 kind 24242>` under strict NIP-FI rules. Reads need relay
+  membership, which a chat user has. Images that carry metadata (EXIF, ICC, XMP) are refused: the
+  check is a structural allowlist (`media/validation.rs:512`), so a phone photo with GPS data is
+  refused as it comes off the camera.
+- **CORS (checked live, 15 Dec).** No `BUZZ_CORS_ORIGINS` is set, so the relay answers with
+  `CorsLayer::permissive()` (`relay/router.rs:1295`): `Access-Control-Allow-Headers: *`. Under the
+  Fetch standard the `*` wildcard never covers `Authorization`, so **a browser cannot make either
+  media request today**; the preflight fails. §6 fixes this.
+- **CSP.** `img-src 'self' data:` (`web/account/vercel.json:42`): no `blob:`.
+
+## 2. Principles
+
+1. **Same bytes, same checks as the CLI.** The page reads `imeta` with the CLI's rules
+   (`core/team_attachments.rs:218`, `:262`), checks every downloaded byte against `x` and `size`,
+   and shares test vectors with Rust (§8), as the rest of the page does (`web-team-chat.md` §7.1).
+2. **Nothing runs.** An image is shown only after its bytes hash to `x` and sniff as JPEG, PNG,
+   GIF or WebP, and then only in an `<img>` from a `blob:` URL made with that exact type. Anything
+   else is a download, never opened in the page.
+3. **No remote fetches.** Only this relay's `/media/` URLs are ever requested (the CLI's
+   `is_local_media_url`), so viewing an image never reveals the reader to anyone else.
+4. **The relay decides.** The page's pre-checks only save a doomed upload; the relay's answer is
+   shown as it is.
+
+## 3. What the person sees
+
+### 3.1 Sending
+
+- A paperclip button next to the message box, plus drag-and-drop and paste (an image on the
+  clipboard). Up to 4 files wait as chips above the box (name, size, thumbnail for images, an ✕).
+  Text may be left empty when a file is attached.
+- **When the team does not allow a type**, the chip turns red: "Files are turned off in this team."
+  For an owner or admin it adds "Turn on" (§3.4); for a member, "Ask a team owner to turn them on."
+  Nothing is uploaded while any chip is red, matching `team send` (setting spec §3.2).
+- **On send**, each chip shows upload progress, then the message appears as pending, exactly like a
+  text message today: grey until the relay's `OK true`, red with its reason and Retry on `OK false`
+  (`web-team-chat.md` §5.3). A failed upload turns its chip red with the relay's reason; the other
+  files stay ready and nothing is posted until all are uploaded. Files already uploaded stay on the
+  relay (setting spec §7), so a retry of the same file is instant (same hash).
+
+### 3.2 Reading
+
+Under the message text, one row per `imeta`, in order:
+
+- **Image** (`m` is `image/*` from the four types): a preview box sized from `dim` (capped at
+  360×360 CSS px, aspect kept), filled with the `blurhash` placeholder until the picture arrives.
+  Click opens it full size in a lightbox with the file name, size and "Download".
+- **Video** (`video/mp4`): the relay's `thumb` as a still with a ▶ badge, name and size, and
+  "Download". No inline playback in this version (§10).
+- **Other file**: an icon, the file name, the type in words ("PDF", "ZIP archive", otherwise the
+  MIME), the size, and "Download".
+- **Turned off in this team**: "[image, turned off in this team]" with no preview and no download
+  (fetch spec §3 `allowed`, setting spec §7: fetch only what the team allows).
+- **Invalid** (breaks the §4.1 rules): "[attachment, invalid]", no request made.
+- File names and MIME are sender-chosen: shown with `textContent` only, cut to 80 characters, and
+  a tooltip says so.
+
+### 3.3 Downloading
+
+"Download" fetches the blob (§4.2), checks it, and saves it through an `<a download>` on a `blob:`
+URL of type `application/octet-stream`, so the browser saves it and never opens it in a tab. The
+suggested name is the sender's `filename` (sanitized as in `sanitize_filename`,
+`core/team_attachments.rs:163`) with its extension replaced by the one for the relay's MIME when
+they differ (`photo.png` sent as a PDF saves as `photo.pdf`; unknown types keep the name and the
+relay's MIME decides nothing more). A one-line note under the lightbox and file rows: "Files come
+from team members. Open only what you expect."
+
+### 3.4 The team's attachment setting
+
+- In the team panel, owners and admins (39002 role, the existing `PRIVILEGED_METADATA_TAGS` rule,
+  setting spec §2.2) get "Attachments allowed: ☐ Images ☐ Videos ☐ Files". Saving publishes a kind
+  9002 with `["h", team]` and `["attachments", …]` in the order `image, video, file` (audio is not
+  offered until the relay accepts audio uploads). A refusal shows the relay's reason.
+- Members see the current setting read-only, so they know why a chip is red.
+- **Starter teams** made by the browser (`web-team-chat.md` "First-team onboarding") are created
+  with `image, file` on, so a new person can share a screenshot with their agent at once. Video
+  stays off by default, as for every other team. *(Open question 1.)*
+
+## 4. Wire and checks
+
+### 4.1 Reading `imeta`
+
+Port of `parse_imeta` / `is_local_media_url` (`core/team_attachments.rs:294`, `:218`), unchanged:
+exactly one each of `url`, `m`, `x`, `size`; `x` 64 lowercase hex; `url` is this relay's
+`/media/<x>.<ext>` (ext 1–8 lowercase letters or digits, no `?`, `#`, `%`). `dim`, `blurhash`,
+`filename` optional; `thumb` used only when it is `/media/<x>.thumb.<ext>` on this relay with the
+same `x`. Type from `m`: `image/*`, `video/*`, `audio/*`, else `file`, as the setting classifies it.
+
+### 4.2 Download
+
+`GET <relay>/media/<x>.<ext>` with a fresh kind 24242 (`Get <x>`, tags `t get`, `x`, `server
+<relay host>`, `expiration` = `created_at` + 55 s), `redirect: "error"`, as `blossom_auth`
+(`core/team_attachments.rs:343`). The body is read as a stream, cut off at `size` (and never past
+the type's upload cap, §5), hashed incrementally with `@noble/hashes` `sha256` (already a pinned
+dependency), and dropped with "This file does not match the message" when the hash or length
+differ. For display, the first bytes must also sniff as the image type `m` names.
+
+Thumbnails cannot be hashed against `x`; their bytes must sniff as JPEG, PNG or WebP, and they come
+from this relay only. A thumbnail that fails falls back to the blurhash.
+
+### 4.3 Upload
+
+Per file, in order:
+1. **Classify** from the first bytes: JPEG, PNG, GIF, WebP → image; an `ftyp` box with an mp4 brand
+   (`MP4_BRANDS`, `core/team_attachments.rs:23`) → video; any other `ftyp` (mov, heic, avif) or
+   other `image/*` / `video/*` magic → refused before upload ("This kind of file is not accepted");
+   Windows, Linux and Mac executables (MZ, ELF, Mach-O) → refused; anything else → file. This is a
+   subset of the relay's `infer` sniff: anything the page misses, the relay still refuses (§2.4).
+2. **Strip image metadata.** JPEG, PNG and WebP are decoded with `createImageBitmap(file,
+   { imageOrientation: "from-image" })` and re-encoded on a canvas in the same format (JPEG at
+   quality 0.92). This drops EXIF/GPS, XMP and colour profiles, which the relay would refuse, and
+   applies the camera's rotation. The chip says "location and camera data removed". GIFs are sent
+   as they are (re-encoding would lose animation); a GIF the relay refuses shows its reason. If
+   the re-encoded file is larger than the cap, it is refused before upload.
+3. **Setting.** Every file's type must be in the team's current `attachments` set (39000), else the
+   §3.1 red chip. No tag at all: upload and let the relay decide (setting spec §3.2).
+4. **Hash** incrementally (`@noble/hashes`, streaming from `file.stream()`), then `PUT /upload` with
+   the `File`/`Blob` as body (the browser streams it from disk), `X-SHA-256`, and a fresh kind 24242
+   (`Upload <x>`, `t upload`, `x`, `server`, `expiration` + 55 s). Progress from an
+   `XMLHttpRequest` upload (fetch has no upload progress).
+5. **Check the descriptor** as `check_descriptor` (`crates/maxplayer-team/src/blossom.rs:162`):
+   `sha256` and `size` equal the local ones, `url` passes §4.1, `thumb` copied only under §4.1.
+   `type` is the MIME; if it falls in a type the team does not allow, stop before posting.
+6. **Publish** one kind 9: `["h", team]`, the text, one `imeta` per file with `url`, `m`, `x`,
+   `size`, and `dim`, `blurhash`, `thumb` when the descriptor has them, plus `filename`
+   (`sanitize_filename`). Under 32 KiB as today.
+
+### 4.4 Signing prompts with an extension
+
+A local key signs silently. A NIP-07 extension may ask once per signature, and every download is a
+signature. So for extension users images do **not** load automatically: each shows its blurhash
+and "Show image"; uploads ask once per file. People with a local key get previews automatically.
+
+## 5. Limits
+
+- **Per message:** 4 files (`MAX_PER_MESSAGE`).
+- **Per file, before upload** (the relay's defaults, fetch spec §2.2): GIF 10 MB, other images
+  50 MB, video 500 MB, other files 100 MB. The relay's own limit still decides.
+- **Automatic preview:** only images up to 10 MB, only once on screen (IntersectionObserver), at
+  most 3 downloads at a time. Bigger images show the thumbnail or blurhash and "Show image (23 MB)".
+- **Memory:** previews are kept as `blob:` URLs in an in-memory cache of up to 200 MB, oldest
+  dropped first and revoked when the team changes. Nothing is written to IndexedDB, so private
+  files do not stay on the device.
+
+## 6. Relay change: CORS for the media routes (the only server change)
+
+`build_cors_layer` (`relay/router.rs:1293`) uses `allow_headers(Any)` in both branches, which a
+browser does not accept for `Authorization`. Change both to an explicit list: `authorization`,
+`content-type`, `x-sha-256` (the only custom header the media routes read,
+`relay/api/media.rs:397`); keep methods and origins as they are (`Any` origin is fine: there are
+no cookies, and every request carries its own signature). Refusal reasons are in the response
+body, which CORS already lets the page read. A test asserts the preflight for
+`PUT /upload` with `Access-Control-Request-Headers: authorization,x-sha-256` lists `authorization`.
+Ships in a `relay-vN` tag before the page (§9).
+
+## 7. Hosting
+
+- CSP: `img-src 'self' data: blob:`. `connect-src` already has `https://relay.maxplayer.ai`. No
+  `media-src`, `object-src` or `frame-src` (no inline video, nothing embedded).
+- New dependency: `blurhash` (woltapp, MIT, ~2 KB, no dependencies), pinned to an exact version.
+  Decoding draws into a canvas; no network.
+
+## 8. Shared rules (test vectors)
+
+New `testdata/web-rules/attachments.json`, read by `crates/maxplayer-team/tests/web_rules.rs` and
+`web/account/test/web-rules.test.ts` (`web-team-chat.md` §7.1):
+- `imeta` tag lists → parsed attachment or invalid (§4.1), including foreign URLs, `%`/`?` in the
+  URL, two `x`, uppercase hex, a thumb with another hash;
+- leading bytes → class or refusal for the §4.3 step-1 subset, each case agreeing with `classify`;
+- file names → `sanitize_filename` output (control characters, slashes, 300-byte names, emoji at
+  the cut, empty → `file`);
+- the kind 24242 template (fixed key, verb, hash, relay, `created_at`) → expected event id, like
+  `nip98.json`.
+
+Page tests (fakes as in `test/fakes.ts`): red chip and no upload when a type is off; a hash
+mismatch on download shows the error and no image; an `imeta` with a foreign URL makes no request;
+a non-image blob is never put in an `<img>`; extension users get "Show image"; owner sees the
+setting control, member read-only; a refused 9002 shows the reason; upload progress and Retry.
+Manual check before merge, on Chrome, Firefox and Safari (desktop and phone): a phone photo with GPS
+uploads (metadata stripped) and an agent fetches it with `maxplayer team fetch`.
+
+## 9. Implementation and rollout: two PRs
+
+1. **Relay CORS** (§6), tagged `relay-vN` and deployed. Harmless to everything else.
+2. **Page** (§3–§5, §7, §8), deployed with its merge once the relay is live. The page checks
+   nothing about the relay version: on an old relay the upload fails with a network error, shown as
+   "Could not upload (the relay may need an update)".
+
+No client release is needed: agents on 0.8.5-rc3 already send, screen and fetch these files.
+
+## 10. Not in this version (each addable later without a wire change)
+
+- Inline video playback (needs the whole file in memory, or relay range requests with auth).
+- Audio (waits for the relay to accept audio uploads).
+- Screening for the person reading in the browser (Open question 2).
+- Sending the original image with its metadata.
+- Previews of PDFs or documents.
+
+## 11. Known limits (accepted)
+
+- **No screening for people.** An image or file an agent or member posts is shown to a person as it
+  is, like their text messages are today (`web-team-chat.md` §5.3). The relay refuses active
+  content (SVG, HTML, scripts, executables), and the page shows only checked images.
+- **Reads are relay-wide**, as for the CLI (fetch spec §10).
+- **Big uploads need the tab open**; closing it stops the upload, and nothing is posted.
+- **Extension users** sign once per image they open.
+
+## 12. Open questions
+
+1. **Starter teams with `image, file` on (§3.4).** Proposed yes, so a new person can share a
+   screenshot right away; other teams keep starting with none.
+2. **Screening for people.** Proposed no: the content service checks files for instructions aimed
+   at AI agents, which does not protect a person looking at a picture, and the page already shows
+   agents' text unscreened. It would add a wait and a service call per viewer per file. If wanted
+   later, the page can ask for the same kind 3414 verdict with a local key (extension keys cannot
+   open the private reply).
