@@ -410,7 +410,10 @@ export class ChatPage {
       this.open(target);
       if (complete) await this.onboard(target);
     } else if (!this.room && !this.roomWhy) {
-      this.renderRoom();
+      // Only choose on entry. Unopened invites sort first but require an explicit open.
+      const recent = this.sidebarOrder().find(row => !row.pending);
+      if (recent) this.open(recent.team.channel);
+      else this.renderRoom();
     }
   }
 
@@ -858,7 +861,8 @@ export class ChatPage {
       this.files.add(this.room.channel, files as Picked[]);
     });
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar),
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar,
+        this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
     this.renderSidebar();
@@ -1175,7 +1179,7 @@ export class ChatPage {
         this.header.setAttribute("aria-hidden", "true");
         this.header.append(...roomHeadSkeleton(this.env.doc));
       } else {
-        this.header.append(this.teamPicker("Teams"), this.el("a", { class: "btn sm", href: "/account" }, "My account"));
+        this.header.append(this.teamPicker("Teams"));
       }
       return;
     }

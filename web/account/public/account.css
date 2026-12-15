@@ -153,7 +153,8 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rosso); flex: none; }
 .room { display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room-head { position: relative; z-index: 3; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 16px 22px; border-bottom: 1px solid var(--edge); }
-.room-head:empty, .teams-toggle { display: none; }
+.room-head:empty, .teams-toggle, .picker-account { display: none; }
+@media (min-width: 900px) { .room-head:has(> .teams-toggle) { display: none; } }
 .room-title { min-width: 0; }
 .room-title h2, .teams-toggle span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .room-title h2 { font-size: 21px; font-weight: 550; letter-spacing: -.025em; }
@@ -260,6 +261,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
   .side.show-teams, .room-head > :is(.more-panel, .members-panel, .experts-panel, .files-panel) { max-height: calc(var(--chat-height, 100dvh) - 82px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
   .room { border-radius: 0; box-shadow: none; }
   .room-head { padding: 10px 14px; border: 0; }
+  .chat:has(.room-head > .teams-toggle) .picker-account { display: flex; }
   .side.show-teams .team a { min-height: 44px; }
   .teams-toggle { display: flex; max-width: 100%; align-items: center; gap: 11px; padding: 0 16px; height: 44px; color: white; border: 0; cursor: pointer; font-size: 15px; font-weight: 600; }
   .teams-toggle::before { content: ""; flex: none; width: 16px; height: 6px; border-block: 1.5px solid; }

@@ -512,7 +512,8 @@ test("leave: a 9001 on myself after a confirmation, and the team leaves the list
   assert.equal(leave.kind, 9001);
   assert.deepEqual(leave.tags, [["h", TEAM], ["p", w.me]]);
   assert.ok(h.button("Switch teams: Teams"));
-  assert.equal(h.q(".room-head a").getAttribute("href"), "/account");
+  assert.equal(h.qa(".room-head a").length, 0);
+  assert.equal(h.q("#team-panel .picker-account").getAttribute("href"), "/account");
   assert.deepEqual(teamsShown(h), []);
   w.page.stop();
 });
@@ -562,6 +563,18 @@ test("live membership: the relay's new 39002 without me takes the team out of th
   w.page.stop();
 });
 
+test("an explicit room link wins over newer activity elsewhere", async () => {
+  const w = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
+    for (const ch of [TEAM, OTHER]) h.relay.events.push(...team(relaySk, ch, ch === TEAM ? "Linked" : "Latest", [me, getPublicKey(alice)]));
+    h.relay.events.push(msg(alice, TEAM, "linked", T - 100), msg(alice, OTHER, "newest", T));
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
+  } });
+  try {
+    await w.h.until(() => texts(w.h).includes("linked"), "linked conversation");
+    assert.equal(w.h.window.location.hash, "#" + TEAM);
+  } finally { w.page.stop(); }
+});
+
 test("sidebar: pending invites first, then teams by newest message, with a dot for unread", async () => {
   const w = await world({
     setup: ({ h, me, relaySk, alice }) => {
@@ -575,9 +588,13 @@ test("sidebar: pending invites first, then teams by newest message, with a dot f
   const h = w.h;
   await h.until(() => teamsShown(h).length === 3, "teams");
   assert.deepEqual(teamsShown(h), ["Invite", "Busy", "Quiet"]);
-  assert.equal(h.qa(".team .dot").length, 2, "both opened teams have unread messages");
+  await h.until(() => texts(h).includes("b"), "newest opened conversation");
+  assert.equal(h.window.location.hash, "#" + OTHER);
+  assert.equal(h.qa(".team .dot").length, 1, "only the other opened team is unread");
+  assert.equal(h.qa(".team.pending").length, 1, "no automatic invite opening");
   h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
   await h.until(() => teamsShown(h)[1] === "Quiet", "reordered by the new message");
+  assert.equal(h.window.location.hash, "#" + OTHER, "new activity never steals the room");
   w.page.stop();
 });
 
@@ -691,13 +708,15 @@ test("review r1: an empty room that misses a burst of more than 50 while offline
 
 test("review r1: a message signed by a clock a little behind arrives live in another team", async () => {
   const w = await world({
+    hash: "#" + OTHER,
     setup: ({ h, me, relaySk, alice }) => {
       h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
-      h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM]));
+      h.relay.events.push(...team(relaySk, OTHER, "Current", [me]));
+      h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
     },
   });
   const h = w.h;
-  await h.until(() => teamsShown(h).length === 1, "team listed");
+  await h.until(() => teamsShown(h).length === 2, "team listed");
   assert.equal(h.qa(".team .dot").length, 0);
   h.relay.inject(msg(w.alice, TEAM, "from a slow clock", T - 120));
   await h.until(() => h.qa(".team .dot").length === 1, "unread dot");
@@ -1119,6 +1138,9 @@ test("starter: an unopened team invite suppresses automatic creation", async () 
     await w.h.until(() => teamsShown(w.h).includes("Invited"), "pending invite");
     assert.equal(w.h.service.calls.length, 0);
     assert.equal(w.h.relay.published.length, 0);
+    await w.h.until(() => !!w.h.root.querySelector("#teams-toggle"), "team picker available");
+    assert.equal(w.h.qa("#compose, .room-head a").length, 0);
+    assert.equal(w.h.window.location.hash, "");
   } finally { w.page.stop(); }
 });
 
