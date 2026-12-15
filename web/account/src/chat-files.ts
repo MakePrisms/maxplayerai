@@ -730,13 +730,4 @@ export class Files {
     };
     return form;
   }
-
-  /** The new-team form's boxes (§3.4), all unticked: the CLI's default unless the person chooses. */
-  newTeamBoxes(): { el: HTMLElement; chosen(): Class[] } {
-    const boxes = OFFERED.map((c) => ({ c, input: this.el("input", { type: "checkbox", name: "attachments", value: c }) as HTMLInputElement }));
-    const el = this.el("fieldset", { class: "attachments-setting" }, this.el("legend", {}, "Attachments allowed"),
-      ...boxes.map(({ c, input }) => this.el("label", { class: "check" }, input, " " + CLASS_WORDS[c])),
-      this.el("p", { class: "fine" }, "Left unticked, members can send text only. Owners can change this later."));
-    return { el, chosen: () => boxes.filter((b) => b.input.checked).map((b) => b.c) };
-  }
 }

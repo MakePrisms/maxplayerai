@@ -120,10 +120,8 @@ lightbox and file rows: "Files come from team members. Open only what you expect
   team settings --attachments`. Saving publishes a kind 9002 with `["h", team]` and
   `["attachments", …]` in the order `image, video, file` (audio is not offered until the relay
   accepts audio uploads). A refusal shows the relay's reason. Members see it read-only.
-- **New teams start with nothing allowed**, as `maxplayer team create` does. The browser's
-  new-team form (starter team and "New team" in the sidebar) shows the same three boxes, all
-  unticked, so the person chooses at creation; leaving them unticked keeps the CLI default. The
-  choice is sent as a 9002 right after the team exists.
+- **New teams start with nothing allowed**, as `maxplayer team create` does. Neither team creation
+  nor the starter conversation shows permission controls. Choose types later under **More → Files**.
 
 ## 4. Wire and checks
 
@@ -314,8 +312,7 @@ Choices made while building the page, beyond or instead of the text above:
 - **Same bytes twice** in one message are uploaded once; both `imeta` tags point at that blob.
 - **Thumbnails** (`thumb`) are fetched with a `Get <x>` signature, capped at 2 MB, and shown only
   if they sniff as JPEG, PNG or WebP.
-- **Setting control:** a header "Attachments" button opens it. The starter team, which is created
-  without the form, shows it under its connect card for owners and admins. Saving keeps `audio`
+- **Setting control:** open **More → Files** in the chat header. Saving keeps `audio`
   if the team already allows it. With no `attachments` tag on the 39000 the control shows nothing
   ticked, as for a bare tag (§4.3 step 3). A red chip offers owners and
   admins "Turn on", which opens the control with that type ticked.

@@ -892,6 +892,11 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
   try {
     await h.until(() => !!h.root.querySelector(".expert-offer"), "expert offer");
     assert.equal(h.q(".expert-offer h2").textContent, "Ask an expert");
+    assert.equal(h.qa(".attachments-setting").length, 0, "no permissions form in the starter conversation");
+    h.button("More options").click();
+    h.button("Files").click();
+    assert.equal(h.qa("#files-panel input[name=attachments]:not(:disabled)").length, 3);
+    h.button("More options").click();
     // One action, beside the invite: browse, not a default expert.
     assert.equal(h.qa(".expert-offer button").length, 1);
     assert.equal(h.qa("#experts-panel").length, 0);

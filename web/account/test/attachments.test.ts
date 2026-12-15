@@ -549,7 +549,7 @@ test("chips: four files at most, a refused kind and an executable are red before
   }
 });
 
-test("new team: the attachment boxes start unticked; ticked ones go out as a 9002 right after the team exists", async () => {
+test("new team: text only until the owner saves permissions under More → Files", async () => {
   const { h, page, me } = await open({
     before: ({ h, me, relaySk }) => {
       h.relay.refuse = (e) => {
@@ -565,11 +565,18 @@ test("new team: the attachment boxes start unticked; ticked ones go out as a 900
   try {
     await h.until(() => !!h.qa(".team-plus:not([disabled])").length, "plus enabled");
     h.q(".team-plus").click();
-    const boxes = h.qa("dialog input[type=checkbox]") as HTMLInputElement[];
-    assert.deepEqual(boxes.map((b) => [b.value, b.checked]), [["image", false], ["video", false], ["file", false]]);
-    boxes[0]!.checked = true;
+    assert.equal(h.qa("dialog fieldset, dialog input[type=checkbox]").length, 0);
     h.q<HTMLInputElement>("#team-name").value = "Photos";
     submit(h.q("dialog form"));
+    await h.until(() => h.qa(".room-title h2").some(el => el.textContent === "Photos"), "new room");
+    assert.equal(h.relay.published.some(e => e.kind === 9002), false);
+    assert.equal(h.qa(".attachments-setting").length, 0);
+    h.button("More options").click();
+    h.button("Files").click();
+    const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
+    assert.deepEqual(boxes.map(b => [b.value, b.checked]), [["image", false], ["video", false], ["file", false]]);
+    boxes[0]!.checked = true;
+    submit(h.q("#files-panel form"));
     await h.until(() => h.relay.published.some((e) => e.kind === 9002), "9002");
     const create = h.relay.published.find((e) => e.kind === 9007)!;
     const setting = h.relay.published.find((e) => e.kind === 9002)!;
