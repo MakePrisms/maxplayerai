@@ -22,8 +22,8 @@ import { ExtensionError, extensionSigner, localSigner, type Signer } from "./sig
 import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
-  addressed, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, splitAnswer,
-  type Answer, type Expert, type ExpertPort, type Phase, type SessionState,
+  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterAddress,
+  rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
@@ -62,7 +62,10 @@ export const OPENED_KEY = "maxplayer-chat.opened";
 /** Per team, the created_at of the newest message the person has seen here. */
 export const READ_KEY = "maxplayer-chat.read";
 export const PAGE_SIZE = 50;
-/** localStorage, per key: the experts added to each team here ({channel: [expert id]}). */
+/**
+ * localStorage, per key: the experts added to each team here ({channel: [expert id]}). The team's
+ * roster lines decide (expert.ts teamRoster); this list only stands in for an expert that has none.
+ */
 export const EXPERTS_KEY = "maxplayer-chat.experts";
 /** localStorage prefix of each (key, team, expert) session job (expert.ts SessionState). */
 export const EXPERT_SESSION_KEY = "maxplayer-expert";
@@ -245,6 +248,7 @@ export class ChatPage {
     this.conn.start();
     await this.discover();
     if (!this.stopped) this.addTeam.disabled = false;
+    if (!this.stopped) void this.loadExperts();
   }
 
   private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
@@ -270,8 +274,11 @@ export class ChatPage {
   private wasOnline = false;
 
   private onState(s: ConnState, why?: string): void {
+    // Back online after a gap: roster lines older than the room's catch-up window would be missed.
+    const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
     if (s === "online") this.wasOnline = true;
+    if (back && this.room) void this.loadRoster(this.room.channel);
     this.connWhy = why ?? "";
     if (s === "not-member") return this.toAccount();
     this.renderState();
@@ -617,7 +624,9 @@ export class ChatPage {
     }
     this.names = profileNames([...this.profiles.values()]);
     this.renderMessages();
-    if (this.membersOpen) this.renderRoomHeader();
+    // Experts' names (and so their handles) come from their profiles too.
+    this.renderHeaderQuietly();
+    this.refreshComposer();
   }
 
   /** "You", the member's label-rule name, else a short npub (spec §5.2). */
@@ -835,7 +844,11 @@ export class ChatPage {
         if (this.room.messages.size < PAGE_SIZE) this.room.noOlder = true;
         this.renderMessages(true);
       }, Math.floor(this.env.now() / 1000));
-      this.resumeAsks(channel);
+      // Questions this page was waiting on go out again once the team's experts are known: one
+      // another member added is only in the roster, and one removed meanwhile must not be asked.
+      void this.loadRoster(channel).then(() => {
+        if (!this.stopped && this.room?.channel === channel) this.resumeAsks(channel);
+      });
     }
     this.renderSidebar();
     this.renderRoom();
@@ -864,13 +877,15 @@ export class ChatPage {
       added = true;
     }
     if (!added) return;
+    const lines = events.filter((e) => room.messages.get(e.id) === e && readRoster(e));
+    if (lines.length) this.noteRoster(room.channel, lines);
     const authors = [...new Set(events.map((e) => e.pubkey))];
     this.askProfiles(authors);
     if (!room.loadedHistory) return;
     // A live message newer than everything shown, with no pending rows below: append one row
     // instead of rebuilding the list.
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
-    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && this.list.querySelector(".msg")) {
+    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && !this.list.querySelector(".msg.asking") && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       this.list.appendChild(this.messageRow(fresh[0]!, null));
       room.lastShown = fresh[0]!;
@@ -928,11 +943,10 @@ export class ChatPage {
       return;
     }
     const channel = this.room.channel;
-    const added = this.addedExperts(channel);
-    const placeholder = !added.length ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + added[0]!.name
-      : "Message or @" + added[0]!.id;
-    const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder, "aria-label": "Message" }) as HTMLTextAreaElement;
+    const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: this.composePlaceholder(channel), "aria-label": "Message",
+      "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
+    const mentions = this.mentionPicker(channel, box);
     const send = () => {
       const text = box.value;
       if (!text.trim()) return;
@@ -947,11 +961,13 @@ export class ChatPage {
     };
     box.addEventListener("keydown", (ev) => {
       const k = ev as KeyboardEvent;
+      if (mentions.key(k)) return;
       if (k.key === "Enter" && !k.shiftKey && !k.isComposing) {
         ev.preventDefault();
         send();
       }
     });
+    this.composer.appendChild(mentions.list);
     this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
       ev.preventDefault();
       send();
@@ -978,16 +994,19 @@ export class ChatPage {
     const team = this.teams.find((t) => t.channel === channel);
     // The invite key only adds members (spec §5.2): it is not one.
     const members = (team?.members ?? []).map(([pk]) => pk).filter((pk) => pk !== this.inviteKey);
-    const open = this.membersOpen === channel && members.length > 0;
-    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": open ? "members-list" : null, disabled: members.length === 0,
+    const added = this.addedExperts(channel);
+    const open = this.membersOpen === channel && members.length + added.length > 0;
+    // "4 members and 1 expert": experts are counted apart, since they are not members.
+    const count = members.length + (members.length === 1 ? " member" : " members")
+      + (added.length ? " and " + added.length + (added.length === 1 ? " expert" : " experts") : "");
+    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": open ? "members-list" : null, disabled: members.length + added.length === 0,
       onclick: () => {
         this.membersOpen = open ? null : channel;
         this.renderRoomHeader();
         // The header is rebuilt: keep focus on the (new) toggle whether it opened or closed.
         this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
-      } }, members.length + (members.length === 1 ? " member" : " members"));
+      } }, count);
     this.header.appendChild(this.el("div", { class: "room-title" }, this.el("h2", {}, this.teamLabel(team, channel)), toggle));
-    const added = this.addedExperts(channel);
     const expertsOpen = this.expertsOpen === channel;
     this.header.appendChild(this.el("div", { class: "row" },
       this.el("button", { type: "button", class: "btn ghost experts-toggle", id: "experts-toggle", "aria-expanded": String(expertsOpen), "aria-controls": expertsOpen ? "experts-panel" : null,
@@ -995,7 +1014,7 @@ export class ChatPage {
           this.expertsOpen = expertsOpen ? null : channel;
           this.renderRoomHeader();
           this.header.querySelector<HTMLElement>("#experts-toggle")?.focus();
-        } }, added.length === 0 ? "Add an expert" : added.length <= 2 ? "Experts · " + added.map((e) => e.name).join(", ") : "Experts · " + added.length),
+        } }, added.length === 0 ? "Add an expert" : "Add more experts"),
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
     if (expertsOpen) this.header.appendChild(this.expertsPanel(channel));
     if (!open) return;
@@ -1004,8 +1023,24 @@ export class ChatPage {
     const sorted = [...members].sort((a, b) => (a === this.me ? -1 : b === this.me ? 1 : this.displayName(a).localeCompare(this.displayName(b))));
     this.header.appendChild(this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
       ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk))),
-      // Consultants, not members: listed here so the room shows who answers, marked as experts.
-      ...added.map((e) => this.el("li", { class: "expert", title: "Expert: sees only the messages you address to it" }, e.name + " · expert"))));
+      // Consultants, not members: listed here so the room shows who answers, in the experts' yellow.
+      ...added.map((e) => this.el("li", { class: "expert", title: this.expertTitle(e) }, this.expertName(e)))));
+  }
+
+  /**
+   * The header again (a name loaded, an expert came or went), keeping the focus where it was: the
+   * same control by id or accessible name, else the experts button.
+   */
+  private renderHeaderQuietly(): void {
+    if (!this.header) return;
+    const a = this.env.doc.activeElement as HTMLElement | null;
+    const inside = !!a && a !== this.header && this.header.contains(a);
+    const id = inside ? a!.id : "", label = inside ? a!.getAttribute("aria-label") : null;
+    this.renderRoomHeader();
+    if (!inside) return;
+    const same = (id ? this.header.querySelector<HTMLElement>("#" + id) : null)
+      ?? [...this.header.querySelectorAll<HTMLElement>("button")].find((b) => label !== null && b.getAttribute("aria-label") === label);
+    (same ?? this.header.querySelector<HTMLElement>("#experts-toggle"))?.focus();
   }
 
   private renderMessages(scrollToEnd = false): void {
@@ -1043,25 +1078,49 @@ export class ChatPage {
 
   private messageRow(e: Event, out: Outgoing | null): HTMLElement {
     const when = new Date(e.created_at * 1000);
+    const line = this.rosterRow(e, out);
+    if (line) return line;
     // An expert's answer is posted by the member who asked (expert.ts): shown under the expert's
     // name, with who posted it, since that member's key is what vouches for it.
     const tagged = e.tags.find((t) => t[0] === EXPERT_TAG)?.[1];
     const expert = tagged ? this.catalog().find((x) => x.pubkey === tagged) : undefined;
-    const prefix = expert ? answerPrefix(expert) : "";
-    const text = expert && e.content.startsWith(prefix) ? e.content.slice(prefix.length) : e.content;
+    const text = expert ? answerBody(e.content) : e.content;
     const who = expert
-      ? [this.el("span", { class: "who", title: npubOf(expert.pubkey) }, expert.name), this.el("span", { class: "tag" }, "Expert"),
+      ? [this.el("span", { class: "who", title: this.expertTitle(expert) }, this.expertName(expert)), this.el("span", { class: "tag" }, "Expert"),
         this.el("span", { class: "via", title: npubOf(e.pubkey) }, "asked by " + this.displayName(e.pubkey))]
       : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
         this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))),
       this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)));
+    this.outStatus(row, out);
+    return row;
+  }
+
+  private outStatus(row: HTMLElement, out: Outgoing | null): void {
     if (out?.state === "pending") row.appendChild(this.el("p", { class: "fine status" }, "Sending…"));
     if (out?.state === "failed") {
       row.appendChild(this.el("p", { class: "error status", role: "alert" }, "Not sent: " + visibleText(out.reason) + " ",
         this.el("button", { type: "button", class: "btn ghost", onclick: () => void this.retry(out) }, "Retry")));
     }
+  }
+
+  /**
+   * A roster line (expert.ts rosterTemplate) as one line across the chat, so every member sees an
+   * expert come and go and knows it is not a new member. Null for any other message.
+   */
+  private rosterRow(e: Event, out: Outgoing | null): HTMLElement | null {
+    const r = readRoster(e);
+    const expert = r ? this.catalog().find((x) => x.pubkey === r.pubkey) : undefined;
+    if (!r || !expert) return null;
+    const who = this.displayName(e.pubkey);
+    const name = this.el("strong", { class: "expert-name", title: this.expertTitle(expert) }, this.expertName(expert));
+    const line = r.action === "added"
+      ? [who + " added ", name, " as an expert. It is not a member: it sees only messages that mention @" + this.expertHandle(expert) + "."]
+      : [who + " removed the expert ", name, "."];
+    const row = this.el("div", { class: "msg roster" + (out ? " " + out.state : ""), "data-id": e.id, role: "note" },
+      this.el("p", { class: "text" }, ...line));
+    this.outStatus(row, out);
     return row;
   }
 
@@ -1070,7 +1129,7 @@ export class ChatPage {
   private async send(channel: string, text: string): Promise<void> {
     // Decided before sending: the question goes to the team as typed, and only the addressed text
     // goes to the expert, once the team has it.
-    const to = this.secretKey ? addressed(text, this.addedExperts(channel), this.aloneHere(channel)) : null;
+    const to = this.secretKey ? addressed(text, this.addedExperts(channel), this.aloneHere(channel), (e) => this.expertHandle(e)) : null;
     const event = await this.signMessage(channel, text);
     if (event && await this.deliver(channel, event) && to) for (const e of to.experts) this.askExpert(channel, e, to.ask);
   }
@@ -1111,11 +1170,40 @@ export class ChatPage {
   private async retry(out: Outgoing): Promise<void> {
     const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
     if (!channel) return;
-    const event = await this.signMessage(channel, out.event.content);
+    // The same message again, tags included: an expert's answer or roster line stays one. A roster
+    // line is dated after the newest line for its expert, as when it was first made (postRoster).
+    const roster = readRoster(out.event);
+    // A roster line waits for any other line about the same expert (postRoster), one at a time.
+    // Any other message once at a time too: a double click across a second would post it twice.
+    const busy = roster ? channel + ":" + roster.pubkey : "retry:" + out.event.id;
+    if (this.rosterBusy.has(busy)) return;
+    this.rosterBusy.add(busy);
+    try {
+      await this.resend(channel, out, roster);
+    } finally {
+      this.rosterBusy.delete(busy);
+    }
+  }
+
+  private async resend(channel: string, out: Outgoing, roster: ReturnType<typeof readRoster>): Promise<void> {
+    const prev = roster ? this.rosters.get(channel)?.get(roster.pubkey) : undefined;
+    let event: Event | null;
+    try {
+      event = await this.signer!.sign({ kind: out.event.kind, created_at: Math.max(Math.floor(this.env.now() / 1000), prev ? prev.created_at + 1 : 0), tags: out.event.tags, content: out.event.content });
+    } catch (e) {
+      this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
+      event = null;
+    }
     // Not signed (a locked extension, a cancelled prompt): the refused row and its Retry stay.
     if (!event) return;
     this.outbox(channel).delete(out.event.id);
-    await this.deliver(channel, event);
+    if (await this.deliver(channel, event) && roster) {
+      this.noteRoster(channel, [event], false);
+      const expert = this.catalog().find((x) => x.pubkey === roster.pubkey);
+      if (expert && roster.action === "added") this.setLocal(channel, expert, true);
+      // A removal the team now has: this browser's session with it ends too.
+      if (expert && roster.action === "removed") await this.dropExpertHere(channel, expert);
+    }
   }
 
   private async leave(channel: string): Promise<void> {
@@ -1138,7 +1226,9 @@ export class ChatPage {
       return this.showError("The relay did not let you leave: " + visibleText(r.reason));
     }
     this.memberEvents.set(event.id, event);
-    const closing = this.addedExperts(channel).map((e) => this.removeExpert(channel, e, false));
+    // My sessions end; the team keeps its experts (no roster line: the others still use them).
+    const closing = this.addedExperts(channel).map((e) => this.dropExpertHere(channel, e, false));
+    this.rosters.delete(channel);
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
     this.left.set(channel, event.created_at);
     this.teams = this.teams.filter((t) => t.channel !== channel);
@@ -1176,8 +1266,103 @@ export class ChatPage {
   /** Per (team, expert): the previous question's run, so questions go one at a time and in order. */
   private chains = new Map<string, Promise<void>>();
 
+  /** Per team, each expert's newest roster line (expert.ts teamRoster). */
+  private rosters = new Map<string, Map<string, Event>>();
+
   private catalog(): Expert[] {
     return this.env.experts ?? EXPERTS;
+  }
+
+  /** The expert's marketplace name (its profile's), else the catalog's until the profile loads. */
+  expertName(e: Expert): string {
+    return this.names.get(e.pubkey) ?? e.name;
+  }
+
+  /** The @handle: from the marketplace name, unless it is empty or another expert's; then the catalog id. */
+  expertHandle(e: Expert): string {
+    const own = (x: Expert) => {
+      const n = this.names.get(x.pubkey);
+      return (n != null ? handleFor(n) : null) ?? x.id;
+    };
+    const h = own(e);
+    if (h === e.id) return h;
+    return this.catalog().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
+  }
+
+  /**
+   * What the expert's marketplace profile says about it (kind 0 `about`: the model it runs, then what
+   * it is for), else the catalog's line until the profile loads or when it has none.
+   */
+  expertAbout(e: Expert): string {
+    const p = this.profiles.get(e.pubkey);
+    if (p) {
+      try {
+        const about = JSON.parse(p.content)?.about;
+        if (typeof about === "string" && about.trim()) return about.trim();
+      } catch {
+        // A profile that is not JSON says nothing about the expert.
+      }
+    }
+    return e.about;
+  }
+
+  private expertTitle(e: Expert): string {
+    return "Expert · sees only messages that mention @" + this.expertHandle(e);
+  }
+
+  /** The experts' marketplace names: their profiles (kind 0), once per page. */
+  private async loadExperts(): Promise<void> {
+    this.askProfiles(this.catalog().map((e) => e.pubkey));
+  }
+
+  /**
+   * Each expert's newest roster line in the team, however old: one filter per expert on its exact
+   * "a" tag with limit 1, so many lines about one expert never push another's out of the answer.
+   */
+  private async loadRoster(channel: string): Promise<void> {
+    let complete = true;
+    const got: Event[] = [];
+    const filters: Filter[] = this.catalog().map((e) => ({ kinds: [9], "#h": [channel], "#a": [rosterAddress(e.pubkey)], limit: 1 }));
+    try {
+      for (const part of chunks(filters, FILTERS_PER_REQ)) got.push(...await this.conn!.query(part, () => { complete = false; }));
+    } catch {
+      return;
+    }
+    if (this.stopped) return;
+    this.noteRoster(channel, got.filter((e) => isTeamMessage(e, channel, this.inviteKey)));
+    if (complete) void this.announceLocal(channel);
+  }
+
+  /**
+   * New roster lines for a team: the experts it has may change. One that went away ends this
+   * browser's session with it (no line: the person who removed it posted one).
+   */
+  private noteRoster(channel: string, lines: Event[], drop = true): void {
+    const before = this.addedExperts(channel);
+    const cur = this.rosters.get(channel) ?? new Map<string, Event>();
+    this.rosters.set(channel, teamRoster([...cur.values(), ...lines], this.catalog()));
+    const after = this.addedExperts(channel);
+    const gone = before.filter((e) => !after.includes(e));
+    if (drop) for (const e of gone) void this.dropExpertHere(channel, e, false);
+    if (after.length !== before.length || gone.length) {
+      if (this.room?.channel === channel) {
+        this.renderHeaderQuietly();
+        this.refreshComposer();
+      }
+    }
+  }
+
+  /**
+   * An expert added here before roster lines existed has no line, so the team never heard of it:
+   * say so once, now that the full roster shows nobody did.
+   */
+  private async announceLocal(channel: string): Promise<void> {
+    // Once per team and page: a second roster read (back to the team mid-read) must not post twice.
+    if (!this.secretKey || this.announced.has(channel)) return;
+    this.announced.add(channel);
+    const roster = this.rosters.get(channel);
+    const ids = this.localExperts(channel);
+    for (const e of this.catalog().filter((x) => ids.includes(x.id) && !roster?.has(x.pubkey))) await this.postRoster(channel, e, "added");
   }
 
   private expertsKey(): string {
@@ -1193,17 +1378,76 @@ export class ChatPage {
     }
   }
 
-  /** The experts added to this team in this browser, in catalog order. */
-  addedExperts(channel: string): Expert[] {
+  private localExperts(channel: string): string[] {
     const ids = this.expertLists()[channel];
-    return Array.isArray(ids) ? this.catalog().filter((e) => ids.includes(e.id)) : [];
+    return Array.isArray(ids) ? ids.filter((x): x is string => typeof x === "string") : [];
   }
 
-  private setAdded(channel: string, experts: Expert[]): void {
+  /**
+   * The team's experts, in catalog order: each expert's newest roster line decides; an expert with
+   * no line yet counts when it was added in this browser.
+   */
+  addedExperts(channel: string): Expert[] {
+    const roster = this.rosters.get(channel);
+    const ids = this.localExperts(channel);
+    return this.catalog().filter((e) => {
+      const line = roster?.get(e.pubkey);
+      return line ? readRoster(line)!.action === "added" : ids.includes(e.id);
+    });
+  }
+
+  private setLocal(channel: string, e: Expert, on: boolean): void {
     const all = this.expertLists();
-    if (experts.length) all[channel] = experts.map((e) => e.id);
+    const ids = this.localExperts(channel).filter((x) => x !== e.id);
+    if (on) ids.push(e.id);
+    if (ids.length) all[channel] = ids;
     else delete all[channel];
     this.env.local.setItem(this.expertsKey(), JSON.stringify(all));
+  }
+
+  /** A roster line for (team, expert) is being signed or sent: Add and Remove wait for it. */
+  private rosterBusy = new Set<string>();
+  /** Teams whose experts added here before roster lines were announced (announceLocal) on this page. */
+  private announced = new Set<string>();
+
+  private busyKey(channel: string, e: Expert): string {
+    return channel + ":" + e.pubkey;
+  }
+
+  /**
+   * A roster line to the team. It counts here once the relay stored it, so a refused one changes
+   * nothing (it shows with Retry, as any message). One at a time per (team, expert).
+   */
+  /** True once the relay stored the line. */
+  private async postRoster(channel: string, e: Expert, action: RosterAction): Promise<boolean> {
+    const busy = this.busyKey(channel, e);
+    if (this.rosterBusy.has(busy)) return false;
+    this.rosterBusy.add(busy);
+    this.renderHeaderQuietly();
+    try {
+      // Newer than the line it replaces, even within the same second or against a member's clock
+      // that runs ahead: the newest line decides, and a tie would go to whichever id is lower.
+      const prev = this.rosters.get(channel)?.get(e.pubkey);
+      const at = Math.max(Math.floor(this.env.now() / 1000), prev ? prev.created_at + 1 : 0);
+      let event: Event;
+      try {
+        event = await this.signer!.sign(rosterTemplate(channel, e, this.expertName(e), this.expertHandle(e), action, at));
+      } catch (err) {
+        this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
+        return false;
+      }
+      // Mine: the caller does what it changes here (removeExpert ends the session itself).
+      if (!await this.deliver(channel, event)) return false;
+      this.noteRoster(channel, [event], false);
+      if (action === "added") this.setLocal(channel, e, true);
+      return true;
+    } finally {
+      this.rosterBusy.delete(busy);
+      if (this.room?.channel === channel) {
+        this.renderHeaderQuietly();
+        this.refreshComposer();
+      }
+    }
   }
 
   /** Nobody but me (and the invite key, which only adds members) is in the team. */
@@ -1248,28 +1492,59 @@ export class ChatPage {
   }
 
   private addExpert(channel: string, e: Expert): void {
-    if (!this.secretKey) return;
-    const added = this.addedExperts(channel);
-    if (!added.includes(e)) this.setAdded(channel, [...added, e]);
+    if (!this.secretKey || this.rosterBusy.has(this.busyKey(channel, e))) return;
+    const had = this.addedExperts(channel).includes(e);
+    // Added here once the team has the line (postRoster), so a refused add leaves nothing behind.
     // Added: back to the conversation, the box saying how to ask.
     this.expertsOpen = null;
     if (this.room?.channel === channel) this.renderRoom();
     this.env.root.querySelector<HTMLElement>("#compose")?.focus();
+    // The line every member sees: an expert joined the conversation, not a new member.
+    if (!had) void this.postRoster(channel, e, "added");
   }
 
-  private async removeExpert(channel: string, e: Expert, render = true): Promise<void> {
-    this.setAdded(channel, this.addedExperts(channel).filter((x) => x !== e));
-    this.asks.set(channel, (this.asks.get(channel) ?? []).filter((a) => a.expert !== e));
+  /**
+   * Remove for the whole team: a roster line, then this browser's session ends. A refused line
+   * changes nothing: the team still has the expert, and so does this page (Retry finishes it).
+   */
+  private async removeExpert(channel: string, e: Expert): Promise<void> {
+    // A second click while the first removal is on its way does nothing.
+    if (this.rosterBusy.has(this.busyKey(channel, e))) return;
+    const had = this.addedExperts(channel).includes(e);
+    if (had && !await this.postRoster(channel, e, "removed")) return;
+    await this.dropExpertHere(channel, e);
+  }
+
+  /** This browser stops using the expert in this team: its questions are dropped and its session closed. */
+  private async dropExpertHere(channel: string, e: Expert, render = true): Promise<void> {
+    this.setLocal(channel, e, false);
+    const asks = this.asks.get(channel) ?? [];
+    this.asks.set(channel, asks.filter((a) => a.expert !== e));
+    // Its "Thinking…" rows go now, even when the caller renders nothing else.
+    if (!render && asks.some((a) => a.expert === e)) this.renderAsks(channel);
     const key = this.sessionKey(channel, e);
-    const s = this.sessions.get(key) ?? (this.env.local.getItem(key) && this.secretKey && this.conn ? this.session(channel, e) : null);
+    // Already closing (my own removal line echoed back, say): one close follow-up, not two.
+    const closing = this.closingSessions.has(key);
+    const s = this.sessions.get(key) ?? (!closing && this.env.local.getItem(key) && this.secretKey && this.conn ? this.session(channel, e) : null);
     this.sessions.delete(key);
     this.chains.delete(key);
     if (render && this.room?.channel === channel) this.renderRoom();
-    // Ends the expert's parked session; a session that was never awarded just goes.
-    await s?.close();
+    if (!s) {
+      if (!closing) this.env.local.removeItem(key);
+      return;
+    }
+    this.closingSessions.add(key);
+    try {
+      // Ends the expert's parked session; a session that was never awarded just goes.
+      await s.close();
+    } finally {
+      this.closingSessions.delete(key);
+    }
     // Re-added while closing: the new session owns the key now.
     if (!this.sessions.has(key)) this.env.local.removeItem(key);
   }
+
+  private closingSessions = new Set<string>();
 
   /** A question the page was waiting on when it closed: picked up again, without re-posting it. */
   private resumeAsks(channel: string): void {
@@ -1323,10 +1598,11 @@ export class ChatPage {
    * and its result id, headed with the expert's name for plain clients, split if it is long.
    */
   private async postAnswer(channel: string, expert: Expert, a: Answer): Promise<void> {
+    const name = this.expertName(expert);
     const notes: string[] = [];
-    if (a.restarted || a.contextReset) notes.push("(" + expert.name + " started a new conversation, so it does not remember earlier questions.)");
-    if (a.status === "out_of_time") notes.push("(" + expert.name + " ran out of time, so this answer may be incomplete.)");
-    const prefix = answerPrefix(expert);
+    if (a.restarted || a.contextReset) notes.push("(" + name + " started a new conversation, so it does not remember earlier questions.)");
+    if (a.status === "out_of_time") notes.push("(" + name + " ran out of time, so this answer may be incomplete.)");
+    const prefix = answerPrefix(name);
     const parts = splitAnswer(a.text + (notes.length ? "\n\n" + notes.join("\n") : ""), MAX_TEXT_CHARS - prefix.length - 12);
     for (let i = 0; i < parts.length; i++) {
       const content = prefix + (parts.length > 1 ? "(" + (i + 1) + "/" + parts.length + ") " : "") + parts[i];
@@ -1334,7 +1610,7 @@ export class ChatPage {
       try {
         event = await this.signer!.sign({ kind: 9, created_at: Math.floor(this.env.now() / 1000), tags: [["h", channel], [EXPERT_TAG, expert.pubkey, a.result]], content });
       } catch (e) {
-        return this.showError("Could not sign " + expert.name + "'s answer (" + String(e) + ").");
+        return this.showError("Could not sign " + name + "'s answer (" + String(e) + ").");
       }
       await this.deliver(channel, event);
     }
@@ -1343,7 +1619,7 @@ export class ChatPage {
   private askRow(channel: string, a: Ask): HTMLElement {
     const failed = a.phase === "error";
     return this.el("div", { class: "msg expert asking" + (failed ? " failed" : ""), role: failed ? "alert" : "status" },
-      this.el("div", { class: "meta" }, this.el("span", { class: "who" }, a.expert.name), this.el("span", { class: "tag" }, "Expert")),
+      this.el("div", { class: "meta" }, this.el("span", { class: "who" }, this.expertName(a.expert)), this.el("span", { class: "tag" }, "Expert")),
       failed
         ? this.el("p", { class: "error status" }, visibleText(a.error ?? "Something went wrong.") + " ",
           this.el("button", { type: "button", class: "btn ghost", onclick: () => {
@@ -1352,6 +1628,112 @@ export class ChatPage {
           } }, "Ask again"),
           this.el("button", { type: "button", class: "btn ghost", onclick: () => this.dropAsk(channel, a) }, "Dismiss"))
         : this.el("p", { class: "text thinking" }, ASK_LABEL[a.phase as Phase | "waiting"]));
+  }
+
+  private composePlaceholder(channel: string): string {
+    const added = this.addedExperts(channel);
+    // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
+    return !added.length || !this.secretKey ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
+      : "Message or @" + this.expertHandle(added[0]!);
+  }
+
+  /** The box's hint again (a name loaded, an expert came or went) without rebuilding it: the draft stays. */
+  private refreshComposer(): void {
+    const box = this.composer?.querySelector<HTMLTextAreaElement>("#compose");
+    if (box && this.room) box.placeholder = this.composePlaceholder(this.room.channel);
+  }
+
+  /**
+   * "@" in the box lists the team's experts, as Discord and X list people: typing narrows the list,
+   * Up and Down choose, Enter or Tab (or a click) put the whole handle in, Escape closes it. So the
+   * person sees which expert a mention reaches before sending.
+   */
+  private mentionPicker(channel: string, box: HTMLTextAreaElement): { list: HTMLElement; key(k: KeyboardEvent): boolean } {
+    const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Experts in this team", hidden: true });
+    // A combobox whose popup is the list (ARIA 1.2): expanded while it shows.
+    box.setAttribute("role", "combobox");
+    box.setAttribute("aria-controls", "mention-list");
+    box.setAttribute("aria-expanded", "false");
+    let shown: Expert[] = [];
+    let active = 0;
+    // Where the "@" being completed starts in the box.
+    let at = -1;
+    const close = () => {
+      shown = [];
+      at = -1;
+      clear(list);
+      list.hidden = true;
+      box.setAttribute("aria-expanded", "false");
+      box.removeAttribute("aria-activedescendant");
+    };
+    const pick = (e: Expert) => {
+      const caret = box.selectionStart ?? box.value.length;
+      const insert = "@" + this.expertHandle(e) + " ";
+      box.value = box.value.slice(0, at) + insert + box.value.slice(caret);
+      const to = at + insert.length;
+      box.setSelectionRange(to, to);
+      close();
+      box.focus();
+    };
+    const draw = () => {
+      clear(list);
+      shown.forEach((e, i) => {
+        list.appendChild(this.el("li", { id: "mention-" + i, role: "option", class: "mention" + (i === active ? " active" : ""), "aria-selected": String(i === active),
+          // Keeps the focus (and the caret) in the box.
+          onmousedown: (ev) => ev.preventDefault(),
+          onclick: () => pick(e) },
+          this.el("strong", {}, this.expertName(e)), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))));
+      });
+      list.hidden = !shown.length;
+      box.setAttribute("aria-expanded", String(!!shown.length));
+      if (shown.length) box.setAttribute("aria-activedescendant", "mention-" + active);
+      else box.removeAttribute("aria-activedescendant");
+    };
+    const update = () => {
+      const caret = box.selectionStart ?? box.value.length;
+      // The same rule as a mention (expert.ts addressed): at the start, or after a space or "(".
+      const m = /(^|[\s(])@([\w-]*)$/.exec(box.value.slice(0, caret));
+      if (!m) return close();
+      const q = m[2]!.toLowerCase();
+      const experts = this.addedExperts(channel);
+      const hit = (e: Expert, f: (s: string) => boolean) => f(this.expertHandle(e)) || f(this.expertName(e).toLowerCase());
+      const first = experts.filter((e) => hit(e, (s) => s.startsWith(q)));
+      const next = [...first, ...experts.filter((e) => !first.includes(e) && hit(e, (s) => s.includes(q)))];
+      if (next.length !== shown.length || next.some((e, i) => e !== shown[i])) active = 0;
+      at = caret - m[2]!.length - 1;
+      shown = next;
+      draw();
+    };
+    box.addEventListener("input", update);
+    box.addEventListener("click", update);
+    box.addEventListener("keyup", (ev) => {
+      if (["ArrowLeft", "ArrowRight", "Home", "End"].includes((ev as KeyboardEvent).key)) update();
+    });
+    box.addEventListener("blur", close);
+    const key = (k: KeyboardEvent): boolean => {
+      if (list.hidden || !shown.length || k.isComposing) return false;
+      if (k.key === "ArrowDown" || k.key === "ArrowUp") {
+        active = (active + (k.key === "ArrowDown" ? 1 : shown.length - 1)) % shown.length;
+        k.preventDefault();
+        draw();
+        return true;
+      }
+      // Shift+Tab still moves the focus back.
+      if ((k.key === "Enter" || k.key === "Tab") && !k.shiftKey) {
+        k.preventDefault();
+        pick(shown[active]!);
+        return true;
+      }
+      if (k.key === "Escape") {
+        // Only the list closes, not the experts or members disclosure above.
+        k.preventDefault();
+        k.stopPropagation();
+        close();
+        return true;
+      }
+      return false;
+    };
+    return { list, key };
   }
 
   /** What an expert sees, said where it is added (spec §2). */
@@ -1365,12 +1747,13 @@ export class ChatPage {
     if (!this.secretKey) panel.append(this.el("p", { class: "note" }, "Experts need a key kept by this page. Your key is in a browser extension, which cannot open experts' private answers here yet."));
     panel.append(this.el("ul", { class: "experts-list" }, ...this.catalog().map((e) => {
       const has = added.includes(e);
+      const name = this.expertName(e);
       return this.el("li", { class: "expert-card" },
-        this.el("div", { class: "expert-head" }, this.el("strong", {}, e.name), this.el("span", { class: "expert-handle" }, "@" + e.id)),
-        this.el("p", { class: "fine" }, e.about),
+        this.el("div", { class: "expert-head" }, this.el("strong", {}, name), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))),
+        this.el("p", { class: "fine" }, this.expertAbout(e)),
         // The card names the expert; the visible label stays short, the accessible name says who.
-        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: !this.secretKey && !has,
-          "aria-label": (has ? "Remove " : "Add ") + e.name,
+        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: (!this.secretKey && !has) || this.rosterBusy.has(this.busyKey(channel, e)),
+          "aria-label": (has ? "Remove " : "Add ") + name,
           onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add"));
     })));
     return panel;

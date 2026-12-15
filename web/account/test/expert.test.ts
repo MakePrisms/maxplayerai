@@ -9,7 +9,10 @@ import { generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
 import * as nip19 from "nostr-tools/nip19";
 import { Connection } from "../src/connection.ts";
 import { localSigner } from "../src/signer.ts";
-import { addressed, EXPERTS, ExpertError, ExpertSession, splitAnswer, type Expert, type ExpertPort, type SessionState } from "../src/expert.ts";
+import {
+  addressed, answerBody, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterTemplate, splitAnswer, teamRoster,
+  type Expert, type ExpertPort, type SessionState,
+} from "../src/expert.ts";
 import { hasTag, tag } from "../src/private-job.ts";
 import { FakeRelay, RELAY } from "./fakes.ts";
 import { FakeMarket, type MarketOptions } from "./market.ts";
@@ -196,4 +199,46 @@ test("a page closed mid-turn: the saved turn is picked up again without a second
   assert.equal(kinds(again, 3401).length, 1, "the same offer");
   assert.deepEqual(again.market.questions, ["are you there?"]);
   again.conn.stop();
+});
+
+test("handleFor: the marketplace name as a handle (lowercase, a-z 0-9 _ -); nothing usable is no handle", () => {
+  assert.equal(handleFor("opus-mp"), "opus-mp");
+  assert.equal(handleFor("Advisor 2"), "advisor-2");
+  assert.equal(handleFor("  Cashu Rust dev!! "), "cashu-rust-dev");
+  assert.equal(handleFor("Café"), "cafe");
+  assert.equal(handleFor("naïve bot"), "naive-bot", "accents are dropped, not turned into hyphens");
+  assert.equal(handleFor("🙂"), null);
+  assert.equal(handleFor("x".repeat(33)), null);
+});
+
+test("addressed: with a handle function, the handle is what a mention must match", () => {
+  const A: Expert = EXPERTS[0]!;
+  const handle = () => "advisor-mp";
+  assert.deepEqual(addressed("@advisor-mp hi", [A], false, handle), { experts: [A], ask: "hi" });
+  assert.equal(addressed("@advisor hi", [A], false, handle), null);
+});
+
+test("answerBody: drops the name line an answer was posted with, whatever the name was then", () => {
+  assert.equal(answerBody("Advisor:\nhello"), "hello");
+  assert.equal(answerBody("opus-mp:\n(1/2) part"), "(1/2) part");
+  assert.equal(answerBody("no heading here"), "no heading here");
+});
+
+test("roster lines: the newest line per expert decides; unknown keys and malformed lines are ignored", () => {
+  const A: Expert = EXPERTS[0]!, R: Expert = EXPERTS[1]!;
+  const line = (e: Expert, action: "added" | "removed", at: number, id: string) => ({ ...rosterTemplate("c", e, e.name, e.id, action, at), id, pubkey: "m", sig: "s" });
+  const add = line(A, "added", 10, "b"), drop = line(A, "removed", 20, "c"), r = line(R, "added", 5, "d");
+  assert.deepEqual(readRoster(add), { action: "added", pubkey: A.pubkey });
+  assert.equal(readRoster({ ...add, tags: [["expert_roster", "joined", A.pubkey]] }), null);
+  assert.equal(readRoster({ ...add, tags: [["expert_roster", "added", "nothex"]] }), null);
+  // Without its "a" tag a line would drop out of the roster query once old: it never counts.
+  assert.equal(readRoster({ ...add, tags: add.tags.filter((t) => t[0] !== "a") }), null);
+  assert.equal(readRoster({ ...add, tags: add.tags.map((t) => (t[0] === "a" ? ["a", "30340:" + R.pubkey + ":maxplayer-seller"] : t)) }), null);
+  const roster = teamRoster([add, drop, r, { ...add, tags: [["expert_roster", "added", "f".repeat(64)]] }], EXPERTS);
+  assert.equal(roster.get(A.pubkey), drop);
+  assert.equal(roster.get(R.pubkey), r);
+  assert.equal(roster.size, 2);
+  // Same second: the lower id wins, as the page orders messages.
+  const tie = line(A, "added", 20, "a");
+  assert.equal(teamRoster([drop, tie], EXPERTS).get(A.pubkey), tie);
 });

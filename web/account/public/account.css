@@ -269,6 +269,17 @@ main.chat-root { align-items: stretch; padding: calc(var(--nav) + 8px) var(--pad
 .expert-handle { font: 12px/1.4 var(--mono); letter-spacing: 0; color: var(--giallo); }
 .expert-card .fine { grid-column: 1; margin: 0; color: var(--ink2); font-size: 14px; line-height: 1.4; overflow-wrap: anywhere; }
 .expert-card .btn { grid-column: 2; grid-row: 1 / 3; min-width: 78px; }
+/* An expert came or went: one quiet line across the chat, the name in the experts' yellow. */
+.msg.roster { align-items: center; }
+.msg.roster .text { max-width: 36rem; text-align: center; font-size: 13.5px; color: var(--mut); white-space: normal; }
+.msg.roster .expert-name { color: var(--giallo); font-weight: 500; }
+.msg.roster.failed .text { color: var(--err); }
+/* "@" in the box: the team's experts, just above it. */
+.composer { position: relative; }
+.mention-list { position: absolute; left: 12px; right: 12px; bottom: 100%; z-index: 5; margin: 0 0 6px; padding: 6px; list-style: none; max-height: 240px; overflow-y: auto; border-radius: 14px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge2), 0 8px 24px rgba(0, 0, 0, 0.45); }
+.mention-list[hidden] { display: none; }
+.mention { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 8px 10px; border-radius: 10px; color: var(--ink); font-size: 15px; cursor: pointer; }
+.mention.active, .mention:hover { background: rgba(255, 223, 0, 0.1); }
 /* Answers read as chat messages: a bold name and a small mono label, no rail. */
 .msg.expert .meta { align-items: center; gap: 8px; flex-wrap: wrap; }
 .msg.expert .who { color: var(--ink); font-weight: 600; }

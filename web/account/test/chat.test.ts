@@ -603,7 +603,8 @@ test("review r1: an empty room that misses a burst of more than 50 while offline
   for (let i = 0; i < 70; i++) h.relay.events.push(msg(w.alice, TEAM, "burst " + i, T + 10 + i));
   await h.until(() => texts(h).length === 70, "the whole burst", 5000);
   // The room itself catches up from when it was opened (minus 900 s), not with its first-page limit.
-  const again = h.relay.reqs.slice(atDrop).filter((r) => r.filters.some((f) => f["#h"]?.length === 1 && f["#h"][0] === TEAM && f.kinds?.[0] === 9));
+  // (The experts' roster lines are read again too, by their own "#a" filters: not the room's.)
+  const again = h.relay.reqs.slice(atDrop).filter((r) => !r.filters.some((f) => f["#a"]) && r.filters.some((f) => f["#h"]?.length === 1 && f["#h"][0] === TEAM && f.kinds?.[0] === 9));
   assert.ok(again.length >= 1);
   assert.ok(again.every((r) => r.filters.every((f) => f.limit === undefined && f.since === T - 900)), JSON.stringify(again.map((r) => r.filters)));
   w.page.stop();
