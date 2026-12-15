@@ -1372,6 +1372,169 @@ async fn startup_resigns_stale_attachment_metadata() {
     assert!(listed(candidates).is_empty(), "idempotent");
 }
 
+/// MAXPLAYER: make `count` channels whose live kind:39000 publishes none (a
+/// bare tag) while their rows are unset, as after migration 100032; sorted
+/// in the order the background re-sign visits them.
+async fn stale_channels(
+    state: &std::sync::Arc<crate::state::AppState>,
+    tenant: &buzz_core::TenantContext,
+    owner: &Keys,
+    count: usize,
+) -> Vec<Uuid> {
+    let mut channels = Vec::new();
+    for _ in 0..count {
+        let channel_id = create_channel(state, tenant, owner, &[]).await;
+        edit_channel(state, tenant, owner, channel_id, &[&["attachments"]])
+            .await
+            .expect("publish none");
+        sqlx::query(
+            "UPDATE channels SET attachment_types_set = false \
+             WHERE community_id = $1 AND id = $2",
+        )
+        .bind(tenant.community().as_uuid())
+        .bind(channel_id)
+        .execute(state.db.pool())
+        .await
+        .expect("unset");
+        channels.push(channel_id);
+    }
+    channels.sort();
+    channels
+}
+
+/// MAXPLAYER: the background re-sign checks for shutdown before every
+/// channel, not only between pages: shutdown begins while it re-signs the
+/// first of two stale channels in one page; that one completes, the second
+/// is left for the next start.
+/// Mutation: check `shutting_down` only between pages → RED (the second
+/// channel is re-signed).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn background_resign_stops_before_the_next_channel_on_shutdown() {
+    let state = state().await;
+    let tenant = community(&state, "attachments-resign-stop").await;
+    let owner = Keys::generate();
+    let stale = stale_channels(&state, &tenant, &owner, 2).await;
+
+    let (arrived, release) =
+        crate::nip_fi_test_hooks::group_state_lock_hook::arm(tenant.community());
+    let task = tokio::spawn({
+        let state = std::sync::Arc::clone(&state);
+        async move {
+            crate::handlers::side_effects::reconcile_channel_attachment_metadata(&state, 100_000)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+        .await
+        .expect("the re-sign reaches the first stale channel")
+        .expect("the hook stays armed until it does");
+    state
+        .shutting_down
+        .store(true, std::sync::atomic::Ordering::Release);
+    release.notify_one();
+    let summary = task
+        .await
+        .expect("re-sign task must not panic")
+        .expect("re-sign");
+    assert_eq!(summary.failed, 0);
+
+    assert_eq!(
+        attachments_tag(&group_state_tags(&state, &tenant, stale[0], 39000).await),
+        Some(vec![
+            "attachments".into(),
+            "image".into(),
+            "video".into(),
+            "file".into()
+        ]),
+        "the channel in progress finishes"
+    );
+    assert_eq!(
+        attachments_tag(&group_state_tags(&state, &tenant, stale[1], 39000).await),
+        Some(vec!["attachments".to_string()]),
+        "the next channel is left for the next start"
+    );
+}
+
+/// MAXPLAYER: the background re-sign racing an owner's kind:9002 never
+/// leaves its older read live. The re-sign has read the channel (unset, so
+/// the default) and is held before it signs; the owner then sets `image`.
+/// The 9002 waits for the 39000 replacement lock the re-sign holds, commits
+/// after it, and publishes one second past the re-sign's 39000
+/// (`emit_addressable_discovery_event`: created_at = max(now, live + 1)),
+/// so the owner's choice is what stays live.
+/// Mutation: read the channel outside the replacement lock, or sign at
+/// `now` without the live + 1 floor → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn background_resign_racing_an_edit_leaves_the_edit_live() {
+    let state = state().await;
+    let tenant = community(&state, "attachments-resign-race").await;
+    let owner = Keys::generate();
+    let channel_id = stale_channels(&state, &tenant, &owner, 1).await[0];
+
+    let (arrived, release) =
+        crate::nip_fi_test_hooks::group_state_read_hook::arm(tenant.community());
+    let resign = tokio::spawn({
+        let state = std::sync::Arc::clone(&state);
+        async move {
+            crate::handlers::side_effects::reconcile_channel_attachment_metadata(&state, 100_000)
+                .await
+        }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(30), arrived)
+        .await
+        .expect("the re-sign reads the stale channel")
+        .expect("the hook stays armed until it does");
+
+    let edit = tokio::spawn({
+        let state = std::sync::Arc::clone(&state);
+        let tenant = tenant.clone();
+        let owner = owner.clone();
+        async move {
+            edit_channel(&state, &tenant, &owner, channel_id, &[&["attachments", "image"]])
+                .await
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let waiting: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        )
+        .fetch_one(state.db.pool())
+        .await
+        .expect("read lock waiters");
+        if waiting || edit.is_finished() {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the edit neither finished nor waited for the held re-sign"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    release.notify_one();
+
+    let summary = resign
+        .await
+        .expect("re-sign task must not panic")
+        .expect("re-sign");
+    assert_eq!(summary.failed, 0);
+    edit.await
+        .expect("edit task must not panic")
+        .expect("the owner sets image");
+    assert_eq!(
+        stored_types(&state, &tenant, channel_id).await,
+        Some(vec!["image".to_string()])
+    );
+    assert_eq!(
+        attachments_tag(&group_state_tags(&state, &tenant, channel_id, 39000).await),
+        Some(vec!["attachments".to_string(), "image".to_string()]),
+        "the re-sign's older read must not stay live"
+    );
+}
+
 /// MAXPLAYER: an unknown, differently cased or repeated value, or a second
 /// `attachments` tag, refuses the whole edit and changes nothing.
 /// Mutation: accept unknown values, or let a second tag through → RED.

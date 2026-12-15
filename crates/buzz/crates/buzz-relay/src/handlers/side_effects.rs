@@ -4591,8 +4591,9 @@ pub const ATTACHMENT_METADATA_RECONCILE_BATCH: i64 = 200;
 ///
 /// Runs in the background once the relay serves (`main.rs`), so it never
 /// holds up the listener. It works in pages of at most `batch` channels in
-/// primary-key order, re-signing one channel at a time, and stops between
-/// pages once shutdown has begun; the next start picks up what is left.
+/// primary-key order, re-signing one channel at a time, and stops before the
+/// next channel once shutdown has begun; the next start picks up what is
+/// left.
 ///
 /// [`ATTACHMENT_METADATA_RECONCILE_BATCH`] is the page size `main.rs` uses.
 pub async fn reconcile_channel_attachment_metadata(
@@ -4606,11 +4607,13 @@ pub async fn reconcile_channel_attachment_metadata(
     let mut after = None;
     let mut repaired = 0usize;
     let mut failed = 0usize;
-    loop {
-        if state
+    let shutting_down = || {
+        state
             .shutting_down
             .load(std::sync::atomic::Ordering::Acquire)
-        {
+    };
+    'pages: loop {
+        if shutting_down() {
             break;
         }
         let page = state
@@ -4619,6 +4622,9 @@ pub async fn reconcile_channel_attachment_metadata(
             .await?;
         let last_page = (page.len() as i64) < batch;
         for candidate in page {
+            if shutting_down() {
+                break 'pages;
+            }
             after = Some((candidate.community_id, candidate.channel_id));
             let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
             let result = emit_addressable_discovery_event(
