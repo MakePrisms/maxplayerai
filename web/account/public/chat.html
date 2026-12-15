@@ -8,6 +8,8 @@
     <meta name="color-scheme" content="dark" />
     <meta name="theme-color" content="#1a1a1a" />
     <title>Chat · Maxplayer</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180" />
     <!-- account.maxplayer.ai/chat: the account page's origin, apart from www so nothing there can reach the key. No analytics and no
          third-party script; every rule is in vercel.json's CSP (spec docs/specs/web-team-chat.md §6). -->
     <link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png" />
@@ -32,6 +34,12 @@
       <button type="button" class="menu-btn" id="menu-btn" aria-label="Menu" aria-expanded="false" aria-controls="tabs"><i></i><i></i><i></i></button>
     </header>
     <main id="app" class="chat-root"><div class="chat skel" aria-busy="true"><p class="sr-only" role="status">Loading your teams</p><aside class="side" aria-hidden="true"><div class="side-title">Teams</div><div class="sk-list" aria-hidden="true"><div class="sk sk-row"></div></div></aside><section class="room" aria-hidden="true"><header class="room-head"><div class="sk sk-title"></div><div class="sk sk-leave"></div></header><div class="messages"><div class="connect-frame sk-invite" aria-hidden="true"><div class="sk sk-invite-title"></div><div class="sk sk-invite-hint"></div><div class="sk invite-box"></div><div class="sk sk-btn"></div><div class="sk-invite-note"><div class="sk sk-w90"></div><div class="sk sk-w60"></div></div></div></div><div class="composer"><div class="sk sk-compose"></div></div></section></div><noscript><section class="card"><p>This page needs JavaScript: it signs with your key in the browser.</p></section></noscript></main>
+    <template id="ios-steps">
+      <div class="install-steps" aria-hidden="true">
+        <svg viewBox="0 0 24 24"><path d="M12 15V2m-5 5 5-5 5 5M7 10H4v12h16V10h-3"/></svg> Share →
+        <svg viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="20" rx="4"/><path d="M6 12h12M12 6v12"/></svg> Add to Home Screen
+      </div>
+    </template>
     <script type="module" src="/chat.js"></script>
   </body>
 </html>

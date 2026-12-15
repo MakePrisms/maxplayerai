@@ -49,7 +49,7 @@ function msg(sk: Uint8Array, channel: string, text: string, at: number): Event {
   return finalizeEvent({ kind: 9, created_at: at, tags: [["h", channel]], content: text }, sk);
 }
 
-async function world(opts: { linked?: boolean; saved?: boolean; setup?: (w: Omit<World, "page" | "h"> & { h: Harness }) => void; hash?: string } = {}): Promise<World> {
+async function world(opts: { standalone?: boolean; linked?: boolean; saved?: boolean; setup?: (w: Omit<World, "page" | "h"> & { h: Harness }) => void; hash?: string } = {}): Promise<World> {
   const sk = generateSecretKey();
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
@@ -61,7 +61,7 @@ async function world(opts: { linked?: boolean; saved?: boolean; setup?: (w: Omit
   const alice = generateSecretKey();
   h.relay.members.add(getPublicKey(alice));
   opts.setup?.({ h, sk, me, relaySk, alice });
-  const page = new ChatPage(chatEnv(h));
+  const page = new ChatPage({ ...chatEnv(h), standalone: opts.standalone });
   void page.start();
   return { h, sk, me, relaySk, alice, page };
 }
@@ -1369,4 +1369,81 @@ test("create team: a member is not the owner, and stopping while pending keeps +
     await new Promise(r => setTimeout(r, 0));
     assert.ok(h.q<HTMLButtonElement>(".team-plus").disabled);
   } finally { page.stop(); }
+});
+
+test("installed chat restores only opened teams, below explicit links", async () => {
+  const w = await world({ setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      msg(alice, TEAM2, "newer", T + 1));
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+  } });
+  const { h } = w;
+  await h.until(() => h.qa("#compose").length > 0, "initial room");
+  w.page.stop();
+  const launch = async (hash: string) => {
+    const env = chatEnv(h);
+    env.location.hash = hash;
+    const page = new ChatPage({ ...env, standalone: true });
+    await page.start();
+    return page;
+  };
+  const first = await launch("#" + TEAM);
+  assert.equal(h.env.local.getItem("chat.last." + w.me), TEAM);
+  first.stop();
+  const next = await launch("");
+  assert.equal(h.env.location.hash, "#" + TEAM);
+  next.stop();
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM2]));
+  const pending = await launch("");
+  assert.equal(h.env.location.hash, "#" + TEAM2);
+  pending.stop();
+});
+
+test("installed chat without a key explains recovery before leaving chat", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const page = new ChatPage({ ...chatEnv(h), standalone: true });
+  await page.start();
+  assert.match(h.text(), /backup file/);
+  assert.deepEqual(h.navigated, []);
+  assert.equal(await new KeyStore(h.env.idb).load(), null);
+  h.q("button").click();
+  assert.deepEqual(h.navigated, ["/"]);
+  assert.equal(h.env.session.getItem(RETURN_KEY), "/chat");
+});
+
+test("a draft stays in its team through disconnection and clears on send", async () => {
+  const w = await world({ standalone: true, hash: "#" + TEAM, setup: ({ h, me, relaySk }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]));
+  } });
+  const { h, page } = w;
+  const box = () => h.q<HTMLTextAreaElement>("#compose");
+  await h.until(() => h.qa("#compose").length > 0, "composer");
+  box().value = "still typing";
+  box().dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+  page.open(TEAM2);
+  assert.equal(box().value, "");
+  page.open(TEAM);
+  assert.equal(box().value, "still typing");
+  h.relay.dropAll();
+  await h.until(() => /Reconnecting/.test(h.text()), "offline");
+  assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
+  submit(h.q("form.send"));
+  assert.equal(box().value, "still typing");
+  await h.until(() => !h.q<HTMLButtonElement>("#send-button").disabled, "reconnected");
+  submit(h.q("form.send"));
+  assert.equal(h.env.session.getItem("maxplayer-draft:" + w.me + ":" + TEAM), null);
+  page.stop();
+});
+
+test("cold offline launch stays on the cached page and resumes once online", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const page = new ChatPage(chatEnv(h));
+  Object.defineProperty(h.window.navigator, "onLine", { value: false, configurable: true });
+  await page.start();
+  assert.match(h.text(), /offline/);
+  assert.deepEqual(h.navigated, []);
+  Object.defineProperty(h.window.navigator, "onLine", { value: true });
+  h.window.dispatchEvent(new h.window.Event("online"));
+  await h.until(() => h.navigated.length === 1, "resume");
+  assert.deepEqual(h.navigated, ["/"]);
 });

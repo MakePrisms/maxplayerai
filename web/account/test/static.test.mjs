@@ -1,3 +1,4 @@
+import { runInNewContext } from "node:vm";
 /**
  * What keeps the key in the browser is that no foreign script runs on this origin (spec §6, §10):
  * the exact CSP, no inline or third-party script, and no HTML built from strings.
@@ -12,7 +13,7 @@ const read = (p) => readFileSync(new URL(p, root), "utf8");
 
 // docs/specs/web-team-chat.md §6, verbatim, with blob: images for attachments (web-chat-attachments.md §7).
 const SPEC_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 function headersFor(path) {
   const v = JSON.parse(read("vercel.json"));
@@ -137,4 +138,79 @@ test("INVITE_PUBKEY is for test deployments only", () => {
   for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL"]) delete env[k];
   assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env }), /test deployments/);
   assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env: { ...env, RELAY_URL: "wss://relay.test.example", INVITE_PUBKEY: "XYZ" } }), /64 lowercase hex/);
+});
+
+test("only chat advertises the standalone app and its icons fit the declared sizes", () => {
+  assert.match(read("public/chat.html"), /rel="manifest" href="\/manifest.webmanifest"/);
+  assert.doesNotMatch(read("public/index.html"), /rel="manifest"/);
+  const app = JSON.parse(read("public/manifest.webmanifest"));
+  assert.equal(app.start_url, "/chat");
+  assert.equal(app.display, "standalone");
+  const size = path => {
+    const png = readFileSync(new URL("public" + path, root));
+    return png.readUInt32BE(16) + "x" + png.readUInt32BE(20);
+  };
+  assert.equal(size("/apple-touch-icon.png"), "180x180");
+  for (const purpose of ["any", "maskable"]) {
+    for (const sizes of ["192x192", "512x512"]) {
+      const icon = app.icons.find(i => i.purpose === purpose && i.sizes === sizes);
+      assert.equal(size(icon.src), sizes);
+    }
+  }
+});
+
+test("built worker only precaches pinned shell files and bypasses private requests", async () => {
+  execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root, stdio: "pipe" });
+  const origin = "https://account.maxplayer.ai";
+  const handlers = {};
+  const removed = [];
+  let files, active, task, activated = false;
+  const cache = { addAll: requests => { files = [...requests]; }, match: () => "cached" };
+  runInNewContext(read("dist/chat-worker.js"), {
+    fetch: async () => "network",
+    URL, Request: class extends Request { constructor(path, init) { super(new URL(path, origin), init); } },
+    self: { location: { origin }, addEventListener: (type, fn) => { handlers[type] = fn; },
+      skipWaiting: () => { activated = true; } },
+    caches: { open: async key => { active = key; return cache; },
+      keys: async () => [active, "unrelated", "maxplayer-chat-shell-old"], delete: key => removed.push(key) },
+  });
+  const waitUntil = promise => { task = promise; };
+  handlers.install({ waitUntil });
+  await task;
+  assert.ok(!activated);
+  const stamp = read("dist/chat.html").match(/chat\.js(\?v=[a-f0-9]{12})/)[1];
+  const paths = ["/chat", "/chat.js" + stamp, "/account.css" + stamp, "/manifest.webmanifest",
+    "/fonts/instrument-sans-normal-latin.woff2", "/fonts/work-sans-italic-logo.woff2",
+    "/favicon-32.png", "/apple-touch-icon.png", "/app-192.png", "/app-512.png",
+    "/app-192-maskable.png", "/app-512-maskable.png"];
+  assert.deepEqual(files.map(r => r.url).sort(), paths.map(path => origin + path).sort());
+  for (const file of files) {
+    assert.match(file.integrity, /^sha256-/);
+    assert.equal(file.credentials, "omit");
+    assert.equal(file.redirect, "error");
+  }
+  const intercept = (path, init) => {
+    let reply;
+    handlers.fetch({ request: new Request(new URL(path, origin), init), respondWith: p => { reply = p; } });
+    return reply;
+  };
+  assert.equal(await intercept("/chat"), "cached");
+  for (const path of ["/", "/account", "/account/team/invite", "/api/jobs/private/" + "a".repeat(64),
+    "https://relay.maxplayer.ai/chat", "/chat?token=x", "/chat.js?v=other"]) {
+    assert.equal(intercept(path), undefined);
+  }
+  assert.equal(intercept("/chat", { method: "POST" }), undefined);
+  assert.equal(intercept("/chat", { headers: { authorization: "test" } }), undefined);
+  cache.match = async () => undefined;
+  assert.equal(await intercept("/chat"), "network");
+  cache.match = async () => { throw Error("cache unavailable"); };
+  assert.equal(await intercept("/chat"), "network");
+  for (const path of ["/chat", "/chat-worker.js", "/manifest.webmanifest"]) {
+    assert.equal(headersFor(path)["Cache-Control"], "no-cache");
+  }
+  handlers.message({ data: "activate", waitUntil });
+  assert.ok(activated);
+  handlers.activate({ waitUntil });
+  await task;
+  assert.deepEqual(removed, ["maxplayer-chat-shell-old"]);
 });

@@ -183,6 +183,12 @@ test("upload: stripped image and a PDF, progress on the chip, then one kind 9 wi
     await h.until(() => ready(h, 2), "two chips checked");
     assert.match(h.text(), /location and camera data removed/);
     assert.deepEqual(h.media.rotated, [], "a PNG is rewritten, never redrawn");
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "   ";
+    box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+    const draft = Array.from({ length: h.env.session.length }, (_, i) => h.env.session.key(i))
+      .find(key => key?.startsWith("maxplayer-draft:"));
+    assert.ok(draft);
     submit(h.q("form.send"));
     await h.until(() => h.qa("progress.chip-progress").length === 1, "progress");
     // The fake relay reports half the bytes, then holds the upload.
@@ -196,6 +202,7 @@ test("upload: stripped image and a PDF, progress on the chip, then one kind 9 wi
     await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
     const ev = h.relay.published.find((e) => e.kind === 9)!;
     assert.equal(ev.content, "", "text is optional with files");
+    assert.equal(h.env.session.getItem(draft), null);
     assert.deepEqual(ev.tags[0], ["h", TEAM]);
     const [img, pdf] = h.blossom.uploads;
     assert.ok(!new TextDecoder().decode(img!.bytes).includes("pHYs"), "the relay gets the image without its metadata chunk");

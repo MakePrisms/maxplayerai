@@ -422,3 +422,13 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .files-setting { display: flex; flex-direction: column; gap: 8px; }
 .files-setting > .fine { margin: 0; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 14.5px; color: var(--ink2); }
+
+/* Installation and version changes are chat-only, outside the scrolling conversation. */
+.install-guide, .chat-update { background: var(--panel); color: var(--ink); border: 1px solid var(--edge2); border-radius: 20px; box-shadow: 0 12px 40px #0006; }
+.install-guide { width: min(410px, 92vw); padding: 22px; line-height: 1.5; }
+.install-guide h2 { margin: 0; font-size: 21px; }
+.install-guide::backdrop { background: #0009; }
+.install-steps, .chat-update { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; }
+.install-steps { margin-bottom: 18px; color: var(--giallo); }
+.install-steps svg { width: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; flex: none; }
+.chat-update { position: fixed; z-index: 70; top: calc(10px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: 96vw; padding: 8px 12px; }

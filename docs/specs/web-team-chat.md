@@ -115,10 +115,12 @@ so the key is stored once and nothing is handed between them.
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
   navigation. History and team lists scroll independently, keeping the composer in view.
   Without a team link, open the most recently active previously opened team (sidebar order,
-  skipping pending invites). Incoming messages can reorder teams but never switch rooms.
+  skipping pending invites). In standalone mode prefer this key’s last selected team if
+  it is still an opened membership. Incoming messages can reorder teams but never switch rooms.
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
-  return to `/chat`. It has no signup code; its only registration-service call is the signed
+  return to `/chat`. An installed app with no key first explains how to recover it, since
+  storage may be separate from the browser. It has no signup code; its only registration-service call is the signed
   invite request of First-team onboarding (§5.1).
 
 A team invite link opened in a browser offers "Join in your browser" next to today's agent
@@ -315,7 +317,7 @@ page shows the npub with a Copy button for that.
   one bundle per page. No script on www.maxplayer.ai can reach the key's storage, and neither
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
-- **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
+- **CSP:** `default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
   data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
   frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. The https relay origin covers the
@@ -324,6 +326,14 @@ page shows the npub with a Copy button for that.
   navigation, so what actually keeps the key in the browser is that no foreign script runs on the
   origin: `script-src 'self'`, no third-party code and text-only rendering (§5.3, §10). `blob:`
   images are attachment previews the page checked and made itself (`web-chat-attachments.md` §7).
+- **Installed chat.** The manifest launches `/chat` and keeps account navigation in-app.
+  Only chat registers a service worker (scope `/chat`). Installation atomically caches the
+  build-pinned chat HTML, stamped JS and CSS, fonts, manifest and icons. No runtime cache
+  writes, account pages, relay traffic, private jobs, keys or messages in Cache Storage.
+  An update waits for explicit reload or for old windows to close. Cold offline launches
+  wait for connectivity; live sessions use normal relay catch-up. Unsent text drafts use
+  sessionStorage by key and team, cleared on send, leave or sign-out in this window. Standalone chat blocks new sends while disconnected; normal tabs retain their existing
+  send retries. No attachment persistence or push notifications.
 - **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
   an exact version, for the protocol parts: relay connection and subscriptions with automatic
   NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
@@ -470,7 +480,7 @@ must include that directory.
 - Creating teams, inviting by npub from the page, removing members.
 - Threads, reactions, edits, media, typing indicators, search, and unread counts beyond a dot per
   team.
-- Push notifications, installable PWA, offline queue.
+- Push notifications, offline queue.
 
 ## 10. Known limits (accepted)
 
