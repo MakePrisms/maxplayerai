@@ -88,6 +88,12 @@ shows with **Retry** like any message; Retry re-signs it with the same tags (as 
 answers). One line per (team, expert) is in flight at a time; Add and Remove wait for it. An expert
 added in this browser before roster lines existed (no line for it) is announced once per page,
 after that query completes.
+A Remove ends this browser's session with the expert only once its line is stored; a refused one
+leaves the expert and the session as they were, and its Retry finishes the removal. The page reads
+the roster when it opens a team and again whenever the relay connection comes back, so lines missed
+while offline still count. A question the page was waiting on when it closed is picked up again
+once the roster is read, so it is asked again for an expert another member added, and never for one
+removed meanwhile.
 
 ## 4. Wire (buyer side)
 

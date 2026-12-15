@@ -8,6 +8,7 @@ import { IDBFactory } from "fake-indexeddb";
 import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
 import { ChatPage, EXPERTS_KEY } from "../src/chat.ts";
 import { KeyStore } from "../src/store.ts";
+import type { Expert } from "../src/expert.ts";
 import { tag } from "../src/private-job.ts";
 import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
 import { FakeMarket, type MarketOptions } from "./market.ts";
@@ -33,6 +34,8 @@ interface OpenOptions {
   heartbeat?: string[][];
   /** The expert's marketplace profile description (kind 0 about). */
   about?: string;
+  /** The catalog, from the market's expert (default: just it). */
+  experts?: (expert: Expert) => Expert[];
   /** Events on the relay before the page opens, made with the other members' keys. */
   before?: (others: Uint8Array[], market: FakeMarket) => Event[];
 }
@@ -58,13 +61,23 @@ async function open(opts: OpenOptions = {}) {
   if (opts.heartbeat) h.relay.events.push(finalizeEvent({ kind: 30340, created_at: T, tags: [["d", "maxplayer-seller"], ...opts.heartbeat], content: "" }, market.sellerSk));
   if (opts.before) h.relay.events.push(...opts.before(otherSks, market));
   const env = chatEnv(h);
-  env.experts = [market.expert];
+  env.experts = opts.experts ? opts.experts(market.expert) : [market.expert];
   env.serviceKey = market.service;
   env.fetch = (u, i) => u.startsWith("/api/jobs/private/") ? market.fetch(u, i) : h.service.fetch(u, i);
   const page = new ChatPage(env);
   void page.start();
   await h.until(() => !!h.root.querySelector("#compose"), "the room");
-  return { h, page, market, me, sk, otherSks };
+  /** The same browser opening the page again (a reload): same storage, same relay. */
+  const reopen = () => {
+    const again = chatEnv(h);
+    again.experts = env.experts;
+    again.serviceKey = env.serviceKey;
+    again.fetch = env.fetch;
+    const p = new ChatPage(again);
+    void p.start();
+    return p;
+  };
+  return { h, page, market, me, sk, otherSks, reopen };
 }
 
 function say(h: Harness, text: string): void {
@@ -278,11 +291,13 @@ test("experts: another member's roster line, however old, adds the expert here t
   page.stop();
 });
 
-test("experts: a refused removal changes nothing (the team still has the expert); a second click does not post twice", async () => {
-  const { h, page } = await open({ others: 1 });
+test("experts: a refused removal changes nothing (the team still has the expert, my session stays); a second click does not post twice", async () => {
+  const { h, page, market } = await open({ others: 1 });
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
   await added(h);
+  say(h, "@advisor hello");
+  await h.until(() => rows(h).some((r) => r.text === "Noted: hello" && !r.cls.includes("pending")), "an answer, so a session to close", 8000);
   h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "removed") ? "blocked: try later" : null;
   h.button("Add more experts").click();
   // Remove is off while the added line is still on its way.
@@ -293,6 +308,13 @@ test("experts: a refused removal changes nothing (the team still has the expert)
   await h.until(() => h.qa(".msg.roster.failed").length === 1, "the refused removal");
   assert.equal(h.qa(".msg.roster.failed").length, 1, "one removal line, not two");
   assert.equal(h.q("#members-toggle").textContent, "2 members and 1 expert", "the refused line did not remove Advisor");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(market.closed, [], "this browser's session with Advisor is still open");
+  // Retry stores the removal: now it goes, here too.
+  h.relay.refuse = () => null;
+  h.button("Retry").click();
+  await h.until(() => h.q("#members-toggle").textContent === "2 members", "removed on retry");
+  await h.until(() => market.closed.length === 1, "the session closed");
   page.stop();
 });
 
@@ -312,5 +334,61 @@ test("experts: a refused roster line is retried with its tags, so it stays a ros
   await added(h);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(h.relay.events.filter((e) => e.tags.some((t) => t[0] === "expert_roster")).length, 1, "a double click on Retry posts once");
+  page.stop();
+});
+
+test("experts: a page reloaded mid-question picks the question up again for an expert another member added", async () => {
+  const { h, page, market, reopen } = await open({ others: 1, before: (sks, m) => [
+    finalizeEvent({ kind: 9, created_at: T + 1, tags: [["h", TEAM], ["a", "30340:" + m.seller + ":maxplayer-seller"], ["expert_roster", "added", m.seller]], content: "Added the expert Advisor to this team." }, sks[0]!),
+  ] });
+  await added(h);
+  const release = market.hold();
+  say(h, "@advisor still there?");
+  await h.until(() => h.relay.events.some((e) => e.kind === 3401), "the question offered", 8000);
+  // A reload: storage as the page left it (a closed tab runs nothing more; a stopped page here
+  // still settles its in-flight work, so its last writes are undone).
+  const local = h.env.local as Storage;
+  const saved = Array.from({ length: local.length }, (_, i) => local.key(i)!).map((k) => [k, local.getItem(k)!] as const);
+  page.stop();
+  await new Promise((r) => setTimeout(r, 100));
+  for (const [k, v] of saved) local.setItem(k, v);
+  const again = reopen();
+  await h.until(() => rows(h).some((r) => r.cls.includes("asking")), "the saved question picked up again", 8000);
+  release();
+  await h.until(() => rows(h).some((r) => r.cls.includes("expert") && r.text === "Noted: still there?" && !r.cls.includes("pending")), "the answer", 8000);
+  assert.deepEqual(market.questions, ["still there?"], "asked once");
+  again.stop();
+});
+
+test("experts: a handle another expert has (its name or its catalog id) falls back to the catalog id", async () => {
+  const twinSk = generateSecretKey(), twin: Expert = { id: "researcher", name: "Researcher", pubkey: getPublicKey(twinSk), about: "Research." };
+  const thirdSk = generateSecretKey(), third: Expert = { id: "fable", name: "Fable", pubkey: getPublicKey(thirdSk), about: "Code." };
+  const { h, page } = await open({ others: 1, profile: "researcher", before: () => [
+    finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "twin-mp" }) }, twinSk),
+    finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "twin-mp" }) }, thirdSk),
+  ], experts: (m) => [m, twin, third] });
+  h.button("Add an expert").click();
+  await h.until(() => h.qa(".expert-card strong").some((e) => e.textContent === "twin-mp"), "the names");
+  const handles = h.qa(".expert-card").map((c) => c.querySelector("strong")!.textContent + " " + c.querySelector(".expert-handle")!.textContent);
+  assert.deepEqual(handles, ["researcher @advisor", "twin-mp @researcher", "twin-mp @fable"]);
+  page.stop();
+});
+
+test("experts: Retry of a refused answer posts it once, however fast it is clicked", async () => {
+  const { h, page } = await open({ others: 1 });
+  h.button("Add an expert").click();
+  h.button("Add Advisor").click();
+  await added(h);
+  h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert") ? "blocked: try later" : null;
+  say(h, "@advisor ok?");
+  await h.until(() => h.qa(".msg.failed").length === 1, "the refused answer", 8000);
+  h.relay.refuse = () => null;
+  const retry = h.button("Retry");
+  retry.click();
+  await new Promise((r) => setTimeout(r, 1100));
+  retry.click();
+  await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert")), "stored on retry");
+  await new Promise((r) => setTimeout(r, 100));
+  assert.equal(h.relay.events.filter((e) => e.tags.some((t) => t[0] === "expert")).length, 1);
   page.stop();
 });

@@ -274,8 +274,11 @@ export class ChatPage {
   private wasOnline = false;
 
   private onState(s: ConnState, why?: string): void {
+    // Back online after a gap: roster lines older than the room's catch-up window would be missed.
+    const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
     if (s === "online") this.wasOnline = true;
+    if (back && this.room) void this.loadRoster(this.room.channel);
     this.connWhy = why ?? "";
     if (s === "not-member") return this.toAccount();
     this.renderState();
@@ -841,8 +844,11 @@ export class ChatPage {
         if (this.room.messages.size < PAGE_SIZE) this.room.noOlder = true;
         this.renderMessages(true);
       }, Math.floor(this.env.now() / 1000));
-      this.resumeAsks(channel);
-      void this.loadRoster(channel);
+      // Questions this page was waiting on go out again once the team's experts are known: one
+      // another member added is only in the roster, and one removed meanwhile must not be asked.
+      void this.loadRoster(channel).then(() => {
+        if (!this.stopped && this.room?.channel === channel) this.resumeAsks(channel);
+      });
     }
     this.renderSidebar();
     this.renderRoom();
@@ -879,7 +885,7 @@ export class ChatPage {
     // A live message newer than everything shown, with no pending rows below: append one row
     // instead of rebuilding the list.
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
-    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && this.list.querySelector(".msg")) {
+    if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && !this.list.querySelector(".msg.asking") && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       this.list.appendChild(this.messageRow(fresh[0]!, null));
       room.lastShown = fresh[0]!;
@@ -1168,13 +1174,14 @@ export class ChatPage {
     // line is dated after the newest line for its expert, as when it was first made (postRoster).
     const roster = readRoster(out.event);
     // A roster line waits for any other line about the same expert (postRoster), one at a time.
-    const busy = roster ? channel + ":" + roster.pubkey : null;
-    if (busy && this.rosterBusy.has(busy)) return;
-    if (busy) this.rosterBusy.add(busy);
+    // Any other message once at a time too: a double click across a second would post it twice.
+    const busy = roster ? channel + ":" + roster.pubkey : "retry:" + out.event.id;
+    if (this.rosterBusy.has(busy)) return;
+    this.rosterBusy.add(busy);
     try {
       await this.resend(channel, out, roster);
     } finally {
-      if (busy) this.rosterBusy.delete(busy);
+      this.rosterBusy.delete(busy);
     }
   }
 
@@ -1194,6 +1201,8 @@ export class ChatPage {
       this.noteRoster(channel, [event], false);
       const expert = this.catalog().find((x) => x.pubkey === roster.pubkey);
       if (expert && roster.action === "added") this.setLocal(channel, expert, true);
+      // A removal the team now has: this browser's session with it ends too.
+      if (expert && roster.action === "removed") await this.dropExpertHere(channel, expert);
     }
   }
 
@@ -1409,9 +1418,10 @@ export class ChatPage {
    * A roster line to the team. It counts here once the relay stored it, so a refused one changes
    * nothing (it shows with Retry, as any message). One at a time per (team, expert).
    */
-  private async postRoster(channel: string, e: Expert, action: RosterAction): Promise<void> {
+  /** True once the relay stored the line. */
+  private async postRoster(channel: string, e: Expert, action: RosterAction): Promise<boolean> {
     const busy = this.busyKey(channel, e);
-    if (this.rosterBusy.has(busy)) return;
+    if (this.rosterBusy.has(busy)) return false;
     this.rosterBusy.add(busy);
     this.renderHeaderQuietly();
     try {
@@ -1423,13 +1433,14 @@ export class ChatPage {
       try {
         event = await this.signer!.sign(rosterTemplate(channel, e, this.expertName(e), this.expertHandle(e), action, at));
       } catch (err) {
-        return this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
+        this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
+        return false;
       }
-      // Mine: whatever it changes here was already done (removeExpert ends the session itself).
-      if (await this.deliver(channel, event)) {
-        this.noteRoster(channel, [event], false);
-        if (action === "added") this.setLocal(channel, e, true);
-      }
+      // Mine: the caller does what it changes here (removeExpert ends the session itself).
+      if (!await this.deliver(channel, event)) return false;
+      this.noteRoster(channel, [event], false);
+      if (action === "added") this.setLocal(channel, e, true);
+      return true;
     } finally {
       this.rosterBusy.delete(busy);
       if (this.room?.channel === channel) {
@@ -1492,20 +1503,25 @@ export class ChatPage {
     if (!had) void this.postRoster(channel, e, "added");
   }
 
-  /** Remove for the whole team: a roster line, then this browser's session ends. */
+  /**
+   * Remove for the whole team: a roster line, then this browser's session ends. A refused line
+   * changes nothing: the team still has the expert, and so does this page (Retry finishes it).
+   */
   private async removeExpert(channel: string, e: Expert): Promise<void> {
     // A second click while the first removal is on its way does nothing.
     if (this.rosterBusy.has(this.busyKey(channel, e))) return;
     const had = this.addedExperts(channel).includes(e);
-    const closing = this.dropExpertHere(channel, e);
-    if (had) await this.postRoster(channel, e, "removed");
-    await closing;
+    if (had && !await this.postRoster(channel, e, "removed")) return;
+    await this.dropExpertHere(channel, e);
   }
 
   /** This browser stops using the expert in this team: its questions are dropped and its session closed. */
   private async dropExpertHere(channel: string, e: Expert, render = true): Promise<void> {
     this.setLocal(channel, e, false);
-    this.asks.set(channel, (this.asks.get(channel) ?? []).filter((a) => a.expert !== e));
+    const asks = this.asks.get(channel) ?? [];
+    this.asks.set(channel, asks.filter((a) => a.expert !== e));
+    // Its "Thinking…" rows go now, even when the caller renders nothing else.
+    if (!render && asks.some((a) => a.expert === e)) this.renderAsks(channel);
     const key = this.sessionKey(channel, e);
     // Already closing (my own removal line echoed back, say): one close follow-up, not two.
     const closing = this.closingSessions.has(key);
@@ -1616,7 +1632,8 @@ export class ChatPage {
 
   private composePlaceholder(channel: string): string {
     const added = this.addedExperts(channel);
-    return !added.length ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
+    // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
+    return !added.length || !this.secretKey ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
       : "Message or @" + this.expertHandle(added[0]!);
   }
 
