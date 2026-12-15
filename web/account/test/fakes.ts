@@ -426,6 +426,8 @@ export class FakeBlossom {
   tamper = new Map<string, Uint8Array>();
   /** Change the descriptor the relay answers with. */
   descriptor: ((d: Record<string, unknown>) => Record<string, unknown>) | null = null;
+  /** The upload's answer comes from here instead (XHR followed a redirect). */
+  redirectUploadTo: string | null = null;
   /** Hold GETs until releaseGets(); counts how many run at once. */
   holdGets = false;
   private heldGets: Array<() => void> = [];
@@ -472,6 +474,7 @@ export class FakeBlossom {
     if (bytes[0] === 0x89 && s.slice(1, 4) === "PNG") return "image/png";
     if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
     if (s.startsWith("GIF")) return "image/gif";
+    if (new TextDecoder().decode(bytes.subarray(8, 12)) === "WEBP") return "image/webp";
     if (new TextDecoder().decode(bytes.subarray(4, 8)) === "ftyp") return "video/mp4";
     return "application/octet-stream";
   }
@@ -500,7 +503,7 @@ export class FakeBlossom {
     const headers: Record<string, string> = {};
     let target = "";
     const x: XhrLike = {
-      status: 0, responseText: "", timeout: 0,
+      status: 0, responseText: "", responseURL: "", timeout: 0,
       upload: { onprogress: null }, onload: null, onerror: null, onabort: null, ontimeout: null,
       open(method: string, url: string) {
         if (method !== "PUT" || url !== "https://relay.maxplayer.ai/upload") throw new Error("unexpected upload " + method + " " + url);
@@ -516,6 +519,7 @@ export class FakeBlossom {
         void (async () => {
           const bytes = new Uint8Array(await body.arrayBuffer());
           const hash = bytesToHex(sha256(bytes));
+          (x as { responseURL: string }).responseURL = self.redirectUploadTo ?? target;
           const answer = (status: number, json: unknown) => {
             (x as { status: number }).status = status;
             (x as { responseText: string }).responseText = JSON.stringify(json);
@@ -537,7 +541,7 @@ export class FakeBlossom {
           const type = self.mime(bytes);
           self.blobs.set(hash, { bytes, type });
           self.uploads.push({ x: hash, type, bytes, contentType: headers["content-type"] ?? "" });
-          const ext = type === "application/pdf" ? "pdf" : type === "image/png" ? "png" : type === "image/jpeg" ? "jpg" : type === "video/mp4" ? "mp4" : "bin";
+          const ext = type === "application/pdf" ? "pdf" : type === "image/png" ? "png" : type === "image/jpeg" ? "jpg" : type === "image/webp" ? "webp" : type === "video/mp4" ? "mp4" : "bin";
           let d: Record<string, unknown> = { url: "https://relay.maxplayer.ai/media/" + hash + "." + ext, sha256: hash, size: bytes.length, type, uploaded: 1 };
           if (type.startsWith("image/")) Object.assign(d, { dim: "4x3", blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj" });
           if (self.descriptor) d = self.descriptor(d);
@@ -549,15 +553,18 @@ export class FakeBlossom {
   };
 }
 
-/** The browser parts of MediaEnv: blob: URLs recorded with their blobs, re-encoding as a copy, previews visible at once. */
+/** The browser parts of MediaEnv: blob: URLs recorded with their blobs, rotation recorded, previews visible at once. */
 export class FakeMedia implements MediaEnv {
   urls = new Map<string, Blob>();
   revoked: string[] = [];
   saved: Array<{ name: string; blob: Blob }> = [];
   blurs: string[] = [];
-  reencoded: string[] = [];
-  /** Re-encoding fails (a browser that cannot decode the image). */
-  cannotDecode = false;
+  /** maxPixels of every rotate() call. */
+  rotated: number[] = [];
+  /** rotate() gives nothing (toBlob returned null). */
+  cannotRotate = false;
+  /** What rotate() returns; the input as it is when unset. */
+  rotateTo: Uint8Array | null = null;
   /** Previews wait for show() instead of appearing at once. */
   lazy = false;
   private waiting: Array<() => void> = [];
@@ -574,10 +581,10 @@ export class FakeMedia implements MediaEnv {
   revokeObjectURL(u: string): void {
     this.revoked.push(u);
   }
-  async reencode(b: Blob, mime: string): Promise<Blob | null> {
-    this.reencoded.push(mime);
-    if (this.cannotDecode) return null;
-    return new Blob([await b.arrayBuffer()], { type: mime });
+  async rotate(b: Blob, maxPixels: number): Promise<Blob | null> {
+    this.rotated.push(maxPixels);
+    if (this.cannotRotate) return null;
+    return new Blob([this.rotateTo ? (this.rotateTo as BlobPart) : await b.arrayBuffer()], { type: "image/jpeg" });
   }
   whenVisible(_el: Element, cb: () => void): () => void {
     if (this.lazy) this.waiting.push(cb);

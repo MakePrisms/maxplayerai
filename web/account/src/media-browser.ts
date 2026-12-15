@@ -1,7 +1,8 @@
 /**
- * The browser's MediaEnv (media.ts): XMLHttpRequest for upload progress, blob: URLs, canvas
- * re-encoding with createImageBitmap, IntersectionObserver for lazy previews, the pinned blurhash
- * decoder drawing into a canvas (no network), and saving through an <a download>.
+ * The browser's MediaEnv (media.ts): XMLHttpRequest for upload progress, blob: URLs, a canvas to
+ * rotate a JPEG whose EXIF says so, IntersectionObserver for lazy previews, the pinned blurhash
+ * decoder drawing into a fixed 32×32 canvas (no network), and saving through a transient
+ * <a download>.
  */
 import { decode, isBlurhashValid } from "blurhash";
 import type { MediaEnv, XhrLike } from "./media.ts";
@@ -14,7 +15,7 @@ export function browserMedia(win: Window & typeof globalThis): MediaEnv {
     xhr: () => new win.XMLHttpRequest() as unknown as XhrLike,
     createObjectURL: (b) => win.URL.createObjectURL(b),
     revokeObjectURL: (u) => win.URL.revokeObjectURL(u),
-    async reencode(b, mime) {
+    async rotate(b, maxPixels) {
       if (typeof win.createImageBitmap !== "function") return null;
       let bmp: ImageBitmap;
       try {
@@ -23,13 +24,15 @@ export function browserMedia(win: Window & typeof globalThis): MediaEnv {
         return null;
       }
       try {
+        // Under the iOS Safari canvas limit: scaled down, aspect kept.
+        const scale = Math.min(1, Math.sqrt(maxPixels / (bmp.width * bmp.height)));
         const canvas = win.document.createElement("canvas");
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
+        canvas.width = Math.max(1, Math.floor(bmp.width * scale));
+        canvas.height = Math.max(1, Math.floor(bmp.height * scale));
         const ctx = canvas.getContext("2d");
         if (!ctx) return null;
-        ctx.drawImage(bmp, 0, 0);
-        return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, mime, 0.92));
+        ctx.drawImage(bmp, 0, 0, canvas.width, canvas.height);
+        return await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.92));
       } catch {
         return null;
       } finally {
@@ -66,7 +69,8 @@ export function browserMedia(win: Window & typeof globalThis): MediaEnv {
       }
     },
     save(doc, blob, name) {
-      // application/octet-stream: the browser saves it and never opens it in a tab (§3.3).
+      // application/octet-stream: the browser saves it and never opens it in a tab (§3.3). The link
+      // is in the page only for the click, and its URL is revoked 10 s later.
       const url = win.URL.createObjectURL(new Blob([blob], { type: "application/octet-stream" }));
       const a = doc.createElement("a");
       a.href = url;
@@ -76,7 +80,7 @@ export function browserMedia(win: Window & typeof globalThis): MediaEnv {
       doc.body.appendChild(a);
       a.click();
       a.remove();
-      win.setTimeout(() => win.URL.revokeObjectURL(url), 60_000);
+      win.setTimeout(() => win.URL.revokeObjectURL(url), 10_000);
     },
   };
 }

@@ -1,7 +1,7 @@
 /**
  * The page's media I/O (docs/specs/web-chat-attachments.md §4, §5): streaming SHA-256, a verified
- * download from this relay's /media/, the upload with progress, image metadata stripping, the
- * in-memory preview cache and the download queue. Everything that touches the browser goes
+ * download from this relay's /media/, the upload with progress, the in-memory preview cache and the
+ * download queue (metadata stripping is in strip.ts). Everything that touches the browser goes
  * through MediaEnv, so the tests run the real code against fakes.
  */
 import { sha256 } from "@noble/hashes/sha2.js";
@@ -17,6 +17,8 @@ export interface XhrLike {
   abort(): void;
   readonly status: number;
   readonly responseText: string;
+  /** Where the answer came from, after any redirect XHR followed on its own. */
+  readonly responseURL: string;
   upload: { onprogress: ((ev: { loaded: number; total: number; lengthComputable: boolean }) => void) | null };
   onload: (() => void) | null;
   onerror: (() => void) | null;
@@ -30,10 +32,10 @@ export interface MediaEnv {
   createObjectURL(b: Blob): string;
   revokeObjectURL(url: string): void;
   /**
-   * Decode an image (camera rotation applied) and encode it again in the same format: no EXIF,
-   * GPS, XMP or colour profile survives. Null when the browser cannot.
+   * Redraw a JPEG with its EXIF rotation applied, scaled down to at most maxPixels, as a JPEG
+   * (quality 0.92). Null when the browser cannot (toBlob gave nothing).
    */
-  reencode(b: Blob, mime: string): Promise<Blob | null>;
+  rotate(b: Blob, maxPixels: number): Promise<Blob | null>;
   /** Call cb once, when el is on screen; returns a cancel. */
   whenVisible(el: Element, cb: () => void): () => void;
   /** Draw a blurhash into a small canvas; false when the hash is not one. */
@@ -68,8 +70,30 @@ export class MismatchError extends Error {
   }
 }
 
+/** The bytes are fine but are not the type the message names (§4.2). */
+export class TypeMismatchError extends Error {
+  constructor() {
+    super("This file is not what the message says.");
+  }
+}
+
 /** The relay refused a request; its reason is shown as it is. */
 export class RefusedError extends Error {}
+
+/** XHR followed a redirect off the relay's /upload: the answer is not the relay's (§4.3 step 4). */
+export class RedirectedError extends Error {
+  constructor() {
+    super("The upload was answered from another address, so it was not used.");
+  }
+}
+
+function sameUrl(a: string, b: string): boolean {
+  try {
+    return new URL(a).href === new URL(b).href;
+  } catch {
+    return false;
+  }
+}
 
 /** The relay's reason from a refusal body ({"error": …}), else the status. */
 export function refusalText(status: number, body: string): string {
@@ -158,8 +182,9 @@ export interface UploadResult {
 
 /**
  * PUT /upload with the file as the body (the browser streams it from disk), its hash and auth;
- * progress from the XHR's upload events. Rejects only on a network failure; a refusal resolves
- * with its status and body.
+ * progress from the XHR's upload events. Rejects on a network failure, and with RedirectedError
+ * when the answer came from anywhere but url (XHR follows redirects and cannot be told not to); a
+ * refusal resolves with its status and body.
  */
 export function putUpload(media: MediaEnv, url: string, body: Blob, headers: Record<string, string>, onProgress: (sent: number, total: number) => void): { done: Promise<UploadResult>; abort(): void } {
   const xhr = media.xhr();
@@ -167,86 +192,13 @@ export function putUpload(media: MediaEnv, url: string, body: Blob, headers: Rec
     xhr.open("PUT", url);
     for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     xhr.upload.onprogress = (ev) => onProgress(ev.loaded, ev.lengthComputable ? ev.total : body.size);
-    xhr.onload = () => resolve({ status: xhr.status, body: xhr.responseText ?? "" });
+    xhr.onload = () => (sameUrl(xhr.responseURL, url) ? resolve({ status: xhr.status, body: xhr.responseText ?? "" }) : reject(new RedirectedError()));
     xhr.onerror = () => reject(new Error("network"));
     xhr.onabort = () => reject(new Error("aborted"));
     xhr.ontimeout = () => reject(new Error("network"));
     xhr.send(body);
   });
   return { done, abort: () => xhr.abort() };
-}
-
-// ---------------------------------------------------------------- metadata the relay refuses
-
-const PNG_SIG = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-/** Ancillary PNG chunks the relay keeps (buzz-media validate_png_metadata_free). */
-const PNG_RENDERING = new Set(["cHRM", "gAMA", "sBIT", "sRGB", "bKGD", "hIST", "tRNS", "sPLT", "acTL", "fcTL", "fdAT"]);
-
-function concat(parts: Uint8Array[]): Uint8Array {
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  let at = 0;
-  for (const p of parts) {
-    out.set(p, at);
-    at += p.length;
-  }
-  return out;
-}
-
-/**
- * A canvas-made PNG or JPEG trimmed to the relay's structural allowlist: some encoders add a
- * physical-size chunk (pHYs) or a colour profile the relay refuses. Bytes the walk does not
- * understand come back unchanged; the relay still decides. Other types are returned as they are.
- */
-export function scrub(bytes: Uint8Array, mime: string): Uint8Array {
-  if (mime === "image/png") return scrubPng(bytes) ?? bytes;
-  if (mime === "image/jpeg") return scrubJpeg(bytes) ?? bytes;
-  return bytes;
-}
-
-function scrubPng(b: Uint8Array): Uint8Array | null {
-  if (b.length < 8 || !PNG_SIG.every((v, i) => b[i] === v)) return null;
-  const view = new DataView(b.buffer, b.byteOffset, b.byteLength);
-  const keep: Uint8Array[] = [b.subarray(0, 8)];
-  let i = 8;
-  while (i + 12 <= b.length) {
-    const len = view.getUint32(i);
-    const end = i + 12 + len;
-    if (end > b.length) return null;
-    const kind = String.fromCharCode(b[i + 4]!, b[i + 5]!, b[i + 6]!, b[i + 7]!);
-    const ancillary = (b[i + 4]! & 0x20) !== 0;
-    if (!ancillary || PNG_RENDERING.has(kind)) keep.push(b.subarray(i, end));
-    i = end;
-    if (kind === "IEND") return concat(keep);
-  }
-  return null;
-}
-
-function scrubJpeg(b: Uint8Array): Uint8Array | null {
-  if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return null;
-  const keep: Uint8Array[] = [b.subarray(0, 2)];
-  let i = 2;
-  while (i + 4 <= b.length) {
-    if (b[i] !== 0xff) return null;
-    const marker = b[i + 1]!;
-    if (marker === 0xda) {
-      // Start of scan: the rest is image data up to EOI; nothing after it is kept.
-      let end = b.length;
-      while (end > i + 2 && !(b[end - 2] === 0xff && b[end - 1] === 0xd9)) end--;
-      if (end <= i + 2) return null;
-      keep.push(b.subarray(i, end));
-      return concat(keep);
-    }
-    const len = (b[i + 2]! << 8) | b[i + 3]!;
-    const end = i + 2 + len;
-    if (len < 2 || end > b.length) return null;
-    const payload = b.subarray(i + 4, end);
-    const isJfif = marker === 0xe0 && payload.length >= 14 && String.fromCharCode(...payload.subarray(0, 5)) === "JFIF\0" && payload.length === 14 + 3 * payload[12]! * payload[13]!;
-    const isAdobe = marker === 0xee && payload.length === 12 && String.fromCharCode(...payload.subarray(0, 5)) === "Adobe";
-    const metadata = (marker >= 0xe0 && marker <= 0xef && !isJfif && !isAdobe) || marker === 0xfe;
-    if (!metadata) keep.push(b.subarray(i, end));
-    i = end;
-  }
-  return null;
 }
 
 // ---------------------------------------------------------------- previews in memory (§5)
@@ -256,7 +208,7 @@ function scrubJpeg(b: Uint8Array): Uint8Array | null {
  * Nothing goes to IndexedDB, so a team's files do not stay on the device.
  */
 export class PreviewCache {
-  private entries = new Map<string, { url: string; bytes: number }>();
+  private entries = new Map<string, { url: string; bytes: number; tag: string }>();
   private total = 0;
   constructor(private readonly media: MediaEnv, private readonly budget: number) {}
 
@@ -269,11 +221,12 @@ export class PreviewCache {
     return e.url;
   }
 
-  put(key: string, blob: Blob): string {
+  /** tag: the attachment's type, so a setting change can drop what is now turned off. */
+  put(key: string, blob: Blob, tag = ""): string {
     const have = this.get(key);
     if (have) return have;
     const url = this.media.createObjectURL(blob);
-    this.entries.set(key, { url, bytes: blob.size });
+    this.entries.set(key, { url, bytes: blob.size, tag });
     this.total += blob.size;
     for (const [k, e] of this.entries) {
       if (this.total <= this.budget || k === key) break;
@@ -290,6 +243,16 @@ export class PreviewCache {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  /** Revoke the entries whose tag matches (a type the team just turned off). */
+  dropWhere(match: (tag: string) => boolean): void {
+    for (const [k, e] of [...this.entries]) {
+      if (!match(e.tag)) continue;
+      this.entries.delete(k);
+      this.total -= e.bytes;
+      this.media.revokeObjectURL(e.url);
+    }
   }
 
   /** Revoke everything (the team changed). */

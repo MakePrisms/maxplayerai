@@ -5,14 +5,17 @@
  */
 import type { Event } from "nostr-tools/pure";
 import {
-  AUTO_PREVIEW_BYTES, blossomAuth, capFor, checkDescriptor, CLASS_WORDS, classify, classOfMime, downloadCap, downloadName, humanSize,
-  IMAGE_MIMES, imetas, imetaTag, MAX_CONCURRENT_DOWNLOADS, MAX_PER_MESSAGE, mediaOrigin, mediaUrl, OFFERED, PREVIEW_CACHE_BYTES,
-  previewBox, readDescriptor, sanitizeFilename, shortName, sniffsAs, THUMB_MIMES, typeInWords, type Class, type Descriptor, type Imeta,
+  AUTO_PREVIEW_BYTES, blossomAuth, capFor, checkDescriptor, CLASS_WORDS, classify, classOfMime, displayName, downloadCap, downloadName, humanSize,
+  IMAGE_MIMES, imetas, imetaTag, MAX_BROWSER_DOWNLOAD_BYTES, MAX_CONCURRENT_DOWNLOADS, MAX_PER_MESSAGE, MAX_ROTATE_PIXELS, mediaOrigin, mediaUrl,
+  OFFERED, PREVIEW_CACHE_BYTES, previewBox, readDescriptor, sameType, sanitizeFilename, shortName, SNIFF_BYTES, THUMB_MIMES, typeInWords,
+  type Class, type Descriptor, type Imeta,
 } from "./attachments.ts";
 import { h, type Attrs, type Child } from "./dom.ts";
 import {
-  fetchThumb, fetchVerified, hashBlob, headOf, Limiter, MismatchError, PreviewCache, putUpload, RefusedError, refusalText, scrub, type MediaEnv,
+  fetchThumb, fetchVerified, hashBlob, headOf, Limiter, MismatchError, PreviewCache, putUpload, RedirectedError, RefusedError, refusalText,
+  TypeMismatchError, type MediaEnv,
 } from "./media.ts";
+import { jpegOrientation, stripMetadata } from "./strip.ts";
 import type { FetchLike } from "./signed-call.ts";
 import { ExtensionError, type Signer } from "./signer.ts";
 
@@ -22,6 +25,8 @@ export const FILES_NOTE = "Files come from team members. Open only what you expe
 export const NAME_TITLE = "Name chosen by the sender";
 export const NOT_ACCEPTED = "This kind of file is not accepted.";
 export const UPLOAD_NETWORK = "Could not upload (the relay may need an update).";
+export const NOT_PREPARED = "This photo could not be prepared.";
+export const TOO_LARGE = "Too large for the browser: use maxplayer team fetch";
 
 export interface FilesPort {
   doc: Document;
@@ -68,7 +73,7 @@ interface Draft {
 export type Picked = Blob & { name?: string };
 
 function errorText(e: unknown, what: "download" | "upload"): string {
-  if (e instanceof MismatchError) return e.message;
+  if (e instanceof MismatchError || e instanceof TypeMismatchError || e instanceof RedirectedError) return e.message;
   if (e instanceof RefusedError) return "The relay refused it: " + e.message;
   if (e instanceof ExtensionError) return e.message;
   return what === "upload" ? UPLOAD_NETWORK : "Could not download the file (the relay may need an update, or the connection dropped).";
@@ -87,8 +92,12 @@ export class Files {
   /** Previews that failed, and why; shown until the person asks again. */
   private failed = new Map<string, string>();
   private gen = 0;
+  /** The team whose messages are on screen (previews of a type it turns off are dropped). */
+  private channel = "";
   /** Downloads started, for the tests and a double click. */
   private downloading = new Set<string>();
+  /** Why a download failed, by x: kept so the row shows it after the messages are drawn again. */
+  private downloadErrors = new Map<string, string>();
 
   constructor(private readonly port: FilesPort) {
     this.cache = new PreviewCache(port.media, PREVIEW_CACHE_BYTES);
@@ -174,18 +183,27 @@ export class Files {
       const sniff = classify(await headOf(blob));
       if ("refused" in sniff) return this.refuse(channel, d, NOT_ACCEPTED);
       if (sniff.class === "audio") return this.refuse(channel, d, "Audio files are not accepted yet.");
-      let { class: cls, mime } = sniff;
+      const { class: cls, mime } = sniff;
       if (cls === "image" && mime !== "image/gif") {
-        const out = await this.port.media.reencode(blob, mime);
-        if (!out) return this.refuse(channel, d, "This browser could not read the image, so its location and camera data could not be removed.");
-        const again = classify(await headOf(out));
-        if (!("class" in again) || again.class !== "image") return this.refuse(channel, d, "This browser could not read the image, so its location and camera data could not be removed.");
-        const bytes = scrub(new Uint8Array(await out.arrayBuffer()), again.mime);
-        blob = new Blob([bytes as BlobPart], { type: again.mime });
-        // Safari encodes WebP as PNG: the name follows the bytes.
-        if (again.mime !== mime) d.name = downloadName(d.name, again.mime);
-        mime = again.mime;
-        d.note = "location and camera data removed";
+        let bytes: Uint8Array = new Uint8Array(await blob.arrayBuffer());
+        let removed = false;
+        // Only a JPEG the camera stored sideways is redrawn, so it is upright once its EXIF is gone.
+        if (mime === "image/jpeg" && jpegOrientation(bytes) !== 1) {
+          const out = await this.port.media.rotate(blob, MAX_ROTATE_PIXELS);
+          if (!out) return this.refuse(channel, d, NOT_PREPARED);
+          bytes = new Uint8Array(await out.arrayBuffer());
+          const again = classify(bytes.subarray(0, SNIFF_BYTES));
+          if (!("class" in again) || again.mime !== mime) return this.refuse(channel, d, NOT_PREPARED);
+          removed = true;
+        }
+        // The type never changes: the container is rewritten without its metadata (strip.ts).
+        const stripped = stripMetadata(bytes, mime);
+        if (stripped) {
+          bytes = stripped.bytes;
+          removed ||= stripped.removed;
+        }
+        blob = new Blob([bytes as BlobPart], { type: mime });
+        if (removed) d.note = "location and camera data removed";
       }
       const cap = capFor(cls, mime);
       if (blob.size > cap) return this.refuse(channel, d, humanSize(blob.size) + " is over the relay's " + humanSize(cap) + " limit for " + cls + " files.");
@@ -249,7 +267,7 @@ export class Files {
         if (d.state === "ready") d.descriptor = null;
       } catch (e) {
         d.state = "failed";
-        d.error = e instanceof RefusedError || e instanceof ExtensionError || e instanceof MismatchError ? errorText(e, "upload")
+        d.error = e instanceof RefusedError || e instanceof ExtensionError || e instanceof MismatchError || e instanceof RedirectedError ? errorText(e, "upload")
           : e instanceof Error && e.message !== "network" && e.message !== "aborted" ? e.message : UPLOAD_NETWORK;
       }
       this.render(channel);
@@ -292,7 +310,7 @@ export class Files {
     const red = d.state === "refused" || d.state === "failed" || off;
     const li = this.el("li", { class: "chip" + (red ? " bad" : d.state === "uploaded" ? " done" : d.state === "uploading" || d.state === "checking" ? " busy" : ""), "data-chip": String(d.id) });
     li.appendChild(d.thumb ? this.el("img", { class: "chip-thumb", src: d.thumb, alt: "" }) : this.el("span", { class: "chip-icon", "aria-hidden": "true" }, d.cls === "video" ? "▶" : "📄"));
-    const name = this.port.visible(d.name);
+    const name = this.port.visible(displayName(d.name));
     li.appendChild(this.el("span", { class: "chip-text" },
       this.el("span", { class: "chip-name", title: name }, shortName(name)),
       this.el("span", { class: "chip-size" }, humanSize(d.blob?.size ?? d.size)),
@@ -331,6 +349,22 @@ export class Files {
     this.limiter.reset();
     this.loads.clear();
     this.failed.clear();
+    this.downloadErrors.clear();
+  }
+
+  /**
+   * The team's setting changed (§4.1): previews of a type it no longer allows are revoked at once;
+   * chat.ts draws their rows again as "turned off in this team".
+   */
+  settingChanged(channel: string): void {
+    if (channel !== this.channel) return;
+    const allowed = this.port.allowed(channel);
+    if (allowed) this.cache.dropWhere((tag) => tag !== "" && !allowed.has(tag as Class));
+  }
+
+  private turnedOff(cls: Class): boolean {
+    const allowed = this.channel ? this.port.allowed(this.channel) : null;
+    return !!allowed && !allowed.has(cls);
   }
 
   /** Previews held in memory, for the tests. */
@@ -342,24 +376,26 @@ export class Files {
   attachments(e: Event, channel: string): HTMLElement | null {
     const list = imetas(e, this.port.relayUrl);
     if (!list.length) return null;
+    this.channel = channel;
     const allowed = this.port.allowed(channel);
     const box = this.el("div", { class: "files" });
     let note = false;
-    for (const a of list) {
+    list.forEach((a, i) => {
       if (!a) box.appendChild(this.el("p", { class: "file-row invalid" }, "[attachment, invalid]"));
       else if (allowed && !allowed.has(a.class)) box.appendChild(this.el("p", { class: "file-row off" }, "[" + a.class + ", turned off in this team]"));
-      else if (a.class === "image" && IMAGE_MIMES.includes(a.m)) box.appendChild(this.imageBox(a));
+      else if (a.class === "image" && IMAGE_MIMES.includes(a.m) && a.size <= MAX_BROWSER_DOWNLOAD_BYTES) box.appendChild(this.imageBox(a));
       else {
-        box.appendChild(this.fileRow(a));
+        // The CLI's index counts every imeta of the message, from 1.
+        box.appendChild(this.fileRow(a, "maxplayer team fetch " + channel + " " + e.id + (list.length > 1 ? " " + (i + 1) : "")));
         note = true;
       }
-    }
+    });
     if (note) box.appendChild(this.el("p", { class: "fine files-note" }, FILES_NOTE));
     return box;
   }
 
   private shownName(a: Imeta): string {
-    return this.port.visible(a.filename ?? "file");
+    return this.port.visible(displayName(a.filename));
   }
 
   private local(): boolean {
@@ -424,17 +460,23 @@ export class Files {
     return fig;
   }
 
-  private fileRow(a: Imeta): HTMLElement {
+  private fileRow(a: Imeta, command: string): HTMLElement {
     const name = this.shownName(a);
     const icon = this.el("span", { class: "file-icon", "aria-hidden": "true" }, a.class === "video" ? "▶" : "📄");
-    const err = this.el("p", { class: "error", role: "alert", hidden: true });
+    const failed = this.downloadErrors.get(a.x);
+    const err = this.el("p", { class: "error", role: "alert", hidden: !failed }, failed ?? "");
+    const text = this.el("span", { class: "file-text" },
+      this.el("span", { class: "file-name", title: NAME_TITLE + ": " + name }, shortName(name)),
+      this.el("span", { class: "file-type", title: "Type given by the relay" }, shortName(this.port.visible(typeInWords(a.m)))),
+      this.el("span", { class: "file-size" }, humanSize(a.size)));
+    // A download is held in memory to be hashed before it is saved: past the ceiling, the CLI (§4.2).
+    if (a.size > MAX_BROWSER_DOWNLOAD_BYTES) {
+      const copy = this.el("button", { type: "button", class: "btn ghost sm", onclick: () => void this.copy(command, copy) }, "Copy");
+      return this.el("div", { class: "file-row too-large" + (a.class === "video" ? " video" : ""), "data-x": a.x }, icon, text,
+        this.el("p", { class: "fine file-cli" }, TOO_LARGE + ": ", this.el("code", { class: "cli" }, command), " ", copy));
+    }
     const button = this.el("button", { type: "button", class: "btn sm", onclick: () => void this.download(a, button, err) }, "Download");
-    const row = this.el("div", { class: "file-row" + (a.class === "video" ? " video" : ""), "data-x": a.x }, icon,
-      this.el("span", { class: "file-text" },
-        this.el("span", { class: "file-name", title: NAME_TITLE + ": " + name }, shortName(name)),
-        this.el("span", { class: "file-type", title: "Type given by the relay" }, shortName(this.port.visible(typeInWords(a.m)))),
-        this.el("span", { class: "file-size" }, humanSize(a.size))),
-      button, err);
+    const row = this.el("div", { class: "file-row" + (a.class === "video" ? " video" : ""), "data-x": a.x }, icon, text, button, err);
     if (a.class === "video" && a.thumb && this.local()) {
       this.port.media.whenVisible(row, () => void this.loadThumb(a).then((url) => {
         icon.replaceWith(this.el("span", { class: "video-still" }, this.el("img", { class: "thumb", src: url, alt: "" }), this.el("span", { class: "play", "aria-hidden": "true" }, "▶")));
@@ -463,19 +505,35 @@ export class Files {
     dialog.showModal();
   }
 
-  /** "Download" (§3.3): fetched, checked, and saved as octet-stream under a safe name. */
+  private async copy(text: string, button: HTMLButtonElement): Promise<void> {
+    try {
+      await this.port.doc.defaultView!.navigator.clipboard.writeText(text);
+      button.textContent = "Copied";
+    } catch {
+      button.textContent = "Select and copy";
+    }
+  }
+
+  /** "Download" (§3.3): fetched, checked (hash, size, type), and saved as octet-stream under a safe name. */
   async download(a: Imeta, button: HTMLButtonElement, err: HTMLElement): Promise<void> {
     if (this.downloading.has(a.x)) return;
     this.downloading.add(a.x);
     button.disabled = true;
     button.textContent = "Downloading…";
     err.hidden = true;
+    this.downloadErrors.delete(a.x);
     try {
-      const { parts } = await this.fetchBlob(a);
+      const { parts, head } = await this.fetchBlob(a);
+      if (!sameType(head, a.m)) throw new TypeMismatchError();
       this.port.media.save(this.port.doc, new Blob(parts as BlobPart[], { type: "application/octet-stream" }), downloadName(a.filename, a.m));
     } catch (e) {
-      err.textContent = errorText(e, "download");
-      err.hidden = false;
+      const why = errorText(e, "download");
+      this.downloadErrors.set(a.x, why);
+      // The row may have been drawn again meanwhile: show it on whichever is on screen.
+      for (const el of [err, ...this.port.doc.querySelectorAll<HTMLElement>('.file-row[data-x="' + a.x + '"] p.error')]) {
+        el.textContent = why;
+        el.hidden = false;
+      }
     } finally {
       this.downloading.delete(a.x);
       button.disabled = false;
@@ -485,8 +543,8 @@ export class Files {
 
   private async fetchBlob(a: Imeta): Promise<{ parts: Uint8Array[]; head: Uint8Array }> {
     const url = mediaUrl(a.url, this.port.relayUrl);
-    // Never past the type's upload cap: a size above it cannot be a stored blob.
-    if (!url || a.size > downloadCap(a.class, a.m)) throw new MismatchError();
+    // Never past the type's upload cap (a size above it cannot be a stored blob), nor the browser's ceiling.
+    if (!url || a.size > downloadCap(a.class, a.m) || a.size > MAX_BROWSER_DOWNLOAD_BYTES) throw new MismatchError();
     const auth = await blossomAuth(this.port.signer(), "get", a.x, this.port.relayUrl, this.port.now());
     return fetchVerified(this.port.fetch, url, auth, a.x, a.size);
   }
@@ -501,10 +559,10 @@ export class Files {
     const p = new Promise<string>((resolve, reject) => this.limiter.add(async () => {
       try {
         const { parts, head } = await this.fetchBlob(a);
-        if (!sniffsAs(head, a.m)) throw new MismatchError();
-        if (gen !== this.gen) throw new Error("stale");
+        if (!IMAGE_MIMES.includes(a.m) || !sameType(head, a.m)) throw new TypeMismatchError();
+        if (gen !== this.gen || this.turnedOff(a.class)) throw new Error("stale");
         // Only now, and only with the exact type m names, does it become something an <img> shows.
-        resolve(this.cache.put(a.x, new Blob(parts as BlobPart[], { type: a.m })));
+        resolve(this.cache.put(a.x, new Blob(parts as BlobPart[], { type: a.m }), a.class));
       } catch (e) {
         reject(e);
       }
@@ -535,8 +593,8 @@ export class Files {
         const bytes = await fetchThumb(this.port.fetch, url, auth);
         const s = classify(bytes.subarray(0, 64));
         if (!("class" in s) || !THUMB_MIMES.includes(s.mime)) throw new MismatchError();
-        if (gen !== this.gen) throw new Error("stale");
-        resolve(this.cache.put(key, new Blob([bytes as BlobPart], { type: s.mime })));
+        if (gen !== this.gen || this.turnedOff(a.class)) throw new Error("stale");
+        resolve(this.cache.put(key, new Blob([bytes as BlobPart], { type: s.mime }), a.class));
       } catch (e) {
         reject(e);
       }

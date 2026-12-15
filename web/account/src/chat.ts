@@ -548,6 +548,8 @@ export class ChatPage {
     this.updateStarter();
     // The team's attachment setting or my role changed: rows "turned off in this team" and red chips follow.
     if (this.room && this.settingKey(this.room.channel) !== setting) {
+      // Previews of a type just turned off are revoked before their rows are drawn again.
+      this.files.settingChanged(this.room.channel);
       this.renderMessages();
       this.files.refresh(this.room.channel);
     }

@@ -12,6 +12,7 @@ import { ChatPage } from "../src/chat.ts";
 import { IMAGE_MIMES } from "../src/attachments.ts";
 import { KeyStore } from "../src/store.ts";
 import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
+import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, includes, mp4, taggedWebp } from "./media-fixtures.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
@@ -155,7 +156,7 @@ test("upload: stripped image and a PDF, progress on the chip, then one kind 9 wi
     drop(h, [new File([PDF as BlobPart], "report.pdf", { type: "application/pdf" })]);
     await h.until(() => ready(h, 2), "two chips checked");
     assert.match(h.text(), /location and camera data removed/);
-    assert.deepEqual(h.media.reencoded, ["image/png"], "the PNG went through the canvas");
+    assert.deepEqual(h.media.rotated, [], "a PNG is rewritten, never redrawn");
     submit(h.q("form.send"));
     await h.until(() => h.qa("progress.chip-progress").length === 1, "progress");
     // The fake relay reports half the bytes, then holds the upload.
@@ -172,7 +173,8 @@ test("upload: stripped image and a PDF, progress on the chip, then one kind 9 wi
     assert.deepEqual(ev.tags[0], ["h", TEAM]);
     const [img, pdf] = h.blossom.uploads;
     assert.ok(!new TextDecoder().decode(img!.bytes).includes("pHYs"), "the relay gets the image without its metadata chunk");
-    assert.equal(img!.contentType, "image/png");
+    assert.equal(img!.contentType, "image/png", "Content-Type is the sniffed MIME");
+    assert.equal(pdf!.contentType, "application/octet-stream", "never the browser's guess from the name");
     assert.deepEqual(ev.tags.slice(1), [
       ["imeta", "url " + MEDIA + img!.x + ".png", "m image/png", "x " + img!.x, "size " + img!.bytes.length, "dim 4x3", "blurhash LEHV6nWB2yk8pyo0adR*.7kCMdnj", "filename cat.png"],
       ["imeta", "url " + MEDIA + pdf!.x + ".pdf", "m application/pdf", "x " + pdf!.x, "size " + PDF.length, "filename report.pdf"],
@@ -316,7 +318,7 @@ test("reading: a checked image is shown from a blob: URL with its exact type; th
     const frame = h.q<HTMLElement>(".image-frame");
     assert.equal(frame.style.width, "360px", "capped at 360 px, aspect kept");
     assert.equal(frame.style.height, "270px");
-    assert.match(h.q(".files .file-name").textContent!, /cat \\u\{202e\}\.png/, "the sender's name shown escaped");
+    assert.equal(h.q(".files .file-name").textContent, "cat .png", "the sender's bidi override removed");
     assert.equal(h.q(".files .file-name").getAttribute("title")!.startsWith("Name chosen by the sender"), true);
     h.q<HTMLButtonElement>(".image-open").click();
     const box = h.q("dialog.lightbox");
@@ -324,7 +326,7 @@ test("reading: a checked image is shown from a blob: URL with its exact type; th
     (box.querySelector("button.primary") as HTMLButtonElement).click();
     await h.until(() => h.media.saved.length === 1, "saved");
     assert.equal(h.media.saved[0]!.blob.type, "application/octet-stream");
-    assert.equal(h.media.saved[0]!.name, "cat _.png".replace("_", "\u202e"));
+    assert.equal(h.media.saved[0]!.name, "cat .png");
     imagesAreImages(h);
   } finally {
     page.stop();
@@ -347,7 +349,9 @@ test("a hash mismatch on download shows the error and no image; a non-image unde
   });
   try {
     await h.until(() => h.qa(".image-status.error").length === 2, "both refused");
-    for (const s of h.qa(".image-status.error")) assert.match(s.textContent!, /This file does not match the message\./);
+    const why = h.qa(".image-status.error").map((s) => s.textContent!);
+    assert.ok(why.some((t) => /This file does not match the message\./.test(t)), "hash mismatch");
+    assert.ok(why.some((t) => /This file is not what the message says\./.test(t)), "a PDF under image/png");
     assert.equal(h.qa(".files img").length, 0, "no image");
     assert.ok([...h.media.urls.values()].every((b) => IMAGE_MIMES.includes(b.type)), "no blob: URL for bytes that did not check out");
     assert.deepEqual(h.blossom.gets.sort(), [MEDIA + x1 + ".png", MEDIA + x2 + ".png"].sort());
@@ -519,6 +523,202 @@ test("new team: the attachment boxes start unticked; ticked ones go out as a 900
     assert.ok(h.relay.published.indexOf(create) < h.relay.published.indexOf(setting));
     assert.deepEqual(setting.tags, [["h", create.tags[0]![1]!], ["attachments", "image"]]);
     assert.equal(setting.pubkey, me);
+  } finally {
+    page.stop();
+  }
+});
+
+// ---------------------------------------------------------------- spec review r1: strip, names, ceiling, redirects
+
+test("a sideways phone photo is redrawn under 16 MP and stripped; an upright one is only stripped; types and names stay", async () => {
+  const { h, page } = await open();
+  try {
+    // What the canvas gives back: a new JPEG (an Adobe header here), which is stripped too.
+    h.media.rotateTo = new Uint8Array([0xff, 0xd8, ...ADOBE, ...cameraJpeg(1).subarray(2)]);
+    paste(h, [new File([cameraJpeg(6) as BlobPart], "IMG_0001.jpg"), new File([cameraJpeg(1) as BlobPart], "IMG_0002.jpg")]);
+    await h.until(() => ready(h, 2), "chips");
+    assert.deepEqual(h.media.rotated, [16_000_000], "only the sideways one is redrawn, capped at 16 MP");
+    assert.equal((h.text().match(/location and camera data removed/g) ?? []).length, 2);
+    submit(h.q("form.send"));
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
+    assert.equal(h.blossom.uploads.length, 2);
+    for (const u of h.blossom.uploads) {
+      assert.equal(u.type, "image/jpeg");
+      assert.equal(u.contentType, "image/jpeg");
+      for (const s of ["Exif", "GPS", "xmpmeta", "ICC_PROFILE", "trailing"]) assert.ok(!includes(u.bytes, s), s + " gone");
+    }
+    assert.deepEqual(h.blossom.uploads[0]!.bytes, new Uint8Array([0xff, 0xd8, ...ADOBE, ...cleanJpeg().subarray(2)]), "the redrawn one, stripped");
+    assert.deepEqual(h.blossom.uploads[1]!.bytes, cleanJpeg(), "the upright one is the camera's scans, untouched");
+    const names = h.relay.published.find((e) => e.kind === 9)!.tags.filter((t) => t[0] === "imeta").map((t) => t.find((f) => f.startsWith("filename "))!);
+    assert.deepEqual(names, ["filename IMG_0001.jpg", "filename IMG_0002.jpg"]);
+  } finally {
+    page.stop();
+  }
+});
+
+test("a photo the canvas cannot redraw: This photo could not be prepared, and nothing is uploaded", async () => {
+  const { h, page } = await open();
+  try {
+    h.media.cannotRotate = true;
+    paste(h, [new File([cameraJpeg(6) as BlobPart], "IMG_0003.jpg")]);
+    await h.until(() => h.text().includes("This photo could not be prepared."), "refused");
+    assert.ok(h.q(".chip.bad"));
+    submit(h.q("form.send"));
+    await tick();
+    assert.equal(h.blossom.uploads.length, 0);
+    assert.equal(kind9(h).length, 0);
+  } finally {
+    page.stop();
+  }
+});
+
+test("an animated WebP keeps its frames and loses its ICC profile, EXIF and XMP, without a canvas", async () => {
+  const { h, page } = await open();
+  try {
+    paste(h, [new File([taggedWebp() as BlobPart], "loop.webp")]);
+    await h.until(() => ready(h, 1), "chip");
+    submit(h.q("form.send"));
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
+    assert.deepEqual(h.media.rotated, []);
+    const [u] = h.blossom.uploads;
+    assert.equal(u!.contentType, "image/webp");
+    assert.deepEqual(u!.bytes, cleanWebp());
+    assert.ok(h.relay.published.find((e) => e.kind === 9)!.tags[1]![1]!.endsWith(".webp"));
+  } finally {
+    page.stop();
+  }
+});
+
+test("an upload answered from another address (XHR followed a redirect) is not used and nothing is posted", async () => {
+  const { h, page } = await open();
+  try {
+    h.blossom.redirectUploadTo = "https://evil.example/upload";
+    paste(h, [new File([PDF as BlobPart], "report.pdf")]);
+    await h.until(() => ready(h, 1), "chip");
+    submit(h.q("form.send"));
+    await h.until(() => h.text().includes("The upload was answered from another address, so it was not used."), "refused");
+    assert.equal(kind9(h).length, 0);
+    h.blossom.redirectUploadTo = null;
+    submit(h.q("form.send"));
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted on the next Send");
+  } finally {
+    page.stop();
+  }
+});
+
+test("video: the descriptor's duration goes into the imeta", async () => {
+  const { h, page } = await open();
+  try {
+    h.blossom.descriptor = (d) => (d.type === "video/mp4" ? { ...d, duration: 12.5, thumb: "https://relay.maxplayer.ai/media/" + d.sha256 + ".thumb.jpg" } : d);
+    paste(h, [new File([mp4() as BlobPart], "clip.mp4")]);
+    await h.until(() => ready(h, 1), "chip");
+    submit(h.q("form.send"));
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
+    const tag = h.relay.published.find((e) => e.kind === 9)!.tags[1]!;
+    assert.equal(h.blossom.uploads[0]!.contentType, "video/mp4");
+    assert.ok(tag.includes("duration 12.5"), JSON.stringify(tag));
+    assert.ok(tag.includes("m video/mp4"));
+  } finally {
+    page.stop();
+  }
+});
+
+test("a file over 200 MB is not downloaded in the browser: the row gives the maxplayer team fetch command", async () => {
+  const big = 300 * 1024 * 1024;
+  let id = "";
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      const x = hex(mp4(9));
+      const ev = fileMsg(alice, TEAM, "the long take", [imeta(x, "video/mp4", big, "mp4", "filename take.mp4")], T - 10);
+      id = ev.id;
+      h.relay.events.push(ev);
+    },
+  });
+  try {
+    await h.until(() => h.qa(".file-row.too-large").length === 1, "row");
+    const row = h.q(".file-row.too-large");
+    assert.match(row.textContent!, /Too large for the browser: use maxplayer team fetch/);
+    assert.equal(row.querySelector("code")!.textContent, "maxplayer team fetch " + TEAM + " " + id);
+    assert.ok(![...row.querySelectorAll("button")].some((b) => b.textContent === "Download"));
+    await tick();
+    assert.deepEqual(h.blossom.gets, []);
+  } finally {
+    page.stop();
+  }
+});
+
+test("a download whose bytes are another type than m is refused and nothing is saved", async () => {
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      const x = h.blossom.put(cleanPng(), "application/pdf");
+      h.relay.events.push(fileMsg(alice, TEAM, "", [imeta(x, "application/pdf", cleanPng().length, "pdf", "filename report.pdf")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".file-row").length === 1, "row");
+    h.button("Download").click();
+    await h.until(() => h.text().includes("This file is not what the message says."), "refused");
+    assert.equal(h.media.saved.length, 0);
+    assert.equal(h.blossom.gets.length, 1);
+  } finally {
+    page.stop();
+  }
+});
+
+test("a script saves as .bin under its name without bidi or zero-width characters", async () => {
+  const SH = new TextEncoder().encode("#!/bin/sh\necho hello\n");
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      const x = h.blossom.put(SH, "application/octet-stream");
+      h.relay.events.push(fileMsg(alice, TEAM, "", [imeta(x, "application/octet-stream", SH.length, "bin", "filename run\u200b\u202e.sh")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".file-row").length === 1, "row");
+    assert.equal(h.q(".file-row .file-name").textContent, "run.sh");
+    h.button("Download").click();
+    await h.until(() => h.media.saved.length === 1, "saved");
+    assert.equal(h.media.saved[0]!.name, "run.sh.bin");
+    assert.equal(h.media.saved[0]!.blob.type, "application/octet-stream");
+  } finally {
+    page.stop();
+  }
+});
+
+test("a relative /media/ URL is fetched from the relay, and a dim that is not two numbers gets the 4:3 box", async () => {
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      const x = h.blossom.put(stored(3), "image/png");
+      h.relay.events.push(fileMsg(alice, TEAM, "", [["imeta", "url /media/" + x + ".png", "m image/png", "x " + x, "size " + stored(3).length, "dim 800x600;position:fixed"]], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".files img.preview").length === 1, "preview");
+    assert.ok(h.blossom.gets.every((u) => u.startsWith("https://relay.maxplayer.ai/media/")));
+    assert.ok(!h.fetched.some((u) => u.startsWith("https://account.maxplayer.ai")), "never against the page's origin");
+    const frame = h.q<HTMLElement>(".image-frame");
+    assert.equal(frame.style.width, "320px");
+    assert.equal(frame.style.height, "240px");
+    assert.ok(!frame.getAttribute("style")!.includes("fixed"));
+  } finally {
+    page.stop();
+  }
+});
+
+test("an owner turning images off: rows become turned off and their previews are revoked at once", async () => {
+  const { h, page, relaySk } = await open({
+    before: ({ h, alice }) => {
+      const x = h.blossom.put(stored(4), "image/png");
+      h.relay.events.push(fileMsg(alice, TEAM, "pic", [imeta(x, "image/png", stored(4).length, "png")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".files img.preview").length === 1, "preview");
+    const src = h.q(".files img.preview").getAttribute("src")!;
+    h.relay.inject(relayEvent(relaySk, 39000, [["d", TEAM], ["name", "Crew aa"], ["private"], ["closed"], ["attachments", "file"]], T + 10));
+    await h.until(() => h.text().includes("[image, turned off in this team]"), "turned off");
+    assert.ok(h.media.revoked.includes(src), "the preview's blob: URL is revoked");
+    assert.equal(h.qa(".files img").length, 0);
   } finally {
     page.stop();
   }

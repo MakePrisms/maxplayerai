@@ -29,6 +29,10 @@ export const SNIFF_BYTES = 64 * 1024;
 export const AUTO_PREVIEW_BYTES = 10 * 1024 * 1024;
 /** The preview cache's budget (§5). */
 export const PREVIEW_CACHE_BYTES = 200 * 1024 * 1024;
+/** The most one download holds in memory to hash it before saving (§4.2); bigger ones go to the CLI. */
+export const MAX_BROWSER_DOWNLOAD_BYTES = 200 * 1024 * 1024;
+/** The canvas rotating a photo is kept under this (the iOS Safari canvas limit, §4.3 step 2). */
+export const MAX_ROTATE_PIXELS = 16 * 1000 * 1000;
 /** Downloads at a time for automatic previews (§5). */
 export const MAX_CONCURRENT_DOWNLOADS = 3;
 /** File names and MIME on screen are cut to this many characters (§3.2). */
@@ -132,11 +136,21 @@ export function isLocalThumbUrl(thumb: string, relay: string, x: string): boolea
   return hex64(x) && /^[a-z0-9]{1,8}$/.test(after.slice(".thumb.".length));
 }
 
-/** A path on the media origin: `/media/<x>.<ext>` from either form of a checked URL. */
+/**
+ * The absolute URL of a checked media path, always on the relay's own origin (§4.1): a relative
+ * `/media/…` resolves against the relay, never against the page's origin.
+ */
 export function mediaUrl(url: string, relay: string): string | null {
   const origin = mediaOrigin(relay);
   if (!origin) return null;
-  return url.startsWith("/") ? origin + url : url.startsWith(origin + "/") ? url : null;
+  if (!url.startsWith("/media/") && !url.startsWith(origin + "/media/")) return null;
+  let u: URL;
+  try {
+    u = new URL(url, origin + "/");
+  } catch {
+    return null;
+  }
+  return u.origin === origin && u.pathname.startsWith("/media/") ? u.href : null;
 }
 
 /** One attachment of a message, after the §4.1 rules. */
@@ -191,16 +205,16 @@ export function imetas(e: Pick<Event, "tags">, relay: string): Array<Imeta | nul
   return e.tags.filter((t) => t[0] === "imeta").map((t) => parseImeta(t.slice(1), relay));
 }
 
-/** `dim` as width and height, when it reads as `<w>x<h>` with both positive. */
+/** `dim` as two numbers, only when it is exactly `^[1-9]\d{0,4}x[1-9]\d{0,4}$` (§4.1). */
 export function parseDim(dim: string | null): { w: number; h: number } | null {
-  const m = dim?.match(/^([1-9][0-9]{0,5})x([1-9][0-9]{0,5})$/);
+  const m = typeof dim === "string" ? /^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$/.exec(dim) : null;
   return m ? { w: Number(m[1]), h: Number(m[2]) } : null;
 }
 
-/** A preview box from `dim`: at most 360×360 CSS px, aspect kept; a square without one. */
+/** A preview box from `dim`: at most 360×360 CSS px, aspect kept; 4:3 without a usable one. */
 export function previewBox(dim: string | null, max = 360): { w: number; h: number } {
   const d = parseDim(dim);
-  if (!d) return { w: 240, h: 240 };
+  if (!d) return { w: 320, h: 240 };
   const scale = Math.min(1, max / d.w, max / d.h);
   return { w: Math.max(1, Math.round(d.w * scale)), h: Math.max(1, Math.round(d.h * scale)) };
 }
@@ -297,6 +311,16 @@ export function sniffsAs(head: Uint8Array, mime: string): boolean {
   return "class" in s && s.class === "image" && s.mime === mime;
 }
 
+/**
+ * Whether a download's first bytes classify to the type `m` names (§4.2, fetch spec §4.5): the
+ * same class, and for images and video the same MIME. Bytes the classifier refuses never match.
+ */
+export function sameType(head: Uint8Array, m: string): boolean {
+  const s = classify(head);
+  if ("refused" in s || s.class !== classOfMime(m)) return false;
+  return s.class === "image" || s.class === "video" ? s.mime === m : true;
+}
+
 // ---------------------------------------------------------------- names and sizes
 
 function wellFormed(s: string): string {
@@ -319,30 +343,55 @@ export function sanitizeFilename(name: string): string {
   return rustTrim(out) === "" ? "file" : out;
 }
 
-/** The extension a downloaded file is saved with, from the relay's MIME (extension). */
-export function extensionFor(mime: string): string {
-  switch (mime) {
-    case "image/png": return "png";
-    case "image/jpeg": return "jpg";
-    case "image/gif": return "gif";
-    case "image/webp": return "webp";
-    case "video/mp4": return "mp4";
-    case "application/pdf": return "pdf";
-    default: return "bin";
-  }
+/**
+ * A sender's file name as the page shows and saves it (§3.3): sanitize_filename, then Unicode
+ * format characters (\p{Cf}: bidi overrides, zero-width marks) removed; `file` if nothing is left.
+ */
+export function displayName(filename: string | null): string {
+  const name = sanitizeFilename(filename ?? "").replace(/\p{Cf}/gu, "");
+  return rustTrim(name) === "" ? "file" : name;
 }
 
+/** The extension a download takes from the relay's MIME (§3.3), or null for a MIME not in the map. */
+const EXTENSIONS: Record<string, string> = {
+  "image/png": "png",
+  "image/jpeg": "jpg",
+  "image/gif": "gif",
+  "image/webp": "webp",
+  "video/mp4": "mp4",
+  "application/pdf": "pdf",
+  "application/zip": "zip",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document": "docx",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "xlsx",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "pptx",
+  "application/vnd.oasis.opendocument.text": "odt",
+  "application/vnd.oasis.opendocument.spreadsheet": "ods",
+  "application/vnd.oasis.opendocument.presentation": "odp",
+  "application/epub+zip": "epub",
+  "text/plain": "txt",
+  "text/csv": "csv",
+  "application/json": "json",
+};
+
+export function extensionFor(mime: string): string | null {
+  return Object.prototype.hasOwnProperty.call(EXTENSIONS, mime) ? EXTENSIONS[mime]! : null;
+}
+
+/** Extensions a name may keep when the MIME is not in the map: plain data that nothing runs or renders. */
+const PLAIN_DATA = new Set(["txt", "md", "csv", "tsv", "json", "log", "yaml", "yml", "toml"]);
+
 /**
- * The name a download is saved under (§3.3): the sender's name, sanitized, with its extension
- * replaced by the MIME's when they differ; an unknown MIME keeps the name as it is.
+ * The name a download is saved under (§3.3): displayName, with the extension of the relay's MIME
+ * when it is in the map (`photo.png` sent as a PDF saves as `photo.pdf`); for any other MIME the
+ * name keeps a plain-data extension, else `.bin` is appended (`run.sh` → `run.sh.bin`).
  */
 export function downloadName(filename: string | null, mime: string): string {
-  const name = sanitizeFilename(filename ?? "");
-  const ext = extensionFor(mime);
-  if (ext === "bin") return name;
+  const name = displayName(filename);
   const dot = name.lastIndexOf(".");
   const base = dot > 0 ? name.slice(0, dot) : name;
   const have = dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
+  const ext = extensionFor(mime);
+  if (ext === null) return PLAIN_DATA.has(have) ? name : name + ".bin";
   if (have === ext || (ext === "jpg" && have === "jpeg")) return name;
   return base + "." + ext;
 }
