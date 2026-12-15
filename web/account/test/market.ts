@@ -21,6 +21,7 @@ export interface MarketOptions {
   unsafe?: (answer: string) => number;
   /** Refuse the first follow-up with session_expired, as a seller that dropped the parked session. */
   expireFollowUp?: boolean;
+  fileTurn?: number;
   /** Milliseconds the seller "works" before answering a turn. */
   delayMs?: number;
 }
@@ -48,7 +49,12 @@ export class FakeMarket {
   provisions: Array<{ job: string; selected: boolean }> = [];
   /** Review requests the service took: the parsed request and its inner event. */
   reviews: Array<{ request: any; event: Event }> = [];
+  prompts: string[] = [];
   questions: string[] = [];
+
+  private question(prompt: string): string {
+    return prompt.replace(/^Team chat: [^\n]+\n\n/, "");
+  }
   closed: string[] = [];
   private held: Event[] | null = null;
   private expired = false;
@@ -114,7 +120,8 @@ export class FakeMarket {
       const task = this.sellerBodies.get(tag(ev, "content-commitment") ?? "");
       if (!task || task.type !== "task" || task.job_id !== job || !hasTag(ev, "visibility", "private")) return;
       this.jobs.set(job, { offer: ev, buyer: ev.pubkey, award: null, last: null, history: [], turns: 0 });
-      this.questions.push(task.text);
+      this.prompts.push(task.text);
+      this.questions.push(this.question(task.text));
       const tags = this.body("claim_details", job, ev, null, ev.pubkey, "Free session.", at);
       this.publish({ kind: 3402, tags: [["t", "maxplayer"], ["v", "2"], ["job", job], ["e", ev.id, "", "root"], ["p", ev.pubkey],
         ["status", "processing"], ["payment", "none"], ["session", "1"], ...tags] }, at);
@@ -125,7 +132,7 @@ export class FakeMarket {
     if (ev.kind === 3405 && hasTag(ev, "p", this.seller) && !job.award) {
       job.award = ev;
       const task = this.sellerBodies.get(tag(job.offer, "content-commitment")!)!;
-      return this.later(() => this.answer(job, task.text, null, at));
+      return this.later(() => this.answer(job, this.question(task.text), null, at));
     }
     if (ev.kind === 3412 && tag(ev, "status") === "close") {
       this.closed.push(tag(ev, "job")!);
@@ -135,14 +142,15 @@ export class FakeMarket {
       const body = this.sellerBodies.get(tag(ev, "content-commitment") ?? "");
       const reply = ev.tags.find((t) => t[0] === "e" && t[3] === "reply")?.[1];
       if (!body || body.type !== "follow_up" || body.award_id !== job.award?.id || reply !== job.last?.id || Number(tag(ev, "turn")) !== job.turns + 1) return;
-      this.questions.push(body.text);
+      this.prompts.push(body.text);
+      this.questions.push(this.question(body.text));
       if (this.opts.expireFollowUp && !this.expired) {
         this.expired = true;
         this.publish({ kind: 3404, tags: [["t", "maxplayer"], ["v", "2"], ["job", tag(ev, "job")!], ["e", job.offer.id, "", "root"], ["e", ev.id, "", "reply"],
           ["p", job.buyer], ["status", "refusal"], ["reason_code", "session_expired"]] }, at);
         return;
       }
-      this.later(() => this.answer(job, body.text, ev, at));
+      this.later(() => this.answer(job, this.question(body.text), ev, at));
     }
   }
 
@@ -153,11 +161,14 @@ export class FakeMarket {
 
   private answer(job: Job, text: string, followUp: Event | null, at: number): void {
     const turn = job.turns + 1;
+    const delivery = this.opts.fileTurn === turn
+      ? [["delivery", "git"], ["repo", "https://example.org/job"], ["branch", "main"], ["commit", "a".repeat(40)]]
+      : [["delivery", "inline"]];
     const reply = (this.opts.answer ?? ((t, n, h) => n === 1 ? "Noted: " + t : "Earlier you said: " + h[0] + " | now: " + t))(text, turn, job.history);
     const jobId = tag(job.offer, "job")!;
     const tags = this.body("answer", jobId, job.offer, job.award, job.buyer, reply, at);
     job.last = this.publish({ kind: 3403, tags: [["t", "maxplayer"], ["v", "2"], ["job", jobId], ["e", job.offer.id, "", "root"],
-      ...(followUp ? [["e", followUp.id, "", "reply"]] : []), ["p", job.buyer], ["award", job.award!.id], ["delivery", "inline"],
+      ...(followUp ? [["e", followUp.id, "", "reply"]] : []), ["p", job.buyer], ["award", job.award!.id], ...delivery,
       ["amount", "0", "sat"], ["job-hash", jobHash(job.offer.id)], ...tags] }, at);
     job.history.push(text);
     job.turns = turn;
