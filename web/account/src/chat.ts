@@ -27,7 +27,7 @@ import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
 import { browserMedia } from "./media-browser.ts";
 import {
-  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
+  addressed, answerBody, answerPrefix, communityHandles, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
@@ -692,6 +692,7 @@ export class ChatPage {
       }
     }
     this.names = profileNames([...this.profiles.values()]);
+    this.updateHandles();
     this.renderMessages();
     // Experts' names (and so their handles) come from their profiles too.
     this.renderHeaderQuietly();
@@ -1678,6 +1679,7 @@ export class ChatPage {
       this.sellers.set(pubkey, e);
       fresh.push(e);
     }
+    if (fresh.length) this.updateHandles();
     this.communityReady = true;
     if (this.communitySearch || this.panel === "members") this.renderHeaderQuietly();
     this.refreshComposer();
@@ -1694,16 +1696,18 @@ export class ChatPage {
     return this.names.get(e.pubkey) ?? e.name;
   }
 
-  /** The @handle: from the marketplace name, unless it is empty or another expert's; then the catalog id. */
+  private handleOwners = new Map<string, string>();
+  private communityTags = new Map<string, string>();
+
+  private updateHandles(): void {
+    const reserved = new Set(this.official().flatMap(e => [e.id, this.expertHandle(e)]));
+    const names = new Map([...this.sellers.values()].map(e => [e.pubkey, this.expertName(e)]));
+    this.communityTags = communityHandles(names, reserved, this.handleOwners);
+  }
+
+  /** Official names and catalog ids take priority over community profiles. */
   expertHandle(e: Expert): string {
-    // A public profile cannot claim an official handle or redirect a mention by copying a name.
-    if (this.sellers.has(e.pubkey)) {
-      const slug = handleFor(this.expertName(e)) ?? "expert";
-      const suffix = e.pubkey.slice(0, 12);
-      const handle = slug.slice(0, 17) + "-" + suffix;
-      return this.official().some(x => this.expertHandle(x) === handle)
-        || [...this.sellers.keys()].some(key => key !== e.pubkey && key.startsWith(suffix)) ? e.id : handle;
-    }
+    if (this.sellers.has(e.pubkey)) return this.communityTags.get(e.pubkey) ?? e.id;
     const own = (x: Expert) => {
       const n = this.names.get(x.pubkey);
       return (n != null ? handleFor(n) : null) ?? x.id;

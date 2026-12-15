@@ -402,7 +402,7 @@ test("community: search, back, explicit mention only, private answer, reload and
   });
   let active = page;
   try {
-    const handle = "@pixel-" + market.seller.slice(0, 12);
+    const handle = "@pixel";
     h.button("Add an expert").click();
     assert.equal(h.qa(".expert-card").length, 0);
     h.button("All experts").click();
@@ -465,8 +465,8 @@ test("community: a copied official name cannot intercept an official mention", a
   try {
     h.button("Add an expert").click();
     h.button("All experts").click();
-    const handle = "@advisor-" + market.seller.slice(0, 12);
-    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === handle), "distinct handle");
+    await h.until(() => h.qa(".expert-handle").some(x => /^@advisor-[0-9]{4}$/.test(x.textContent!)), "distinct handle");
+    const handle = h.q(".expert-handle").textContent!;
     h.button("Add Advisor " + handle).click();
     await added(h);
     say(h, "@advisor official only");
@@ -484,7 +484,7 @@ test("community: Retry rechecks free availability and never stores a local roste
     h.button("Add an expert").click();
     h.button("All experts").click();
     await h.until(() => h.qa(".expert-card strong").some(x => x.textContent === "Pixel"), "free seller");
-    h.button("Add Pixel @pixel-" + market.seller.slice(0, 12)).click();
+    h.button("Add Pixel @pixel").click();
     await h.until(() => !!h.qa(".msg.roster.failed").length, "refused add");
     h.relay.refuse = null;
     const update = (tags: string[][], at: number) => h.relay.inject(finalizeEvent({ kind: 30340, created_at: at,

@@ -120,6 +120,39 @@ export function handleFor(name: string): string | null {
   return h && h.length <= 32 ? h : null;
 }
 
+/**
+ * Allocate mentions across the discovered catalog, not just the open team's roster.
+ * Remember past owners so a late profile cannot take over a tag already in a draft.
+ */
+export function communityHandles(names: Map<string, string>, reserved: Set<string>, owners: Map<string, string>): Map<string, string> {
+  const counts = new Map<string, number>();
+  const bases = new Map<string, string>();
+  for (const [key, name] of names) {
+    const base = handleFor(name) ?? "expert";
+    bases.set(key, base);
+    counts.set(base, (counts.get(base) ?? 0) + 1);
+  }
+  const handles = new Map<string, string>();
+  // Reserve even ambiguous bare names before allocating suffixes (e.g. a real "pixel-0042").
+  for (const key of [...bases.keys()].sort()) {
+    const base = bases.get(key)!;
+    const taken = (h: string) => reserved.has(h) || (owners.has(h) && owners.get(h) !== key);
+    let handle = base;
+    if (counts.get(base)! > 1 || taken(base)) {
+      const stem = base.slice(0, 27).replace(/-+$/, "");
+      const start = parseInt(key.slice(0, 8), 16) % 10000;
+      handle = "community-" + key; // Only if all 10,000 numeric choices are occupied.
+      for (let i = 0; i < 10000; i++) {
+        const candidate = stem + "-" + String((start + i) % 10000).padStart(4, "0");
+        if (!counts.has(candidate) && !taken(candidate)) { handle = candidate; break; }
+      }
+    }
+    owners.set(handle, key);
+    handles.set(key, handle);
+  }
+  return handles;
+}
+
 /** The seller heartbeat (kind 30340): a roster line's "a" tag names the expert's (rosterAddress). */
 export const HEARTBEAT_KIND = 30340;
 

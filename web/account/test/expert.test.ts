@@ -10,7 +10,7 @@ import * as nip19 from "nostr-tools/nip19";
 import { Connection } from "../src/connection.ts";
 import { localSigner } from "../src/signer.ts";
 import {
-  addressed, answerBody, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterTemplate, splitAnswer, teamRoster,
+  addressed, answerBody, communityHandles, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterTemplate, splitAnswer, teamRoster,
   type Expert, type ExpertPort, type SessionState,
 } from "../src/expert.ts";
 import { hasTag, tag } from "../src/private-job.ts";
@@ -267,4 +267,30 @@ test("roster lines: the newest line per expert decides; unknown keys and malform
   // Same second: the lower id wins, as the page orders messages.
   const tie = line(A, "added", 20, "a");
   assert.equal(teamRoster([drop, tie], EXPERTS).get(A.pubkey), tie);
+});
+
+test("community handles: plain names, normalized duplicates, numeric collisions and reserved ids", () => {
+  const a = "0000002a".padEnd(64, "a"), b = "0000002a".padEnd(64, "b");
+  const c = "c".repeat(64), d = "d".repeat(64), e = "e".repeat(64);
+  const names = new Map([[b, "Píxel"], [a, "Pixel"], [c, "pixel-0042"], [d, "presidio-bitcoin-mp"], [e, "Advisor"]]);
+  const tags = communityHandles(names, new Set(["advisor", "pixel-0043"]), new Map());
+  assert.equal(tags.get(d), "presidio-bitcoin-mp");
+  assert.equal(tags.get(c), "pixel-0042");
+  assert.equal(tags.get(a), "pixel-0044");
+  assert.equal(tags.get(b), "pixel-0045");
+  assert.match(tags.get(e)!, /^advisor-[0-9]{4}$/);
+  const added = [a, b].map(pubkey => ({ ...EXPERTS[0]!, pubkey }));
+  const handle = (x: Expert) => tags.get(x.pubkey)!;
+  assert.equal(addressed("@pixel hello", added, false, handle), null);
+  assert.deepEqual(addressed("@pixel-0045 hello", added, false, handle)?.experts, [added[1]]);
+});
+
+test("community handles: late profiles cannot take a previously shown mention", () => {
+  const a = "0000002a".padEnd(64, "a"), b = "b".repeat(64);
+  const owners = new Map<string, string>();
+  const tags = communityHandles(new Map([[a, "pixel"]]), new Set(["pixel"]), owners);
+  assert.equal(tags.get(a), "pixel-0042");
+  const next = communityHandles(new Map([[a, "pixel"], [b, "pixel-0042"]]), new Set(["pixel"]), owners);
+  assert.notEqual(next.get(b), "pixel-0042");
+  assert.notEqual(next.get(a), next.get(b));
 });
