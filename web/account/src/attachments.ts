@@ -514,13 +514,13 @@ export function imetaTag(d: Descriptor, filename: string, relay: string): string
 // ---------------------------------------------------------------- the team setting (setting spec §2)
 
 /**
- * The team's allowed types from the relay's 39000: null when the tag is missing (a relay without
- * the setting: upload and let the relay decide), else the known values it lists.
+ * The team's allowed types from the relay's 39000: the known values its `attachments` tag lists.
+ * No tag, or no 39000, is none: the relay treats a team without the setting as allowing nothing,
+ * and a team's 39000 signed before the relay had the setting carries no tag.
  */
-export function allowedTypes(meta: Pick<Event, "tags"> | undefined): Set<Class> | null {
+export function allowedTypes(meta: Pick<Event, "tags"> | undefined): Set<Class> {
   const tag = meta?.tags.find((t) => t[0] === "attachments");
-  if (!tag) return null;
-  return new Set(tag.slice(1).filter((v): v is Class => (CLASSES as readonly string[]).includes(v)));
+  return new Set((tag ?? []).slice(1).filter((v): v is Class => (CLASSES as readonly string[]).includes(v)));
 }
 
 /** Kind 9002 setting the team's types (`maxplayer team settings --attachments`), in the relay's order. */

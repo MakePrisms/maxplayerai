@@ -1464,9 +1464,9 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
 }
 
 /// MAXPLAYER: a team's attachment setting is the newest relay-signed channel metadata's
-/// `attachments` tag: absent tag = a relay without the setting, bare = none, values kept in the
+/// `attachments` tag: absent tag = none (as the relay reads it), bare = none, values kept in the
 /// relay's order and unknown ones dropped; another signer or channel never counts.
-/// Mutation: read the oldest metadata, or keep unknown values → RED.
+/// Mutation: read the oldest metadata, keep unknown values, or read an absent tag as no setting → RED.
 #[test]
 fn team_attachments_reads_the_newest_relay_signed_setting() {
     let (relay, forger) = (Keys::generate(), Keys::generate());
@@ -1478,16 +1478,16 @@ fn team_attachments_reads_the_newest_relay_signed_setting() {
     };
     assert_eq!(team_attachments(&[], &key, CH), None, "no metadata");
     let without = vec![meta(&relay, CH, vec![vec!["name", "crew"]], 100)];
-    assert_eq!(team_attachments(&without, &key, CH), Some(None), "a relay without the setting");
+    assert_eq!(team_attachments(&without, &key, CH), Some(vec![]), "no tag is none (a 39000 signed before the relay had the setting)");
     let events = vec![
         meta(&relay, CH, vec![vec!["attachments", "image"]], 100),
         meta(&relay, CH, vec![vec!["attachments", "file", "bogus", "image"]], 200),
         meta(&forger, CH, vec![vec!["attachments", "video"]], 300),
         meta(&relay, OTHER, vec![vec!["attachments", "audio"]], 300),
     ];
-    assert_eq!(team_attachments(&events, &key, CH), Some(Some(vec!["image".into(), "file".into()])));
+    assert_eq!(team_attachments(&events, &key, CH), Some(vec!["image".into(), "file".into()]));
     let none = vec![meta(&relay, CH, vec![vec!["attachments", "image"]], 100), meta(&relay, CH, vec![vec!["attachments"]], 200)];
-    assert_eq!(team_attachments(&none, &key, CH), Some(Some(vec![])));
+    assert_eq!(team_attachments(&none, &key, CH), Some(vec![]));
 }
 
 /// `--attachments`: a comma list of the four types without repeats, or `none` alone, returned in

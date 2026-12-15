@@ -222,9 +222,9 @@ export class ChatPage {
     });
   }
 
-  /** Per team, the types its newest relay-signed 39000 allows; null when it has no attachments tag. */
-  private allowedCache = new Map<string, Set<Class> | null>();
-  allowed(channel: string): Set<Class> | null {
+  /** Per team, the types its newest relay-signed 39000 allows; empty when it has no attachments tag. */
+  private allowedCache = new Map<string, Set<Class>>();
+  allowed(channel: string): Set<Class> {
     if (!this.allowedCache.has(channel)) this.allowedCache.set(channel, allowedTypes(teamMetadata([...this.memberEvents.values()], this.relayKey, channel)));
     return this.allowedCache.get(channel)!;
   }
@@ -1226,7 +1226,7 @@ export class ChatPage {
   private sendingFiles = new Set<string>();
 
   private settingKey(channel: string): string {
-    return JSON.stringify([channel, [...(this.allowed(channel) ?? ["none"])], this.privileged(channel)]);
+    return JSON.stringify([channel, [...this.allowed(channel)], this.privileged(channel)]);
   }
 
   private settingForm(channel: string, slot: "panel" | "starter" = "panel"): HTMLElement {

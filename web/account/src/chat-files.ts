@@ -38,8 +38,8 @@ export interface FilesPort {
   signer(): Signer;
   /** Unix seconds. */
   now(): number;
-  /** The team's allowed types from the relay's newest 39000; null when it has no attachments tag. */
-  allowed(channel: string): Set<Class> | null;
+  /** The team's allowed types from the relay's newest 39000; empty when it has no attachments tag. */
+  allowed(channel: string): Set<Class>;
   /** An owner or admin of the team (39002 role). */
   privileged(channel: string): boolean;
   /** Open the team's attachment setting with these types ticked. */
@@ -157,7 +157,7 @@ export class Files {
   /** The types a chip is held back for: classified, but not in the team's current setting. */
   private off(channel: string, d: Draft): boolean {
     const allowed = this.port.allowed(channel);
-    return !!d.cls && !!allowed && !allowed.has(d.cls) && d.state !== "refused";
+    return !!d.cls && !allowed.has(d.cls) && d.state !== "refused";
   }
 
   /** Why Send cannot upload yet, or null. Nothing is uploaded while any chip is red (§3.1). */
@@ -413,12 +413,11 @@ export class Files {
   settingChanged(channel: string): void {
     if (channel !== this.channel) return;
     const allowed = this.port.allowed(channel);
-    if (allowed) this.cache.dropWhere((tag) => tag !== "" && !allowed.has(tag as Class));
+    this.cache.dropWhere((tag) => tag !== "" && !allowed.has(tag as Class));
   }
 
   private turnedOff(cls: Class): boolean {
-    const allowed = this.channel ? this.port.allowed(this.channel) : null;
-    return !!allowed && !allowed.has(cls);
+    return !!this.channel && !this.port.allowed(this.channel).has(cls);
   }
 
   /** Previews held in memory, for the tests. */
@@ -436,7 +435,7 @@ export class Files {
     let note = false;
     list.forEach((a, i) => {
       if (!a) box.appendChild(this.el("p", { class: "file-row invalid" }, "[attachment, invalid]"));
-      else if (allowed && !allowed.has(a.class)) box.appendChild(this.el("p", { class: "file-row off" }, "[" + a.class + ", turned off in this team]"));
+      else if (!allowed.has(a.class)) box.appendChild(this.el("p", { class: "file-row off" }, "[" + a.class + ", turned off in this team]"));
       else if (a.class === "image" && IMAGE_MIMES.includes(a.m) && a.size <= MAX_BROWSER_DOWNLOAD_BYTES) box.appendChild(this.imageBox(a));
       else {
         // The CLI's index counts every imeta of the message, from 1.
@@ -699,7 +698,7 @@ export class Files {
     const privileged = this.port.privileged(channel);
     const boxes = OFFERED.map((c) => {
       const input = this.el("input", { type: "checkbox", name: "attachments", value: c, disabled: !privileged }) as HTMLInputElement;
-      input.checked = !!allowed?.has(c) || (privileged && want.includes(c));
+      input.checked = allowed.has(c) || (privileged && want.includes(c));
       return { c, input };
     });
     const status = this.el("p", { class: "fine", role: "status" });
@@ -707,7 +706,6 @@ export class Files {
       this.el("legend", {}, "Attachments allowed"),
       ...boxes.map(({ c, input }) => this.el("label", { class: "check" }, input, " " + CLASS_WORDS[c])));
     const form = this.el("form", { class: "files-setting" }, fieldset);
-    if (allowed === null) form.appendChild(this.el("p", { class: "fine" }, "This relay does not report the setting; it decides what may be posted."));
     if (!privileged) {
       form.appendChild(this.el("p", { class: "fine" }, "Only a team owner or admin can change this."));
       return form;
@@ -721,7 +719,7 @@ export class Files {
       status.className = "fine";
       status.textContent = "Saving…";
       // Audio is not offered yet, but a team that has it keeps it.
-      const types = [...boxes.filter((b) => b.input.checked).map((b) => b.c), ...(allowed?.has("audio") ? ["audio" as Class] : [])];
+      const types = [...boxes.filter((b) => b.input.checked).map((b) => b.c), ...(allowed.has("audio") ? ["audio" as Class] : [])];
       const why = await save(types);
       button.disabled = false;
       if (why === null) status.textContent = "Saved.";

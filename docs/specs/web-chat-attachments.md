@@ -193,7 +193,8 @@ Per file, in order:
      dropped. If the relay still refuses a file (a colour chunk the stripper did not know), its
      reason is shown; the manual check (§8) includes Display P3 photos from Safari and Chrome.
 3. **Setting.** Every file's type must be in the team's current `attachments` set (39000), else the
-   §3.1 red chip. No tag at all: upload and let the relay decide (setting spec §3.2).
+   §3.1 red chip. No tag at all is none (setting spec §3.2): a team's 39000 signed before the
+   relay had the setting carries none, and the relay refuses its attachments.
 4. **Hash** incrementally (`@noble/hashes`, streaming from `file.stream()`), then `PUT /upload` with
    the `File`/`Blob` as body (the browser streams it from disk), `X-SHA-256`, and a fresh kind 24242
    (`Upload <x>`, `t upload`, `x`, `server`, `expiration` + 55 s), and `Content-Type` set to the
@@ -315,6 +316,6 @@ Choices made while building the page, beyond or instead of the text above:
   if they sniff as JPEG, PNG or WebP.
 - **Setting control:** a header "Attachments" button opens it. The starter team, which is created
   without the form, shows it under its connect card for owners and admins. Saving keeps `audio`
-  if the team already allows it. With no `attachments` tag on the 39000, uploads go ahead (§4.3
-  step 3) and the control says the relay does not report the setting. A red chip offers owners and
+  if the team already allows it. With no `attachments` tag on the 39000 the control shows nothing
+  ticked, as for a bare tag (§4.3 step 3). A red chip offers owners and
   admins "Turn on", which opens the control with that type ticked.
