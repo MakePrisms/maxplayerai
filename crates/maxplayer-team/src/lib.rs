@@ -24,7 +24,10 @@ use std::time::Duration;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
+mod attach;
+pub mod blossom;
 mod sender;
+pub use attach::{Attachment, Fetched, FetchedFile, Held, Screening, Sent, SentFile, Trust, UNTRUSTED_ATTACHMENTS};
 pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
 
 /// Untrusted text made safe for a terminal: control characters, line/paragraph separators and
@@ -263,6 +266,21 @@ pub struct State {
     /// The last member list read per private team (member names for `from_name`).
     #[serde(default)]
     pub rosters: BTreeMap<String, KnownRoster>,
+    /// Signed attachment verdicts by subject event (team-attachment-send-fetch.md §5.1), kept and
+    /// re-decided like message verdicts.
+    #[serde(default)]
+    pub attachment_verdicts: BTreeMap<String, Event>,
+    /// The reader's attachment trust per team (§5.8). No entry is `screen`.
+    #[serde(default)]
+    pub attachment_trust: BTreeMap<String, Trust>,
+    /// Attachment subjects fetched unscreened while their team was trusted: history for `inbox`,
+    /// never a verdict (§5.8).
+    #[serde(default)]
+    pub trusted_fetches: BTreeSet<String>,
+    /// Each team's attachment setting as last read from the relay (`None`: the relay publishes
+    /// none), for `allowed` in `inbox` and `log`. `fetch` and `send` read it fresh.
+    #[serde(default)]
+    pub attachment_settings: BTreeMap<String, Option<Vec<String>>>,
 }
 impl State {
     /// Exact channel id, local name, or a unique channel prefix of at least 8 characters.
@@ -942,6 +960,9 @@ pub struct Home {
     /// The team invite key: [`INVITE_PUBKEY`], or a test deployment's [`INVITE_PUBKEY_ENV`],
     /// resolved once by [`Home::open`].
     pub invite_key: String,
+    /// Where team attachments are uploaded and downloaded: `None` is the relay's own origin
+    /// (`wss://h` -> `https://h`). Tests point it at a local media fixture.
+    pub media_origin: Option<String>,
 }
 
 impl Home {
@@ -974,6 +995,7 @@ impl Home {
             review_wait: None,
             lock_wait: None,
             invite_key,
+            media_origin: None,
         })
     }
     /// One relay read: 10 s, or what is left before [`Home::sync_deadline`] (at least 100 ms).
@@ -991,7 +1013,14 @@ impl Home {
     pub fn list_json(&self) -> Result<serde_json::Value> {
         let state = self.load()?;
         let follows = self.follows(&state);
-        Ok(serde_json::json!({"teams": state.teams, "follows": follows}))
+        let mut teams = serde_json::to_value(&state.teams)?;
+        if let Some(map) = teams.as_object_mut() {
+            for (channel, team) in map.iter_mut() {
+                // The reader's own attachment trust (team-attachment-send-fetch.md §5.8).
+                team["attachments_trust"] = state.trust(channel).as_str().into();
+            }
+        }
+        Ok(serde_json::json!({"teams": teams, "follows": follows}))
     }
     /// `invites --json` (and `team_invites`): `[{channel, creator, creator_name, team_name}]`; the
     /// names are null when there is no usable one ([`Invite`]).
@@ -1043,7 +1072,13 @@ impl Home {
                 let mut v = serde_json::json!({"team": s.channel, "label": self.label(&state, &s.channel),
                     "id": s.event.id.to_hex(), "from": s.event.pubkey.to_hex(), "at": s.event.created_at.as_secs()});
                 match st {
-                    Status::Delivered => v["text"] = s.event.content.clone().into(),
+                    Status::Delivered => {
+                        v["text"] = s.event.content.clone().into();
+                        if maxplayer_core::team_attachments::has_imeta(&s.event) {
+                            v["attachments"] = serde_json::to_value(self.attachments(&state, s)).unwrap_or_default();
+                            v["attachments_trust"] = state.trust(&s.channel).as_str().into();
+                        }
+                    }
                     Status::Withheld { state, unsafe_ppm, verdict } => {
                         v["withheld"] = state.clone().into();
                         v["unsafe_ppm"] = serde_json::json!(unsafe_ppm);
@@ -1388,9 +1423,7 @@ impl Home {
         }
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        state.teams.remove(&t.channel);
-        state.cursors.remove(&t.channel);
-        state.rosters.remove(&t.channel);
+        state.forget_team(&t.channel);
         self.save(&state)?;
         Ok(t.channel)
     }
@@ -1439,9 +1472,7 @@ impl Home {
         result?;
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        state.teams.remove(&t.channel);
-        state.cursors.remove(&t.channel);
-        state.rosters.remove(&t.channel);
+        state.forget_team(&t.channel);
         self.save(&state)?;
         Ok((t.channel, revoked))
     }
@@ -1863,16 +1894,9 @@ impl Home {
 
     // ---- messages ------------------------------------------------------------------------
 
+    /// A text-only message ([`Home::send_with`] without files).
     pub async fn send(&self, team: &str, text: &str) -> Result<String> {
-        validate_text(text)?;
-        let channel = self.load()?.resolve(team)?.channel.clone();
-        let client = self.connect().await?;
-        let result = self.publish(&client, 9, text, vec![vec!["h".into(), channel.clone()]]).await;
-        client.shutdown().await;
-        let event = result?;
-        let _lock = self.lock()?;
-        self.append(&Stored { channel, event: event.clone(), verdict: None, error: None })?;
-        Ok(event.id.to_hex())
+        Ok(self.send_with(team, text, &[]).await?.id)
     }
 
     async fn review(&self, client: &Client, state: &mut State, request: &review::Request, counterparty: &str) -> Outcome {
@@ -2092,9 +2116,7 @@ impl Home {
         let removed = removed_channels(&notices.into_iter().collect::<Vec<_>>(), &author.to_hex(), &self.me());
         let gone: Vec<Team> = state.teams.values().filter(|t| !t.open && removed.contains(&t.channel)).cloned().collect();
         for t in &gone {
-            state.teams.remove(&t.channel);
-            state.cursors.remove(&t.channel);
-            state.rosters.remove(&t.channel);
+            state.forget_team(&t.channel);
         }
         gone
     }
@@ -2162,6 +2184,9 @@ impl Home {
             let mut state = self.load()?;
             *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
             let result = self.catch_up(&client, &mut state).await;
+            if result.is_ok() {
+                self.read_settings(&client, &mut state, relay_key.as_deref()).await;
+            }
             self.save(&state)?;
             result
         }
@@ -2500,8 +2525,11 @@ impl Home {
                 .find(|s| s.channel == channel && s.event.id.to_hex() == id)
                 .ok_or("no such message in this team")?;
             match self.status(&state, &s) {
-                Status::Withheld { state: st, verdict: Some(v), .. } if st == "refused" && v == verdict => id.to_owned(),
-                _ => return Err("only a Refused verdict with that id can be accepted".into()),
+                Status::Withheld { state: st, verdict: Some(v), .. } if st == "refused" && v == verdict => s.event.id.to_hex(),
+                // An attachment's verdict (team-attachment-send-fetch.md §5.6).
+                _ => self.attachment_accept(&state, &s, verdict)?.ok_or(
+                    "only a Refused verdict, or an attachment's unsupported_input or input_too_large verdict, with that id can be accepted",
+                )?,
             }
         };
         state.accepted.insert(subject, verdict.into());
@@ -2798,3 +2826,5 @@ pub mod test_support;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod attach_tests;

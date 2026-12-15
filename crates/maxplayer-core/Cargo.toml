@@ -44,7 +44,7 @@ git-delivery = ["gateway", "dep:git2", "dep:reqwest", "dep:base64", "dep:libc"]
 # calls, and a reqwest async client (with `stream`, for SSE responses) forwarding to the real upstream.
 # It lives under `wallet` because `seller_exec` — the only caller — already does, so reqwest and
 # `tokio/net` are guaranteed present here.
-wallet = ["dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal"]
+wallet = ["dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal", "dep:image", "dep:pdf-extract", "dep:flate2"]
 # TESTS ONLY, opt-in, OFF by default (issue #720). The job_lifecycle pre-publish
 # fee-floor test resolves the home's shipped minibits default over the internet.
 # The two payment_wallet worker-send tests now use cached keysets and an in-process
@@ -95,6 +95,15 @@ bitcoin = { version = "0.32", optional = true }
 uuid = { version = "1.23.5", optional = true }
 getrandom = "0.3"
 hex = "0.4.3"
+# The relay's own sniffer (buzz-media), so `team_attachments::classify` refuses what the relay would.
+infer = "0.19"
+# Reviewer attachment screening (team-attachment-send-fetch.md §5.4), under `wallet` with the
+# reviewer: image decode/resize/encode for the provider, and PDF text and image extraction.
+# Pure Rust; inputs are bounded by size, pixel and time limits before they reach these.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"], optional = true }
+pdf-extract = { version = "0.12", optional = true }
+# Bounded inflate of a PDF's streams before it is parsed (a deflate bomb must not reach lopdf).
+flate2 = { version = "1", optional = true }
 # Exclusive home lock (flock) for the buyer daemon, and the exchange-file open flags and the process
 # reap of the delivery orchestrator. Gated to `git-delivery` (which `wallet` composes).
 libc = { version = "0.2", optional = true }

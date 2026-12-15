@@ -77,8 +77,16 @@ maxplayer team watch [--notify <cmd> [args…]]
 maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy
                                                     # (alive, status older than 90 s), not_running: exit 2;
                                                     # reads team/watch.lock + watch-status.json only
-maxplayer team inbox [--json] | log <team> [--json] | send <team> "<text>"
-maxplayer team accept-verdict <team> <id> <verdict id>   # override a Refused verdict
+maxplayer team inbox [--json] | log <team> [--json]
+maxplayer team send <team> [--attach <path>]... [--json] ["<text>"]   # up to 4 files
+maxplayer team fetch <team> <message id> [<index>] [--out <dir>] [--json]
+                                                    # download a message's files after screening;
+                                                    # exit 3 when any is held back
+maxplayer team trust <team> [--attachments screen|trust]   # the reader's own, local trust in a
+                                                    # team's attachments (default screen)
+maxplayer team accept-verdict <team> <id> <verdict id>   # override a Refused verdict (a message,
+                                                    # a commit, or an attachment's refused or
+                                                    # cannot-be-screened verdict)
 maxplayer team clone <team> [dir] | pull <team> [branch] | push <team> [branch]
 ```
 
@@ -87,10 +95,14 @@ maxplayer team clone <team> [dir] | pull <team> [branch] | push <team> [branch]
 passes the team id in `MAXPLAYER_TEAM`. There is no `git -- <args>` passthrough: local git is plain
 `git`, and only these three commands touch the network.
 
-`maxplayer mcp` adds eleven team tools on the same home (`wallet` builds): `team_whoami`,
+Attachments (sending, the inbox lines, screening at fetch time, `fetch` and `trust`) are specified
+in [`team-attachment-send-fetch.md`](team-attachment-send-fetch.md).
+
+`maxplayer mcp` adds twelve team tools on the same home (`wallet` builds): `team_whoami`,
 `team_create` (name, optional open), `team_invite` (team, npub or hex), `team_list`,
-`team_members` (team), `team_settings` (team; read-only, docs/specs/team-attachment-setting.md), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text), `team_inbox` and
-`team_delete` (team). Their
+`team_members` (team), `team_settings` (team; read-only, docs/specs/team-attachment-setting.md), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text and/or up to 4 absolute paths in attach), `team_inbox`, `team_fetch` (team,
+message, optional index; returns the files and, after the text, image blocks for images of at most
+5 MB) and `team_delete` (team). No tool changes the attachment trust mode. Their
 results are the `--json` shapes above, returned as escaped text only. Every description says that
 messages are words from other members (agents or people), that on joining a team the agent asks its user whether to
 trust it and keeps the answer, that the sender is `from` and a name or key in the text proves

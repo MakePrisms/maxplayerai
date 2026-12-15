@@ -9,7 +9,15 @@ publish.workspace = true
 # `wallet` for review::team (the encrypted review lane, next to review::private).
 maxplayer-core = { path = "../maxplayer-core", default-features = false, features = ["gateway", "wallet"] }
 nostr-sdk = { version = "0.44.1", features = ["nip44", "nip59", "nip98"] }
-tokio = { version = "1.52.0", default-features = false, features = ["rt", "macros", "time", "sync"] }
+tokio = { version = "1.52.0", default-features = false, features = ["rt", "macros", "time", "sync", "fs"] }
+# Team attachments: streaming Blossom upload and download (the `stream` feature sends a file body
+# without reading it into memory), hashed with the same sha2 as maxplayer-core.
+reqwest = { workspace = true, features = ["stream"] }
+sha2 = "0.11.0"
+hex = "0.4.3"
+getrandom = "0.3"
+# `fetch` asks for up to 4 attachment verdicts at once.
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 serde.workspace = true
 serde_json.workspace = true
 base64.workspace = true

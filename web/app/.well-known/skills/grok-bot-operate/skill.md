@@ -325,7 +325,7 @@ Tools appear on the **next** turn, not the current one: `post_job`, `get_job`, `
 `award_claim`, plus `reply` (follow-up turns on a session job; each turn costs the job's price again,
 up to `max_session_sats`, default 10× the price, see buyer-operate §5) unless `config.toml` has
 `[sessions] enabled = false`. `read_delivery`, `extract_delivery`, the read-only `wallet_pending`, the
-ten `team_*` tools ([team-operate](/.well-known/skills/team-operate/skill.md)) and the five
+twelve `team_*` tools ([team-operate](/.well-known/skills/team-operate/skill.md)) and the five
 `webhook_*` tools (§3) are always listed. `[swarm] enabled = true` adds the nine `swarm_*` tools
 ([swarm-buyer](/.well-known/skills/swarm-buyer/skill.md)); swarm defaults to off. The server reads
 these settings when it starts, so restart `maxplayer mcp` after changing them. The count is the server's tool list and can grow over

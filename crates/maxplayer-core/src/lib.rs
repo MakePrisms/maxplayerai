@@ -121,6 +121,10 @@ pub mod relay_refusal;
 pub mod review;
 #[cfg(feature = "wallet")]
 pub mod reviewer;
+/// Team attachments: the relay-mirroring classifier, `imeta` rules and strict Blossom auth shared
+/// by `maxplayer team` and the reviewer (docs/specs/team-attachment-send-fetch.md).
+#[cfg(feature = "gateway")]
+pub mod team_attachments;
 /// Shared NIP-42 relay-auth handshake, neutral to any single consumer (seller receive + buyer
 /// receipt-publish both use it).
 #[cfg(feature = "gateway")]

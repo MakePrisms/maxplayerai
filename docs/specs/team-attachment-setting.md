@@ -257,32 +257,8 @@ attachments.
 
 None that change the design. The two raised in the first draft are settled in §0 (items 5 and 6).
 
-## Appendix: screening attachments (proposal for the follow-up, not part of this PR)
+## Appendix: screening attachments
 
-Attachments would be screened the same way messages are today (`docs/specs/maxplayer-team.md` §5):
-the reading client asks the reviewer before it uses an attachment, and the verdict goes only to
-that reader. The differences, and why:
-
-- **The reviewer fetches the blob.** A message travels inline in the request
-  (`crates/maxplayer-core/src/review/team.rs:17 @9d90459`), but a blob does not fit in the
-  encrypted review lane. The request names the message and the `imeta` hash. The reviewer fetches
-  `/media/<hash>` with its own Blossom auth and checks the hash, so the reviewer key must be a relay
-  member.
-- **Images go to JEV as images.** Today the reviewer calls TypeSafe's `systemone` endpoint
-  (`crates/maxplayer-core/src/reviewer.rs:76 @9d90459`) with a text-only state, and any other input
-  is `unsupported_input` (`reviewer.rs:82`). JEV also reads PNG and JPEG images
-  (<https://docs.typesafe.ai/models>), so the reviewer sends the image together with the message
-  text, converting GIF and WebP to PNG first. Because the verdict then depends on the message too,
-  it is keyed by message and blob together, not by the blob alone (see the last point).
-- **Documents go through the text path.** The reviewer extracts a PDF's text, hidden text
-  included, because that is what an agent would read, and reviews it like today's text, batched the
-  way large diffs are. Types the reviewer cannot read (zip and xlsx at first) return
-  `unsupported_input`. The client then shows the attachment as not screened and does not fetch it.
-  Today `accept-verdict` overrides a refused verdict only, and an error is final; letting a reader
-  accept an unscreened attachment would be a new override class, decided in that follow-up.
-- **Audio, once allowed,** is transcribed and the transcript is reviewed. JEV does not take audio.
-- **Caching.** A blob reviewed on its own (no message text) can be cached by its hash, so a file
-  shared in many messages is reviewed once per reviewer; a review that includes the message text is
-  keyed by message and blob. The follow-up picks one.
-- **Attachment-only messages.** `message_repo` (`review/team.rs`) refuses a kind 9 with empty text;
-  a message that is only an attachment needs that rule relaxed when valid `imeta` tags are present.
+Superseded by [`team-attachment-send-fetch.md`](team-attachment-send-fetch.md) §5, which specifies
+how attachments are screened (at fetch time, one subject per message and attachment, kind 3414), the
+per-reader trust mode, and `maxplayer team fetch`.

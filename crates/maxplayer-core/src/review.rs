@@ -10,7 +10,7 @@ pub mod team;
 use crate::gateway::{EventDraft, MAXPLAYER_TAG, PROTOCOL_VERSION, TagSpec};
 use crate::kinds::{
     JOB_OFFER_KIND, JOB_RESULT_KIND, REVIEW_KIND, REVIEW_REQUEST_KIND, SESSION_FOLLOWUP_KIND,
-    TEAM_COMMIT_SUBJECT_KIND, TEAM_MESSAGE_KIND,
+    TEAM_ATTACHMENT_SUBJECT_KIND, TEAM_COMMIT_SUBJECT_KIND, TEAM_MESSAGE_KIND,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -98,7 +98,8 @@ impl ReviewConfig {
                 Ok(self.buyer_delivery
                     && !self.skip_seller_pubkeys.iter().any(|p| p == counterparty))
             }
-            TEAM_MESSAGE_KIND => Ok(self.team_message
+            // An attachment follows its message's rule (team-attachment-send-fetch.md §5.3).
+            TEAM_MESSAGE_KIND | TEAM_ATTACHMENT_SUBJECT_KIND => Ok(self.team_message
                 && !self.skip_member_pubkeys.iter().any(|p| p == counterparty)),
             TEAM_COMMIT_SUBJECT_KIND => Ok(self.team_commit),
             _ => Err("review: unsupported subject kind".into()),
@@ -118,6 +119,19 @@ pub fn team_commit_event(repo: &str, commit: &str) -> String {
     hash.update(repo.as_bytes());
     hash.update(b"\0");
     hash.update(commit.as_bytes());
+    hex::encode(hash.finalize())
+}
+/// The per-attachment subject `event` (team-attachment-send-fetch.md §5.2): unique per repo,
+/// message and blob, so a message verdict and its attachment verdicts never share an `e` tag.
+pub fn team_attachment_event(repo: &str, message: &str, sha256: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    hash.update(b"maxplayer-team-attachment/1\0");
+    hash.update(repo.as_bytes());
+    hash.update(b"\0");
+    hash.update(message.as_bytes());
+    hash.update(b"\0");
+    hash.update(sha256.as_bytes());
     hex::encode(hash.finalize())
 }
 fn hex_id(s: &str) -> bool {
@@ -162,6 +176,13 @@ impl Subject {
                                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                             && self.event == team_commit_event(&self.offer, c)
                     }) =>
+            {
+                Ok(())
+            }
+            // `commit` carries the blob's sha256; the `event` binding needs the message, so it is
+            // checked in `team::Request::check` and by the client's subject equality.
+            TEAM_ATTACHMENT_SUBJECT_KIND
+                if team_repo_id(&self.offer) && self.commit.as_deref().is_some_and(hex_id) =>
             {
                 Ok(())
             }

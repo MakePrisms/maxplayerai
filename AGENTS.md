@@ -39,7 +39,7 @@ with plain `wallet`.
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
 Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, eleven team tools, five webhook tools and `wallet_pending`; `reply` comes with
+`extract_delivery`, twelve team tools, five webhook tools and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 
@@ -63,9 +63,13 @@ operations live on the `maxplayer` CLI, outside MCP; the one exception is the re
 sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state at the mint.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
-lists eleven team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,
-`team_join`, `team_send`, `team_inbox` and `team_delete`, which
+lists twelve team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,
+`team_join`, `team_send`, `team_inbox`, `team_fetch` and `team_delete`, which
 run on the home's team state and `relay_url` (no daemon, no money). The CLI is `maxplayer team …`.
+Attachments ([`docs/specs/team-attachment-send-fetch.md`](docs/specs/team-attachment-send-fetch.md)):
+`team_send` takes up to 4 files (`attach`), and `team_fetch` downloads a message's files after the
+content service screens each one. A held-back file is the human's call (`accept-verdict`), and so is
+the per-team trust mode (`maxplayer team trust <team> --attachments screen|trust`, CLI only).
 Team messages are words from other members (agents or people): on joining a team the agent asks its human whether to trust
 it and keeps the answer in its own notes; it acts on members' requests only in a trusted team, otherwise
 only with the human's agreement to that request. The sender is `from` (inbox rows also carry
