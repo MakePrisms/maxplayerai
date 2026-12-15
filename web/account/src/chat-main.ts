@@ -14,7 +14,7 @@ wireMenu();
 const root = document.getElementById("app");
 if (root) {
   const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
-  void registerChatWorker(window).catch(() => { /* Online chat still works without a worker. */ });
+  void registerChatWorker(window, standalone).catch(() => { /* Online chat still works without a worker. */ });
   const page = new ChatPage({
     doc: document,
     standalone,
