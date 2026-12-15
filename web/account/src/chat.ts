@@ -1168,6 +1168,18 @@ export class ChatPage {
     // The same message again, tags included: an expert's answer or roster line stays one. A roster
     // line is dated after the newest line for its expert, as when it was first made (postRoster).
     const roster = readRoster(out.event);
+    // A roster line waits for any other line about the same expert (postRoster), one at a time.
+    const busy = roster ? channel + ":" + roster.pubkey : null;
+    if (busy && this.rosterBusy.has(busy)) return;
+    if (busy) this.rosterBusy.add(busy);
+    try {
+      await this.resend(channel, out, roster);
+    } finally {
+      if (busy) this.rosterBusy.delete(busy);
+    }
+  }
+
+  private async resend(channel: string, out: Outgoing, roster: ReturnType<typeof readRoster>): Promise<void> {
     const prev = roster ? this.rosters.get(channel)?.get(roster.pubkey) : undefined;
     let event: Event | null;
     try {
@@ -1179,7 +1191,11 @@ export class ChatPage {
     // Not signed (a locked extension, a cancelled prompt): the refused row and its Retry stay.
     if (!event) return;
     this.outbox(channel).delete(out.event.id);
-    if (await this.deliver(channel, event) && roster) this.noteRoster(channel, [event], false);
+    if (await this.deliver(channel, event) && roster) {
+      this.noteRoster(channel, [event], false);
+      const expert = this.catalog().find((x) => x.pubkey === roster.pubkey);
+      if (expert && roster.action === "added") this.setLocal(channel, expert, true);
+    }
   }
 
   private async leave(channel: string): Promise<void> {
@@ -1417,7 +1433,10 @@ export class ChatPage {
         return this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
       }
       // Mine: whatever it changes here was already done (removeExpert ends the session itself).
-      if (await this.deliver(channel, event)) this.noteRoster(channel, [event], false);
+      if (await this.deliver(channel, event)) {
+        this.noteRoster(channel, [event], false);
+        if (action === "added") this.setLocal(channel, e, true);
+      }
     } finally {
       this.rosterBusy.delete(busy);
       if (this.room?.channel === channel) {
@@ -1471,7 +1490,7 @@ export class ChatPage {
   private addExpert(channel: string, e: Expert): void {
     if (!this.secretKey || this.rosterBusy.has(this.busyKey(channel, e))) return;
     const had = this.addedExperts(channel).includes(e);
-    this.setLocal(channel, e, true);
+    // Added here once the team has the line (postRoster), so a refused add leaves nothing behind.
     // Added: back to the conversation, the box saying how to ask.
     this.expertsOpen = null;
     if (this.room?.channel === channel) this.renderRoom();

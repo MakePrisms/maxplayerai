@@ -160,6 +160,7 @@ test("experts: a question queued behind a running one is dropped by Remove and n
   const { h, page, market } = await open({ others: 1, market: { delayMs: 600 } });
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
+  await added(h);
   say(h, "@advisor first");
   await h.until(() => market.questions.length === 1, "first question sent", 8000);
   say(h, "@advisor second");
@@ -278,7 +279,7 @@ test("experts: a refused removal changes nothing (the team still has the expert)
   const { h, page } = await open({ others: 1 });
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
-  await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "added")), "added line stored");
+  await added(h);
   h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "removed") ? "blocked: try later" : null;
   h.button("Add more experts").click();
   // Remove is off while the added line is still on its way.
@@ -298,8 +299,15 @@ test("experts: a refused roster line is retried with its tags, so it stays a ros
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
   await h.until(() => h.qa(".msg.roster.failed").length === 1, "the refused line");
+  // Refused: the team never heard, so Advisor is not added here either.
+  assert.equal(h.q("#experts-toggle").textContent, "Add an expert");
   h.relay.refuse = () => null;
-  h.button("Retry").click();
+  const retry = h.button("Retry");
+  retry.click();
+  retry.click();
   await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster")), "stored on retry");
+  await added(h);
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(h.relay.events.filter((e) => e.tags.some((t) => t[0] === "expert_roster")).length, 1, "a double click on Retry posts once");
   page.stop();
 });
