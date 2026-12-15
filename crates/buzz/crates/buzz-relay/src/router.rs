@@ -18,7 +18,7 @@ use tower_http::classify::{
     ClassifiedResponse, ClassifyResponse, NeverClassifyEos, ServerErrorsAsFailures,
     ServerErrorsFailureClass, SharedClassifier,
 };
-use tower_http::cors::{AllowOrigin, CorsLayer};
+use tower_http::cors::{AllowHeaders, AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
@@ -1289,15 +1289,15 @@ async fn mesh_status_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
     }
 }
 
-/// Request headers a browser may send to the relay. Listed by name: under the Fetch standard a
-/// wildcard `Access-Control-Allow-Headers: *` never covers `Authorization`, so with `Any` a
-/// browser could not make a Blossom request (`PUT /upload`, `GET /media/…`) at all. `x-sha-256`
-/// is the only custom header the media routes read (docs/specs/web-chat-attachments.md §6).
-const CORS_ALLOWED_HEADERS: [axum::http::HeaderName; 3] = [
-    axum::http::header::AUTHORIZATION,
-    axum::http::header::CONTENT_TYPE,
-    axum::http::HeaderName::from_static("x-sha-256"),
-];
+/// Request headers a browser may send to the relay: exactly the ones its preflight asks for.
+/// Under the Fetch standard a wildcard `Access-Control-Allow-Headers: *` never covers
+/// `Authorization`, so with `Any` a browser could not make a Blossom request (`PUT /upload`,
+/// `GET /media/…`) at all. Mirroring names `authorization` when asked and still allows every
+/// header `*` did, so no other browser client loses one; tower-http adds
+/// `Vary: access-control-request-headers` (docs/specs/web-chat-attachments.md §6).
+fn cors_allowed_headers() -> AllowHeaders {
+    AllowHeaders::mirror_request()
+}
 
 /// Build a CORS layer from the configured origins list.
 fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
@@ -1306,7 +1306,7 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
         return CorsLayer::new()
             .allow_origin(tower_http::cors::Any)
             .allow_methods(tower_http::cors::Any)
-            .allow_headers(CORS_ALLOWED_HEADERS)
+            .allow_headers(cors_allowed_headers())
             .expose_headers(tower_http::cors::Any);
     }
 
@@ -1327,7 +1327,7 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(CORS_ALLOWED_HEADERS)
+        .allow_headers(cors_allowed_headers())
 }
 
 #[cfg(test)]
@@ -1539,15 +1539,23 @@ mod tests {
 
     /// A browser's preflight for `PUT /upload` with a Blossom `Authorization` and `X-SHA-256`
     /// (docs/specs/web-chat-attachments.md §6): `*` never covers `Authorization`, so the answer
-    /// must name it, with no origins configured and with a list.
+    /// names both requested headers, with no origins configured and with a list, and varies on
+    /// the request's header list.
     #[tokio::test]
     async fn media_preflight_lists_authorization() {
-        for (origins, origin) in [
-            (vec![], "https://account.maxplayer.ai"),
+        for (origins, origin, requested) in [
+            (
+                vec![],
+                "https://account.maxplayer.ai",
+                "authorization,x-sha-256",
+            ),
             (
                 vec!["https://account.maxplayer.ai".to_string()],
                 "https://account.maxplayer.ai",
+                "authorization,x-sha-256",
             ),
+            // Whatever else a browser client asks for is still allowed, as `*` allowed it.
+            (vec![], "https://buzz.example", "content-type,x-buzz-client"),
         ] {
             let router = Router::new()
                 .route("/upload", axum::routing::put(|| async { "ok" }))
@@ -1559,7 +1567,7 @@ mod tests {
                         .uri("/upload")
                         .header("origin", origin)
                         .header("access-control-request-method", "PUT")
-                        .header("access-control-request-headers", "authorization,x-sha-256")
+                        .header("access-control-request-headers", requested)
                         .body(Body::empty())
                         .expect("preflight request"),
                 )
@@ -1577,12 +1585,24 @@ mod tests {
                 .unwrap_or_default()
                 .to_ascii_lowercase();
             let names: Vec<&str> = allowed.split(',').map(str::trim).collect();
-            for want in ["authorization", "content-type", "x-sha-256"] {
+            for want in requested.split(',') {
                 assert!(
                     names.contains(&want),
                     "{origins:?}: {want} not in {allowed:?}"
                 );
             }
+            let vary = response
+                .headers()
+                .get_all("vary")
+                .iter()
+                .filter_map(|v| v.to_str().ok())
+                .collect::<Vec<_>>()
+                .join(",")
+                .to_ascii_lowercase();
+            assert!(
+                vary.contains("access-control-request-headers"),
+                "{origins:?}: Vary names the request's header list: {vary:?}"
+            );
             assert!(
                 !names.contains(&"*"),
                 "{origins:?}: a wildcard never covers Authorization"
