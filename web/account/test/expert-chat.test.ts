@@ -508,3 +508,30 @@ test("community: Retry rechecks free availability and never stores a local roste
     assert.equal((page as any).localExperts(TEAM).length, 0);
   } finally { page.stop(); }
 });
+
+test("community: a new seller cannot inherit a rostered mention after reload", async () => {
+  const { h, page, market, reopen, me } = await open({ experts: () => [], profile: "Pixel", heartbeat: free });
+  let active = page;
+  try {
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === "@pixel"), "original");
+    const pins = () => JSON.parse(h.env.local.getItem(EXPERTS_KEY + ":" + me + ":handles") ?? "{}");
+    assert.deepEqual(pins(), {});
+    h.button("Add Pixel @pixel").click();
+    await added(h);
+    assert.equal(pins().pixel, market.seller);
+    page.stop();
+    h.relay.events = h.relay.events.filter(e => e.pubkey !== market.seller);
+    const other = generateSecretKey();
+    h.relay.events.push(
+      finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Pixel" }) }, other),
+      finalizeEvent({ kind: 30340, created_at: T, tags: [["d", "maxplayer-seller"], ...free], content: "" }, other));
+    active = reopen();
+    await h.until(() => !!h.root.querySelector("#compose"), "reload");
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-card strong").some(x => x.textContent === "Pixel"), "new seller");
+    assert.match(h.q(".expert-handle").textContent!, /^@pixel-[0-9]{4}$/);
+  } finally { active.stop(); }
+});

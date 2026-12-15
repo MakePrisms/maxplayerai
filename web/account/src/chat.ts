@@ -277,6 +277,13 @@ export class ChatPage {
       this.signer = extensionSigner(nostr, key.pubkey);
     }
     this.me = this.signer.pubkey;
+    // Same account-scoped prefix as the roster, so sign-out clears the pins too.
+    try {
+      const saved = JSON.parse(this.env.local.getItem(this.expertsKey() + ":handles") ?? "{}");
+      for (const [tag, key] of Object.entries(saved)) {
+        if (handleFor(tag) === tag && typeof key === "string" && /^[a-f0-9]{64}$/.test(key)) this.handleOwners.set(tag, key);
+      }
+    } catch { /* Unavailable storage: keep page-local pins. */ }
     let self: string | null = null;
     try {
       self = await relaySelf(this.env.relayUrl, this.env.fetch);
@@ -1679,7 +1686,7 @@ export class ChatPage {
       this.sellers.set(pubkey, e);
       fresh.push(e);
     }
-    if (fresh.length) this.updateHandles();
+    this.updateHandles();
     this.communityReady = true;
     if (this.communitySearch || this.panel === "members") this.renderHeaderQuietly();
     this.refreshComposer();
@@ -1701,8 +1708,29 @@ export class ChatPage {
 
   private updateHandles(): void {
     const reserved = new Set(this.official().flatMap(e => [e.id, this.expertHandle(e)]));
-    const names = new Map([...this.sellers.values()].map(e => [e.pubkey, this.expertName(e)]));
-    this.communityTags = communityHandles(names, reserved, this.handleOwners);
+    const rostered = new Set<string>();
+    for (const roster of this.rosters.values()) {
+      for (const [key, line] of roster) if (readRoster(line)?.action === "added") rostered.add(key);
+    }
+    const names = new Map<string, string>();
+    for (const e of this.sellers.values()) {
+      if (this.available(e) || rostered.has(e.pubkey)) names.set(e.pubkey, this.expertName(e));
+    }
+    // Allocation needs a scratch map for collisions within the batch. Discovery alone
+    // must not permanently reserve names, including temporary short-npub labels.
+    this.communityTags = communityHandles(names, reserved, new Map(this.handleOwners));
+    const before = this.handleOwners.size;
+    for (const key of rostered) {
+      const e = this.sellers.get(key) ?? this.official().find(x => x.pubkey === key);
+      if (!e) continue;
+      const tag = this.expertHandle(e);
+      if (handleFor(tag) === tag && !this.handleOwners.has(tag)) this.handleOwners.set(tag, key);
+    }
+    if (this.handleOwners.size !== before) {
+      try {
+        this.env.local.setItem(this.expertsKey() + ":handles", JSON.stringify(Object.fromEntries(this.handleOwners)));
+      } catch { /* Keep the page-local pins even if storage is full. */ }
+    }
   }
 
   /** Official names and catalog ids take priority over community profiles. */
@@ -1714,6 +1742,8 @@ export class ChatPage {
     };
     const h = own(e);
     if (h === e.id) return h;
+    const owner = this.handleOwners.get(h);
+    if (owner && owner !== e.pubkey) return e.id;
     return this.official().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
   }
 
@@ -1785,6 +1815,7 @@ export class ChatPage {
     const gone = before.filter((e) => !after.includes(e));
     if (drop) for (const e of gone) void this.dropExpertHere(channel, e, false);
     if (after.length !== before.length || gone.length) {
+      this.updateHandles();
       if (this.room?.channel === channel) {
         this.renderHeaderQuietly();
         this.refreshComposer();
