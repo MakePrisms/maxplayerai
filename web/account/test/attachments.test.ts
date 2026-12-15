@@ -23,7 +23,7 @@ function relayEvent(relaySk: Uint8Array, kind: number, tags: string[][], at = T)
   return finalizeEvent({ kind, created_at: at, tags, content: "" }, relaySk);
 }
 
-/** A team: 39000 with the attachments setting (null: a relay without it), 39002 with roles. */
+/** A team: 39000 with the attachments setting (null: no tag, as a 39000 signed before the relay had it), 39002 with roles. */
 function team(relaySk: Uint8Array, channel: string, members: Array<[string, string]>, attachments: string[] | null, at = T): Event[] {
   const meta = [["d", channel], ["name", "Crew " + channel.slice(0, 2)], ["private"], ["closed"]];
   if (attachments) meta.push(["attachments", ...attachments]);
@@ -149,6 +149,26 @@ test("a type the team has off: the chip turns red, nothing is uploaded and nothi
     assert.equal(h.blossom.uploads.length, 0, "nothing uploaded");
     assert.equal(kind9(h).length, 0, "nothing posted");
     assert.match(h.q(".composer .error").textContent ?? "", /turned off/);
+  } finally {
+    page.stop();
+  }
+});
+
+test("a 39000 without the attachments tag is none: the chip turns red, nothing is uploaded, the setting shows nothing allowed", async () => {
+  const { h, page } = await open({ role: "admin", attachments: null });
+  try {
+    paste(h, [new File([png() as BlobPart], "cat.png", { type: "image/png" })]);
+    await h.until(() => h.text().includes("Images are turned off in this team."), "red chip");
+    assert.ok(h.q(".chip.bad"));
+    (h.q("#compose") as HTMLTextAreaElement).value = "look";
+    submit(h.q("form.send"));
+    await tick();
+    assert.equal(h.blossom.uploads.length, 0, "nothing uploaded");
+    assert.equal(kind9(h).length, 0, "nothing posted");
+    h.button("Turn on").click();
+    const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
+    assert.deepEqual(boxes.map((b) => b.checked), [true, false, false], "only the type the chip asked for");
+    assert.doesNotMatch(h.text(), /does not report the setting/);
   } finally {
     page.stop();
   }

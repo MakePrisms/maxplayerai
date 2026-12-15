@@ -82,8 +82,10 @@ The setting is one kind-9002 tag whose values are the type names:
   is therefore a Buzz-specific metadata tag, like `topic`, `ttl`, `join_role` and `auto_join` already
   are. NIP-29 clients that do not know it ignore it, and the relay enforces it for them.
 - The relay publishes the stored set in 39000. Outside DMs the tag is always there, with values in
-  the fixed order `image, video, audio, file`, or as `["attachments"]` when the set is empty. A
-  client that sees no `attachments` tag is talking to a relay without this feature.
+  the fixed order `image, video, audio, file`, or as `["attachments"]` when the set is empty.
+  This holds only for a 39000 the relay signs after the feature is deployed: the relay re-signs a
+  team's 39000 only when its metadata changes, so a team untouched since then keeps one without the
+  tag. A client reads a missing tag as none, which is what the relay enforces for that team.
 - At most one `attachments` tag per 9002; a second one refuses the edit. The tag is read from the
   whole tag (`as_slice`), not from the `content()` loop of `persist_edit_metadata`, which skips a
   bare tag and sees only the first value.
@@ -154,10 +156,10 @@ maxplayer team settings <team> --attachments none
 
 - **Read.** The client takes the newest 39000 for the team signed by the relay's NIP-11 `self` key,
   the same lookup `team_name` uses. Readable output is `attachments: image, file`,
-  `attachments: none` or `attachments: not supported by this relay`. `--json` prints
+  or `attachments: none` (also when the 39000 has no tag, §2.1). `--json` prints
   `{"team": "<channel uuid>", "label": "<label>", "attachments": ["image", "file"]}` (the shape
-  `members --json` uses for `team` and `label`), with `null` when the relay does not publish the
-  tag. Values the client does not know are left out, so only the four type words are shown.
+  `members --json` uses for `team` and `label`), with `[]` for none. Values the client does not
+  know are left out, so only the four type words are shown.
 - **Set.** `--attachments` takes a comma list of `image`, `video`, `audio` and `file`, or `none`
   on its own. Anything else is a usage error that names the four types. The client publishes the
   9002 with `h` and the tag, waits up to 10 s for a 39000 carrying the new set, and prints it (with
@@ -170,16 +172,18 @@ maxplayer team settings <team> --attachments none
 
 ### 3.2 The send-side refusal (for the attachment-send follow-up)
 
-When `team send --attach` lands, it reads the setting first. If the tag is present and the file's
-type is not in it, the send is refused before anything is uploaded:
+When `team send --attach` lands, it reads the setting first. If the file's type is not in it (no
+tag is none), the send is refused before anything is uploaded:
 
 ```
 file attachments are disabled in team <label>. A team owner or admin can enable them:
   maxplayer team settings <label> --attachments image,file
 ```
 
-The suggested command is the current set plus the refused type. With no tag (an older relay), the
-client uploads and lets the relay decide. If the relay refuses anyway because
+The suggested command is the current set plus the refused type. A missing tag is read as none,
+never as "upload and let the relay decide": a team's 39000 signed before the relay had the setting
+has no tag, and the relay refuses its attachments, so uploading first only strands the blob. If the
+relay refuses anyway because
 the setting changed in between, the client prints the relay's text followed by the same suggested
 command.
 

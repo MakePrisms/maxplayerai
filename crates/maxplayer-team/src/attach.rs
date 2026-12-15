@@ -308,7 +308,7 @@ impl Home {
                         sha256: Some(m.sha256.clone()),
                         filename: m.filename.as_deref().map(cut),
                         dim: m.dim.as_deref().map(cut),
-                        allowed: setting.map(|s| s.as_ref().is_none_or(|types| types.iter().any(|t| t == kind))),
+                        allowed: setting.map(|s| s.as_ref().is_some_and(|types| types.iter().any(|t| t == kind))),
                         screening: screening.state.into(),
                         verdict: screening.verdict,
                         unsafe_ppm: screening.unsafe_ppm,
@@ -349,7 +349,7 @@ impl Home {
         let events: Vec<Event> = events.into_iter().collect();
         for channel in channels {
             if let Some(setting) = team_attachments(&events, &author.to_hex(), &channel) {
-                state.attachment_settings.insert(channel, setting);
+                state.attachment_settings.insert(channel, Some(setting));
             }
         }
     }
@@ -392,7 +392,7 @@ impl Home {
             let mut setting = None;
             if !locals.is_empty() {
                 let key = relay_key.as_deref().ok_or("could not read the relay's key, so the team's attachment setting is unknown")?;
-                setting = self.attachments_on(&client, &t.channel, key).await?;
+                setting = Some(self.attachments_on(&client, &t.channel, key).await?);
                 if let Some(types) = &setting {
                     let mut refused: Vec<&str> = locals.iter().map(|l| l.class.as_str()).filter(|c| !types.iter().any(|t| t == c)).collect();
                     refused.dedup();
@@ -609,7 +609,7 @@ impl Home {
         // reviewer wait: `inbox`, `send`, `watch` and `accept-verdict` on this home go on meanwhile.
         let lock = self.lock()?;
         let mut state = self.load()?;
-        state.attachment_settings.insert(s.channel.clone(), setting.clone());
+        state.attachment_settings.insert(s.channel.clone(), Some(setting.clone()));
         let trust = state.trust(&s.channel);
         let author = s.event.pubkey.to_hex();
         let mut keep = vec![];
@@ -623,7 +623,7 @@ impl Home {
                 verdict: screening.verdict.clone(),
                 reason,
             };
-            if setting.as_ref().is_some_and(|types| !types.iter().any(|t| t == kind)) {
+            if !setting.iter().any(|t| t == kind) {
                 held.push(hold(&item, &item.screening, format!("{kind} attachments are disabled in team {label}")));
                 continue;
             }

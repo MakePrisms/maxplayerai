@@ -424,17 +424,16 @@ async fn join(
 }
 
 /// `settings`: the attachment types the relay accepts in the team. Only the four fixed type words
-/// ever reach the output ([`maxplayer_team::team_attachments`]); `None` is a relay without the setting.
-fn print_settings(t: &Team, attachments: Option<&[String]>, json: bool, out: &mut dyn Write) -> Result<()> {
+/// ever reach the output ([`maxplayer_team::team_attachments`]).
+fn print_settings(t: &Team, attachments: &[String], json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
         let body = serde_json::json!({"team": t.channel, "label": t.name, "attachments": attachments});
         writeln!(out, "{}", display_json(body))?;
         return Ok(());
     }
     match attachments {
-        None => writeln!(out, "attachments: not supported by this relay")?,
-        Some([]) => writeln!(out, "attachments: none")?,
-        Some(types) => writeln!(out, "attachments: {}", types.join(", "))?,
+        [] => writeln!(out, "attachments: none")?,
+        types => writeln!(out, "attachments: {}", types.join(", "))?,
     }
     Ok(())
 }
@@ -642,7 +641,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         }
         ("settings", [team]) => {
             let (t, attachments) = home.settings(team).await?;
-            print_settings(&t, attachments.as_deref(), json, out)?;
+            print_settings(&t, &attachments, json, out)?;
         }
         ("settings", [team, "--attachments", list]) => {
             let types = match maxplayer_team::parse_attachment_list(list) {
@@ -657,7 +656,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                     t.name
                 )?;
             }
-            print_settings(&t, shown.as_deref(), json, out)?;
+            print_settings(&t, &shown, json, out)?;
         }
         ("send", [team, rest @ ..]) if !rest.is_empty() => {
             let (paths, json, text) = match send_args(rest) {
@@ -1143,7 +1142,7 @@ mod tests {
     }
 
     /// MAXPLAYER: `settings` reads the attachment types from the relay-signed channel metadata
-    /// (a relay without the setting, none, a set; readable and --json); `--attachments` publishes
+    /// (no tag is none, a bare tag is none, a set; readable and --json); `--attachments` publishes
     /// one kind 9002 with exactly the `h` and `attachments` tags and prints the set once the relay
     /// shows it; a bad list is a usage error that publishes nothing.
     /// Mutation: publish the list in the order given, or print unknown values → RED.
@@ -1179,11 +1178,11 @@ mod tests {
         };
 
         let (code, out, err) = settings(&[]);
-        assert_eq!((code, out.as_str()), (SUCCESS, "attachments: not supported by this relay\n"), "{err}");
+        assert_eq!((code, out.as_str()), (SUCCESS, "attachments: none\n"), "{err}");
         let (code, json, _) = settings(&["--json"]);
         assert_eq!(code, SUCCESS);
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(json, serde_json::json!({"team": channel, "label": "crew", "attachments": null}));
+        assert_eq!(json, serde_json::json!({"team": channel, "label": "crew", "attachments": []}));
 
         publish_meta(&[], 10);
         assert_eq!(settings(&[]).1, "attachments: none\n");

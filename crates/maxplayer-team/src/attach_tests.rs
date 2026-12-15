@@ -300,6 +300,25 @@ async fn send_checks_files_and_the_setting_before_uploading_anything() {
     assert_eq!(own.files[0].screening, "review_off");
 }
 
+/// A team's 39000 signed before the relay had the setting carries no `attachments` tag. That is
+/// none, as the relay enforces it: `send --attach` refuses locally and uploads nothing.
+/// Mutation: read a missing tag as "upload and let the relay decide" → RED.
+#[tokio::test]
+async fn send_reads_metadata_without_the_setting_tag_as_none() {
+    let mut w = World::new().await;
+    let old = EventBuilder::new(Kind::Custom(CHANNEL_METADATA_KIND), "")
+        .tags([Tag::parse(["d", CH]).unwrap(), Tag::parse(["name", "crew"]).unwrap()])
+        .custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 10))
+        .sign_with_keys(&w.relay_key)
+        .unwrap();
+    w.client.send_event(&old).await.unwrap();
+    w.go();
+    let err = w.sender.send_with("crew", "look", &[w.file("photo.png", &png(1))]).await.unwrap_err().to_string();
+    assert!(err.contains("image attachments are disabled in team crew"), "{err}");
+    assert!(err.contains("maxplayer team settings crew --attachments image"), "{err}");
+    assert_eq!(w.media.puts.load(Ordering::SeqCst), 0, "nothing uploaded");
+}
+
 #[tokio::test]
 async fn fetch_needs_a_passing_or_accepted_verdict_and_places_files_safely() {
     let mut w = World::new().await;
