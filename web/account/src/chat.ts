@@ -2170,7 +2170,7 @@ export class ChatPage {
     // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
     if (!first || !this.secretKey) return "Message " + this.teamLabel(this.teams.find(t => t.channel === channel), channel);
     return added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
-      : "Message or @" + this.expertHandle(first);
+      : "Message";
   }
 
   /** The box's hint again (a name loaded, an expert came or went) without rebuilding it: the draft stays. */
