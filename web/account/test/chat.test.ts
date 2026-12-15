@@ -391,7 +391,8 @@ test("catch-up: after a dropped connection the page signs in again and re-subscr
   const h = w.h;
   await h.until(() => texts(h).includes("before"), "history");
   h.relay.dropAll();
-  await h.until(() => /Reconnecting/.test(h.text()), "offline banner");
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(h.q(".conn").textContent, "", "brief disconnect stays quiet");
   // Sent while the page was away, with a created_at a little in the past.
   h.relay.events.push(msg(w.alice, TEAM, "while away", T + 950));
   await h.until(() => texts(h).includes("while away"), "caught up");
@@ -401,6 +402,38 @@ test("catch-up: after a dropped connection the page signs in again and re-subscr
   assert.equal(texts(h).filter((t) => t === "before").length, 1, "the re-sent history is de-duplicated");
   assert.ok(!/Reconnecting/.test(h.text()));
   w.page.stop();
+});
+
+test("connection: retries share a five-second grace period; sending offline warns immediately", async () => {
+  let down = false;
+  const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
+    const connect = h.relay.factory;
+    h.relay.factory = url => {
+      if (down) throw new Error("offline");
+      return connect(url);
+    };
+  } });
+  try {
+    await h.until(() => !!h.root.querySelector("#compose"), "room");
+    const line = h.q(".conn") as HTMLElement;
+    down = true;
+    h.relay.dropAll();
+    await new Promise(resolve => setTimeout(resolve, 0)); // FakeSocket delivers close asynchronously.
+    assert.equal(line.hidden, true);
+    await h.until(() => !line.hidden, "warning despite continued retries");
+    assert.equal(line.textContent, "Disconnected. Reconnecting…");
+    down = false;
+    await h.until(() => line.hidden, "recovered");
+    h.relay.dropAll();
+    await new Promise(resolve => setTimeout(resolve, 0)); // FakeSocket delivers close asynchronously.
+    assert.equal(line.hidden, true);
+    (h.q("#compose") as HTMLTextAreaElement).value = "queued once";
+    submit(h.q("form.send"));
+    assert.equal(line.hidden, false, "send bypasses the grace period");
+    await h.until(() => line.hidden && texts(h).includes("queued once") && !h.qa(".pending").length, "sent on reconnect");
+    assert.equal(h.relay.events.filter(e => e.content === "queued once").length, 1);
+  } finally { page.stop(); }
 });
 
 test("catchUpFilters: since = newest - 900, limit and until dropped; nothing seen keeps the filters", () => {

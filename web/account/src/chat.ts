@@ -193,7 +193,7 @@ export class ChatPage {
   private room: Room | null = null;
   private stateLine: HTMLElement | null = null;
   private connState: ConnState = "connecting";
-  private connWhy = "";
+  private disconnectTimer: unknown = null;
   private recomputeTimer: unknown = null;
   private profileTimer: unknown = null;
   private leaving = false;
@@ -288,7 +288,7 @@ export class ChatPage {
     }
     this.relayKey = self;
     this.layout();
-    this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s, why) => this.onState(s, why) });
+    this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s) => this.onState(s) });
     this.conn.start();
     await this.discover();
     if (!this.stopped) this.addTeam.disabled = false;
@@ -317,15 +317,26 @@ export class ChatPage {
 
   private wasOnline = false;
 
-  private onState(s: ConnState, why?: string): void {
+  private onState(s: ConnState): void {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
     if (s === "online") this.wasOnline = true;
     if (back && this.room) void this.loadRoster(this.room.channel);
-    this.connWhy = why ?? "";
+    // One grace period per outage, including the initial connection. Retries don't restart it.
+    if (s === "connecting" || s === "offline") {
+      if (this.disconnectTimer === null) {
+        this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
+      }
+      return;
+    }
+    this.env.timers.clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+    if (this.stateLine) {
+      this.stateLine.hidden = true;
+      this.stateLine.textContent = "";
+    }
     if (s === "not-member") return this.toAccount();
-    this.renderState();
   }
 
   // ---------------------------------------------------------------- teams (§5.2)
@@ -865,16 +876,11 @@ export class ChatPage {
     this.renderRoom();
   }
 
-  private renderState(): void {
+  private warnIfDisconnected(): void {
     const line = this.stateLine;
-    if (!line) return;
-    const text =
-      this.connState === "online" ? "" :
-      // The first connect is the skeleton's job; a reconnect says so.
-      this.connState === "connecting" ? (this.wasOnline ? "Connecting to the relay…" : "") :
-      this.connState === "offline" ? "Offline: " + (this.connWhy || "the connection dropped") + " Reconnecting…" : "";
-    line.textContent = text;
-    line.hidden = !text;
+    if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
+    line.textContent = "Disconnected. Reconnecting…";
+    line.hidden = false;
   }
 
   /**
@@ -1065,6 +1071,7 @@ export class ChatPage {
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
+      this.warnIfDisconnected();
       // Text is optional when a file is attached (§3.1).
       if (text.trim() && !validText(text)) {
         err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
@@ -1508,6 +1515,7 @@ export class ChatPage {
 
   /** A refused message was not stored: Retry signs a new event with a fresh created_at (spec §5.3). */
   private async retry(out: Outgoing): Promise<void> {
+    this.warnIfDisconnected();
     const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
     if (!channel) return;
     // The same message again, tags included: an expert's answer or roster line stays one. A roster
