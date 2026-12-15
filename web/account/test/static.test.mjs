@@ -10,9 +10,9 @@ import { readFileSync, readdirSync } from "node:fs";
 const root = new URL("../", import.meta.url);
 const read = (p) => readFileSync(new URL(p, root), "utf8");
 
-// docs/specs/web-team-chat.md §6, verbatim.
+// docs/specs/web-team-chat.md §6, verbatim, with blob: images for attachments (web-chat-attachments.md §7).
 const SPEC_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 function headersFor(path) {
   const v = JSON.parse(read("vercel.json"));

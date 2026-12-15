@@ -300,13 +300,14 @@ page shows the npub with a Copy button for that.
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
 - **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
-  data:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai
+  data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
   frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. The https relay origin covers the
   registration service (`/account/…`) and the relay's NIP-11 document (§5.2). `connect-src` stops
   the page's background requests (fetch, WebSocket) to anywhere else. It does not cover a top-level
   navigation, so what actually keeps the key in the browser is that no foreign script runs on the
-  origin: `script-src 'self'`, no third-party code and text-only rendering (§5.3, §10).
+  origin: `script-src 'self'`, no third-party code and text-only rendering (§5.3, §10). `blob:`
+  images are attachment previews the page checked and made itself (`web-chat-attachments.md` §7).
 - **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
   an exact version, for the protocol parts: relay connection and subscriptions with automatic
   NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
