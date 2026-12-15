@@ -515,7 +515,8 @@ export class ChatPage {
     }
     this.renderSidebar();
     if (this.room && !this.teams.some((t) => t.channel === this.room!.channel)) this.closeRoom("You are no longer in this team.");
-    else this.renderRoomHeader();
+    // A roster change mid-use (the invite key added) must not take the focus out of the header.
+    else this.renderHeaderQuietly();
   }
 
   private recompute(): void {
@@ -835,6 +836,8 @@ export class ChatPage {
       this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
     }
     if (this.room?.channel !== channel) {
+      // Another team: the last one's invite box stops (its link stays saved for this tab).
+      this.closeInvite();
       this.room = { channel, messages: new Map(), outgoing: this.outbox(channel), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false, lastShown: null };
       this.startCard();
       // Newest 50, then live on the same subscription.
@@ -859,6 +862,7 @@ export class ChatPage {
 
   private closeRoom(why: string | null): void {
     this.stopCard();
+    this.closeInvite();
     this.conn?.unsubscribe("room");
     this.room = null;
     this.renderSidebar();
@@ -1085,7 +1089,9 @@ export class ChatPage {
     if (!inside) return;
     const same = (id ? this.header.querySelector<HTMLElement>("#" + id) : null)
       ?? [...this.header.querySelectorAll<HTMLElement>("button")].find((b) => label !== null && b.getAttribute("aria-label") === label);
-    (same ?? this.header.querySelector<HTMLElement>("#experts-toggle"))?.focus();
+    // A control the invite box no longer has (a link came or went): back to its button.
+    const fallback = a!.closest("#invite-members") ? "#invite-toggle" : "#experts-toggle";
+    (same ?? this.header.querySelector<HTMLElement>(fallback) ?? this.header.querySelector<HTMLElement>("#experts-toggle"))?.focus();
   }
 
   private renderMessages(scrollToEnd = false): void {
