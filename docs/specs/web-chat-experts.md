@@ -49,7 +49,7 @@ No hosted bridge, no new service, no relay or seller change.
   team, and each member's page closes its own session when it sees the line. Leaving a team closes
   my sessions and posts nothing (the others keep the experts).
 - The member count reads `4 members and 1 expert`; the list shows each expert by name only, in
-  yellow, after the members. The box says how to ask: `Message or @advisor`, or `Ask Advisor`
+  yellow, after the members. The box says `Message`, or `Ask Advisor`
   when the person is alone in the team with exactly one official expert and no other experts (then no mention is needed).
 - **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
   opens a list of the team's experts above the box: name and handle. Typing narrows it
