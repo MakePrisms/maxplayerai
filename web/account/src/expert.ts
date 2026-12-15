@@ -212,6 +212,11 @@ export interface ExpertPort {
   service?: string;
 }
 
+// Only the sealed question gets these instructions. Keep the original text for chat and reloads.
+function chatPrompt(text: string): string {
+  return "Team chat: Reply inline in plain text under 3500 UTF-8 bytes. Summarize if needed. Do not create or edit files or make commits.\n\n" + text;
+}
+
 /** What one turn is waiting on, kept so a reload picks the same turn up again. */
 export interface Turn {
   text: string;
@@ -410,7 +415,7 @@ export class ExpertSession {
   /** A new session job whose task is this question. */
   private fresh(text: string): SessionState {
     const job = randomHex(32);
-    const task = prepare("task", job, this.port.me, this.peers, text, null);
+    const task = prepare("task", job, this.port.me, this.peers, chatPrompt(text), null);
     const offer = finalizeEvent(offerTemplate(job, this.expert.pubkey, task, this.secs()), this.port.secretKey);
     return { v: 1, expert: this.expert.pubkey, job, offer, task, posted: false, claim: null, award: null, awarded: false, last: null,
       turns: 0, lastTurnAt: this.port.now(), closed: false,
@@ -467,7 +472,7 @@ export class ExpertSession {
     }
     if (!s.current) {
       const n = s.turns + 1;
-      const body = prepare("follow_up", s.job, this.port.me, this.peers, text, { offer: s.offer.id, award: s.award!.id });
+      const body = prepare("follow_up", s.job, this.port.me, this.peers, chatPrompt(text), { offer: s.offer.id, award: s.award!.id });
       const followUp = finalizeEvent(followUpTemplate(s.job, s.offer, s.last!, n, this.expert.pubkey, body, this.secs()), this.port.secretKey);
       s.current = { text, n, body, followUp, sent: false, result: null, answer: null, verdict: null };
       this.persist();
@@ -503,6 +508,14 @@ export class ExpertSession {
         throw new ExpertError(this.expert.name + " could not take this question (" + code + ").", "refused");
       }
       const found = bodyFor(got.event, this.contents)!;
+      if (found.body.award_id === s.award!.id && tag(got.event, "delivery") === "git") {
+        // The seller advanced, but we have no reviewed answer to continue from. Never replay
+        // this turn against the previous result, including after a reload.
+        s.closed = true;
+        s.current = null;
+        this.persist();
+        throw new ExpertError(this.expert.name + " sent a file that chat cannot display. Ask again to start a new conversation.", "refused");
+      }
       if (found.body.award_id !== s.award!.id || got.event.content !== "" || tag(got.event, "delivery") !== "inline" || !found.body.text.trim()) {
         throw new ExpertError(this.expert.name + " sent an answer this page cannot show.", "refused");
       }

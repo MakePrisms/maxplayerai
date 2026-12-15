@@ -108,6 +108,8 @@ test("a question becomes a free private session job; the follow-up continues it;
   const a2 = await s.ask("What name did I give?", () => {});
   assert.equal(a2.text, "Earlier you said: Remember the name Silver Maple Commons. | now: What name did I give?", "the same session: the expert has the context");
   assert.equal(a2.offer, a1.offer);
+  assert.deepEqual(r.market.prompts, ["Remember the name Silver Maple Commons.", "What name did I give?"].map((q) =>
+    "Team chat: Reply inline in plain text under 3500 UTF-8 bytes. Summarize if needed. Do not create or edit files or make commits.\n\n" + q));
 
   // One job: one offer, one award, a turn-2 follow-up replying to turn 1's result.
   const [offer] = kinds(r, 3401) as [Event];
@@ -149,6 +151,30 @@ test("an answer the reviewer rates unsafe is not returned, and the next question
   const a = await s.ask("a normal question", () => {});
   assert.equal(a.text, "Noted: a normal question");
   assert.equal(kinds(r, 3401).length, 2);
+  r.conn.stop();
+});
+
+test("a file on a follow-up stays out of chat and retry does not reuse the spent turn", async () => {
+  const r = rig({ fileTurn: 2 });
+  const s = session(r);
+  await s.ask("first", () => {});
+  await assert.rejects(s.ask("second", () => {}), /file.*new conversation/);
+  assert.equal(r.market.reviews.length, 1);
+  assert.equal(r.saved!.closed, true);
+  const retry = await session(r, r.saved).ask("second", () => {});
+  assert.equal(retry.text, "Noted: second");
+  assert.equal(kinds(r, 3401).length, 2);
+  r.conn.stop();
+});
+
+test("a file on the first turn after session expiry does not leave a pending question", async () => {
+  const r = rig({ expireFollowUp: true });
+  const s = session(r);
+  await s.ask("first", () => {});
+  r.market.opts.fileTurn = 1;
+  await assert.rejects(s.ask("second", () => {}), /file.*new conversation/);
+  assert.equal(r.saved!.current, null);
+  assert.equal(r.saved!.closed, true);
   r.conn.stop();
 });
 
