@@ -61,6 +61,8 @@ export interface ChatEnv {
   serviceKey?: string;
   /** Uploads, previews and downloads (media.ts); the browser's by default. */
   media?: MediaEnv;
+  /** The preview cache's budget in bytes (tests make it small to see eviction). */
+  previewBytes?: number;
 }
 
 /** Teams opened in this browser; a listed team not in here is a pending invite (spec §5.2). */
@@ -213,6 +215,7 @@ export class ChatPage {
       turnOn: (channel, types) => this.openSetting(channel, types),
       changed: (channel) => this.refreshSend(channel),
       visible: visibleText,
+      previewBytes: env.previewBytes,
     });
   }
 
@@ -1155,6 +1158,7 @@ export class ChatPage {
     if (!this.list || !this.room) return;
     const room = this.room;
     const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+    this.files.detach();
     clear(this.list);
     this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {

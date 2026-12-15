@@ -47,6 +47,18 @@ export function cameraJpeg(orientation: number | null = 1, littleEndian = true):
   return new Uint8Array([0xff, 0xd8, JFIF, exif(orientation, littleEndian), JFXX, XMP, ICC, IPTC, COM, DQT, SOF2, DHT, SOS, SCAN1, COM, DHT, SOS, SCAN2, EOI, enc("trailing data after EOI")].flat());
 }
 
+/**
+ * A JPEG whose markers carry 0xFF fill bytes (ITU-T T.81 B.1.1.2), one inside a scan before a
+ * restart marker, plus EXIF; and what the stripper makes of it (fills before markers collapsed,
+ * the scan's bytes kept as they are).
+ */
+export function fillJpeg(): { input: Uint8Array; expected: Uint8Array } {
+  const scan1 = [0x12, 0xff, 0x00, 0x34, 0xff, 0xff, 0xd0, 0x56, 0x78];
+  const input = [0xff, 0xd8, 0xff, ...JFIF, exif(1), [0xff, 0xff], DQT, SOF2, DHT, SOS, scan1, [0xff], DHT, SOS, SCAN2, [0xff, 0xff], EOI].flat();
+  const expected = [0xff, 0xd8, JFIF, DQT, SOF2, DHT, SOS, scan1, DHT, SOS, SCAN2, EOI].flat();
+  return { input: new Uint8Array(input), expected: new Uint8Array(expected) };
+}
+
 // ---------------------------------------------------------------- PNG
 
 export function pchunk(kind: string, data: number[]): number[] {

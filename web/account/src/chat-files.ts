@@ -48,6 +48,8 @@ export interface FilesPort {
   changed(channel: string): void;
   /** Bidi and invisible characters shown escaped (chat.ts visibleText). */
   visible(s: string): string;
+  /** The preview cache's byte budget; PREVIEW_CACHE_BYTES unless a test makes it small. */
+  previewBytes?: number;
 }
 
 type DraftState = "checking" | "ready" | "refused" | "uploading" | "uploaded" | "failed";
@@ -100,7 +102,33 @@ export class Files {
   private downloadErrors = new Map<string, string>();
 
   constructor(private readonly port: FilesPort) {
-    this.cache = new PreviewCache(port.media, PREVIEW_CACHE_BYTES);
+    this.cache = new PreviewCache(port.media, port.previewBytes ?? PREVIEW_CACHE_BYTES);
+  }
+
+  /** Visibility watches not fired yet; cancelled when the rows they watch are thrown away. */
+  private watching = new Set<() => void>();
+
+  /** media.whenVisible, with the cancel kept so detach() can drop it. */
+  private watch(el: Element, cb: () => void): void {
+    let fired = false;
+    let cancel: (() => void) | null = null;
+    cancel = this.port.media.whenVisible(el, () => {
+      fired = true;
+      if (cancel) this.watching.delete(cancel);
+      cb();
+    });
+    if (!fired) this.watching.add(cancel);
+  }
+
+  /** The message list is about to be drawn again (or the team changed): stop watching the old rows. */
+  detach(): void {
+    for (const cancel of this.watching) cancel();
+    this.watching.clear();
+  }
+
+  /** A chip of this team is uploading: the list is fixed until it is done. */
+  private uploading(channel: string): boolean {
+    return (this.drafts.get(channel) ?? []).some((d) => d.state === "uploading");
   }
 
   private el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...c: Child[]): HTMLElementTagNameMap[K] {
@@ -138,6 +166,11 @@ export class Files {
 
   add(channel: string, files: Picked[]): void {
     const l = this.list(channel);
+    if (this.uploading(channel)) {
+      this.notices.set(channel, "Wait for the upload to finish before adding files.");
+      this.render(channel);
+      return;
+    }
     const room = MAX_PER_MESSAGE - l.length;
     if (files.length > room) this.notices.set(channel, "Up to " + MAX_PER_MESSAGE + " files per message.");
     else this.notices.delete(channel);
@@ -155,7 +188,7 @@ export class Files {
   remove(channel: string, id: number): void {
     const l = this.list(channel);
     const i = l.findIndex((d) => d.id === id);
-    if (i < 0 || l[i]!.state === "uploading") return;
+    if (i < 0 || this.uploading(channel)) return;
     const [d] = l.splice(i, 1);
     if (d!.thumb) this.port.media.revokeObjectURL(d!.thumb);
     this.notices.delete(channel);
@@ -229,6 +262,8 @@ export class Files {
     const l = this.list(channel);
     if (this.blocked(channel) || !origin) return null;
     for (const d of [...l]) {
+      // Removed since the loop began (add and remove wait while a chip uploads, but not between chips).
+      if (!l.includes(d)) continue;
       if (d.state === "uploaded" || !d.blob) continue;
       // The same bytes twice in one message: one upload, one blob on the relay.
       const twin = l.find((o) => o !== d && o.sha256 === d.sha256 && o.state === "uploaded" && o.descriptor);
@@ -329,7 +364,7 @@ export class Files {
     } else if (d.error) {
       li.appendChild(this.el("p", { class: "chip-error", role: "alert" }, this.port.visible(d.error)));
     }
-    li.appendChild(this.el("button", { type: "button", class: "chip-remove", "aria-label": "Remove " + name, title: "Remove", disabled: d.state === "uploading", onclick: () => this.remove(channel, d.id) }, "✕"));
+    li.appendChild(this.el("button", { type: "button", class: "chip-remove", "aria-label": "Remove " + name, title: "Remove", disabled: this.uploading(channel), onclick: () => this.remove(channel, d.id) }, "✕"));
     return li;
   }
 
@@ -344,6 +379,7 @@ export class Files {
 
   /** The team changed: previews are revoked and queued downloads dropped (§5). */
   switchTeam(): void {
+    this.detach();
     this.gen++;
     this.cache.clear();
     this.limiter.reset();
@@ -418,7 +454,16 @@ export class Files {
     const show = (url: string) => {
       status.textContent = "";
       for (const c of [...frame.querySelectorAll("img.preview, img.thumb, button.show")]) c.remove();
-      const open = this.el("button", { type: "button", class: "image-open", "aria-label": "Open " + name, onclick: () => this.lightbox(a, url) },
+      // The cache may have dropped (and revoked) this URL since: open what it holds now, or load it again.
+      const open = this.el("button", { type: "button", class: "image-open", "aria-label": "Open " + name, onclick: () => {
+        const now = this.cache.get(a.x);
+        if (now) return this.lightbox(a, now);
+        status.textContent = "Loading…";
+        this.load(a).then((fresh) => {
+          show(fresh);
+          this.lightbox(a, fresh);
+        }, (e) => fail(errorText(e, "download")));
+      } },
         this.el("img", { class: "preview", src: url, alt: name, decoding: "async" }));
       frame.appendChild(open);
     };
@@ -445,12 +490,15 @@ export class Files {
     }
     const start = () => this.load(a).then(show, (e) => fail(errorText(e, "download")));
     if (this.loads.has(a.x) || (this.local() && a.size <= AUTO_PREVIEW_BYTES)) {
-      this.port.media.whenVisible(frame, start);
+      this.watch(frame, start);
       return fig;
     }
     // An extension signs every download (§4.4), and big images wait to be asked for (§5).
-    if (this.local() && a.thumb) this.port.media.whenVisible(frame, () => void this.loadThumb(a).then((url) => {
-      if (!frame.querySelector("img.preview")) frame.insertBefore(this.el("img", { class: "thumb", src: url, alt: "" }), frame.firstChild);
+    if (this.local() && a.thumb) this.watch(frame, () => void this.loadThumb(a).then((url) => {
+      if (frame.querySelector("img.preview")) return;
+      // The thumbnail replaces the blurhash, under the Show button (both are absolutely placed).
+      frame.querySelector("canvas.blur")?.remove();
+      frame.insertBefore(this.el("img", { class: "thumb", src: url, alt: "" }), frame.querySelector("button.show"));
     }, () => undefined));
     frame.appendChild(this.el("button", { type: "button", class: "btn sm show", onclick: (ev) => {
       (ev.currentTarget as HTMLButtonElement).disabled = true;
@@ -478,7 +526,7 @@ export class Files {
     const button = this.el("button", { type: "button", class: "btn sm", onclick: () => void this.download(a, button, err) }, "Download");
     const row = this.el("div", { class: "file-row" + (a.class === "video" ? " video" : ""), "data-x": a.x }, icon, text, button, err);
     if (a.class === "video" && a.thumb && this.local()) {
-      this.port.media.whenVisible(row, () => void this.loadThumb(a).then((url) => {
+      this.watch(row, () => void this.loadThumb(a).then((url) => {
         icon.replaceWith(this.el("span", { class: "video-still" }, this.el("img", { class: "thumb", src: url, alt: "" }), this.el("span", { class: "play", "aria-hidden": "true" }, "▶")));
       }, () => undefined));
     }
@@ -497,8 +545,13 @@ export class Files {
         this.el("span", { class: "file-size" }, humanSize(a.size)), download, close),
       err, this.el("p", { class: "fine" }, FILES_NOTE));
     this.port.root.appendChild(dialog);
+    // The cache must not revoke this URL while the dialog shows it.
+    this.cache.pin(a.x);
     close.onclick = () => dialog.close();
-    dialog.onclose = () => dialog.remove();
+    dialog.onclose = () => {
+      this.cache.unpin(a.x);
+      dialog.remove();
+    };
     dialog.addEventListener("click", (ev) => {
       if (ev.target === dialog) dialog.close();
     });
@@ -600,7 +653,11 @@ export class Files {
       }
     }));
     this.loads.set(key, p);
-    p.then(() => this.loads.delete(key), () => this.loads.delete(key));
+    // Only this load's own entry: a newer one for the same key (after a team switch) stays.
+    const drop = () => {
+      if (this.loads.get(key) === p) this.loads.delete(key);
+    };
+    p.then(drop, drop);
     return p;
   }
 

@@ -208,7 +208,7 @@ export function putUpload(media: MediaEnv, url: string, body: Blob, headers: Rec
  * Nothing goes to IndexedDB, so a team's files do not stay on the device.
  */
 export class PreviewCache {
-  private entries = new Map<string, { url: string; bytes: number; tag: string }>();
+  private entries = new Map<string, { url: string; bytes: number; tag: string; pins: number }>();
   private total = 0;
   constructor(private readonly media: MediaEnv, private readonly budget: number) {}
 
@@ -226,10 +226,12 @@ export class PreviewCache {
     const have = this.get(key);
     if (have) return have;
     const url = this.media.createObjectURL(blob);
-    this.entries.set(key, { url, bytes: blob.size, tag });
+    this.entries.set(key, { url, bytes: blob.size, tag, pins: 0 });
     this.total += blob.size;
     for (const [k, e] of this.entries) {
-      if (this.total <= this.budget || k === key) break;
+      if (this.total <= this.budget) break;
+      // The entry just stored and any pinned one (open in the lightbox) stay.
+      if (k === key || e.pins) continue;
       this.entries.delete(k);
       this.total -= e.bytes;
       this.media.revokeObjectURL(e.url);
@@ -243,6 +245,17 @@ export class PreviewCache {
 
   get size(): number {
     return this.entries.size;
+  }
+
+  /** Keep an entry (and its URL) while something shows it full size; unpin when that closes. */
+  pin(key: string): void {
+    const e = this.entries.get(key);
+    if (e) e.pins++;
+  }
+
+  unpin(key: string): void {
+    const e = this.entries.get(key);
+    if (e && e.pins > 0) e.pins--;
   }
 
   /** Revoke the entries whose tag matches (a type the team just turned off). */

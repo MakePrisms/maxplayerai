@@ -12,7 +12,7 @@ import { ChatPage } from "../src/chat.ts";
 import { IMAGE_MIMES } from "../src/attachments.ts";
 import { KeyStore } from "../src/store.ts";
 import { chatEnv, harness, submit, type Harness } from "./fakes.ts";
-import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, includes, mp4, taggedWebp } from "./media-fixtures.ts";
+import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, includes, mp4, plainWebp, taggedWebp } from "./media-fixtures.ts";
 
 const T = 1_796_900_000;
 const TEAM = "aaaaaaaa-1111-4000-8000-000000000001";
@@ -71,6 +71,8 @@ interface Opts {
   role?: string;
   attachments?: string[] | null;
   extension?: boolean;
+  /** The preview cache's budget, small to see eviction. */
+  previewBytes?: number;
   before?: (w: { h: Harness; alice: Uint8Array; me: string; relaySk: Uint8Array }) => void;
 }
 
@@ -91,6 +93,7 @@ async function open(opts: Opts = {}) {
   h.relay.events.push(...team(relaySk, TEAM2, members, ["image", "video", "file"]));
   opts.before?.({ h, alice, me, relaySk });
   const env = chatEnv(h);
+  if (opts.previewBytes) env.previewBytes = opts.previewBytes;
   const page = new ChatPage(env);
   void page.start();
   await h.until(() => !!h.root.querySelector("#compose"), "the room");
@@ -719,6 +722,167 @@ test("an owner turning images off: rows become turned off and their previews are
     await h.until(() => h.text().includes("[image, turned off in this team]"), "turned off");
     assert.ok(h.media.revoked.includes(src), "the preview's blob: URL is revoked");
     assert.equal(h.qa(".files img").length, 0);
+  } finally {
+    page.stop();
+  }
+});
+
+// ---------------------------------------------------------------- code review r1
+
+test("a big image's thumbnail replaces the blurhash and sits under Show image, not behind the placeholder", async () => {
+  const big = 12 * 1024 * 1024;
+  const x = hex(stored(7));
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      h.blossom.blobs.set(x + ".thumb", { bytes: plainWebp(), type: "image/webp" });
+      h.relay.events.push(fileMsg(alice, TEAM, "", [imeta(x, "image/png", big, "png", "blurhash LEHV6nWB2yk8pyo0adR*.7kCMdnj", "thumb " + MEDIA + x + ".thumb.webp")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".image-frame img.thumb").length === 1, "thumbnail");
+    const frame = h.q(".image-frame");
+    assert.equal(frame.querySelector("canvas.blur"), null, "the placeholder is gone, so nothing paints over the thumbnail");
+    const kids = [...frame.children].map((c) => c.tagName.toLowerCase() + "." + c.className.split(" ").join("."));
+    assert.deepEqual(kids, ["img.thumb", "button.btn.sm.show"], "thumbnail first, Show image on top of it");
+    assert.equal(h.media.urls.get(frame.querySelector("img.thumb")!.getAttribute("src")!)!.type, "image/webp");
+    assert.deepEqual(h.blossom.gets, [MEDIA + x + ".thumb.webp"], "only the thumbnail, not the 12 MB image");
+  } finally {
+    page.stop();
+  }
+});
+
+test("while a chip uploads, files cannot be added or removed; what was there when Send was pressed is what is posted", async () => {
+  const { h, page } = await open();
+  try {
+    h.blossom.holdUploads = true;
+    const pdf2 = new TextEncoder().encode("%PDF-1.7\nsecond\n%%EOF\n");
+    paste(h, [new File([PDF as BlobPart], "a.pdf"), new File([pdf2 as BlobPart], "b.pdf")]);
+    await h.until(() => ready(h, 2), "chips");
+    submit(h.q("form.send"));
+    await h.until(() => h.qa("progress.chip-progress").length === 1, "first uploading");
+    paste(h, [new File([png() as BlobPart], "late.png")]);
+    await h.until(() => h.text().includes("Wait for the upload to finish before adding files."), "add refused");
+    assert.equal(h.qa(".chip").length, 2);
+    assert.ok((h.qa(".chip-remove") as HTMLButtonElement[]).every((b) => b.disabled), "no chip can be removed mid-upload");
+    h.blossom.holdUploads = false;
+    h.blossom.releaseUploads();
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
+    const tags = h.relay.published.find((e) => e.kind === 9)!.tags.filter((t) => t[0] === "imeta");
+    assert.deepEqual(tags.map((t) => t.at(-1)), ["filename a.pdf", "filename b.pdf"]);
+  } finally {
+    page.stop();
+  }
+});
+
+test("an image whose preview the cache dropped opens with a fresh copy, never a revoked URL", async () => {
+  const { h, page } = await open({
+    previewBytes: 100,
+    before: ({ h, alice }) => {
+      for (const seed of [5, 6]) {
+        const x = h.blossom.put(stored(seed), "image/png");
+        h.relay.events.push(fileMsg(alice, TEAM, "pic " + seed, [imeta(x, "image/png", stored(seed).length, "png")], T - 20 + seed));
+      }
+    },
+  });
+  try {
+    await h.until(() => h.qa(".files img.preview").length === 2, "both previews");
+    // Two 63-byte previews in a 100-byte budget: the first one stored was dropped and revoked.
+    const evicted = h.qa(".files figure").find((f) => h.media.revoked.includes(f.querySelector("img.preview")!.getAttribute("src")!));
+    assert.ok(evicted, "one preview was revoked");
+    const gets = h.blossom.gets.length;
+    evicted!.querySelector<HTMLButtonElement>(".image-open")!.click();
+    await h.until(() => !!h.root.querySelector("dialog.lightbox"), "lightbox");
+    const src = h.q("dialog.lightbox img.full").getAttribute("src")!;
+    console.log("DEBUG", src, h.media.revoked, [...h.media.urls.keys()], h.blossom.gets.length, gets, h.qa(".files img.preview").map((i) => i.getAttribute("src")));
+    assert.ok(!h.media.revoked.includes(src), "the lightbox shows a live URL");
+    assert.equal(h.media.urls.get(src)!.type, "image/png");
+    assert.ok(h.blossom.gets.length > gets, "loaded again, checked again");
+  } finally {
+    page.stop();
+  }
+});
+
+test("visibility watches of rows thrown away (redraw, team switch) are cancelled", async () => {
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      h.media.lazy = true;
+      for (const seed of [8, 9, 10]) {
+        const x = h.blossom.put(stored(seed), "image/png");
+        h.relay.events.push(fileMsg(alice, TEAM, "pic " + seed, [imeta(x, "image/png", stored(seed).length, "png")], T - 20 + seed));
+      }
+    },
+  });
+  try {
+    await h.until(() => h.qa(".files figure").length === 3, "rows");
+    assert.equal(h.media.watching, 3, "one watch per row on screen, none left over from earlier draws");
+    const before = h.media.cancelled;
+    page.open(TEAM2);
+    await h.until(() => h.media.watching === 0, "all cancelled");
+    assert.ok(h.media.cancelled >= before + 3);
+    assert.deepEqual(h.blossom.gets, [], "nothing was downloaded for rows never seen");
+  } finally {
+    page.stop();
+  }
+});
+
+test("descriptor checks: other bytes, another size, a foreign URL, or a type the team has off: nothing is posted", async () => {
+  const { h, page } = await open();
+  try {
+    const cases: Array<[(d: Record<string, unknown>) => Record<string, unknown>, RegExp]> = [
+      [(d) => ({ ...d, sha256: "0".repeat(64) }), /the relay stored different bytes \(hash or size differ\)/],
+      [(d) => ({ ...d, size: (d.size as number) + 1 }), /the relay stored different bytes \(hash or size differ\)/],
+      [(d) => ({ ...d, url: "https://evil.example/media/" + d.sha256 + ".pdf" }), /the relay returned a media URL outside this relay/],
+      [(d) => ({ ...d, url: undefined }), /The relay's answer is not a blob descriptor\./],
+    ];
+    for (const [change, why] of cases) {
+      h.blossom.descriptor = change;
+      paste(h, [new File([PDF as BlobPart], "report.pdf")]);
+      await h.until(() => ready(h, 1), "chip");
+      submit(h.q("form.send"));
+      await h.until(() => why.test(h.q(".chip").textContent ?? ""), String(why));
+      assert.ok(h.q(".chip.bad"));
+      assert.equal(kind9(h).length, 0);
+      h.q<HTMLButtonElement>(".chip-remove").click();
+      await h.until(() => !h.qa(".chip").length, "removed");
+    }
+  } finally {
+    page.stop();
+  }
+  // The relay calls the bytes a video, and this team allows files only.
+  const off = await open({ attachments: ["file"] });
+  try {
+    off.h.blossom.descriptor = (d) => ({ ...d, type: "video/mp4" });
+    paste(off.h, [new File([PDF as BlobPart], "report.pdf")]);
+    await off.h.until(() => ready(off.h, 1), "chip");
+    submit(off.h.q("form.send"));
+    await off.h.until(() => off.h.text().includes("Videos are turned off in this team."), "held back");
+    assert.equal(off.h.blossom.uploads.length, 1);
+    assert.equal(kind9(off.h).length, 0);
+  } finally {
+    off.page.stop();
+  }
+});
+
+test("a video row shows the relay's thumbnail as a still; a thumbnail that is not an image keeps the icon", async () => {
+  const good = hex(mp4(2)), bad = hex(mp4(3));
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      h.blossom.blobs.set(good + ".thumb", { bytes: cleanJpeg(), type: "image/jpeg" });
+      h.blossom.blobs.set(bad + ".thumb", { bytes: PDF, type: "image/jpeg" });
+      h.relay.events.push(fileMsg(alice, TEAM, "clip", [imeta(good, "video/mp4", 1000, "mp4", "thumb " + MEDIA + good + ".thumb.jpg", "filename clip.mp4")], T - 20));
+      h.relay.events.push(fileMsg(alice, TEAM, "odd", [imeta(bad, "video/mp4", 1000, "mp4", "thumb " + MEDIA + bad + ".thumb.jpg", "filename odd.mp4")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".video-still img.thumb").length === 1, "still");
+    await h.until(() => new Set(h.blossom.gets).size === 2, "both thumbnails asked for");
+    await tick();
+    const [first, second] = h.qa(".file-row.video");
+    assert.equal(h.media.urls.get(first!.querySelector("img.thumb")!.getAttribute("src")!)!.type, "image/jpeg");
+    assert.ok(first!.querySelector(".play"));
+    assert.equal(second!.querySelector("img"), null, "no image for bytes that are not one");
+    assert.ok(second!.querySelector(".file-icon"));
+    assert.equal(h.blossom.gets.filter((u) => !u.includes(".thumb.")).length, 0, "the videos themselves are not fetched");
   } finally {
     page.stop();
   }

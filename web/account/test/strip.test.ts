@@ -8,7 +8,7 @@ import { jpegOrientation, stripJpeg, stripMetadata, stripPng, stripWebp } from "
 import { displayName, downloadName, extensionFor, mediaUrl, parseDim, previewBox, sameType } from "../src/attachments.ts";
 import { browserMedia } from "../src/media-browser.ts";
 import { Window as HappyWindow } from "happy-dom";
-import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, editorPng, GIF, includes, mp4, plainWebp, taggedWebp } from "./media-fixtures.ts";
+import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, editorPng, fillJpeg, GIF, includes, mp4, plainWebp, taggedWebp } from "./media-fixtures.ts";
 
 test("JPEG: EXIF, XMP, ICC, IPTC, comments (also between scans), a JFXX header and bytes after EOI go; the scans stay byte for byte", () => {
   const out = stripJpeg(cameraJpeg())!;
@@ -23,6 +23,16 @@ test("JPEG: a clean file comes back unchanged, Adobe and canonical JFIF headers 
     assert.equal(out.removed, false);
     assert.deepEqual(out.bytes, clean);
   }
+});
+
+test("JPEG: 0xFF fill bytes before markers (and inside a scan) are followed, not mistaken for a marker", () => {
+  const { input, expected } = fillJpeg();
+  const out = stripJpeg(input)!;
+  assert.ok(out, "the walk understands fill bytes");
+  assert.ok(out.removed);
+  assert.deepEqual(out.bytes, expected);
+  assert.ok(!includes(out.bytes, "Exif"));
+  assert.equal(jpegOrientation(input), 1);
 });
 
 test("JPEG orientation from EXIF, both byte orders; 1 without EXIF or an orientation", () => {

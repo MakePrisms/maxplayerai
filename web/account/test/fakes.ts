@@ -586,10 +586,24 @@ export class FakeMedia implements MediaEnv {
     if (this.cannotRotate) return null;
     return new Blob([this.rotateTo ? (this.rotateTo as BlobPart) : await b.arrayBuffer()], { type: "image/jpeg" });
   }
+  /** Visibility watches cancelled before they fired. */
+  cancelled = 0;
   whenVisible(_el: Element, cb: () => void): () => void {
-    if (this.lazy) this.waiting.push(cb);
-    else cb();
-    return () => undefined;
+    if (!this.lazy) {
+      cb();
+      return () => undefined;
+    }
+    this.waiting.push(cb);
+    return () => {
+      const i = this.waiting.indexOf(cb);
+      if (i < 0) return;
+      this.waiting.splice(i, 1);
+      this.cancelled++;
+    };
+  }
+  /** Watches still waiting to be scrolled into view. */
+  get watching(): number {
+    return this.waiting.length;
   }
   /** Scroll everything into view. */
   show(): void {
