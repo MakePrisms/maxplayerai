@@ -10,6 +10,7 @@ import type { Event } from "nostr-tools/pure";
 import type { Filter } from "nostr-tools/filter";
 import { CHAT_PATH, RETURN_KEY, REGISTRATION_URL } from "./config.ts";
 import { CATCH_UP_SECS, Connection, type ConnState, type Timers } from "./connection.ts";
+import { Community, LIVE_SECONDS, SELLER } from "./community.ts";
 import { clear, h, type Child } from "./dom.ts";
 import { PENDING_JOIN_KEY, SKIP_STARTER_KEY } from "./invite.ts";
 import { ownWebTeam, MARKER, MANUAL, teamTemplate, ConnectCard, starterId, starterTemplate } from "./starter.ts";
@@ -26,7 +27,7 @@ import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
 import { browserMedia } from "./media-browser.ts";
 import {
-  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterAddress,
+  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
@@ -193,7 +194,7 @@ export class ChatPage {
   private room: Room | null = null;
   private stateLine: HTMLElement | null = null;
   private connState: ConnState = "connecting";
-  private connWhy = "";
+  private disconnectTimer: unknown = null;
   private recomputeTimer: unknown = null;
   private profileTimer: unknown = null;
   private leaving = false;
@@ -288,11 +289,11 @@ export class ChatPage {
     }
     this.relayKey = self;
     this.layout();
-    this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s, why) => this.onState(s, why) });
+    this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s) => this.onState(s) });
     this.conn.start();
     await this.discover();
     if (!this.stopped) this.addTeam.disabled = false;
-    if (!this.stopped) void this.loadExperts();
+    if (!this.stopped) this.loadExperts();
   }
 
   private async waitForExtension(ms = 1500): Promise<WindowNostr | undefined> {
@@ -317,15 +318,26 @@ export class ChatPage {
 
   private wasOnline = false;
 
-  private onState(s: ConnState, why?: string): void {
+  private onState(s: ConnState): void {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
     if (s === "online") this.wasOnline = true;
     if (back && this.room) void this.loadRoster(this.room.channel);
-    this.connWhy = why ?? "";
+    // One grace period per outage, including the initial connection. Retries don't restart it.
+    if (s === "connecting" || s === "offline") {
+      if (this.disconnectTimer === null) {
+        this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
+      }
+      return;
+    }
+    this.env.timers.clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+    if (this.stateLine) {
+      this.stateLine.hidden = true;
+      this.stateLine.textContent = "";
+    }
     if (s === "not-member") return this.toAccount();
-    this.renderState();
   }
 
   // ---------------------------------------------------------------- teams (§5.2)
@@ -869,16 +881,11 @@ export class ChatPage {
     this.renderRoom();
   }
 
-  private renderState(): void {
+  private warnIfDisconnected(): void {
     const line = this.stateLine;
-    if (!line) return;
-    const text =
-      this.connState === "online" ? "" :
-      // The first connect is the skeleton's job; a reconnect says so.
-      this.connState === "connecting" ? (this.wasOnline ? "Connecting to the relay…" : "") :
-      this.connState === "offline" ? "Offline: " + (this.connWhy || "the connection dropped") + " Reconnecting…" : "";
-    line.textContent = text;
-    line.hidden = !text;
+    if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
+    line.textContent = "Disconnected. Reconnecting…";
+    line.hidden = false;
   }
 
   /**
@@ -1069,6 +1076,7 @@ export class ChatPage {
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
+      this.warnIfDisconnected();
       // Text is optional when a file is attached (§3.1).
       if (text.trim() && !validText(text)) {
         err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
@@ -1129,6 +1137,7 @@ export class ChatPage {
   private resetPanel(): void {
     this.closeInvite();
     this.panel = null;
+    this.communitySearch = null;
     this.sidebar?.parentElement?.classList.remove("show-teams");
   }
 
@@ -1236,7 +1245,10 @@ export class ChatPage {
       this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
         ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk))),
         // Consultants, not members: listed here so the room shows who answers, in the experts' yellow.
-        ...added.map((e) => this.el("li", { class: "expert", title: this.expertTitle(e) }, this.expertName(e)))),
+        ...added.map((e) => this.el("li", { class: "expert", title: this.expertTitle(e) }, this.expertName(e),
+          this.sellers.has(e.pubkey) && " · @" + this.expertHandle(e),
+          !this.available(e) && this.el("button", { type: "button", class: "btn sm", "aria-label": "Remove " + this.expertHandle(e),
+            disabled: this.rosterBusy.has(this.busyKey(channel, e)), onclick: () => void this.removeExpert(channel, e) }, "Remove")))),
       // Any member can invite (spec §5.2): the one place a team's invite link is made after its first.
       this.el("button", { type: "button", class: "btn ghost invite-toggle", id: "invite-toggle", "aria-expanded": String(inviting),
         "aria-controls": inviting ? "invite-members" : null, onclick: () => this.toggleInvite(channel) }, "Invite members"),
@@ -1346,7 +1358,7 @@ export class ChatPage {
     const expert = tagged ? this.catalog().find((x) => x.pubkey === tagged) : undefined;
     const text = expert ? answerBody(e.content) : e.content;
     const who = expert
-      ? [this.el("span", { class: "who", title: this.expertTitle(expert) }, this.expertName(expert)), this.el("span", { class: "tag" }, "Expert"),
+      ? [this.el("span", { class: "who", title: this.expertTitle(expert) }, this.expertName(expert)), this.el("span", { class: "tag" }, this.sellers.has(expert.pubkey) ? "Community expert" : "Expert"),
         this.el("span", { class: "via", title: npubOf(e.pubkey) }, "asked by " + this.displayName(e.pubkey))]
       : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
@@ -1471,7 +1483,10 @@ export class ChatPage {
   private async send(channel: string, text: string, imeta: string[][] = []): Promise<void> {
     // Decided before sending: the question goes to the team as typed, and only the addressed text
     // goes to the expert, once the team has it.
-    const to = this.secretKey && text ? addressed(text, this.addedExperts(channel), this.aloneHere(channel), (e) => this.expertHandle(e)) : null;
+    const added = this.addedExperts(channel);
+    // Only official experts get the single-expert shortcut. Community requests require an @mention.
+    const implicit = added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel);
+    const to = this.secretKey && text ? addressed(text, added, implicit, (e) => this.expertHandle(e)) : null;
     const event = await this.signMessage(channel, text, imeta);
     // Signed: the files are in the message now; a refusal keeps them there, with Retry.
     if (event && imeta.length) this.files.clear(channel);
@@ -1512,6 +1527,7 @@ export class ChatPage {
 
   /** A refused message was not stored: Retry signs a new event with a fresh created_at (spec §5.3). */
   private async retry(out: Outgoing): Promise<void> {
+    this.warnIfDisconnected();
     const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
     if (!channel) return;
     // The same message again, tags included: an expert's answer or roster line stays one. A roster
@@ -1530,6 +1546,11 @@ export class ChatPage {
   }
 
   private async resend(channel: string, out: Outgoing, roster: ReturnType<typeof readRoster>): Promise<void> {
+    const expert = roster ? this.catalog().find(x => x.pubkey === roster.pubkey) : undefined;
+    if (roster?.action === "added" && (!expert || !this.available(expert))) {
+      this.showError("This expert is not available for free right now.");
+      return;
+    }
     const prev = roster ? this.rosters.get(channel)?.get(roster.pubkey) : undefined;
     let event: Event | null;
     try {
@@ -1543,7 +1564,6 @@ export class ChatPage {
     this.outbox(channel).delete(out.event.id);
     if (await this.deliver(channel, event) && roster) {
       this.noteRoster(channel, [event], false);
-      const expert = this.catalog().find((x) => x.pubkey === roster.pubkey);
       if (expert && roster.action === "added") this.setLocal(channel, expert, true);
       // A removal the team now has: this browser's session with it ends too.
       if (expert && roster.action === "removed") await this.dropExpertHere(channel, expert);
@@ -1600,6 +1620,8 @@ export class ChatPage {
     viewport?.removeEventListener("scroll", this.fitViewport);
     this.fitViewport();
     this.feedResize?.disconnect();
+    this.env.timers.clearTimeout(this.communityTimer);
+    this.env.timers.clearTimeout(this.expiryTimer);
     this.env.doc.removeEventListener("click", this.dismissOutside, true);
     this.env.doc.removeEventListener("keydown", this.escapePanel);
     if (this.addTeam) this.addTeam.disabled = true;
@@ -1620,8 +1642,51 @@ export class ChatPage {
   /** Per team, each expert's newest roster line (expert.ts teamRoster). */
   private rosters = new Map<string, Map<string, Event>>();
 
-  private catalog(): Expert[] {
+  private official(): Expert[] {
     return this.env.experts ?? EXPERTS;
+  }
+
+  private community = new Community();
+  private sellers = new Map<string, Expert>();
+  private communityReady = false;
+  private communityTimer: unknown = null;
+  private expiryTimer: unknown = null;
+  private communitySearch: HTMLInputElement | null = null;
+
+  private catalog(): Expert[] {
+    return [...this.official(), ...this.sellers.values()];
+  }
+
+  private available(e: Expert): boolean {
+    return !this.sellers.has(e.pubkey) || this.community.available(e.pubkey, Math.floor(this.env.now() / 1000));
+  }
+
+  // Apply a batch after EOSE, then only when availability changes, not on every heartbeat.
+  private syncCommunity(): void {
+    if (this.stopped) return;
+    const now = Math.floor(this.env.now() / 1000);
+    const keys = this.community.keys(now);
+    this.env.timers.clearTimeout(this.expiryTimer);
+    const expiry = this.community.nextExpiry(now);
+    if (expiry !== null) {
+      this.expiryTimer = this.env.timers.setTimeout(() => this.syncCommunity(), expiry * 1000 - this.env.now());
+    }
+    const fresh: Expert[] = [];
+    for (const pubkey of keys) {
+      if (this.sellers.has(pubkey)) continue;
+      const e = { id: "community-" + pubkey, name: shortNpub(pubkey), pubkey, about: "Community expert" };
+      this.sellers.set(pubkey, e);
+      fresh.push(e);
+    }
+    this.communityReady = true;
+    if (this.communitySearch || this.panel === "members") this.renderHeaderQuietly();
+    this.refreshComposer();
+    if (!fresh.length) return;
+    this.askProfiles(fresh.map(e => e.pubkey));
+    const channel = this.room?.channel;
+    if (channel) void this.loadRoster(channel, fresh).then(() => {
+      if (!this.stopped && this.room?.channel === channel) this.resumeAsks(channel, fresh);
+    });
   }
 
   /** The expert's marketplace name (its profile's), else the catalog's until the profile loads. */
@@ -1631,13 +1696,21 @@ export class ChatPage {
 
   /** The @handle: from the marketplace name, unless it is empty or another expert's; then the catalog id. */
   expertHandle(e: Expert): string {
+    // A public profile cannot claim an official handle or redirect a mention by copying a name.
+    if (this.sellers.has(e.pubkey)) {
+      const slug = handleFor(this.expertName(e)) ?? "expert";
+      const suffix = e.pubkey.slice(0, 12);
+      const handle = slug.slice(0, 17) + "-" + suffix;
+      return this.official().some(x => this.expertHandle(x) === handle)
+        || [...this.sellers.keys()].some(key => key !== e.pubkey && key.startsWith(suffix)) ? e.id : handle;
+    }
     const own = (x: Expert) => {
       const n = this.names.get(x.pubkey);
       return (n != null ? handleFor(n) : null) ?? x.id;
     };
     const h = own(e);
     if (h === e.id) return h;
-    return this.catalog().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
+    return this.official().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
   }
 
   /**
@@ -1649,7 +1722,7 @@ export class ChatPage {
     if (p) {
       try {
         const about = JSON.parse(p.content)?.about;
-        if (typeof about === "string" && about.trim()) return about.trim();
+        if (typeof about === "string" && about.trim()) return visibleText(about.trim().slice(0, 1000));
       } catch {
         // A profile that is not JSON says nothing about the expert.
       }
@@ -1661,19 +1734,31 @@ export class ChatPage {
     return "Expert · sees only messages that mention @" + this.expertHandle(e);
   }
 
-  /** The experts' marketplace names: their profiles (kind 0), once per page. */
-  private async loadExperts(): Promise<void> {
-    this.askProfiles(this.catalog().map((e) => e.pubkey));
+  /** Request official profiles now; discover free community experts without delaying the room. */
+  private loadExperts(): void {
+    const official = this.official().map(e => e.pubkey);
+    this.askProfiles(official);
+    const since = Math.floor(this.env.now() / 1000) - LIVE_SECONDS;
+    this.conn!.subscribe("community", [{ kinds: [HEARTBEAT_KIND], "#d": [SELLER], since }], event => {
+      if (event.pubkey === this.me || official.includes(event.pubkey)) return;
+      const now = Math.floor(this.env.now() / 1000);
+      const was = this.community.available(event.pubkey, now);
+      this.community.update(event, now);
+      if (this.communityReady && was !== this.community.available(event.pubkey, now)) {
+        this.env.timers.clearTimeout(this.communityTimer);
+        this.communityTimer = this.env.timers.setTimeout(() => this.syncCommunity(), 100);
+      }
+    }, () => this.syncCommunity());
   }
 
   /**
    * Each expert's newest roster line in the team, however old: one filter per expert on its exact
    * "a" tag with limit 1, so many lines about one expert never push another's out of the answer.
    */
-  private async loadRoster(channel: string): Promise<void> {
+  private async loadRoster(channel: string, experts = this.catalog()): Promise<void> {
     let complete = true;
     const got: Event[] = [];
-    const filters: Filter[] = this.catalog().map((e) => ({ kinds: [9], "#h": [channel], "#a": [rosterAddress(e.pubkey)], limit: 1 }));
+    const filters: Filter[] = experts.map((e) => ({ kinds: [9], "#h": [channel], "#a": [rosterAddress(e.pubkey)], limit: 1 }));
     try {
       for (const part of chunks(filters, FILTERS_PER_REQ)) got.push(...await this.conn!.query(part, () => { complete = false; }));
     } catch {
@@ -1681,7 +1766,7 @@ export class ChatPage {
     }
     if (this.stopped) return;
     this.noteRoster(channel, got.filter((e) => isTeamMessage(e, channel, this.inviteKey)));
-    if (complete) void this.announceLocal(channel);
+    if (complete && experts.some(e => !this.sellers.has(e.pubkey))) void this.announceLocal(channel);
   }
 
   /**
@@ -1713,7 +1798,7 @@ export class ChatPage {
     this.announced.add(channel);
     const roster = this.rosters.get(channel);
     const ids = this.localExperts(channel);
-    for (const e of this.catalog().filter((x) => ids.includes(x.id) && !roster?.has(x.pubkey))) await this.postRoster(channel, e, "added");
+    for (const e of this.official().filter((x) => ids.includes(x.id) && !roster?.has(x.pubkey))) await this.postRoster(channel, e, "added");
   }
 
   private expertsKey(): string {
@@ -1748,6 +1833,8 @@ export class ChatPage {
   }
 
   private setLocal(channel: string, e: Expert, on: boolean): void {
+    // Only official experts predate the team roster. Never persist a community Add, even on Retry.
+    if (on && this.sellers.has(e.pubkey)) return;
     const all = this.expertLists();
     const ids = this.localExperts(channel).filter((x) => x !== e.id);
     if (on) ids.push(e.id);
@@ -1843,6 +1930,10 @@ export class ChatPage {
   }
 
   private addExpert(channel: string, e: Expert): void {
+    if (!this.available(e)) {
+      this.renderHeaderQuietly();
+      return;
+    }
     if (!this.secretKey || this.rosterBusy.has(this.busyKey(channel, e))) return;
     const had = this.addedExperts(channel).includes(e);
     // Added here once the team has the line (postRoster), so a refused add leaves nothing behind.
@@ -1898,9 +1989,10 @@ export class ChatPage {
   private closingSessions = new Set<string>();
 
   /** A question the page was waiting on when it closed: picked up again, without re-posting it. */
-  private resumeAsks(channel: string): void {
+  private resumeAsks(channel: string, only?: Expert[]): void {
     if (!this.secretKey) return;
     for (const e of this.addedExperts(channel)) {
+      if (only && !only.includes(e)) continue;
       const key = this.sessionKey(channel, e);
       if (this.chains.has(key)) continue;
       const pending = this.session(channel, e).pending();
@@ -1918,6 +2010,7 @@ export class ChatPage {
     const run = (this.chains.get(key) ?? Promise.resolve()).then(async () => {
       if (!live()) return this.dropAsk(channel, ask);
       try {
+        if (!this.available(expert)) throw new Error("This expert is no longer available for free.");
         const answer = await this.session(channel, expert).ask(text, (p) => {
           ask.phase = p;
           this.renderAsks(channel);
@@ -1970,7 +2063,7 @@ export class ChatPage {
   private askRow(channel: string, a: Ask): HTMLElement {
     const failed = a.phase === "error";
     return this.el("div", { class: "msg expert asking" + (failed ? " failed" : ""), role: failed ? "alert" : "status" },
-      this.el("div", { class: "meta" }, this.el("span", { class: "who" }, this.expertName(a.expert)), this.el("span", { class: "tag" }, "Expert")),
+      this.el("div", { class: "meta" }, this.el("span", { class: "who" }, this.expertName(a.expert)), this.el("span", { class: "tag" }, this.sellers.has(a.expert.pubkey) ? "Community expert" : "Expert")),
       failed
         ? this.el("p", { class: "error status" }, visibleText(a.error ?? "Something went wrong.") + " ",
           this.el("button", { type: "button", class: "btn ghost", onclick: () => {
@@ -1983,10 +2076,11 @@ export class ChatPage {
 
   private composePlaceholder(channel: string): string {
     const added = this.addedExperts(channel);
+    const first = added.find(e => this.available(e));
     // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
-    if (!added.length || !this.secretKey) return "Message " + this.teamLabel(this.teams.find(t => t.channel === channel), channel);
-    return added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
-      : "Message or @" + this.expertHandle(added[0]!);
+    if (!first || !this.secretKey) return "Message " + this.teamLabel(this.teams.find(t => t.channel === channel), channel);
+    return added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
+      : "Message or @" + this.expertHandle(first);
   }
 
   /** The box's hint again (a name loaded, an expert came or went) without rebuilding it: the draft stays. */
@@ -2047,7 +2141,7 @@ export class ChatPage {
       const m = /(^|[\s(])@([\w-]*)$/.exec(box.value.slice(0, caret));
       if (!m) return close();
       const q = m[2]!.toLowerCase();
-      const experts = this.addedExperts(channel);
+      const experts = this.addedExperts(channel).filter(e => this.available(e));
       const hit = (e: Expert, f: (s: string) => boolean) => f(this.expertHandle(e)) || f(this.expertName(e).toLowerCase());
       const first = experts.filter((e) => hit(e, (s) => s.startsWith(q)));
       const next = [...first, ...experts.filter((e) => !first.includes(e) && hit(e, (s) => s.includes(q)))];
@@ -2088,33 +2182,58 @@ export class ChatPage {
     return { list, key };
   }
 
-  /** What an expert sees, said where it is added (spec §2). */
-  private expertsNote(): HTMLElement {
-    return this.el("p", { class: "fine" }, "Free for now, through the Maxplayer marketplace. An expert sees only the messages you address to it, never the rest of this chat, and its answers are posted here after a safety check.");
-  }
-
   private expertsPanel(channel: string): HTMLElement {
-    const added = this.addedExperts(channel);
-    const panel = this.el("section", { class: "experts-panel", id: "experts-panel", "aria-label": "Experts" }, this.expertsNote());
+    const search = this.communitySearch;
+    const panel = this.el("section", { class: "experts-panel", id: "experts-panel", "aria-label": "Experts" });
+    const title = this.el("h2", {}, search ? "All experts" : "Maxplayer experts");
+    const swap = (input: HTMLInputElement | null) => {
+      this.communitySearch = input;
+      this.renderRoomHeader();
+      this.header.querySelector<HTMLElement>(input ? "#experts-back" : "#experts-all")?.focus();
+    };
+    if (search) {
+      panel.append(this.el("div", { class: "expert-bar" },
+        this.el("button", { id: "experts-back", type: "button", class: "btn sm", "aria-label": "Back to Maxplayer experts", onclick: () => swap(null) }, "←"), title), this.el("div", { class: "expert-search" }, search));
+    } else {
+      panel.append(this.el("div", { class: "expert-bar" }, title,
+        this.el("button", { id: "experts-all", type: "button", class: "btn sm", onclick: () => {
+          swap(this.el("input", { type: "search", id: "expert-search", autocomplete: "off", placeholder: "Search by name or skill", "aria-label": "Search by name or skill" }));
+        } }, "All experts")));
+    }
+    panel.append(this.el("p", { class: "fine" }, (search ? "Free experts from the community." : "Free experts from Maxplayer.") + " Experts only see messages you address to them."));
     if (!this.secretKey) panel.append(this.el("p", { class: "note" }, "Experts need a key kept by this page. Your key is in a browser extension, which cannot open experts' private answers here yet."));
-    panel.append(this.el("ul", { class: "experts-list" }, ...this.catalog().map((e) => {
-      const has = added.includes(e);
-      const name = this.expertName(e);
-      return this.el("li", { class: "expert-card" },
-        this.el("div", { class: "expert-head" }, this.el("strong", {}, name), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))),
-        this.el("p", { class: "fine" }, this.expertAbout(e)),
-        // The card names the expert; the visible label stays short, the accessible name says who.
-        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: (!this.secretKey && !has) || this.rosterBusy.has(this.busyKey(channel, e)),
-          "aria-label": (has ? "Remove " : "Add ") + name,
-          onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add"));
-    })));
+    const list = this.el("ul", { class: "experts-list" });
+    panel.append(list);
+    const draw = () => {
+      const added = this.addedExperts(channel);
+      const query = search?.value.trim().toLowerCase() ?? "";
+      const experts = search ? [...this.sellers.values()].filter(e => this.available(e))
+        .sort((a, b) => this.expertName(a).localeCompare(this.expertName(b))) : this.official();
+      clear(list);
+      for (const e of experts) {
+        const name = this.expertName(e), handle = "@" + this.expertHandle(e), about = this.expertAbout(e);
+        if (query && ![name, handle, about].some(s => s.toLowerCase().includes(query))) continue;
+        const has = added.includes(e);
+        list.append(this.el("li", { class: "expert-card" },
+          this.el("div", { class: "expert-head", title: npubOf(e.pubkey) }, this.el("strong", {}, name), this.el("span", { class: "expert-handle" }, handle)),
+          this.el("p", { class: "fine" }, about),
+          this.el("button", { type: "button", id: "expert-" + e.pubkey, class: "btn sm" + (has ? " ghost" : " primary"),
+            disabled: (!this.secretKey && !has) || this.rosterBusy.has(this.busyKey(channel, e)),
+            "aria-label": (has ? "Remove " : "Add ") + name + (search ? " " + handle : ""),
+            onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add")));
+      }
+      if (search && !list.children.length) list.append(this.el("li", { class: "expert-empty", role: "status" },
+        !this.communityReady ? "Looking for experts…" : query ? "No matching experts." : "No free community experts available right now."));
+    };
+    if (search) search.oninput = draw;
+    draw();
     return panel;
   }
 
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    const n = this.catalog().length;
+    const n = this.official().length;
     return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),

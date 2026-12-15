@@ -217,6 +217,10 @@ the sign-in check of §4 step 4 and for the Open panel's team list. It reconnect
 from the last seen `created_at` minus 900 s, de-duplicating by event id (the same catch-up rule as
 `maxplayer team`).
 
+Chat keeps the connection banner hidden for the first five seconds of an initial connection
+or outage. Trying to send or retry while disconnected shows it immediately. Connection attempts
+share one grace period; successful sign-in clears the warning.
+
 ### First-team onboarding
 
 On direct browser signup or returning to empty chat, a linked key without a team, prior
