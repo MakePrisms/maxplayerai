@@ -59,7 +59,7 @@ async function linkedApp(savedAt: number | null = 1): Promise<{ h: Harness; sk: 
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
-  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  await h.until(() => h.screen() === "Ada", "open panel");
   return { h, sk, pk, idb };
 }
 
@@ -95,7 +95,7 @@ test("Back up your account: the banner on the account page, Show nsec reveals ex
   await h.until(() => h.copied.length === 1, "copy");
   assert.equal(h.copied[0], nsec);
   h.button("Done").click();
-  assert.equal(h.screen(), "You're set, Ada");
+  assert.equal(h.screen(), "Ada");
   assert.equal(h.qa("#nsec-field").length, 0);
   assert.ok(!h.root.outerHTML.includes(nsec), "not left in any text or attribute");
   assert.equal(h.qa("#backup-banner").length, 0, "backed up: no banner");
@@ -131,7 +131,7 @@ test("the backup banner is on Settings too, and Dismiss hides it for this accoun
   assert.equal(h.qa("#backup-banner").length, 0);
   assert.equal(h.env.local.getItem(BACKUP_DISMISSED), pk);
   h.button("Back").click();
-  assert.equal(h.screen(), "You're set, Ada");
+  assert.equal(h.screen(), "Ada");
   assert.equal(h.qa("#backup-banner").length, 0, "stays dismissed");
 });
 
@@ -209,7 +209,7 @@ test("a profile made elsewhere keeps its name: no kind 0 is published", async ()
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
-  await h.until(() => h.screen().startsWith("You're set"), "open panel");
+  await h.until(() => h.qa("#open-chat").length === 1, "open panel");
   assert.equal(h.relay.published.length, 0);
 });
 
@@ -235,11 +235,12 @@ test("/account with an account that is ready shows the account page, with Open w
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
-  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  await h.until(() => h.screen() === "Ada", "open panel");
   assert.equal(h.qa("#backup-banner").length, 0, "a backed-up key gets no banner");
   assert.deepEqual(h.service.calls.map((c) => c.path), ["/account/status"]);
   const opts = h.qa(".opt h2").map((e) => e.textContent);
-  assert.deepEqual(opts.slice(0, 2), ["Open web chat", "Use another Nostr app"]);
+  assert.deepEqual(opts, ["Open web chat", "Your public key"]);
+  assert.doesNotMatch(h.text(), /Show nsec|Use another Nostr app/);
   assert.doesNotMatch(h.text(), /buzz/i);
   assert.equal(h.qa('a[href^="buzz:"]').length, 0);
   assert.equal(h.q<HTMLAnchorElement>("#open-chat").getAttribute("href"), "/chat");
@@ -282,7 +283,7 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
-  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  await h.until(() => h.screen() === "Ada", "open panel");
   // Hold the "Copied" moment until the test lets it go.
   const timers: Array<() => void> = [];
   const release = () => timers.shift()!();
@@ -345,7 +346,7 @@ test("a refused invite shows the service's text and keeps the account usable", a
   await new App(h.env, join).start();
   await openCreate(h);
   await signUp(h);
-  await h.until(() => h.screen().startsWith("You're set"), "open panel", 5000);
+  await h.until(() => h.qa("#open-chat").length === 1, "open panel", 5000);
   assert.match(h.text(), /Joining the team did not work: this invite link has expired/);
   assert.deepEqual(h.navigated, [], "the panel says why instead of opening the chat");
   assert.equal(h.env.session.getItem("maxplayer-account.pending-join"), null, "an expired link is not retried");
@@ -382,8 +383,9 @@ test("sign out is disabled until a save action in this session, then deletes the
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.relay.members.add(pk);
   await start(h);
-  await h.until(() => h.screen() === "You're set, Ada", "open panel");
+  await h.until(() => h.screen() === "Ada", "open panel");
   h.button("Settings").click();
+  assert.doesNotMatch(h.text(), /Public key:|npub1/);
   assert.equal(h.q<HTMLButtonElement>("#sign-out").disabled, true);
   h.button("Show nsec").click();
   assert.equal(h.q<HTMLButtonElement>("#sign-out").disabled, false);
@@ -466,7 +468,7 @@ test("Back on Create your account never forgets a key whose account was confirme
   // Confirmed in another tab while this form was open.
   h.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
   h.button("Back").click();
-  await h.until(() => h.navigated.length > 0 || h.screen().startsWith("You're set"), "account found", 5000);
+  await h.until(() => h.navigated.length > 0 || h.qa("#open-chat").length === 1, "account found", 5000);
   assert.deepEqual([...(await storedKey(h))], [...sk], "the key is kept");
 });
 

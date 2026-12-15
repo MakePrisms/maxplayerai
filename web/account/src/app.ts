@@ -685,7 +685,7 @@ export class App {
     }
     const npub = npubOf(this.signer!.pubkey);
     const retryJoin = this.env.session.getItem(PENDING_JOIN_KEY);
-    this.show(this.label ? "You're set, " + this.label : "You're set",
+    this.show(this.label || "Account",
       this.joined ? this.el("div", { class: "note ok" }, "You joined ", this.el("b", {}, this.joined.name ?? "the team"), ". Open it below.") : null,
       this.joinError ? this.el("div", { class: "note warn", role: "alert" }, "Joining the team did not work: " + this.joinError,
         retryJoin ? this.button("Try again", () => void this.finish(false), "btn ghost") : null) : null,
@@ -694,10 +694,6 @@ export class App {
         this.el("h2", {}, "Open web chat"),
         this.p("Chat with your teams here in the browser. Nothing to install."),
         this.el("a", { class: "btn primary", href: this.joined ? CHAT_PATH + "#" + this.joined.channel : CHAT_PATH, id: "open-chat" }, "Open web chat")),
-      this.el("div", { class: "opt" },
-        this.el("h2", {}, "Use another Nostr app"),
-        this.key?.type === "local" ? this.p("Paste your nsec into the app's \"use an existing key\" option.") : this.p("Your Nostr extension holds this key; use it in that app."),
-        this.key?.type === "local" ? this.showNsec(this.key.secretKey) : null),
       this.el("div", { class: "opt" },
         this.el("h2", {}, "Your public key"),
         this.p("Someone can add you to a team with: maxplayer team invite <team> " + npub, "fine"),
@@ -713,7 +709,6 @@ export class App {
     const savedNow = this.env.session.getItem(SAVED_THIS_SESSION) === "1";
     const local = this.key?.type === "local" ? this.key.secretKey : null;
     this.show("Settings",
-      this.p("Public key: " + npubOf(this.signer!.pubkey), "mono"),
       local
         ? this.el("div", { class: "opt" }, this.el("h2", {}, "Backup"), this.button("Back up your account", () => this.backupScreen(() => this.settings())),
             this.showNsec(local, () => {
