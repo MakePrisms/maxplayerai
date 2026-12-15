@@ -120,34 +120,8 @@ export function handleFor(name: string): string | null {
   return h && h.length <= 32 ? h : null;
 }
 
-/** The seller heartbeat (kind 30340): what the marketplace's profile reads "Runs on" from. */
+/** The seller heartbeat (kind 30340): a roster line's "a" tag names the expert's (rosterAddress). */
 export const HEARTBEAT_KIND = 30340;
-
-/** Agent families as the marketplace names them (web/app/src/site/profile.js FAMILY; a test keeps the two equal). */
-export const FAMILY: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", cursor: "Cursor", muse: "Muse", grokbot: "Grok Bot", opencode: "OpenCode", gemini: "Gemini", hermes: "Hermes", goose: "Goose", openclaw: "OpenClaw", instinct: "Instinct", cue: "Cue" };
-const family = (k: string) => (Object.hasOwn(FAMILY, k) ? FAMILY[k]! : k);
-
-/**
- * "Runs on", as the marketplace profile shows it (profile.js runsOn): each [harness_model, family,
- * model] pair as "Family · model" without the model's settings, else the advertised agents. Empty
- * when the heartbeat states neither.
- */
-export function runsOn(heartbeat: Event | undefined): string {
-  if (!heartbeat) return "";
-  const cell = (s: string | undefined) => (typeof s === "string" && s.trim() ? s.trim() : null);
-  const models: string[] = [];
-  for (const t of heartbeat.tags) {
-    if (t[0] !== "harness_model") continue;
-    const fam = cell(t[1]), model = cell(t[2]);
-    if (!fam || !model) continue;
-    const id = model.replace(/\[.*$/, "").trim();
-    models.push(id && id !== "default" ? family(fam) + " · " + id : family(fam));
-  }
-  const agents = heartbeat.tags.filter((t) => t[0] === "agents").flatMap((t) => t.slice(1)).map(cell).filter((s): s is string => !!s);
-  const harnesses = heartbeat.tags.filter((t) => t[0] === "harness_family").flatMap((t) => t.slice(1)).map(cell).filter((s): s is string => !!s);
-  const list = models.length ? models : (harnesses.length ? harnesses : agents).map(family);
-  return [...new Set(list)].join(", ");
-}
 
 // ------------------------------------------------------------------ the team's experts
 

@@ -22,8 +22,8 @@ import { ExtensionError, extensionSigner, localSigner, type Signer } from "./sig
 import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import {
-  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
-  rosterTemplate, runsOn, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
+  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterAddress,
+  rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
@@ -1109,9 +1109,8 @@ export class ChatPage {
     if (!r || !expert) return null;
     const who = this.displayName(e.pubkey);
     const name = this.el("strong", { class: "expert-name", title: this.expertTitle(expert) }, this.expertName(expert));
-    const runs = this.expertRuns(expert);
     const line = r.action === "added"
-      ? [who + " added ", name, " as an expert" + (runs ? " (" + runs + ")" : "") + ". It is not a member: it sees only messages that mention @" + this.expertHandle(expert) + "."]
+      ? [who + " added ", name, " as an expert. It is not a member: it sees only messages that mention @" + this.expertHandle(expert) + "."]
       : [who + " removed the expert ", name, "."];
     const row = this.el("div", { class: "msg roster" + (out ? " " + out.state : ""), "data-id": e.id, role: "note" },
       this.el("p", { class: "text" }, ...line));
@@ -1258,8 +1257,6 @@ export class ChatPage {
   /** Per (team, expert): the previous question's run, so questions go one at a time and in order. */
   private chains = new Map<string, Promise<void>>();
 
-  /** Each expert's newest seller heartbeat, for "Runs on" (the marketplace profile's source). */
-  private heartbeats = new Map<string, Event>();
   /** Per team, each expert's newest roster line (expert.ts teamRoster). */
   private rosters = new Map<string, Map<string, Event>>();
 
@@ -1283,34 +1280,30 @@ export class ChatPage {
     return this.catalog().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
   }
 
-  /** "Runs on", as on the expert's marketplace profile; empty when its heartbeat states nothing. */
-  private expertRuns(e: Expert): string {
-    return runsOn(this.heartbeats.get(e.pubkey));
+  /**
+   * What the expert's marketplace profile says about it (kind 0 `about`: the model it runs, then what
+   * it is for), else the catalog's line until the profile loads or when it has none.
+   */
+  expertAbout(e: Expert): string {
+    const p = this.profiles.get(e.pubkey);
+    if (p) {
+      try {
+        const about = JSON.parse(p.content)?.about;
+        if (typeof about === "string" && about.trim()) return about.trim();
+      } catch {
+        // A profile that is not JSON says nothing about the expert.
+      }
+    }
+    return e.about;
   }
 
   private expertTitle(e: Expert): string {
-    const runs = this.expertRuns(e);
-    return "Expert" + (runs ? " · runs on " + runs : "") + " · sees only messages that mention @" + this.expertHandle(e);
+    return "Expert · sees only messages that mention @" + this.expertHandle(e);
   }
 
-  /** The experts' names and what they run on: profiles (kind 0) and heartbeats, once per page. */
+  /** The experts' marketplace names: their profiles (kind 0), once per page. */
   private async loadExperts(): Promise<void> {
-    const keys = this.catalog().map((e) => e.pubkey);
-    this.askProfiles(keys);
-    let got: Event[] = [];
-    try {
-      got = await this.conn!.query([{ kinds: [HEARTBEAT_KIND], authors: keys }]);
-    } catch {
-      return;
-    }
-    for (const e of got) {
-      if (e.kind !== HEARTBEAT_KIND || !keys.includes(e.pubkey)) continue;
-      const cur = this.heartbeats.get(e.pubkey);
-      if (!cur || e.created_at > cur.created_at || (e.created_at === cur.created_at && e.id < cur.id)) this.heartbeats.set(e.pubkey, e);
-    }
-    if (this.stopped) return;
-    this.renderMessages();
-    this.renderHeaderQuietly();
+    this.askProfiles(this.catalog().map((e) => e.pubkey));
   }
 
   /**
@@ -1668,13 +1661,11 @@ export class ChatPage {
     const draw = () => {
       clear(list);
       shown.forEach((e, i) => {
-        const runs = this.expertRuns(e);
         list.appendChild(this.el("li", { id: "mention-" + i, role: "option", class: "mention" + (i === active ? " active" : ""), "aria-selected": String(i === active),
           // Keeps the focus (and the caret) in the box.
           onmousedown: (ev) => ev.preventDefault(),
           onclick: () => pick(e) },
-          this.el("strong", {}, this.expertName(e)), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e)),
-          runs ? this.el("span", { class: "mention-runs" }, runs) : null));
+          this.el("strong", {}, this.expertName(e)), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))));
       });
       list.hidden = !shown.length;
       box.setAttribute("aria-expanded", String(!!shown.length));
@@ -1739,12 +1730,10 @@ export class ChatPage {
     if (!this.secretKey) panel.append(this.el("p", { class: "note" }, "Experts need a key kept by this page. Your key is in a browser extension, which cannot open experts' private answers here yet."));
     panel.append(this.el("ul", { class: "experts-list" }, ...this.catalog().map((e) => {
       const has = added.includes(e);
-      const name = this.expertName(e), runs = this.expertRuns(e);
+      const name = this.expertName(e);
       return this.el("li", { class: "expert-card" },
         this.el("div", { class: "expert-head" }, this.el("strong", {}, name), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))),
-        // What the marketplace profile says it runs on, when its heartbeat says.
-        runs ? this.el("p", { class: "expert-runs" }, "Runs on " + runs) : null,
-        this.el("p", { class: "fine" }, e.about),
+        this.el("p", { class: "fine" }, this.expertAbout(e)),
         // The card names the expert; the visible label stays short, the accessible name says who.
         this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: (!this.secretKey && !has) || this.rosterBusy.has(this.busyKey(channel, e)),
           "aria-label": (has ? "Remove " : "Add ") + name,

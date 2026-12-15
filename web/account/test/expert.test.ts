@@ -10,7 +10,7 @@ import * as nip19 from "nostr-tools/nip19";
 import { Connection } from "../src/connection.ts";
 import { localSigner } from "../src/signer.ts";
 import {
-  addressed, answerBody, EXPERTS, ExpertError, ExpertSession, FAMILY, handleFor, readRoster, rosterTemplate, runsOn, splitAnswer, teamRoster,
+  addressed, answerBody, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterTemplate, splitAnswer, teamRoster,
   type Expert, type ExpertPort, type SessionState,
 } from "../src/expert.ts";
 import { hasTag, tag } from "../src/private-job.ts";
@@ -222,24 +222,6 @@ test("answerBody: drops the name line an answer was posted with, whatever the na
   assert.equal(answerBody("Advisor:\nhello"), "hello");
   assert.equal(answerBody("opus-mp:\n(1/2) part"), "(1/2) part");
   assert.equal(answerBody("no heading here"), "no heading here");
-});
-
-const hb = (tags: string[][]) => ({ kind: 30340, created_at: 1, tags, content: "", id: "x", pubkey: "p", sig: "s" });
-
-test("runsOn: as the marketplace profile says it: Family · model without settings, else the harness families, else the agents", () => {
-  assert.equal(runsOn(undefined), "");
-  assert.equal(runsOn(hb([["agents", "opencode"]])), "OpenCode");
-  assert.equal(runsOn(hb([["agents", "opencode"], ["harness_model", "opencode", "openrouter/anthropic/claude-opus-5.5[effort=high]"]])), "OpenCode · openrouter/anthropic/claude-opus-5.5");
-  assert.equal(runsOn(hb([["harness_model", "cursor", "default"]])), "Cursor");
-  assert.equal(runsOn(hb([["harness_model", "codex", " "], ["harness_family", "codex"], ["agents", "cursor"]])), "Codex");
-  assert.equal(runsOn(hb([["agents", "constructor"]])), "constructor", "an unknown family is shown as published");
-});
-
-test("FAMILY matches the marketplace profile's (web/app/src/site/profile.js)", () => {
-  const src = readFileSync(new URL("../../app/src/site/profile.js", import.meta.url), "utf8");
-  const literal = /const FAMILY = (\{[^}]*\});/.exec(src)?.[1];
-  assert.ok(literal, "profile.js still has its FAMILY map");
-  assert.deepEqual(new Function("return " + literal)(), FAMILY);
 });
 
 test("roster lines: the newest line per expert decides; unknown keys and malformed lines are ignored", () => {

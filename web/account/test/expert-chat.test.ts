@@ -31,6 +31,8 @@ interface OpenOptions {
   /** The expert's marketplace profile name (kind 0) and heartbeat tags (kind 30340). */
   profile?: string;
   heartbeat?: string[][];
+  /** The expert's marketplace profile description (kind 0 about). */
+  about?: string;
   /** Events on the relay before the page opens, made with the other members' keys. */
   before?: (others: Uint8Array[], market: FakeMarket) => Event[];
 }
@@ -52,7 +54,7 @@ async function open(opts: OpenOptions = {}) {
   const others = otherSks.map((k) => getPublicKey(k));
   h.relay.events.push(...teamEvents(relaySk, [me, ...others]));
   const market = new FakeMarket(h.relay, opts.market);
-  if (opts.profile) h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: opts.profile }) }, market.sellerSk));
+  if (opts.profile) h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: opts.profile, ...(opts.about ? { about: opts.about } : {}) }) }, market.sellerSk));
   if (opts.heartbeat) h.relay.events.push(finalizeEvent({ kind: 30340, created_at: T, tags: [["d", "maxplayer-seller"], ...opts.heartbeat], content: "" }, market.sellerSk));
   if (opts.before) h.relay.events.push(...opts.before(otherSks, market));
   const env = chatEnv(h);
@@ -207,18 +209,19 @@ test("experts: leaving a team ends my sessions with its experts, and tells nobod
   page.stop();
 });
 
-test("experts: named as on the marketplace (profile name, @handle from it) and what they run on, from the heartbeat", async () => {
-  const { h, page, market } = await open({ others: 1, profile: "opus-mp",
+test("experts: named and described as on the marketplace (profile name and about, @handle from the name); heartbeat details are not shown", async () => {
+  const { h, page, market } = await open({ others: 1, profile: "opus-mp", about: "Claude Opus 5.5 High via OpenRouter · coding and automation.",
     heartbeat: [["agents", "opencode"], ["harness_model", "opencode", "openrouter/anthropic/claude-opus-5.5[effort=high]"]] });
   h.button("Add an expert").click();
   await h.until(() => h.qa(".expert-card strong").some((e) => e.textContent === "opus-mp"), "the marketplace name");
   const card = h.qa(".expert-card").find((c) => c.querySelector("strong")?.textContent === "opus-mp")!;
   assert.equal(card.querySelector(".expert-handle")?.textContent, "@opus-mp");
-  assert.equal(card.querySelector(".expert-runs")?.textContent, "Runs on OpenCode · openrouter/anthropic/claude-opus-5.5");
+  assert.equal(card.querySelector(".fine")?.textContent, "Claude Opus 5.5 High via OpenRouter · coding and automation.");
+  assert.doesNotMatch(card.textContent!, /OpenCode|openrouter\/|Runs on/);
   h.button("Add opus-mp").click();
   await added(h);
   assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @opus-mp");
-  await h.until(() => lines(h).some((t) => t?.startsWith("You added opus-mp as an expert (OpenCode · openrouter/anthropic/claude-opus-5.5).")), "the roster line");
+  await h.until(() => lines(h).some((t) => t?.startsWith("You added opus-mp as an expert. It is not a member")), "the roster line");
   say(h, "@advisor not the handle any more");
   say(h, "@opus-mp is this sound?");
   await h.until(() => rows(h).some((r) => r.cls.includes("expert") && r.text === "Noted: is this sound?" && !r.cls.includes("pending")), "the answer", 8000);

@@ -25,13 +25,12 @@ No hosted bridge, no new service, no relay or seller change.
   people; the catalog name stands in until the profile loads. Its handle is that name in lowercase
   with accents dropped and anything else but `a-z 0-9 _ -` turned into `-` (`opus-mp` →
   `@opus-mp`); an empty handle, one over 32 characters, or one another expert has falls back to
-  the catalog id. **Runs on** is what the marketplace
-  profile shows (`web/app/src/site/profile.js` `runsOn`), from the expert's newest seller
-  heartbeat (kind 30340): each `harness_model` pair as `Family · model` without its settings,
-  else its harness families, else its `agents`; nothing when the heartbeat states none.
+  the catalog id. Its description is its profile's `about` (which names the model it runs, then
+  what it is for), else the catalog line until the profile loads. Heartbeat details (agent family,
+  harness) are not shown.
 - **Add an expert** in the room header opens a panel: one line saying experts are free for now and
-  what they see, then a single list with one row per expert (name, `@handle`, Runs on, what it is
-  for, and Add / Remove; the button's accessible name includes the expert). The catalog is every official expert
+  what they see, then a single list with one row per expert (name, `@handle`, its profile
+  description, and Add / Remove; the button's accessible name includes the expert). The catalog is every official expert
   (`web/app/src/site/official-experts.json`, matched by key), Advisor first; the list scrolls inside
   the panel. Once the team has an expert the button reads **Add more experts**. The panel says, and the new team card repeats: an
   expert sees only the messages addressed to it, never the rest of the chat, and its answers are
@@ -39,7 +38,7 @@ No hosted bridge, no new service, no relay or seller change.
 - In a new team, under **Connect your agent**, **Ask an expert** has one action, **Browse N
   experts**, which opens the panel, so a person can start without connecting an agent.
 - **The team's experts are everyone's.** Adding or removing one posts a roster line to the team
-  (§3.1), shown as one line across the chat (`You added opus-mp as an expert (OpenCode). It is not a
+  (§3.1), shown as one line across the chat (`You added opus-mp as an expert. It is not a
   member: it sees only messages that mention @opus-mp.`), so every member knows it is an expert and
   not a new member. Every member's page lists the same experts and any member can ask them; each
   member still has their own private session with each expert. Removing one removes it for the
@@ -49,7 +48,7 @@ No hosted bridge, no new service, no relay or seller change.
   yellow, after the members. The box says how to ask: `Message or @advisor`, or `Ask Advisor`
   when the person is alone in the team with exactly one expert (then no mention is needed).
 - **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
-  opens a list of the team's experts above the box: name, handle and Runs on. Typing narrows it
+  opens a list of the team's experts above the box: name and handle. Typing narrows it
   (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
   puts `@handle ` in place of what was typed (Enter does not send), Escape closes it. An address
   such as `me@example` opens nothing.
