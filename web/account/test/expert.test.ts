@@ -206,6 +206,7 @@ test("handleFor: the marketplace name as a handle (lowercase, a-z 0-9 _ -); noth
   assert.equal(handleFor("Advisor 2"), "advisor-2");
   assert.equal(handleFor("  Cashu Rust dev!! "), "cashu-rust-dev");
   assert.equal(handleFor("Café"), "cafe");
+  assert.equal(handleFor("naïve bot"), "naive-bot", "accents are dropped, not turned into hyphens");
   assert.equal(handleFor("🙂"), null);
   assert.equal(handleFor("x".repeat(33)), null);
 });
@@ -243,11 +244,14 @@ test("FAMILY matches the marketplace profile's (web/app/src/site/profile.js)", (
 
 test("roster lines: the newest line per expert decides; unknown keys and malformed lines are ignored", () => {
   const A: Expert = EXPERTS[0]!, R: Expert = EXPERTS[1]!;
-  const line = (e: Expert, action: "added" | "removed", at: number, id: string) => ({ ...rosterTemplate("c", e, e.name, action, at), id, pubkey: "m", sig: "s" });
+  const line = (e: Expert, action: "added" | "removed", at: number, id: string) => ({ ...rosterTemplate("c", e, e.name, e.id, action, at), id, pubkey: "m", sig: "s" });
   const add = line(A, "added", 10, "b"), drop = line(A, "removed", 20, "c"), r = line(R, "added", 5, "d");
   assert.deepEqual(readRoster(add), { action: "added", pubkey: A.pubkey });
   assert.equal(readRoster({ ...add, tags: [["expert_roster", "joined", A.pubkey]] }), null);
   assert.equal(readRoster({ ...add, tags: [["expert_roster", "added", "nothex"]] }), null);
+  // Without its "a" tag a line would drop out of the roster query once old: it never counts.
+  assert.equal(readRoster({ ...add, tags: add.tags.filter((t) => t[0] !== "a") }), null);
+  assert.equal(readRoster({ ...add, tags: add.tags.map((t) => (t[0] === "a" ? ["a", "30340:" + R.pubkey + ":maxplayer-seller"] : t)) }), null);
   const roster = teamRoster([add, drop, r, { ...add, tags: [["expert_roster", "added", "f".repeat(64)]] }], EXPERTS);
   assert.equal(roster.get(A.pubkey), drop);
   assert.equal(roster.get(R.pubkey), r);

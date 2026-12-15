@@ -1165,10 +1165,13 @@ export class ChatPage {
   private async retry(out: Outgoing): Promise<void> {
     const channel = out.event.tags.find((t) => t[0] === "h")?.[1];
     if (!channel) return;
-    // The same message again, tags included: an expert's answer or roster line stays one.
+    // The same message again, tags included: an expert's answer or roster line stays one. A roster
+    // line is dated after the newest line for its expert, as when it was first made (postRoster).
+    const roster = readRoster(out.event);
+    const prev = roster ? this.rosters.get(channel)?.get(roster.pubkey) : undefined;
     let event: Event | null;
     try {
-      event = await this.signer!.sign({ kind: out.event.kind, created_at: Math.floor(this.env.now() / 1000), tags: out.event.tags, content: out.event.content });
+      event = await this.signer!.sign({ kind: out.event.kind, created_at: Math.max(Math.floor(this.env.now() / 1000), prev ? prev.created_at + 1 : 0), tags: out.event.tags, content: out.event.content });
     } catch (e) {
       this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
       event = null;
@@ -1176,7 +1179,7 @@ export class ChatPage {
     // Not signed (a locked extension, a cancelled prompt): the refused row and its Retry stay.
     if (!event) return;
     this.outbox(channel).delete(out.event.id);
-    await this.deliver(channel, event);
+    if (await this.deliver(channel, event) && roster) this.noteRoster(channel, [event], false);
   }
 
   private async leave(channel: string): Promise<void> {
@@ -1294,12 +1297,16 @@ export class ChatPage {
     this.renderHeaderQuietly();
   }
 
-  /** Every roster line of the team, however old: one query on the lines' exact "a" tags. */
+  /**
+   * Each expert's newest roster line in the team, however old: one filter per expert on its exact
+   * "a" tag with limit 1, so many lines about one expert never push another's out of the answer.
+   */
   private async loadRoster(channel: string): Promise<void> {
     let complete = true;
-    let got: Event[] = [];
+    const got: Event[] = [];
+    const filters: Filter[] = this.catalog().map((e) => ({ kinds: [9], "#h": [channel], "#a": [rosterAddress(e.pubkey)], limit: 1 }));
     try {
-      got = await this.conn!.query([{ kinds: [9], "#h": [channel], "#a": this.catalog().map((e) => rosterAddress(e.pubkey)), limit: 500 }], () => { complete = false; });
+      for (const part of chunks(filters, FILTERS_PER_REQ)) got.push(...await this.conn!.query(part, () => { complete = false; }));
     } catch {
       return;
     }
@@ -1332,7 +1339,9 @@ export class ChatPage {
    * say so once, now that the full roster shows nobody did.
    */
   private async announceLocal(channel: string): Promise<void> {
-    if (!this.secretKey) return;
+    // Once per team and page: a second roster read (back to the team mid-read) must not post twice.
+    if (!this.secretKey || this.announced.has(channel)) return;
+    this.announced.add(channel);
     const roster = this.rosters.get(channel);
     const ids = this.localExperts(channel);
     for (const e of this.catalog().filter((x) => ids.includes(x.id) && !roster?.has(x.pubkey))) await this.postRoster(channel, e, "added");
@@ -1378,21 +1387,44 @@ export class ChatPage {
     this.env.local.setItem(this.expertsKey(), JSON.stringify(all));
   }
 
-  /** A roster line to the team, counted here at once (a refused one shows with Retry, as any message). */
+  /** A roster line for (team, expert) is being signed or sent: Add and Remove wait for it. */
+  private rosterBusy = new Set<string>();
+  /** Teams whose experts added here before roster lines were announced (announceLocal) on this page. */
+  private announced = new Set<string>();
+
+  private busyKey(channel: string, e: Expert): string {
+    return channel + ":" + e.pubkey;
+  }
+
+  /**
+   * A roster line to the team. It counts here once the relay stored it, so a refused one changes
+   * nothing (it shows with Retry, as any message). One at a time per (team, expert).
+   */
   private async postRoster(channel: string, e: Expert, action: RosterAction): Promise<void> {
-    // Newer than the line it replaces, even within the same second or against a member's clock
-    // that runs ahead: the newest line decides, and a tie would go to whichever id is lower.
-    const prev = this.rosters.get(channel)?.get(e.pubkey);
-    const at = Math.max(Math.floor(this.env.now() / 1000), prev ? prev.created_at + 1 : 0);
-    let event: Event;
+    const busy = this.busyKey(channel, e);
+    if (this.rosterBusy.has(busy)) return;
+    this.rosterBusy.add(busy);
+    this.renderHeaderQuietly();
     try {
-      event = await this.signer!.sign(rosterTemplate(channel, e, this.expertName(e), action, at));
-    } catch (err) {
-      return this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
+      // Newer than the line it replaces, even within the same second or against a member's clock
+      // that runs ahead: the newest line decides, and a tie would go to whichever id is lower.
+      const prev = this.rosters.get(channel)?.get(e.pubkey);
+      const at = Math.max(Math.floor(this.env.now() / 1000), prev ? prev.created_at + 1 : 0);
+      let event: Event;
+      try {
+        event = await this.signer!.sign(rosterTemplate(channel, e, this.expertName(e), this.expertHandle(e), action, at));
+      } catch (err) {
+        return this.showError("Could not sign the note that you " + (action === "added" ? "added " : "removed ") + this.expertName(e) + " (" + String(err) + ").");
+      }
+      // Mine: whatever it changes here was already done (removeExpert ends the session itself).
+      if (await this.deliver(channel, event)) this.noteRoster(channel, [event], false);
+    } finally {
+      this.rosterBusy.delete(busy);
+      if (this.room?.channel === channel) {
+        this.renderHeaderQuietly();
+        this.refreshComposer();
+      }
     }
-    // Mine: whatever it changes here was already done (removeExpert ends the session itself).
-    this.noteRoster(channel, [event], false);
-    await this.deliver(channel, event);
   }
 
   /** Nobody but me (and the invite key, which only adds members) is in the team. */
@@ -1437,7 +1469,7 @@ export class ChatPage {
   }
 
   private addExpert(channel: string, e: Expert): void {
-    if (!this.secretKey) return;
+    if (!this.secretKey || this.rosterBusy.has(this.busyKey(channel, e))) return;
     const had = this.addedExperts(channel).includes(e);
     this.setLocal(channel, e, true);
     // Added: back to the conversation, the box saying how to ask.
@@ -1450,6 +1482,8 @@ export class ChatPage {
 
   /** Remove for the whole team: a roster line, then this browser's session ends. */
   private async removeExpert(channel: string, e: Expert): Promise<void> {
+    // A second click while the first removal is on its way does nothing.
+    if (this.rosterBusy.has(this.busyKey(channel, e))) return;
     const had = this.addedExperts(channel).includes(e);
     const closing = this.dropExpertHere(channel, e);
     if (had) await this.postRoster(channel, e, "removed");
@@ -1461,15 +1495,28 @@ export class ChatPage {
     this.setLocal(channel, e, false);
     this.asks.set(channel, (this.asks.get(channel) ?? []).filter((a) => a.expert !== e));
     const key = this.sessionKey(channel, e);
-    const s = this.sessions.get(key) ?? (this.env.local.getItem(key) && this.secretKey && this.conn ? this.session(channel, e) : null);
+    // Already closing (my own removal line echoed back, say): one close follow-up, not two.
+    const closing = this.closingSessions.has(key);
+    const s = this.sessions.get(key) ?? (!closing && this.env.local.getItem(key) && this.secretKey && this.conn ? this.session(channel, e) : null);
     this.sessions.delete(key);
     this.chains.delete(key);
     if (render && this.room?.channel === channel) this.renderRoom();
-    // Ends the expert's parked session; a session that was never awarded just goes.
-    await s?.close();
+    if (!s) {
+      if (!closing) this.env.local.removeItem(key);
+      return;
+    }
+    this.closingSessions.add(key);
+    try {
+      // Ends the expert's parked session; a session that was never awarded just goes.
+      await s.close();
+    } finally {
+      this.closingSessions.delete(key);
+    }
     // Re-added while closing: the new session owns the key now.
     if (!this.sessions.has(key)) this.env.local.removeItem(key);
   }
+
+  private closingSessions = new Set<string>();
 
   /** A question the page was waiting on when it closed: picked up again, without re-posting it. */
   private resumeAsks(channel: string): void {
@@ -1574,7 +1621,10 @@ export class ChatPage {
    */
   private mentionPicker(channel: string, box: HTMLTextAreaElement): { list: HTMLElement; key(k: KeyboardEvent): boolean } {
     const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Experts in this team", hidden: true });
+    // A combobox whose popup is the list (ARIA 1.2): expanded while it shows.
+    box.setAttribute("role", "combobox");
     box.setAttribute("aria-controls", "mention-list");
+    box.setAttribute("aria-expanded", "false");
     let shown: Expert[] = [];
     let active = 0;
     // Where the "@" being completed starts in the box.
@@ -1584,6 +1634,7 @@ export class ChatPage {
       at = -1;
       clear(list);
       list.hidden = true;
+      box.setAttribute("aria-expanded", "false");
       box.removeAttribute("aria-activedescendant");
     };
     const pick = (e: Expert) => {
@@ -1607,6 +1658,7 @@ export class ChatPage {
           runs ? this.el("span", { class: "mention-runs" }, runs) : null));
       });
       list.hidden = !shown.length;
+      box.setAttribute("aria-expanded", String(!!shown.length));
       if (shown.length) box.setAttribute("aria-activedescendant", "mention-" + active);
       else box.removeAttribute("aria-activedescendant");
     };
@@ -1639,7 +1691,8 @@ export class ChatPage {
         draw();
         return true;
       }
-      if ((k.key === "Enter" && !k.shiftKey) || k.key === "Tab") {
+      // Shift+Tab still moves the focus back.
+      if ((k.key === "Enter" || k.key === "Tab") && !k.shiftKey) {
         k.preventDefault();
         pick(shown[active]!);
         return true;
@@ -1674,7 +1727,7 @@ export class ChatPage {
         runs ? this.el("p", { class: "expert-runs" }, "Runs on " + runs) : null,
         this.el("p", { class: "fine" }, e.about),
         // The card names the expert; the visible label stays short, the accessible name says who.
-        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: !this.secretKey && !has,
+        this.el("button", { type: "button", class: "btn sm" + (has ? " ghost" : " primary"), disabled: (!this.secretKey && !has) || this.rosterBusy.has(this.busyKey(channel, e)),
           "aria-label": (has ? "Remove " : "Add ") + name,
           onclick: () => has ? void this.removeExpert(channel, e) : this.addExpert(channel, e) }, has ? "Remove" : "Add"));
     })));

@@ -23,8 +23,9 @@ No hosted bridge, no new service, no relay or seller change.
 - **Names match the marketplace.** An expert is shown by its marketplace name: its profile's
   (kind 0) `name`, else `display_name`, under the account label rule, as the member list names
   people; the catalog name stands in until the profile loads. Its handle is that name in lowercase
-  with anything but `a-z 0-9 _ -` turned into `-` (`opus-mp` → `@opus-mp`); an empty handle,
-  or one another expert has, falls back to the catalog id. **Runs on** is what the marketplace
+  with accents dropped and anything else but `a-z 0-9 _ -` turned into `-` (`opus-mp` →
+  `@opus-mp`); an empty handle, one over 32 characters, or one another expert has falls back to
+  the catalog id. **Runs on** is what the marketplace
   profile shows (`web/app/src/site/profile.js` `runsOn`), from the expert's newest seller
   heartbeat (kind 30340): each `harness_model` pair as `Family · model` without its settings,
   else its harness families, else its `agents`; nothing when the heartbeat states none.
@@ -64,10 +65,10 @@ No hosted bridge, no new service, no relay or seller change.
 
 ## 3. Addressing
 
-`@<id>` anywhere in a message (start of text, after whitespace or `(`) addresses that expert; a
+`@<handle>` (§2) anywhere in a message (start of text, after whitespace or `(`) addresses that expert; a
 message that mentions several asks each of them, in the order mentioned, each in its own session.
-Leading mentions are removed from what the experts receive. The whole id must match: `@advisor-2` is
-not `@advisor` (the id ends only where neither a word character nor `-` follows). With no mention, a message goes to the
+Leading mentions are removed from what the experts receive. The whole handle must match: `@advisor-2` is
+not `@advisor` (the handle ends only where neither a word character nor `-` follows). With no mention, a message goes to the
 expert only when the person is the team's only member (the invite key does not count) and exactly
 one expert is added. An expert never receives any other message, earlier history included.
 
@@ -76,13 +77,18 @@ one expert is added. An expert never receives any other message, earlier history
 A roster line is a team message (kind 9) with the tags `["h", <team>]`,
 `["a", "30340:<expert key>:maxplayer-seller"]` and `["expert_roster", "added" | "removed",
 <expert key>]`, and plain text for clients that do not read the tag (`Added the expert opus-mp to
-this team. …`, `Removed the expert opus-mp from this team.`). Each expert's newest line decides
-(a same-second tie goes to the lower id); lines naming a key outside the catalog are ignored. The
-page reads every line of a team, however old, in one query on the exact `#a` values (the relay
-matches `#a` in SQL before `LIMIT`; a `#t` on kind 9 would only be a post-filter), and new
-ones arrive with the team's messages. An expert added in this browser before roster lines existed
-(no line for it) is announced once, after that query completes. A refused line shows with
-**Retry** like any message; Retry re-signs it with the same tags (as it now does for answers).
+this team. …`, `Removed the expert opus-mp from this team.`). A line without the matching `a`
+tag is not a roster line. Each expert's newest line decides (a same-second tie goes to the lower
+id); lines naming a key outside the catalog are ignored. A new line (and a retried one) is dated
+after the newest line the page knows for that expert, so it wins even within a second or against a
+member's clock that runs ahead. The page reads each expert's newest line, however old, with one
+filter per expert on its exact `#a` value and `limit 1` (the relay matches `#a` in SQL before
+`LIMIT`; a `#t` on kind 9 would only be a post-filter), and new ones arrive with the team's
+messages. A line counts here only once the relay stored it: a refused one changes nothing and
+shows with **Retry** like any message; Retry re-signs it with the same tags (as it now does for
+answers). One line per (team, expert) is in flight at a time; Add and Remove wait for it. An expert
+added in this browser before roster lines existed (no line for it) is announced once per page,
+after that query completes.
 
 ## 4. Wire (buyer side)
 

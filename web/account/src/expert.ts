@@ -115,7 +115,8 @@ export function answerBody(content: string): string {
  * longer than 32, is no handle (the caller keeps the catalog id).
  */
 export function handleFor(name: string): string | null {
-  const h = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  // Accents go first ("naïve" is "naive", not "nai-ve"), then anything else becomes "-".
+  const h = name.toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
   return h && h.length <= 32 ? h : null;
 }
 
@@ -163,18 +164,23 @@ export function rosterAddress(pubkey: string): string {
   return HEARTBEAT_KIND + ":" + pubkey + ":maxplayer-seller";
 }
 
-export function rosterTemplate(channel: string, expert: Expert, name: string, action: RosterAction, createdAt: number) {
-  const handle = handleFor(name) ?? expert.id;
+/** name and handle as the page shows them (ChatPage.expertName / expertHandle, clash rule included). */
+export function rosterTemplate(channel: string, expert: Expert, name: string, handle: string, action: RosterAction, createdAt: number) {
   const content = action === "added"
     ? "Added the expert " + name + " to this team. It is not a member: it sees only messages that mention @" + handle + ", never the rest of this chat."
     : "Removed the expert " + name + " from this team.";
   return { kind: 9, created_at: createdAt, tags: [["h", channel], ["a", rosterAddress(expert.pubkey)], [EXPERT_ROSTER_TAG, action, expert.pubkey]], content };
 }
 
-/** The roster change a team message states, or null. */
+/**
+ * The roster change a team message states, or null. The matching "a" tag is required: a line
+ * without it would count while it is among the newest messages and vanish from the roster query
+ * once older, so members' pages would disagree.
+ */
 export function readRoster(e: Event): { action: RosterAction; pubkey: string } | null {
   const t = e.tags.find((x) => x[0] === EXPERT_ROSTER_TAG);
   if (!t || (t[1] !== "added" && t[1] !== "removed") || !/^[0-9a-f]{64}$/.test(t[2] ?? "")) return null;
+  if (!e.tags.some((x) => x[0] === "a" && x[1] === rosterAddress(t[2]!))) return null;
   return { action: t[1], pubkey: t[2]! };
 }
 

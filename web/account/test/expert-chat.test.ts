@@ -274,6 +274,22 @@ test("experts: another member's roster line, however old, adds the expert here t
   page.stop();
 });
 
+test("experts: a refused removal changes nothing (the team still has the expert); a second click does not post twice", async () => {
+  const { h, page } = await open({ others: 1 });
+  h.button("Add an expert").click();
+  h.button("Add Advisor").click();
+  await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "added")), "added line stored");
+  h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "removed") ? "blocked: try later" : null;
+  h.button("Add more experts").click();
+  const remove = h.button("Remove");
+  remove.click();
+  remove.click();
+  await h.until(() => h.qa(".msg.roster.failed").length === 1, "the refused removal");
+  assert.equal(h.qa(".msg.roster.failed").length, 1, "one removal line, not two");
+  assert.equal(h.q("#members-toggle").textContent, "2 members and 1 expert", "the refused line did not remove Advisor");
+  page.stop();
+});
+
 test("experts: a refused roster line is retried with its tags, so it stays a roster line", async () => {
   const { h, page } = await open({ others: 1 });
   h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster") ? "blocked: try later" : null;
