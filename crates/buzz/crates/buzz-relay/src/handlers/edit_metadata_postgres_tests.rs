@@ -1190,34 +1190,129 @@ async fn owners_and_admins_set_attachment_types() {
     );
 }
 
-/// MAXPLAYER (setting spec §2.3, revision 3): the startup pass re-signs a
-/// kind:39000 whose `attachments` tag is not the set the relay enforces, and
-/// only then. The case is the upgrade: a channel published as none (a bare
-/// tag) whose row migration 100032 left unset now accepts the default, so its
-/// 39000 must say so; a channel that is already right is not re-signed.
+/// MAXPLAYER: rewrite the `attachments` tag of `channel_id`'s live kind:39000
+/// in place, as an older relay (or an earlier start) published it: `None`
+/// drops the tag, `Some(tag)` replaces it.
+async fn rewrite_published_attachments(
+    pool: &sqlx::PgPool,
+    state: &crate::state::AppState,
+    tenant: &buzz_core::TenantContext,
+    channel_id: Uuid,
+    tag: Option<&[&str]>,
+) {
+    let id = metadata_event_id(state, tenant, channel_id).await;
+    let replacement = tag.map(|tag| serde_json::json!(tag).to_string());
+    sqlx::query(
+        "UPDATE events SET tags = ( \
+             SELECT coalesce(jsonb_agg(CASE WHEN t->>0 = 'attachments' THEN $2::jsonb ELSE t END \
+                                       ORDER BY o) \
+                             FILTER (WHERE t->>0 <> 'attachments' OR $2::jsonb IS NOT NULL), \
+                             '[]'::jsonb) \
+             FROM jsonb_array_elements(events.tags) WITH ORDINALITY AS x(t, o)) \
+         WHERE id = decode($1, 'hex')",
+    )
+    .bind(&id)
+    .bind(replacement)
+    .execute(pool)
+    .await
+    .expect("rewrite the published attachments tag");
+}
+
+/// MAXPLAYER (setting spec §2.3, revision 3): the re-sign after startup
+/// re-signs a kind:39000 whose `attachments` tag is not the set the relay
+/// enforces, and only then:
+/// - the upgrade: a channel published as none (a bare tag) whose row
+///   migration 100032 left unset now accepts the default, so its 39000 must
+///   say so;
+/// - a 39000 signed before the relay had the setting carries no tag at all;
+/// - after the maintenance script marks a channel set, the default that the
+///   first start published is replaced by what the owner chose, none (`{}`)
+///   or `["image"]`;
+/// - a channel that is already right, and an archived one, are not re-signed.
+/// It runs with one channel per page, so paging is exercised.
 /// Mutation: skip channels nobody set, compare against the stored set instead
-/// of the effective one, or re-sign every channel → RED.
+/// of the effective one, treat a missing tag as matching, ignore the set
+/// flag, drop the archived filter, re-sign every channel, or stop after the
+/// first page → RED.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn startup_resigns_stale_attachment_metadata() {
     let state = state().await;
     let tenant = community(&state, "attachments-resign").await;
     let owner = Keys::generate();
-    let stale = create_channel(&state, &tenant, &owner, &[]).await;
-    let fresh = create_channel(&state, &tenant, &owner, &[]).await;
-    edit_channel(&state, &tenant, &owner, stale, &[&["attachments"]])
-        .await
-        .expect("publish none");
-    // What 100032 does to a row whose set was published before it: unset.
     let pool = sqlx::PgPool::connect(&crate::test_support::database_url())
         .await
         .expect("pool");
-    sqlx::query("UPDATE channels SET attachment_types_set = false WHERE community_id = $1 AND id = $2")
+    let unset = |channel: Uuid| {
+        let pool = pool.clone();
+        let community = *tenant.community().as_uuid();
+        async move {
+            sqlx::query(
+                "UPDATE channels SET attachment_types_set = false \
+                 WHERE community_id = $1 AND id = $2",
+            )
+            .bind(community)
+            .bind(channel)
+            .execute(&pool)
+            .await
+            .expect("unset");
+        }
+    };
+    let default_tag: Vec<String> = vec![
+        "attachments".into(),
+        "image".into(),
+        "video".into(),
+        "file".into(),
+    ];
+
+    // The upgrade: published as none, left unset by 100032.
+    let bare = create_channel(&state, &tenant, &owner, &[]).await;
+    edit_channel(&state, &tenant, &owner, bare, &[&["attachments"]])
+        .await
+        .expect("publish none");
+    unset(bare).await;
+    // Signed before the relay knew the setting: no tag.
+    let missing = create_channel(&state, &tenant, &owner, &[]).await;
+    rewrite_published_attachments(&pool, &state, &tenant, missing, None).await;
+    // Marked set by the script after the first start published the default.
+    let chose_none = create_channel(&state, &tenant, &owner, &[]).await;
+    edit_channel(&state, &tenant, &owner, chose_none, &[&["attachments"]])
+        .await
+        .expect("choose none");
+    rewrite_published_attachments(
+        &pool,
+        &state,
+        &tenant,
+        chose_none,
+        Some(&["attachments", "image", "video", "file"]),
+    )
+    .await;
+    let chose_image = create_channel(&state, &tenant, &owner, &[]).await;
+    edit_channel(&state, &tenant, &owner, chose_image, &[&["attachments", "image"]])
+        .await
+        .expect("choose image");
+    rewrite_published_attachments(
+        &pool,
+        &state,
+        &tenant,
+        chose_image,
+        Some(&["attachments", "image", "video", "file"]),
+    )
+    .await;
+    // Already right, and archived: left alone.
+    let fresh = create_channel(&state, &tenant, &owner, &[]).await;
+    let archived = create_channel(&state, &tenant, &owner, &[]).await;
+    edit_channel(&state, &tenant, &owner, archived, &[&["attachments"]])
+        .await
+        .expect("publish none");
+    unset(archived).await;
+    sqlx::query("UPDATE channels SET archived_at = now() WHERE community_id = $1 AND id = $2")
         .bind(tenant.community().as_uuid())
-        .bind(stale)
+        .bind(archived)
         .execute(&pool)
         .await
-        .expect("unset");
+        .expect("archive");
+
     let relay_pubkey = state.relay_keypair.public_key().to_bytes();
     let listed = |rows: Vec<buzz_db::channel::StaleAttachmentsMetadata>| -> Vec<Uuid> {
         rows.into_iter()
@@ -1225,31 +1320,53 @@ async fn startup_resigns_stale_attachment_metadata() {
             .map(|r| r.channel_id)
             .collect()
     };
+    let mut expected = vec![bare, missing, chose_none, chose_image];
+    expected.sort();
     let candidates = state
         .db
-        .list_channels_with_stale_attachments_metadata(&relay_pubkey)
+        .list_channels_with_stale_attachments_metadata(&relay_pubkey, None, 100_000)
         .await
         .expect("list");
-    assert_eq!(listed(candidates), [stale], "only the stale channel");
+    assert_eq!(listed(candidates), expected, "exactly the stale channels");
     let fresh_before = metadata_event_id(&state, &tenant, fresh).await;
+    let archived_before = metadata_event_id(&state, &tenant, archived).await;
 
-    let summary = crate::handlers::side_effects::reconcile_channel_attachment_metadata(&state)
+    let summary = crate::handlers::side_effects::reconcile_channel_attachment_metadata(&state, 1)
         .await
         .expect("reconcile");
     assert_eq!(summary.failed, 0);
+    assert!(summary.repaired >= expected.len(), "{}", summary.repaired);
+    let published =
+        |tags: Vec<Vec<String>>| -> Option<Vec<String>> { attachments_tag(&tags) };
     assert_eq!(
-        attachments_tag(&group_state_tags(&state, &tenant, stale, 39000).await),
-        Some(vec![
-            "attachments".into(),
-            "image".into(),
-            "video".into(),
-            "file".into()
-        ])
+        published(group_state_tags(&state, &tenant, bare, 39000).await),
+        Some(default_tag.clone()),
+        "unset: the default"
+    );
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, missing, 39000).await),
+        Some(default_tag.clone()),
+        "no tag: the default"
+    );
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, chose_none, 39000).await),
+        Some(vec!["attachments".to_string()]),
+        "marked set with none: none, not the default"
+    );
+    assert_eq!(
+        published(group_state_tags(&state, &tenant, chose_image, 39000).await),
+        Some(vec!["attachments".to_string(), "image".to_string()]),
+        "marked set with image: image, not the default"
     );
     assert_eq!(metadata_event_id(&state, &tenant, fresh).await, fresh_before);
+    assert_eq!(
+        metadata_event_id(&state, &tenant, archived).await,
+        archived_before,
+        "archived channels are skipped"
+    );
     let candidates = state
         .db
-        .list_channels_with_stale_attachments_metadata(&relay_pubkey)
+        .list_channels_with_stale_attachments_metadata(&relay_pubkey, None, 100_000)
         .await
         .expect("list");
     assert!(listed(candidates).is_empty(), "idempotent");

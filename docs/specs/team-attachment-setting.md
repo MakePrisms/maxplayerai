@@ -94,8 +94,8 @@ The setting is one kind-9002 tag whose values are the type names:
   always there, with values in the fixed order `image, video, audio, file`, or as `["attachments"]`
   when the chosen set is empty. Publishing the default list itself, rather than a marker for
   "unset", means a client that reads the tag literally (every released one) sees what the relay
-  accepts. At startup the relay re-signs every 39000 whose `attachments` tag differs from the
-  effective set (§2.3), so a 39000 signed before the setting existed (no tag) or before the default
+  accepts. On every start, in the background once it serves, the relay re-signs every 39000
+  whose `attachments` tag differs from the effective set (§2.3), so a 39000 signed before the setting existed (no tag) or before the default
   (a bare tag for a team nobody configured) does not linger. A client reads a missing tag as the
   default, which is what this relay enforces for a team whose 39000 was signed before it had the
   setting.
@@ -152,13 +152,19 @@ the same commit, so such a team has a stored 9002 with an `attachments` tag. Mig
 update rows (docs/database.md Rule 3), so the one-off
 `crates/buzz/scripts/maintenance/mark_explicit_attachment_settings.sql` sets the flag on exactly
 those channels, counting only 9002s received after 100030 was applied (before it, the relay dropped
-the unknown tag). It takes the community-deletion lock per batch, is idempotent and ends with a
-validation query that must return 0.
+the unknown tag). It takes the community-deletion lock per batch, caps every lock wait at 5 s
+(`lock_timeout`, failing with a message that names the community) and every statement at 10 min,
+is idempotent and ends with a validation query that must return 0. It runs while the relay is
+stopped (§4.1).
 
-**Republishing.** At startup (`reconcile_channel_attachment_metadata`, startup phase
-`attachment_metadata_reconcile`) the relay lists live non-DM channels whose newest relay-signed
-39000 lacks the exact `attachments` tag it would publish now, and re-signs only their 39000. Once a
-channel matches, later starts skip it.
+**Republishing.** On every start, once the health and public listeners are up, a background task
+(`reconcile_channel_attachment_metadata`, spawned in `serve`) lists live, unarchived non-DM channels
+whose newest relay-signed 39000 lacks the exact `attachments` tag the relay would publish now, and
+re-signs only their 39000. The scan is paged (200 channels per page in primary-key order) and is
+served by the reader when one is configured and fresh; the re-sign reads the channel on the writer.
+It stops between pages on shutdown and logs `channel attachment metadata reconciled` with the count
+and failures. Once a channel matches, later starts skip it. Archived channels are skipped: they take
+no new events, and unarchiving is a 9002, which re-signs the 39000 with the effective set.
 
 ### 2.4 Enforcement
 
@@ -241,13 +247,29 @@ attachments.
 
 ### 4.1 Revision 3 rollout (default allowed)
 
-1. **Relay** (tag `relay-vN`, deploy). Startup applies 100032 (every existing channel becomes
-   unset, so it accepts image, video and file), then re-signs every 39000 whose tag differs from the
-   effective set. Then run `mark_explicit_attachment_settings.sql` (§2.3) and, if it marked any
-   channel, restart the relay once so their 39000s are re-signed with the chosen set. Between the
-   start and the script, a team whose owner chose a set accepts the default instead; at our size
-   that is minutes during a planned maintenance window. To avoid even that, apply 100032 out of
-   band first (it is expand-only, so the running relay ignores it), run the script, then deploy.
+1. **Relay** (tag `relay-vN`), on relay.maxplayer.ai as root:
+   1. `maxplayer-maintenance on 30 "relay upgrade"`, then `systemctl start buzz-relay-backup.service`.
+   2. `nixos-rebuild switch --flake "github:MakePrisms/maxplayerai/relay-vN#relay"`. The relay's own
+      migrator applies 100032 at startup (`BUZZ_AUTO_MIGRATE=1`) and records it in
+      `_sqlx_migrations`. Every existing channel is now unset. Never apply 100032 by hand with
+      `psql`: nothing would record it, so the script would refuse to run and the relay's migrator
+      would then fail on the existing column and crash-loop.
+   3. `systemctl stop buzz-relay.service`. The maintenance flag on its own blocks nothing
+      (`nix/maintenance.nix`: nginx keeps proxying, and turns a failed upstream's 502/504 into a
+      503 with the flag's JSON), so stopping the relay is what keeps clients out: from here every
+      websocket upgrade and HTTP request to the relay gets that 503.
+   4. `sudo -u postgres psql -d buzz -X -v ON_ERROR_STOP=1 -f
+      crates/buzz/scripts/maintenance/mark_explicit_attachment_settings.sql` (§2.3).
+   5. `systemctl start buzz-relay.service`. Once it serves, its background pass re-signs every 39000
+      whose tag differs from the effective set: the default for teams nobody configured, the chosen
+      set for the teams the script marked.
+   6. Check: the script's validation printed 0, `journalctl -u buzz-relay` shows
+      `channel attachment metadata reconciled` with `failed=0`, and the step-5 checks of
+      docs/DEPLOYMENT.md pass. Then `maxplayer-maintenance off`.
+
+   The only time a team that narrowed its types accepts the default is between step 2's start and
+   step 3, seconds while clients are still reconnecting after the 1012 close. The 39000s published
+   during that window are replaced in step 5.
 2. **Web** deploys on merge: a 39000 with no tag reads as the default. Until the relay is live, a
    team with no tag on its 39000 is refused by the old relay after the upload (the page shows the
    relay's reason); bare-tag teams stay none in the page. Tag the relay right after the merge.
@@ -259,9 +281,10 @@ attachments.
 carries the effective list, so 0.8.5-rc3/rc4 show `attachments: image, video, file` for a team
 nobody configured, send those types, and refuse audio locally as before; an explicit none still
 shows `none`. A client older than the setting ignores the tag and gets the relay's refusal for a
-disabled type, as before. The only gap is a 39000 the startup pass could not re-sign (it logs and
-counts the failure): an rc4 client then reads the old bare tag as none and refuses locally, which
-fails closed; the next metadata change or restart fixes it.
+disabled type, as before. The only gap is a 39000 the background pass has not reached yet (seconds
+after a start) or could not re-sign (it logs and counts the failure): an rc4 client then reads the
+old bare tag as none and refuses locally, which fails closed; the next metadata change or restart
+fixes it.
 
 ## 5. Implementation: one PR
 

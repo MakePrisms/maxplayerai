@@ -843,22 +843,24 @@ pub struct StaleAttachmentsMetadata {
     pub channel_id: Uuid,
 }
 
-/// MAXPLAYER: live channels outside DMs, in active communities, whose newest
-/// relay-signed kind:39000 lacks the exact `attachments` tag
-/// [`group_metadata_tags`] would publish now: the default list while the set
-/// was never chosen, else the chosen set. A 39000 signed before the relay had
-/// the setting has no tag, and one signed before the default existed has a
-/// bare tag for a channel nobody set. Channels without any 39000 are left to
-/// `reconcile_channel_events`.
-pub async fn list_channels_with_stale_attachments_metadata(
-    pool: &PgPool,
+/// MAXPLAYER: one page of live, unarchived channels outside DMs, in active
+/// communities, whose newest relay-signed kind:39000 lacks the exact
+/// `attachments` tag [`group_metadata_tags`] would publish now: the default
+/// list while the set was never chosen, else the chosen set. A 39000 signed
+/// before the relay had the setting has no tag, and one signed before the
+/// default existed has a bare tag for a channel nobody set. Channels without
+/// any 39000 are left to `reconcile_channel_events`. An archived channel is
+/// skipped: it takes no new events, and unarchiving is a kind:9002, which
+/// re-signs its 39000 with the effective set.
+///
+/// Pages are in `(community_id, id)` order (the primary key), strictly after
+/// `after`, at most `limit` rows.
+pub async fn list_channels_with_stale_attachments_metadata_on(
+    connection: &mut sqlx::PgConnection,
     relay_pubkey: &[u8],
+    after: Option<(CommunityId, Uuid)>,
+    limit: i64,
 ) -> Result<Vec<StaleAttachmentsMetadata>> {
-    let mut connection = crate::observability::acquire_writer(
-        pool,
-        crate::observability::WriterOperation::Maintenance,
-    )
-    .await?;
     let mut default_tag = vec![buzz_core::channel::ATTACHMENTS_TAG.to_string()];
     default_tag.extend(buzz_core::channel::effective_attachment_types(None));
     let rows = sqlx::query(
@@ -882,7 +884,9 @@ pub async fn list_channels_with_stale_attachments_metadata(
             LIMIT 1
         ) live_meta ON true
         WHERE ch.deleted_at IS NULL
+          AND ch.archived_at IS NULL
           AND ch.channel_type::text <> 'dm'
+          AND ($4::uuid IS NULL OR (ch.community_id, ch.id) > ($4::uuid, $5::uuid))
           AND NOT EXISTS (
               SELECT 1
               FROM jsonb_array_elements(live_meta.tags) tag
@@ -893,12 +897,16 @@ pub async fn list_channels_with_stale_attachments_metadata(
               END)
           )
         ORDER BY ch.community_id, ch.id
+        LIMIT $6
         "#,
     )
     .bind(relay_pubkey)
     .bind(&default_tag)
     .bind(buzz_core::channel::ATTACHMENTS_TAG)
-    .fetch_all(&mut *connection)
+    .bind(after.map(|(community, _)| *community.as_uuid()))
+    .bind(after.map(|(_, channel)| channel))
+    .bind(limit)
+    .fetch_all(connection)
     .await?;
 
     rows.into_iter()
@@ -2431,9 +2439,16 @@ impl Db {
         list_never_joined_auto_join_channels(&self.pool, community_id, pubkey).await
     }
 
-    /// MAXPLAYER: channels whose live kind:39000 does not publish the
-    /// attachment types the relay enforces, for the startup re-sign. See
-    /// [`list_channels_with_stale_attachments_metadata`].
+    /// MAXPLAYER: one page of channels whose live kind:39000 does not
+    /// publish the attachment types the relay enforces, for the background
+    /// re-sign after startup. See
+    /// [`list_channels_with_stale_attachments_metadata_on`].
+    ///
+    /// Served by the reader when one is configured and fresh, else by the
+    /// writer. A stale answer is safe: a channel the replica has not seen
+    /// fixed is re-signed once more with the same tags, and one it has not
+    /// seen go stale is left for the next start. The re-sign itself reads the
+    /// channel on the writer.
     #[datastore_span(
         name = "list_channels_with_stale_attachments_metadata",
         system = "postgresql"
@@ -2441,8 +2456,59 @@ impl Db {
     pub async fn list_channels_with_stale_attachments_metadata(
         &self,
         relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
     ) -> Result<Vec<StaleAttachmentsMetadata>> {
-        list_channels_with_stale_attachments_metadata(&self.pool, relay_pubkey).await
+        let path = "list_channels_with_stale_attachments_metadata";
+        match self
+            .route_read(
+                path,
+                crate::RoutePredicate::Bounded,
+                crate::observability::ReaderOperation::Bootstrap,
+            )
+            .await?
+        {
+            crate::RouteDecision::Replica(mut tx, _entry, reason) => {
+                match list_channels_with_stale_attachments_metadata_on(
+                    &mut tx,
+                    relay_pubkey,
+                    after,
+                    limit,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        Self::record_route(path, "replica", reason);
+                        Ok(page)
+                    }
+                    Err(e) => {
+                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        Self::record_route(path, "writer", "replica_error");
+                        self.list_stale_attachments_metadata_on_writer(relay_pubkey, after, limit)
+                            .await
+                    }
+                }
+            }
+            crate::RouteDecision::Writer => {
+                self.list_stale_attachments_metadata_on_writer(relay_pubkey, after, limit)
+                    .await
+            }
+        }
+    }
+
+    async fn list_stale_attachments_metadata_on_writer(
+        &self,
+        relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<StaleAttachmentsMetadata>> {
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Maintenance,
+        )
+        .await?;
+        list_channels_with_stale_attachments_metadata_on(&mut connection, relay_pubkey, after, limit)
+            .await
     }
 
     /// Lists channels during startup reconciliation.

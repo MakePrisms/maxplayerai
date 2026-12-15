@@ -4578,51 +4578,79 @@ pub async fn reconcile_large_channel_member_snapshots(
     })
 }
 
+/// MAXPLAYER: channels per page of the background attachment-metadata
+/// re-sign: bounds each scan and the memory it holds.
+pub const ATTACHMENT_METADATA_RECONCILE_BATCH: i64 = 200;
+
 /// MAXPLAYER: re-sign every kind:39000 whose `attachments` tag is not the set
 /// the relay enforces (docs/specs/team-attachment-setting.md §2.3): a 39000
 /// signed before the relay had the setting (no tag), or before unset channels
 /// accepted the default (a bare tag). Clients read the tag literally, so a
 /// stale one would make them refuse files the relay accepts. Only the 39000 is
 /// re-signed. Idempotent: once a channel's 39000 matches, later starts skip it.
+///
+/// Runs in the background once the relay serves (`main.rs`), so it never
+/// holds up the listener. It works in pages of at most `batch` channels in
+/// primary-key order, re-signing one channel at a time, and stops between
+/// pages once shutdown has begun; the next start picks up what is left.
+///
+/// [`ATTACHMENT_METADATA_RECONCILE_BATCH`] is the page size `main.rs` uses.
 pub async fn reconcile_channel_attachment_metadata(
     state: &Arc<AppState>,
+    batch: i64,
 ) -> anyhow::Result<ReconcileSummary> {
     let relay_pubkey = state.relay_keypair.public_key();
-    let candidates = state
-        .db
-        .list_channels_with_stale_attachments_metadata(&relay_pubkey.to_bytes())
-        .await?;
+    let relay_pubkey_bytes = relay_pubkey.to_bytes();
     let relay_pubkey_hex = relay_pubkey.to_hex();
+    let batch = batch.max(1);
+    let mut after = None;
     let mut repaired = 0usize;
     let mut failed = 0usize;
-    for candidate in candidates {
-        let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
-        let result = emit_addressable_discovery_event(
-            &tenant,
-            state,
-            candidate.channel_id,
-            KIND_NIP29_GROUP_METADATA,
-            &relay_pubkey_hex,
-            |channel, members| {
-                Ok(buzz_db::channel::group_metadata_tags(channel, members)
-                    .into_iter()
-                    .map(Tag::parse)
-                    .collect::<Result<Vec<_>, _>>()?)
-            },
-        )
-        .await;
-        match result {
-            Ok(()) => repaired += 1,
-            Err(error) => {
-                failed += 1;
-                warn!(
-                    community_id = %candidate.community_id,
-                    host = %candidate.host,
-                    channel_id = %candidate.channel_id,
-                    %error,
-                    "channel attachment metadata reconciliation failed"
-                );
+    loop {
+        if state
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            break;
+        }
+        let page = state
+            .db
+            .list_channels_with_stale_attachments_metadata(&relay_pubkey_bytes, after, batch)
+            .await?;
+        let last_page = (page.len() as i64) < batch;
+        for candidate in page {
+            after = Some((candidate.community_id, candidate.channel_id));
+            let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
+            let result = emit_addressable_discovery_event(
+                &tenant,
+                state,
+                candidate.channel_id,
+                KIND_NIP29_GROUP_METADATA,
+                &relay_pubkey_hex,
+                |channel, members| {
+                    Ok(buzz_db::channel::group_metadata_tags(channel, members)
+                        .into_iter()
+                        .map(Tag::parse)
+                        .collect::<Result<Vec<_>, _>>()?)
+                },
+            )
+            .await;
+            match result {
+                Ok(()) => repaired += 1,
+                Err(error) => {
+                    failed += 1;
+                    warn!(
+                        community_id = %candidate.community_id,
+                        host = %candidate.host,
+                        channel_id = %candidate.channel_id,
+                        %error,
+                        "channel attachment metadata reconciliation failed"
+                    );
+                }
             }
+        }
+        if last_page {
+            break;
         }
     }
     Ok(ReconcileSummary { repaired, failed })
