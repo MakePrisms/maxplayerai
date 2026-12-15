@@ -6,15 +6,19 @@ import type { WindowNostr } from "nostr-tools/nip07";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
 import { browserMedia } from "./media-browser.ts";
+import { installButton, registerChatWorker } from "./pwa.ts";
 import { wireMenu } from "./menu.ts";
 
 wireMenu();
 
 const root = document.getElementById("app");
 if (root) {
+  const standalone = matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  void registerChatWorker(window).catch(() => { /* Online chat still works without a worker. */ });
   const page = new ChatPage({
     doc: document,
-    standalone: matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true,
+    standalone,
+    install: standalone ? undefined : installButton(window),
     root,
     location,
     history,
