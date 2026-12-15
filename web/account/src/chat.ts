@@ -740,7 +740,10 @@ export class ChatPage {
       const which = this.expertsOpen ? "#experts-toggle" : this.membersOpen ? "#members-toggle" : null;
       if (!which) return;
       if (this.expertsOpen) this.expertsOpen = null;
-      else this.membersOpen = null;
+      else {
+        this.membersOpen = null;
+        this.closeInvite();
+      }
       this.renderRoomHeader();
       this.header.querySelector<HTMLElement>(which)?.focus();
     });
@@ -978,6 +981,9 @@ export class ChatPage {
 
   /** The room whose member list is open under its header; another room starts closed. */
   private membersOpen: string | null = null;
+  /** The members list's Invite members box: open for this team, with its link maker. */
+  private inviteOpen: string | null = null;
+  private inviter: ConnectCard | null = null;
 
   private renderRoomHeader(): void {
     if (!this.header) return;
@@ -1002,6 +1008,7 @@ export class ChatPage {
     const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": open ? "members-list" : null, disabled: members.length + added.length === 0,
       onclick: () => {
         this.membersOpen = open ? null : channel;
+        if (open) this.closeInvite();
         this.renderRoomHeader();
         // The header is rebuilt: keep focus on the (new) toggle whether it opened or closed.
         this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
@@ -1021,10 +1028,48 @@ export class ChatPage {
     this.askProfiles(members);
     // You first, then by name.
     const sorted = [...members].sort((a, b) => (a === this.me ? -1 : b === this.me ? 1 : this.displayName(a).localeCompare(this.displayName(b))));
-    this.header.appendChild(this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
-      ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk))),
-      // Consultants, not members: listed here so the room shows who answers, in the experts' yellow.
-      ...added.map((e) => this.el("li", { class: "expert", title: this.expertTitle(e) }, this.expertName(e)))));
+    const inviting = this.inviteOpen === channel && this.inviter?.channel === channel;
+    this.header.appendChild(this.el("div", { class: "members-panel" },
+      this.el("ul", { class: "members-list", id: "members-list", "aria-label": "Members" },
+        ...sorted.map((pk) => this.el("li", { title: npubOf(pk) }, this.displayName(pk))),
+        // Consultants, not members: listed here so the room shows who answers, in the experts' yellow.
+        ...added.map((e) => this.el("li", { class: "expert", title: this.expertTitle(e) }, this.expertName(e)))),
+      // Any member can invite (spec §5.2): the one place a team's invite link is made after its first.
+      this.el("button", { type: "button", class: "btn ghost invite-toggle", id: "invite-toggle", "aria-expanded": String(inviting),
+        "aria-controls": inviting ? "invite-members" : null, onclick: () => this.toggleInvite(channel) }, "Invite members"),
+      inviting ? this.el("div", { id: "invite-members", class: "invite-members-box" }, this.inviter!.render(this.env.doc)) : null));
+  }
+
+  /** Open or close Invite members; opening reuses this tab's link for the team, else makes one. */
+  private toggleInvite(channel: string): void {
+    if (this.inviteOpen === channel) {
+      this.closeInvite();
+    } else {
+      this.closeInvite();
+      this.inviteOpen = channel;
+      const api = new TeamApi(this.env.registrationUrl ?? REGISTRATION_URL, this.signer!, this.env.fetch);
+      const inviter = new ConnectCard(channel, this.signer!, this.inviteKey, api, this.conn!, this.env.session,
+        this.env.timers, () => this.env.now(), () => {
+          if (this.inviter === inviter && this.room?.channel === channel) this.renderHeaderQuietly();
+        }, "members");
+      this.inviter = inviter;
+      // The team's member list as the relay has it now (a live subscription may not carry a
+      // replaced one): whether the invite key is still in it decides if a saved link is good.
+      void this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [channel], authors: [this.relayKey] }]).catch(() => [] as Event[]).then((events) => {
+        if (this.inviter !== inviter || this.stopped) return;
+        for (const ev of events) this.memberEvents.set(ev.id, ev);
+        this.recompute();
+        inviter.update(this.teams.find((t) => t.channel === channel));
+      });
+    }
+    this.renderRoomHeader();
+    this.header.querySelector<HTMLElement>("#invite-toggle")?.focus();
+  }
+
+  private closeInvite(): void {
+    this.inviter?.stop();
+    this.inviter = null;
+    this.inviteOpen = null;
   }
 
   /**
@@ -1254,6 +1299,7 @@ export class ChatPage {
     if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
+    this.closeInvite();
     for (const s of this.sessions.values()) s.stop();
     this.conn?.stop();
   }

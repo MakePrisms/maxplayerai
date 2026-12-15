@@ -236,6 +236,15 @@ marker. Retry the same name in the same dialog with the same ID. Open the room o
 after confirming private metadata and owner status. Show the same invite card only
 for the active, browser-created team while its owner is alone.
 
+**Invite members** sits on the right of the members list (the member count opens it), the only
+place a team's invite is made once someone has joined. Any member of any team may use it: the relay
+takes the invite key's kind 9000 from members, and the service checks that the inviter is one. It
+reads the team's member list from the relay, adds the invite key if it is missing, and requests a
+standard expiring invite, shown in the list: the same copyable instructions, a **Copy link** for a
+person, the expiry, and **Create new invite** once it lapses. It reuses this tab's link for the team
+(the first-team card's too) while the invite key is still listed; nothing is posted to the team.
+Escape or closing the list closes it.
+
 ### 5.2 Teams, invites, names
 
 - Teams I'm in: candidate channels come from kind 9000 and 9001 `#p`=me plus the key's own 9007

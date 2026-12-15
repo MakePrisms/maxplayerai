@@ -872,6 +872,81 @@ test("starter: private owner creation, invite key, then a live agent retires the
   } finally { w.page.stop(); }
 });
 
+test("members list: any member can open Invite members on the right; it adds the invite key, makes a link, copies it, and reuses it", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      // A team made elsewhere (CLI): I am a plain member, not the owner; the invite key is not in it yet.
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+      // The relay lists the invite key once a member adds it.
+      h.relay.refuse = (e) => {
+        if (e.kind === 9000) h.relay.inject(relayEvent(relaySk, 39002, [["d", TEAM], ["p", me, "", "member"], ["p", getPublicKey(alice), "", "member"], ["p", INVITE_PUBKEY, "", "member"]], T + 1));
+        return null;
+      };
+    },
+  });
+  const { h, me } = w;
+  try {
+    await h.until(() => h.qa("#members-toggle").length === 1, "header");
+    assert.equal(h.qa("#invite-toggle").length, 0, "only inside the members list");
+    h.q<HTMLButtonElement>("#members-toggle").click();
+    const invite = () => h.q<HTMLButtonElement>("#invite-toggle");
+    assert.equal(invite().textContent, "Invite members");
+    assert.equal(invite().getAttribute("aria-expanded"), "false");
+    assert.equal(h.q(".members-panel").lastElementChild, invite() as never, "after the names, on the right");
+    invite().click();
+    assert.equal(invite().getAttribute("aria-expanded"), "true");
+    assert.equal(h.window.document.activeElement, invite() as never, "focus stays on the button");
+    await h.until(() => h.qa("#invite-members textarea").length === 1, "the invite");
+    const added = h.relay.published.filter((e) => e.kind === 9000);
+    assert.equal(added.length, 1, "the invite key is added first");
+    assert.deepEqual(added[0]!.tags, [["h", TEAM], ["p", INVITE_PUBKEY]]);
+    assert.equal(added[0]!.pubkey, me);
+    const link = "https://www.maxplayer.ai/join/" + TOKEN;
+    assert.equal(h.q<HTMLTextAreaElement>("#invite-members textarea").value, "Read " + link + " and join this team for me");
+    assert.match(h.q("#invite-members").textContent!, /Invite members.*send a person the link.*Share privately/s);
+    let copied = "";
+    Object.defineProperty(h.window.navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied = text; } } });
+    h.button("Copy link").click();
+    await h.until(() => copied === link, "link copied");
+    h.button("Copy instructions").click();
+    await h.until(() => copied.startsWith("Read "), "instructions copied");
+    assert.equal(h.relay.published.some((e) => e.kind === 9), false, "never a team message");
+    // Escape closes the list and the invite; opening again reuses this tab's link.
+    h.q(".room-head").dispatchEvent(new (h.window as any).KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    assert.equal(h.qa("#members-list, #invite-members").length, 0);
+    h.q<HTMLButtonElement>("#members-toggle").click();
+    assert.equal(invite().getAttribute("aria-expanded"), "false", "the list opens with the invite closed");
+    invite().click();
+    await h.until(() => h.qa("#invite-members textarea").length === 1, "the invite again");
+    assert.equal(h.service.calls.filter((c) => c.path.endsWith("/invite")).length, 1, "one link, reused");
+    invite().click();
+    assert.equal(h.qa("#invite-members").length, 0, "a second click closes it");
+  } finally { w.page.stop(); }
+});
+
+test("members list: an expired invite offers Create new invite", async () => {
+  const w = await world({
+    hash: "#" + TEAM,
+    setup: ({ h, me, relaySk, alice }) => {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice), INVITE_PUBKEY]));
+      h.env.session.setItem("maxplayer-connect:" + me + ":" + TEAM, JSON.stringify({ link: "https://www.maxplayer.ai/join/" + "x".repeat(43), expires: h.env.now() - 500 }));
+    },
+  });
+  const { h } = w;
+  try {
+    await h.until(() => h.qa("#members-toggle").length === 1, "header");
+    h.q<HTMLButtonElement>("#members-toggle").click();
+    h.q<HTMLButtonElement>("#invite-toggle").click();
+    await h.until(() => h.text().includes("Create new invite"), "expired");
+    assert.equal(h.service.calls.length, 0);
+    h.button("Create new invite").click();
+    await h.until(() => h.qa("#invite-members textarea").length === 1, "a new link");
+    assert.equal(h.service.calls.filter((c) => c.path.endsWith("/invite")).length, 1);
+    assert.equal(h.relay.published.filter((e) => e.kind === 9000).length, 0, "the invite key is already in the team");
+  } finally { w.page.stop(); }
+});
+
 test("starter: an unopened team invite suppresses automatic creation", async () => {
   const w = await world({setup({h, me, relaySk}) {
     h.relay.events.push(...team(relaySk, OTHER, "Invited", [me]));

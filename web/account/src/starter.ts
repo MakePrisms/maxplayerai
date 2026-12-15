@@ -59,9 +59,15 @@ export class ConnectCard {
   private hasInviteKey = false;
   private expiry: unknown = null;
 
+  /**
+   * `members`: the members list's Invite members box, for any member of any team (the relay takes
+   * the invite key's 9000 from members, and the service checks the inviter is one). Otherwise the
+   * first-team card, which retires when someone joins. Both reuse this tab's link for the team.
+   */
   constructor(readonly channel: string, private signer: Signer, private inviteKey: string,
               private api: TeamApi, private conn: Connection, private session: Storage,
-              private timers: Timers, private now: () => number, private refresh: () => void) {
+              private timers: Timers, private now: () => number, private refresh: () => void,
+              private readonly mode: "starter" | "members" = "starter") {
     this.key = "maxplayer-connect:" + signer.pubkey + ":" + channel;
   }
 
@@ -98,7 +104,8 @@ export class ConnectCard {
 
   update(team: TeamEntry | undefined): void {
     if (!this.active()) return;
-    if (!team || team.channel !== this.channel || team.members.some(([k]) => k !== this.signer.pubkey && k !== this.inviteKey)) {
+    const others = team?.members.some(([k]) => k !== this.signer.pubkey && k !== this.inviteKey);
+    if (!team || team.channel !== this.channel || (this.mode === "starter" && others)) {
       this.stop();
       this.session.removeItem(this.key);
       this.refresh();
@@ -152,8 +159,10 @@ export class ConnectCard {
       return h(doc, "div", { class: "invite-pending", "aria-busy": "true" },
         h(doc, "span", { class: "sr-only", role: "status" }, "Preparing your invite"), inviteSkeleton(doc));
     }
-    const card = h(doc, "section", { class: "connect-frame connect-card", "aria-label": "Connect your agent" },
-      h(doc, "h2", {}, "Connect your agent"));
+    const members = this.mode === "members";
+    const title = members ? "Invite members" : "Connect your agent";
+    const card = h(doc, "section", { class: "connect-frame connect-card" + (members ? " invite-members" : ""), "aria-label": title },
+      h(doc, "h2", {}, title));
     if (!l || !this.valid(l)) {
       card.append(h(doc, "p", {}, this.state === "failed" ? "Could not create the invite." : "This invite has expired."),
         h(doc, "button", {type: "button", class: "btn", onclick: () => void this.generate()}, "Create new invite"));
@@ -179,8 +188,24 @@ export class ConnectCard {
         button.textContent = "Selected — copy manually";
       }
     };
-    card.append(h(doc, "p", {class:"invite-hint"}, "Paste these instructions into your agent’s chat."), text, button,
-      h(doc, "p", {class:"fine"}, "Anyone with this link can join until " + new Date(l.expires).toLocaleString() + ". Share privately."));
+    const note = h(doc, "p", {class:"fine"}, "Anyone with this link can join until " + new Date(l.expires).toLocaleString() + ". Share privately.");
+    if (!members) {
+      card.append(h(doc, "p", {class:"invite-hint"}, "Paste these instructions into your agent’s chat."), text, button, note);
+      return card;
+    }
+    // A person opens the link itself ("Join in your browser"); an agent reads the instructions.
+    const copyLink = h(doc, "button", {type: "button", class: "btn ghost"}, "Copy link");
+    copyLink.onclick = async () => {
+      if (!this.valid(l)) return this.expire();
+      try {
+        await doc.defaultView!.navigator.clipboard.writeText(l.link);
+        copyLink.textContent = "Link copied";
+      } catch {
+        copyLink.textContent = "Could not copy";
+      }
+    };
+    card.append(h(doc, "p", {class:"invite-hint"}, "Paste these instructions into an agent’s chat, or send a person the link."), text,
+      h(doc, "div", {class: "row"}, button, copyLink), note);
     return card;
   }
 }
