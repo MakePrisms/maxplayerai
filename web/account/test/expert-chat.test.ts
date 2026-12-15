@@ -214,6 +214,7 @@ test("experts: leaving a team ends my sessions with its experts, and tells nobod
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
   await added(h);
+  if (!h.qa("#more-panel").length) h.button("More options").click();
   h.button("Leave").click();
   await h.until(() => h.text().includes("You left"), "left");
   assert.deepEqual(JSON.parse(h.env.local.getItem(EXPERTS_KEY + ":" + me)!), {});

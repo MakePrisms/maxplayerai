@@ -12,6 +12,19 @@ wireMenu();
 
 const root = document.getElementById("app");
 if (root) {
+  // iOS Safari shrinks only the visual viewport when its keyboard opens.
+  // Leave pinch zoom alone and never constrain the account/error screens.
+  const viewport = window.visualViewport;
+  if (viewport) {
+    const fit = () => {
+      if (viewport.scale !== 1) return;
+      root.style.setProperty("--chat-height", viewport.height + "px");
+      root.style.setProperty("--chat-offset", viewport.offsetTop + "px");
+    };
+    fit();
+    viewport.addEventListener("resize", fit);
+    viewport.addEventListener("scroll", fit);
+  }
   const page = new ChatPage({
     doc: document,
     root,

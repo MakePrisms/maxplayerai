@@ -255,6 +255,39 @@ test("the member count opens the members' names (You first), Escape closes it, a
   w.page.stop();
 });
 
+test("chat disclosures are exclusive, keep the draft and dismiss on outside click or Escape", async () => {
+  const w = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
+  } });
+  const { h } = w;
+  try {
+    await h.until(() => !!h.root.querySelector("#compose"), "room");
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "unsent";
+    h.button("Switch teams: Crew").click();
+    assert.ok(h.q(".side.show-teams"));
+    h.q("#members-toggle").click();
+    assert.equal(h.qa(".side.show-teams").length, 0);
+    assert.ok(h.q("#members-list"));
+    h.button("More options").click();
+    assert.equal(h.qa("#members-list").length, 0);
+    assert.equal(h.q("#more-panel a").getAttribute("href"), "/account");
+    assert.ok(h.q("#quick-invite"));
+    h.button("Files").click();
+    assert.equal(h.qa("#more-panel").length, 0);
+    assert.ok(h.q("#files-panel"));
+    h.q("#files-panel").dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as never);
+    assert.equal(h.window.document.activeElement?.id, "more-toggle");
+    assert.equal(h.qa("#files-panel").length, 0);
+    h.button("More options").click();
+    h.q("#quick-invite").click();
+    assert.ok(h.q("#invite-members"));
+    box.click();
+    assert.equal(h.qa("#invite-members").length, 0);
+    assert.equal(h.q<HTMLTextAreaElement>("#compose").value, "unsent");
+  } finally { w.page.stop(); }
+});
+
 test("loading never moves: while the room shows a skeleton it always has a header and a message box, as chat.html's first paint does", async () => {
   const states: string[] = [];
   const bad: string[] = [];
@@ -267,7 +300,7 @@ test("loading never moves: while the room shows a skeleton it always has a heade
         if (!room?.querySelector(".sk-msgs, .sk-invite")) return;
         const head = room.querySelector(".room-head");
         const box = room.querySelector(".composer");
-        const shape = (head?.querySelector(".sk-leave, .btn.danger") ? "head" : "NO-HEAD") + "+" + (box?.querySelector(".sk-compose, #compose") ? "box" : "NO-BOX");
+        const shape = (head?.querySelector(".sk-leave, .room-tools") ? "head" : "NO-HEAD") + "+" + (box?.querySelector(".sk-compose, #compose") ? "box" : "NO-BOX");
         if (shape !== "head+box") bad.push(shape);
         const html = h.root.outerHTML;
         if (states[states.length - 1] !== html) states.push(html);
@@ -426,14 +459,18 @@ test("leave: a 9001 on myself after a confirmation, and the team leaves the list
   const h = w.h;
   await h.until(() => teamsShown(h).length === 1 && !!h.root.querySelector("#compose"), "team open");
   h.confirmAnswer.value = false;
+  if (!h.qa("#more-panel").length) h.button("More options").click();
   h.button("Leave").click();
   assert.equal(h.relay.received.length, 0, "nothing sent without the confirmation");
   h.confirmAnswer.value = true;
+  if (!h.qa("#more-panel").length) h.button("More options").click();
   h.button("Leave").click();
   await h.until(() => /You left Crew/.test(h.text()), "left");
   const leave = h.relay.published.at(-1)!;
   assert.equal(leave.kind, 9001);
   assert.deepEqual(leave.tags, [["h", TEAM], ["p", w.me]]);
+  assert.ok(h.button("Switch teams: Teams"));
+  assert.equal(h.q(".room-head a").getAttribute("href"), "/account");
   assert.deepEqual(teamsShown(h), []);
   w.page.stop();
 });
@@ -746,6 +783,7 @@ test("review r3: a refused leave shows the relay's reason with bidi characters e
   await h.until(() => !!h.root.querySelector("#compose"), "composer");
   h.relay.refuse = (ev) => (ev.kind === 9001 ? "blocked: \u202Egpj.exe" : null);
   h.confirmAnswer.value = true;
+  if (!h.qa("#more-panel").length) h.button("More options").click();
   h.button("Leave").click();
   await h.until(() => /did not let you leave/.test(h.text()), "refused");
   assert.ok(!h.text().includes("\u202E"));

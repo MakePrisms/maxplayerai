@@ -107,12 +107,13 @@ so the key is stored once and nothing is handed between them.
 
 - **Account page, `/`.** The first visit creates a key in the browser (or uses a Nostr extension,
   or imports an nsec) and has the person save it (§3). It asks for a name, an email and the
-  6-digit code (§4) and redeems a team invite link (§5.5). It then shows an **Open** panel: "Open
-  web chat" (`/chat`), "Open in Buzz" (§5.4) and "Use another Nostr app" (Show nsec, §3.2). A
-  returning visitor with a linked key lands straight on that panel. Settings (save key, Show nsec,
-  sign out) lives here too.
-- **Chat page, `/chat`.** A sidebar lists the teams the key is in, with pending invites at the
-  top. The main section is the selected team's chat: history, live messages, names, send (§5).
+  6-digit code (§4) and redeems a team invite link (§5.5). The **Open** panel at `/account` shows the username,
+  Open web chat, the public key with a copy action, and Settings (back up the key, Show nsec,
+  sign out). A returning visitor with a ready account goes directly from `/` to chat.
+- **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, with
+  pending invites first. The header opens Members, Experts and More (Files, Invite members,
+  My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
+  navigation. History and team lists scroll independently, keeping the composer in view.
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
   return to `/chat`. It has no signup code; its only registration-service call is the signed

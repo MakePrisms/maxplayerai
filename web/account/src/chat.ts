@@ -171,6 +171,8 @@ function chunks<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
+type Panel = "teams" | "members" | "experts" | "more" | "files";
+
 export class ChatPage {
   private signer: Signer | null = null;
   /** A key held by this page: experts need it to open their private answers (an extension's cannot). */
@@ -689,6 +691,7 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- layout
 
+  private feedResize?: ResizeObserver;
   private sidebar!: HTMLElement;
   private roomEl!: HTMLElement;
   private header!: HTMLElement;
@@ -703,6 +706,7 @@ export class ChatPage {
       "aria-haspopup": "dialog", disabled: true,
     }, "+");
     button.onclick = () => {
+      if (this.panel === "teams") this.togglePanel("teams");
       const input = this.el("input", { type: "text", id: "team-name", maxlength: 64, autocomplete: "off", autofocus: true });
       const error = this.el("p", { class: "error", role: "alert", hidden: true });
       const cancel = this.el("button", { type: "button", class: "btn sm" }, "Cancel");
@@ -794,21 +798,25 @@ export class ChatPage {
     this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
-    this.header.addEventListener("keydown", (ev) => {
-      if ((ev as KeyboardEvent).key !== "Escape") return;
-      // Escape closes an open disclosure (experts first: it sits below the members' names).
-      const which = this.expertsOpen ? "#experts-toggle" : this.membersOpen ? "#members-toggle" : null;
-      if (!which) return;
-      if (this.expertsOpen) this.expertsOpen = null;
-      else {
-        this.membersOpen = null;
-        this.closeInvite();
-      }
-      this.renderRoomHeader();
-      this.header.querySelector<HTMLElement>(which)?.focus();
-    });
+    this.env.doc.addEventListener("click", this.dismissOutside, true);
+    this.env.doc.addEventListener("keydown", this.escapePanel);
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
+    // Keep the latest message in view when the keyboard or composer resizes the
+    // feed, but never pull someone reading older history back to the bottom.
+    let pinned = true, width = 0, height = 0;
+    if (typeof ResizeObserver !== "undefined") {
+      this.feedResize = new ResizeObserver(() => {
+        width = this.list.clientWidth;
+        height = this.list.clientHeight;
+        if (pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
+      });
+      this.feedResize.observe(this.list);
+    }
     this.list.addEventListener("scroll", () => {
+      // Scroll anchoring can fire before the resize observer.
+      if (width === this.list.clientWidth && height === this.list.clientHeight) {
+        pinned = this.list.scrollHeight - this.list.scrollTop - height < 40;
+      }
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
@@ -829,7 +837,7 @@ export class ChatPage {
       this.files.add(this.room.channel, files as Picked[]);
     });
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side" }, this.teamHeading(), this.sidebar),
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
     this.renderSidebar();
@@ -877,7 +885,9 @@ export class ChatPage {
       ul.appendChild(this.el("li", { class: "team" + (current ? " current" : "") + (pending ? " pending" : "") },
         this.el("a", { href: "#" + team.channel, "data-channel": team.channel, "aria-current": current ? "page" : null, onclick: (ev) => {
           ev.preventDefault();
+          const picking = this.panel === "teams";
           this.open(team.channel);
+          if (picking) this.header.querySelector<HTMLElement>("#teams-toggle")?.focus();
         } },
           this.el("span", { class: "team-name" }, this.teamLabel(team, team.channel)),
           pending ? this.el("span", { class: "badge" }, "Invite · Open") : null,
@@ -900,6 +910,7 @@ export class ChatPage {
   // ---------------------------------------------------------------- a team (§5.3)
 
   open(channel: string): void {
+    this.resetPanel();
     const team = this.teams.find((t) => t.channel === channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search + "#" + channel);
     if (!team) return this.closeRoom(this.discovered ? "You are not in this team, or it no longer exists." : null);
@@ -910,8 +921,6 @@ export class ChatPage {
       this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
     }
     if (this.room?.channel !== channel) {
-      // Another team: the last one's invite box stops (its link stays saved for this tab).
-      this.closeInvite();
       // Another team's previews are revoked and its queued downloads dropped (§5).
       this.files.switchTeam();
       this.room = { channel, messages: new Map(), outgoing: this.outbox(channel), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false, lastShown: null };
@@ -939,7 +948,7 @@ export class ChatPage {
   private closeRoom(why: string | null): void {
     this.files.switchTeam();
     this.stopCard();
-    this.closeInvite();
+    this.resetPanel();
     this.conn?.unsubscribe("room");
     this.room = null;
     this.renderSidebar();
@@ -1069,7 +1078,7 @@ export class ChatPage {
       picker.value = "";
       if (files.length) this.files.add(channel, files as Picked[]);
     });
-    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: () => picker.click() }, "📎");
+    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: () => picker.click() }, "+");
     box.addEventListener("keydown", (ev) => {
       const k = ev as KeyboardEvent;
       if (mentions.key(k)) return;
@@ -1089,8 +1098,49 @@ export class ChatPage {
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
   }
 
-  /** The room whose member list is open under its header; another room starts closed. */
-  private membersOpen: string | null = null;
+  // A single disclosure at a time; the team picker reuses the desktop sidebar.
+  private panel: Panel | null = null;
+
+  private resetPanel(): void {
+    this.closeInvite();
+    this.panel = null;
+    this.sidebar?.parentElement?.classList.remove("show-teams");
+  }
+
+  private togglePanel(next: Panel): void {
+    const closing = this.panel === next;
+    this.resetPanel();
+    if (!closing) this.panel = next;
+    this.renderRoomHeader();
+    const trigger = next === "files" ? "more" : next;
+    this.header.querySelector<HTMLElement>("#" + trigger + "-toggle")?.focus();
+    if (this.panel === "teams") {
+      (this.sidebar.querySelector<HTMLElement>("[aria-current]") ?? this.sidebar.querySelector("a") ?? this.addTeam)?.focus();
+    } else if (this.panel === "files") {
+      this.header.querySelector<HTMLElement>("#files-panel")?.focus();
+    }
+  }
+
+  private dismissOutside = (ev: globalThis.Event): void => {
+    if (!this.panel) return;
+    const target = ev.target as Node;
+    if (this.header.contains(target) || (this.panel === "teams" && this.sidebar.parentElement?.contains(target))) return;
+    this.resetPanel();
+    this.renderRoomHeader();
+  };
+
+  private escapePanel = (ev: KeyboardEvent): void => {
+    if (ev.key === "Escape" && !ev.defaultPrevented && this.panel) this.togglePanel(this.panel);
+  };
+
+  private teamPicker(name: string): HTMLElement {
+    const open = this.panel === "teams";
+    this.sidebar.parentElement?.classList.toggle("show-teams", open);
+    return this.el("button", { type: "button", class: "teams-toggle", id: "teams-toggle",
+      "aria-label": "Switch teams: " + name, "aria-expanded": String(open), "aria-controls": "team-panel",
+      onclick: () => this.togglePanel("teams") }, this.el("span", {}, name));
+  }
+
   /** The members list's Invite members box: open for this team, with its link maker. */
   private inviteOpen: string | null = null;
   private inviter: ConnectCard | null = null;
@@ -1098,50 +1148,54 @@ export class ChatPage {
   private renderRoomHeader(): void {
     if (!this.header) return;
     clear(this.header);
+    this.header.removeAttribute("aria-hidden");
     if (!this.room) {
       if (!this.discovered && !this.roomWhy) {
         this.header.setAttribute("aria-hidden", "true");
         this.header.append(...roomHeadSkeleton(this.env.doc));
+      } else {
+        this.header.append(this.teamPicker("Teams"), this.el("a", { class: "btn sm", href: "/account" }, "My account"));
       }
       return;
     }
-    this.header.removeAttribute("aria-hidden");
     const channel = this.room.channel;
     const team = this.teams.find((t) => t.channel === channel);
     // The invite key only adds members (spec §5.2): it is not one.
     const members = (team?.members ?? []).map(([pk]) => pk).filter((pk) => pk !== this.inviteKey);
     const added = this.addedExperts(channel);
-    const open = this.membersOpen === channel && members.length + added.length > 0;
+    const open = this.panel === "members" && members.length + added.length > 0;
     // "4 members and 1 expert": experts are counted apart, since they are not members.
     const count = members.length + (members.length === 1 ? " member" : " members")
       + (added.length ? " and " + added.length + (added.length === 1 ? " expert" : " experts") : "");
-    const toggle = this.el("button", { type: "button", class: "members-toggle", id: "members-toggle", "aria-expanded": String(open), "aria-controls": open ? "members-list" : null, disabled: members.length + added.length === 0,
-      onclick: () => {
-        this.membersOpen = open ? null : channel;
-        if (open) this.closeInvite();
-        this.renderRoomHeader();
-        // The header is rebuilt: keep focus on the (new) toggle whether it opened or closed.
-        this.header.querySelector<HTMLElement>("#members-toggle")?.focus();
-      } }, count);
-    this.header.appendChild(this.el("div", { class: "room-title" }, this.el("h2", {}, this.teamLabel(team, channel)), toggle));
-    const expertsOpen = this.expertsOpen === channel;
-    this.header.appendChild(this.el("div", { class: "row" },
-      this.el("button", { type: "button", class: "btn ghost experts-toggle", id: "experts-toggle", "aria-expanded": String(expertsOpen), "aria-controls": expertsOpen ? "experts-panel" : null,
-        onclick: () => {
-          this.expertsOpen = expertsOpen ? null : channel;
-          this.renderRoomHeader();
-          this.header.querySelector<HTMLElement>("#experts-toggle")?.focus();
-        } }, added.length === 0 ? "Add an expert" : "Add more experts"),
-      this.el("button", { type: "button", class: "btn ghost files-toggle", id: "files-toggle", "aria-expanded": String(this.filesOpen === channel), "aria-controls": this.filesOpen === channel ? "files-panel" : null,
-        onclick: () => {
-          this.filesOpen = this.filesOpen === channel ? null : channel;
+    const name = this.teamLabel(team, channel);
+    const tool = (id: "members" | "experts" | "more", label: string, controls: string) => {
+      const expanded = this.panel === id || (id === "more" && this.panel === "files");
+      return this.el("button", { type: "button", class: id + "-toggle", id: id + "-toggle", title: label,
+        "aria-expanded": String(expanded), "aria-controls": expanded ? controls : null,
+        disabled: id === "members" && !members.length && !added.length,
+        onclick: () => this.togglePanel(id === "more" && this.panel === "files" ? "files" : id) },
+        this.el("span", { class: "sr-only" }, label));
+    };
+    this.header.append(this.el("div", { class: "room-title" }, this.el("h2", {}, name), this.teamPicker(name)),
+      this.el("div", { class: "room-tools" },
+        tool("members", count, "members-list"),
+        tool("experts", added.length ? "Add more experts" : "Add an expert", "experts-panel"),
+        tool("more", "More options", this.panel === "files" ? "files-panel" : "more-panel")));
+    if (this.panel === "more") {
+      this.header.append(this.el("div", { class: "more-panel", id: "more-panel" },
+        this.el("button", { type: "button", id: "files-toggle", onclick: () => {
           this.filesWant = [];
-          this.renderRoomHeader();
-          this.header.querySelector<HTMLElement>("#files-toggle")?.focus();
-        } }, "Attachments"),
-      this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
-    if (expertsOpen) this.header.appendChild(this.expertsPanel(channel));
-    if (this.filesOpen === channel) this.header.appendChild(this.el("div", { class: "files-panel", id: "files-panel" }, this.settingForm(channel)));
+          this.togglePanel("files");
+        } }, "Files"),
+        this.el("button", { type: "button", id: "quick-invite", disabled: !members.length, onclick: () => {
+          this.panel = "members";
+          this.toggleInvite(channel);
+        } }, "Invite members"),
+        this.el("a", { href: "/account" }, "My account"),
+        this.el("button", { type: "button", class: "danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
+    }
+    if (this.panel === "experts") this.header.appendChild(this.expertsPanel(channel));
+    if (this.panel === "files") this.header.appendChild(this.el("div", { class: "files-panel", id: "files-panel", tabindex: "-1" }, this.settingForm(channel)));
     if (!open) return;
     this.askProfiles(members);
     // You first, then by name.
@@ -1269,7 +1323,6 @@ export class ChatPage {
   // ---------------------------------------------------------------- attachments (docs/specs/web-chat-attachments.md)
 
   /** The team whose attachment setting is open under the header, and types a red chip asked to turn on. */
-  private filesOpen: string | null = null;
   private filesWant: Class[] = [];
   /** The open setting form, kept across header rebuilds so ticks in progress survive a name loading. */
   private setting = new Map<"panel" | "starter", { key: string; el: HTMLElement }>();
@@ -1290,7 +1343,8 @@ export class ChatPage {
 
   /** "Turn on" on a red chip: the setting opens with that type ticked; the owner saves it. */
   private openSetting(channel: string, types: Class[]): void {
-    this.filesOpen = channel;
+    this.resetPanel();
+    this.panel = "files";
     this.filesWant = types;
     this.renderRoomHeader();
     this.header.querySelector<HTMLElement>("#files-panel input:not(:disabled)")?.focus();
@@ -1322,7 +1376,8 @@ export class ChatPage {
     if (!button) return;
     const busy = this.sendingFiles.has(channel);
     button.disabled = busy;
-    button.textContent = busy ? "Uploading…" : "Send";
+    button.textContent = busy ? "Uploading…" : "↑";
+    button.setAttribute("aria-label", busy ? "Uploading…" : "Send");
   }
 
   /** Upload every file, then post one kind 9 with an imeta per file (§4.3); nothing is posted until all are up. */
@@ -1502,6 +1557,9 @@ export class ChatPage {
 
   stop(): void {
     this.stopped = true;
+    this.feedResize?.disconnect();
+    this.env.doc.removeEventListener("click", this.dismissOutside, true);
+    this.env.doc.removeEventListener("keydown", this.escapePanel);
     if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
@@ -1512,7 +1570,6 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- experts (docs/specs/web-chat-experts.md)
 
-  private expertsOpen: string | null = null;
   private sessions = new Map<string, ExpertSession>();
   private asks = new Map<string, Ask[]>();
   /** Per (team, expert): the previous question's run, so questions go one at a time and in order. */
@@ -1748,7 +1805,7 @@ export class ChatPage {
     const had = this.addedExperts(channel).includes(e);
     // Added here once the team has the line (postRoster), so a refused add leaves nothing behind.
     // Added: back to the conversation, the box saying how to ask.
-    this.expertsOpen = null;
+    this.resetPanel();
     if (this.room?.channel === channel) this.renderRoom();
     this.env.root.querySelector<HTMLElement>("#compose")?.focus();
     // The line every member sees: an expert joined the conversation, not a new member.
@@ -1885,7 +1942,8 @@ export class ChatPage {
   private composePlaceholder(channel: string): string {
     const added = this.addedExperts(channel);
     // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
-    return !added.length || !this.secretKey ? "Message" : added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
+    if (!added.length || !this.secretKey) return "Message " + this.teamLabel(this.teams.find(t => t.channel === channel), channel);
+    return added.length === 1 && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
       : "Message or @" + this.expertHandle(added[0]!);
   }
 
@@ -2019,7 +2077,8 @@ export class ChatPage {
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {
-        this.expertsOpen = channel;
+        this.resetPanel();
+        this.panel = "experts";
         this.renderRoomHeader();
         this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
         this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();

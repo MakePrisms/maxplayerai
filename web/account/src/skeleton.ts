@@ -41,9 +41,7 @@ export function messagesSkeleton(doc: Document): HTMLElement {
 }
 
 /**
- * What goes in the room's header and composer while they load: a title and a Leave-sized pill, and
- * a message box. Exactly the size of the real ones (46px: the Leave button, the box), so nothing
- * moves when they arrive (bob, 2026-12-11: the skeleton must not jump).
+ * Match the room title, actions pill and composer sizes before the room loads.
  */
 export function roomHeadSkeleton(doc: Document): HTMLElement[] {
   return [bar(doc, "sk-title"), bar(doc, "sk-leave")];

@@ -298,7 +298,8 @@ test("the setting: an owner can save it, a refused 9002 shows the relay's reason
   {
     const { h, page } = await open({ role: "admin", attachments: [] });
     try {
-      h.button("Attachments").click();
+      if (!h.qa("#more-panel").length) h.button("More options").click();
+      h.button("Files").click();
       const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
       assert.deepEqual(boxes.map((b) => b.checked), [false, false, false], "nothing allowed yet");
       assert.ok(boxes.every((b) => !b.disabled));
@@ -317,7 +318,8 @@ test("the setting: an owner can save it, a refused 9002 shows the relay's reason
   {
     const { h, page } = await open({ role: "member", attachments: ["image"] });
     try {
-      h.button("Attachments").click();
+      if (!h.qa("#more-panel").length) h.button("More options").click();
+      h.button("Files").click();
       const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
       assert.deepEqual(boxes.map((b) => [b.checked, b.disabled]), [[true, true], [false, true], [false, true]]);
       assert.match(h.text(), /Only a team owner or admin can change this\./);
