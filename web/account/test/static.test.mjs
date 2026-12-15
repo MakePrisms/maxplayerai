@@ -167,6 +167,7 @@ test("built worker only precaches pinned shell files and bypasses private reques
   let files, active, task, activated = false;
   const cache = { addAll: requests => { files = [...requests]; }, match: () => "cached" };
   runInNewContext(read("dist/chat-worker.js"), {
+    fetch: async () => "network",
     URL, Request: class extends Request { constructor(path, init) { super(new URL(path, origin), init); } },
     self: { location: { origin }, addEventListener: (type, fn) => { handlers[type] = fn; },
       skipWaiting: () => { activated = true; } },
@@ -200,6 +201,13 @@ test("built worker only precaches pinned shell files and bypasses private reques
   }
   assert.equal(intercept("/chat", { method: "POST" }), undefined);
   assert.equal(intercept("/chat", { headers: { authorization: "test" } }), undefined);
+  cache.match = async () => undefined;
+  assert.equal(await intercept("/chat"), "network");
+  cache.match = async () => { throw Error("cache unavailable"); };
+  assert.equal(await intercept("/chat"), "network");
+  for (const path of ["/chat", "/chat-worker.js", "/manifest.webmanifest"]) {
+    assert.equal(headersFor(path)["Cache-Control"], "no-cache");
+  }
   handlers.message({ data: "activate", waitUntil });
   assert.ok(activated);
   handlers.activate({ waitUntil });

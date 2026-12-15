@@ -8,6 +8,7 @@ export function installButton(win: Window): HTMLButtonElement {
   const doc = win.document;
   const nav = win.navigator;
   const ios = /iPhone|iPad|iPod/.test(nav.userAgent) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
+  const iosOther = ios && /CriOS|FxiOS|EdgiOS|OPiOS/.test(nav.userAgent);
   const safari = /Macintosh.*Version\/.*Safari/.test(nav.userAgent);
   let pending: InstallEvent | undefined;
   const button = h(doc, "button", { type: "button", class: "btn sm", hidden: !ios && !safari }, "Install app");
@@ -26,7 +27,9 @@ export function installButton(win: Window): HTMLButtonElement {
     h(doc, "h2", { id: "install-title" }, "Install Maxplayer Chat"),
     h(doc, "p", {}, "Back up your key first in My account → Settings. You may need to sign in again, especially on iPhone or iPad. Never share your secret key."),
     h(doc, "a", { href: "/account" }, "My account"),
-    h(doc, "p", {}, ios ? "In Safari, tap Share, then Add to Home Screen. Turn on Open as Web App if shown, then tap Add." :
+    h(doc, "p", {}, ios ?
+      (iosOther ? "Open this page in Safari first. " : "") +
+      "In Safari, tap Share, then Add to Home Screen. Turn on Open as Web App if shown, then tap Add." :
       safari ? "In Safari, choose File → Add to Dock." : "Select Install to continue in your browser."),
     h(doc, "div", { class: "row" }, install, h(doc, "button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close")));
   if (ios) {
@@ -69,7 +72,7 @@ export async function registerChatWorker(win: Window): Promise<void> {
         if (worker.state === "activated" || worker.state === "redundant") win.location.reload();
       };
       worker.addEventListener("statechange", apply);
-      worker.postMessage("activate");
+      if (worker.state === "installed") worker.postMessage("activate");
       apply();
     };
   }
@@ -81,6 +84,9 @@ export async function registerChatWorker(win: Window): Promise<void> {
   watch();
   if (registration.waiting) offer(registration.waiting);
   doc.addEventListener("visibilitychange", () => {
-    if (doc.visibilityState === "visible") void registration.update().catch(() => {});
+    if (doc.visibilityState !== "visible") return;
+    // Later dismisses for this visit, not for the lifetime of a long-running tab.
+    if (!notice?.isConnected && registration.waiting) offer(registration.waiting);
+    void registration.update().catch(() => {});
   });
 }

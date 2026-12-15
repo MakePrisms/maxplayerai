@@ -261,14 +261,14 @@ export class ChatPage {
 
   private resumeStart = (): void => { if (!this.stopped) void this.start(); };
 
-  async start(): Promise<void> {
+  async start(force = false): Promise<void> {
     const win = this.env.doc.defaultView;
     win?.removeEventListener("online", this.resumeStart);
-    if (win?.navigator.onLine === false) {
+    if (!force && win?.navigator.onLine === false) {
       win.addEventListener("online", this.resumeStart, { once: true });
       return this.card("You’re offline",
         this.el("p", {}, "Chat will reconnect automatically. Messages need a connection and are not stored in the offline app."),
-        this.el("button", { type: "button", class: "btn", onclick: this.resumeStart }, "Try again"));
+        this.el("button", { type: "button", class: "btn", onclick: () => void this.start(true) }, "Try again"));
     }
     this.skeleton();
     let key;
@@ -341,6 +341,10 @@ export class ChatPage {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
+    if (this.env.standalone && this.room) {
+      this.refreshSend(this.room.channel);
+      this.warnIfDisconnected();
+    }
     if (s === "online") this.wasOnline = true;
     if (back && this.room) void this.loadRoster(this.room.channel);
     // One grace period per outage, including the initial connection. Retries don't restart it.
@@ -357,7 +361,6 @@ export class ChatPage {
       this.stateLine.textContent = "";
     }
     if (s === "not-member") return this.toAccount();
-    if (this.room) this.refreshSend(this.room.channel);
   }
 
   // ---------------------------------------------------------------- teams (§5.2)
@@ -444,7 +447,7 @@ export class ChatPage {
     } else if (!this.room && !this.roomWhy) {
       // Only choose on entry. Unopened invites sort first but require an explicit open.
       const opened = this.sidebarOrder().filter(row => !row.pending);
-      const last = this.env.standalone ? this.env.local.getItem("chat.last." + this.me) : null;
+      const last = this.lastTeam();
       const recent = opened.find(row => row.team.channel === last) ?? opened[0];
       if (recent) this.open(recent.team.channel);
       else this.renderRoom();
@@ -966,7 +969,7 @@ export class ChatPage {
       opened.add(channel);
       this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
     }
-    if (this.env.standalone) this.env.local.setItem("chat.last." + this.me, channel);
+    this.lastTeam(channel);
     if (this.room?.channel !== channel) {
       // Another team's previews are revoked and its queued downloads dropped (§5).
       this.files.switchTeam();
@@ -1086,11 +1089,11 @@ export class ChatPage {
     const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: this.composePlaceholder(channel), "aria-label": "Message",
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
-    box.value = this.env.session.getItem(this.draftKey(channel)) ?? "";
+    box.value = this.readDraft(channel);
     box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
-      if (this.connState !== "online") return;
+      if (this.env.standalone && this.connState !== "online") return;
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
@@ -1436,6 +1439,22 @@ export class ChatPage {
     return null;
   }
 
+  private lastTeam(channel?: string | null): string | null {
+    if (!this.env.standalone) return null;
+    const key = "chat.last." + this.me;
+    try {
+      if (channel === undefined) return this.env.local.getItem(key);
+      if (channel === null) this.env.local.removeItem(key);
+      else this.env.local.setItem(key, channel);
+    } catch { /* A launch preference must not prevent opening the room. */ }
+    return null;
+  }
+
+  private readDraft(channel: string): string {
+    try { return this.env.session.getItem(this.draftKey(channel)) ?? ""; }
+    catch { return ""; }
+  }
+
   private draftKey(channel: string): string {
     return "maxplayer-draft:" + this.me + ":" + channel;
   }
@@ -1454,7 +1473,7 @@ export class ChatPage {
     const button = this.composer?.querySelector<HTMLButtonElement>("#send-button");
     if (!button) return;
     const busy = this.sendingFiles.has(channel);
-    button.disabled = busy || this.connState !== "online";
+    button.disabled = busy || (!!this.env.standalone && this.connState !== "online");
     button.textContent = busy ? "Uploading…" : "↑";
     button.setAttribute("aria-label", busy ? "Uploading…" : "Send");
   }
@@ -1478,7 +1497,8 @@ export class ChatPage {
     // The box is emptied only now, and only if it still holds what was sent.
     if (box.value === text || (!text && !box.value.trim())) {
       box.value = "";
-      if (this.env.session.getItem(this.draftKey(channel)) === text) this.saveDraft(channel, "");
+      const draft = this.readDraft(channel);
+      if (draft === text || (!text && !draft.trim())) this.saveDraft(channel, "");
     }
     await this.send(channel, text, imeta);
   }
@@ -1627,6 +1647,7 @@ export class ChatPage {
     this.rosters.delete(channel);
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
     this.saveDraft(channel, "");
+    if (this.lastTeam() === channel) this.lastTeam(null);
     this.left.set(channel, event.created_at);
     this.teams = this.teams.filter((t) => t.channel !== channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);

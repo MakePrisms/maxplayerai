@@ -422,7 +422,6 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .files-setting { display: flex; flex-direction: column; gap: 8px; }
 .files-setting > .fine { margin: 0; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 14.5px; color: var(--ink2); }
-.starter-files { max-width: 36rem; align-self: center; width: 100%; }
 
 /* Installation and version changes are chat-only, outside the scrolling conversation. */
 .install-guide, .chat-update { background: var(--panel); color: var(--ink); border: 1px solid var(--edge2); border-radius: 20px; box-shadow: 0 12px 40px #0006; }

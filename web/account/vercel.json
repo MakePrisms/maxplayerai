@@ -11,6 +11,10 @@
   ],
   "headers": [
     {
+      "source": "/(chat|chat-worker\\.js|manifest\\.webmanifest)",
+      "headers": [{ "key": "Cache-Control", "value": "no-cache" }]
+    },
+    {
       "source": "/account/team/invite",
       "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
     },

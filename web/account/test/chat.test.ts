@@ -49,7 +49,7 @@ function msg(sk: Uint8Array, channel: string, text: string, at: number): Event {
   return finalizeEvent({ kind: 9, created_at: at, tags: [["h", channel]], content: text }, sk);
 }
 
-async function world(opts: { linked?: boolean; saved?: boolean; setup?: (w: Omit<World, "page" | "h"> & { h: Harness }) => void; hash?: string } = {}): Promise<World> {
+async function world(opts: { standalone?: boolean; linked?: boolean; saved?: boolean; setup?: (w: Omit<World, "page" | "h"> & { h: Harness }) => void; hash?: string } = {}): Promise<World> {
   const sk = generateSecretKey();
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
@@ -61,7 +61,7 @@ async function world(opts: { linked?: boolean; saved?: boolean; setup?: (w: Omit
   const alice = generateSecretKey();
   h.relay.members.add(getPublicKey(alice));
   opts.setup?.({ h, sk, me, relaySk, alice });
-  const page = new ChatPage(chatEnv(h));
+  const page = new ChatPage({ ...chatEnv(h), standalone: opts.standalone });
   void page.start();
   return { h, sk, me, relaySk, alice, page };
 }
@@ -1412,7 +1412,7 @@ test("installed chat without a key explains recovery before leaving chat", async
 });
 
 test("a draft stays in its team through disconnection and clears on send", async () => {
-  const w = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk }) => {
+  const w = await world({ standalone: true, hash: "#" + TEAM, setup: ({ h, me, relaySk }) => {
     h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]));
   } });
   const { h, page } = w;

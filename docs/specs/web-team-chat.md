@@ -332,8 +332,8 @@ page shows the npub with a Copy button for that.
   writes, account pages, relay traffic, private jobs, keys or messages in Cache Storage.
   An update waits for explicit reload or for old windows to close. Cold offline launches
   wait for connectivity; live sessions use normal relay catch-up. Unsent text drafts use
-  sessionStorage by key and team, cleared on send, leave or sign-out in this window. No
-  offline send queue, attachment persistence or push notifications.
+  sessionStorage by key and team, cleared on send, leave or sign-out in this window. Standalone chat blocks new sends while disconnected; normal tabs retain their existing
+  send retries. No attachment persistence or push notifications.
 - **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
   an exact version, for the protocol parts: relay connection and subscriptions with automatic
   NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
