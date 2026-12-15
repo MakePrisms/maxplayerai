@@ -12,7 +12,7 @@ const read = (p) => readFileSync(new URL(p, root), "utf8");
 
 // docs/specs/web-team-chat.md §6, verbatim, with blob: images for attachments (web-chat-attachments.md §7).
 const SPEC_CSP =
-  "default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+  "default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; font-src 'self'; img-src 'self' data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 function headersFor(path) {
   const v = JSON.parse(read("vercel.json"));
@@ -137,4 +137,23 @@ test("INVITE_PUBKEY is for test deployments only", () => {
   for (const k of ["RELAY_URL", "REGISTRATION_URL", "LEGAL_VERSIONS_URL"]) delete env[k];
   assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env }), /test deployments/);
   assert.throws(() => execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: new URL(".", root), stdio: "pipe", env: { ...env, RELAY_URL: "wss://relay.test.example", INVITE_PUBKEY: "XYZ" } }), /64 lowercase hex/);
+});
+
+test("only chat advertises the standalone app and its icons fit the declared sizes", () => {
+  assert.match(read("public/chat.html"), /rel="manifest" href="\/manifest.webmanifest"/);
+  assert.doesNotMatch(read("public/index.html"), /rel="manifest"/);
+  const app = JSON.parse(read("public/manifest.webmanifest"));
+  assert.equal(app.start_url, "/chat");
+  assert.equal(app.display, "standalone");
+  const size = path => {
+    const png = readFileSync(new URL("public" + path, root));
+    return png.readUInt32BE(16) + "x" + png.readUInt32BE(20);
+  };
+  assert.equal(size("/apple-touch-icon.png"), "180x180");
+  for (const purpose of ["any", "maskable"]) {
+    for (const sizes of ["192x192", "512x512"]) {
+      const icon = app.icons.find(i => i.purpose === purpose && i.sizes === sizes);
+      assert.equal(size(icon.src), sizes);
+    }
+  }
 });

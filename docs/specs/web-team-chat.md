@@ -315,7 +315,7 @@ page shows the npub with a Copy button for that.
   one bundle per page. No script on www.maxplayer.ai can reach the key's storage, and neither
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
-- **CSP:** `default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
+- **CSP:** `default-src 'none'; script-src 'self'; worker-src 'self'; manifest-src 'self'; style-src 'self'; font-src 'self'; img-src 'self'
   data: blob:; connect-src 'self' wss://relay.maxplayer.ai https://relay.maxplayer.ai
   https://www.maxplayer.ai/legal/versions.json; base-uri 'none'; form-action 'self';
   frame-ancestors 'none'`, plus `Referrer-Policy: no-referrer`. The https relay origin covers the
@@ -470,7 +470,7 @@ must include that directory.
 - Creating teams, inviting by npub from the page, removing members.
 - Threads, reactions, edits, media, typing indicators, search, and unread counts beyond a dot per
   team.
-- Push notifications, installable PWA, offline queue.
+- Push notifications, offline queue.
 
 ## 10. Known limits (accepted)
 
