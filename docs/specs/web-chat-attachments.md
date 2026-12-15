@@ -106,7 +106,8 @@ removed, both here and wherever a name is shown. **Extension:** from the relay's
 of a fixed map (png, jpg, gif, webp, mp4, pdf, zip, docx, xlsx, pptx, odt, ods, odp, epub, txt,
 csv, json; `photo.png` sent as a PDF saves as `photo.pdf`). For any other MIME, including the
 relay's `application/octet-stream` for unrecognised bytes, the name keeps its extension only if
-that extension is plain data (`txt`, `md`, `csv`, `tsv`, `json`, `log`, `yaml`, `yml`, `toml`);
+that extension, compared case-insensitively, is plain data (`txt`, `md`, `csv`, `tsv`, `json`,
+`log`, `yaml`, `yml`, `toml`; `README.TXT` keeps its name);
 otherwise `.bin` is appended (`run.sh` saves as `run.sh.bin`, `page.html` as `page.html.bin`), as
 the CLI's `extension` falls back to `bin` (`core/team_attachments.rs:149`). The browser never
 saves a sender file under an extension that runs or renders by default. A one-line note under the
@@ -157,7 +158,9 @@ file is not what the message says".
 
 **In-memory ceiling.** A download is held in memory to be hashed before it is saved, so the page
 downloads at most **200 MB** per file. A larger file (video up to 500 MB) shows "Too large for the
-browser: use `maxplayer team fetch`" with the command to copy, and nothing is fetched.
+browser: use `maxplayer team fetch`" with the command to copy, and nothing is fetched. To keep the
+tab's peak memory down, only one download over 50 MB runs at a time, and the preview cache drops
+its unpinned entries before such a download starts.
 
 Thumbnails cannot be hashed against `x`; their bytes must sniff as JPEG, PNG or WebP, and they come
 from this relay only. A thumbnail that fails falls back to the blurhash.
@@ -168,14 +171,17 @@ Per file, in order:
 1. **Classify** from the first bytes: JPEG, PNG, GIF, WebP → image; an `ftyp` box with an mp4 brand
    (`MP4_BRANDS`, `core/team_attachments.rs:23`) → video; any other `ftyp` (mov, heic, avif) or
    other `image/*` / `video/*` magic → refused before upload ("This kind of file is not accepted");
-   Windows, Linux and Mac executables (MZ, ELF, Mach-O) → refused; anything else → file. This is a
-   subset of the relay's `infer` sniff: anything the page misses, the relay still refuses (§2.4).
+   Windows, Linux and Mac executables (MZ, ELF, Mach-O) → refused; audio magic (ID3/MP3 frame sync,
+   OGG, WAV, FLAC; M4A is an `ftyp` and covered above) → `audio`, refused before upload with the
+   CLI's words, "Audio files are not accepted yet." (fetch spec §2.3); anything else → file. This
+   is a subset of the relay's `infer` sniff: anything the page misses, the relay still refuses (§2.4).
 2. **Strip image metadata** (the relay refuses EXIF, XMP and colour profiles, `media/validation.rs:512`):
    - **By rewriting the file, not redrawing it.** A small dependency-free stripper copies the
      container and drops metadata: JPEG keeps only the segments the relay accepts (drops APP1
      EXIF/XMP, APP2 ICC, APP13, COM, and anything after EOI); PNG keeps only critical chunks plus
      `tRNS` and the ancillary chunks on the relay's allowlist, and nothing after IEND; WebP drops
-     the `EXIF`, `XMP ` and `ICCP` RIFF chunks and clears their VP8X flags. This keeps animation
+     the `EXIF`, `XMP ` and `ICCP` RIFF chunks, clears their VP8X flags, keeps each chunk's even-byte
+     padding and rewrites the RIFF size field (bytes 4–7). This keeps animation
      (animated WebP and PNG), uses no canvas memory, never changes the format, and adds no colour
      chunk of its own.
    - **Rotation.** Only a JPEG whose EXIF orientation is not 1 is redrawn (`createImageBitmap` with
@@ -186,9 +192,6 @@ Per file, in order:
    - GIF is sent as it is. The chip says "location and camera data removed" when anything was
      dropped. If the relay still refuses a file (a colour chunk the stripper did not know), its
      reason is shown; the manual check (§8) includes Display P3 photos from Safari and Chrome.
-   - **Audio** magic (ID3/MP3 frame sync, OGG, WAV, FLAC; M4A is an `ftyp` and covered above)
-     classifies as `audio` and is refused before upload with the CLI's words, "Audio files are not
-     accepted yet." (fetch spec §2.3).
 3. **Setting.** Every file's type must be in the team's current `attachments` set (39000), else the
    §3.1 red chip. No tag at all: upload and let the relay decide (setting spec §3.2).
 4. **Hash** incrementally (`@noble/hashes`, streaming from `file.stream()`), then `PUT /upload` with
@@ -252,7 +255,9 @@ New `testdata/web-rules/attachments.json`, read by `crates/maxplayer-team/tests/
   URL, two `x`, uppercase hex, a thumb with another hash;
 - leading bytes → class or refusal for the §4.3 step-1 subset, each case agreeing with `classify`;
 - file names → `sanitize_filename` output (control characters, slashes, 300-byte names, emoji at
-  the cut, empty → `file`);
+  the cut, empty → `file`). Removing `\p{Cf}` (U+202E and other bidi or zero-width marks, §3.3) is a
+  browser layer on top of `sanitize_filename`, so its cases live in the page tests, together with
+  the §3.3 extension rule (`run.sh` → `run.sh.bin`, `README.TXT` unchanged);
 - the kind 24242 template (fixed key, verb, hash, relay, `created_at`) → expected event id, like
   `nip98.json`.
 
