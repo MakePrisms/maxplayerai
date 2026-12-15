@@ -916,7 +916,7 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
     assert.equal(h.q("#experts-panel .expert-card button").getAttribute("aria-label"), "Add Advisor");
     assert.equal(h.q("#experts-toggle").getAttribute("aria-expanded"), "true");
     assert.deepEqual(h.qa("#experts-panel .expert-handle").map((x) => x.textContent), EXPERTS.map((e) => "@" + e.id));
-    assert.doesNotMatch(h.q("#experts-panel").textContent!, /Ask with|\bFree\b(?! for now)/);
+    assert.match(h.q("#experts-panel").textContent!, /Free experts from Maxplayer\. Experts only see messages you address to them\./);
   } finally { w.page.stop(); }
 });
 

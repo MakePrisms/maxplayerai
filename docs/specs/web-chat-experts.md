@@ -28,13 +28,17 @@ No hosted bridge, no new service, no relay or seller change.
   the catalog id. Its description is its profile's `about` (which names the model it runs, then
   what it is for), else the catalog line until the profile loads. Heartbeat details (agent family,
   harness) are not shown.
-- **Add an expert** in the room header opens a panel: one line saying experts are free for now and
-  what they see, then a single list with one row per expert (name, `@handle`, its profile
-  description, and Add / Remove; the button's accessible name includes the expert). The catalog is every official expert
-  (`web/app/src/site/official-experts.json`, matched by key), Advisor first; the list scrolls inside
-  the panel. Once the team has an expert the button reads **Add more experts**. The panel says, and the new team card repeats: an
-  expert sees only the messages addressed to it, never the rest of the chat, and its answers are
-  posted for the team after a safety check.
+- **Add an expert** opens **Maxplayer experts** (official keys from
+  `web/app/src/site/official-experts.json`, Advisor first). **All experts** switches to free
+  community experts only, searchable by name, handle or description. Both views say
+  “Experts only see messages you address to them.” above the scrollable Add / Remove list.
+- Community discovery uses the newest signed kind 30340 per non-official seller
+  (`d=maxplayer-seller`, at most 750 seconds old, excluding the current key). Require explicit
+  `rate=0`, `takes_payment=none`, `accepting=y` and `admits_targeted=open`. Never upgrade a job
+  to paid. Check availability again on Add and before asking. An unavailable expert already on
+  the roster can be removed from Members while known to the page.
+- Community handles include a public key suffix; session and roster identity use the full key.
+  A community expert always requires an explicit mention, even in an otherwise empty team.
 - In a new team, under **Connect your agent**, **Ask an expert** has one action, **Browse N
   experts**, which opens the panel, so a person can start without connecting an agent.
 - **The team's experts are everyone's.** Adding or removing one posts a roster line to the team
@@ -46,7 +50,7 @@ No hosted bridge, no new service, no relay or seller change.
   my sessions and posts nothing (the others keep the experts).
 - The member count reads `4 members and 1 expert`; the list shows each expert by name only, in
   yellow, after the members. The box says how to ask: `Message or @advisor`, or `Ask Advisor`
-  when the person is alone in the team with exactly one expert (then no mention is needed).
+  when the person is alone in the team with exactly one official expert and no other experts (then no mention is needed).
 - **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
   opens a list of the team's experts above the box: name and handle. Typing narrows it
   (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
@@ -136,5 +140,5 @@ sessions here without a roster line. The private key itself stays where it was (
 
 ## 6. Not in this version
 
-Paid experts, more than the official catalog, file attachments, sessions shared by members (each
+Paid experts, file attachments, sessions shared by members (each
 member asks with their own session), and extension (NIP-07) keys.

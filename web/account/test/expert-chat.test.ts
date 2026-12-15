@@ -108,7 +108,7 @@ const rows = (h: Harness) => h.qa(".msg").map((e) => ({ cls: e.className, who: e
 test("experts: add Advisor from the header; @advisor goes to Advisor alone; its checked answer is posted under its name, asked by me", async () => {
   const { h, page, market } = await open({ others: 1 });
   h.button("Add an expert").click();
-  assert.match(h.q("#experts-panel").textContent!, /sees only the messages you address to it/);
+  assert.match(h.q("#experts-panel").textContent!, /Experts only see messages you address to them/);
   h.button("Add Advisor").click();
   await added(h);
   assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @advisor");
@@ -392,4 +392,87 @@ test("experts: Retry of a refused answer posts it once, however fast it is click
   await new Promise((r) => setTimeout(r, 100));
   assert.equal(h.relay.events.filter((e) => e.tags.some((t) => t[0] === "expert")).length, 1);
   page.stop();
+});
+
+const free = [["rate", "0"], ["takes_payment", "none"], ["accepting", "y"], ["admits_targeted", "open"]];
+
+test("community: search, back, explicit mention only, private answer, reload and remove", async () => {
+  const { h, page, market, reopen } = await open({
+    experts: () => [], profile: "Pixel", about: "Accessibility and design", heartbeat: free,
+  });
+  let active = page;
+  try {
+    const handle = "@pixel-" + market.seller.slice(0, 12);
+    h.button("Add an expert").click();
+    assert.equal(h.qa(".expert-card").length, 0);
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === handle), "community profile");
+    const search = h.q("#expert-search") as HTMLInputElement;
+    const type = (value: string) => {
+      search.value = value;
+      search.dispatchEvent(new (h.window as any).Event("input", { bubbles: true }));
+    };
+    type("missing");
+    assert.equal(h.q(".expert-empty").textContent, "No matching experts.");
+    for (const q of ["ACCESSIBILITY", "pixel", handle]) {
+      type(q);
+      assert.equal(h.qa(".expert-card").length, 1);
+    }
+    h.button("Back to Maxplayer experts").click();
+    assert.equal(h.window.document.activeElement?.id, "experts-all");
+    h.button("All experts").click();
+    h.button("Add Pixel " + handle).click();
+    await added(h);
+    say(h, "team only");
+    await h.until(() => rows(h).some(r => r.text === "team only" && !r.cls.includes("pending")), "normal message");
+    say(h, handle + " review the layout");
+    await h.until(() => rows(h).some(r => r.text === "Noted: review the layout"), "community reply", 8000);
+    assert.deepEqual(market.questions, ["review the layout"]);
+    assert.equal(h.q(".msg.expert .tag").textContent, "Community expert");
+    page.stop();
+    active = reopen();
+    await added(h);
+    h.button("Add more experts").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === handle), "profile after reload");
+    h.button("Remove Pixel " + handle).click();
+    await h.until(() => !active.addedExperts(TEAM).length, "removed");
+  } finally { active.stop(); }
+});
+
+test("community: excludes official keys and withdraws a listing when the seller switches to paid", async () => {
+  const { h, page, market } = await open({ heartbeat: free });
+  try {
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.q("#experts-panel").textContent!.includes("No free"), "no duplicate official");
+    const sk = generateSecretKey();
+    const update = (tags: string[][], at: number) => h.relay.inject(finalizeEvent({ kind: 30340, created_at: at,
+      tags: [["d", "maxplayer-seller"], ...tags], content: "" }, sk));
+    update(free, T);
+    await h.until(() => h.qa(".expert-card").length === 1, "free seller");
+    assert.ok(!h.q(".expert-handle").textContent!.includes(market.seller.slice(0, 12)));
+    update([["rate", "20"], ["takes_payment", "sat"], ...free.slice(2)], T + 1);
+    await h.until(() => !h.qa(".expert-card").length, "paid listing removed");
+  } finally { page.stop(); }
+});
+
+test("community: a copied official name cannot intercept an official mention", async () => {
+  const { h, page, market } = await open({
+    profile: "Advisor", heartbeat: free,
+    experts: e => [{ ...e, pubkey: getPublicKey(generateSecretKey()) }],
+  });
+  try {
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    const handle = "@advisor-" + market.seller.slice(0, 12);
+    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === handle), "distinct handle");
+    h.button("Add Advisor " + handle).click();
+    await added(h);
+    say(h, "@advisor official only");
+    await h.until(() => rows(h).some(r => r.text === "@advisor official only" && !r.cls.includes("pending")), "team copy");
+    say(h, handle + " community only");
+    await h.until(() => rows(h).some(r => r.text === "Noted: community only"), "reply", 8000);
+    assert.deepEqual(market.questions, ["community only"]);
+  } finally { page.stop(); }
 });

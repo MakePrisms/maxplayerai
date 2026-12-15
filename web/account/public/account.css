@@ -310,10 +310,27 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 
 /* ---------- experts in /chat (docs/specs/web-chat-experts.md): consultants, never members ---------- */
 .tag { font: 500 11.5px/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--giallo); white-space: nowrap; }
-.members-list li.expert { color: var(--giallo); }
+.members-list li.expert { color: var(--giallo); overflow-wrap: anywhere; }
 /* One dark list with hairline rows, actions aligned on the right (as the market's lists). */
 .experts-panel { flex-basis: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
-.experts-panel > .fine { margin: 0; }
+.experts-panel > .fine { margin: 0 2px; color: var(--ink2); }
+.expert-bar { display: flex; align-items: center; gap: 12px; }
+.expert-bar h2 { margin: 0; font-size: 21px; font-weight: 550; letter-spacing: -.025em; }
+#experts-all { margin-left: auto; white-space: nowrap; }
+#experts-all::after { content: "→"; }
+#experts-back { font-size: 20px; width: 38px; padding: 0; }
+#expert-search { width: 100%; min-height: 44px; border: 0; border-radius: 24px; background: var(--well); padding: 0 16px 0 40px; color: white; font: inherit; font-size: 16px; box-shadow: inset 0 0 0 1px var(--edge); }
+#expert-search:focus { box-shadow: inset 0 0 0 1px var(--giallo); }
+.expert-search { position: relative; display: flex; align-items: center; flex: none; }
+.expert-search::before { content: ""; position: absolute; left: 15px; width: 17px; height: 17px; pointer-events: none; background: var(--mut); mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 20 20' fill='none' stroke='black' stroke-width='1.7'%3E%3Ccircle cx='8' cy='8' r='5.8'/%3E%3Cpath d='M12 12L17.5 17.5'/%3E%3C/svg%3E"); }
+.expert-empty { padding: 18px; text-align: center; color: var(--ink2); font-size: 14px; }
+.experts-list { min-height: 76px; }
+.expert-head, .expert-handle { overflow-wrap: anywhere; min-width: 0; }
+@media (max-width: 480px) {
+  .expert-bar h2 { font-size: 18px; }
+  .expert-bar .btn.sm { min-height: 44px; padding: 0 12px; }
+  #experts-back { width: 44px; }
+}
 .experts-list { margin: 0; padding: 0; list-style: none; background: var(--well); border: 1px solid var(--edge); border-radius: 16px; max-height: min(48vh, 440px); max-height: min(48dvh, 440px); overflow-y: auto; overscroll-behavior: contain; }
 .expert-card { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 4px 16px; padding: 14px 16px; }
 .expert-card + .expert-card { border-top: 1px solid var(--edge); }
