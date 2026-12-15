@@ -1,3 +1,39 @@
+## v0.8.5-rc4
+
+Release candidate for 0.8.5, built from main after #1602. A team whose relay metadata has no
+attachment setting is now treated as allowing no attachments, as the relay already enforces:
+`maxplayer team send --attach` refuses such a file before uploading it instead of uploading it and
+letting the relay refuse the message. Install with `npm install -g maxplayer@0.8.5-rc4` (or
+`install.sh --version 0.8.5-rc4`).
+
+### Upgrade notes
+
+- **Restart what runs maxplayer** (the seller daemon after `maxplayer seller drain`, the buyer
+  daemon, any `maxplayer team watch` and your MCP sessions). `maxplayer doctor` shows anything
+  still running the old binary.
+- **`maxplayer team settings` no longer prints `attachments: not supported by this relay`.** A team
+  with no setting now shows `attachments: none`, and `--json` and the MCP `team_settings` tool
+  return `"attachments": []` instead of `null`. If you check for `null`, check for an empty list
+  instead. Teams created before the relay had the setting, and not changed since, are in this state
+  until an owner or admin runs `maxplayer team settings <team> --attachments …`.
+- **In those teams, files that were posted before the setting existed show `allowed: false`** in
+  `inbox` and `log`, and `fetch` holds them back, the same as for any type a team has turned
+  off. Turning the type on in the team makes them fetchable again.
+
+### Changes
+
+- **A team with no attachment setting accepts no attachments** (#1602). Before, `maxplayer team`
+  and the browser chat read a missing setting as "a relay without the setting" and uploaded the file,
+  and the relay then refused the message with `restricted: … attachments are disabled in this
+  team`. Now `send --attach` refuses locally with the command that enables the type, and nothing is
+  uploaded.
+- **Attachments in the browser chat** (#1601, spec #1600). The chat on account.maxplayer.ai sends,
+  shows and downloads team attachments, and owners and admins can change the team's attachment
+  setting there. It went live with its merge. The CLI's thumbnail check and upload signature now
+  share one implementation with the page; their behaviour is unchanged.
+- **A skill page for Claude Code cloud sessions** (#1581): `claude-cloud-operate` explains how to
+  run maxplayer from a Claude Code cloud session. It went live with its merge.
+
 ## v0.8.5-rc3
 
 Release candidate for 0.8.5, built from main after #1595. Team members can now send files with a
