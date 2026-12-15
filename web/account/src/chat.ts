@@ -36,6 +36,8 @@ import {
   type TeamEntry,
 } from "./teams.ts";
 
+const DISCONNECTED = "Disconnected. Reconnecting…";
+
 export interface ChatEnv {
   standalone?: boolean;
   install?: HTMLButtonElement;
@@ -348,21 +350,14 @@ export class ChatPage {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
-    if (this.env.standalone && this.room) {
-      this.refreshSend(this.room.channel);
-      this.warnIfDisconnected();
-    }
+    if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
     if (s === "online") this.wasOnline = true;
     if (back && this.room) void this.loadRoster(this.room.channel);
     // One grace period per outage, including the initial connection. Retries don't restart it.
     if (s === "connecting" || s === "offline") {
-      if (this.disconnectTimer === null) {
-        this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
-      }
-      return;
+      return this.startDisconnectGrace();
     }
-    this.env.timers.clearTimeout(this.disconnectTimer);
-    this.disconnectTimer = null;
+    this.cancelDisconnectGrace();
     if (this.stateLine) {
       this.stateLine.hidden = true;
       this.stateLine.textContent = "";
@@ -856,6 +851,7 @@ export class ChatPage {
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
     this.env.doc.addEventListener("keydown", this.escapePanel);
+    if (this.env.standalone) this.env.doc.addEventListener("visibilitychange", this.onVisibility);
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
     // Keep the latest message in view when the keyboard or composer resizes the
     // feed, but never pull someone reading older history back to the bottom.
@@ -906,10 +902,37 @@ export class ChatPage {
     this.renderRoom();
   }
 
+  private cancelDisconnectGrace(): void {
+    this.env.timers.clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+  }
+
+  private startDisconnectGrace(): void {
+    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
+    if (this.disconnectTimer === null) {
+      this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
+    }
+  }
+
+  // A suspended PWA can wake with an expired timer and a long socket retry delay.
+  private onVisibility = (): void => {
+    if (this.stopped || (this.connState !== "connecting" && this.connState !== "offline")) return;
+    if (this.env.doc.visibilityState === "hidden") {
+      this.cancelDisconnectGrace();
+      if (this.stateLine?.textContent === DISCONNECTED) {
+        this.stateLine.hidden = true;
+        this.stateLine.textContent = "";
+      }
+      return;
+    }
+    this.startDisconnectGrace();
+    if (this.connState === "offline") this.conn?.retryNow();
+  };
+
   private warnIfDisconnected(): void {
     const line = this.stateLine;
     if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
-    line.textContent = "Disconnected. Reconnecting…";
+    line.textContent = DISCONNECTED;
     line.hidden = false;
   }
 
@@ -1101,11 +1124,11 @@ export class ChatPage {
     box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
-      if (this.env.standalone && this.connState !== "online") return;
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
       this.warnIfDisconnected();
+      if (this.env.standalone && this.connState !== "online") return;
       // Text is optional when a file is attached (§3.1).
       if (text.trim() && !validText(text)) {
         err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
@@ -1691,6 +1714,7 @@ export class ChatPage {
     this.env.timers.clearTimeout(this.expiryTimer);
     this.env.doc.removeEventListener("click", this.dismissOutside, true);
     this.env.doc.removeEventListener("keydown", this.escapePanel);
+    this.env.doc.removeEventListener("visibilitychange", this.onVisibility);
     if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
