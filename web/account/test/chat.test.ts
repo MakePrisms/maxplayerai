@@ -933,7 +933,7 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
     // One action, beside the invite: browse, not a default expert.
     assert.equal(h.qa(".expert-offer button").length, 1);
     assert.equal(h.qa("#experts-panel").length, 0);
-    h.button("Browse " + EXPERTS.length + " experts").click();
+    h.button("Browse experts").click();
     assert.equal(h.qa("#experts-panel .expert-card").length, EXPERTS.length);
     // Short visible label; the accessible name says which expert.
     assert.deepEqual([...new Set(h.qa("#experts-panel .expert-card button").map((b) => b.textContent))], ["Add"]);

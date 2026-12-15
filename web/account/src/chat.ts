@@ -27,7 +27,7 @@ import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
 import { browserMedia } from "./media-browser.ts";
 import {
-  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
+  addressed, answerBody, answerPrefix, communityHandles, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
@@ -295,6 +295,13 @@ export class ChatPage {
       this.signer = extensionSigner(nostr, key.pubkey);
     }
     this.me = this.signer.pubkey;
+    // Same account-scoped prefix as the roster, so sign-out clears the pins too.
+    try {
+      const saved = JSON.parse(this.env.local.getItem(this.expertsKey() + ":handles") ?? "{}");
+      for (const [tag, key] of Object.entries(saved)) {
+        if (handleFor(tag) === tag && typeof key === "string" && /^[a-f0-9]{64}$/.test(key)) this.handleOwners.set(tag, key);
+      }
+    } catch { /* Unavailable storage: keep page-local pins. */ }
     let self: string | null = null;
     try {
       self = await relaySelf(this.env.relayUrl, this.env.fetch);
@@ -717,6 +724,7 @@ export class ChatPage {
       }
     }
     this.names = profileNames([...this.profiles.values()]);
+    this.updateHandles();
     this.renderMessages();
     // Experts' names (and so their handles) come from their profiles too.
     this.renderHeaderQuietly();
@@ -1733,6 +1741,7 @@ export class ChatPage {
       this.sellers.set(pubkey, e);
       fresh.push(e);
     }
+    this.updateHandles();
     this.communityReady = true;
     if (this.communitySearch || this.panel === "members") this.renderHeaderQuietly();
     this.refreshComposer();
@@ -1749,22 +1758,47 @@ export class ChatPage {
     return this.names.get(e.pubkey) ?? e.name;
   }
 
-  /** The @handle: from the marketplace name, unless it is empty or another expert's; then the catalog id. */
-  expertHandle(e: Expert): string {
-    // A public profile cannot claim an official handle or redirect a mention by copying a name.
-    if (this.sellers.has(e.pubkey)) {
-      const slug = handleFor(this.expertName(e)) ?? "expert";
-      const suffix = e.pubkey.slice(0, 12);
-      const handle = slug.slice(0, 17) + "-" + suffix;
-      return this.official().some(x => this.expertHandle(x) === handle)
-        || [...this.sellers.keys()].some(key => key !== e.pubkey && key.startsWith(suffix)) ? e.id : handle;
+  private handleOwners = new Map<string, string>();
+  private communityTags = new Map<string, string>();
+
+  private updateHandles(): void {
+    const reserved = new Set(this.official().flatMap(e => [e.id, this.expertHandle(e)]));
+    const rostered = new Set<string>();
+    for (const roster of this.rosters.values()) {
+      for (const [key, line] of roster) if (readRoster(line)?.action === "added") rostered.add(key);
     }
+    const names = new Map<string, string>();
+    for (const e of this.sellers.values()) {
+      if (this.available(e) || rostered.has(e.pubkey)) names.set(e.pubkey, this.expertName(e));
+    }
+    // Allocation needs a scratch map for collisions within the batch. Discovery alone
+    // must not permanently reserve names, including temporary short-npub labels.
+    this.communityTags = communityHandles(names, reserved, new Map(this.handleOwners));
+    const before = this.handleOwners.size;
+    for (const key of rostered) {
+      const e = this.sellers.get(key) ?? this.official().find(x => x.pubkey === key);
+      if (!e) continue;
+      const tag = this.expertHandle(e);
+      if (handleFor(tag) === tag && !this.handleOwners.has(tag)) this.handleOwners.set(tag, key);
+    }
+    if (this.handleOwners.size !== before) {
+      try {
+        this.env.local.setItem(this.expertsKey() + ":handles", JSON.stringify(Object.fromEntries(this.handleOwners)));
+      } catch { /* Keep the page-local pins even if storage is full. */ }
+    }
+  }
+
+  /** Official names and catalog ids take priority over community profiles. */
+  expertHandle(e: Expert): string {
+    if (this.sellers.has(e.pubkey)) return this.communityTags.get(e.pubkey) ?? e.id;
     const own = (x: Expert) => {
       const n = this.names.get(x.pubkey);
       return (n != null ? handleFor(n) : null) ?? x.id;
     };
     const h = own(e);
     if (h === e.id) return h;
+    const owner = this.handleOwners.get(h);
+    if (owner && owner !== e.pubkey) return e.id;
     return this.official().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
   }
 
@@ -1836,6 +1870,7 @@ export class ChatPage {
     const gone = before.filter((e) => !after.includes(e));
     if (drop) for (const e of gone) void this.dropExpertHere(channel, e, false);
     if (after.length !== before.length || gone.length) {
+      this.updateHandles();
       if (this.room?.channel === channel) {
         this.renderHeaderQuietly();
         this.refreshComposer();
@@ -2289,7 +2324,6 @@ export class ChatPage {
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    const n = this.official().length;
     return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),
@@ -2299,6 +2333,6 @@ export class ChatPage {
         this.renderRoomHeader();
         this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
         this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
-      } }, n === 1 ? "Browse experts" : "Browse " + n + " experts"));
+      } }, "Browse experts"));
   }
 }
