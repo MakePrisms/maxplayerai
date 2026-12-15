@@ -63,6 +63,8 @@ export interface ChatEnv {
   media?: MediaEnv;
   /** The preview cache's budget in bytes (tests make it small to see eviction). */
   previewBytes?: number;
+  /** Downloads over this many bytes run one at a time (tests make it small). */
+  largeDownloadBytes?: number;
 }
 
 /** Teams opened in this browser; a listed team not in here is a pending invite (spec §5.2). */
@@ -216,6 +218,7 @@ export class ChatPage {
       changed: (channel) => this.refreshSend(channel),
       visible: visibleText,
       previewBytes: env.previewBytes,
+      largeDownloadBytes: env.largeDownloadBytes,
     });
   }
 

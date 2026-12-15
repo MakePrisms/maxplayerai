@@ -8,7 +8,7 @@ import { jpegOrientation, stripJpeg, stripMetadata, stripPng, stripWebp } from "
 import { displayName, downloadName, extensionFor, mediaUrl, parseDim, previewBox, sameType } from "../src/attachments.ts";
 import { browserMedia } from "../src/media-browser.ts";
 import { Window as HappyWindow } from "happy-dom";
-import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, editorPng, fillJpeg, GIF, includes, mp4, plainWebp, taggedWebp } from "./media-fixtures.ts";
+import { ADOBE, cameraJpeg, cleanJpeg, cleanPng, cleanWebp, editorPng, fillJpeg, GIF, includes, mp4, plainWebp, riff, taggedWebp, wchunk } from "./media-fixtures.ts";
 
 test("JPEG: EXIF, XMP, ICC, IPTC, comments (also between scans), a JFXX header and bytes after EOI go; the scans stay byte for byte", () => {
   const out = stripJpeg(cameraJpeg())!;
@@ -77,6 +77,23 @@ test("WebP: ICCP, EXIF and XMP chunks and their VP8X flags go, animation stays, 
   }
 });
 
+test("WebP: odd-length chunks keep their padding byte, dropped ones take theirs along, and the RIFF size is rewritten", () => {
+  const vp8l = [0x2f, 3, 0, 2, 0]; // 5 bytes: padded to 6
+  const input = riff([wchunk("VP8X", [0x08 | 0x10, 0, 0, 0, 3, 0, 0, 2, 0, 0]), wchunk("EXIF", [1, 2, 3]), wchunk("VP8L", vp8l)]);
+  const out = stripWebp(input)!;
+  assert.deepEqual(out.bytes, riff([wchunk("VP8X", [0x10, 0, 0, 0, 3, 0, 0, 2, 0, 0]), wchunk("VP8L", vp8l)]));
+  const view = new DataView(out.bytes.buffer, out.bytes.byteOffset, out.bytes.byteLength);
+  assert.equal(view.getUint32(4, true), out.bytes.length - 8, "RIFF size field (bytes 4-7)");
+  assert.equal(out.bytes.length % 2, 0);
+  // VP8L at 12 + 18 (VP8X chunk): length 5, then 5 bytes and one zero pad byte.
+  assert.equal(new TextDecoder().decode(out.bytes.subarray(30, 34)), "VP8L");
+  assert.equal(view.getUint32(34, true), 5);
+  assert.equal(out.bytes.length, 30 + 8 + 6);
+  assert.equal(out.bytes.at(-1), 0);
+  // Inside an animation frame too: the stray odd chunk goes, the frame is re-padded.
+  assert.deepEqual(stripWebp(taggedWebp())!.bytes, cleanWebp());
+});
+
 test("GIF is sent as it is; bytes the stripper cannot follow come back null (the relay decides)", () => {
   assert.deepEqual(stripMetadata(GIF, "image/gif"), { bytes: GIF, removed: false });
   assert.equal(stripJpeg(cleanJpeg().subarray(0, 40)), null, "cut short");
@@ -136,6 +153,11 @@ test("a download's bytes must classify as the type m names", () => {
   assert.ok(sameType(mp4(), "video/mp4"));
   assert.ok(!sameType(new TextEncoder().encode("%PDF-1.7"), "video/mp4"));
   assert.ok(!sameType(new Uint8Array([0x4d, 0x5a, 0, 0]), "application/octet-stream"), "an executable never matches");
+  // Audio is classified in step 1, so a download re-sniff knows it.
+  const id3 = new TextEncoder().encode("ID3      ");
+  assert.ok(sameType(id3, "audio/mpeg"));
+  assert.ok(!sameType(id3, "application/octet-stream"), "audio bytes under a file type do not match");
+  assert.ok(!sameType(new TextEncoder().encode("%PDF-1.7"), "audio/mpeg"));
 });
 
 test("the browser's blurhash draws on a fixed 32x32 canvas and never throws on a bad hash", () => {

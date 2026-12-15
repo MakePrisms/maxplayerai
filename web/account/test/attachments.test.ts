@@ -73,6 +73,8 @@ interface Opts {
   extension?: boolean;
   /** The preview cache's budget, small to see eviction. */
   previewBytes?: number;
+  /** The large-download threshold, small to see the one-at-a-time rule. */
+  largeDownloadBytes?: number;
   before?: (w: { h: Harness; alice: Uint8Array; me: string; relaySk: Uint8Array }) => void;
 }
 
@@ -94,6 +96,7 @@ async function open(opts: Opts = {}) {
   opts.before?.({ h, alice, me, relaySk });
   const env = chatEnv(h);
   if (opts.previewBytes) env.previewBytes = opts.previewBytes;
+  if (opts.largeDownloadBytes) env.largeDownloadBytes = opts.largeDownloadBytes;
   const page = new ChatPage(env);
   void page.start();
   await h.until(() => !!h.root.querySelector("#compose"), "the room");
@@ -793,7 +796,6 @@ test("an image whose preview the cache dropped opens with a fresh copy, never a 
     evicted!.querySelector<HTMLButtonElement>(".image-open")!.click();
     await h.until(() => !!h.root.querySelector("dialog.lightbox"), "lightbox");
     const src = h.q("dialog.lightbox img.full").getAttribute("src")!;
-    console.log("DEBUG", src, h.media.revoked, [...h.media.urls.keys()], h.blossom.gets.length, gets, h.qa(".files img.preview").map((i) => i.getAttribute("src")));
     assert.ok(!h.media.revoked.includes(src), "the lightbox shows a live URL");
     assert.equal(h.media.urls.get(src)!.type, "image/png");
     assert.ok(h.blossom.gets.length > gets, "loaded again, checked again");
@@ -912,6 +914,65 @@ test("the upload lock lasts for the whole Send (between chips too) and is releas
     assert.ok((h.qa(".chip-remove") as HTMLButtonElement[]).every((b) => !b.disabled), "the lock is released after a failed Send");
     h.q<HTMLButtonElement>('.chip-remove[aria-label="Remove b.pdf"]').click();
     await h.until(() => h.qa(".chip").length === 1, "removed");
+  } finally {
+    page.stop();
+  }
+});
+
+// ---------------------------------------------------------------- spec round 2
+
+test("plain-data extensions compare case-insensitively: README.TXT keeps its name, shown and saved without U+202E", async () => {
+  const TXT = new TextEncoder().encode("read me first\n");
+  const { h, page } = await open({
+    before: ({ h, alice }) => {
+      const x = h.blossom.put(TXT, "application/octet-stream");
+      h.relay.events.push(fileMsg(alice, TEAM, "", [imeta(x, "application/octet-stream", TXT.length, "bin", "filename READ\u202eME.TXT")], T - 10));
+    },
+  });
+  try {
+    await h.until(() => h.qa(".file-row").length === 1, "row");
+    assert.equal(h.q(".file-row .file-name").textContent, "README.TXT");
+    assert.ok(!h.text().includes("\u202e"));
+    h.button("Download").click();
+    await h.until(() => h.media.saved.length === 1, "saved");
+    assert.equal(h.media.saved[0]!.name, "README.TXT");
+  } finally {
+    page.stop();
+  }
+});
+
+test("only one large download at a time, and the preview cache is emptied before it starts", async () => {
+  const A = new Uint8Array(100).fill(0x41), B = new Uint8Array(100).fill(0x42);
+  const { h, page } = await open({
+    largeDownloadBytes: 80,
+    before: ({ h, alice }) => {
+      const xi = h.blossom.put(stored(11), "image/png");
+      h.relay.events.push(fileMsg(alice, TEAM, "pic", [imeta(xi, "image/png", stored(11).length, "png")], T - 30));
+      for (const [bytes, name, at] of [[A, "a.dat", T - 20], [B, "b.dat", T - 10]] as const) {
+        const x = h.blossom.put(bytes, "application/octet-stream");
+        h.relay.events.push(fileMsg(alice, TEAM, "", [imeta(x, "application/octet-stream", bytes.length, "bin", "filename " + name)], at));
+      }
+    },
+  });
+  try {
+    await h.until(() => h.qa(".files img.preview").length === 1, "preview");
+    await h.until(() => !h.blossom.activeGets, "settled");
+    const preview = h.q(".files img.preview").getAttribute("src")!;
+    const big = () => h.blossom.gets.filter((u) => u.endsWith(".bin")).length;
+    h.blossom.holdGets = true;
+    for (const b of (h.qa(".file-row button") as HTMLButtonElement[]).filter((b) => b.textContent === "Download")) b.click();
+    await h.until(() => big() === 1, "first large download");
+    await tick();
+    assert.equal(big(), 1, "the second waits for the first");
+    assert.ok(h.media.revoked.includes(preview), "previews given back before it started");
+    // Release the first (and any preview reload); the second starts only once the first is saved.
+    h.blossom.releaseGets();
+    await h.until(() => h.media.saved.length === 1, "first saved");
+    await h.until(() => big() === 2, "second started");
+    h.blossom.holdGets = false;
+    h.blossom.releaseGets();
+    await h.until(() => h.media.saved.length === 2, "both saved");
+    assert.deepEqual(h.media.saved.map((s) => s.name).sort(), ["a.dat.bin", "b.dat.bin"]);
   } finally {
     page.stop();
   }

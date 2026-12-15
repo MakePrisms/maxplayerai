@@ -29,6 +29,8 @@ export const SNIFF_BYTES = 64 * 1024;
 export const AUTO_PREVIEW_BYTES = 10 * 1024 * 1024;
 /** The preview cache's budget (§5). */
 export const PREVIEW_CACHE_BYTES = 200 * 1024 * 1024;
+/** Downloads above this run one at a time, with the preview cache emptied first (§4.2, peak memory). */
+export const LARGE_DOWNLOAD_BYTES = 50 * 1024 * 1024;
 /** The most one download holds in memory to hash it before saving (§4.2); bigger ones go to the CLI. */
 export const MAX_BROWSER_DOWNLOAD_BYTES = 200 * 1024 * 1024;
 /** The canvas rotating a photo is kept under this (the iOS Safari canvas limit, §4.3 step 2). */

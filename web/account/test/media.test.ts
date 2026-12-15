@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { fetchVerified, MismatchError, PreviewCache, type MediaEnv } from "../src/media.ts";
+import { Exclusive, fetchVerified, MismatchError, PreviewCache, type MediaEnv } from "../src/media.ts";
 
 function urls() {
   let n = 0;
@@ -63,6 +63,39 @@ test("PreviewCache: unpinning an entry that held the cache over budget evicts at
   assert.deepEqual(revoked, [a], "the oldest goes as soon as the pin is released");
   assert.equal(cache.bytes, 6);
   assert.equal(cache.get("b"), b);
+});
+
+test("PreviewCache.dropUnpinned gives back everything but the open lightbox's entry", () => {
+  const { media, revoked } = urls();
+  const cache = new PreviewCache(media, 100);
+  const a = cache.put("a", blob(4));
+  const b = cache.put("b", blob(4));
+  cache.pin("b");
+  cache.dropUnpinned();
+  assert.deepEqual(revoked, [a]);
+  assert.equal(cache.get("b"), b);
+  assert.equal(cache.bytes, 4);
+});
+
+test("Exclusive runs one task at a time, in order, and a failure does not block the next", async () => {
+  const ex = new Exclusive();
+  let active = 0, most = 0;
+  const order: string[] = [];
+  const task = (name: string, fail = false) => async () => {
+    active++;
+    most = Math.max(most, active);
+    order.push(name + " start");
+    await new Promise((r) => setTimeout(r, 5));
+    order.push(name + " end");
+    active--;
+    if (fail) throw new Error(name);
+    return name;
+  };
+  const results = await Promise.allSettled([ex.run(task("a")), ex.run(task("b", true)), ex.run(task("c"))]);
+  assert.equal(most, 1);
+  assert.deepEqual(order, ["a start", "a end", "b start", "b end", "c start", "c end"]);
+  assert.deepEqual(results.map((r) => r.status), ["fulfilled", "rejected", "fulfilled"]);
+  assert.equal(ex.queued, 0);
 });
 
 test("PreviewCache drops a type on request and revokes everything on clear", () => {

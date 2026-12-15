@@ -264,6 +264,16 @@ export class PreviewCache {
     if (this.total > this.budget) this.evict(null);
   }
 
+  /** Revoke every entry not pinned (a large download is about to need the memory, §4.2). */
+  dropUnpinned(): void {
+    for (const [k, e] of [...this.entries]) {
+      if (e.pins) continue;
+      this.entries.delete(k);
+      this.total -= e.bytes;
+      this.media.revokeObjectURL(e.url);
+    }
+  }
+
   /** Revoke the entries whose tag matches (a type the team just turned off). */
   dropWhere(match: (tag: string) => boolean): void {
     for (const [k, e] of [...this.entries]) {
@@ -279,6 +289,27 @@ export class PreviewCache {
     for (const e of this.entries.values()) this.media.revokeObjectURL(e.url);
     this.entries.clear();
     this.total = 0;
+  }
+}
+
+/** One task at a time, in the order asked; a failure does not stop the next. */
+export class Exclusive {
+  private tail: Promise<void> = Promise.resolve();
+  private waiting = 0;
+
+  run<T>(task: () => Promise<T>): Promise<T> {
+    this.waiting++;
+    const result = this.tail.then(() => {
+      this.waiting--;
+      return task();
+    });
+    this.tail = result.then(() => undefined, () => undefined);
+    return result;
+  }
+
+  /** Tasks queued and not started yet. */
+  get queued(): number {
+    return this.waiting;
   }
 }
 

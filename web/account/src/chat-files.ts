@@ -6,13 +6,13 @@
 import type { Event } from "nostr-tools/pure";
 import {
   AUTO_PREVIEW_BYTES, blossomAuth, capFor, checkDescriptor, CLASS_WORDS, classify, classOfMime, displayName, downloadCap, downloadName, humanSize,
-  IMAGE_MIMES, imetas, imetaTag, MAX_BROWSER_DOWNLOAD_BYTES, MAX_CONCURRENT_DOWNLOADS, MAX_PER_MESSAGE, MAX_ROTATE_PIXELS, mediaOrigin, mediaUrl,
+  IMAGE_MIMES, imetas, imetaTag, LARGE_DOWNLOAD_BYTES, MAX_BROWSER_DOWNLOAD_BYTES, MAX_CONCURRENT_DOWNLOADS, MAX_PER_MESSAGE, MAX_ROTATE_PIXELS, mediaOrigin, mediaUrl,
   OFFERED, PREVIEW_CACHE_BYTES, previewBox, readDescriptor, sameType, sanitizeFilename, shortName, SNIFF_BYTES, THUMB_MIMES, typeInWords,
   type Class, type Descriptor, type Imeta,
 } from "./attachments.ts";
 import { h, type Attrs, type Child } from "./dom.ts";
 import {
-  fetchThumb, fetchVerified, hashBlob, headOf, Limiter, MismatchError, PreviewCache, putUpload, RedirectedError, RefusedError, refusalText,
+  Exclusive, fetchThumb, fetchVerified, hashBlob, headOf, Limiter, MismatchError, PreviewCache, putUpload, RedirectedError, RefusedError, refusalText,
   TypeMismatchError, type MediaEnv,
 } from "./media.ts";
 import { jpegOrientation, stripMetadata } from "./strip.ts";
@@ -50,6 +50,8 @@ export interface FilesPort {
   visible(s: string): string;
   /** The preview cache's byte budget; PREVIEW_CACHE_BYTES unless a test makes it small. */
   previewBytes?: number;
+  /** Downloads above this run one at a time; LARGE_DOWNLOAD_BYTES unless a test makes it small. */
+  largeDownloadBytes?: number;
 }
 
 type DraftState = "checking" | "ready" | "refused" | "uploading" | "uploaded" | "failed";
@@ -89,6 +91,8 @@ export class Files {
   private chipsChannel: string | null = null;
   private readonly cache: PreviewCache;
   private readonly limiter = new Limiter(MAX_CONCURRENT_DOWNLOADS);
+  /** Large downloads, one at a time (§4.2). */
+  private readonly large = new Exclusive();
   /** Previews on their way, by key (x, or x + ".thumb"), shared by every box that shows them. */
   private loads = new Map<string, Promise<string>>();
   /** Previews that failed, and why; shown until the person asks again. */
@@ -612,8 +616,17 @@ export class Files {
     const url = mediaUrl(a.url, this.port.relayUrl);
     // Never past the type's upload cap (a size above it cannot be a stored blob), nor the browser's ceiling.
     if (!url || a.size > downloadCap(a.class, a.m) || a.size > MAX_BROWSER_DOWNLOAD_BYTES) throw new MismatchError();
-    const auth = await blossomAuth(this.port.signer(), "get", a.x, this.port.relayUrl, this.port.now());
-    return fetchVerified(this.port.fetch, url, auth, a.x, a.size);
+    const get = async () => {
+      // Signed when it starts, so a wait in the queue cannot outlast the 55 s auth.
+      const auth = await blossomAuth(this.port.signer(), "get", a.x, this.port.relayUrl, this.port.now());
+      return fetchVerified(this.port.fetch, url, auth, a.x, a.size);
+    };
+    if (a.size <= (this.port.largeDownloadBytes ?? LARGE_DOWNLOAD_BYTES)) return get();
+    // One large download at a time, with the previews' memory given back first (§4.2).
+    return this.large.run(() => {
+      this.cache.dropUnpinned();
+      return get();
+    });
   }
 
   /** A preview, downloaded once (at most three at a time) and checked: hash, size and type (§2.2). */
