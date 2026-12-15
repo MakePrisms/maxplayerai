@@ -11,6 +11,19 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.5-rc4
+
+- Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from
+  main after #1602; tag on the bump PR's merge commit. rc4 = rc3 plus #1602 (missing attachment
+  setting = none, client only), #1601 (browser chat attachments; binary change is a refactor of
+  the thumbnail check and kind 24242 builder) and #1581 (skill page only).
+- Relay/reviewer: nothing new for this rc. relay-v25 (`2bef70c6`) adds only the CORS the browser
+  chat needs; the CLI works against relay-v24.
+- Buyer store schema 12, seller store 17 unchanged. Team state `attachment_settings` keeps its
+  `Option` shape; an old `None` is now read as none.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5-rc4`.
+- Website pins stay on 0.8.4 (RC).
+
 ## v0.8.5-rc3
 
 - Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from
