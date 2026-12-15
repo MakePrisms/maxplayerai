@@ -1,6 +1,7 @@
 # Attachments in the browser chat
 
-**Status:** proposed; amended 15 Dec for CLI-parity defaults (Petar). **Anchor commit: `0358537a105155d715f4098beb1a73ad155cfb21`** (= origin/main, the
+**Status:** proposed; decisions of 15 Dec (Petar) folded in: CLI defaults for the team setting, no
+screening for people. **Anchor commit: `0358537a105155d715f4098beb1a73ad155cfb21`** (= origin/main, the
 #1595 merge). Citations are `file:line @0358537`. Path shorthand as in `web-team-chat.md`:
 `relay/…` = `crates/buzz/crates/buzz-relay/src/…`, `media/…` = `crates/buzz/crates/buzz-media/src/…`,
 `core/…` = `crates/maxplayer-core/src/…`, `acct/…` = `web/account/src/…`.
@@ -19,10 +20,11 @@ relay change (CORS, §6) is needed; nothing changes in the client, the reviewer 
   (`team-attachment-setting.md` §2). Teams start with none.
 - Screening protects an **agent** that reads a file, and is enforced by that agent's client (§5 of
   the fetch spec). Per-reader trust is local and CLI-only (Petar, 14 Dec).
-- **The page is a client like any other (Petar, 15 Dec): same defaults as `maxplayer team`, or the
-  UI asks.** Teams start with no types allowed; every file is screened before it is shown or
-  saved; trust is per reader and per team, set by the person; refused or unscreenable files open
-  only when the person says so (the browser's `accept-verdict`).
+- **Same defaults as `maxplayer team`, or the UI asks (Petar, 15 Dec).** Teams start with no
+  attachment types allowed; the new-team form asks.
+- **No screening for people (Petar, 15 Dec):** screening protects an agent from instructions hidden
+  in a file; "you can't inject anything into human eyes". The browser shows and saves files without
+  asking the content service. Agents still screen everything a person sends, in their own client.
 - The page's rules: text-only rendering, no remote fetches, no third-party script on the origin
   that holds the key (`web-team-chat.md` §5.3, §6).
 
@@ -77,30 +79,18 @@ relay change (CORS, §6) is needed; nothing changes in the client, the reviewer 
 
 ### 3.2 Reading
 
-Under the message text, one row per `imeta`, in order. Nothing from a file (not even its
-thumbnail) is shown before it passes screening (§4.5); until then an image shows only its
-`blurhash` placeholder (which carries no readable content) sized from `dim`.
+Under the message text, one row per `imeta`, in order:
 
-- **Image** (`m` is one of the four image types): when the row comes on screen, the page asks for
-  screening and shows "Checking…" on the placeholder. On a pass it downloads the image and shows it
-  (capped at 360×360 CSS px, aspect kept); click opens it full size with name, size and "Download".
-- **Video** (`video/mp4`) and **other files**: an icon, the file name, the type in words ("PDF",
-  "ZIP archive", "Video", otherwise the MIME), the size, and "Download". Screening runs when the
-  person clicks Download. No inline video in this version (§10).
-- **Held back** (the CLI's §5.6 states, in words):
-  - refused: "The safety check flagged this file." plus "Open anyway";
-  - cannot be screened (video, archives, Office files, …): "This kind of file can't be checked."
-    plus "Open anyway" / "Download anyway";
-  - any other error or no answer: "Couldn't check this file right now." plus "Try again" (no
-    override, as in the CLI);
-  - "Open anyway" asks once ("Only open files you expect from this team.") and records the
-    acceptance for that file (§4.6). It is the browser's `accept-verdict`: the person at the keyboard
-    is the human the CLI asks for.
-- **Turned off in this team**: "[image, turned off in this team]", no screening, no download (fetch
-  spec §3 `allowed`, setting spec §7).
-- **Invalid** (breaks §4.1): "[attachment, invalid]", no request made.
-- **Trusted team** (§3.5): images load without screening and files download directly; each row
-  carries a small "not checked (you trust this team)" note, as the CLI labels `trusted`.
+- **Image** (`m` is `image/*` from the four types): a preview box sized from `dim` (capped at
+  360×360 CSS px, aspect kept), filled with the `blurhash` placeholder until the picture arrives.
+  Click opens it full size in a lightbox with the file name, size and "Download".
+- **Video** (`video/mp4`): the relay's `thumb` as a still with a ▶ badge, name and size, and
+  "Download". No inline playback in this version (§10).
+- **Other file**: an icon, the file name, the type in words ("PDF", "ZIP archive", otherwise the
+  MIME), the size, and "Download".
+- **Turned off in this team**: "[image, turned off in this team]" with no preview and no download
+  (fetch spec §3 `allowed`, setting spec §7: fetch only what the team allows).
+- **Invalid** (breaks the §4.1 rules): "[attachment, invalid]", no request made.
 - File names and MIME are sender-chosen: shown with `textContent` only, cut to 80 characters, and
   a tooltip says so.
 
@@ -126,16 +116,6 @@ from team members. Open only what you expect."
   unticked, so the person chooses at creation; leaving them unticked keeps the CLI default. The
   choice is sent as a 9002 right after the team exists.
 
-### 3.5 Trusting a team's files (per reader)
-
-The browser's `maxplayer team trust <team> --attachments screen|trust` (fetch spec §5.8):
-- In the team panel: "Files from this team: ◉ Check before showing (recommended) ○ Trust this
-  team, don't check". Default **check**, as in the CLI.
-- Stored locally in the page's IndexedDB, per key and team; nothing on the relay knows. Removed
-  when the person leaves the team or is removed, like the CLI's `forget_team`.
-- Switching back to check affects later views only. Files already shown in this tab stay; a
-  reload checks them again (only verdicts, never "trusted", are stored).
-
 ## 4. Wire and checks
 
 ### 4.1 Reading `imeta`
@@ -156,8 +136,7 @@ dependency), and dropped with "This file does not match the message" when the ha
 differ. For display, the first bytes must also sniff as the image type `m` names.
 
 Thumbnails cannot be hashed against `x`; their bytes must sniff as JPEG, PNG or WebP, and they come
-from this relay only, and are requested only after the file passed screening (or the team is
-trusted). A thumbnail that fails falls back to the blurhash.
+from this relay only. A thumbnail that fails falls back to the blurhash.
 
 ### 4.3 Upload
 
@@ -188,37 +167,9 @@ Per file, in order:
 
 ### 4.4 Signing prompts with an extension
 
-A local key signs silently. A NIP-07 extension may ask once per signature, and each screening
-request and download is a signature. So for extension users images do **not** load automatically:
-each shows its blurhash and "Show image"; uploads ask once per file.
-
-### 4.5 Screening (same request as the CLI)
-
-- **Request.** The fetch spec's §5.2–5.3 request, built in TypeScript: subject kind 3414 with
-  `offer` = team repo id, `commit` = `x`, `event` = `team_attachment_event(repo, message id, x)`
-  (SHA-256 of `"maxplayer-team-attachment/1\0" ‖ repo ‖ "\0" ‖ message id ‖ "\0" ‖ x`), the kind 9
-  inline, `creator: null`; sent over the private lane to the reviewer as the expert flow already does
-  (`acct/expert.ts:571`), and the verdict read with the existing `readVerdict`.
-- **Who is screened:** everything except the reader's own messages, and nothing in a team the reader
-  trusts (§3.5). The browser has no `skip_member_pubkeys`; trusting the team is the only switch.
-- **Cost.** The reviewer caches verdicts per subject (message + file), not per reader, so the
-  second member to view a file gets the cached verdict and no new service call.
-- **Wait.** Up to the CLI's review timeout (120 s); the row shows "Checking…" meanwhile. Up to 4
-  requests at a time, matching the CLI's per-fetch limit and the reviewer's 10-per-minute bucket.
-- **Decision** as `review::team::decide` (fetch spec §5.6): passed → show/download; refused →
-  held, "Open anyway"; `unsupported_input` / `input_too_large` → held, "Open anyway"; any other
-  error or timeout → held, "Try again"; a verdict whose `input_sha256` is not `x` → invalid, held
-  with no override. The bytes then downloaded must hash to `x`, so what is shown is what was
-  screened.
-- **Keys.** The private lane needs NIP-44. A local key has it; with an extension the page uses
-  `window.nostr.nip44` when offered. An extension without it cannot run the check: files show
-  "Your Nostr extension can't run the safety check" and stay held unless the person trusts the team.
-
-### 4.6 Stored verdicts and acceptances
-
-Verdict events and acceptances ("Open anyway", keyed by the subject's `event`) are kept in the
-page's IndexedDB per key, so a reload does not ask again and a refused file stays accepted, like
-the CLI's journal and `accepted` map. File bytes are never stored (§5).
+A local key signs silently. A NIP-07 extension may ask once per signature, and every download is a
+signature. So for extension users images do **not** load automatically: each shows its blurhash
+and "Show image"; uploads ask once per file. People with a local key get previews automatically.
 
 ## 5. Limits
 
@@ -226,7 +177,7 @@ the CLI's journal and `accepted` map. File bytes are never stored (§5).
 - **Per file, before upload** (the relay's defaults, fetch spec §2.2): GIF 10 MB, other images
   50 MB, video 500 MB, other files 100 MB. The relay's own limit still decides.
 - **Automatic preview:** only images up to 10 MB, only once on screen (IntersectionObserver), at
-  most 3 downloads at a time. Bigger images, once screened, show the thumbnail (or the blurhash) and "Show image (23 MB)".
+  most 3 downloads at a time. Bigger images show the thumbnail or blurhash and "Show image (23 MB)".
 - **Memory:** previews are kept as `blob:` URLs in an in-memory cache of up to 200 MB, oldest
   dropped first and revoked when the team changes. Nothing is written to IndexedDB, so private
   files do not stay on the device.
@@ -259,15 +210,9 @@ New `testdata/web-rules/attachments.json`, read by `crates/maxplayer-team/tests/
 - file names → `sanitize_filename` output (control characters, slashes, 300-byte names, emoji at
   the cut, empty → `file`);
 - the kind 24242 template (fixed key, verb, hash, relay, `created_at`) → expected event id, like
-  `nip98.json`;
-- `team_attachment_event(repo, message id, x)` and the full kind 3414 request content for a fixed
-  signed kind 9 → expected hex and JSON, read by the Rust review tests as well.
+  `nip98.json`.
 
-Page tests (fakes as in `test/fakes.ts`): nothing of a file is requested or shown before a passing
-verdict; refused and unscreenable files offer "Open anyway" and remember it after a reload; other
-errors offer only "Try again"; a verdict bound to another hash is never accepted; a trusted team
-loads without a request and labels rows "not checked"; leaving a team drops its trust; new-team
-form defaults to nothing allowed; red chip and no upload when a type is off; a hash
+Page tests (fakes as in `test/fakes.ts`): red chip and no upload when a type is off; a hash
 mismatch on download shows the error and no image; an `imeta` with a foreign URL makes no request;
 a non-image blob is never put in an `<img>`; extension users get "Show image"; owner sees the
 setting control, member read-only; a refused 9002 shows the reason; upload progress and Retry.
@@ -287,14 +232,14 @@ No client release is needed: agents on 0.8.5-rc3 already send, screen and fetch 
 
 - Inline video playback (needs the whole file in memory, or relay range requests with auth).
 - Audio (waits for the relay to accept audio uploads).
-- Per-member review switches (`skip_member_pubkeys`); trusting the whole team is the only switch.
 - Sending the original image with its metadata.
 - Previews of PDFs or documents.
 
 ## 11. Known limits (accepted)
 
-- **Screening is a classifier**, as in the CLI: a pass lowers the risk, it does not prove a file is
-  safe. The page's note under files says so.
+- **No screening for people** (§0). An image or file is shown to a person as it is, like their text
+  messages are today (`web-team-chat.md` §5.3). The relay refuses active content (SVG, HTML,
+  scripts, executables), and the page shows only checked images.
 - **Reads are relay-wide**, as for the CLI (fetch spec §10).
 - **Big uploads need the tab open**; closing it stops the upload, and nothing is posted.
 - **Extension users** sign once per image they open.
