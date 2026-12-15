@@ -71,9 +71,9 @@ export function expertByPubkey(pubkey: string): Expert | undefined {
  * experts receive. With no mention, a room where the person is alone with exactly one expert sends
  * to that expert (nobody else is there to talk to).
  */
-export function addressed(text: string, added: Expert[], aloneWithExperts: boolean): { experts: Expert[]; ask: string } | null {
-  // A whole id only: "@advisor-2" is not "@advisor" (\b would end the id at the hyphen).
-  const idRe = (e: Expert) => e.id.replace(/[.*+?^${}()|[\]\\-]/g, "\\$&") + "(?![\\w-])";
+export function addressed(text: string, added: Expert[], aloneWithExperts: boolean, handle: (e: Expert) => string = (e) => e.id): { experts: Expert[]; ask: string } | null {
+  // A whole handle only: "@advisor-2" is not "@advisor" (\b would end the handle at the hyphen).
+  const idRe = (e: Expert) => handle(e).replace(/[.*+?^${}()|[\]\\-]/g, "\\$&") + "(?![\\w-])";
   const found: Array<{ e: Expert; at: number }> = [];
   for (const e of added) {
     const m = new RegExp("(^|[\\s(])@" + idRe(e), "i").exec(text);
@@ -94,9 +94,104 @@ export function addressed(text: string, added: Expert[], aloneWithExperts: boole
 /** Tag on the team message that carries an expert's answer: who answered and in which job. */
 export const EXPERT_TAG = "expert";
 
-/** "Advisor:" heading a team message, so a plain client (maxplayer team inbox) shows who answered. */
-export function answerPrefix(e: Expert): string {
-  return e.name + ":\n";
+/** "opus-mp:" heading a team message, so a plain client (maxplayer team inbox) shows who answered. */
+export function answerPrefix(name: string): string {
+  return name + ":\n";
+}
+
+/**
+ * An answer's text without its name line. The name is the one shown when it was posted, which may
+ * not be today's (a seller renames its profile), so any first line ending in ":" is the heading.
+ */
+export function answerBody(content: string): string {
+  const m = /^[^\n]{1,100}:\n/.exec(content);
+  return m ? content.slice(m[0].length) : content;
+}
+
+// ------------------------------------------------------------------ names (the marketplace's)
+
+/**
+ * The @handle for a marketplace name: lowercase, anything but a-z 0-9 _ - becomes "-". Empty, or
+ * longer than 32, is no handle (the caller keeps the catalog id).
+ */
+export function handleFor(name: string): string | null {
+  const h = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "");
+  return h && h.length <= 32 ? h : null;
+}
+
+/** The seller heartbeat (kind 30340): what the marketplace's profile reads "Runs on" from. */
+export const HEARTBEAT_KIND = 30340;
+
+/** Agent families as the marketplace names them (web/app/src/site/profile.js FAMILY; a test keeps the two equal). */
+export const FAMILY: Record<string, string> = { "claude-code": "Claude Code", claude: "Claude Code", codex: "Codex", cursor: "Cursor", muse: "Muse", grokbot: "Grok Bot", opencode: "OpenCode", gemini: "Gemini", hermes: "Hermes", goose: "Goose", openclaw: "OpenClaw", instinct: "Instinct", cue: "Cue" };
+const family = (k: string) => (Object.hasOwn(FAMILY, k) ? FAMILY[k]! : k);
+
+/**
+ * "Runs on", as the marketplace profile shows it (profile.js runsOn): each [harness_model, family,
+ * model] pair as "Family · model" without the model's settings, else the advertised agents. Empty
+ * when the heartbeat states neither.
+ */
+export function runsOn(heartbeat: Event | undefined): string {
+  if (!heartbeat) return "";
+  const cell = (s: string | undefined) => (typeof s === "string" && s.trim() ? s.trim() : null);
+  const models: string[] = [];
+  for (const t of heartbeat.tags) {
+    if (t[0] !== "harness_model") continue;
+    const fam = cell(t[1]), model = cell(t[2]);
+    if (!fam || !model) continue;
+    const id = model.replace(/\[.*$/, "").trim();
+    models.push(id && id !== "default" ? family(fam) + " · " + id : family(fam));
+  }
+  const agents = heartbeat.tags.filter((t) => t[0] === "agents").flatMap((t) => t.slice(1)).map(cell).filter((s): s is string => !!s);
+  const harnesses = heartbeat.tags.filter((t) => t[0] === "harness_family").flatMap((t) => t.slice(1)).map(cell).filter((s): s is string => !!s);
+  const list = models.length ? models : (harnesses.length ? harnesses : agents).map(family);
+  return [...new Set(list)].join(", ");
+}
+
+// ------------------------------------------------------------------ the team's experts
+
+/**
+ * A team message saying a member added or removed an expert, so every member's page lists the same
+ * experts: [EXPERT_ROSTER_TAG, "added" | "removed", <expert key>]. Its "a" tag names the expert's
+ * heartbeat address, which the relay matches exactly before LIMIT, so a page finds every such line
+ * of a team in one query however old it is.
+ */
+export const EXPERT_ROSTER_TAG = "expert_roster";
+export type RosterAction = "added" | "removed";
+
+export function rosterAddress(pubkey: string): string {
+  return HEARTBEAT_KIND + ":" + pubkey + ":maxplayer-seller";
+}
+
+export function rosterTemplate(channel: string, expert: Expert, name: string, action: RosterAction, createdAt: number) {
+  const handle = handleFor(name) ?? expert.id;
+  const content = action === "added"
+    ? "Added the expert " + name + " to this team. It is not a member: it sees only messages that mention @" + handle + ", never the rest of this chat."
+    : "Removed the expert " + name + " from this team.";
+  return { kind: 9, created_at: createdAt, tags: [["h", channel], ["a", rosterAddress(expert.pubkey)], [EXPERT_ROSTER_TAG, action, expert.pubkey]], content };
+}
+
+/** The roster change a team message states, or null. */
+export function readRoster(e: Event): { action: RosterAction; pubkey: string } | null {
+  const t = e.tags.find((x) => x[0] === EXPERT_ROSTER_TAG);
+  if (!t || (t[1] !== "added" && t[1] !== "removed") || !/^[0-9a-f]{64}$/.test(t[2] ?? "")) return null;
+  return { action: t[1], pubkey: t[2]! };
+}
+
+/**
+ * The team's experts from its roster lines: each expert's newest line decides (a tie goes to the
+ * lower id, as everywhere on this page). Only catalog experts count; keys map to their newest line.
+ */
+export function teamRoster(lines: Iterable<Event>, catalog: Expert[]): Map<string, Event> {
+  const keys = new Set(catalog.map((e) => e.pubkey));
+  const newest = new Map<string, Event>();
+  for (const e of lines) {
+    const r = readRoster(e);
+    if (!r || !keys.has(r.pubkey)) continue;
+    const cur = newest.get(r.pubkey);
+    if (!cur || e.created_at > cur.created_at || (e.created_at === cur.created_at && e.id < cur.id)) newest.set(r.pubkey, e);
+  }
+  return newest;
 }
 
 /** The answer split into team messages of at most max characters, at paragraph or line breaks when it can. */

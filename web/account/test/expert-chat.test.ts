@@ -24,7 +24,18 @@ function teamEvents(relaySk: Uint8Array, members: string[]): Event[] {
   ];
 }
 
-async function open(opts: { others?: number; extension?: boolean; market?: MarketOptions } = {}) {
+interface OpenOptions {
+  others?: number;
+  extension?: boolean;
+  market?: MarketOptions;
+  /** The expert's marketplace profile name (kind 0) and heartbeat tags (kind 30340). */
+  profile?: string;
+  heartbeat?: string[][];
+  /** Events on the relay before the page opens, made with the other members' keys. */
+  before?: (others: Uint8Array[], market: FakeMarket) => Event[];
+}
+
+async function open(opts: OpenOptions = {}) {
   const sk = generateSecretKey();
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
@@ -37,9 +48,13 @@ async function open(opts: { others?: number; extension?: boolean; market?: Marke
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.members.add(me);
-  const others = Array.from({ length: opts.others ?? 0 }, () => getPublicKey(generateSecretKey()));
+  const otherSks = Array.from({ length: opts.others ?? 0 }, () => generateSecretKey());
+  const others = otherSks.map((k) => getPublicKey(k));
   h.relay.events.push(...teamEvents(relaySk, [me, ...others]));
   const market = new FakeMarket(h.relay, opts.market);
+  if (opts.profile) h.relay.events.push(finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: opts.profile }) }, market.sellerSk));
+  if (opts.heartbeat) h.relay.events.push(finalizeEvent({ kind: 30340, created_at: T, tags: [["d", "maxplayer-seller"], ...opts.heartbeat], content: "" }, market.sellerSk));
+  if (opts.before) h.relay.events.push(...opts.before(otherSks, market));
   const env = chatEnv(h);
   env.experts = [market.expert];
   env.serviceKey = market.service;
@@ -47,12 +62,30 @@ async function open(opts: { others?: number; extension?: boolean; market?: Marke
   const page = new ChatPage(env);
   void page.start();
   await h.until(() => !!h.root.querySelector("#compose"), "the room");
-  return { h, page, market, me, sk };
+  return { h, page, market, me, sk, otherSks };
 }
 
 function say(h: Harness, text: string): void {
   (h.q("#compose") as HTMLTextAreaElement).value = text;
   submit(h.q("form.send"));
+}
+
+const added = (h: Harness) => h.until(() => h.qa("#experts-toggle").some((b) => b.textContent === "Add more experts"), "expert added");
+const lines = (h: Harness) => h.qa(".msg.roster").map((e) => e.textContent);
+
+/** A key press in the message box, as a person makes it. */
+function press(h: Harness, key: string): void {
+  h.q("#compose").dispatchEvent(new (h.window as any).KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
+}
+
+/** Type into the box with the caret at the end, firing input as a browser does. */
+function typeInBox(h: Harness, text: string): HTMLTextAreaElement {
+  const box = h.q("#compose") as HTMLTextAreaElement;
+  box.focus();
+  box.value = text;
+  box.setSelectionRange(text.length, text.length);
+  box.dispatchEvent(new (h.window as any).Event("input", { bubbles: true }));
+  return box;
 }
 
 const rows = (h: Harness) => h.qa(".msg").map((e) => ({ cls: e.className, who: e.querySelector(".who")?.textContent, text: e.querySelector(".text")?.textContent, via: e.querySelector(".via")?.textContent }));
@@ -62,8 +95,13 @@ test("experts: add Advisor from the header; @advisor goes to Advisor alone; its 
   h.button("Add an expert").click();
   assert.match(h.q("#experts-panel").textContent!, /sees only the messages you address to it/);
   h.button("Add Advisor").click();
-  await h.until(() => h.qa("#experts-toggle").some((b) => b.textContent === "Experts · Advisor"), "Advisor added");
+  await added(h);
   assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @advisor");
+  // Everyone in the team is told, in a line of its own, that Advisor is an expert and not a member.
+  await h.until(() => lines(h).some((t) => t === "You added Advisor as an expert. It is not a member: it sees only messages that mention @advisor."), "the roster line");
+  const line = h.relay.events.find((e) => e.kind === 9 && e.tags.some((t) => t[0] === "expert_roster"))!;
+  assert.deepEqual(line.tags, [["h", TEAM], ["a", "30340:" + market.seller + ":maxplayer-seller"], ["expert_roster", "added", market.seller]]);
+  assert.match(line.content, /^Added the expert Advisor to this team\. It is not a member: it sees only messages that mention @advisor/);
 
   say(h, "a note for the team only");
   await h.until(() => rows(h).some((r) => r.text === "a note for the team only" && !r.cls.includes("pending")), "team message");
@@ -84,10 +122,12 @@ test("experts: add Advisor from the header; @advisor goes to Advisor alone; its 
   assert.equal(posted.content, "Advisor:\nNoted: is our launch plan sound?");
   assert.equal(posted.tags.find((t) => t[0] === "expert")![1], market.seller);
   assert.equal(tag(posted, "h"), TEAM);
-  // The member list shows Advisor as an expert, not as a member.
+  // The member list shows Advisor by name, in the experts' color, counted apart from the members.
+  assert.equal(h.q("#members-toggle").textContent, "2 members and 1 expert");
   h.q("#members-toggle").click();
-  assert.ok(h.qa("#members-list li").some((li) => li.textContent === "Advisor · expert"));
-  assert.equal(h.q("#members-toggle").textContent, "2 members");
+  const li = h.qa("#members-list li").find((x) => x.textContent === "Advisor");
+  assert.ok(li, "Advisor is listed by name only");
+  assert.equal(li!.className, "expert");
   page.stop();
 });
 
@@ -102,9 +142,11 @@ test("experts: alone in a team with one expert, every message goes to it; Remove
   await h.until(() => rows(h).some((r) => r.text?.startsWith("Earlier you said: first question") && !r.cls.includes("pending")), "answer 2 in the same session", 8000);
   assert.equal(h.relay.events.filter((e) => e.kind === 3401).length, 1);
   assert.ok(h.env.local.getItem("maxplayer-expert:" + me + ":" + TEAM + ":advisor"));
-  h.button("Experts · Advisor").click();
+  h.button("Add more experts").click();
   h.button("Remove").click();
   await h.until(() => market.closed.length === 1, "close follow-up");
+  await h.until(() => lines(h).includes("You removed the expert Advisor."), "the removal line");
+  assert.equal(h.button("Add an expert").textContent, "Add an expert");
   assert.equal(h.env.local.getItem("maxplayer-expert:" + me + ":" + TEAM + ":advisor"), null);
   assert.deepEqual(JSON.parse(h.env.local.getItem(EXPERTS_KEY + ":" + me)!), {});
   say(h, "after removal");
@@ -122,8 +164,10 @@ test("experts: a question queued behind a running one is dropped by Remove and n
   await h.until(() => market.questions.length === 1, "first question sent", 8000);
   say(h, "@advisor second");
   await h.until(() => rows(h).filter((r) => r.cls.includes("asking")).length === 2, "second queued");
-  h.button("Experts · Advisor").click();
+  h.button("Add more experts").click();
   h.button("Remove").click();
+  // Removed once its line is signed (a moment): then added again at once.
+  await h.until(() => h.qa("#experts-panel button").some((b) => b.getAttribute("aria-label") === "Add Advisor"), "removed");
   h.button("Add Advisor").click();
   await new Promise((r) => setTimeout(r, 1200));
   assert.deepEqual(market.questions, ["first"], "the queued question went nowhere");
@@ -149,13 +193,95 @@ test("experts: a key in a browser extension cannot open private answers, so addi
   page.stop();
 });
 
-test("experts: leaving a team removes its experts and their sessions", async () => {
+test("experts: leaving a team ends my sessions with its experts, and tells nobody they were removed", async () => {
   const { h, page, me } = await open({ others: 1 });
   h.button("Add an expert").click();
   h.button("Add Advisor").click();
-  await h.until(() => h.qa("#experts-toggle").some((b) => b.textContent === "Experts · Advisor"), "added");
+  await added(h);
   h.button("Leave").click();
   await h.until(() => h.text().includes("You left"), "left");
   assert.deepEqual(JSON.parse(h.env.local.getItem(EXPERTS_KEY + ":" + me)!), {});
+  // The others keep Advisor: leaving posts no removal line.
+  assert.ok(!h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "removed")));
+  page.stop();
+});
+
+test("experts: named as on the marketplace (profile name, @handle from it) and what they run on, from the heartbeat", async () => {
+  const { h, page, market } = await open({ others: 1, profile: "opus-mp",
+    heartbeat: [["agents", "opencode"], ["harness_model", "opencode", "openrouter/anthropic/claude-opus-5.5[effort=high]"]] });
+  h.button("Add an expert").click();
+  await h.until(() => h.qa(".expert-card strong").some((e) => e.textContent === "opus-mp"), "the marketplace name");
+  const card = h.qa(".expert-card").find((c) => c.querySelector("strong")?.textContent === "opus-mp")!;
+  assert.equal(card.querySelector(".expert-handle")?.textContent, "@opus-mp");
+  assert.equal(card.querySelector(".expert-runs")?.textContent, "Runs on OpenCode · openrouter/anthropic/claude-opus-5.5");
+  h.button("Add opus-mp").click();
+  await added(h);
+  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @opus-mp");
+  await h.until(() => lines(h).some((t) => t?.startsWith("You added opus-mp as an expert (OpenCode · openrouter/anthropic/claude-opus-5.5).")), "the roster line");
+  say(h, "@advisor not the handle any more");
+  say(h, "@opus-mp is this sound?");
+  await h.until(() => rows(h).some((r) => r.cls.includes("expert") && r.text === "Noted: is this sound?" && !r.cls.includes("pending")), "the answer", 8000);
+  assert.equal(rows(h).find((r) => r.text === "Noted: is this sound?")!.who, "opus-mp");
+  assert.deepEqual(market.questions, ["is this sound?"]);
+  const posted = h.relay.events.find((e) => e.kind === 9 && e.tags.some((t) => t[0] === "expert"))!;
+  assert.equal(posted.content, "opus-mp:\nNoted: is this sound?");
+  page.stop();
+});
+
+test("experts: @ in the box lists the team's experts; typing narrows it, Enter puts the whole handle in and does not send", async () => {
+  const { h, page } = await open({ others: 1, profile: "opus-mp" });
+  h.button("Add an expert").click();
+  await h.until(() => h.qa(".expert-card strong").some((e) => e.textContent === "opus-mp"), "the name");
+  h.button("Add opus-mp").click();
+  await added(h);
+  typeInBox(h, "hey @");
+  assert.equal(h.q("#mention-list").hidden, false);
+  assert.deepEqual(h.qa("#mention-list [role=option]").map((o) => o.textContent), ["opus-mp@opus-mp"]);
+  typeInBox(h, "hey @zz");
+  assert.equal(h.q("#mention-list").hidden, true, "nothing matches: no list");
+  const box = typeInBox(h, "hey @op");
+  assert.equal(box.getAttribute("aria-activedescendant"), "mention-0");
+  const before = h.relay.events.filter((e) => e.kind === 9).length;
+  press(h, "Enter");
+  assert.equal(box.value, "hey @opus-mp ");
+  assert.equal(h.q("#mention-list").hidden, true);
+  assert.equal(h.relay.events.filter((e) => e.kind === 9).length, before, "Enter chose the expert; nothing was sent");
+  typeInBox(h, "@");
+  press(h, "Escape");
+  assert.equal(h.q("#mention-list").hidden, true);
+  typeInBox(h, "mail me@op");
+  assert.equal(h.q("#mention-list").hidden, true, "an address is not a mention");
+  page.stop();
+});
+
+test("experts: another member's roster line, however old, adds the expert here too; their removal ends my session", async () => {
+  const { h, page, market, otherSks } = await open({ others: 1, market: {},
+    before: (sks, m) => [
+      finalizeEvent({ kind: 9, created_at: T + 1, tags: [["h", TEAM], ["a", "30340:" + m.seller + ":maxplayer-seller"], ["expert_roster", "added", m.seller]], content: "Added the expert Advisor to this team." }, sks[0]!),
+      // More than a page of messages after it: the line is not in the newest 50.
+      ...Array.from({ length: 60 }, (_, i) => finalizeEvent({ kind: 9, created_at: T + 2 + i, tags: [["h", TEAM]], content: "chatter " + i }, sks[0]!)),
+    ] });
+  await added(h);
+  assert.equal(h.q("#members-toggle").textContent, "2 members and 1 expert");
+  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @advisor");
+  say(h, "@advisor what do you think?");
+  await h.until(() => rows(h).some((r) => r.text === "Noted: what do you think?" && !r.cls.includes("pending")), "my own answer", 8000);
+  // The other member removes Advisor: it goes for me too, and my session with it is closed.
+  h.relay.inject(finalizeEvent({ kind: 9, created_at: T + 500, tags: [["h", TEAM], ["a", "30340:" + market.seller + ":maxplayer-seller"], ["expert_roster", "removed", market.seller]], content: "Removed the expert Advisor from this team." }, otherSks[0]!));
+  await h.until(() => h.qa("#experts-toggle").some((b) => b.textContent === "Add an expert"), "Advisor gone here");
+  await h.until(() => market.closed.length === 1, "my session closed");
+  assert.ok(lines(h).some((t) => t?.endsWith("removed the expert Advisor.")));
+  page.stop();
+});
+
+test("experts: a refused roster line is retried with its tags, so it stays a roster line", async () => {
+  const { h, page } = await open({ others: 1 });
+  h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster") ? "blocked: try later" : null;
+  h.button("Add an expert").click();
+  h.button("Add Advisor").click();
+  await h.until(() => h.qa(".msg.roster.failed").length === 1, "the refused line");
+  h.relay.refuse = () => null;
+  h.button("Retry").click();
+  await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster")), "stored on retry");
   page.stop();
 });

@@ -20,18 +20,38 @@ No hosted bridge, no new service, no relay or seller change.
 
 ## 2. What the person sees
 
+- **Names match the marketplace.** An expert is shown by its marketplace name: its profile's
+  (kind 0) `name`, else `display_name`, under the account label rule, as the member list names
+  people; the catalog name stands in until the profile loads. Its handle is that name in lowercase
+  with anything but `a-z 0-9 _ -` turned into `-` (`opus-mp` → `@opus-mp`); an empty handle,
+  or one another expert has, falls back to the catalog id. **Runs on** is what the marketplace
+  profile shows (`web/app/src/site/profile.js` `runsOn`), from the expert's newest seller
+  heartbeat (kind 30340): each `harness_model` pair as `Family · model` without its settings,
+  else its harness families, else its `agents`; nothing when the heartbeat states none.
 - **Add an expert** in the room header opens a panel: one line saying experts are free for now and
-  what they see, then a single list with one row per expert (name, `@id`, what it is for, and Add /
-  Remove; the button's accessible name includes the expert). The catalog is every official expert
+  what they see, then a single list with one row per expert (name, `@handle`, Runs on, what it is
+  for, and Add / Remove; the button's accessible name includes the expert). The catalog is every official expert
   (`web/app/src/site/official-experts.json`, matched by key), Advisor first; the list scrolls inside
-  the panel. With more than two added, the header button reads `Experts · <count>`. The panel says, and the new team card repeats: an
+  the panel. Once the team has an expert the button reads **Add more experts**. The panel says, and the new team card repeats: an
   expert sees only the messages addressed to it, never the rest of the chat, and its answers are
   posted for the team after a safety check.
 - In a new team, under **Connect your agent**, **Ask an expert** has one action, **Browse N
   experts**, which opens the panel, so a person can start without connecting an agent.
-- Added experts appear in the member list marked `· expert` (not counted as members). The box
-  says how to ask: `Message or @advisor`, or `Ask Advisor` when the person is alone
-  in the team with exactly one expert (then no mention is needed).
+- **The team's experts are everyone's.** Adding or removing one posts a roster line to the team
+  (§3.1), shown as one line across the chat (`You added opus-mp as an expert (OpenCode). It is not a
+  member: it sees only messages that mention @opus-mp.`), so every member knows it is an expert and
+  not a new member. Every member's page lists the same experts and any member can ask them; each
+  member still has their own private session with each expert. Removing one removes it for the
+  team, and each member's page closes its own session when it sees the line. Leaving a team closes
+  my sessions and posts nothing (the others keep the experts).
+- The member count reads `4 members and 1 expert`; the list shows each expert by name only, in
+  yellow, after the members. The box says how to ask: `Message or @advisor`, or `Ask Advisor`
+  when the person is alone in the team with exactly one expert (then no mention is needed).
+- **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
+  opens a list of the team's experts above the box: name, handle and Runs on. Typing narrows it
+  (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
+  puts `@handle ` in place of what was typed (Enter does not send), Escape closes it. An address
+  such as `me@example` opens nothing.
 - Sending `@advisor …` posts the message to the team as usual (kind 9), then a status row under it
   follows the job: *Sending your question privately… → Picked up your question… → Thinking… →
   Running the safety check…*. Errors replace the row with the reason, **Ask again** and **Dismiss**.
@@ -50,6 +70,19 @@ Leading mentions are removed from what the experts receive. The whole id must ma
 not `@advisor` (the id ends only where neither a word character nor `-` follows). With no mention, a message goes to the
 expert only when the person is the team's only member (the invite key does not count) and exactly
 one expert is added. An expert never receives any other message, earlier history included.
+
+### 3.1 Roster lines
+
+A roster line is a team message (kind 9) with the tags `["h", <team>]`,
+`["a", "30340:<expert key>:maxplayer-seller"]` and `["expert_roster", "added" | "removed",
+<expert key>]`, and plain text for clients that do not read the tag (`Added the expert opus-mp to
+this team. …`, `Removed the expert opus-mp from this team.`). Each expert's newest line decides
+(a same-second tie goes to the lower id); lines naming a key outside the catalog are ignored. The
+page reads every line of a team, however old, in one query on the exact `#a` values (the relay
+matches `#a` in SQL before `LIMIT`; a `#t` on kind 9 would only be a post-filter), and new
+ones arrive with the team's messages. An expert added in this browser before roster lines existed
+(no line for it) is announced once, after that query completes. A refused line shows with
+**Retry** like any message; Retry re-signs it with the same tags (as it now does for answers).
 
 ## 4. Wire (buyer side)
 
@@ -84,13 +117,13 @@ Identical to the CLI buyer's private lane (`private-offers-wire-v2.md`, `session
 
 ## 5. Storage
 
-`localStorage`, per signing key: `maxplayer-chat.experts:<key>` (experts per team) and
+`localStorage`, per signing key: `maxplayer-chat.experts:<key>` (experts added in this browser, per team; the roster lines decide, this list only counts for an expert with no line) and
 `maxplayer-expert:<key>:<team>:<expert>` (the session job: signed events, envelopes, the turn in
 flight). A page closed mid-question resumes that turn on the next visit without posting it again.
 Sign out on the account page deletes both; leaving a team removes its experts and closes their
-sessions. The private key itself stays where it was (IndexedDB, `store.ts`).
+sessions here without a roster line. The private key itself stays where it was (IndexedDB, `store.ts`).
 
 ## 6. Not in this version
 
-Paid experts, more than the official catalog, file attachments, experts shared by every member of a
-team (each member's browser keeps its own), and extension (NIP-07) keys.
+Paid experts, more than the official catalog, file attachments, sessions shared by members (each
+member asks with their own session), and extension (NIP-07) keys.
