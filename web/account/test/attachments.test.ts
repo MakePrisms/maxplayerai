@@ -294,11 +294,37 @@ test("owner: Turn on opens the setting with the type ticked; saving turns the ch
   }
 });
 
+test("Files keeps keyboard focus across background updates, even when controls change", async () => {
+  const { h, page } = await open({ role: "admin", attachments: [] });
+  try {
+    h.button("More options").click();
+    h.button("Files").click();
+    assert.equal(h.q("#files-panel").getAttribute("aria-labelledby"), "files-title");
+    assert.equal(h.q("#files-title").textContent, "Files");
+    const box = h.q<HTMLInputElement>("#files-panel input");
+    box.checked = true;
+    for (const control of [box, h.button("Save")]) {
+      control.focus();
+      page["renderHeaderQuietly"]();
+      assert.equal(h.window.document.activeElement, control as never);
+      assert.ok(box.checked);
+    }
+    // A role change rebuilds the form and takes away Save.
+    page["teams"].find(t => t.channel === TEAM)!.members = [];
+    page["renderHeaderQuietly"]();
+    assert.equal(h.window.document.activeElement?.id, "files-panel");
+    h.button("Close files").click();
+    assert.equal(h.window.document.activeElement?.id, "more-toggle");
+    assert.equal(h.qa("#files-panel").length, 0);
+  } finally { page.stop(); }
+});
+
 test("the setting: an owner can save it, a refused 9002 shows the relay's reason; a member sees it read-only", async () => {
   {
     const { h, page } = await open({ role: "admin", attachments: [] });
     try {
-      h.button("Attachments").click();
+      if (!h.qa("#more-panel").length) h.button("More options").click();
+      h.button("Files").click();
       const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
       assert.deepEqual(boxes.map((b) => b.checked), [false, false, false], "nothing allowed yet");
       assert.ok(boxes.every((b) => !b.disabled));
@@ -317,7 +343,8 @@ test("the setting: an owner can save it, a refused 9002 shows the relay's reason
   {
     const { h, page } = await open({ role: "member", attachments: ["image"] });
     try {
-      h.button("Attachments").click();
+      if (!h.qa("#more-panel").length) h.button("More options").click();
+      h.button("Files").click();
       const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
       assert.deepEqual(boxes.map((b) => [b.checked, b.disabled]), [[true, true], [false, true], [false, true]]);
       assert.match(h.text(), /Only a team owner or admin can change this\./);

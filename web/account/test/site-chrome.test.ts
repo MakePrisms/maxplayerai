@@ -33,21 +33,22 @@ const tabs = (html: string, base?: string) => links(html, /<nav class="tabs"/, "
 const footer = (html: string, base?: string) => links(html, /<nav class="ft-cols"/, "</nav>", base);
 
 for (const page of ["index.html", "chat.html"]) {
-  test(page + ": the nav tabs and footer links are www's, made absolute", () => {
+  test(page + ": the nav tabs and any footer links are www's, made absolute", () => {
     const www = wwwPage();
     const mine = account(page);
     assert.deepEqual(tabs(mine), tabs(www, WWW));
-    assert.deepEqual(footer(mine), footer(www, WWW));
+    if (page === "chat.html") assert.doesNotMatch(mine, /<footer/);
+    else assert.deepEqual(footer(mine), footer(www, WWW));
     // The main pages carry the same nav and footer; their own tab is an anchor (#market), so compare names only.
     for (const p of ["index.html", "market.html", "swarm.html"]) {
       const names = (l: string[]) => l.map((x) => x.split(" ")[0]);
       assert.deepEqual(names(tabs(mine)), names(tabs(app(p))), p + " tabs");
-      assert.deepEqual(names(footer(mine)), names(footer(app(p))), p + " footer");
+      if (page !== "chat.html") assert.deepEqual(names(footer(mine)), names(footer(app(p))), p + " footer");
     }
     assert.deepEqual(tabs(mine).map((l) => l.split(" ")[0]), ["Team", "Market", "Swarm"]);
     // The logo goes home to www, in the nav and in the footer, with the site's mark and word.
     const logos = [...mine.matchAll(/<a class="logo" href="([^"]+)"[^>]*>.*?<\/a>/g)];
-    assert.equal(logos.length, 2);
+    assert.equal(logos.length, page === "chat.html" ? 1 : 2);
     for (const l of logos) {
       assert.equal(l[1], WWW + "/");
       assert.match(l[0], /<use href="#i-mark"\/><\/svg><span class="wm">Maxplayer<\/span>/);
@@ -62,7 +63,7 @@ for (const page of ["index.html", "chat.html"]) {
 
 test("the stylesheet's fonts are served from this origin", () => {
   const css = account("account.css");
-  const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map((m) => m[1]!);
+  const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map((m) => m[1]!).filter(url => !url.startsWith("data:image/svg+xml,"));
   assert.deepEqual(urls.sort(), ["/fonts/instrument-sans-normal-latin.woff2", "/fonts/work-sans-italic-logo.woff2"]);
   for (const u of urls) {
     const name = u.replace("/fonts/", "");
