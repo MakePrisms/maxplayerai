@@ -1289,10 +1289,25 @@ async fn mesh_status_handler(State(state): State<Arc<AppState>>) -> impl IntoRes
     }
 }
 
+/// Request headers a browser may send to the relay. Listed by name: under the Fetch standard a
+/// wildcard `Access-Control-Allow-Headers: *` never covers `Authorization`, so with `Any` a
+/// browser could not make a Blossom request (`PUT /upload`, `GET /media/…`) at all. `x-sha-256`
+/// is the only custom header the media routes read (docs/specs/web-chat-attachments.md §6).
+const CORS_ALLOWED_HEADERS: [axum::http::HeaderName; 3] = [
+    axum::http::header::AUTHORIZATION,
+    axum::http::header::CONTENT_TYPE,
+    axum::http::HeaderName::from_static("x-sha-256"),
+];
+
 /// Build a CORS layer from the configured origins list.
 fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
     if cors_origins.is_empty() {
-        return CorsLayer::permissive();
+        // Any origin is fine: no cookies, and every request carries its own signature.
+        return CorsLayer::new()
+            .allow_origin(tower_http::cors::Any)
+            .allow_methods(tower_http::cors::Any)
+            .allow_headers(CORS_ALLOWED_HEADERS)
+            .expose_headers(tower_http::cors::Any);
     }
 
     let origins: Vec<axum::http::HeaderValue> = cors_origins
@@ -1312,7 +1327,7 @@ fn build_cors_layer(cors_origins: &[String]) -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(origins))
         .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_headers(CORS_ALLOWED_HEADERS)
 }
 
 #[cfg(test)]
@@ -1520,6 +1535,66 @@ mod tests {
             media_storage,
         );
         Arc::new(state)
+    }
+
+    /// A browser's preflight for `PUT /upload` with a Blossom `Authorization` and `X-SHA-256`
+    /// (docs/specs/web-chat-attachments.md §6): `*` never covers `Authorization`, so the answer
+    /// must name it, with no origins configured and with a list.
+    #[tokio::test]
+    async fn media_preflight_lists_authorization() {
+        for (origins, origin) in [
+            (vec![], "https://account.maxplayer.ai"),
+            (
+                vec!["https://account.maxplayer.ai".to_string()],
+                "https://account.maxplayer.ai",
+            ),
+        ] {
+            let router = Router::new()
+                .route("/upload", axum::routing::put(|| async { "ok" }))
+                .layer(build_cors_layer(&origins));
+            let response = router
+                .oneshot(
+                    Request::builder()
+                        .method("OPTIONS")
+                        .uri("/upload")
+                        .header("origin", origin)
+                        .header("access-control-request-method", "PUT")
+                        .header("access-control-request-headers", "authorization,x-sha-256")
+                        .body(Body::empty())
+                        .expect("preflight request"),
+                )
+                .await
+                .expect("preflight response");
+            assert!(
+                response.status().is_success(),
+                "{origins:?}: {}",
+                response.status()
+            );
+            let allowed = response
+                .headers()
+                .get("access-control-allow-headers")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let names: Vec<&str> = allowed.split(',').map(str::trim).collect();
+            for want in ["authorization", "content-type", "x-sha-256"] {
+                assert!(
+                    names.contains(&want),
+                    "{origins:?}: {want} not in {allowed:?}"
+                );
+            }
+            assert!(
+                !names.contains(&"*"),
+                "{origins:?}: a wildcard never covers Authorization"
+            );
+            assert!(
+                response
+                    .headers()
+                    .get("access-control-allow-origin")
+                    .is_some(),
+                "{origins:?}: the origin is allowed"
+            );
+        }
     }
 
     async fn readiness_request(router: Router) -> (StatusCode, serde_json::Value) {
