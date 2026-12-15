@@ -68,7 +68,8 @@ relay change (CORS, §6) is needed; nothing changes in the client, the reviewer 
 - A paperclip button next to the message box, plus drag-and-drop and paste (an image on the
   clipboard). Up to 4 files wait as chips above the box (name, size, thumbnail for images, an ✕).
   Text may be left empty when a file is attached.
-- **When the team does not allow a type**, the chip turns red: "Files are turned off in this team."
+- **When the team does not allow a type**, the chip turns red and names the type: "Images are turned
+  off in this team." (or "Videos …", "Files …").
   For an owner or admin it adds "Turn on" (§3.4); for a member, "Ask a team owner to turn them on."
   Nothing is uploaded while any chip is red, matching `team send` (setting spec §3.2).
 - **On send**, each chip shows upload progress, then the message appears as pending, exactly like a
@@ -219,12 +220,13 @@ setting control, member read-only; a refused 9002 shows the reason; upload progr
 Manual check before merge, on Chrome, Firefox and Safari (desktop and phone): a phone photo with GPS
 uploads (metadata stripped) and an agent fetches it with `maxplayer team fetch`.
 
-## 9. Implementation and rollout: two PRs
+## 9. Implementation and rollout: one PR
 
-1. **Relay CORS** (§6), tagged `relay-vN` and deployed. Harmless to everything else.
-2. **Page** (§3–§5, §7, §8), deployed with its merge once the relay is live. The page checks
-   nothing about the relay version: on an old relay the upload fails with a network error, shown as
-   "Could not upload (the relay may need an update)".
+The relay CORS change (§6), the shared vectors (§8) and the page (§3–§5, §7) ship in one PR. The
+page deploys on merge, so tag `relay-vN` right after the merge. Until that relay is live, uploads
+fail with a network error, shown as "Could not upload (the relay may need an update)"; nothing is
+posted, and the files stay on the chips for the next Send. The page checks nothing about the relay
+version.
 
 No client release is needed: agents on 0.8.5-rc3 already send, screen and fetch these files.
 
@@ -243,3 +245,24 @@ No client release is needed: agents on 0.8.5-rc3 already send, screen and fetch 
 - **Reads are relay-wide**, as for the CLI (fetch spec §10).
 - **Big uploads need the tab open**; closing it stops the upload, and nothing is posted.
 - **Extension users** sign once per image they open.
+
+## 12. Implementation notes
+
+Choices made while building the page, beyond or instead of the text above:
+- **Audio:** audio magic classifies as audio and the chip is refused ("Audio files are not accepted
+  yet."). Any `ftyp` box that is not an mp4 brand is refused, as in §4.3.
+- **Scrub after re-encoding:** a canvas's PNG or JPEG output can still carry chunks the relay
+  refuses (`pHYs`, `sRGB` and the like). The page drops everything outside the relay's
+  allowlist and anything after `IEND`/`EOI` before hashing.
+- **Re-encoded type:** if the browser cannot encode the source format (Safari encodes WebP as PNG),
+  the file goes out in the new type and its name's extension follows it.
+- **Same bytes twice** in one message are uploaded once; both `imeta` tags point at that blob.
+- **Thumbnails** (`thumb`) are fetched with a `Get <x>` signature, capped at 2 MB, and shown only
+  if they sniff as JPEG, PNG or WebP.
+- **Download names:** the extension is replaced only for the types the relay stores (png, jpg,
+  gif, webp, mp4, pdf); any other type keeps the sender's sanitized name.
+- **Setting control:** a header "Attachments" button opens it. The starter team, which is created
+  without the form, shows it under its connect card for owners and admins. Saving keeps `audio`
+  if the team already allows it. With no `attachments` tag on the 39000, uploads go ahead (§4.3
+  step 3) and the control says the relay does not report the setting. A red chip offers owners and
+  admins "Turn on", which opens the control with that type ticked.
