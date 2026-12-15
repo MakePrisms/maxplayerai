@@ -476,7 +476,7 @@ export class ChatPage {
     for (const e of events) this.memberEvents.set(e.id, e);
     this.recompute();
     this.updateStarter();
-    if (this.memberEvents.size !== known) this.renderRoomHeader();
+    if (this.memberEvents.size !== known) this.renderHeaderQuietly();
     this.scheduleStarterRead(channel, 15000);
   }
 
