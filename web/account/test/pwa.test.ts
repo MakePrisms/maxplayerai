@@ -38,6 +38,35 @@ test("iPhone gets manual steps, not a dead Install confirmation", () => {
   assert.ok(dialog.querySelector("button")!.hidden);
 });
 
+test("a browser tab stages waiting and newly installed updates without a prompt or reload", async () => {
+  const win = new TestWindow();
+  const messages: string[] = [];
+  let reloads = 0;
+  const worker = (state: string) => Object.assign(new win.EventTarget(), {
+    state, postMessage(data: string) { messages.push(data); },
+  });
+  const reg = Object.assign(new win.EventTarget(), {
+    active: {}, waiting: worker("installed"), installing: worker("installing"), update: async () => {},
+  });
+  const doc = win.document;
+  await registerChatWorker({
+    document: doc, location: { reload: () => reloads++ },
+    navigator: { serviceWorker: { register: async () => reg } },
+  } as unknown as Window, false);
+  assert.ok(!doc.querySelector(".chat-update"));
+  assert.deepEqual(messages, ["activate"]);
+  reg.waiting.state = "activated";
+  reg.waiting.dispatchEvent(new win.Event("statechange"));
+  reg.installing.state = "installed";
+  reg.waiting = reg.installing;
+  reg.installing.dispatchEvent(new win.Event("statechange"));
+  assert.deepEqual(messages, ["activate", "activate"]);
+  Object.defineProperty(doc, "visibilityState", { value: "visible" });
+  doc.dispatchEvent(new win.Event("visibilitychange"));
+  assert.ok(!doc.querySelector(".chat-update"));
+  assert.equal(reloads, 0);
+});
+
 test("Later defers until foreground; reload waits for activation", async () => {
   const win = new TestWindow();
   let updates = 0, reloads = 0, messages = 0;
@@ -52,13 +81,13 @@ test("Later defers until foreground; reload waits for activation", async () => {
   await registerChatWorker({
     document: win.document, location: { reload: () => reloads++ },
     navigator: { serviceWorker: { register: async () => reg } },
-  } as unknown as Window);
+  } as unknown as Window, true);
   const doc = win.document;
   reg.waiting = worker;
   worker.state = "installed";
   worker.dispatchEvent(new win.Event("statechange"));
   doc.querySelector(".chat-update button:last-child")!.dispatchEvent(new win.Event("click"));
-  assert.equal(doc.querySelector(".chat-update"), null);
+  assert.ok(!doc.querySelector(".chat-update"));
   Object.defineProperty(doc, "visibilityState", { value: "visible" });
   doc.dispatchEvent(new win.Event("visibilitychange"));
   assert.equal(updates, 1);

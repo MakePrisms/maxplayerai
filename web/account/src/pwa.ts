@@ -52,7 +52,7 @@ export function installButton(win: Window): HTMLButtonElement {
   return button;
 }
 
-export async function registerChatWorker(win: Window): Promise<void> {
+export async function registerChatWorker(win: Window, standalone: boolean): Promise<void> {
   const sw = win.navigator.serviceWorker;
   if (!sw) return;
   const registration = await sw.register("/chat-worker.js", { scope: "/chat", updateViaCache: "none" });
@@ -60,6 +60,12 @@ export async function registerChatWorker(win: Window): Promise<void> {
   let notice: HTMLElement | undefined;
   function offer(worker: ServiceWorker) {
     if (!registration.active || worker.state !== "installed") return;
+    // The worker serves a cached shell. Make the next navigation fresh without
+    // interrupting drafts or uploads in this tab (or reloading any other client).
+    if (!standalone) {
+      worker.postMessage("activate");
+      return;
+    }
     notice?.remove();
     const reload = h(doc, "button", { type: "button", class: "btn sm primary" }, "Reload");
     notice = h(doc, "div", { class: "chat-update", role: "status" }, "Update available", reload,

@@ -17,7 +17,10 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
   not account navigation or stored history. Restore connectivity and verify recovery.
   Repeat while composing in a room; check disabled sends, unsent text, missed messages
   and no duplicates. Sign out and check session drafts are removed.
-- [ ] Keep two chat tabs open across a second build. Return to the foreground, defer
-  the update, then reload on request. Verify only the requesting tab reloads and its
-  text draft survives. Check Cache Storage for only the new static shell; test a failed
+- [ ] Keep two normal chat tabs open across a second build. Return to the foreground.
+  Neither should prompt or reload automatically. Verify the next manual refresh uses
+  the new build and the other tab keeps its draft.
+- [ ] With only the installed app open, deploy another build. Defer the update, then
+  reload on request after returning to the foreground. Verify the text draft survives.
+  Check Cache Storage for only the new static shell; test a failed
   install with a mismatched asset and verify the previous shell remains usable.
