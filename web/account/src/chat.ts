@@ -258,7 +258,17 @@ export class ChatPage {
     this.env.doc.title = "Chat · Maxplayer";
   }
 
+  private resumeStart = (): void => { if (!this.stopped) void this.start(); };
+
   async start(): Promise<void> {
+    const win = this.env.doc.defaultView;
+    win?.removeEventListener("online", this.resumeStart);
+    if (win?.navigator.onLine === false) {
+      win.addEventListener("online", this.resumeStart, { once: true });
+      return this.card("You’re offline",
+        this.el("p", {}, "Chat will reconnect automatically. Messages need a connection and are not stored in the offline app."),
+        this.el("button", { type: "button", class: "btn", onclick: this.resumeStart }, "Try again"));
+    }
     this.skeleton();
     let key;
     try {
@@ -291,6 +301,7 @@ export class ChatPage {
       self = null;
     }
     if (!self) {
+      win?.addEventListener("online", this.resumeStart, { once: true });
       return this.card("Could not reach the relay", this.el("p", {}, "The relay's information page did not answer, so this page cannot tell which team lists to trust. Check your connection and try again."),
         this.el("button", { type: "button", class: "btn", onclick: () => void this.start() }, "Try again"));
     }
@@ -345,6 +356,7 @@ export class ChatPage {
       this.stateLine.textContent = "";
     }
     if (s === "not-member") return this.toAccount();
+    if (this.room) this.refreshSend(this.room.channel);
   }
 
   // ---------------------------------------------------------------- teams (§5.2)
@@ -1073,8 +1085,11 @@ export class ChatPage {
     const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: this.composePlaceholder(channel), "aria-label": "Message",
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
+    box.value = this.env.session.getItem(this.draftKey(channel)) ?? "";
+    box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
+      if (this.connState !== "online") return;
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
@@ -1098,6 +1113,7 @@ export class ChatPage {
       }
       err.hidden = true;
       box.value = "";
+      this.saveDraft(channel, "");
       void this.send(channel, text);
     };
     // A picture on the clipboard joins the files instead of pasting nothing.
@@ -1419,13 +1435,25 @@ export class ChatPage {
     return null;
   }
 
+  private draftKey(channel: string): string {
+    return "maxplayer-draft:" + this.me + ":" + channel;
+  }
+
+  // Session only: keep text across room changes and updates, never enqueue a send.
+  private saveDraft(channel: string, text: string): void {
+    try {
+      if (text) this.env.session.setItem(this.draftKey(channel), text);
+      else this.env.session.removeItem(this.draftKey(channel));
+    } catch { /* Storage full: leave the live composer usable. */ }
+  }
+
   /** Send's label and state follow the files: "Uploading…" while they go up. */
   private refreshSend(channel: string): void {
     if (this.room?.channel !== channel) return;
     const button = this.composer?.querySelector<HTMLButtonElement>("#send-button");
     if (!button) return;
     const busy = this.sendingFiles.has(channel);
-    button.disabled = busy;
+    button.disabled = busy || this.connState !== "online";
     button.textContent = busy ? "Uploading…" : "↑";
     button.setAttribute("aria-label", busy ? "Uploading…" : "Send");
   }
@@ -1447,7 +1475,10 @@ export class ChatPage {
       return;
     }
     // The box is emptied only now, and only if it still holds what was sent.
-    if (box.value === text || (!text && !box.value.trim())) box.value = "";
+    if (box.value === text || (!text && !box.value.trim())) {
+      box.value = "";
+      if (this.env.session.getItem(this.draftKey(channel)) === text) this.saveDraft(channel, "");
+    }
     await this.send(channel, text, imeta);
   }
 
@@ -1594,6 +1625,7 @@ export class ChatPage {
     const closing = this.addedExperts(channel).map((e) => this.dropExpertHere(channel, e, false));
     this.rosters.delete(channel);
     // The relay's next 39002 drops me; until it arrives, the team is hidden here.
+    this.saveDraft(channel, "");
     this.left.set(channel, event.created_at);
     this.teams = this.teams.filter((t) => t.channel !== channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
@@ -1614,6 +1646,7 @@ export class ChatPage {
   }
 
   stop(): void {
+    this.env.doc.defaultView?.removeEventListener("online", this.resumeStart);
     this.stopped = true;
     const viewport = this.env.doc.defaultView?.visualViewport;
     viewport?.removeEventListener("resize", this.fitViewport);
@@ -2116,6 +2149,7 @@ export class ChatPage {
       const caret = box.selectionStart ?? box.value.length;
       const insert = "@" + this.expertHandle(e) + " ";
       box.value = box.value.slice(0, at) + insert + box.value.slice(caret);
+      this.saveDraft(channel, box.value);
       const to = at + insert.length;
       box.setSelectionRange(to, to);
       close();

@@ -1410,3 +1410,40 @@ test("installed chat without a key explains recovery before leaving chat", async
   assert.deepEqual(h.navigated, ["/"]);
   assert.equal(h.env.session.getItem(RETURN_KEY), "/chat");
 });
+
+test("a draft stays in its team through disconnection and clears on send", async () => {
+  const w = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]));
+  } });
+  const { h, page } = w;
+  const box = () => h.q<HTMLTextAreaElement>("#compose");
+  await h.until(() => h.qa("#compose").length > 0, "composer");
+  box().value = "still typing";
+  box().dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+  page.open(TEAM2);
+  assert.equal(box().value, "");
+  page.open(TEAM);
+  assert.equal(box().value, "still typing");
+  h.relay.dropAll();
+  await h.until(() => /Reconnecting/.test(h.text()), "offline");
+  assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
+  submit(h.q("form.send"));
+  assert.equal(box().value, "still typing");
+  await h.until(() => !h.q<HTMLButtonElement>("#send-button").disabled, "reconnected");
+  submit(h.q("form.send"));
+  assert.equal(h.env.session.getItem("maxplayer-draft:" + w.me + ":" + TEAM), null);
+  page.stop();
+});
+
+test("cold offline launch stays on the cached page and resumes once online", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const page = new ChatPage(chatEnv(h));
+  Object.defineProperty(h.window.navigator, "onLine", { value: false, configurable: true });
+  await page.start();
+  assert.match(h.text(), /offline/);
+  assert.deepEqual(h.navigated, []);
+  Object.defineProperty(h.window.navigator, "onLine", { value: true });
+  h.window.dispatchEvent(new h.window.Event("online"));
+  await h.until(() => h.navigated.length === 1, "resume");
+  assert.deepEqual(h.navigated, ["/"]);
+});

@@ -64,3 +64,19 @@ for (const [page, script] of [["index.html", "account.js"], ["chat.html", "chat.
   writeFileSync(join(dist, page), stamped);
 }
 console.log(`stamped assets ?v=${stamp}`);
+
+// Pin the complete chat shell, not the account page or any runtime requests.
+const manifest = JSON.parse(readFileSync(join(dist, "manifest.webmanifest"), "utf8"));
+const files = {};
+for (const path of [
+  "/chat", "/chat.js?v=" + stamp, "/account.css?v=" + stamp,
+  "/fonts/instrument-sans-normal-latin.woff2", "/fonts/work-sans-italic-logo.woff2",
+  "/manifest.webmanifest", "/favicon-32.png", "/apple-touch-icon.png",
+  ...manifest.icons.map(icon => icon.src),
+]) {
+  const file = path === "/chat" ? "chat.html" : path.split("?")[0];
+  files[path] = "sha256-" + createHash("sha256").update(readFileSync(join(dist, file))).digest("base64");
+}
+const version = createHash("sha256").update(JSON.stringify(files)).digest("hex").slice(0, 20);
+const worker = readFileSync(join(root, "scripts/chat-worker.js"), "utf8");
+writeFileSync(join(dist, "chat-worker.js"), worker.replace("__CHAT_SHELL__", JSON.stringify({ version, files })));
