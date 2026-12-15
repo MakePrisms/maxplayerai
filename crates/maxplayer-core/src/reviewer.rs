@@ -1600,6 +1600,16 @@ async fn team_review(
     let cached = cache_key.as_deref().map_err(Clone::clone).and_then(|k| store.lookup_ok(k));
     if let Ok(Some(event)) = cached {
         if crate::review::wire::verify(&event, &keys.public_key(), subject).is_ok() {
+            if subject.kind == TEAM_ATTACHMENT_SUBJECT_KIND {
+                // One line per attachment request, so a repeat answered from the cache (no download,
+                // no provider call) is visible next to the fresh checks.
+                crate::opline!(
+                    "reviewer: attachment result=cache_hit subject={} x={} requester={}",
+                    subject.event,
+                    subject.commit.as_deref().unwrap_or_default(),
+                    request.pubkey.to_hex()
+                );
+            }
             publish_or_log(client, relay, keys, &event, Some(&recipients), request).await;
             return;
         }
@@ -1633,11 +1643,17 @@ async fn team_review(
             }
         }
         publish_or_log(client, relay, keys, &event, Some(&recipients), request).await;
+        // result=checked: this request ran a fresh check. status is ok (passed or refused, by the
+        // probability in the verdict) or error with its code; the download and provider-call lines
+        // above it say whether the file was fetched and how many classifier calls were made.
         crate::opline!(
-            "reviewer: review_wall_ms={} subject_kind={} subject={}",
-            started.elapsed().as_millis(),
-            subject.kind,
-            subject.event
+            "reviewer: attachment result=checked subject={} x={} requester={} status={} code={} review_wall_ms={}",
+            subject.event,
+            review.input_sha256,
+            request.pubkey.to_hex(),
+            review.status,
+            review.error_code.as_deref().unwrap_or("-"),
+            started.elapsed().as_millis()
         );
         return;
     }

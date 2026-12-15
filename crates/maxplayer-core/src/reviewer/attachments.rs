@@ -128,15 +128,20 @@ pub(super) async fn screen(
         }
         Ok(())
     };
+    let mut provider_calls = 0usize;
+    let frames = prepared.frames.len();
     if let Some(text) = prepared.text {
         let plan = text_plan(&context, subject, text, &config.model, std_deadline).await?;
         take(plan.classify(provider, subject, deadline).await?)?;
+        provider_calls += 1;
     }
     for batch in pack(&prepared.frames) {
         let (content_type, body) = image_request(&context, batch, &config.model)?;
         take(provider.classify_images_until(subject, &body, &content_type, deadline).await?)?;
+        provider_calls += 1;
     }
     // Nothing that could be screened (an animation without frames): unreadable, not retryable.
+    crate::opline!("reviewer: attachment screened x={x} frames={frames} provider_calls={provider_calls}");
     worst.ok_or_else(|| "unsupported_input".into())
 }
 
@@ -207,6 +212,7 @@ async fn download(
     if !sniff_matches(&head, &imeta.mime) {
         return Err("input_integrity".into());
     }
+    crate::opline!("reviewer: attachment downloaded x={} bytes={}", imeta.sha256, imeta.size);
     Ok(file)
 }
 
