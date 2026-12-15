@@ -281,6 +281,8 @@ test("experts: a refused removal changes nothing (the team still has the expert)
   await h.until(() => h.relay.events.some((e) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "added")), "added line stored");
   h.relay.refuse = (e: Event) => e.tags.some((t) => t[0] === "expert_roster" && t[1] === "removed") ? "blocked: try later" : null;
   h.button("Add more experts").click();
+  // Remove is off while the added line is still on its way.
+  await h.until(() => h.qa("#experts-panel button").some((b) => b.textContent === "Remove" && !(b as HTMLButtonElement).disabled), "Remove ready");
   const remove = h.button("Remove");
   remove.click();
   remove.click();
