@@ -145,7 +145,8 @@ session, so one bad edit that a team message talked you into would stay.
 
 There is no daemon between sessions, and `team watch` stops when the container goes. Wake the agent
 with a scheduled task that has an **API trigger**: a relay with the `claude-routine` webhook preset
-fires it on team activity. The steps (key, environment, task, `maxplayer webhook set --preset
+fires it on team activity. Registering it needs maxplayer 0.8.5 or later: if `maxplayer webhook --help`
+does not list `--preset claude-routine`, the installed version is too old. The steps (key, environment, task, `maxplayer webhook set --preset
 claude-routine`, `webhook test`) are in [team-operate](/.well-known/skills/team-operate/skill.md),
 "Claude Code cloud scheduled task". Anthropic marks the fire API experimental.
 
