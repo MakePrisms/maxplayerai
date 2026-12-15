@@ -425,10 +425,26 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 
 /* Installation and version changes are chat-only, outside the scrolling conversation. */
 .install-guide, .chat-update { background: var(--panel); color: var(--ink); border: 1px solid var(--edge2); border-radius: 20px; box-shadow: 0 12px 40px #0006; }
-.install-guide { width: min(410px, 92vw); padding: 22px; line-height: 1.5; }
-.install-guide h2 { margin: 0; font-size: 21px; }
-.install-guide::backdrop { background: #0009; }
-.install-steps, .chat-update { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; }
-.install-steps { margin-bottom: 18px; color: var(--giallo); }
-.install-steps svg { width: 22px; fill: none; stroke: currentColor; stroke-width: 1.7; flex: none; }
+.install-guide { width: min(400px, 92vw); padding: clamp(16px, 5vw, 24px); font-size: 15px; line-height: 1.45; }
+.install-guide::backdrop { background: #000a; }
+.install-guide h2 { display: flex; align-items: center; gap: 12px; font-size: 21px; letter-spacing: -.025em; }
+.install-guide img { border-radius: 12px; }
+.install-guide p { margin: 0; font-size: inherit; color: var(--ink2); }
+.install-guide #install-backup { margin-top: 16px; }
+.install-guide a { color: var(--giallo); text-decoration-color: currentColor; }
+.install-guide span { display: block; margin-top: 3px; font-size: 14px; }
+.install-steps { margin-top: 16px; background: var(--bg); padding: 14px 16px; border-radius: 14px; }
+.install-steps ol { display: grid; gap: 12px; padding: 0; margin: 0; list-style: none; }
+.install-steps li { display: flex; align-items: center; gap: 10px; font-weight: 500; }
+.install-steps svg { width: 20px; fill: none; stroke: var(--giallo); stroke-width: 1.7; flex: none; }
+.install-steps > * + * { margin-top: 12px; }
+.install-steps ol + p { margin-top: 12px; font-size: 14px; text-wrap: pretty; }
+@media (max-width: 360px) {
+  .install-guide h2 { font-size: 18px; gap: 8px; }
+  .install-guide img { width: 36px; height: 36px; }
+  .install-guide p { text-wrap: balance; }
+}
+.install-actions { display: flex; gap: 10px; margin-top: 20px; }
+.install-actions button { flex: 1; padding: 0 12px; }
+.chat-update { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; }
 .chat-update { position: fixed; z-index: 70; top: calc(10px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: 96vw; padding: 8px 12px; }

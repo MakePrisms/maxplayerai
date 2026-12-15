@@ -20,7 +20,9 @@ test("install waits for browser support and a separate confirmation after backup
   assert.ok(dialog.open);
   assert.match(dialog.textContent, /Back up your key/);
   assert.equal(prompts, 0);
-  dialog.querySelector("button")!.click();
+  assert.equal(dialog.querySelector("a")!.getAttribute("href"), "/account");
+  assert.ok(dialog.querySelector(".install-steps")!.hasAttribute("hidden"));
+  dialog.querySelector("button:last-child")!.dispatchEvent(new win.Event("click"));
   assert.equal(prompts, 1);
   win.dispatchEvent(new win.Event("appinstalled"));
   assert.ok(button.hidden);
@@ -34,8 +36,11 @@ test("iPhone gets manual steps, not a dead Install confirmation", () => {
   assert.ok(!button.hidden);
   button.click();
   const dialog = win.document.querySelector("dialog")!;
-  assert.match(dialog.textContent, /Share, then Add to Home Screen/);
-  assert.ok(dialog.querySelector("button")!.hidden);
+  assert.deepEqual([...dialog.querySelectorAll("li")].map(li => li.textContent), ["Tap Share", "Add to Home Screen"]);
+  assert.match(dialog.textContent, /sign in again/);
+  assert.ok(dialog.querySelector("button:last-child")!.hasAttribute("hidden"));
+  dialog.querySelector("button")!.click();
+  assert.ok(!dialog.open);
 });
 
 test("Later defers until foreground; reload waits for activation", async () => {
@@ -75,4 +80,14 @@ test("non-Safari iPhone users get an explicit handoff", () => {
   Object.defineProperty(win.navigator, "userAgent", { value: "iPhone CriOS/120" });
   installButton(win as unknown as Window).click();
   assert.match(win.document.querySelector("dialog")!.textContent, /Open this page in Safari first/);
+});
+
+test("Mac Safari shows only the Dock instructions", () => {
+  const win = new TestWindow();
+  Object.defineProperty(win.navigator, "userAgent", { value: "Macintosh Version/18.0 Safari/605.1.15" });
+  installButton(win as unknown as Window).click();
+  const dialog = win.document.querySelector("dialog")!;
+  assert.match(dialog.textContent, /File → Add to Dock/);
+  assert.doesNotMatch(dialog.textContent, /Home Screen|iPhone|iPad/);
+  assert.ok(dialog.querySelector("button:last-child")!.hasAttribute("hidden"));
 });
