@@ -75,6 +75,9 @@ pub enum StartupStep {
     MeshInitialReconcile,
     /// Repair large NIP-29 channel roster snapshots.
     LargeRosterReconcile,
+    /// MAXPLAYER: re-sign kind:39000 whose `attachments` tag is not the set
+    /// the relay enforces.
+    AttachmentMetadataReconcile,
     /// Bind the private health listener.
     HealthBind,
     /// Bind the public relay listener.
@@ -100,6 +103,7 @@ impl StartupStep {
         Self::MeshPublish,
         Self::MeshInitialReconcile,
         Self::LargeRosterReconcile,
+        Self::AttachmentMetadataReconcile,
         Self::HealthBind,
         Self::ListenerBind,
     ];
@@ -123,6 +127,7 @@ impl StartupStep {
             Self::MeshPublish => "mesh_publish",
             Self::MeshInitialReconcile => "mesh_initial_reconcile",
             Self::LargeRosterReconcile => "large_roster_reconcile",
+            Self::AttachmentMetadataReconcile => "attachment_metadata_reconcile",
             Self::HealthBind => "health_bind",
             Self::ListenerBind => "listener_bind",
         }

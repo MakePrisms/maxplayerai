@@ -4578,6 +4578,56 @@ pub async fn reconcile_large_channel_member_snapshots(
     })
 }
 
+/// MAXPLAYER: re-sign every kind:39000 whose `attachments` tag is not the set
+/// the relay enforces (docs/specs/team-attachment-setting.md §2.3): a 39000
+/// signed before the relay had the setting (no tag), or before unset channels
+/// accepted the default (a bare tag). Clients read the tag literally, so a
+/// stale one would make them refuse files the relay accepts. Only the 39000 is
+/// re-signed. Idempotent: once a channel's 39000 matches, later starts skip it.
+pub async fn reconcile_channel_attachment_metadata(
+    state: &Arc<AppState>,
+) -> anyhow::Result<ReconcileSummary> {
+    let relay_pubkey = state.relay_keypair.public_key();
+    let candidates = state
+        .db
+        .list_channels_with_stale_attachments_metadata(&relay_pubkey.to_bytes())
+        .await?;
+    let relay_pubkey_hex = relay_pubkey.to_hex();
+    let mut repaired = 0usize;
+    let mut failed = 0usize;
+    for candidate in candidates {
+        let tenant = TenantContext::resolved(candidate.community_id, candidate.host.clone());
+        let result = emit_addressable_discovery_event(
+            &tenant,
+            state,
+            candidate.channel_id,
+            KIND_NIP29_GROUP_METADATA,
+            &relay_pubkey_hex,
+            |channel, members| {
+                Ok(buzz_db::channel::group_metadata_tags(channel, members)
+                    .into_iter()
+                    .map(Tag::parse)
+                    .collect::<Result<Vec<_>, _>>()?)
+            },
+        )
+        .await;
+        match result {
+            Ok(()) => repaired += 1,
+            Err(error) => {
+                failed += 1;
+                warn!(
+                    community_id = %candidate.community_id,
+                    host = %candidate.host,
+                    channel_id = %candidate.channel_id,
+                    %error,
+                    "channel attachment metadata reconciliation failed"
+                );
+            }
+        }
+    }
+    Ok(ReconcileSummary { repaired, failed })
+}
+
 /// Reconcile channels that exist in the DB but don't have kind:39000 events.
 ///
 /// This handles the case where channels were created via direct SQL inserts

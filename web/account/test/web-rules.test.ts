@@ -12,7 +12,7 @@ import { normalizeLabel } from "../src/label.ts";
 import { authTemplate, authorizationHeader } from "../src/nip98.ts";
 import { localSigner } from "../src/signer.ts";
 import { Registration } from "../src/api.ts";
-import { blossomAuth, blossomTemplate, classify, parseImeta, sanitizeFilename } from "../src/attachments.ts";
+import { allowedTypes, blossomAuth, blossomTemplate, classify, CLASSES, parseImeta, sanitizeFilename } from "../src/attachments.ts";
 import { INVITE_PUBKEY, leaveTemplate, memberList, messageTemplate, profileNames, removedChannels, teamList, teamName, validText } from "../src/teams.ts";
 
 const dir = new URL("../../../testdata/web-rules/", import.meta.url);
@@ -168,6 +168,15 @@ test("attachments.json blossom: the page builds the same kind 24242 (same id) as
     assert.ok(header.startsWith("Nostr "));
     assert.equal(ev.id, c.expected.id, c.why);
     assert.ok(verifyEvent(ev), c.why);
+  }
+});
+
+test("attachments.json setting: the page reads a team's allowed types from its 39000 as the CLI does (no tag: the default)", () => {
+  const { setting } = load("attachments.json");
+  assert.ok(setting.length >= 8);
+  for (const c of setting) {
+    const got = allowedTypes({ tags: [["d", "aaaaaaaa-0000-4000-8000-000000000001"], ...c.tags] });
+    assert.deepEqual(CLASSES.filter((t) => got.has(t)), c.expected, c.why);
   }
 });
 

@@ -980,6 +980,30 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
     }
     step.finish();
 
+    // MAXPLAYER: re-sign kind:39000s whose `attachments` tag is not the set
+    // the relay enforces (no tag, or a bare tag for a channel nobody set, which
+    // now accepts the default). Clients read the tag literally.
+    let mut step = StepTimer::start(StartupStep::AttachmentMetadataReconcile);
+    match buzz_relay::handlers::side_effects::reconcile_channel_attachment_metadata(&state).await {
+        Ok(summary) => {
+            if summary.failed > 0 {
+                step.degrade();
+            }
+            if summary.repaired > 0 || summary.failed > 0 {
+                info!(
+                    count = summary.repaired,
+                    failed = summary.failed,
+                    "channel attachment metadata reconciled on startup"
+                );
+            }
+        }
+        Err(error) => {
+            step.degrade();
+            tracing::warn!(%error, "channel attachment metadata startup reconciliation failed")
+        }
+    }
+    step.finish();
+
     // Emit kind:39000/39002 discovery events for channels that exist in the DB
     // but don't have corresponding events (e.g. seeded via direct SQL inserts).
     // Only runs when BUZZ_RECONCILE_CHANNELS=true (dev/CI environments).

@@ -14,6 +14,8 @@ export type Class = "image" | "video" | "audio" | "file";
 export const CLASSES: readonly Class[] = ["image", "video", "audio", "file"];
 /** The types the page offers in its setting control: audio waits for the relay (§3.4). */
 export const OFFERED: readonly Class[] = ["image", "video", "file"];
+/** What a team accepts until an owner or admin chooses (DEFAULT_ATTACHMENT_TYPES, relay and CLI). */
+export const DEFAULT_ALLOWED: readonly Class[] = ["image", "video", "file"];
 
 /** Files per message (MAX_PER_MESSAGE). */
 export const MAX_PER_MESSAGE = 4;
@@ -514,13 +516,15 @@ export function imetaTag(d: Descriptor, filename: string, relay: string): string
 // ---------------------------------------------------------------- the team setting (setting spec §2)
 
 /**
- * The team's allowed types from the relay's 39000: the known values its `attachments` tag lists.
- * No tag, or no 39000, is none: the relay treats a team without the setting as allowing nothing,
- * and a team's 39000 signed before the relay had the setting carries no tag.
+ * The team's allowed types from the relay's 39000: the known values its `attachments` tag lists
+ * (a bare tag is none). No tag, or no 39000 yet, is the default (DEFAULT_ALLOWED): the relay lets a
+ * team whose owner never chose accept image, video and file, and publishes that list; a team's
+ * 39000 signed before the relay had the setting carries no tag.
  */
 export function allowedTypes(meta: Pick<Event, "tags"> | undefined): Set<Class> {
   const tag = meta?.tags.find((t) => t[0] === "attachments");
-  return new Set((tag ?? []).slice(1).filter((v): v is Class => (CLASSES as readonly string[]).includes(v)));
+  if (!tag) return new Set(DEFAULT_ALLOWED);
+  return new Set(tag.slice(1).filter((v): v is Class => (CLASSES as readonly string[]).includes(v)));
 }
 
 /** Kind 9002 setting the team's types (`maxplayer team settings --attachments`), in the relay's order. */

@@ -1,7 +1,7 @@
 //! Shared web rules (docs/specs/web-team-chat.md §7.1) for the chat page: message text limits, how a
 //! team list, team names, member lists and profile names are read from relay events, and the
 //! attachment rules (docs/specs/web-chat-attachments.md §8: `imeta`, the upload classifier,
-//! file names and the Blossom kind 24242). The page
+//! file names, the Blossom kind 24242 and the team setting read from a 39000). The page
 //! (web/account) re-implements these in TypeScript; both sides read the same committed cases under
 //! `testdata/web-rules/`, so a rule changed on one side fails here or in
 //! `web/account/test/web-rules.test.ts` until the file and the other side match. CI never
@@ -11,7 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use maxplayer_core::team_attachments::{self as ta, Sniff};
-use maxplayer_team::{member_list, profile_names, removed_channels, team_name, validate_text, INVITE_PUBKEY};
+use maxplayer_team::{
+    member_list, profile_names, removed_channels, team_attachments, team_name, validate_text, INVITE_PUBKEY,
+};
 use nostr_sdk::prelude::{Event, EventBuilder, JsonUtil, Keys, Kind, SecretKey, Tag, Timestamp};
 use serde_json::{json, Value};
 
@@ -496,6 +498,34 @@ fn blossom_expected(case: &Value) -> Value {
     json!({ "id": e.id.to_hex(), "pubkey": e.pubkey.to_hex(), "kind": e.kind.as_u16(), "content": e.content, "created_at": e.created_at.as_secs(), "tags": tags })
 }
 
+/// One `setting` case: the tags of a relay-signed 39000 besides `d`.
+fn setting_cases() -> Vec<Value> {
+    let c = |why: &str, tags: Vec<Vec<&str>>| json!({ "why": why, "tags": tags });
+    vec![
+        c("no attachments tag: the default, as the relay enforces a team whose owner never chose", vec![vec!["name", "crew"]]),
+        c("a bare tag: none (an owner's explicit choice)", vec![vec!["attachments"]]),
+        c("the default list as the relay publishes it", vec![vec!["attachments", "image", "video", "file"]]),
+        c("values come back in the relay's order", vec![vec!["attachments", "file", "image"]]),
+        c("audio is kept when listed", vec![vec!["attachments", "audio"]]),
+        c("unknown and differently cased values are dropped", vec![vec!["attachments", "Image", "pdf", "video"]]),
+        c("only unknown values: none", vec![vec!["attachments", "sound"]]),
+        c("the first attachments tag counts", vec![vec!["attachments", "file"], vec!["attachments", "image"]]),
+    ]
+}
+
+/// What the CLI reads as the team's allowed types (`team_attachments`) from a relay-signed 39000
+/// with the case's tags.
+fn setting_expected(case: &Value) -> Value {
+    let relay = keys("01");
+    let channel = "aaaaaaaa-0000-4000-8000-000000000001";
+    let mut tags = vec![tag(&["d", channel])];
+    for t in case["tags"].as_array().expect("tags") {
+        tags.push(serde_json::from_value::<Vec<String>>(t.clone()).expect("tag"));
+    }
+    let event = ev(&relay, 39000, T, "", tags);
+    json!(team_attachments(&[event], &relay.public_key().to_hex(), channel).expect("metadata"))
+}
+
 fn attachments_file() -> Value {
     let with = |cases: Vec<Value>, key: &str, f: &dyn Fn(&Value) -> Value| -> Vec<Value> {
         cases
@@ -507,11 +537,12 @@ fn attachments_file() -> Value {
             .collect()
     };
     json!({
-        "about": "Team attachments in the browser chat (spec web-chat-attachments.md §8): imeta fields -> what maxplayer-core team_attachments::imetas reads (null = invalid, shown as [attachment, invalid] and never fetched), plus the thumb kept under is_local_thumb_url; leading bytes (hex) -> classify (the page sniffs a subset itself and must agree on these); file names -> sanitize_filename; fixed Blossom kind 24242 inputs (secret key 32 bytes of 02) -> the unsigned event and its id. Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
+        "about": "Team attachments in the browser chat (spec web-chat-attachments.md §8): imeta fields -> what maxplayer-core team_attachments::imetas reads (null = invalid, shown as [attachment, invalid] and never fetched), plus the thumb kept under is_local_thumb_url; leading bytes (hex) -> classify (the page sniffs a subset itself and must agree on these); file names -> sanitize_filename; fixed Blossom kind 24242 inputs (secret key 32 bytes of 02) -> the unsigned event and its id; the tags of a relay-signed 39000 -> the team's allowed types as maxplayer-team team_attachments reads them (no attachments tag is the default image, video, file; a bare tag is none), in the relay's order. Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
         "imeta": with(imeta_cases(), "expected", &imeta_expected),
         "classify": with(classify_cases(), "expected", &classify_expected),
         "filenames": with(filename_cases(), "expected", &|c| json!(ta::sanitize_filename(s(c, "name")))),
         "blossom": with(blossom_cases(), "expected", &blossom_expected),
+        "setting": with(setting_cases(), "expected", &setting_expected),
     })
 }
 
@@ -529,6 +560,7 @@ fn attachment_cases_match_the_cli_rules() {
     check("classify", 25, &classify_expected);
     check("filenames", 10, &|c| json!(ta::sanitize_filename(s(c, "name"))));
     check("blossom", 3, &blossom_expected);
+    check("setting", 8, &setting_expected);
     // The cases still cover what the spec asks for (§8).
     let imeta = file["imeta"].as_array().expect("imeta");
     assert!(imeta.iter().any(|c| c["expected"].is_null()) && imeta.iter().any(|c| !c["expected"].is_null()));

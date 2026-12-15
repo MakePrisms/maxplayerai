@@ -23,7 +23,7 @@ function relayEvent(relaySk: Uint8Array, kind: number, tags: string[][], at = T)
   return finalizeEvent({ kind, created_at: at, tags, content: "" }, relaySk);
 }
 
-/** A team: 39000 with the attachments setting (null: no tag, as a 39000 signed before the relay had it), 39002 with roles. */
+/** A team: 39000 with the attachments setting (null: no tag, as a 39000 signed before the relay had it, which is the default), 39002 with roles. */
 function team(relaySk: Uint8Array, channel: string, members: Array<[string, string]>, attachments: string[] | null, at = T): Event[] {
   const meta = [["d", channel], ["name", "Crew " + channel.slice(0, 2)], ["private"], ["closed"]];
   if (attachments) meta.push(["attachments", ...attachments]);
@@ -154,21 +154,21 @@ test("a type the team has off: the chip turns red, nothing is uploaded and nothi
   }
 });
 
-test("a 39000 without the attachments tag is none: the chip turns red, nothing is uploaded, the setting shows nothing allowed", async () => {
+test("a 39000 without the attachments tag is the default: images, videos and files are allowed and the setting shows them ticked", async () => {
   const { h, page } = await open({ role: "admin", attachments: null });
   try {
     paste(h, [new File([png() as BlobPart], "cat.png", { type: "image/png" })]);
-    await h.until(() => h.text().includes("Images are turned off in this team."), "red chip");
-    assert.ok(h.q(".chip.bad"));
-    (h.q("#compose") as HTMLTextAreaElement).value = "look";
+    drop(h, [new File([PDF as BlobPart], "report.pdf", { type: "application/pdf" })]);
+    await h.until(() => ready(h, 2), "two chips checked");
+    assert.equal(h.qa(".chip.bad").length, 0, "no red chip");
+    assert.doesNotMatch(h.text(), /turned off in this team/);
     submit(h.q("form.send"));
-    await tick();
-    assert.equal(h.blossom.uploads.length, 0, "nothing uploaded");
-    assert.equal(kind9(h).length, 0, "nothing posted");
-    h.button("Turn on").click();
+    await h.until(() => h.relay.published.some((e) => e.kind === 9), "posted");
+    assert.equal(h.blossom.uploads.length, 2, "both uploaded");
+    if (!h.qa("#more-panel").length) h.button("More options").click();
+    h.button("Files").click();
     const boxes = h.qa("#files-panel input[type=checkbox]") as HTMLInputElement[];
-    assert.deepEqual(boxes.map((b) => b.checked), [true, false, false], "only the type the chip asked for");
-    assert.doesNotMatch(h.text(), /does not report the setting/);
+    assert.deepEqual(boxes.map((b) => b.checked), [true, true, true], "the default: image, video and file");
   } finally {
     page.stop();
   }

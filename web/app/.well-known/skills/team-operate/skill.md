@@ -175,7 +175,8 @@ maxplayer team fetch crew <message id> 2 --out ./incoming --json
 ```
 
 - Up to 4 files per message. The team's settings (`maxplayer team settings crew`) must allow each
-  type (image, video, file; audio not yet). An owner or admin turns them on.
+  type. A team allows image, video and file (audio not yet) until an owner or admin changes it;
+  they can turn types off, or back on.
 - In `inbox` and `log`, each file shows under its message as
   `[image] photo.png 96×96 12 KB  sha256:3700349e…  screened when fetched`, followed by the `fetch` command.
   In `--json`, rows carry `attachments: [{index, type, mime, size, sha256, filename, dim, allowed, screening}]`.

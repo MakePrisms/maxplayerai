@@ -301,10 +301,12 @@ async fn send_checks_files_and_the_setting_before_uploading_anything() {
 }
 
 /// A team's 39000 signed before the relay had the setting carries no `attachments` tag. That is
-/// none, as the relay enforces it: `send --attach` refuses locally and uploads nothing.
-/// Mutation: read a missing tag as "upload and let the relay decide" → RED.
+/// the default (image, video, file), as the relay enforces a team whose setting was never chosen:
+/// `send --attach` uploads a video. A bare tag (an owner's explicit none) still refuses locally,
+/// with the enable command, and uploads nothing.
+/// Mutation: read a missing tag as none, or a bare tag as the default → RED.
 #[tokio::test]
-async fn send_reads_metadata_without_the_setting_tag_as_none() {
+async fn send_reads_metadata_without_the_setting_tag_as_the_default() {
     let mut w = World::new().await;
     let old = EventBuilder::new(Kind::Custom(CHANNEL_METADATA_KIND), "")
         .tags([Tag::parse(["d", CH]).unwrap(), Tag::parse(["name", "crew"]).unwrap()])
@@ -313,10 +315,15 @@ async fn send_reads_metadata_without_the_setting_tag_as_none() {
         .unwrap();
     w.client.send_event(&old).await.unwrap();
     w.go();
+    let sent = w.sender.send_with("crew", "look", &[w.file("clip.mp4", &mp4())]).await.unwrap();
+    assert_eq!(sent.attachments.len(), 1);
+    assert_eq!(w.media.puts.load(Ordering::SeqCst), 1, "uploaded");
+    w.setting(&[], 20).await;
+    w.go();
     let err = w.sender.send_with("crew", "look", &[w.file("photo.png", &png(1))]).await.unwrap_err().to_string();
     assert!(err.contains("image attachments are disabled in team crew"), "{err}");
     assert!(err.contains("maxplayer team settings crew --attachments image"), "{err}");
-    assert_eq!(w.media.puts.load(Ordering::SeqCst), 0, "nothing uploaded");
+    assert_eq!(w.media.puts.load(Ordering::SeqCst), 1, "nothing more uploaded");
 }
 
 #[tokio::test]
@@ -467,6 +474,30 @@ async fn downloads_are_verified_and_never_overwrite() {
     w.go();
     let got = w.reader.fetch("crew", &id, None, None).await.unwrap();
     assert_eq!(got.files.len(), 2, "{:?}", got.held);
+}
+
+/// `allowed` in `inbox` and `log` follows the last setting read: an older version's `None` (a
+/// 39000 without the tag) is the default, so an image is allowed and audio is not; an explicit set
+/// is taken as it is; a team never read shows no `allowed`.
+/// Mutation: read `None` as none, or as every type → RED.
+#[tokio::test]
+async fn inbox_allowed_reads_an_old_missing_setting_as_the_default() {
+    let w = World::new().await;
+    let x = "ab".repeat(32);
+    let event = w.post_raw(vec![imeta(&x, "png", "image/png", 10, "a.png"), imeta(&x, "mp3", "audio/mpeg", 10, "a.mp3")]);
+    let stored = Stored { channel: CH.into(), event, verdict: None, error: None };
+    let allowed = |setting: Option<Option<Vec<String>>>| {
+        let mut s = w.reader.load().unwrap();
+        s.attachment_settings.clear();
+        if let Some(setting) = setting {
+            s.attachment_settings.insert(CH.into(), setting);
+        }
+        w.reader.attachments(&s, &stored).iter().map(|a| a.allowed).collect::<Vec<_>>()
+    };
+    assert_eq!(allowed(Some(None)), [Some(true), Some(false)]);
+    assert_eq!(allowed(Some(Some(vec![]))), [Some(false), Some(false)]);
+    assert_eq!(allowed(Some(Some(vec!["audio".into()]))), [Some(false), Some(true)]);
+    assert_eq!(allowed(None), [None, None]);
 }
 
 #[test]

@@ -43,7 +43,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   list [--json]                        joined teams and follows
   members <team> [--json]              who is in the team now (the relay's member list): role,
                                        name, npub and when each was added
-  settings <team> [--json]             the attachment types the team accepts (the relay's setting)
+  settings <team> [--json]             the attachment types the team accepts (the relay's setting;
+                                       until an owner or admin chooses: image, video and file)
   settings <team> --attachments <types>
                                        owner/admin: accept exactly <types>, a comma list of image,
                                        video, audio and file, or none
@@ -1142,7 +1143,8 @@ mod tests {
     }
 
     /// MAXPLAYER: `settings` reads the attachment types from the relay-signed channel metadata
-    /// (no tag is none, a bare tag is none, a set; readable and --json); `--attachments` publishes
+    /// (no tag is the default image, video and file, a bare tag is none, a set; readable and
+    /// --json); `--attachments` publishes
     /// one kind 9002 with exactly the `h` and `attachments` tags and prints the set once the relay
     /// shows it; a bad list is a usage error that publishes nothing.
     /// Mutation: publish the list in the order given, or print unknown values → RED.
@@ -1178,11 +1180,11 @@ mod tests {
         };
 
         let (code, out, err) = settings(&[]);
-        assert_eq!((code, out.as_str()), (SUCCESS, "attachments: none\n"), "{err}");
+        assert_eq!((code, out.as_str()), (SUCCESS, "attachments: image, video, file\n"), "{err}");
         let (code, json, _) = settings(&["--json"]);
         assert_eq!(code, SUCCESS);
         let json: serde_json::Value = serde_json::from_str(&json).unwrap();
-        assert_eq!(json, serde_json::json!({"team": channel, "label": "crew", "attachments": []}));
+        assert_eq!(json, serde_json::json!({"team": channel, "label": "crew", "attachments": ["image", "video", "file"]}));
 
         publish_meta(&[], 10);
         assert_eq!(settings(&[]).1, "attachments: none\n");
