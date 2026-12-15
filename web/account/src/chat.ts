@@ -1542,6 +1542,11 @@ export class ChatPage {
   }
 
   private async resend(channel: string, out: Outgoing, roster: ReturnType<typeof readRoster>): Promise<void> {
+    const expert = roster ? this.catalog().find(x => x.pubkey === roster.pubkey) : undefined;
+    if (roster?.action === "added" && (!expert || !this.available(expert))) {
+      this.showError("This expert is not available for free right now.");
+      return;
+    }
     const prev = roster ? this.rosters.get(channel)?.get(roster.pubkey) : undefined;
     let event: Event | null;
     try {
@@ -1555,7 +1560,6 @@ export class ChatPage {
     this.outbox(channel).delete(out.event.id);
     if (await this.deliver(channel, event) && roster) {
       this.noteRoster(channel, [event], false);
-      const expert = this.catalog().find((x) => x.pubkey === roster.pubkey);
       if (expert && roster.action === "added") this.setLocal(channel, expert, true);
       // A removal the team now has: this browser's session with it ends too.
       if (expert && roster.action === "removed") await this.dropExpertHere(channel, expert);
@@ -1825,6 +1829,8 @@ export class ChatPage {
   }
 
   private setLocal(channel: string, e: Expert, on: boolean): void {
+    // Only official experts predate the team roster. Never persist a community Add, even on Retry.
+    if (on && this.sellers.has(e.pubkey)) return;
     const all = this.expertLists();
     const ids = this.localExperts(channel).filter((x) => x !== e.id);
     if (on) ids.push(e.id);
@@ -1867,7 +1873,7 @@ export class ChatPage {
       // Mine: the caller does what it changes here (removeExpert ends the session itself).
       if (!await this.deliver(channel, event)) return false;
       this.noteRoster(channel, [event], false);
-      if (action === "added" && !this.sellers.has(e.pubkey)) this.setLocal(channel, e, true);
+      if (action === "added") this.setLocal(channel, e, true);
       return true;
     } finally {
       this.rosterBusy.delete(busy);

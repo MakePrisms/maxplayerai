@@ -476,3 +476,35 @@ test("community: a copied official name cannot intercept an official mention", a
     assert.deepEqual(market.questions, ["community only"]);
   } finally { page.stop(); }
 });
+
+test("community: Retry rechecks free availability and never stores a local roster override", async () => {
+  const { h, page, market } = await open({ experts: () => [], profile: "Pixel", heartbeat: free });
+  try {
+    h.relay.refuse = e => e.tags.some(t => t[0] === "expert_roster") ? "try later" : null;
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-card strong").some(x => x.textContent === "Pixel"), "free seller");
+    h.button("Add Pixel @pixel-" + market.seller.slice(0, 12)).click();
+    await h.until(() => !!h.qa(".msg.roster.failed").length, "refused add");
+    h.relay.refuse = null;
+    const update = (tags: string[][], at: number) => h.relay.inject(finalizeEvent({ kind: 30340, created_at: at,
+      tags: [["d", "maxplayer-seller"], ...tags], content: "" }, market.sellerSk));
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    update([["rate", "20"], ["takes_payment", "sat"], ...free.slice(2)], T + 1);
+    await h.until(() => !h.qa(".expert-card").length, "no longer free");
+    h.button("Retry").click();
+    assert.match(h.q(".composer .error").textContent!, /not available for free/);
+    assert.equal(page.addedExperts(TEAM).length, 0);
+    assert.equal(h.relay.received.filter(e => e.tags.some(t => t[0] === "expert_roster")).length, 1);
+    update(free, T + 2);
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => !!h.qa(".expert-card").length, "available again");
+    h.button("Retry").click();
+    await added(h);
+    await h.until(() => !h.qa(".msg.roster.failed, .msg.pending").length, "stored");
+    assert.equal(page.addedExperts(TEAM)[0]?.pubkey, market.seller);
+    assert.equal((page as any).localExperts(TEAM).length, 0);
+  } finally { page.stop(); }
+});
