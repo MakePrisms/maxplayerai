@@ -2237,7 +2237,6 @@ export class ChatPage {
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    const n = this.official().length;
     return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),
@@ -2247,6 +2246,6 @@ export class ChatPage {
         this.renderRoomHeader();
         this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
         this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
-      } }, n === 1 ? "Browse experts" : "Browse " + n + " experts"));
+      } }, "Browse experts"));
   }
 }
