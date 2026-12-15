@@ -114,6 +114,8 @@ so the key is stored once and nothing is handed between them.
   pending invites first. The header opens Members, Experts and More (Files, Invite members,
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
   navigation. History and team lists scroll independently, keeping the composer in view.
+  Without a team link, open the most recently active previously opened team (sidebar order,
+  skipping pending invites). Incoming messages can reorder teams but never switch rooms.
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
   return to `/chat`. It has no signup code; its only registration-service call is the signed

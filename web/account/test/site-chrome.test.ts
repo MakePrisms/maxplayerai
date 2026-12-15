@@ -61,6 +61,21 @@ for (const page of ["index.html", "chat.html"]) {
   });
 }
 
+test("the account footer disappears while the chat skeleton takes over on desktop", () => {
+  // happy-dom caches sibling styles across class changes, so render each state afresh.
+  for (const chat of [false, true]) {
+    const win = new Window({ width: 1280 });
+    const doc = win.document;
+    doc.body.innerHTML = account("index.html").match(/<body>([\s\S]*?)<script/)![1]!;
+    if (chat) doc.getElementById("app")!.className = "chat-root";
+    const style = doc.createElement("style");
+    style.textContent = account("account.css");
+    doc.head.appendChild(style);
+    assert.equal(win.getComputedStyle(doc.getElementById("site-foot")!).display, chat ? "none" : "flex");
+    assert.equal(win.getComputedStyle(doc.querySelector(".nav")!).display, "flex");
+  }
+});
+
 test("the stylesheet's fonts are served from this origin", () => {
   const css = account("account.css");
   const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map((m) => m[1]!).filter(url => !url.startsWith("data:image/svg+xml,"));
