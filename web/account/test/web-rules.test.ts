@@ -1,6 +1,7 @@
 /**
  * The shared cases of spec §7.1 (testdata/web-rules/): the same files the Rust tests read
- * (crates/maxplayer-core/tests/web_rules.rs, crates/maxplayer-registration/tests/web_rules.rs).
+ * (crates/maxplayer-core/tests/web_rules.rs, crates/maxplayer-registration/tests/web_rules.rs,
+ * crates/maxplayer-team/tests/web_rules.rs; attachments.json: docs/specs/web-chat-attachments.md §8).
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -11,6 +12,7 @@ import { normalizeLabel } from "../src/label.ts";
 import { authTemplate, authorizationHeader } from "../src/nip98.ts";
 import { localSigner } from "../src/signer.ts";
 import { Registration } from "../src/api.ts";
+import { blossomAuth, blossomTemplate, classify, parseImeta, sanitizeFilename } from "../src/attachments.ts";
 import { INVITE_PUBKEY, leaveTemplate, memberList, messageTemplate, profileNames, removedChannels, teamList, teamName, validText } from "../src/teams.ts";
 
 const dir = new URL("../../../testdata/web-rules/", import.meta.url);
@@ -111,6 +113,62 @@ test("team.json: a relay that ignores the authors filter still cannot list a tea
   assert.equal(teamName(events, relay, a), "Ops Team");
   assert.equal(teamName(tampered, relay, a), undefined, "its signature no longer checks: no name at all, never Phish");
   assert.ok(!teamList(tampered, relay, me).some((t) => t.channel === a));
+});
+
+test("attachments.json imeta: the page reads every imeta as the CLI does (invalid ones never fetched)", () => {
+  const { imeta } = load("attachments.json");
+  assert.ok(imeta.length >= 30);
+  for (const c of imeta) {
+    const got = parseImeta(c.fields, c.relay);
+    if (c.expected === null) {
+      assert.equal(got, null, c.why);
+      continue;
+    }
+    assert.ok(got, c.why);
+    const { blurhash: _b, ...rest } = got!;
+    assert.deepEqual(rest, c.expected, c.why);
+  }
+});
+
+test("attachments.json classify: the page's sniff agrees with classify on every case", () => {
+  const { classify: cases } = load("attachments.json");
+  assert.ok(cases.length >= 25);
+  for (const c of cases) {
+    const got = classify(hexToBytes(c.hex));
+    if ("refused" in c.expected) {
+      assert.ok("refused" in got, c.why + ": refused before upload");
+      continue;
+    }
+    assert.ok("class" in got, c.why + ": accepted");
+    assert.equal(got.class, c.expected.class, c.why);
+    // The page names images and video exactly; other files are left to the relay's sniff.
+    if (got.class === "image" || got.class === "video") assert.equal(got.mime, c.expected.mime, c.why);
+  }
+});
+
+test("attachments.json filenames: sanitize_filename, byte for byte", () => {
+  const { filenames } = load("attachments.json");
+  assert.ok(filenames.length >= 10);
+  for (const c of filenames) assert.equal(sanitizeFilename(c.name), c.expected, c.why);
+});
+
+test("attachments.json blossom: the page builds the same kind 24242 (same id) as blossom_auth", async () => {
+  const { blossom } = load("attachments.json");
+  const signer = localSigner(hexToBytes("02".repeat(32)));
+  for (const c of blossom) {
+    const tmpl = blossomTemplate(c.verb, c.x, c.relay, c.created_at);
+    const unsigned = { ...tmpl, pubkey: signer.pubkey };
+    assert.deepEqual(unsigned.tags, c.expected.tags, c.why);
+    assert.equal(unsigned.content, c.expected.content, c.why);
+    assert.equal(unsigned.kind, c.expected.kind, c.why);
+    assert.equal(unsigned.pubkey, c.expected.pubkey, c.why);
+    assert.equal(getEventHash(unsigned), c.expected.id, c.why);
+    const header = await blossomAuth(signer, c.verb, c.x, c.relay, c.created_at);
+    const ev = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (ch) => ch.charCodeAt(0))));
+    assert.ok(header.startsWith("Nostr "));
+    assert.equal(ev.id, c.expected.id, c.why);
+    assert.ok(verifyEvent(ev), c.why);
+  }
 });
 
 test("the kind 9 the page sends is the one maxplayer team send makes: exactly [h, team] and the text", async () => {

@@ -1,0 +1,1100 @@
+{
+  "about": "Team attachments in the browser chat (spec web-chat-attachments.md §8): imeta fields -> what maxplayer-core team_attachments::imetas reads (null = invalid, shown as [attachment, invalid] and never fetched), plus the thumb kept under is_local_thumb_url; leading bytes (hex) -> classify (the page sniffs a subset itself and must agree on these); file names -> sanitize_filename; fixed Blossom kind 24242 inputs (secret key 32 bytes of 02) -> the unsigned event and its id. Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
+  "blossom": [
+    {
+      "created_at": 1796900000,
+      "expected": {
+        "content": "Upload 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "created_at": 1796900000,
+        "id": "138b6c05d12e5b13fb67a84afbcd76018cad896857eee526eaad42bdf8763d94",
+        "kind": 24242,
+        "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+        "tags": [
+          [
+            "t",
+            "upload"
+          ],
+          [
+            "x",
+            "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+          ],
+          [
+            "server",
+            "relay.maxplayer.ai"
+          ],
+          [
+            "expiration",
+            "1796900055"
+          ]
+        ]
+      },
+      "relay": "wss://relay.maxplayer.ai",
+      "verb": "upload",
+      "why": "an upload",
+      "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    },
+    {
+      "created_at": 1796900007,
+      "expected": {
+        "content": "Get 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "created_at": 1796900007,
+        "id": "79d513eae702ccfbdc2d1c9a14f8999da22981ff43b3437583ecf50372d43738",
+        "kind": 24242,
+        "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+        "tags": [
+          [
+            "t",
+            "get"
+          ],
+          [
+            "x",
+            "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+          ],
+          [
+            "server",
+            "relay.maxplayer.ai"
+          ],
+          [
+            "expiration",
+            "1796900062"
+          ]
+        ]
+      },
+      "relay": "wss://relay.maxplayer.ai",
+      "verb": "get",
+      "why": "a download",
+      "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    },
+    {
+      "created_at": 1796900000,
+      "expected": {
+        "content": "Get 9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef",
+        "created_at": 1796900000,
+        "id": "ce552005fcbf5d47ca5c776e09b6a894fb8a618dbffac37ec642861e50751ab5",
+        "kind": 24242,
+        "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+        "tags": [
+          [
+            "t",
+            "get"
+          ],
+          [
+            "x",
+            "9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef"
+          ],
+          [
+            "server",
+            "127.0.0.1:8080"
+          ],
+          [
+            "expiration",
+            "1796900055"
+          ]
+        ]
+      },
+      "relay": "ws://127.0.0.1:8080",
+      "verb": "get",
+      "why": "a relay on a port names host:port",
+      "x": "9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef"
+    },
+    {
+      "created_at": 1796900000,
+      "expected": {
+        "content": "Upload 9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef",
+        "created_at": 1796900000,
+        "id": "a2fb174fc23f837e1d99f211690dc82ebd5df0ac7821db5aacc78d0cbc89c38d",
+        "kind": 24242,
+        "pubkey": "4d4b6cd1361032ca9bd2aeb9d900aa4d45d9ead80ac9423374c451a7254d0766",
+        "tags": [
+          [
+            "t",
+            "upload"
+          ],
+          [
+            "x",
+            "9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef"
+          ],
+          [
+            "server",
+            "relay.example"
+          ],
+          [
+            "expiration",
+            "1796900055"
+          ]
+        ]
+      },
+      "relay": "wss://Relay.Example/",
+      "verb": "upload",
+      "why": "a trailing slash and uppercase host make no difference",
+      "x": "9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef"
+    }
+  ],
+  "classify": [
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/png"
+      },
+      "hex": "89504e470d0a1a0a0000000d49484452000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "PNG"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/jpeg"
+      },
+      "hex": "ffd8ffe000104a46494600",
+      "why": "JPEG (JFIF)"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/jpeg"
+      },
+      "hex": "ffd8ffe11234457869660000",
+      "why": "JPEG (Exif, straight off a camera)"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/gif"
+      },
+      "hex": "47494638396101000100",
+      "why": "GIF89a"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/gif"
+      },
+      "hex": "47494638376101000100",
+      "why": "GIF87a"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "mime": "image/webp"
+      },
+      "hex": "52494646240000005745425056503820",
+      "why": "WebP"
+    },
+    {
+      "expected": {
+        "class": "video",
+        "mime": "video/mp4"
+      },
+      "hex": "000000106674797069736f6d00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "mp4, isom"
+    },
+    {
+      "expected": {
+        "class": "video",
+        "mime": "video/mp4"
+      },
+      "hex": "00000014667479706d7034320000000069736f6d0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "mp4, mp42"
+    },
+    {
+      "expected": {
+        "class": "video",
+        "mime": "video/mp4"
+      },
+      "hex": "00000014667479707a7a7a7a000000006d7034320000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "an mp4 brand among the compatible ones"
+    },
+    {
+      "expected": {
+        "refused": "video/quicktime"
+      },
+      "hex": "00000010667479707174202000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "QuickTime mov"
+    },
+    {
+      "expected": {
+        "refused": "image/heif"
+      },
+      "hex": "000000146674797068656963000000006d6966310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "HEIC (an iPhone photo)"
+    },
+    {
+      "expected": {
+        "refused": "image/avif"
+      },
+      "hex": "000000146674797061766966000000006d6966310000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "AVIF"
+    },
+    {
+      "expected": {
+        "refused": "audio/m4a"
+      },
+      "hex": "00000010667479704d34412000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "M4A audio in an ftyp box"
+    },
+    {
+      "expected": {
+        "refused": "video/webm"
+      },
+      "hex": "1a45dfa3934282887765626d",
+      "why": "WebM"
+    },
+    {
+      "expected": {
+        "refused": "image/bmp"
+      },
+      "hex": "424d360000000000000036000000",
+      "why": "BMP"
+    },
+    {
+      "expected": {
+        "refused": "image/tiff"
+      },
+      "hex": "49492a000800000000000000",
+      "why": "TIFF, little endian"
+    },
+    {
+      "expected": {
+        "refused": "image/tiff"
+      },
+      "hex": "4d4d002a0000000800000000",
+      "why": "TIFF, big endian"
+    },
+    {
+      "expected": {
+        "refused": "image/vnd.adobe.photoshop"
+      },
+      "hex": "3842505300010000",
+      "why": "Photoshop"
+    },
+    {
+      "expected": {
+        "refused": "image/vnd.microsoft.icon"
+      },
+      "hex": "0000010001001010",
+      "why": "an icon"
+    },
+    {
+      "expected": {
+        "refused": "video/x-msvideo"
+      },
+      "hex": "5249464624000000415649204c495354",
+      "why": "AVI"
+    },
+    {
+      "expected": {
+        "refused": "video/x-flv"
+      },
+      "hex": "464c56010500000009",
+      "why": "Flash video"
+    },
+    {
+      "expected": {
+        "refused": "application/vnd.microsoft.portable-executable"
+      },
+      "hex": "4d5a900003000000",
+      "why": "a Windows executable"
+    },
+    {
+      "expected": {
+        "refused": "application/x-executable"
+      },
+      "hex": "7f454c46020101000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "why": "a Linux executable"
+    },
+    {
+      "expected": {
+        "refused": "application/x-mach-binary"
+      },
+      "hex": "cffaedfe07000001",
+      "why": "a Mac executable (64-bit)"
+    },
+    {
+      "expected": {
+        "refused": "application/x-mach-binary"
+      },
+      "hex": "feedface00000012",
+      "why": "a Mac executable (32-bit, big endian)"
+    },
+    {
+      "expected": {
+        "class": "audio",
+        "mime": "audio/mpeg"
+      },
+      "hex": "49443303000000000000",
+      "why": "MP3 with ID3"
+    },
+    {
+      "expected": {
+        "class": "audio",
+        "mime": "audio/ogg"
+      },
+      "hex": "4f6767530002000000000000",
+      "why": "Ogg"
+    },
+    {
+      "expected": {
+        "class": "audio",
+        "mime": "audio/x-flac"
+      },
+      "hex": "664c614300000022",
+      "why": "FLAC"
+    },
+    {
+      "expected": {
+        "class": "audio",
+        "mime": "audio/x-wav"
+      },
+      "hex": "524946462400000057415645666d7420",
+      "why": "WAV"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "mime": "application/pdf"
+      },
+      "hex": "255044462d312e370a",
+      "why": "PDF"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "mime": "application/zip"
+      },
+      "hex": "504b0304140000000800",
+      "why": "ZIP"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "mime": "application/octet-stream"
+      },
+      "hex": "68656c6c6f2c20706c61696e2074657874",
+      "why": "plain text"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "mime": "application/octet-stream"
+      },
+      "hex": "",
+      "why": "an empty file"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "mime": "application/octet-stream"
+      },
+      "hex": "7f454c46020101",
+      "why": "a short ELF header is not an executable to infer"
+    }
+  ],
+  "filenames": [
+    {
+      "expected": "report.pdf",
+      "name": "report.pdf",
+      "why": "a plain name"
+    },
+    {
+      "expected": ".._.._etc_passwd_x",
+      "name": "../../etc/passwd\\x",
+      "why": "slashes and backslashes"
+    },
+    {
+      "expected": "a_b_c_[31md_e_f.png",
+      "name": "a\u0000b\u0007c\u001b[31mdef.png",
+      "why": "control characters (C0, DEL, C1)"
+    },
+    {
+      "expected": "line_one_x.txt",
+      "name": "line\none\tx.txt",
+      "why": "newlines and tabs"
+    },
+    {
+      "expected": "invoice‮fdp.exe",
+      "name": "invoice‮fdp.exe",
+      "why": "bidi and zero-width characters are kept (shown escaped)"
+    },
+    {
+      "expected": "file",
+      "name": "",
+      "why": "empty"
+    },
+    {
+      "expected": "file",
+      "name": "   ",
+      "why": "spaces only"
+    },
+    {
+      "expected": "﻿",
+      "name": "﻿",
+      "why": "a BOM is not whitespace to Rust"
+    },
+    {
+      "expected": "file",
+      "name": " ",
+      "why": "a no-break space only"
+    },
+    {
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "why": "300 ASCII bytes cut at 255"
+    },
+    {
+      "expected": "ééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "name": "éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé",
+      "why": "150 two-byte characters cut at a character boundary"
+    },
+    {
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "why": "an emoji across the cut is dropped whole"
+    },
+    {
+      "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa😀",
+      "why": "an emoji that fits"
+    },
+    {
+      "expected": "报告.pdf",
+      "name": "报告.pdf",
+      "why": "CJK names"
+    }
+  ],
+  "imeta": [
+    {
+      "expected": {
+        "class": "image",
+        "dim": "640x480",
+        "filename": "cat.png",
+        "m": "image/png",
+        "size": 12,
+        "thumb": "https://relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.webp",
+        "url": "https://relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url https://relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "dim 640x480",
+        "blurhash LKO2?U%2Tw=w]~RBVZRi};RPxuwH",
+        "thumb https://relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.webp",
+        "filename cat.png"
+      ],
+      "relay": "wss://relay.example",
+      "why": "every field, absolute URL on this relay, local thumb kept"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a relative /media/ URL is this relay's"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url https://evil.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a URL on another host is never fetched"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url http://relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "http:// is not this wss:// relay's media origin"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url https://Relay.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a host in another case is not this relay"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png?a=1",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a query string"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png#a",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a fragment"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90%2epng",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "percent-encoding"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png/x",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a deeper path"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "no extension"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.PNG",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "an uppercase extension"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.abcdefghi",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a nine-character extension"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "dim": null,
+        "filename": null,
+        "m": "application/octet-stream",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.abcdefgh",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.abcdefgh",
+        "m application/octet-stream",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "an eight-character extension"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "the thumbnail URL is not the file's URL"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "the URL names another hash than x"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "two x fields"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "two url fields"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "size 13"
+      ],
+      "relay": "wss://relay.example",
+      "why": "two size fields"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "m image/gif",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "two m fields"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "no x"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      ],
+      "relay": "wss://relay.example",
+      "why": "no size"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "no m"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m ",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "an empty m"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349E2B1B4D8E1C2A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90.png",
+        "m image/png",
+        "x 3700349E2B1B4D8E1C2A4B5C6D7E8F90A1B2C3D4E5F60718293A4B5C6D7E8F90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "x in uppercase hex"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "x of 63 characters"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12a"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a size that is not a number"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size -1"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a negative size"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size +12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a size with a plus sign parses (Rust u64)"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 0012"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a size with leading zeros parses"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 18446744073709551616"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a size past u64"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size "
+      ],
+      "relay": "wss://relay.example",
+      "why": "an empty size"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "thumb /media/9a2f1e0d3c4b5a69788796a5b4c3d2e1f00112233445566778899aabbccddeef.thumb.jpg"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a thumb with another hash is dropped, the file kept"
+    },
+    {
+      "expected": {
+        "class": "video",
+        "dim": null,
+        "filename": null,
+        "m": "video/mp4",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m video/mp4",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "thumb https://evil.example/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.jpg"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a thumb on another host is dropped"
+    },
+    {
+      "expected": {
+        "class": "video",
+        "dim": null,
+        "filename": null,
+        "m": "video/mp4",
+        "size": 1048576,
+        "thumb": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.jpg",
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.mp4",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.mp4",
+        "m video/mp4",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 1048576",
+        "thumb /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.jpg",
+        "duration 3.5"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a relative local thumb is kept"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "thumb /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a thumb that is the file itself is dropped"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": "2x3",
+        "filename": "b.png",
+        "m": "image/png",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "dim 1x1",
+        "dim 2x3",
+        "filename a.png",
+        "filename b.png",
+        "alt a cat",
+        "nospace"
+      ],
+      "relay": "wss://relay.example",
+      "why": "the last dim and filename count; unknown fields and fields without a space are ignored"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "dim": null,
+        "filename": "",
+        "m": "application/pdf",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m application/pdf",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "filename "
+      ],
+      "relay": "wss://relay.example",
+      "why": "an empty filename is kept as given"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png extra",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png extra",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "the m value is everything after the first space"
+    },
+    {
+      "expected": {
+        "class": "file",
+        "dim": null,
+        "filename": null,
+        "m": "application/pdf",
+        "size": 2048,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.pdf",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.pdf",
+        "m application/pdf",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 2048"
+      ],
+      "relay": "wss://relay.example",
+      "why": "a PDF is a file"
+    },
+    {
+      "expected": {
+        "class": "audio",
+        "dim": null,
+        "filename": null,
+        "m": "audio/mpeg",
+        "size": 2048,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.mp3",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.mp3",
+        "m audio/mpeg",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 2048"
+      ],
+      "relay": "wss://relay.example",
+      "why": "audio by its MIME"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "IMAGE/PNG",
+        "size": 12,
+        "thumb": null,
+        "url": "/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url /media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m IMAGE/PNG",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "wss://relay.example",
+      "why": "the type's top level ignores case"
+    },
+    {
+      "expected": {
+        "class": "image",
+        "dim": null,
+        "filename": null,
+        "m": "image/png",
+        "size": 12,
+        "thumb": "http://127.0.0.1:8080/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.png",
+        "url": "http://127.0.0.1:8080/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "x": "3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90"
+      },
+      "fields": [
+        "url http://127.0.0.1:8080/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12",
+        "thumb http://127.0.0.1:8080/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.thumb.png"
+      ],
+      "relay": "ws://127.0.0.1:8080",
+      "why": "a relay on a port: media on the same port"
+    },
+    {
+      "expected": null,
+      "fields": [
+        "url http://127.0.0.1:8081/media/3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90.png",
+        "m image/png",
+        "x 3700349e2b1b4d8e1c2a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        "size 12"
+      ],
+      "relay": "ws://127.0.0.1:8080",
+      "why": "a relay on a port: another port is another origin"
+    }
+  ]
+}

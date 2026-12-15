@@ -257,6 +257,19 @@ fn media_path(url: &str, relay: Option<&str>, sha256: &str) -> bool {
         && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
+/// The §2.5 thumbnail rule: `thumb` is kept only when it is this relay's
+/// `/media/<sha256>.thumb.<ext>` (relative, or under the relay's media origin) of the same blob.
+pub fn is_local_thumb_url(thumb: &str, relay: &str, sha256: &str) -> bool {
+    let path = match thumb.strip_prefix("/media/") {
+        Some(rest) => Some(rest),
+        None => media_origin(relay).and_then(|origin| thumb.strip_prefix(origin.as_str())?.strip_prefix("/media/")),
+    };
+    let Some(ext) = path.and_then(|p| p.strip_prefix(sha256)).and_then(|p| p.strip_prefix(".thumb.")) else {
+        return false;
+    };
+    hex64(sha256) && (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
 /// Every `imeta` of `event` in tag order: `Ok` when it passes the §3 rules against `relay`, `Err`
 /// (shown as `[attachment, invalid]`, never fetched) otherwise.
 pub fn imetas(event: &Event, relay: &str) -> Vec<Result<Imeta, ()>> {
@@ -342,6 +355,13 @@ pub enum Verb {
 /// `server` (the relay host), and `expiration` = `created_at` + 55 s. Sign it just before use.
 pub fn blossom_auth(keys: &Keys, verb: Verb, sha256: &str, relay: &str) -> Result<String, String> {
     use base64::Engine as _;
+    let event = blossom_event(keys, verb, sha256, relay, Timestamp::now())?;
+    Ok(format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(event.as_json())))
+}
+
+/// The signed kind 24242 of [`blossom_auth`] for a given `created_at`: fixed inputs give a fixed
+/// event id, which the browser chat's vectors pin (`testdata/web-rules/attachments.json`).
+pub fn blossom_event(keys: &Keys, verb: Verb, sha256: &str, relay: &str, now: Timestamp) -> Result<Event, String> {
     if !hex64(sha256) {
         return Err("blossom: invalid sha256".into());
     }
@@ -350,10 +370,9 @@ pub fn blossom_auth(keys: &Keys, verb: Verb, sha256: &str, relay: &str) -> Resul
         Verb::Upload => ("upload", format!("Upload {sha256}")),
         Verb::Get => ("get", format!("Get {sha256}")),
     };
-    let now = Timestamp::now();
     let expiration = Timestamp::from(now.as_secs() + AUTH_LIFETIME_SECS);
     let tag = |v: [&str; 2]| Tag::parse(v).map_err(|e| format!("blossom: {e}"));
-    let event = EventBuilder::new(Kind::Custom(24242), content)
+    EventBuilder::new(Kind::Custom(24242), content)
         .custom_created_at(now)
         .tags([
             tag(["t", t])?,
@@ -362,8 +381,7 @@ pub fn blossom_auth(keys: &Keys, verb: Verb, sha256: &str, relay: &str) -> Resul
             tag(["expiration", &expiration.as_secs().to_string()])?,
         ])
         .sign_with_keys(keys)
-        .map_err(|e| format!("blossom: sign: {e}"))?;
-    Ok(format!("Nostr {}", base64::engine::general_purpose::STANDARD.encode(event.as_json())))
+        .map_err(|e| format!("blossom: sign: {e}"))
 }
 
 #[cfg(test)]

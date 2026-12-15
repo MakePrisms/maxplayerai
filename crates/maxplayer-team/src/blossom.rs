@@ -176,13 +176,7 @@ pub fn check_descriptor(d: &Descriptor, local: &Local, relay: &str) -> Result<()
 /// `thumb`, kept only when it is a local `/media/<sha256>.thumb.<ext>` of the same blob (§2.5).
 pub fn local_thumb(d: &Descriptor, relay: &str) -> Option<String> {
     let thumb = d.thumb.as_deref()?;
-    let path = match thumb.strip_prefix("/media/") {
-        Some(rest) => rest,
-        None => thumb.strip_prefix(ta::media_origin(relay)?.as_str())?.strip_prefix("/media/")?,
-    };
-    let ext = path.strip_prefix(&d.sha256)?.strip_prefix(".thumb.")?;
-    let ok = (1..=8).contains(&ext.len()) && ext.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
-    ok.then(|| thumb.to_owned())
+    ta::is_local_thumb_url(thumb, relay, &d.sha256).then(|| thumb.to_owned())
 }
 
 /// Where fetched files land (§4.6): the default directory under the home, created 0700 with no
