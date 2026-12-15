@@ -5,6 +5,7 @@
 import type { WindowNostr } from "nostr-tools/nip07";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
+import { browserMedia } from "./media-browser.ts";
 import { wireMenu } from "./menu.ts";
 
 wireMenu();
@@ -29,6 +30,7 @@ if (root) {
     now: () => Date.now(),
     relayUrl: RELAY_URL,
     inviteKey: INVITE_PUBKEY_OVERRIDE ?? undefined,
+    media: browserMedia(window),
   });
   window.addEventListener("hashchange", () => page.openHash());
   void page.start();

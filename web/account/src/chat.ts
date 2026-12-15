@@ -21,13 +21,17 @@ import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
+import { allowedTypes, settingTemplate, type Class } from "./attachments.ts";
+import { Files, type Picked } from "./chat-files.ts";
+import type { MediaEnv } from "./media.ts";
+import { browserMedia } from "./media-browser.ts";
 import {
   addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, readRoster, rosterAddress,
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
   CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
-  MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, validText, candidateChannels, removedChannels,
+  MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, teamMetadata, validText, candidateChannels, removedChannels,
   type TeamEntry,
 } from "./teams.ts";
 
@@ -55,6 +59,12 @@ export interface ChatEnv {
   /** Tests only: the expert catalog (default EXPERTS) and the privacy service key. */
   experts?: Expert[];
   serviceKey?: string;
+  /** Uploads, previews and downloads (media.ts); the browser's by default. */
+  media?: MediaEnv;
+  /** The preview cache's budget in bytes (tests make it small to see eviction). */
+  previewBytes?: number;
+  /** Downloads over this many bytes run one at a time (tests make it small). */
+  largeDownloadBytes?: number;
 }
 
 /** Teams opened in this browser; a listed team not in here is a pending invite (spec §5.2). */
@@ -188,9 +198,41 @@ export class ChatPage {
   /** Teams left here, and when: hidden until the relay's list catches up, or a later add. */
   private left = new Map<string, number>();
 
+  /** Attachments: the composer's files, the files under messages, the team setting (chat-files.ts). */
+  private readonly files: Files;
+
   constructor(private readonly env: ChatEnv) {
     this.store = new KeyStore(env.idb);
     this.inviteKey = env.inviteKey ?? INVITE_PUBKEY;
+    this.files = new Files({
+      doc: env.doc,
+      root: env.root,
+      relayUrl: env.relayUrl,
+      fetch: env.fetch,
+      media: env.media ?? browserMedia(globalThis as unknown as Window & typeof globalThis),
+      signer: () => this.signer!,
+      now: () => Math.floor(this.env.now() / 1000),
+      allowed: (channel) => this.allowed(channel),
+      privileged: (channel) => this.privileged(channel),
+      turnOn: (channel, types) => this.openSetting(channel, types),
+      changed: (channel) => this.refreshSend(channel),
+      visible: visibleText,
+      previewBytes: env.previewBytes,
+      largeDownloadBytes: env.largeDownloadBytes,
+    });
+  }
+
+  /** Per team, the types its newest relay-signed 39000 allows; empty when it has no attachments tag. */
+  private allowedCache = new Map<string, Set<Class>>();
+  allowed(channel: string): Set<Class> {
+    if (!this.allowedCache.has(channel)) this.allowedCache.set(channel, allowedTypes(teamMetadata([...this.memberEvents.values()], this.relayKey, channel)));
+    return this.allowedCache.get(channel)!;
+  }
+
+  /** An owner or admin of the team, by the relay's 39002 (setting spec §2.2). */
+  privileged(channel: string): boolean {
+    const role = this.teams.find((t) => t.channel === channel)?.members.find(([pk]) => pk === this.me)?.[1];
+    return role === "owner" || role === "admin";
   }
 
   private el = <K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Parameters<typeof h>[2] = {}, ...c: Child[]) => h(this.env.doc, tag, attrs, ...c);
@@ -507,8 +549,16 @@ export class ChatPage {
     await this.readMembership(all);
     this.subscribeMembership();
     const before = this.teams.map((t) => t.channel).join();
+    const setting = this.room ? this.settingKey(this.room.channel) : "";
     this.recompute();
     this.updateStarter();
+    // The team's attachment setting or my role changed: rows "turned off in this team" and red chips follow.
+    if (this.room && this.settingKey(this.room.channel) !== setting) {
+      // Previews of a type just turned off are revoked before their rows are drawn again.
+      this.files.settingChanged(this.room.channel);
+      this.renderMessages();
+      this.files.refresh(this.room.channel);
+    }
     if (this.teams.map((t) => t.channel).join() !== before) {
       await this.loadNewest();
       this.subscribeInbox();
@@ -520,6 +570,7 @@ export class ChatPage {
   }
 
   private recompute(): void {
+    this.allowedCache.clear();
     const events = [...this.memberEvents.values()];
     const readded = (channel: string, at: number) =>
       events.some((e) => e.kind === 9000 && e.created_at > at && e.tags.some((t) => t[0] === "h" && t[1] === channel) && e.tags.some((t) => t[0] === "p" && t[1] === this.me));
@@ -656,8 +707,10 @@ export class ChatPage {
       const error = this.el("p", { class: "error", role: "alert", hidden: true });
       const cancel = this.el("button", { type: "button", class: "btn sm" }, "Cancel");
       const create = this.el("button", { type: "submit", class: "btn sm primary" }, "Create team");
+      // Teams start with no attachment types, as maxplayer team create makes them: the person chooses here.
+      const boxes = this.files.newTeamBoxes();
       const form = this.el("form", {}, this.el("h2", { id: "create-title" }, "Create a private team"),
-        this.el("label", { for: "team-name" }, "Team name"), input, error,
+        this.el("label", { for: "team-name" }, "Team name"), input, error, boxes.el,
         this.el("div", { class: "row" }, cancel, create));
       const dialog = this.el("dialog", { class: "create-team", "aria-labelledby": "create-title" }, form);
       this.env.root.append(dialog);
@@ -682,9 +735,15 @@ export class ChatPage {
         try {
           if (attempt?.name !== name) attempt = { name, channel: crypto.randomUUID() };
           await this.createTeam(attempt.channel, name);
+          const chosen = boxes.chosen();
           if (dialog.open && !this.stopped) {
             dialog.close();
             this.open(attempt.channel);
+          }
+          // The choice goes out as a 9002 right after the team exists; unticked keeps the default (none).
+          if (chosen.length && !this.stopped) {
+            const why = await this.saveSetting(attempt.channel, chosen);
+            if (why !== null) this.showError("The team was created, but its attachment setting was not saved: " + visibleText(why) + " Change it under Attachments.");
           }
         } catch {
           error.textContent = "Could not confirm the team. Check your connection and try again.";
@@ -754,6 +813,21 @@ export class ChatPage {
     });
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    // Files dropped anywhere on the open team wait as chips above the box (§3.1).
+    const hasFiles = (ev: globalThis.Event) => [...((ev as DragEvent).dataTransfer?.types ?? [])].includes("Files");
+    this.roomEl.addEventListener("dragover", (ev) => {
+      if (!this.room || !hasFiles(ev)) return;
+      ev.preventDefault();
+      this.roomEl.classList.add("dropping");
+    });
+    this.roomEl.addEventListener("dragleave", () => this.roomEl.classList.remove("dropping"));
+    this.roomEl.addEventListener("drop", (ev) => {
+      this.roomEl.classList.remove("dropping");
+      const files = [...((ev as DragEvent).dataTransfer?.files ?? [])];
+      if (!this.room || !files.length) return;
+      ev.preventDefault();
+      this.files.add(this.room.channel, files as Picked[]);
+    });
     this.env.root.appendChild(this.el("div", { class: "chat" },
       this.el("aside", { class: "side" }, this.teamHeading(), this.sidebar),
       this.roomEl));
@@ -838,6 +912,8 @@ export class ChatPage {
     if (this.room?.channel !== channel) {
       // Another team: the last one's invite box stops (its link stays saved for this tab).
       this.closeInvite();
+      // Another team's previews are revoked and its queued downloads dropped (§5).
+      this.files.switchTeam();
       this.room = { channel, messages: new Map(), outgoing: this.outbox(channel), oldest: null, loadedHistory: false, noOlder: false, loadingOlder: false, lastShown: null };
       this.startCard();
       // Newest 50, then live on the same subscription.
@@ -861,6 +937,7 @@ export class ChatPage {
   }
 
   private closeRoom(why: string | null): void {
+    this.files.switchTeam();
     this.stopCard();
     this.closeInvite();
     this.conn?.unsubscribe("room");
@@ -956,16 +1033,43 @@ export class ChatPage {
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
       const text = box.value;
-      if (!text.trim()) return;
-      if (!validText(text)) {
+      const files = this.files.count(channel);
+      if (!text.trim() && !files) return;
+      // Text is optional when a file is attached (§3.1).
+      if (text.trim() && !validText(text)) {
         err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
         err.hidden = false;
+        return;
+      }
+      if (files) {
+        const why = this.sendingFiles.has(channel) ? null : this.files.blocked(channel);
+        if (why) {
+          err.textContent = why;
+          err.hidden = false;
+          return;
+        }
+        err.hidden = true;
+        void this.sendWithFiles(channel, text.trim() ? text : "", box);
         return;
       }
       err.hidden = true;
       box.value = "";
       void this.send(channel, text);
     };
+    // A picture on the clipboard joins the files instead of pasting nothing.
+    box.addEventListener("paste", (ev) => {
+      const files = [...((ev as ClipboardEvent).clipboardData?.files ?? [])];
+      if (!files.length) return;
+      ev.preventDefault();
+      this.files.add(channel, files as Picked[]);
+    });
+    const picker = this.el("input", { type: "file", multiple: true, hidden: true, id: "attach-input", tabindex: "-1" }) as HTMLInputElement;
+    picker.addEventListener("change", () => {
+      const files = [...(picker.files ?? [])];
+      picker.value = "";
+      if (files.length) this.files.add(channel, files as Picked[]);
+    });
+    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: () => picker.click() }, "📎");
     box.addEventListener("keydown", (ev) => {
       const k = ev as KeyboardEvent;
       if (mentions.key(k)) return;
@@ -975,11 +1079,13 @@ export class ChatPage {
       }
     });
     this.composer.appendChild(mentions.list);
+    this.composer.appendChild(this.files.chips(channel));
     this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
       ev.preventDefault();
       send();
-    } }, box, this.el("button", { type: "submit", class: "btn primary" }, "Send")));
+    } }, clip, picker, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" }, "Send")));
     this.composer.appendChild(err);
+    this.refreshSend(channel);
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
   }
 
@@ -1026,8 +1132,16 @@ export class ChatPage {
           this.renderRoomHeader();
           this.header.querySelector<HTMLElement>("#experts-toggle")?.focus();
         } }, added.length === 0 ? "Add an expert" : "Add more experts"),
+      this.el("button", { type: "button", class: "btn ghost files-toggle", id: "files-toggle", "aria-expanded": String(this.filesOpen === channel), "aria-controls": this.filesOpen === channel ? "files-panel" : null,
+        onclick: () => {
+          this.filesOpen = this.filesOpen === channel ? null : channel;
+          this.filesWant = [];
+          this.renderRoomHeader();
+          this.header.querySelector<HTMLElement>("#files-toggle")?.focus();
+        } }, "Attachments"),
       this.el("button", { type: "button", class: "btn ghost danger", disabled: this.leaving, onclick: () => void this.leave(channel) }, "Leave")));
     if (expertsOpen) this.header.appendChild(this.expertsPanel(channel));
+    if (this.filesOpen === channel) this.header.appendChild(this.el("div", { class: "files-panel", id: "files-panel" }, this.settingForm(channel)));
     if (!open) return;
     this.askProfiles(members);
     // You first, then by name.
@@ -1098,6 +1212,7 @@ export class ChatPage {
     if (!this.list || !this.room) return;
     const room = this.room;
     const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+    this.files.detach();
     clear(this.list);
     this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
@@ -1110,6 +1225,8 @@ export class ChatPage {
     const shown = [...room.messages.values()].sort(byTime);
     if (this.connect?.channel === room.channel && this.connect.active()) {
       this.list.append(this.connect.render(this.env.doc));
+      // The starter team was made without a form: its owner chooses the attachment types here (§3.4).
+      if (this.privileged(room.channel)) this.list.append(this.el("div", { class: "files-panel starter-files" }, this.settingForm(room.channel, "starter")));
       if (!this.addedExperts(room.channel).length) this.list.append(this.expertOffer(room.channel));
     }
     else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
@@ -1143,9 +1260,90 @@ export class ChatPage {
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
         this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))),
-      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)));
+      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
+      this.files.attachments(e, this.room?.channel ?? ""));
     this.outStatus(row, out);
     return row;
+  }
+
+  // ---------------------------------------------------------------- attachments (docs/specs/web-chat-attachments.md)
+
+  /** The team whose attachment setting is open under the header, and types a red chip asked to turn on. */
+  private filesOpen: string | null = null;
+  private filesWant: Class[] = [];
+  /** The open setting form, kept across header rebuilds so ticks in progress survive a name loading. */
+  private setting = new Map<"panel" | "starter", { key: string; el: HTMLElement }>();
+  /** Teams whose files are uploading now. */
+  private sendingFiles = new Set<string>();
+
+  private settingKey(channel: string): string {
+    return JSON.stringify([channel, [...this.allowed(channel)], this.privileged(channel)]);
+  }
+
+  private settingForm(channel: string, slot: "panel" | "starter" = "panel"): HTMLElement {
+    const want = slot === "panel" ? this.filesWant : [];
+    const key = this.settingKey(channel) + want.join();
+    let s = this.setting.get(slot);
+    if (s?.key !== key) this.setting.set(slot, (s = { key, el: this.files.settingControl(channel, (types) => this.saveSetting(channel, types), want) }));
+    return s.el;
+  }
+
+  /** "Turn on" on a red chip: the setting opens with that type ticked; the owner saves it. */
+  private openSetting(channel: string, types: Class[]): void {
+    this.filesOpen = channel;
+    this.filesWant = types;
+    this.renderRoomHeader();
+    this.header.querySelector<HTMLElement>("#files-panel input:not(:disabled)")?.focus();
+  }
+
+  /** Publish the team's attachment setting (kind 9002); null when stored, else the reason it was not. */
+  private async saveSetting(channel: string, types: Class[]): Promise<string | null> {
+    let event: Event;
+    try {
+      event = await this.signer!.sign(settingTemplate(channel, types, Math.floor(this.env.now() / 1000)));
+    } catch (e) {
+      return e instanceof ExtensionError ? e.message : "Could not sign the change (" + String(e) + ").";
+    }
+    const r = await this.conn!.publish(event);
+    if (!r.ok) return "The relay refused the change: " + r.reason;
+    // The relay re-signs the team's 39000 with the new set: read it now rather than wait for it live.
+    const got = await this.conn!.query([{ kinds: [CHANNEL_METADATA_KIND], "#d": [channel], authors: [this.relayKey] }]);
+    if (this.stopped) return null;
+    for (const e of got) this.memberEvents.set(e.id, e);
+    this.filesWant = [];
+    await this.afterMembershipChange();
+    return null;
+  }
+
+  /** Send's label and state follow the files: "Uploading…" while they go up. */
+  private refreshSend(channel: string): void {
+    if (this.room?.channel !== channel) return;
+    const button = this.composer?.querySelector<HTMLButtonElement>("#send-button");
+    if (!button) return;
+    const busy = this.sendingFiles.has(channel);
+    button.disabled = busy;
+    button.textContent = busy ? "Uploading…" : "Send";
+  }
+
+  /** Upload every file, then post one kind 9 with an imeta per file (§4.3); nothing is posted until all are up. */
+  private async sendWithFiles(channel: string, text: string, box: HTMLTextAreaElement): Promise<void> {
+    if (this.sendingFiles.has(channel)) return;
+    this.sendingFiles.add(channel);
+    this.refreshSend(channel);
+    let imeta: string[][] | null;
+    try {
+      imeta = await this.files.upload(channel);
+    } finally {
+      this.sendingFiles.delete(channel);
+      this.refreshSend(channel);
+    }
+    if (!imeta) {
+      if (this.room?.channel === channel) this.showError(this.files.blocked(channel) ?? "Not every file is on the relay: fix or remove the ones in red, then Send again.");
+      return;
+    }
+    // The box is emptied only now, and only if it still holds what was sent.
+    if (box.value === text || (!text && !box.value.trim())) box.value = "";
+    await this.send(channel, text, imeta);
   }
 
   private outStatus(row: HTMLElement, out: Outgoing | null): void {
@@ -1177,17 +1375,19 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- send and leave
 
-  private async send(channel: string, text: string): Promise<void> {
+  private async send(channel: string, text: string, imeta: string[][] = []): Promise<void> {
     // Decided before sending: the question goes to the team as typed, and only the addressed text
     // goes to the expert, once the team has it.
-    const to = this.secretKey ? addressed(text, this.addedExperts(channel), this.aloneHere(channel), (e) => this.expertHandle(e)) : null;
-    const event = await this.signMessage(channel, text);
+    const to = this.secretKey && text ? addressed(text, this.addedExperts(channel), this.aloneHere(channel), (e) => this.expertHandle(e)) : null;
+    const event = await this.signMessage(channel, text, imeta);
+    // Signed: the files are in the message now; a refusal keeps them there, with Retry.
+    if (event && imeta.length) this.files.clear(channel);
     if (event && await this.deliver(channel, event) && to) for (const e of to.experts) this.askExpert(channel, e, to.ask);
   }
 
-  private async signMessage(channel: string, text: string): Promise<Event | null> {
+  private async signMessage(channel: string, text: string, imeta: string[][] = []): Promise<Event | null> {
     try {
-      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000)));
+      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000), imeta));
     } catch (e) {
       this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
       return null;

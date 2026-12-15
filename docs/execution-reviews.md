@@ -222,6 +222,26 @@ client reviewer trust entry to the same `privacy.service_pubkey`.
 maxplayer reviewer serve /etc/maxplayer/reviewer.json
 ```
 
+### Team attachments
+
+Team attachments (`docs/specs/team-attachment-send-fetch.md` §5.4) add three things the operator must
+provide; until they hold, readers see every attachment held back as "not screened", never passed.
+
+- **The reviewer key must be a relay member.** The worker downloads each blob from the configured
+  relay's `/media/<sha256>.<ext>` with its own Blossom auth (kind 24242). A 401 or 403 there is
+  logged and answered `input_unavailable`. Check with a signed `t get` for a known blob: it must
+  return 200.
+- **The TypeSafe org must accept image requests.** Images, GIF/WebP frames and PDF images go to the
+  same endpoint as `multipart/form-data` (a `request` JSON part plus one part per image). A 300×300
+  PNG test request must go through before release.
+- **`BUZZ_MEDIA_READ_MODE`** on the relay must be unset, `off` or `shadow`. A strict read mode
+  refuses the reviewer's download.
+
+Each attachment has its own 120 s budget (download, preparation and every provider call). Video,
+audio, archives and Office files are answered `unsupported_input` without a download. Deploy the
+reviewer before the client: a client meeting an older reviewer waits out its timeout and holds every
+attachment back as retryable.
+
 ### NixOS deployment alongside the relay
 
 The flake exports `nixosModules.reviewer` (`services.maxplayer.reviewer`). The

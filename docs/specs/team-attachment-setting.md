@@ -82,8 +82,10 @@ The setting is one kind-9002 tag whose values are the type names:
   is therefore a Buzz-specific metadata tag, like `topic`, `ttl`, `join_role` and `auto_join` already
   are. NIP-29 clients that do not know it ignore it, and the relay enforces it for them.
 - The relay publishes the stored set in 39000. Outside DMs the tag is always there, with values in
-  the fixed order `image, video, audio, file`, or as `["attachments"]` when the set is empty. A
-  client that sees no `attachments` tag is talking to a relay without this feature.
+  the fixed order `image, video, audio, file`, or as `["attachments"]` when the set is empty.
+  This holds only for a 39000 the relay signs after the feature is deployed: the relay re-signs a
+  team's 39000 only when its metadata changes, so a team untouched since then keeps one without the
+  tag. A client reads a missing tag as none, which is what the relay enforces for that team.
 - At most one `attachments` tag per 9002; a second one refuses the edit. The tag is read from the
   whole tag (`as_slice`), not from the `content()` loop of `persist_edit_metadata`, which skips a
   bare tag and sees only the first value.
@@ -154,10 +156,10 @@ maxplayer team settings <team> --attachments none
 
 - **Read.** The client takes the newest 39000 for the team signed by the relay's NIP-11 `self` key,
   the same lookup `team_name` uses. Readable output is `attachments: image, file`,
-  `attachments: none` or `attachments: not supported by this relay`. `--json` prints
+  or `attachments: none` (also when the 39000 has no tag, §2.1). `--json` prints
   `{"team": "<channel uuid>", "label": "<label>", "attachments": ["image", "file"]}` (the shape
-  `members --json` uses for `team` and `label`), with `null` when the relay does not publish the
-  tag. Values the client does not know are left out, so only the four type words are shown.
+  `members --json` uses for `team` and `label`), with `[]` for none. Values the client does not
+  know are left out, so only the four type words are shown.
 - **Set.** `--attachments` takes a comma list of `image`, `video`, `audio` and `file`, or `none`
   on its own. Anything else is a usage error that names the four types. The client publishes the
   9002 with `h` and the tag, waits up to 10 s for a 39000 carrying the new set, and prints it (with
@@ -170,16 +172,18 @@ maxplayer team settings <team> --attachments none
 
 ### 3.2 The send-side refusal (for the attachment-send follow-up)
 
-When `team send --attach` lands, it reads the setting first. If the tag is present and the file's
-type is not in it, the send is refused before anything is uploaded:
+When `team send --attach` lands, it reads the setting first. If the file's type is not in it (no
+tag is none), the send is refused before anything is uploaded:
 
 ```
 file attachments are disabled in team <label>. A team owner or admin can enable them:
   maxplayer team settings <label> --attachments image,file
 ```
 
-The suggested command is the current set plus the refused type. With no tag (an older relay), the
-client uploads and lets the relay decide. If the relay refuses anyway because
+The suggested command is the current set plus the refused type. A missing tag is read as none,
+never as "upload and let the relay decide": a team's 39000 signed before the relay had the setting
+has no tag, and the relay refuses its attachments, so uploading first only strands the blob. If the
+relay refuses anyway because
 the setting changed in between, the client prints the relay's text followed by the same suggested
 command.
 
@@ -257,32 +261,8 @@ attachments.
 
 None that change the design. The two raised in the first draft are settled in §0 (items 5 and 6).
 
-## Appendix: screening attachments (proposal for the follow-up, not part of this PR)
+## Appendix: screening attachments
 
-Attachments would be screened the same way messages are today (`docs/specs/maxplayer-team.md` §5):
-the reading client asks the reviewer before it uses an attachment, and the verdict goes only to
-that reader. The differences, and why:
-
-- **The reviewer fetches the blob.** A message travels inline in the request
-  (`crates/maxplayer-core/src/review/team.rs:17 @9d90459`), but a blob does not fit in the
-  encrypted review lane. The request names the message and the `imeta` hash. The reviewer fetches
-  `/media/<hash>` with its own Blossom auth and checks the hash, so the reviewer key must be a relay
-  member.
-- **Images go to JEV as images.** Today the reviewer calls TypeSafe's `systemone` endpoint
-  (`crates/maxplayer-core/src/reviewer.rs:76 @9d90459`) with a text-only state, and any other input
-  is `unsupported_input` (`reviewer.rs:82`). JEV also reads PNG and JPEG images
-  (<https://docs.typesafe.ai/models>), so the reviewer sends the image together with the message
-  text, converting GIF and WebP to PNG first. Because the verdict then depends on the message too,
-  it is keyed by message and blob together, not by the blob alone (see the last point).
-- **Documents go through the text path.** The reviewer extracts a PDF's text, hidden text
-  included, because that is what an agent would read, and reviews it like today's text, batched the
-  way large diffs are. Types the reviewer cannot read (zip and xlsx at first) return
-  `unsupported_input`. The client then shows the attachment as not screened and does not fetch it.
-  Today `accept-verdict` overrides a refused verdict only, and an error is final; letting a reader
-  accept an unscreened attachment would be a new override class, decided in that follow-up.
-- **Audio, once allowed,** is transcribed and the transcript is reviewed. JEV does not take audio.
-- **Caching.** A blob reviewed on its own (no message text) can be cached by its hash, so a file
-  shared in many messages is reviewed once per reviewer; a review that includes the message text is
-  keyed by message and blob. The follow-up picks one.
-- **Attachment-only messages.** `message_repo` (`review/team.rs`) refuses a kind 9 with empty text;
-  a message that is only an attachment needs that rule relaxed when valid `imeta` tags are present.
+Superseded by [`team-attachment-send-fetch.md`](team-attachment-send-fetch.md) §5, which specifies
+how attachments are screened (at fetch time, one subject per message and attachment, kind 3414), the
+per-reader trust mode, and `maxplayer team fetch`.

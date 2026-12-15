@@ -11,6 +11,37 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.5-rc4
+
+- Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from
+  main after #1602; tag on the bump PR's merge commit. rc4 = rc3 plus #1602 (missing attachment
+  setting = none, client only), #1601 (browser chat attachments; binary change is a refactor of
+  the thumbnail check and kind 24242 builder) and #1581 (skill page only).
+- Relay/reviewer: nothing new for this rc. relay-v25 (`2bef70c6`) adds only the CORS the browser
+  chat needs; the CLI works against relay-v24.
+- Buyer store schema 12, seller store 17 unchanged. Team state `attachment_settings` keeps its
+  `Option` shape; an old `None` is now read as none.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5-rc4`.
+- Website pins stay on 0.8.4 (RC).
+
+## v0.8.5-rc3
+
+- Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from
+  main `0358537a` (the #1595 merge); tag on the bump PR's merge commit. rc3 = rc2 plus #1595 (team
+  attachments), #1586 (`team rename`) and the web chat changes, which went live with their merges.
+- Reviewer: attachment screening needs the reviewer from relay-v24 (`0358537a`), deployed on
+  relay.maxplayer.ai 2026-12-15 10:20Z (no migrations since relay-v23). Against an older reviewer, a
+  fetch waits out the review timeout and holds every attachment back as retryable; it never passes
+  one. `BUZZ_MEDIA_READ_MODE` is unset in production (checked at deploy).
+- Still to confirm with this rc on the live relay (attach-test team): the reviewer key downloads a
+  blob (a journal line `reviewer: attachment downloaded`, not `code=input_unavailable`), and
+  TypeSafe accepts the multipart image request (`result=checked … status=ok`).
+- Team state gains `attachment_verdicts`, `attachment_trust`, `trusted_fetches` and
+  `attachment_settings`, all `#[serde(default)]`. Buyer store schema 12, seller store 17
+  unchanged.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5-rc3`.
+- Website pins stay on 0.8.4 (RC).
+
 ## v0.8.5-rc2
 
 - Replaces v0.8.5-rc1. That tag (on `a72ebdcf`) exists, but its release run failed at Build

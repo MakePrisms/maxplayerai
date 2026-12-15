@@ -111,7 +111,8 @@ release goes out before the client release (§8).
      The suggested list is the current set plus every refused type, in the canonical order.
    - `audio` is refused with `audio attachments are not supported yet`, even when the team allows it,
      because the relay rejects audio uploads.
-   - When the relay has no setting (no tag), the client uploads and lets the relay decide.
+   - A 39000 without the `attachments` tag (signed before the relay had the setting) is read as
+     none, as the relay enforces it, so the send is refused here too.
 4. **Upload.** One `PUT /upload` per file, in argument order, each with:
    - a fresh kind 24242, signed just before the request, with content `Upload <sha256>`, tags
      `t upload`, `x <sha256>`, `server <relay host>`, and `expiration` = `created_at` + 55 s;
@@ -557,8 +558,8 @@ features if the workspace build lacks them.
 
 - **Team file-type setting.** Since #1577, existing teams accept no attachments, the same as new
   teams, until an owner or admin turns types on. `send --attach` then refuses locally with the
-  enable command (§2.3). A relay that sends no setting tag at all (older than #1577) is not an
-  error: the client uploads and lets the relay decide.
+  enable command (§2.3). A 39000 with no setting tag at all (signed before #1577 was deployed, and
+  not re-signed since) is read as none, the same as the relay.
 - **Per-reader trust.** No entry means `screen`.
 - **Local state.** Every field of the team `State` is `#[serde(default)]`, and it has no
   `deny_unknown_fields` (`crates/maxplayer-team/src/lib.rs:240`). The new fields (`attachment_verdicts`
