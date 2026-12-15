@@ -295,7 +295,16 @@ Choices made while building the page, beyond or instead of the text above:
 - **Audio:** audio magic classifies as audio and the chip is refused ("Audio files are not accepted
   yet."). Any `ftyp` box that is not an mp4 brand is refused, as in §4.3.
 - **Metadata stripping** is a binary rewrite (§4.3 step 2, after the spec review); the canvas is
-  used only to rotate a JPEG, so the type never changes on the way out.
+  used only to rotate a JPEG, so the type never changes on the way out. Bytes whose structure the
+  stripper cannot follow (cut short, a RIFF size past the end) are sent as they are and the relay
+  decides. The stripped fixtures (EXIF/GPS, XMP, ICC, IPTC, comments between scans, APNG,
+  animated WebP) were checked against `validate_image_metadata_free` itself.
+- **Redirected upload:** an answer whose `responseURL` is not the relay's `/upload` shows "The
+  upload was answered from another address, so it was not used." and nothing is posted.
+- **Too large for the browser:** the row shows `maxplayer team fetch <team id> <message id>`,
+  with the 1-based `<index>` added when the message has more than one `imeta`, and a Copy
+  button. Images over the ceiling get the same row instead of a preview box.
+- **Download errors** are kept per blob, so they stay visible after the messages are drawn again.
 - **Same bytes twice** in one message are uploaded once; both `imeta` tags point at that blob.
 - **Thumbnails** (`thumb`) are fetched with a `Get <x>` signature, capped at 2 MB, and shown only
   if they sniff as JPEG, PNG or WebP.
