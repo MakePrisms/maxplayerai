@@ -111,6 +111,11 @@ function plainRole(role: string): boolean {
   return role.length > 0 && role.length <= 16 && /^[a-z_]+$/.test(role);
 }
 
+/** The team's newest relay-signed 39000 (its name and its attachment setting), signature checked. */
+export function teamMetadata(events: Event[], relay: string, channel: string): Event | undefined {
+  return relayAddressable(events, CHANNEL_METADATA_KIND, relay, channel);
+}
+
 /** The relay's newest 39002 for the channel: [pubkey, role] in its order, one row per key (member_list). */
 export function memberList(events: Event[], relay: string, channel: string): Array<[string, string]> | undefined {
   const list = relayAddressable(events, MEMBER_LIST_KIND, relay, channel);
@@ -187,9 +192,12 @@ export function isTeamMessage(e: Event, channel: string, inviteKey: string = INV
   return e.kind === MESSAGE_KIND && e.tags.some((t) => t[0] === "h" && t[1] === channel) && e.pubkey !== inviteKey && e.pubkey !== INVITE_PUBKEY;
 }
 
-/** The kind 9 `maxplayer team send` makes: exactly one h tag and the text. */
-export function messageTemplate(channel: string, text: string, createdAt: number) {
-  return { kind: MESSAGE_KIND, created_at: createdAt, tags: [["h", channel]], content: text };
+/**
+ * The kind 9 `maxplayer team send` makes: exactly one h tag and the text, then one `imeta` per
+ * attached file (docs/specs/web-chat-attachments.md §4.3 step 6).
+ */
+export function messageTemplate(channel: string, text: string, createdAt: number, imeta: string[][] = []) {
+  return { kind: MESSAGE_KIND, created_at: createdAt, tags: [["h", channel], ...imeta], content: text };
 }
 
 /** Leave: a 9001 on myself, as Buzz and `team leave` send it. */

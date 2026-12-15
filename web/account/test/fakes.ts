@@ -12,6 +12,7 @@ import type { Env } from "../src/app.ts";
 import type { ChatEnv } from "../src/chat.ts";
 import type { SocketLike } from "../src/relay.ts";
 import type { RelayMember } from "../src/api.ts";
+import type { MediaEnv, XhrLike } from "../src/media.ts";
 
 export const REG = "https://relay.maxplayer.ai";
 export const RELAY = "wss://relay.maxplayer.ai";
@@ -274,6 +275,10 @@ export interface Harness {
   text(): string;
   q<T extends Element = HTMLElement>(sel: string): T;
   qa(sel: string): Element[];
+  blossom: FakeBlossom;
+  media: FakeMedia;
+  /** Every URL the chat page fetched. */
+  fetched: string[];
   button(text: string): HTMLButtonElement;
   until(cond: () => boolean, what: string, ms?: number): Promise<void>;
   screen(): string;
@@ -325,8 +330,9 @@ export function harness(opts: { url?: string; idb?: IDBFactory; nostr?: () => an
     registrationUrl: REG,
     versionsUrl: VERSIONS,
   };
+  const blossom = new FakeBlossom();
   const h: Harness = {
-    window, env, relay, service, downloads, copied, credentials, confirmAnswer, navigated, idb, root,
+    window, env, relay, service, downloads, copied, credentials, confirmAnswer, navigated, idb, root, blossom, media: new FakeMedia(blossom), fetched: [],
     text: () => root.textContent ?? "",
     q: <T extends Element = HTMLElement>(sel: string) => {
       const el = root.querySelector(sel);
@@ -374,9 +380,14 @@ export function chatEnv(h: Harness, opts: { inviteKey?: string } = {}): ChatEnv 
     session: h.env.session,
     local: h.env.local,
     idb: h.idb,
-    fetch: h.service.fetch,
+    // The relay's /media/ goes to the Blossom fake; everything else to the service (which refuses strangers).
+    fetch: (u: string, i: RequestInit) => {
+      h.fetched.push(u);
+      return u.startsWith(REG + "/media/") ? h.blossom.fetch(u, i) : h.service.fetch(u, i);
+    },
     socket: h.relay.factory,
     nostr: h.env.nostr,
+    media: h.media as MediaEnv,
     timersFired: 0,
     timers: {
       setTimeout: (f: () => void, ms: number) => setTimeout(() => {
@@ -393,4 +404,197 @@ export function chatEnv(h: Harness, opts: { inviteKey?: string } = {}): ChatEnv 
     inviteKey: opts.inviteKey,
   };
   return env;
+}
+// ---------------------------------------------------------------- media (docs/specs/web-chat-attachments.md)
+
+/** The relay's Blossom endpoints: PUT /upload and GET /media/<x>.<ext>, strict kind 24242 checked as the relay does. */
+export class FakeBlossom {
+  blobs = new Map<string, { bytes: Uint8Array; type: string }>();
+  uploads: Array<{ x: string; type: string; bytes: Uint8Array; contentType: string }> = [];
+  gets: string[] = [];
+  /** Instead of storing an upload: a refusal, or a network failure. */
+  refuseUpload: ((x: string) => { status: number; body: string } | "network" | null) | null = null;
+  /** Report half the upload, then wait for release(). */
+  holdUploads = false;
+  private heldUploads: Array<() => void> = [];
+  releaseUploads(): void {
+    const held = this.heldUploads;
+    this.heldUploads = [];
+    for (const r of held) r();
+  }
+  /** Serve these bytes instead of the stored ones (a hash mismatch). */
+  tamper = new Map<string, Uint8Array>();
+  /** Change the descriptor the relay answers with. */
+  descriptor: ((d: Record<string, unknown>) => Record<string, unknown>) | null = null;
+  /** Hold GETs until releaseGets(); counts how many run at once. */
+  holdGets = false;
+  private heldGets: Array<() => void> = [];
+  activeGets = 0;
+  maxActiveGets = 0;
+  releaseGets(): void {
+    const held = this.heldGets;
+    this.heldGets = [];
+    for (const r of held) r();
+  }
+  authFailures: string[] = [];
+
+  /** A blob another member uploaded. */
+  put(bytes: Uint8Array, type: string): string {
+    const x = bytesToHex(sha256(bytes));
+    this.blobs.set(x, { bytes, type });
+    return x;
+  }
+
+  /** Strict NIP-FI: kind 24242, content "<Verb> <x>", one t, x, server, expiration = created_at + 55, a valid signature. */
+  checkAuth(header: string | undefined, verb: "upload" | "get", x: string): boolean {
+    try {
+      if (!header?.startsWith("Nostr ")) throw new Error("no auth");
+      const ev = JSON.parse(new TextDecoder().decode(Uint8Array.from(atob(header.slice(6)), (c) => c.charCodeAt(0)))) as Event;
+      const one = (k: string) => {
+        const t = ev.tags.filter((t) => t[0] === k);
+        if (t.length !== 1) throw new Error("tag " + k);
+        return t[0]![1];
+      };
+      if (ev.kind !== 24242 || !verifyEvent({ ...ev })) throw new Error("bad event");
+      if (ev.content !== (verb === "upload" ? "Upload " : "Get ") + x) throw new Error("content");
+      if (one("t") !== verb || one("x") !== x || one("server") !== "relay.maxplayer.ai") throw new Error("tags");
+      if (Number(one("expiration")) !== ev.created_at + 55) throw new Error("expiration");
+      return true;
+    } catch (e) {
+      this.authFailures.push(String(e));
+      return false;
+    }
+  }
+
+  private mime(bytes: Uint8Array): string {
+    const s = new TextDecoder().decode(bytes.subarray(0, 5));
+    if (s === "%PDF-") return "application/pdf";
+    if (bytes[0] === 0x89 && s.slice(1, 4) === "PNG") return "image/png";
+    if (bytes[0] === 0xff && bytes[1] === 0xd8) return "image/jpeg";
+    if (s.startsWith("GIF")) return "image/gif";
+    if (new TextDecoder().decode(bytes.subarray(4, 8)) === "ftyp") return "video/mp4";
+    return "application/octet-stream";
+  }
+
+  fetch = async (url: string, init: RequestInit): Promise<Response> => {
+    const m = url.match(/^https:\/\/relay\.maxplayer\.ai\/media\/([0-9a-f]{64})(\.thumb)?\.([a-z0-9]+)$/);
+    if (!m) throw new Error("unexpected media fetch " + url);
+    this.gets.push(url);
+    if (init.redirect !== "error" || init.credentials !== "omit") throw new Error("media fetch must not follow redirects or send cookies");
+    if (!this.checkAuth((init.headers as Record<string, string>)?.authorization, "get", m[1]!)) return new Response(JSON.stringify({ error: "auth failed" }), { status: 401 });
+    this.activeGets++;
+    this.maxActiveGets = Math.max(this.maxActiveGets, this.activeGets);
+    try {
+      if (this.holdGets) await new Promise<void>((r) => this.heldGets.push(r));
+      const blob = this.blobs.get(m[1]! + (m[2] ?? ""));
+      if (!blob) return new Response(JSON.stringify({ error: "not found" }), { status: 404 });
+      const bytes = (!m[2] && this.tamper.get(m[1]!)) || blob.bytes;
+      return new Response(bytes as BodyInit, { status: 200, headers: { "content-type": blob.type } });
+    } finally {
+      this.activeGets--;
+    }
+  };
+
+  xhr = (): XhrLike => {
+    const self = this;
+    const headers: Record<string, string> = {};
+    let target = "";
+    const x: XhrLike = {
+      status: 0, responseText: "", timeout: 0,
+      upload: { onprogress: null }, onload: null, onerror: null, onabort: null, ontimeout: null,
+      open(method: string, url: string) {
+        if (method !== "PUT" || url !== "https://relay.maxplayer.ai/upload") throw new Error("unexpected upload " + method + " " + url);
+        target = url;
+      },
+      setRequestHeader(k: string, v: string) {
+        headers[k.toLowerCase()] = v;
+      },
+      abort() {
+        x.onabort?.();
+      },
+      send(body: Blob) {
+        void (async () => {
+          const bytes = new Uint8Array(await body.arrayBuffer());
+          const hash = bytesToHex(sha256(bytes));
+          const answer = (status: number, json: unknown) => {
+            (x as { status: number }).status = status;
+            (x as { responseText: string }).responseText = JSON.stringify(json);
+            x.onload?.();
+          };
+          if (!target) throw new Error("send before open");
+          const refusal = self.refuseUpload?.(hash) ?? null;
+          if (refusal === "network") return x.onerror?.();
+          x.upload.onprogress?.({ loaded: Math.floor(bytes.length / 2), total: bytes.length, lengthComputable: true });
+          if (self.holdUploads) await new Promise<void>((r) => self.heldUploads.push(r));
+          if (refusal) {
+            (x as { status: number }).status = refusal.status;
+            (x as { responseText: string }).responseText = refusal.body;
+            return x.onload?.();
+          }
+          if (headers["x-sha-256"] !== hash) return answer(400, { error: "x-sha-256 does not match the body" });
+          if (!self.checkAuth(headers.authorization, "upload", hash)) return answer(401, { error: "auth failed" });
+          x.upload.onprogress?.({ loaded: bytes.length, total: bytes.length, lengthComputable: true });
+          const type = self.mime(bytes);
+          self.blobs.set(hash, { bytes, type });
+          self.uploads.push({ x: hash, type, bytes, contentType: headers["content-type"] ?? "" });
+          const ext = type === "application/pdf" ? "pdf" : type === "image/png" ? "png" : type === "image/jpeg" ? "jpg" : type === "video/mp4" ? "mp4" : "bin";
+          let d: Record<string, unknown> = { url: "https://relay.maxplayer.ai/media/" + hash + "." + ext, sha256: hash, size: bytes.length, type, uploaded: 1 };
+          if (type.startsWith("image/")) Object.assign(d, { dim: "4x3", blurhash: "LEHV6nWB2yk8pyo0adR*.7kCMdnj" });
+          if (self.descriptor) d = self.descriptor(d);
+          answer(200, d);
+        })();
+      },
+    };
+    return x;
+  };
+}
+
+/** The browser parts of MediaEnv: blob: URLs recorded with their blobs, re-encoding as a copy, previews visible at once. */
+export class FakeMedia implements MediaEnv {
+  urls = new Map<string, Blob>();
+  revoked: string[] = [];
+  saved: Array<{ name: string; blob: Blob }> = [];
+  blurs: string[] = [];
+  reencoded: string[] = [];
+  /** Re-encoding fails (a browser that cannot decode the image). */
+  cannotDecode = false;
+  /** Previews wait for show() instead of appearing at once. */
+  lazy = false;
+  private waiting: Array<() => void> = [];
+  private n = 0;
+  constructor(private readonly blossom: FakeBlossom) {}
+  xhr(): XhrLike {
+    return this.blossom.xhr();
+  }
+  createObjectURL(b: Blob): string {
+    const u = "blob:https://account.maxplayer.ai/" + ++this.n;
+    this.urls.set(u, b);
+    return u;
+  }
+  revokeObjectURL(u: string): void {
+    this.revoked.push(u);
+  }
+  async reencode(b: Blob, mime: string): Promise<Blob | null> {
+    this.reencoded.push(mime);
+    if (this.cannotDecode) return null;
+    return new Blob([await b.arrayBuffer()], { type: mime });
+  }
+  whenVisible(_el: Element, cb: () => void): () => void {
+    if (this.lazy) this.waiting.push(cb);
+    else cb();
+    return () => undefined;
+  }
+  /** Scroll everything into view. */
+  show(): void {
+    const w = this.waiting;
+    this.waiting = [];
+    for (const cb of w) cb();
+  }
+  blurhash(_c: HTMLCanvasElement, hash: string): boolean {
+    this.blurs.push(hash);
+    return true;
+  }
+  save(_doc: Document, blob: Blob, name: string): void {
+    this.saved.push({ name, blob });
+  }
 }
