@@ -37,6 +37,7 @@ import {
 } from "./teams.ts";
 
 export interface ChatEnv {
+  standalone?: boolean;
   doc: Document;
   root: HTMLElement;
   location: { hash: string; pathname: string; search: string };
@@ -423,7 +424,9 @@ export class ChatPage {
       if (complete) await this.onboard(target);
     } else if (!this.room && !this.roomWhy) {
       // Only choose on entry. Unopened invites sort first but require an explicit open.
-      const recent = this.sidebarOrder().find(row => !row.pending);
+      const opened = this.sidebarOrder().filter(row => !row.pending);
+      const last = this.env.standalone ? this.env.local.getItem("chat.last." + this.me) : null;
+      const recent = opened.find(row => row.team.channel === last) ?? opened[0];
       if (recent) this.open(recent.team.channel);
       else this.renderRoom();
     }
@@ -944,6 +947,7 @@ export class ChatPage {
       opened.add(channel);
       this.env.local.setItem(OPENED_KEY, JSON.stringify([...opened]));
     }
+    if (this.env.standalone) this.env.local.setItem("chat.last." + this.me, channel);
     if (this.room?.channel !== channel) {
       // Another team's previews are revoked and its queued downloads dropped (§5).
       this.files.switchTeam();

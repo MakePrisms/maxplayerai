@@ -1370,3 +1370,31 @@ test("create team: a member is not the owner, and stopping while pending keeps +
     assert.ok(h.q<HTMLButtonElement>(".team-plus").disabled);
   } finally { page.stop(); }
 });
+
+test("installed chat restores only opened teams, below explicit links", async () => {
+  const w = await world({ setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      msg(alice, TEAM2, "newer", T + 1));
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+  } });
+  const { h } = w;
+  await h.until(() => h.qa("#compose").length > 0, "initial room");
+  w.page.stop();
+  const launch = async (hash: string) => {
+    const env = chatEnv(h);
+    env.location.hash = hash;
+    const page = new ChatPage({ ...env, standalone: true });
+    await page.start();
+    return page;
+  };
+  const first = await launch("#" + TEAM);
+  assert.equal(h.env.local.getItem("chat.last." + w.me), TEAM);
+  first.stop();
+  const next = await launch("");
+  assert.equal(h.env.location.hash, "#" + TEAM);
+  next.stop();
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM2]));
+  const pending = await launch("");
+  assert.equal(h.env.location.hash, "#" + TEAM2);
+  pending.stop();
+});

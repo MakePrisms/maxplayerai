@@ -14,6 +14,7 @@ const root = document.getElementById("app");
 if (root) {
   const page = new ChatPage({
     doc: document,
+    standalone: matchMedia("(display-mode: standalone)").matches || (navigator as Navigator & { standalone?: boolean }).standalone === true,
     root,
     location,
     history,
