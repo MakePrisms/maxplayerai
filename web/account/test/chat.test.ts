@@ -1398,3 +1398,15 @@ test("installed chat restores only opened teams, below explicit links", async ()
   assert.equal(h.env.location.hash, "#" + TEAM2);
   pending.stop();
 });
+
+test("installed chat without a key explains recovery before leaving chat", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const page = new ChatPage({ ...chatEnv(h), standalone: true });
+  await page.start();
+  assert.match(h.text(), /backup file/);
+  assert.deepEqual(h.navigated, []);
+  assert.equal(await new KeyStore(h.env.idb).load(), null);
+  h.q("button").click();
+  assert.deepEqual(h.navigated, ["/"]);
+  assert.equal(h.env.session.getItem(RETURN_KEY), "/chat");
+});

@@ -268,6 +268,12 @@ export class ChatPage {
     }
     // No key: the account page makes or signs in to one (spec §2). A key without a backup is fine
     // here; the account page asks for one with a banner that can be dismissed.
+    if (!key && this.env.standalone) {
+      return this.card("Sign in to Maxplayer Chat",
+        this.el("p", {}, "This app has no key yet. On iPhone and iPad, Safari and the installed app can have separate storage."),
+        this.el("p", {}, "Choose Sign in on the next screen and use your backup file or secret key. Creating a new account will not restore your teams."),
+        this.el("button", { type: "button", class: "btn primary", onclick: () => this.toAccount() }, "Continue to account"));
+    }
     if (!key) return this.toAccount();
     if (key.type === "local") {
       this.signer = localSigner(key.secretKey);
