@@ -211,6 +211,10 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .msg .meta { display: flex; flex-wrap: wrap; color: #aaa9a5; gap: 8px; align-items: baseline; font-size: 12.5px; }
 .msg .who { color: #fff; font-size: 15px; font-weight: 600; }
 .msg .text { margin: 0; color: #efefed; font-size: 16px; white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.5; unicode-bidi: plaintext; }
+/* Reserve the exact timestamp footprint, even for a narrow photo. */
+.sending-file { display: grid; justify-items: end; }
+.sending-file > * { grid-area: 1 / 1; }
+.sending-file time { visibility: hidden; }
 .msg.pending .text { opacity: 0.6; }
 .msg.failed .text { color: var(--err); }
 .msg .status { font-size: 13px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
