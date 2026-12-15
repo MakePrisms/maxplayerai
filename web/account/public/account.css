@@ -170,7 +170,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .experts-toggle::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q11 12 10 3ZM19 2v6m-3-3h6'/%3E%3C/svg%3E"); }
 .room-tools .more-toggle::before { width: 3px; height: 3px; border-radius: 50%; box-shadow: -7px 0, 7px 0; }
 .room-head > :is(.more-panel, .members-panel, .experts-panel, .files-panel) {
-  position: absolute; top: 100%; right: 14px; width: min(540px, 100% - 28px); max-height: calc(var(--chat-height, 100dvh) - var(--nav) - 120px);
+  position: absolute; top: 100%; margin-top: 4px; right: 14px; width: min(540px, 100% - 28px); max-height: calc(var(--chat-height, 100dvh) - var(--nav) - 120px);
   overflow: auto; overscroll-behavior: contain; padding: 16px; border: 1px solid var(--edge2); border-radius: 22px;
   background: #222; box-shadow: 0 16px 52px #0009;
 }
@@ -183,11 +183,11 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .more-panel a::before { mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round'%3E%3Cpath d='M3 21v-2a9 6 0 0 1 18 0v2M16 7a4 4 0 1 0-8 0 4 4 0 1 0 8 0'/%3E%3C/svg%3E"); }
 .more-panel > :hover { background: var(--edge); }
 .more-panel .danger { color: var(--err); padding-left: 48px; }
-.members-panel { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; margin: 2px 0 0; }
+.members-panel { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; }
 .members-list { flex: 1 1 0; min-width: 0; margin: 0; padding: 0; list-style: none; display: flex; flex-wrap: wrap; gap: 8px; max-height: 30vh; overflow-y: auto; }
 .members-panel .invite-toggle { flex: none; margin-left: auto; min-height: 38px; padding: 0 16px; font-size: 15px; }
 .invite-toggle[aria-expanded="true"] { box-shadow: inset 0 0 0 1px var(--giallo); }
-.room-head > .members-panel { margin: 0 auto; inset-inline: 0; }
+.room-head > .members-panel { margin-inline: auto; inset-inline: 0; }
 .invite-members-box { flex-basis: 100%; min-width: 0; container-type: inline-size; }
 .invite-members-box .connect-frame { margin: 4px auto 0; --hint-height: 50px; }
 .invite-members-box .row .btn { padding: 0 14px; font-size: 15px; }
@@ -316,7 +316,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .tag { font: 500 11.5px/1.4 var(--mono); letter-spacing: 0.06em; text-transform: uppercase; color: var(--giallo); white-space: nowrap; }
 .members-list li.expert { color: var(--giallo); overflow-wrap: anywhere; }
 /* One dark list with hairline rows, actions aligned on the right (as the market's lists). */
-.experts-panel { flex-basis: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; margin-top: 4px; }
+.experts-panel { flex-basis: 100%; min-width: 0; display: flex; flex-direction: column; gap: 12px; }
 .experts-panel > .fine { margin: 0 2px; color: var(--ink2); }
 .expert-bar { display: flex; align-items: center; gap: 12px; }
 .expert-bar h2 { margin: 0; font-size: 21px; font-weight: 550; letter-spacing: -.025em; }
@@ -416,7 +416,7 @@ dialog.lightbox .full { display: block; max-width: 100%; max-height: 78vh; margi
 dialog.lightbox .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 dialog.lightbox .file-name { flex: 1; min-width: 0; }
 #files-panel > .row { justify-content: space-between; margin-bottom: 12px; }
-.files-panel { flex-basis: 100%; min-width: 0; margin-top: 4px; }
+.files-panel { flex-basis: 100%; min-width: 0; }
 .attachments-setting { border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .attachments-setting legend { padding: 0 4px; color: var(--ink2); font-size: 13.5px; }
 .files-setting { display: flex; flex-direction: column; gap: 8px; }
