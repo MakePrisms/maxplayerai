@@ -51,6 +51,20 @@ test("PreviewCache keeps a pinned entry (the open lightbox) past the budget unti
   assert.equal(cache.get("c"), c);
 });
 
+test("PreviewCache: unpinning an entry that held the cache over budget evicts at once", () => {
+  const { media, revoked } = urls();
+  const cache = new PreviewCache(media, 8);
+  const a = cache.put("a", blob(4));
+  cache.pin("a");
+  const b = cache.put("b", blob(6));
+  assert.deepEqual(revoked, [], "a is pinned and b was just stored: over budget for now");
+  assert.equal(cache.bytes, 10);
+  cache.unpin("a");
+  assert.deepEqual(revoked, [a], "the oldest goes as soon as the pin is released");
+  assert.equal(cache.bytes, 6);
+  assert.equal(cache.get("b"), b);
+});
+
 test("PreviewCache drops a type on request and revokes everything on clear", () => {
   const { media, revoked } = urls();
   const cache = new PreviewCache(media, 100);

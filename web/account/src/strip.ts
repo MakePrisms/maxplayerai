@@ -111,13 +111,22 @@ export function stripJpeg(b: Uint8Array): Stripped | null {
 export function jpegOrientation(b: Uint8Array): number {
   if (b.length < 4 || b[0] !== 0xff || b[1] !== 0xd8) return 1;
   let i = 2;
-  while (i + 4 <= b.length && b[i] === 0xff) {
-    const marker = b[i + 1]!;
+  // The same walk as stripJpeg: 0xFF fill bytes before a marker, and markers without a length.
+  while (i < b.length && b[i] === 0xff) {
+    let j = i;
+    while (j < b.length && b[j] === 0xff) j++;
+    if (j >= b.length) return 1;
+    const marker = b[j]!;
     if (marker === 0xda || marker === 0xd9) return 1;
-    const len = (b[i + 2]! << 8) | b[i + 3]!;
-    const end = i + 2 + len;
+    if ((marker >= 0xd0 && marker <= 0xd7) || marker === 0x01) {
+      i = j + 1;
+      continue;
+    }
+    if (j + 3 > b.length) return 1;
+    const len = (b[j + 1]! << 8) | b[j + 2]!;
+    const end = j + 1 + len;
     if (len < 2 || end > b.length) return 1;
-    if (marker === 0xe1 && ascii(b, i + 4, "Exif\0\0")) return exifOrientation(b.subarray(i + 10, end));
+    if (marker === 0xe1 && ascii(b, j + 3, "Exif\0\0")) return exifOrientation(b.subarray(j + 9, end));
     i = end;
   }
   return 1;

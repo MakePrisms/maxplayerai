@@ -887,3 +887,32 @@ test("a video row shows the relay's thumbnail as a still; a thumbnail that is no
     page.stop();
   }
 });
+
+test("the upload lock lasts for the whole Send (between chips too) and is released when it ends, even on failure", async () => {
+  const { h, page } = await open();
+  try {
+    h.blossom.holdUploads = true;
+    const pdf2 = new TextEncoder().encode("%PDF-1.7\nother\n%%EOF\n");
+    paste(h, [new File([PDF as BlobPart], "a.pdf"), new File([pdf2 as BlobPart], "b.pdf")]);
+    await h.until(() => ready(h, 2), "chips");
+    h.blossom.refuseUpload = (x) => (x === hex(pdf2) ? { status: 413, body: JSON.stringify({ error: "too big" }) } : null);
+    submit(h.q("form.send"));
+    // Half reported means the fake is holding the first upload.
+    await h.until(() => Number(h.q("progress.chip-progress").getAttribute("value")) > 0, "first uploading");
+    // Let the first finish; the second starts and is held.
+    h.blossom.releaseUploads();
+    await h.until(() => h.text().includes("Uploaded") && h.qa("progress.chip-progress").length === 1, "second uploading");
+    paste(h, [new File([png() as BlobPart], "late.png")]);
+    await h.until(() => h.text().includes("Wait for the upload to finish before adding files."), "still locked");
+    assert.ok((h.qa(".chip-remove") as HTMLButtonElement[]).every((b) => b.disabled));
+    h.blossom.holdUploads = false;
+    h.blossom.releaseUploads();
+    await h.until(() => h.text().includes("The relay refused it: HTTP 413: too big"), "second refused");
+    assert.equal(kind9(h).length, 0);
+    assert.ok((h.qa(".chip-remove") as HTMLButtonElement[]).every((b) => !b.disabled), "the lock is released after a failed Send");
+    h.q<HTMLButtonElement>('.chip-remove[aria-label="Remove b.pdf"]').click();
+    await h.until(() => h.qa(".chip").length === 1, "removed");
+  } finally {
+    page.stop();
+  }
+});

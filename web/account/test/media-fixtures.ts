@@ -52,9 +52,10 @@ export function cameraJpeg(orientation: number | null = 1, littleEndian = true):
  * restart marker, plus EXIF; and what the stripper makes of it (fills before markers collapsed,
  * the scan's bytes kept as they are).
  */
-export function fillJpeg(): { input: Uint8Array; expected: Uint8Array } {
+export function fillJpeg(orientation = 1): { input: Uint8Array; expected: Uint8Array } {
   const scan1 = [0x12, 0xff, 0x00, 0x34, 0xff, 0xff, 0xd0, 0x56, 0x78];
-  const input = [0xff, 0xd8, 0xff, ...JFIF, exif(1), [0xff, 0xff], DQT, SOF2, DHT, SOS, scan1, [0xff], DHT, SOS, SCAN2, [0xff, 0xff], EOI].flat();
+  // Fill bytes before JFIF, before the EXIF APP1 and before DQT.
+  const input = [0xff, 0xd8, 0xff, ...JFIF, [0xff], exif(orientation), [0xff, 0xff], DQT, SOF2, DHT, SOS, scan1, [0xff], DHT, SOS, SCAN2, [0xff, 0xff], EOI].flat();
   const expected = [0xff, 0xd8, JFIF, DQT, SOF2, DHT, SOS, scan1, DHT, SOS, SCAN2, EOI].flat();
   return { input: new Uint8Array(input), expected: new Uint8Array(expected) };
 }

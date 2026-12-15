@@ -35,6 +35,15 @@ test("JPEG: 0xFF fill bytes before markers (and inside a scan) are followed, not
   assert.equal(jpegOrientation(input), 1);
 });
 
+test("JPEG orientation is found past fill bytes and length-less markers, so a sideways photo is still rotated", () => {
+  const { input, expected } = fillJpeg(6);
+  assert.equal(jpegOrientation(input), 6, "a fill byte before the EXIF APP1");
+  assert.deepEqual(stripJpeg(input)!.bytes, expected);
+  // A TEM (0xFF01) and a stray restart marker before the APP1: no length to read, skipped.
+  const withTem = new Uint8Array([0xff, 0xd8, 0xff, 0x01, 0xff, 0xd3, ...input.subarray(2)]);
+  assert.equal(jpegOrientation(withTem), 6);
+});
+
 test("JPEG orientation from EXIF, both byte orders; 1 without EXIF or an orientation", () => {
   assert.equal(jpegOrientation(cameraJpeg(6)), 6);
   assert.equal(jpegOrientation(cameraJpeg(8, false)), 8);

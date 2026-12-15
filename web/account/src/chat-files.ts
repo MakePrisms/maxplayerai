@@ -128,8 +128,11 @@ export class Files {
 
   /** A chip of this team is uploading: the list is fixed until it is done. */
   private uploading(channel: string): boolean {
-    return (this.drafts.get(channel) ?? []).some((d) => d.state === "uploading");
+    return this.sending.has(channel);
   }
+
+  /** Teams whose upload() is running: the chip list is fixed from Send until it returns. */
+  private sending = new Set<string>();
 
   private el<K extends keyof HTMLElementTagNameMap>(tag: K, attrs: Attrs = {}, ...c: Child[]): HTMLElementTagNameMap[K] {
     return h(this.port.doc, tag, attrs, ...c);
@@ -257,12 +260,23 @@ export class Files {
    * file): the imeta tags when all are on the relay, else null with the failed chips in red.
    */
   async upload(channel: string): Promise<string[][] | null> {
+    if (this.sending.has(channel)) return null;
+    this.sending.add(channel);
+    try {
+      return await this.uploadAll(channel);
+    } finally {
+      this.sending.delete(channel);
+      this.render(channel);
+    }
+  }
+
+  private async uploadAll(channel: string): Promise<string[][] | null> {
     const relay = this.port.relayUrl;
     const origin = mediaOrigin(relay);
     const l = this.list(channel);
     if (this.blocked(channel) || !origin) return null;
     for (const d of [...l]) {
-      // Removed since the loop began (add and remove wait while a chip uploads, but not between chips).
+      // Removed since the loop began (add and remove are locked while upload() runs; kept as a guard).
       if (!l.includes(d)) continue;
       if (d.state === "uploaded" || !d.blob) continue;
       // The same bytes twice in one message: one upload, one blob on the relay.

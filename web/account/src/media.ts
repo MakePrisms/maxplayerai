@@ -228,15 +228,19 @@ export class PreviewCache {
     const url = this.media.createObjectURL(blob);
     this.entries.set(key, { url, bytes: blob.size, tag, pins: 0 });
     this.total += blob.size;
+    this.evict(key);
+    return url;
+  }
+
+  /** Oldest first until within budget; keep (just stored) and pinned entries (open in the lightbox) stay. */
+  private evict(keep: string | null): void {
     for (const [k, e] of this.entries) {
       if (this.total <= this.budget) break;
-      // The entry just stored and any pinned one (open in the lightbox) stay.
-      if (k === key || e.pins) continue;
+      if (k === keep || e.pins) continue;
       this.entries.delete(k);
       this.total -= e.bytes;
       this.media.revokeObjectURL(e.url);
     }
-    return url;
   }
 
   get bytes(): number {
@@ -253,9 +257,11 @@ export class PreviewCache {
     if (e) e.pins++;
   }
 
+  /** A pin may have held the cache over budget: unpinning catches up (this entry, if oldest, goes too). */
   unpin(key: string): void {
     const e = this.entries.get(key);
     if (e && e.pins > 0) e.pins--;
+    if (this.total > this.budget) this.evict(null);
   }
 
   /** Revoke the entries whose tag matches (a type the team just turned off). */
