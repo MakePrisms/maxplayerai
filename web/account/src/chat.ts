@@ -742,10 +742,8 @@ export class ChatPage {
       const error = this.el("p", { class: "error", role: "alert", hidden: true });
       const cancel = this.el("button", { type: "button", class: "btn sm" }, "Cancel");
       const create = this.el("button", { type: "submit", class: "btn sm primary" }, "Create team");
-      // Teams start with no attachment types, as maxplayer team create makes them: the person chooses here.
-      const boxes = this.files.newTeamBoxes();
       const form = this.el("form", {}, this.el("h2", { id: "create-title" }, "Create a private team"),
-        this.el("label", { for: "team-name" }, "Team name"), input, error, boxes.el,
+        this.el("label", { for: "team-name" }, "Team name"), input, error,
         this.el("div", { class: "row" }, cancel, create));
       const dialog = this.el("dialog", { class: "create-team", "aria-labelledby": "create-title" }, form);
       this.env.root.append(dialog);
@@ -770,15 +768,9 @@ export class ChatPage {
         try {
           if (attempt?.name !== name) attempt = { name, channel: crypto.randomUUID() };
           await this.createTeam(attempt.channel, name);
-          const chosen = boxes.chosen();
           if (dialog.open && !this.stopped) {
             dialog.close();
             this.open(attempt.channel);
-          }
-          // The choice goes out as a 9002 right after the team exists; unticked keeps the default (none).
-          if (chosen.length && !this.stopped) {
-            const why = await this.saveSetting(attempt.channel, chosen);
-            if (why !== null) this.showError("The team was created, but its attachment setting was not saved: " + visibleText(why) + " Change it under Attachments.");
           }
         } catch {
           error.textContent = "Could not confirm the team. Check your connection and try again.";
@@ -1329,8 +1321,6 @@ export class ChatPage {
     const shown = [...room.messages.values()].sort(byTime);
     if (this.connect?.channel === room.channel && this.connect.active()) {
       this.list.append(this.connect.render(this.env.doc));
-      // The starter team was made without a form: its owner chooses the attachment types here (§3.4).
-      if (this.privileged(room.channel)) this.list.append(this.el("div", { class: "files-panel starter-files" }, this.settingForm(room.channel, "starter")));
       if (!this.addedExperts(room.channel).length) this.list.append(this.expertOffer(room.channel));
     }
     else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
@@ -1375,7 +1365,7 @@ export class ChatPage {
   /** The team whose attachment setting is open under the header, and types a red chip asked to turn on. */
   private filesWant: Class[] = [];
   /** The open setting form, kept across header rebuilds so ticks in progress survive a name loading. */
-  private setting = new Map<"panel" | "starter", { key: string; el: HTMLElement }>();
+  private setting?: { key: string; el: HTMLElement };
   /** Teams whose files are uploading now. */
   private sendingFiles = new Set<string>();
 
@@ -1383,12 +1373,12 @@ export class ChatPage {
     return JSON.stringify([channel, [...this.allowed(channel)], this.privileged(channel)]);
   }
 
-  private settingForm(channel: string, slot: "panel" | "starter" = "panel"): HTMLElement {
-    const want = slot === "panel" ? this.filesWant : [];
-    const key = this.settingKey(channel) + want.join();
-    let s = this.setting.get(slot);
-    if (s?.key !== key) this.setting.set(slot, (s = { key, el: this.files.settingControl(channel, (types) => this.saveSetting(channel, types), want) }));
-    return s.el;
+  private settingForm(channel: string): HTMLElement {
+    const key = this.settingKey(channel) + this.filesWant.join();
+    if (this.setting?.key !== key) {
+      this.setting = { key, el: this.files.settingControl(channel, types => this.saveSetting(channel, types), this.filesWant) };
+    }
+    return this.setting.el;
   }
 
   /** "Turn on" on a red chip: the setting opens with that type ticked; the owner saves it. */

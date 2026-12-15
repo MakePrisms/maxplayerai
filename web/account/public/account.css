@@ -419,8 +419,6 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .files-panel { flex-basis: 100%; min-width: 0; margin-top: 4px; }
 .attachments-setting { border: 1px solid var(--edge); border-radius: 10px; padding: 10px 12px; margin: 0; display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: center; }
 .attachments-setting legend { padding: 0 4px; color: var(--ink2); font-size: 13.5px; }
-.attachments-setting .fine { flex-basis: 100%; margin: 0; }
 .files-setting { display: flex; flex-direction: column; gap: 8px; }
 .files-setting > .fine { margin: 0; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 14.5px; color: var(--ink2); }
-.starter-files { max-width: 36rem; align-self: center; width: 100%; }
