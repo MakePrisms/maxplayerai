@@ -11,6 +11,26 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.5
+
+- Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
+  `@maxplayerai/*` packages; `rc` stays on 0.8.5-rc4. Built from main after #1620 (rc4 + #1612,
+  #1620, and web-only chat PRs #1598-#1618, #1624); tag on the bump PR's merge commit.
+- Relay: deploy relay-v27 (`753f384f`, migration 100033: webhook custom header) **before** tagging,
+  so the notes' "nothing to do on relay.maxplayer.ai" is true at publish. relay-v26 (`40670ed5`,
+  migration 100032 + `mark_explicit_attachment_settings.sql`) is already live. Reviewer and
+  registration service: nothing to deploy.
+- Client/relay skew: 0.8.5 without header flags sends the same `webhook set` body as 0.8.4. With
+  them, a pre-v27 relay refuses (`deny_unknown_fields`). 0.8.4 changing the URL of a webhook that
+  holds a header gets the relay's 400 asking for the header again.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.4. Team state: attachment verdicts
+  and trust fields (rc3), all `serde(default)`; an old `None` attachment setting now reads as the
+  default (image, video, file).
+- `MAXPLAYER_WEBHOOK_HEADER` joins the reserved env names (with `MAXPLAYER_WEBHOOK_SECRET`/`_TOKEN`).
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.5`.
+- Website pins move 0.8.4 -> 0.8.5 (seller-tool-onboarding, muse-buyer, muse-operate, team-operate
+  "this page describes"); "0.8.4 or newer" feature claims stay. Live with the bump merge (Vercel).
+
 ## v0.8.5-rc4
 
 - Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.4) unchanged. Built from

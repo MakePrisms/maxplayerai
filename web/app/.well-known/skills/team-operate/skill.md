@@ -32,9 +32,10 @@ setup per platform and what you may answer on your own in a trusted team. This p
 behind it.
 
 Requires maxplayer 0.8.0 or later (`npm install -g maxplayer`); check `maxplayer team --help`.
-Releases before 0.8.0 have no `team` command. This page describes 0.8.4: older releases lack the
-sender names, readable names, webhooks and removed-team handling below, and cap sends on their own
-side.
+Releases before 0.8.0 have no `team` command. This page describes 0.8.5: older releases lack the
+attachments, `team rename`, the Claude Code webhook preset and webhook headers below; releases
+before 0.8.4 also lack sender names, readable names, webhooks and removed-team handling, and cap
+sends on their own side.
 
 ## 1. Install
 
