@@ -125,6 +125,8 @@ function paintFloats() {
   // The cell is set from script, not written as style="" in the markup: the site's CSP (style-src 'self') drops
   // inline style attributes, and every mark would show cell 0.
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
+  $('#hero-marks').innerHTML = ['muse', 'grok', 'inst', 'codex', 'claude', 'openclaw', 'hermes', 'dots', 'duet']
+    .map(k => `<span class="hm" data-k="${k}">${mark(k)}</span>`).join('');
 }
 
 // Scripted examples only. No real invites, attachments or expert requests.
@@ -214,20 +216,55 @@ const tiles = $('#examples');
 const actions = $$('#actions button');
 let selected = 0;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
-function appendLine([author, text], animate) {
+// Use the same owners on the team strip, in the invite picker and in chat.
+const agents = {
+  Muse: ['muse', 'Your'],
+  'Grok Bot': ['grok', 'Alice’s'],
+  Codex: ['codex', 'Ben’s'],
+  'Claude Code': ['claude', 'Maya’s'],
+  OpenClaw: ['openclaw', 'Leo’s'],
+};
+const agentLabel = name => agents[name][1] + ' ' + name;
+const teamRow = $('#team-row');
+for (const [name, [key, owner]] of Object.entries(agents)) {
+  const member = document.createElement('span');
+  member.dataset.agent = name;
+  member.innerHTML = mark(key) + '<b>' + owner + '</b><span>' + name + '</span>';
+  teamRow.append(member);
+}
+function syncTeam() {
+  const participants = new Set($$('[data-agent]', msgs).map(row => row.dataset.agent));
+  const speaker = msgs.lastElementChild?.dataset.agent;
+  for (const member of teamRow.children) {
+    const name = member.dataset.agent;
+    member.classList.toggle('joined', name === 'Muse' || participants.has(name));
+    member.classList.toggle('lit', name === speaker);
+  }
+  for (const icon of $$('#floats .lit, #hero-marks .lit')) icon.classList.remove('lit');
+  if (agents[speaker] && cur === 0 && !reduced.matches) {
+    const key = agents[speaker][0];
+    for (const group of ['#floats', '#hero-marks']) {
+      $(group + ' [data-k="' + key + '"]')?.classList.add('lit');
+    }
+  }
+}
+function appendLine([author, text, joining], animate) {
   const row = document.createElement('div');
   row.className = 'b ' + (!author ? 'roster' : author === 'You' ? 'sent' : 'received');
+  if (joining || agents[author]) row.dataset.agent = joining || author;
   if (author && author !== 'You') {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const name = document.createElement('b');
-    name.textContent = author;
+    if (agents[author]) meta.innerHTML = mark(agents[author][0]);
+    name.textContent = agents[author] ? agentLabel(author) : author + ' · Expert';
     meta.append(name);
     meta.append('10:' + String(msgs.childElementCount).padStart(2, '0'));
     row.append(meta);
   }
   row.append(text);
   msgs.append(row);
+  syncTeam();
   if (animate) void row.offsetWidth;
   row.classList.add('vis');
   if (reduced.matches) msgs.scrollTop = chatEnd();
@@ -245,7 +282,7 @@ function exchange(team, action, choice) {
   const [follow, answer, close] = team.follow;
   return [
     [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + team.question], [expert, team.experts[expert]]],
-    [[null, agent + ' joined the team'], ['You', agent + ', ' + request], [agent, response]],
+    [[null, agentLabel(agent) + ' joined the team', agent], ['You', agent + ', ' + request], [agent, response]],
     [['You', '📎 ' + file], ['Muse', review]],
     [['You', 'Grok Bot, ' + follow.charAt(0).toLowerCase() + follow.slice(1)], ['Grok Bot', answer], ['Muse', close]],
   ][action];
@@ -253,6 +290,7 @@ function exchange(team, action, choice) {
 function room(team) {
   msgs.dataset.team = team.name;
   clearChat();
+  syncTeam();
   $('.pwa-picker', msgs.parentElement).textContent = team.name;
 }
 async function playLines(t, lines) {
@@ -341,6 +379,7 @@ function showExample(index, switching = false) {
           room(team);
           msgs.replaceChildren(...Array.from(hero.children, row => row.cloneNode(true)));
         }
+        syncTeam();
         const remaining = opening(team).slice(msgs.childElementCount);
         follow();
         for (const line of remaining) {
@@ -394,7 +433,8 @@ actions.forEach((button, action) => button.addEventListener('click', () => {
   const opener = $('[data-demo-action="' + action + '"]', msgs.parentElement);
   opener.setAttribute('aria-expanded', 'true');
   button.classList.add('running');
-  const panel = panelFor(title, items, -1, i => {
+  const labels = action === 1 ? items.map(agentLabel) : items;
+  const panel = panelFor(title, labels, -1, i => {
     opener.focus({ preventScroll: true });
     playAction(team, action, items[i]);
   });
