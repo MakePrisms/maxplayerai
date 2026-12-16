@@ -34,6 +34,18 @@ export function inviteSkeleton(doc: Document): HTMLElement {
     bar(doc, "sk-btn"), h(doc, "div", { class: "sk-invite-note" }, bar(doc, "sk-w90"), bar(doc, "sk-w60")));
 }
 
+export const EXPERT_OFFER_COPY = "Work with a frontier expert to plan a trip, build an app, or get a second opinion on your code or research.";
+
+/** Reserve exactly the lines the expert description will wrap onto, even with larger text. */
+export function starterSkeleton(doc: Document, showExpert = true): HTMLElement[] {
+  const invite = inviteSkeleton(doc);
+  if (!showExpert) return [invite];
+  return [invite, h(doc, "div", { class: "connect-frame sk-expert", "aria-hidden": "true" },
+    bar(doc, "sk-invite-title"),
+    h(doc, "p", { class: "sk-expert-copy" }, h(doc, "span", { class: "sk" }, EXPERT_OFFER_COPY)),
+    bar(doc, "sk-btn"))];
+}
+
 /** Messages in the room before they are loaded. */
 export function messagesSkeleton(doc: Document): HTMLElement {
   const msg = (w: string) => h(doc, "div", { class: "sk-msg" }, bar(doc, "sk-who"), bar(doc, "sk-p " + w));
@@ -57,6 +69,6 @@ export function chatSkeleton(doc: Document): HTMLElement {
     h(doc, "aside", { class: "side", "aria-hidden": "true" }, h(doc, "div", { class: "side-title" }, "Teams"), teamRowsSkeleton(doc)),
     h(doc, "section", { class: "room", "aria-hidden": "true" },
       h(doc, "header", { class: "room-head" }, ...roomHeadSkeleton(doc)),
-      h(doc, "div", { class: "messages" }, inviteSkeleton(doc)),
+      h(doc, "div", { class: "messages" }, ...starterSkeleton(doc)),
       h(doc, "div", { class: "composer" }, composerSkeleton(doc))));
 }

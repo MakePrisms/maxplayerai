@@ -20,7 +20,7 @@ import type { FetchLike } from "./signed-call.ts";
 import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
-import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
+import { accountSkeleton, chatSkeleton, composerSkeleton, EXPERT_OFFER_COPY, starterSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { KeyStore } from "./store.ts";
 import { allowedTypes, settingTemplate, type Class } from "./attachments.ts";
 import { Files, type Picked } from "./chat-files.ts";
@@ -1112,7 +1112,7 @@ export class ChatPage {
       clear(this.list);
       this.busy(this.list, !why && !this.discovered, "Loading messages");
       if (!why && !this.discovered) {
-        this.list.appendChild(inviteSkeleton(this.env.doc));
+        this.list.append(...starterSkeleton(this.env.doc));
         // The same shapes as chat.html's first paint, header and box included: nothing jumps.
         this.composer.appendChild(composerSkeleton(this.env.doc));
       } else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
@@ -1376,7 +1376,8 @@ export class ChatPage {
     this.busy(this.list, !room.loadedHistory, "Loading messages");
     if (!room.loadedHistory) {
       const connecting = this.connect?.channel === room.channel && this.connect.active();
-      this.list.appendChild(connecting ? inviteSkeleton(this.env.doc) : messagesSkeleton(this.env.doc));
+      if (connecting) this.list.append(...starterSkeleton(this.env.doc, !this.addedExperts(room.channel).length));
+      else this.list.appendChild(messagesSkeleton(this.env.doc));
       return;
     }
     if (room.loadingOlder) this.list.appendChild(this.el("p", { class: "fine older" }, "Loading older messages…"));
@@ -2358,7 +2359,7 @@ export class ChatPage {
     const title = "Connect an expert";
     return this.el("section", { class: "connect-frame expert-offer", "aria-label": title },
       this.el("h2", {}, title),
-      this.el("p", {}, "Work with a frontier expert to plan a trip, build an app, or get a second opinion on your code or research."),
+      this.el("p", {}, EXPERT_OFFER_COPY),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {
         this.resetPanel();
         this.panel = "experts";
