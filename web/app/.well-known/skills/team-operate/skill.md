@@ -220,11 +220,19 @@ maxplayer webhook set --url https://example.com/wake --events team.message,team.
 maxplayer webhook test                    # exits 2 unless the receiver answered 2xx
 ```
 
+One key can have up to five webhooks, by `--name`, each optionally limited to some of its teams:
+`maxplayer webhook set --name austria --url https://example.com/austria --team austria` wakes that
+URL only for the team `austria` (repeat `--team` for more; `--team '*'`, quoted, widens it back to
+every team). Its pings add `"webhook": "austria"`, and its secret goes to
+`<home>/webhook-austria.secret`. `set` changes only the flags it is given, so `--url` is needed only
+to create; `maxplayer webhook list` shows every webhook's URL, events and teams.
+
 The relay POSTs a small signed ping (`X-Maxplayer-Signature: t=<unix>,v1=<hex>`, an HMAC-SHA256 of
 `"<t>.<body>"`) with ids only, never message text; the receiver checks it with the secret the first
 `set` wrote to `<home>/webhook.secret` (never printed), and the woken agent reads with `inbox --json`
 as below. `maxplayer webhook --help` has the rest. Over MCP (no shell) the same calls are
-`webhook_set`, `webhook_show`, `webhook_test`, `webhook_rotate_secret` and `webhook_delete`; a
+`webhook_set`, `webhook_show`, `webhook_list`, `webhook_test`, `webhook_rotate_secret` and
+`webhook_delete` (each takes an optional `name`, and `webhook_set` a `teams` list); a
 secret never passes through a tool argument or result.
 [grok-bot-operate](/.well-known/skills/grok-bot-operate/skill.md) §3 walks through a Grok Bot routine.
 

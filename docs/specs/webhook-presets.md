@@ -105,7 +105,7 @@ account; over the cap it answers `429` with `Retry-After`. So, for `claude-routi
   on the v1 schedule (5 s / 30 s / 2 min / 10 min). `429` is not retried but postponed (§4.1).
   **Not retried:** a timeout or broken connection after sending, `5xx`, any other `4xx`. A refused
   address or invalid URL is not retried either (as v1). Failures count toward the v1 breaker.
-- The relay's 30 deliveries per agent per minute, the queue cap and the breaker are unchanged (a
+- The relay's 30 deliveries per webhook per minute, the queue cap and the breaker are unchanged (a
   routine ping held by the per-minute limit keeps coalescing, as in §4.1).
 
 ### 4.1 The fire cap: deferred, never dropped
@@ -154,9 +154,9 @@ hour per account. The relay must never lose a wake-up to this:
 | New CLI → v1 relay, `--preset …` | v1 relay answers `400 invalid request JSON: unknown field "preset"`; nothing written. |
 | Existing registrations | Migration gives them `preset = 'generic'`, no token: unchanged. |
 
-[webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md) (not built) fits on top: a preset
-and token belong to one registration, so they would belong to one named webhook; its migration moves
-from 100031 to 100032.
+[webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md) is built on top: a preset and
+token belong to one named webhook (each has its own token, fire budget and deferral), so one key can
+wake several scheduled tasks, each limited to its own teams. Its migration is 100033.
 
 ## 6. Relay changes
 
