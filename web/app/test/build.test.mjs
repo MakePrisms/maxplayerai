@@ -642,8 +642,7 @@ test("the Try it flow and its Vercel function are gone", () => {
   assert.ok(!existsSync(join(root, "src", "try")), "no buyer UI source remains");
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
   assert.ok(!home.includes("try-section"), "no Try it buyer flow on the homepage");
-  // bob (2026-11-19): the Teams homepage has a section called "Try it" (#try). It is a scripted demonstration in a
-  // phone mock-up: it posts no job and calls no function, which is what this test is about.
+  // The launch chat is a scripted illustration. It posts no job and calls no function.
   for (const bundle of ["terminal.js", "teams.js", "market.js"]) {
     const js = readFileSync(join(root, "dist", bundle), "utf8");
     assert.ok(!js.includes("/api/try") && !js.includes("bootTry") && !js.includes("/api/"), `${bundle} never loads the buyer UI or calls a function`);
@@ -673,4 +672,11 @@ test("homepage signup: both entry points use the account origin, no email in fal
     assert.match(form, /type="submit">Sign up for free/);
   }
   assert.match(home, /href="https:\/\/account\.maxplayer\.ai\/#signin"/);
+});
+
+test("homepage keeps the launch story in the first two scenes only", () => {
+  const home = readFileSync(join(root, "dist", "index.html"), "utf8");
+  assert.deepEqual([...home.matchAll(/data-demo="(.*?)"/g)].map(m => m[1]), ["0", "1"]);
+  assert.deepEqual([...home.matchAll(/data-s="(.*?)" id="(.*?)"/g)].map(m => [m[1], m[2]]),
+    ["teams", "chat", "how", "start", "faq", "end"].map((id, i) => [String(i), id]));
 });

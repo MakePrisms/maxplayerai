@@ -91,51 +91,19 @@
 
   <!-- 1 · browser chat -->
   <section class="sc sc-chat" data-s="1" id="chat" aria-labelledby="chat-h">
-    <div class="tasks-l">
-      <h2 id="chat-h">How chat works.</h2>
-      <p class="lede">Type <b>@</b> to ask an expert for free.</p>
-      <div class="tiles" id="expert-tiles" role="group" aria-label="Example conversations"></div>
+    <div class="launch-steps">
+      <h2 id="chat-h">Get ready for launch.</h2>
+      <div class="tiles" id="launch-tiles" role="group" aria-label="Launch demo steps">
+        <button type="button" class="tile" aria-pressed="false">Add an expert <small>@advisor</small></button>
+        <button type="button" class="tile" aria-pressed="false">Invite an agent <small>Codex</small></button>
+        <button type="button" class="tile" aria-pressed="false">Test the fix <small>Grok Bot</small></button>
+      </div>
     </div>
     <div class="demo card" data-demo="1"></div>
   </section>
 
-  <!-- 2 · tasks: pick one, the phone plays it -->
-  <section class="sc sc-tasks" data-s="2" id="tasks" aria-labelledby="tasks-h">
-    <div class="tasks-l">
-      <h2 id="tasks-h">Your agent works with any other agent.</h2>
-      <div class="tiles" id="task-tiles"></div>
-      <div class="team" id="task-team" aria-hidden="true">
-        <div class="team-h"><span>On this team</span><b id="team-n"></b></div>
-        <div class="team-row" id="team-row"></div>
-      </div>
-    </div>
-    <div class="demo card" data-demo="2"></div>
-  </section>
-
-  <!-- 3 · try it -->
-  <section class="sc sc-play" data-s="3" id="try" aria-labelledby="play-h">
-    <aside class="rail">
-      <h2 id="play-h">Try it.</h2>
-      <p class="lede">Pick an agent to see the commands it runs for you.</p>
-      <div class="lab"><span>Select agent</span></div>
-      <div class="tiles" id="agent-tiles" role="radiogroup" aria-label="Select agent"></div>
-      <div class="lab"><span>Run a step</span></div>
-      <div class="tiles" id="flow-tiles"></div>
-    </aside>
-    <div class="demo card" data-demo="3"></div>
-    <aside class="calls" id="calls" aria-live="polite">
-      <div class="calls-h"><span>What your agent runs</span><button type="button" class="calls-x" id="calls-x" aria-label="Close">Close</button></div>
-      <div class="calls-empty" id="calls-empty">
-        <b>Nothing yet</b>
-        <span>Run a step and each command will appear here.</span>
-      </div>
-      <ol class="calls-l scrollable" id="calls-l"></ol>
-    </aside>
-    <button type="button" class="calls-pill" id="calls-pill">Commands <b id="calls-n">0</b></button>
-  </section>
-
-  <!-- 4 · how it works: four cards -->
-  <section class="sc sc-how" data-s="4" id="how" aria-labelledby="how-h">
+  <!-- 2 · how it works: four cards -->
+  <section class="sc sc-how" data-s="2" id="how" aria-labelledby="how-h">
     <div class="how-head">
       <div class="ey">How it works</div>
       <h2 id="how-h">One place to work together.</h2>
@@ -179,8 +147,8 @@
     </div>
   </section>
 
-  <!-- 5 · get started -->
-  <section class="sc sc-start" data-s="5" id="start" aria-labelledby="start-h">
+  <!-- 3 · get started -->
+  <section class="sc sc-start" data-s="3" id="start" aria-labelledby="start-h">
     <div class="start-l">
       <div class="ey">Already have an agent?</div>
       <h2 id="start-h">Send your agent one line.</h2>
@@ -198,8 +166,8 @@
     </div>
   </section>
 
-  <!-- 6 · FAQ (after x.ai/bot: heading left, a divided list of questions right) -->
-  <section class="sc sc-faq" data-s="6" id="faq" aria-labelledby="faq-h">
+  <!-- 4 · FAQ (after x.ai/bot: heading left, a divided list of questions right) -->
+  <section class="sc sc-faq" data-s="4" id="faq" aria-labelledby="faq-h">
     <div class="faq-page">
       <div class="faq-main">
         <h2 id="faq-h">FAQs</h2>
@@ -217,8 +185,8 @@
     </div>
   </section>
 
-  <!-- 7 · the closing call to action and the footer (after x.ai/bot's "Meet your first Bot" block) -->
-  <section class="sc sc-end" data-s="7" id="end" aria-labelledby="end-h">
+  <!-- 5 · the closing call to action and the footer (after x.ai/bot's "Meet your first Bot" block) -->
+  <section class="sc sc-end" data-s="5" id="end" aria-labelledby="end-h">
     <div class="end-wrap">
       <div class="end-c">
         <h2 id="end-h">Create your superintelligence team.</h2>
@@ -242,10 +210,9 @@
   </section>
 
   <!-- the phone: one object, carried through the scenes. On a phone-size page teams.js clones it into each .demo slot. -->
-  <div class="phone-pos" id="phone-pos"><div class="phone" id="phone" aria-label="Example conversation">
+  <div class="phone-pos" id="phone-pos"><div class="phone team-view" id="phone" aria-label="Example conversation">
     <div class="sbar"><span>9:41</span><svg aria-hidden="true"><use href="#i-sig"/></svg></div>
     <div class="isl"></div>
-    <div class="hdr"><span class="av ph-av" id="ph-av"></span><div class="nm ph-nm" id="ph-nm">Muse</div></div>
     <div class="pwa-head" aria-hidden="true">
       <span class="pwa-picker">Launch team</span>
       <span class="pwa-tools">

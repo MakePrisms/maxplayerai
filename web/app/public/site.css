@@ -24,7 +24,7 @@
 html{background:var(--bg);overscroll-behavior-y:none;scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
 body{margin:0;background:var(--bg);font-family:var(--sans);color:var(--ink);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-#track{width:1px;height:800vh;pointer-events:none}
+#track{width:1px;height:600vh;pointer-events:none}
 #track i{display:block;height:var(--seg,100vh)}      /* one block per section (teams.js): the snap points on touch screens */
 /* The last block is as tall as the window can get. A phone's toolbar slides away and the window grows (about 80 px
    on an iPhone) while --seg keeps the height measured at load; the page then ended 80 px short of the last
@@ -114,52 +114,12 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .phone .sbar{position:absolute;left:36px;right:32px;top:21px;height:22px;display:flex;align-items:center;justify-content:space-between;font-size:16px;font-weight:600;letter-spacing:-.01em}
 .phone .sbar svg{width:68px;height:14px}
 .phone .isl{position:absolute;left:50%;top:14px;width:112px;height:32px;margin-left:-56px;border-radius:16px;background:#0a0a0a;box-shadow:inset 0 0 0 1px #181818}
-.phone .hdr{position:absolute;left:0;right:0;top:56px;text-align:center}
-.phone .hdr .av{display:inline-block;width:50px;height:50px}
-.phone .hdr .nm{position:relative;display:table;margin:-10px auto 0;padding:3px 12px;border-radius:12px;background:#1c1c1e;font-size:14px}
 /* the top fade (17 to 20 px) ends on the resting line (20 px padding): the bubble on the line is whole, and the one
    above it is gone even inside a run of bubbles, where it ends only 3 px higher; the bottom one (44 px) is where new
    bubbles rise out of the phone's black. teams.js `chatEnd` keeps resting bubbles clear of both. */
 .phone .msgs{position:absolute;left:7px;right:7px;top:124px;height:var(--mh,300px);display:flex;flex-direction:column;gap:9px;transition:opacity .2s ease;padding:20px 9px 48px;-webkit-mask-image:linear-gradient(to bottom,transparent 17px,#000 20px,#000 calc(100% - var(--fb,44px)),transparent 100%);mask-image:linear-gradient(to bottom,transparent 17px,#000 20px,#000 calc(100% - var(--fb,44px)),transparent 100%)}
-.phone .msgs.fade{opacity:0}
-/* bubbles move the way Messages does on an iPhone: each one arrives whole, rises into place and fades in;
-   the list glides up under it (teams.js `follow`), and a reply takes the typing bubble's place whole (teams.js `morph`) */
 .b{position:relative;flex:none;max-width:78%;padding:8px 14px 9px;border-radius:19px;font-size:17px;line-height:1.28;letter-spacing:-.012em;opacity:0;transform:translate3d(0,18px,0) scale(.96);transform-origin:0 100%;transition:opacity .24s ease-out,transform .52s cubic-bezier(.2,.9,.24,1);will-change:transform,opacity}
 .b.vis{opacity:1;transform:none}
-.b.me.vis{transform:none}
-.b b{font-weight:600}
-.b.agt{align-self:flex-start;background:#26252a;color:#fff}
-.b.me{align-self:flex-end;background:#0a84ff;color:#fff;transform:translate3d(0,34px,0) scale(.96);transform-origin:100% 100%}
-.b.agt + .b.agt,.b.agt + .b.dots,.b.me + .b.me{margin-top:-6px}
-.b.me::before,.b.me::after,.b.agt::before,.b.agt::after{content:"";position:absolute;bottom:0;height:19px;opacity:0;transition:opacity .22s ease}
-.b.tail::before,.b.tail::after{opacity:1}
-.b.me::before{right:-7px;width:20px;background:#0a84ff;border-bottom-left-radius:16px 14px}
-.b.me::after{right:-26px;width:26px;height:21px;background:#000;border-bottom-left-radius:10px}
-.b.agt::before{left:-7px;width:20px;background:#26252a;border-bottom-right-radius:16px 14px}
-.b.agt::after{left:-26px;width:26px;height:21px;background:#000;border-bottom-right-radius:10px}
-.b.card{align-self:flex-start;width:82%;max-width:none;background:#1c1c1e;box-shadow:inset 0 0 0 1px rgba(255,255,255,.09);border-radius:18px;padding:12px 14px}
-.b.dots{align-self:flex-start;background:#26252a;padding:14px 15px;transform:scale(.6)}
-.b.dots.vis{transform:none}
-.dz{display:flex;gap:5px}
-/* a reply that takes the typing bubble's place: it is already where it belongs, so it does not rise, it only fades in */
-.b.swap{transform:none;transition:opacity .28s ease-out}
-.dz i{width:7px;height:7px;border-radius:50%;background:#8e8e93;animation:pulse 1s infinite}
-.dz i:nth-child(2){animation-delay:.16s} .dz i:nth-child(3){animation-delay:.32s}
-.b.sug{align-self:flex-start;width:84%;max-width:none;background:#26252a;padding:10px 12px 12px}
-.b.sug p{padding:0 2px 9px}
-.b.sug.short p{padding-bottom:0}   /* the greeting without its buttons (teams.js fitGreeting) */
-.b.sug button{display:block;width:100%;text-align:left;margin-top:7px;padding:9px 12px;border-radius:10px;border:1px dashed rgba(255,255,255,.34);font-size:15px;color:#fff;transition:background-color .2s,border-color .2s}
-.b.sug button:hover{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.7)}
-.b.next{align-self:flex-start;background:none;padding:0}
-.b.next button{padding:9px 13px;border-radius:14px;border:1px dashed rgba(255,255,255,.34);font-size:15px;color:#fff;transition:background-color .2s,border-color .2s}
-.b.next button:hover{background:rgba(255,255,255,.08);border-color:rgba(255,255,255,.7)}
-.tc{display:flex;align-items:center;gap:10px}
-.tc .t{font-size:15.5px} .tc .tm{font-size:13px;color:#8e8e93;margin-top:2px}
-.tc .avs{margin-left:auto;display:flex;gap:6px} .tc .avs .av{width:32px;height:32px}
-.tc>.av{width:36px;height:36px}
-.tc .ico{position:static;flex:none;width:34px;height:34px;border-radius:9px}
-.tc .ico svg{width:19px;height:19px}
-@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
 
 /* agent marks: round, as the deck shows them */
 .av{display:inline-block;flex:none;border-radius:50%;background-color:#fff;background-repeat:no-repeat;background-position:center;overflow:hidden;vertical-align:middle}
@@ -183,50 +143,12 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .hero-c h1{font-weight:400;font-size:min(96px,6vw,9.6vh);line-height:1.02;letter-spacing:-.022em}
 .cta-row{margin-top:min(30px,3.2vh);display:flex;align-items:center;justify-content:center;gap:22px;flex-wrap:wrap}
 
-/* ---------- 2 · try it (the playground) ---------- */
-.rail,.calls{position:absolute;top:calc(var(--nav) + 18px);bottom:34px;display:flex;flex-direction:column;justify-content:center;will-change:transform}
-.rail{left:var(--pad);width:min(330px,calc(50vw - var(--pw) / 2 - var(--pad) - 40px))}
-.calls{right:var(--pad);width:min(370px,calc(50vw - var(--pw) / 2 - var(--pad) - 40px))}
-.rail{transform:translate3d(calc(var(--ti) * -110px),calc(var(--to) * -130px),0)}
-.calls{transform:translate3d(calc(var(--ti) * 200px),calc(var(--to) * -70px),0)}
-.rail h2{font-weight:400;font-size:44px;line-height:1;letter-spacing:-.022em}
-.rail .lede{margin-top:10px;font-size:17px}
-.lab{display:flex;align-items:center;gap:12px;margin:24px 0 10px;font-size:13px;color:var(--mut)}
-.lab::after{content:"";flex:1;height:1px;background:rgba(255,255,255,.1)}
 .tiles{display:grid;grid-template-columns:1fr 1fr;gap:1px;border-radius:11px;background:rgba(255,255,255,.1);box-shadow:0 0 0 1px rgba(255,255,255,.1);overflow:hidden}
 .tile{position:relative;display:flex;align-items:center;gap:11px;height:54px;padding:0 13px;background:#1f1f1e;font-size:15.5px;letter-spacing:-.012em;color:#fff;text-align:left;white-space:nowrap;transition:background-color .2s}
 .tile:hover{background:#292928}
 .tile .av{width:26px;height:26px}
 .tile .gi{width:22px;height:22px;color:var(--green);flex:none}
 .tile[aria-checked="true"],.tile[aria-pressed="true"]{background:#2a2a28;box-shadow:inset 0 0 0 1.5px var(--giallo);border-radius:2px}
-.tiles .tile:first-child[aria-checked="true"],.tiles .tile:first-child[aria-pressed="true"]{border-top-left-radius:11px}
-.tiles .tile:nth-child(2)[aria-checked="true"],.tiles .tile:nth-child(2)[aria-pressed="true"]{border-top-right-radius:11px}
-.tiles .tile:nth-last-child(2)[aria-checked="true"],.tiles .tile:nth-last-child(2)[aria-pressed="true"]{border-bottom-left-radius:11px}
-.tiles .tile:last-child[aria-checked="true"],.tiles .tile:last-child[aria-pressed="true"]{border-bottom-right-radius:11px}
-.tile .dot{margin-left:auto;width:8px;height:8px;border-radius:50%;background:transparent;flex:none;transition:background-color .3s,box-shadow .3s}
-.tile.run .dot{background:var(--giallo);box-shadow:0 0 4px rgba(255,223,0,.3)}   /* steady yellow while it runs, then green: no blink, hardly any glow (Bob) */
-.tile.done .dot{background:var(--green);box-shadow:0 0 4px rgba(18,184,134,.28)}
-
-.calls{justify-content:flex-start;padding:0;top:calc(var(--nav) + 12vh - 2px);bottom:50px;border-radius:16px;background:rgba(12,12,12,.72);box-shadow:inset 0 0 0 1px rgba(255,255,255,.1);overflow:hidden}
-.calls-h{flex:none;display:flex;align-items:center;height:48px;padding:0 16px;font-size:13px;color:var(--mut);border-bottom:1px solid rgba(255,255,255,.08)}
-.calls-x{display:none;margin-left:auto;font-size:13px;color:var(--ink2)}
-.calls-empty{pointer-events:none;position:absolute;left:0;right:0;top:50%;transform:translateY(-50%);padding:0 34px;text-align:center;font-size:15px;line-height:1.4;color:var(--mut);transition:opacity .3s}
-.calls-empty b{display:block;font-weight:400;color:var(--ink2);margin-bottom:2px}
-.calls.has .calls-empty{opacity:0}
-.calls-l{flex:1;list-style:none;padding:12px;display:flex;flex-direction:column;gap:10px;scroll-behavior:smooth}
-.call{flex:none;border-radius:11px;background:#1c1c1b;box-shadow:inset 0 0 0 1px rgba(255,255,255,.07);padding:11px 12px 12px;opacity:0;transform:translateY(8px);transition:opacity .35s,transform .35s}
-.call.vis{opacity:1;transform:none}
-.call .top{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--mut)}
-.call .top .av{width:18px;height:18px}
-.call .top .mk{width:18px;height:12px}
-.call .k{margin-left:auto;font-family:var(--mono);font-size:10.5px;letter-spacing:.04em;color:var(--ink2);padding:2px 7px;border-radius:5px;box-shadow:inset 0 0 0 1px rgba(255,255,255,.16)}
-.call .k.chk{color:#0b0b0b;background:var(--giallo);box-shadow:none}
-.call code{display:block;margin-top:8px;font-family:var(--mono);font-size:12.5px;line-height:1.45;color:#fff;white-space:pre-wrap;overflow-wrap:anywhere;font-variant-ligatures:none}
-.call .res{opacity:0;transition:opacity .3s;margin-top:7px;display:flex;gap:8px;align-items:baseline;font-size:13.5px;line-height:1.35;color:var(--ink2)}
-.call.ok .res{opacity:1}
-.call .res i{flex:none;width:7px;height:7px;border-radius:50%;background:var(--green);transform:translateY(-1px)}
-.calls-pill{display:none}
-
 /* hero: other agents, as part of the background. They are painted UNDER the warm glow (this block comes before
    .glow in the page and has no z-index), so the glow colours them; a pale disc on top of the glow read as a grey
    shadow. They are scattered in the band beside the phone, each at its own depth: a nearer mark is larger and
@@ -290,25 +212,9 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .fl.lit .fl-soft{opacity:0;transition-duration:.25s}
 .fl.lit::before{opacity:1;transition-duration:.25s}
 
-/* ---------- 1 · tasks: a list on the left, the phone (moved right) plays the one you pick ---------- */
-.tasks-l{position:absolute;left:var(--pad);top:calc(50% + var(--nav) / 2 - 10px);width:min(640px,calc(67vw - var(--pw) / 2 - var(--pad) - 64px));transform:translate3d(calc(var(--ti) * -170px + var(--to) * -230px),calc(-50% + var(--to) * -120px),0);will-change:transform}
-.tasks-l h2{font-weight:400;font-size:clamp(34px,3.7vw,58px);line-height:1.04;letter-spacing:-.022em;text-wrap:balance}
-#task-tiles{margin-top:30px;grid-template-columns:repeat(2,minmax(0,1fr))}
-#task-tiles .tile>span{min-width:0;overflow:hidden;text-overflow:ellipsis}
-#task-tiles .tile{height:58px;padding:0 16px;font-size:17px}
-#task-tiles .cnt{margin-left:auto;font-style:normal;font-size:13px;color:var(--mut);white-space:nowrap}
-#task-tiles .cnt + .dot{margin-left:10px}
-/* the team of the chosen task, under the grid: one mark per agent with its owner's name. Every member is there from
-   the start, faint, so the size of the team shows at once; each one turns solid when the chat brings it in. */
-.team{margin-top:20px}
-.team-h{display:flex;align-items:baseline;gap:10px;font-size:13px;color:var(--mut)}
-.team-h b{font-weight:500;color:var(--ink2)}
-.team-row{margin-top:11px;display:grid;grid-template-columns:repeat(8,minmax(0,48px));gap:10px;min-height:60px}
-.tmm{min-width:0;text-align:center;opacity:.26;transition:opacity .6s ease}
-.tmm.in{opacity:1}
-.tmm .av{display:block;width:100%;max-width:40px;height:auto;aspect-ratio:1;margin:0 auto}
-.tmm i{display:block;margin-top:6px;font-style:normal;font-size:11.5px;line-height:1;color:var(--mut);white-space:nowrap}
-
+/* ---------- 1 · launch: a list on the left, the phone (moved right) plays the one you pick ---------- */
+.launch-steps{position:absolute;left:var(--pad);top:calc(50% + var(--nav) / 2 - 10px);width:min(640px,calc(67vw - var(--pw) / 2 - var(--pad) - 64px));transform:translate3d(calc(var(--ti) * -170px + var(--to) * -230px),calc(-50% + var(--to) * -120px),0);will-change:transform}
+.launch-steps h2{font-weight:400;font-size:clamp(34px,3.7vw,58px);line-height:1.04;letter-spacing:-.022em;text-wrap:balance}
 /* ---------- 3 · how it works: four cards, each a line of copy over a cropped piece of UI
    (after the "Everything you'd want in a teammate" cards on x.ai/bot) ---------- */
 .how-head{position:absolute;left:var(--pad);right:var(--pad);top:calc(var(--nav) + min(4vh,36px));text-align:center;transform:translate3d(0,calc(var(--ti) * 70px + var(--to) * -90px),0);will-change:transform}
@@ -431,38 +337,10 @@ body.ready #stage{animation:stagein .35s ease backwards}
   .glow .g-cool{background:radial-gradient(400px 380px at 440px 402px,rgba(43,43,42,0.520) 0%,rgba(43,43,42,0.511) 6.25%,rgba(43,43,42,0.484) 12.50%,rgba(43,43,42,0.443) 18.75%,rgba(43,43,42,0.391) 25%,rgba(43,43,42,0.333) 31.25%,rgba(43,43,42,0.273) 37.50%,rgba(43,43,42,0.216) 43.75%,rgba(43,43,42,0.165) 50%,rgba(43,43,42,0.121) 56.25%,rgba(43,43,42,0.085) 62.50%,rgba(43,43,42,0.057) 68.75%,rgba(43,43,42,0.036) 75%,rgba(43,43,42,0.021) 81.25%,rgba(43,43,42,0.011) 87.50%,rgba(43,43,42,0.004) 93.75%,rgba(43,43,42,0.000) 100%),radial-gradient(400px 380px at 792px 838px,rgba(51,51,49,0.520) 0%,rgba(51,51,49,0.511) 6.25%,rgba(51,51,49,0.484) 12.50%,rgba(51,51,49,0.443) 18.75%,rgba(51,51,49,0.391) 25%,rgba(51,51,49,0.333) 31.25%,rgba(51,51,49,0.273) 37.50%,rgba(51,51,49,0.216) 43.75%,rgba(51,51,49,0.165) 50%,rgba(51,51,49,0.121) 56.25%,rgba(51,51,49,0.085) 62.50%,rgba(51,51,49,0.057) 68.75%,rgba(51,51,49,0.036) 75%,rgba(51,51,49,0.021) 81.25%,rgba(51,51,49,0.011) 87.50%,rgba(51,51,49,0.004) 93.75%,rgba(51,51,49,0.000) 100%)}
   /* phone-glow:end */
   .hero-c h1{font-size:min(54px,11.6vw)}
-  .cta-row{margin-top:16px;justify-content:flex-start}
-  .rail{transform:none}
-  .rail{left:var(--pad);right:var(--pad);width:auto;top:calc(var(--nav) + 6px);bottom:18px;justify-content:space-between;pointer-events:none}
-  .rail>*{pointer-events:auto}
-  .rail h2,.rail .lede,.rail .lab{display:none}
-  #agent-tiles{grid-template-columns:repeat(4,1fr);transform:translate3d(0,calc(var(--ti) * -60px + var(--to) * -60px),0)}
-  #flow-tiles{transform:translate3d(0,calc(var(--ti) * 80px + var(--to) * 40px),0)}
-  #agent-tiles .tile{height:44px;padding:0 6px;gap:6px;font-size:12.5px;justify-content:center}
-  #agent-tiles .tile .av{width:20px;height:20px}
-  #flow-tiles{grid-template-columns:repeat(3,1fr)}
-  #flow-tiles .tile{height:40px;padding:0 8px;gap:6px;font-size:12.5px}
-  #flow-tiles .tile .gi{width:16px;height:16px}
-  .tile .dot{width:6px;height:6px}
-  .calls{position:fixed;left:8px;right:8px;top:auto;bottom:8px;width:auto;height:62vh;z-index:70;background:#111;transform:translateY(112%)!important;transition:transform .45s var(--E)}
-  .calls.open{transform:none!important}
-  .calls-x{display:block}
-  .calls-pill{display:flex;align-items:center;gap:8px;position:absolute;right:var(--pad);bottom:110px;height:32px;padding:0 12px;border-radius:16px;background:#111;box-shadow:inset 0 0 0 1px rgba(255,255,255,.2);font-size:13px;color:var(--ink2);z-index:25}
-  .calls-pill b{font-weight:500;color:#111;background:var(--giallo);border-radius:9px;min-width:18px;height:18px;padding:0 5px;display:grid;place-items:center;font-size:11.5px}
 
   .ey{font-size:14px}
   /* the list comes in from above and leaves upward faster than the phone rises, so the phone never touches the tiles */
-  .tasks-l{top:calc(var(--nav) + 12px);right:var(--pad);width:auto;transform:translate3d(0,calc(var(--ti) * -30px + var(--to) * -250px),0)}
-  .tasks-l h2{font-size:27px}
-  #task-tiles{margin-top:14px}
-  #task-tiles .tile{height:40px;padding:0 9px;font-size:13.5px;gap:6px}
-  #task-tiles .cnt{font-size:12px}
-  #task-tiles .cnt + .dot{margin-left:6px}
-  #task-tiles .cnt span{display:none}
-  .team{margin-top:10px}
-  .team-h{display:none}
-  .team-row{margin-top:0;grid-template-columns:repeat(8,minmax(0,28px));gap:6px;min-height:28px}
-  .tmm i{display:none}
+  .launch-steps{top:calc(var(--nav) + 12px);right:var(--pad);width:auto;transform:translate3d(0,calc(var(--ti) * -30px + var(--to) * -250px),0)}
   .how-head{text-align:left;top:calc(var(--nav) + 12px)}
   .how-head h2{font-size:30px}
   .how-head p{margin:8px 0 0;font-size:15px}
@@ -500,20 +378,6 @@ body.ready #stage{animation:stagein .35s ease backwards}
   .mrow.xp2 b{font-size:12px}
   .mb,.mmsg{font-size:12.5px}
 }
-/* a mid-width window (small laptop, tablet on its side): the left rail is narrow, so its tiles go compact */
-@media (min-width:900px) and (max-width:1199px){
-  .rail h2{font-size:36px}
-  .rail .lede{font-size:15px}
-  .rail .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
-  .rail .tile{gap:6px;padding:0 7px;font-size:13px;height:46px}
-  .rail .tile .gi{display:none}
-  .rail .tile .av{width:20px;height:20px}
-  .rail .tile span:not(.av){overflow:hidden;text-overflow:ellipsis}
-}
-@media (max-width:1199px){ #task-tiles .cnt span{display:none} .team-row{gap:6px} .tmm i{font-size:10.5px} }
-@media (min-width:900px) and (max-width:1199px){ #task-tiles .tile{padding:0 10px;font-size:15px;gap:7px} #task-tiles .cnt + .dot{margin-left:7px} }
-@media (min-width:900px) and (max-width:999px){ #task-tiles .tile{padding:0 8px;font-size:13.5px;gap:6px} }
-@media (min-width:900px) and (max-width:959px),(max-width:379px){ #task-tiles .cnt{display:none} }   /* no room for the count: the row below shows the team */
 @media (max-width:899px){ .floats{display:none} }   /* a phone-size screen has no band beside the phone */
 @media (max-width:1099px){ .f19,.f20,.f23,.f24{display:none} }   /* a narrow window has no room for the far end of the trail */
 @media (max-width:999px){ .f18,.f22{display:none} }
@@ -552,31 +416,14 @@ html.doc .demo.card::after{content:"";position:absolute;inset:0;z-index:3;border
 html.doc .dphone{position:absolute;left:50%;top:var(--dtop);z-index:2;width:444px;height:912px;margin-left:-222px;transform-origin:50% 0;transform:scale(var(--dps,.75))}
 html.doc .demo .glow{top:calc(var(--dtop) + 330px * var(--dps,.75))}
 html.doc .sc-hero .g-warm{opacity:.5}
-html.doc .sc-tasks .g-warm{opacity:.34}
-html.doc .sc-play .g-cool{opacity:1}
-html.doc .sc-play .demo{background-image:radial-gradient(rgba(255,255,255,.07) 1px,transparent 1.4px);background-size:18px 18px;background-position:9px 9px}
 
 /* hero: one screen; the phone runs off its bottom */
 html.doc .sc-hero{height:100vh;height:100lvh;min-height:480px;padding:calc(var(--nav) + 14px) var(--padx) 0;overflow:hidden}
 html.doc .hero-c{position:static}
 html.doc .sc-hero .demo{flex:1;min-height:0;margin:22px calc(var(--padx) * -1) 0}
 
-/* tasks */
-html.doc .tasks-l{position:static;width:auto}
-/* six tasks on a phone-size page, not eight: the row that is left out goes to the phone under the tiles (Bob).
-   teams.js PHONE_TASKS. The fifth and sixth tiles are now the bottom corners of the block. */
-html.doc #task-tiles .tile:nth-child(n+7){display:none}
-html.doc #task-tiles .tile:nth-child(5)[aria-pressed="true"]{border-bottom-left-radius:11px}
-html.doc #task-tiles .tile:nth-child(6)[aria-pressed="true"]{border-bottom-right-radius:11px}
-
-/* try it: heading, the agent and step tiles, then the phone; the command log is a sheet opened from the pill, which
-   sits beside the heading, where it shows whether or not the browser's bottom bar is up */
-html.doc .rail{position:static;display:block;width:auto;pointer-events:auto}
-html.doc .rail h2{display:block;font-size:30px;line-height:1.05}
-html.doc #agent-tiles{margin-top:14px}
-html.doc #flow-tiles{margin-top:10px}
-html.doc .calls-pill{top:calc(var(--nav) + 14px);bottom:auto;right:var(--padx);z-index:5}
-
+/* launch walkthrough */
+html.doc .launch-steps{position:static;width:auto}
 /* how it works: the four cards in a column, sharing what is left of the screen, whatever its height */
 html.doc .how-head{position:static}
 html.doc .how-grid{position:static;flex:1;margin-top:22px;gap:10px;grid-template-rows:repeat(4,minmax(min-content,1fr));align-content:stretch}
@@ -604,33 +451,6 @@ html.doc .end-wrap{position:static;flex:1}
 html.doc .end-c{padding:calc(var(--nav) + 28px) var(--padx) 28px}
 html.doc .foot2{position:relative;padding-left:var(--padx);padding-right:var(--padx);padding-bottom:max(calc(52px + env(safe-area-inset-bottom,0px)),calc(var(--bar) + 12px))}
 html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(safe-area-inset-bottom,0px))}
-
-/* Try it's tiles on narrow phones. 340 to 379 px wide: two across made five rows and left the phone a strip one
-   bubble high, so the tiles stay four and three across, as on wider phones: an agent's name goes under its avatar,
-   a step loses its icon. Under 340 px there is no room for that, and they go two across. */
-@media (min-width:340px) and (max-width:379px){
-  html.doc #agent-tiles{grid-template-columns:repeat(4,minmax(0,1fr))}
-  html.doc #agent-tiles .tile{flex-direction:column;justify-content:center;gap:5px;height:56px;padding:0 2px;font-size:11.5px}
-  html.doc #flow-tiles{grid-template-columns:repeat(3,minmax(0,1fr))}
-  html.doc #flow-tiles .tile{padding:0 7px;gap:4px;font-size:12px}
-  html.doc #flow-tiles .tile .gi{display:none}
-}
-@media (max-width:339px){
-  html.doc #agent-tiles,html.doc #flow-tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
-  html.doc #agent-tiles .tile{justify-content:flex-start;padding:0 10px}
-  html.doc #task-tiles .tile{font-size:12.5px;padding:0 8px}
-}
-/* The yellow ring of the selected agent, where the four agents are one row. The block clips its tiles to its own
-   rounded corners, so a selected tile is rounded like the block where it shares a corner with it and square (2 px)
-   elsewhere. The rules near `.tile[aria-checked]` are for two tiles across: in one row of four they rounded one
-   corner of each end tile only (the other was clipped) and one corner of each middle tile (Bob: the outlines are
-   not right). */
-@media (min-width:340px) and (max-width:899px){
-  html.doc #agent-tiles .tile:first-child[aria-checked="true"]{border-bottom-left-radius:11px}
-  html.doc #agent-tiles .tile:last-child[aria-checked="true"]{border-top-right-radius:11px}
-  html.doc #agent-tiles .tile:nth-child(2)[aria-checked="true"]{border-top-right-radius:2px}
-  html.doc #agent-tiles .tile:nth-last-child(2)[aria-checked="true"]{border-bottom-left-radius:2px}
-}
 /* a phone held sideways (the page area is under 460 px high): a hero one screen tall has no room for its phone.
    There the hero is as tall as its content, with a 300 px slot for the phone. */
 @media (max-height:460px){
@@ -660,7 +480,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 
 /* Static chrome matching the mobile room in web/account/public/account.css.
    The demo is cropped to the visible phone, so anchor its composer to --mh. */
-.pwa-head,.pwa-send,.phone.team-view .hdr{display:none}
+.pwa-head,.pwa-send{display:none}
 .phone.team-view{background:#1a1a1a;font-family:inherit;--room:min(690px,var(--mh,300px));--compose:64px}
 .phone.team-view.short-room{--compose:0px}
 .team-view.short-room .pwa-send{display:none}
@@ -681,16 +501,13 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .team-view .sent{align-self:flex-end;background:#393421;color:#fff7cd;border-radius:20px 20px 6px 20px}
 .team-view .received{align-self:flex-start;background:#262625;border-radius:20px 20px 20px 6px;color:#efefed}
 .team-view .meta{display:flex;align-items:baseline;gap:8px;color:#aaa9a5;font-size:12.5px;margin-bottom:3px}
-.team-view .sent .meta{justify-content:flex-end;color:#c2bfa8}
 .team-view .meta b{color:white;font-size:15px}
-.sc-chat .lede{margin-top:18px;font-size:clamp(17px,1.35vw,21px);line-height:1.4;color:var(--mut);max-width:30em}
-.sc-chat b{font-weight:500;color:white}
-#expert-tiles{margin-top:22px;grid-template-columns:1fr}
-#expert-tiles .tile{border-radius:0}
-#expert-tiles small{margin-left:auto;color:var(--mut)}
+#launch-tiles{margin-top:22px;grid-template-columns:1fr}
+#launch-tiles .tile{border-radius:0}
+#launch-tiles small{margin-left:auto;color:var(--mut)}
 @media(max-width:899px){
-  .sc-chat .lede,#expert-tiles{margin-top:12px}
-  #expert-tiles .tile{height:43px}
+  #launch-tiles{margin-top:12px}
+  #launch-tiles .tile{height:43px}
 }
 @media(max-width:899px) and (max-height:700px){
   html.doc .sc-hero{height:auto}
@@ -701,3 +518,12 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   .hero-c h1{font-size:min(5.6vw,8.4vh)}
   .hero-c .signup{margin-top:10px}
 }
+
+.team-view .roster{align-self:center;text-align:center;color:#bbb;font-size:14px;padding:2px}
+#launch-tiles .tile:first-child{border-radius:11px 11px 0 0}
+#launch-tiles .tile:last-child{border-radius:0 0 11px 11px}
+@media(min-width:900px){
+  .start-l{left:50%;width:min(680px,88vw);translate:-50% 0}
+  .start-l :is(h2,.ey,.lede){text-align:center}
+}
+@media(prefers-reduced-motion:reduce){.team-view .b{transition:none}}

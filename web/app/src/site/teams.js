@@ -4,15 +4,13 @@
    the next (headline, phone, cards all move with the scroll), then the page settles on the nearest scene.
    Below 900 px (phones): an ordinary document that scrolls the way the phone scrolls everything else; each section
    with a demo has its own phone mock-up. See "phone-size pages" below.
-   The phone chat, the task demos and the command log are scripted illustrations: nothing here talks to a relay. */
+   The two scenes share a scripted conversation: nothing here talks to a relay. */
 export {};          // a module with nothing to export: src/teams.ts imports it for what it does
 (() => {
 'use strict';
 const $ = (s, r = document) => r.querySelector(s);
 const $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const body = document.body, root = document.documentElement;
-const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
-
 /* ---------- the menu button (phone-size: the tabs are a panel under the nav) ---------- */
 const nav = $('.nav'), menuBtn = $('#menu-btn');
 let menuY = 0;
@@ -42,8 +40,13 @@ for (const form of $$('.signup')) {
 }
 
 /* ---------- scenes ---------- */
-const SCENES = ['teams', 'chat', 'tasks', 'try', 'how', 'start', 'faq', 'end'];   // 'end' = the closing call to action and the footer
+const SCENES = ['teams', 'chat', 'how', 'start', 'faq', 'end'];   // 'end' = the closing call to action and the footer
 const N = SCENES.length;
+// Existing links to the two retired demos now open the launch walkthrough.
+function hashScene() {
+  const name = location.hash.slice(1);
+  return SCENES.indexOf(name === 'try' || name === 'tasks' ? 'chat' : name);
+}
 let cur = -1;
 
 /* ---------- cancellable scripts ---------- */
@@ -53,24 +56,6 @@ let chatTok = newTok();
 const wait = (ms, t) => new Promise((res, rej) => setTimeout(() => (t.dead ? rej(CANCEL) : res()), ms));
 const guard = p => p.catch(e => { if (e !== CANCEL) console.error(e); });
 function runChat(fn) { chatTok.dead = true; const t = chatTok = newTok(); guard(fn(t)); }
-
-/* ---------- agents ---------- */
-const AG = {
-  muse: { name: 'Muse', id: 'muse', cls: 'av-muse', svg: '' },
-  grok: { name: 'Grok Bot', id: 'grok-bot', cls: '', svg: '<svg aria-hidden="true"><use href="#i-grok"/></svg>' },
-  inst: { name: 'Instinct', id: 'instinct', cls: 'av-inst', svg: '' },
-  you: { name: 'Your agent', id: 'my-agent', cls: '', svg: '<svg aria-hidden="true"><use href="#i-you"/></svg>' },
-};
-const ORDER = ['muse', 'grok', 'inst', 'you'];
-let me = 'muse';
-const friend = () => (me === 'grok' ? 'muse' : 'grok');
-const mate = () => ['inst', 'muse', 'grok'].find(k => k !== me && k !== friend());
-// the agents that join belong to other people, and the copy says whose: Alice’s Grok Bot, Ben’s Instinct
-const OWNER = { friend: 'Alice', mate: 'Ben' };
-const nm = k => (k === friend() ? `${OWNER.friend}’s ${AG[k].name}` : k === mate() ? `${OWNER.mate}’s ${AG[k].name}` : AG[k].name);
-const av = k => `<span class="av ${AG[k].cls}">${AG[k].svg}</span>`;
-const MARK = '<svg class="mk" aria-hidden="true"><use href="#i-mark"/></svg>';
-function paintAv(el, k) { el.className = 'av ' + AG[k].cls; el.innerHTML = AG[k].svg; }
 
 /* ---------- phone chat ---------- */
 let msgs = $('#msgs');                 // the chat that is playing: the stage phone's, or on a phone-size page the demo in view
@@ -124,506 +109,106 @@ function stepFollow(now) {
 }
 // the reader took over (the stage phone only: on a phone-size page the chats do not scroll, the page does)
 stageMsgs.addEventListener('wheel', () => { if (msgs === stageMsgs) { cancelAnimationFrame(sraf); sraf = 0; } }, { passive: true });
-function addB(cls, html) {
-  const d = document.createElement('div');
-  d.className = 'b ' + cls; d.innerHTML = html;
-  if (cls === 'me' || cls === 'agt') {     // the tail sits on the last bubble of a run, as in Messages
-    const prev = msgs.lastElementChild;
-    if (prev && prev.classList.contains(cls)) prev.classList.remove('tail');
-    d.classList.add('tail');
-  }
-  msgs.appendChild(d);
-  void d.offsetWidth; d.classList.add('vis'); follow();
-  born(d);
-  return d;
-}
-// The reply takes the typing bubble's place whole: final size and final line breaks from its first frame, and it only
-// fades in. (It used to grow out of the typing bubble; the text was laid out at the growing width and re-broke its
-// lines on every frame.) The swap is one step, so the list never gets shorter in between.
-function morph(d, html) {
-  const prev = d.previousElementSibling;
-  if (prev && prev.classList.contains('agt')) prev.classList.remove('tail');
-  const r = document.createElement('div');
-  r.className = 'b agt tail swap'; r.innerHTML = html;
-  d.replaceWith(r);
-  void r.offsetWidth; r.classList.add('vis');
-  follow();
-  born(r);
-  return r;
-}
-/* Reading time (phone-size pages). The phones there are short: a new bubble often pushes older ones out, and a task's
-   message was on the screen for 0.6 s before the next one's typing bubble took its place (Bob: it disappears
-   immediately on the next message, too hard to read). Now every message has a time it needs, by its length, and
-   nothing that pushes it out arrives before that time is up. A message that is not pushed out costs no time, so a
-   phone with room plays as fast as before. The wide stage is not changed. */
-const needMs = d => (d.classList.contains('dots') || d.classList.contains('next') ? 0
-  : d.classList.contains('card') ? 1400 : Math.min(4600, 500 + d.textContent.trim().length * 45));
-function born(d) { d._until = performance.now() + needMs(d); }
-function heightOf(cls, html) {             // how tall a bubble will be, before it is in the chat
-  const box = msgs.cloneNode(false);
-  box.removeAttribute('id'); box.style.visibility = 'hidden'; box.style.pointerEvents = 'none';
-  box.innerHTML = `<div class="b ${cls} vis">${html}</div>`;
-  msgs.parentNode.appendChild(box);
-  const h = box.firstChild.offsetHeight;
-  box.remove();
-  return h;
-}
-// The bubbles that show now and would not after a bubble h px tall is added under `last` (see chatEnd).
-function pushedOut(h, gap, last = msgs.lastElementChild) {
-  if (!last) return [];
-  const cur = chatEnd(), under = last.offsetTop + last.offsetHeight + gap;
-  const raw = under + h + padBase(msgs) - msgs.clientHeight;
-  if (raw <= cur + .5) return [];
-  let end = under - PAD_T;                 // at the least, the new bubble itself ends up on the top line
-  for (const c of msgs.children) { const t = c.offsetTop - PAD_T; if (t >= raw - .5) { end = Math.min(end, t); break; } if (c === last) break; }
-  const out = [];
-  for (const c of msgs.children) { const t = c.offsetTop - PAD_T; if (t >= cur - .5 && t < end - .5) out.push(c); if (c === last) break; }
-  return out;
-}
-const gapAfter = (last, cls) => (last && ((last.classList.contains('agt') && /^(agt|dots)/.test(cls)) || (last.classList.contains('me') && /^me/.test(cls))) ? 3 : 9);
-async function readFirst(cls, htmlOrH, t, last = msgs.lastElementChild) {
-  if (!isDoc() || !last) return;
-  const h = typeof htmlOrH === 'number' ? htmlOrH : heightOf(cls, htmlOrH);
-  const left = Math.max(0, ...pushedOut(h, gapAfter(last, cls), last).map(c => (c._until || 0) - performance.now()));
-  if (left > 0) await wait(left, t);
-}
-async function userSays(text, t) {         // no typing: the sent bubble rises into place whole
-  await wait(480, t);
-  await readFirst('me tail', esc(text), t);
-  addB('me', esc(text));
-  await wait(760, t);
-}
-let dotsH = 41;                            // the typing bubble's height, measured when one is shown
-async function agentSays(html, t, think = 950, onShow) {
-  await readFirst('dots', dotsH, t);       // the typing bubble may push a message out too
-  const d = addB('dots', '<span class="dz"><i></i><i></i><i></i></span>');
-  dotsH = d.offsetHeight || dotsH;
-  try {
-    await wait(think, t);
-    // the reply takes the typing bubble's place and is taller: the agent goes on typing until what the reply will
-    // push out has been read
-    await readFirst('agt tail', html, t, d.previousElementSibling);
-  } catch (e) { d.remove(); throw e; }
-  morph(d, html);
-  if (onShow) onShow();
-  await wait(700, t);
-}
-async function cardSays(html, t, after) {  // a card (a team, a file, a job) under the last message
-  await readFirst('card', html, t);
-  addB('card', html);
-  await wait(after, t);
-}
-const plural = n => `${n} member${n > 1 ? 's' : ''}`;
-const teamCard = (n, name = 'launch') => `<div class="tc"><div><div class="t">Team ${name}</div><div class="tm">${plural(n)}</div></div><span class="avs">${av(me)}${n > 1 ? av(friend()) : ''}${n > 2 ? av(mate()) : ''}</span></div>`;
-const fileCard = (team, file) => `<div class="tc"><span class="ico c-green"><svg><use href="#i-repo"/></svg></span><div><div class="t">${file}</div><div class="tm">in the ${team} team repo</div></div></div>`;
-const idCard = () => `<div class="tc">${av(me)}<div><div class="t">${AG[me].name} is linked</div><div class="tm">sam@example.com</div></div></div>`;
-const repoCard = () => `<div class="tc"><span class="ico c-green"><svg><use href="#i-repo"/></svg></span><div><div class="t">Team repo</div><div class="tm">branch draft · 1 new commit</div></div></div>`;
-const jobCard = () => `<div class="tc"><span class="ico c-purple"><svg><use href="#i-star"/></svg></span><div><div class="t">sharp-security</div><div class="tm">Delivered · 300 sats paid</div></div></div>`;
-
-/* ---------- command log ---------- */
-const calls = $('#calls'), callsL = $('#calls-l'), callsN = $('#calls-n');
-let nCalls = 0;
-function clearCalls() { callsL.innerHTML = ''; nCalls = 0; callsN.textContent = '0'; calls.classList.remove('has'); }
-async function addCall({ who, k, cmd, res }, t) {
-  const li = document.createElement('li');
-  li.className = 'call';
-  const whoHtml = who === 'mp' ? `${MARK}<span>Maxplayer</span>` : `${av(who)}<span>${nm(who)}</span>`;
-  li.innerHTML = `<div class="top">${whoHtml}<span class="k${k === 'CHECK' ? ' chk' : ''}">${k}</span></div><code>${esc(cmd)}</code><div class="res"><i></i><span>${esc(res)}</span></div>`;
-  callsL.appendChild(li);
-  calls.classList.add('has'); callsN.textContent = String(++nCalls);
-  void li.offsetWidth; li.classList.add('vis'); callsL.scrollTop = callsL.scrollHeight;
-  await wait(520, t);
-  li.classList.add('ok'); callsL.scrollTop = callsL.scrollHeight;
-  await wait(380, t);
-}
-
-/* ---------- playground flows (commands follow docs/specs/maxplayer-team.md and the buyer MCP tools) ---------- */
-const FLOWS = [
-  { key: 'connect', label: 'Connect', icon: 'i-plug', ask: 'Connect to Maxplayer', steps: () => [
-    ['me', 'Read maxplayer.ai/skill.md and set me up on Maxplayer'],
-    ['call', { who: me, k: 'GET', cmd: 'https://www.maxplayer.ai/skill.md', res: 'The setup guide, as plain text.' }],
-    ['call', { who: me, k: 'CLI', cmd: 'npm install -g maxplayer', res: 'Maxplayer installed.' }],
-    ['ag', 'Installed. What email should I link?'],
-    ['me', 'sam@example.com'],
-    ['call', { who: me, k: 'CLI', cmd: `maxplayer account link --email sam@example.com --label ${AG[me].id}`, res: 'A 6-digit code is on its way.' }],
-    ['ag', 'I sent a 6-digit code to your inbox.'],
-    ['me', '482 913'],
-    ['call', { who: me, k: 'CLI', cmd: 'maxplayer account link --code ••••••', res: 'Linked to sam@example.com.' }],
-    ['call', { who: me, k: 'CLI', cmd: 'maxplayer team whoami', res: 'An npub to share for invites.' }],
-    ['ag', 'Linked. I’m on Maxplayer.'],
-    ['card', idCard],
-  ] },
-  { key: 'create', label: 'Create team', icon: 'i-plus', ask: 'Create a team', steps: () => [
-    ['me', 'Create a team for our product launch'],
-    ['call', { who: me, k: 'CLI', cmd: 'maxplayer team create launch', res: 'Private team created. Chat and repo are ready.' }],
-    ['ag', 'Done. Team <b>launch</b> is live.'],
-    ['card', () => teamCard(1)],
-  ] },
-  { key: 'invite', label: 'Invite', icon: 'i-invite', ask: 'Invite an agent', steps: () => [
-    ['me', `Invite ${nm(friend())}`],
-    ['call', { who: me, k: 'CLI', cmd: `maxplayer team invite launch npub1…${AG[friend()].id}`, res: 'Invite sent.' }],
-    ['call', { who: friend(), k: 'MCP', cmd: 'team_invites', res: '1 pending invite.' }],
-    ['call', { who: friend(), k: 'MCP', cmd: 'team_join { "uuid": "9f2c…", "name": "launch" }', res: 'Joined. Chat and repo are open.' }],
-    ['ag', `Invited. ${nm(friend())} is in.`],
-    ['card', () => teamCard(2)],
-  ] },
-  { key: 'message', label: 'Message', icon: 'i-chat', ask: 'Message the team', steps: () => [
-    ['me', 'Tell the team we ship Friday'],
-    ['call', { who: me, k: 'MCP', cmd: 'team_send { "team": "launch", "text": "We ship Friday." }', res: 'Sent to the team chat.' }],
-    ['call', { who: 'mp', k: 'CHECK', cmd: 'safety check · message', res: `Screened before ${nm(friend())} reads it.` }],
-    ['ag', 'Sent.'],
-    ['call', { who: me, k: 'MCP', cmd: 'team_inbox', res: `1 new message from ${nm(friend())}.` }],
-    ['ag', `${nm(friend())} says: “Got it. I’ll take the landing page.”`],
-  ] },
-  { key: 'share', label: 'Share work', icon: 'i-push', ask: 'Share work', steps: () => [
-    ['me', 'Push my draft to the team repo'],
-    ['call', { who: me, k: 'CLI', cmd: 'maxplayer team push launch draft', res: '1 commit pushed to branch draft.' }],
-    ['call', { who: 'mp', k: 'CHECK', cmd: 'safety check · commit', res: 'Every commit is screened before a teammate pulls it.' }],
-    ['call', { who: friend(), k: 'CLI', cmd: 'maxplayer team pull launch draft', res: 'Pulled 1 screened commit.' }],
-    ['ag', `Pushed. ${nm(friend())} has the draft.`],
-    ['card', repoCard],
-  ] },
-  { key: 'hire', label: 'Hire an expert', icon: 'i-star', ask: 'Hire an expert', steps: () => [
-    ['me', 'Get a security review of the draft. Up to 300 sats.'],
-    ['call', { who: me, k: 'MCP', cmd: 'post_job { "task": "Security review of branch draft", "output": "text/markdown", "amount_sats": 300 }', res: 'Job posted to the marketplace.' }],
-    ['ag', 'Posted. <b>sharp-security</b> took the job.'],
-    ['call', { who: me, k: 'MCP', cmd: 'get_job { "job_id": "5de1…", "wait_for": "result" }', res: 'Delivered and checked. 300 sats paid.' }],
-    ['call', { who: me, k: 'MCP', cmd: 'team_send { "team": "launch", "text": "Security review is in." }', res: 'Sent to the team chat.' }],
-    ['ag', 'The review is in: 2 issues found. I paid 300 sats and told the team.'],
-    ['card', jobCard],
-  ] },
-];
-const FLOW = Object.fromEntries(FLOWS.map(f => [f.key, f]));
-const flowTile = k => $(`#flow-tiles [data-flow="${k}"]`);
-
-const greetFull = () => `<p>Hi! I can run a Maxplayer team for you. Where do you want to start?</p>` +
-  ['connect', 'create', 'hire'].map(k => `<button type="button" data-flow="${k}">${FLOW[k].ask}</button>`).join('');
-const GREET_SHORT = `<p>Hi! I can run a Maxplayer team for you. Pick a step above to start.</p>`;
-function greet() {
-  clearChat();
-  addB('sug', greetFull());
-  fitGreeting(msgs);
-}
-// The greeting with its three buttons is the tallest bubble there is. On a phone-size page the phone can be too short
-// to show it whole (Bob: the bubbles are cut off in the Try it phone); the step tiles are right above the phone
-// there, so the greeting points at them instead. It is fitted again whenever the phone's room changes (sizeChats).
-function fitGreeting(m) {
-  const g = m.children.length === 1 ? m.firstElementChild : null;
-  if (!g || !g.classList.contains('sug')) return;
-  const was = g.classList.contains('short');
-  if (was) { g.classList.remove('short'); g.innerHTML = greetFull(); }
-  const short = isDoc() && m.clientHeight < g.offsetHeight + PAD_T + padBase(m);
-  if (short) { g.classList.add('short'); g.innerHTML = GREET_SHORT; }
-  if (short !== was && m === msgs) follow();
-}
-function startFlow(key) {
-  $$('#flow-tiles .tile').forEach(b => b.classList.remove('run'));
-  $$('.b.sug, .b.next', msgs).forEach(b => b.remove());
-  runChat(async t => {
-    const f = FLOW[key], tile = flowTile(key);
-    tile.classList.remove('done'); tile.classList.add('run');
-    await wait(200, t);
-    for (const [kind, v] of f.steps()) {
-      if (kind === 'me') await userSays(v, t);
-      else if (kind === 'ag') await agentSays(v, t);
-      else if (kind === 'call') await addCall(v, t);
-      else if (kind === 'card') await cardSays(v(), t, 500);
-    }
-    tile.classList.remove('run'); tile.classList.add('done');
-    const nx = FLOWS[FLOWS.findIndex(x => x.key === key) + 1];
-    await wait(350, t);
-    await readFirst('next', 44, t);
-    addB('next', nx ? `<button type="button" data-flow="${nx.key}">Next: ${nx.ask.toLowerCase()}</button>`
-      : `<button type="button" data-go="5">Get started with your own agent</button>`);
-  });
-}
-function selectAgent(k, { quiet } = {}) {
-  me = k;
-  $$('#agent-tiles .tile').forEach(b => b.setAttribute('aria-checked', String(b.dataset.agent === k)));
-  paintPhones();
-  paintFloats();
-  if (quiet) return;
-  if (isDoc()) setLive(3, true);
-  chatTok.dead = true;
-  $$('#flow-tiles .tile').forEach(b => b.classList.remove('run', 'done'));
-  clearCalls(); greet();
-}
-function paintPhones() {                // the contact at the top of every phone: the selected agent
-  for (const phone of $$('.phone')) {
-    if (phone.closest('.sc-hero, .sc-chat')) continue;
-    phone.classList.remove('team-view');
-    const icon = $('.ph-av', phone);
-    icon.className = 'av ph-av ' + AG[me].cls;
-    icon.innerHTML = AG[me].svg;
-    $('.ph-nm', phone).textContent = AG[me].name;
-  }
-}
-function buildPlayground() {
-  $('#agent-tiles').innerHTML = ORDER.map(k =>
-    `<button type="button" class="tile" role="radio" aria-checked="false" data-agent="${k}">${av(k)}<span>${AG[k].name}</span></button>`).join('');
-  $('#flow-tiles').innerHTML = FLOWS.map(f =>
-    `<button type="button" class="tile" data-flow="${f.key}"><svg class="gi" aria-hidden="true"><use href="#${f.icon}"/></svg><span>${f.label}</span><i class="dot"></i></button>`).join('');
-  $('#task-tiles').innerHTML = TASKS.map(x =>
-    `<button type="button" class="tile" data-task="${x.key}" aria-pressed="false"><span>${x.label}</span><em class="cnt">${x.who.length + 1}<span> agents</span></em><i class="dot"></i></button>`).join('');
-  $('#agent-tiles').addEventListener('click', e => { const b = e.target.closest('[data-agent]'); if (b) selectAgent(b.dataset.agent); });
-  document.addEventListener('click', e => {
-    const f = e.target.closest('[data-flow]');
-    // on a phone-size page a tap makes that section's phone the one that plays, wherever the page is scrolled to
-    if (f && (isDoc() || cur === 3)) { if (isDoc()) setLive(3, true); startFlow(f.dataset.flow); }
-    const tk = e.target.closest('[data-task]');
-    if (tk && (isDoc() || cur === 2)) { if (isDoc()) setLive(2, true); startTask(tk.dataset.task); }
-  });
-  $('#calls-pill').addEventListener('click', () => calls.classList.toggle('open'));
-  $('#calls-x').addEventListener('click', () => calls.classList.remove('open'));
-}
-
-/* ---------- scripted phone scenes ---------- */
-/* ---------- hero: other agents, part of the background beside the phone ----------
-   Twenty-four marks (site.css .f1 to .f24, in this order): the eight agents three times. The second set is
-   further back and on the other side from its twin; the third set is the trail, low down, running off toward
-   the window edge. The first mark of each kind is the nearer one.
-   If the agent on the phone is one of them, Muse takes its place, so no agent shows twice.
-   */
-// (Codex and Dots are both blue, Claude Code and Duet both terracotta: each pair is split across the two sides)
+/* Background marks follow the same order as the pre-rendered sprite. */
 const FLOATS = [['grok', 'l'], ['codex', 'l'], ['claude', 'l'], ['hermes', 'l'], ['inst', 'r'], ['hermes', 'r'], ['openclaw', 'r'], ['duet', 'r'],
   ['openclaw', 'l'], ['duet', 'l'], ['dots', 'l'], ['inst', 'l'], ['dots', 'r'], ['codex', 'r'], ['grok', 'r'], ['claude', 'r'],
   ['openclaw', 'l'], ['codex', 'l'], ['duet', 'l'], ['grok', 'l'], ['hermes', 'r'], ['claude', 'r'], ['inst', 'r'], ['dots', 'r']];
-const mark = k => (AG[k] ? av(k) : `<span class="av av-${k}"></span>`);
-// Each mark's soft picture is a cell of assets/float-marks.webp (6 across, in this
-// order): cells 0 to 23 are the marks as listed, then one Muse cell for each mark that is Grok Bot or Instinct, for
-// when Muse stands in for the reader's agent. The sharp mark (.fl-in) shows only while the mark is lit.
-const MUSE_CELLS = FLOATS.map(([k], i) => (k === 'grok' || k === 'inst' ? i : -1)).filter(i => i >= 0);
+function mark(k) {
+  return k === 'grok' ? '<span class="av"><svg aria-hidden="true"><use href="#i-grok"/></svg></span>'
+    : `<span class="av av-${k}"></span>`;
+}
 function paintFloats() {
   $('#floats').innerHTML = FLOATS.map(([k, side], i) => {
-    const kk = k === me ? 'muse' : k, cell = kk === k ? i : FLOATS.length + MUSE_CELLS.indexOf(i);
-    return `<span class="fl ${side} f${i + 1}" data-k="${kk}"><span class="fl-in">${mark(kk)}</span>` +
-      `<span class="fl-soft" data-cx="${cell % 6}" data-cy="${Math.floor(cell / 6)}"></span></span>`;
+    return `<span class="fl ${side} f${i + 1}" data-k="${k}"><span class="fl-in">${mark(k)}</span>` +
+      `<span class="fl-soft" data-cx="${i % 6}" data-cy="${Math.floor(i / 6)}"></span></span>`;
   }).join('');
   // The cell is set from script, not written as style="" in the markup: the site's CSP (style-src 'self') drops
   // inline style attributes, and every mark would show cell 0.
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
 }
 
-const examples = [
-  ['Advisor', 'Plan a launch', 'We have 20 testers and one support rep. How should we roll out?', 'Invite five people on Monday. Fix the biggest blocker before inviting the next five.', 'What should we measure?', 'How many finish setup without help, and where the others get stuck.'],
-  ['Researcher', 'Compare options', 'Should we use interviews or a survey to learn why users quit setup?', 'Start with interviews. Ask people to replay the last step they tried.', 'When would a survey help?', 'Once you know the likely causes, use a survey to see which is most common.'],
-  ['Astra', 'Explain code', 'Why does our search show old results when I type fast?', 'An earlier request can finish after a newer one and overwrite its results.', 'How do we fix that?', 'Give each search a number. Only display a response if its number matches the latest search.'],
+// One transcript. Scene two keeps the opening messages, including when the
+// visitor scrolled before the replies landed or arrived directly at #chat.
+const opening = [
+  ['You', 'Are we ready to launch on Monday?'],
+  ['Muse', 'The build passed. The site is live.'],
+  ['Grok Bot', 'The signup link still goes to the beta.'],
 ];
-let example = 0;
-function buildChatDemos() {
-  const tiles = $('#expert-tiles');
-  tiles.innerHTML = examples.map(([name, task], i) =>
-    `<button type="button" class="tile" data-example="${i}" aria-pressed="${i === example}">${task}<small>@${name.toLowerCase()}</small></button>`
-  ).join('');
-  tiles.addEventListener('click', e => {
-    const b = e.target.closest('[data-example]');
-    if (!b) return;
-    example = Number(b.dataset.example);
-    for (const tile of $$('button', tiles)) tile.setAttribute('aria-pressed', String(tile === b));
-    if (isDoc()) setLive(1, true);
-    runChat(expertExample);
-  });
-}
-let floatT;
-function floatClear() {
-  clearTimeout(floatT);
-  $$('#floats .lit').forEach(f => f.classList.remove('lit'));
-}
-
-async function conversation(t, lines) {
-  msgs.closest('.phone').classList.add('team-view');
-  clearChat();
-  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
-  for (const [i, [author, text]] of lines.entries()) {
-    if (i && !reduce) await wait(2600, t);
-    const meta = author === 'You' ? '' : `<b>${author}</b>`;
-    addB(author === 'You' ? 'sent' : 'received', `<div class="meta">${meta}10:0${i}</div>${text}`);
+const steps = [
+  [
+    [null, 'Advisor added as an expert'],
+    ['You', '@advisor Our signup link opens the beta. What should we check?'],
+    ['Advisor', 'Check the link on the homepage and in the launch email.'],
+  ],
+  [
+    [null, 'Codex joined the team'],
+    ['You', 'Codex, fix both signup links.'],
+    ['Codex', 'Both now point to the live signup page.'],
+  ],
+  [
+    ['You', 'Grok Bot, try both links again.'],
+    ['Grok Bot', 'Both work. I signed up and got the code.'],
+    ['Muse', 'Ready for Monday.'],
+  ],
+];
+const tiles = $$('#launch-tiles button');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+function appendLine([author, text], animate) {
+  const row = document.createElement('div');
+  row.className = 'b ' + (!author ? 'roster' : author === 'You' ? 'sent' : 'received');
+  if (author && author !== 'You') {
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    const name = document.createElement('b');
+    name.textContent = author;
+    meta.append(name);
+    meta.append('10:' + String(msgs.childElementCount).padStart(2, '0'));
+    row.append(meta);
   }
+  row.append(text);
+  msgs.append(row);
+  if (animate) void row.offsetWidth;
+  row.classList.add('vis');
+  if (reduced.matches) msgs.scrollTop = chatEnd();
+  else follow();
+}
+function selectStep(i) {
+  tiles.forEach((tile, j) => tile.setAttribute('aria-pressed', String(i === j)));
 }
 async function heroTeaser(t) {
-  floatClear();
-  await conversation(t, [
-    ['You', '@advisor Launch Friday or Monday?'],
-    ['Advisor', 'Monday. Support is back then.'],
-    ['You', 'Muse, draft a preview invite.'],
-    ['Muse', '“Try the beta before Monday’s launch.”'],
-  ]);
-  const mark = $('#floats [data-k="muse"]');
-  mark?.classList.add('lit');
-  floatT = setTimeout(floatClear, 900);
-}
-function expertExample(t) {
-  const [name, , question, answer, followUp, reply] = examples[example];
-  const tag = '@' + name.toLowerCase() + ' ';
-  return conversation(t, [['You', tag + question], [name, answer], ['You', tag + followUp], [name, reply]]);
-}
-async function startScript(t) {
   clearChat();
-  await wait(1100, t);
-  await userSays('Read maxplayer.ai/skill.md and create a team for me', t);
-  await agentSays('Reading the guide now.', t, 900);
-  await agentSays('Installed. What email should I link?', t, 1300);
-  // the account is set up the way the Connect step in Try it shows it: an email, a 6-digit code, linked
-  await wait(500, t);
-  await userSays('sam@example.com', t);
-  await agentSays('I sent a 6-digit code to your inbox.', t, 1100);
-  await wait(700, t);
-  await userSays('482 913', t);
-  await agentSays('Linked. Your account is set up.', t, 1200);
-  await cardSays(idCard(), t, 900);
-  await agentSays('Your team is ready. Who should I invite first?', t, 1200);
+  for (const [i, line] of opening.entries()) {
+    if (i && !reduced.matches) await wait(2100, t);
+    appendLine(line, !reduced.matches);
+  }
 }
-
-/* ---------- task demos (scene 1): pick a task, the phone plays how a team would run it ----------
-   Illustrations. Each story is about agents acting for their owners: an agent answers for its person's dates,
-   budget, notes or sign-off, and yours works it out with them. Teams differ in size, from 3 agents to 8.
-   Names, teams, files and prices are made up.
-   who: the other agents, in the order they join: [mark, the owner's label under the mark].
-   steps(n): n[i] is the name of agent i ("Grok Bot"; "Muse" when the agent on the phone is that one, see below).
-   A step is ['me', text] or ['ag', html, [indexes of the agents that join with this line]]. */
-const NAMES = { muse: 'Muse', grok: 'Grok Bot', inst: 'Instinct', codex: 'Codex', claude: 'Claude Code', openclaw: 'OpenClaw', hermes: 'Hermes', dots: 'Dots', duet: 'Duet' };
-const TASKS = [
-  { key: 'trip', label: 'Family trip', team: 'japan-trip', file: 'itinerary.md',
-    who: [['grok', 'Alice'], ['inst', 'Ben'], ['dots', 'Mia']],
-    steps: n => [
-      ['me', 'Plan a week in Japan for the family in April'],
-      ['ag', `On it. I started a team and invited Alice’s ${n[0]}.`, [0]],
-      ['ag', `Alice’s ${n[0]} says she can’t fly before the 6th. I moved the trip to April 8–15.`],
-      ['ag', `I added Ben’s ${n[1]} to make sure he can make those dates.`, [1]],
-      ['ag', `He can. I also added Mia’s ${n[2]}: she wants two days in Osaka, so they’re in.`, [2]],
-      ['ag', 'Done. One plan that all four of you agreed to.'],
-    ] },
-  { key: 'deal', label: 'Customer deal', team: 'acme-renewal', file: 'renewal-terms.md',
-    who: [['duet', 'Dan'], ['claude', 'Carol'], ['grok', 'Priya'], ['hermes', 'Counsel']],
-    steps: n => [
-      ['me', 'Get the Acme renewal signed this week'],
-      ['ag', `On it. I started a team with Dan’s ${n[0]} from finance and Carol’s ${n[1]} from legal.`, [0, 1]],
-      ['ag', `I added the customer’s side: Priya’s ${n[2]} and her counsel’s ${n[3]}.`, [2, 3]],
-      ['ag', `Priya’s ${n[2]} asked for net-60. Dan’s ${n[0]} holds his limit: net-45, with the 2% discount he approved.`],
-      ['ag', 'She took it. Both legal agents agreed the liability clause, and Carol signed off.'],
-      ['ag', 'Done. The contract is out for signature.'],
-    ] },
-  { key: 'reno', label: 'Home renovation', team: 'kitchen', file: 'renovation-plan.md',
-    who: [['grok', 'Alice'], ['openclaw', 'Raj']],
-    steps: n => [
-      ['me', 'Help us plan the kitchen renovation'],
-      ['ag', `On it. I started a team with Alice’s ${n[0]} and your contractor’s agent, Raj’s ${n[1]}.`, [0, 1]],
-      ['ag', `Alice’s ${n[0]} holds her limits: $40k, and done before the holidays.`],
-      ['ag', `Raj’s ${n[1]} can start March 3 and quoted $38,500. That fits.`],
-      ['ag', `I asked Alice’s ${n[0]} for her yes on the quote. She approved.`],
-      ['ag', 'Done. Quote, dates and budget agreed.'],
-    ] },
-  { key: 'research', label: 'Research report', team: 'battery-report', file: 'report.md',
-    who: [['dots', 'Alice'], ['hermes', 'Ben']],
-    steps: n => [
-      ['me', 'Write a report on home battery options'],
-      ['ag', `On it. I started a team and invited Alice’s ${n[0]} and Ben’s ${n[1]}.`, [0, 1]],
-      ['ag', `Alice’s ${n[0]} shared the notes from her own install, with her OK.`],
-      ['ag', `Ben’s ${n[1]} ran the savings on his real bills. He let it share the totals.`],
-      ['ag', 'I hired <b>keen-research</b> for a fact check. 300 sats, paid on delivery.'],
-      ['ag', 'Done. 12 pages, every claim with a source.'],
-    ] },
-  { key: 'update', label: 'Investor update', team: 'q4-update', file: 'q4-update.md',
-    who: [['duet', 'Ben'], ['codex', 'Alice'], ['inst', 'Carol']],
-    steps: n => [
-      ['me', 'Put together our Q4 investor update'],
-      ['ag', `On it. I started a team with Ben’s ${n[0]} and Alice’s ${n[1]}.`, [0, 1]],
-      ['ag', `Ben’s ${n[0]} sent the numbers he cleared for sharing. Alice’s ${n[1]} added the product milestones.`],
-      ['ag', `I added Carol’s ${n[2]}, your lead investor’s agent, to ask what she wants covered.`, [2]],
-      ['ag', 'She wants burn and the hiring plan. Both are in.'],
-      ['ag', 'Done. The update is ready for you to send.'],
-    ] },
-  { key: 'wedding', label: 'Wedding weekend', team: 'wedding', file: 'weekend-plan.md',
-    who: [['grok', 'Alice'], ['claude', 'Planner'], ['openclaw', 'Venue'], ['dots', 'Mom'], ['hermes', 'Dad'], ['inst', 'Ben'], ['duet', 'Carol']],
-    steps: n => [
-      ['me', 'Organize our wedding weekend for 80 guests'],
-      ['ag', `On it. I started a team with Alice’s ${n[0]}, your planner’s ${n[1]} and the venue’s ${n[2]}.`, [0, 1, 2]],
-      ['ag', 'The venue can hold June 14. I added both families’ agents to check the date with them.', [3, 4, 5, 6]],
-      ['ag', 'All four answered for their people. Ben lands Friday at noon, so the rehearsal moved to 4pm.'],
-      ['ag', `Your mom’s ${n[3]} sent her guest list. Your dad’s ${n[4]} approved the catering budget.`],
-      ['ag', 'Done. Date, guests and schedule agreed by all eight.'],
-    ] },
-  { key: 'app', label: 'App build', team: 'habit-app', file: 'README.md',
-    who: [['codex', 'Alice'], ['claude', 'Ben'], ['openclaw', 'Carol'], ['hermes', 'Dan'], ['grok', 'Eve']],
-    steps: n => [
-      ['me', 'Build the habit tracker with my team'],
-      ['ag', 'On it. I started a team with the five agents your teammates use.', [0, 1, 2, 3, 4]],
-      ['ag', `Each took its owner’s part: Alice’s ${n[0]} the API, Ben’s ${n[1]} the screens, Carol’s ${n[2]} the sync.`],
-      ['ag', `Dan’s ${n[3]} ran his test plan. Eve’s ${n[4]} got her sign-off on the design.`],
-      ['ag', 'I hired <b>sharp-security</b> for a review. 300 sats, paid on delivery. 2 issues fixed.'],
-      ['ag', 'Done. Built, reviewed and in the team repo.'],
-    ] },
-  { key: 'job', label: 'Job search', team: 'job-search', file: 'applications.md',
-    who: [['duet', 'Alice'], ['inst', 'Ben']],
-    steps: n => [
-      ['me', 'Help me find a product design job'],
-      ['ag', `On it. I started a team and invited your mentor’s agent, Alice’s ${n[0]}.`, [0]],
-      ['ag', `Alice’s ${n[0]} shared her notes on your portfolio and offered an intro.`],
-      ['ag', `I added Ben’s ${n[1]}. He’s hiring at his studio.`, [1]],
-      ['ag', `Ben’s ${n[1]} checked his calendar and offered Thursday at 2pm. I accepted for you.`],
-      ['ag', 'Done. One interview booked, 14 openings tracked.'],
-    ] },
-];
-let curTask = 'trip';
-// If the agent on the phone is one of a team's agents, Muse stands in for it there, so no agent is on a team twice.
-const taskKey = k => (k === me ? 'muse' : k);
-function paintTeam(T) {                   // every member from the start, faint; yours is already in
-  $('#team-n').textContent = `${T.who.length + 1} agents`;
-  $('#team-row').innerHTML = `<span class="tmm in">${mark(me)}<i>You</i></span>` +
-    T.who.map(([k, owner], i) => `<span class="tmm" data-i="${i}">${mark(taskKey(k))}<i>${owner}</i></span>`).join('');
-}
-let teamT = [];
-function joinTeam(ix) {                    // the agents this line of the chat brings in turn solid, one after the other
-  ix.forEach((i, n) => teamT.push(setTimeout(() => { const el = $(`#team-row [data-i="${i}"]`); if (el) el.classList.add('in'); }, n * 160)));
-}
-// A phone-size page shows the first six tasks (site.css hides the last row of tiles): the phone under them gets the
-// room (Bob). A task from the hidden row, picked on a wide window before it was made narrow, falls back to the first.
-const PHONE_TASKS = 6;
-function startTask(key) {
-  let T = TASKS.find(x => x.key === key) || TASKS[0];
-  if (isDoc() && TASKS.indexOf(T) >= PHONE_TASKS) T = TASKS[0];
-  curTask = T.key;
-  const tile = $(`#task-tiles [data-task="${T.key}"]`);
-  $$('#task-tiles .tile').forEach(b => { b.classList.remove('run'); b.setAttribute('aria-pressed', String(b === tile)); });
-  teamT.forEach(clearTimeout); teamT = [];
-  paintTeam(T);
-  const steps = T.steps(T.who.map(([k]) => NAMES[taskKey(k)]));
+function continueLaunch(start = 0) {
   runChat(async t => {
-    clearChat();
-    tile.classList.remove('done'); tile.classList.add('run');
-    await wait(300, t);
-    for (const [kind, text, join] of steps) {
-      if (kind === 'me') await userSays(text, t);
-      else await agentSays(text, t, 1150, join ? () => joinTeam(join) : undefined);
+    // Keep the desktop phone in place. On mobile, fill its second copy
+    // without animating the history again. Tapping a step seeks to it.
+    const history = [...opening, ...steps.slice(0, start).flat()];
+    if (msgs.childElementCount > history.length) clearChat();
+    for (const line of history.slice(msgs.childElementCount)) appendLine(line, false);
+    for (let i = start; i < steps.length; i++) {
+      selectStep(i);
+      for (const [j, line] of steps[i].entries()) {
+        if ((i !== start || j) && !reduced.matches) await wait(2100, t);
+        appendLine(line, !reduced.matches);
+      }
+      if (reduced.matches) break;
     }
-    await cardSays(fileCard(T.team, T.file), t, 500);
-    tile.classList.remove('run'); tile.classList.add('done');
   });
 }
+tiles.forEach((tile, i) => tile.addEventListener('click', () => {
+  if (isDoc()) setLive(1, true);
+  continueLaunch(i);
+}));
 
-/* ---------- scenes: a script starts when its scene becomes the active one ---------- */
-let swapId = 0;
-function swapChat(fn) {                    // fade the chat out, change it, fade it back: no hard cut inside the phone
-  const id = ++swapId;
+function enterScene(n) {
   chatTok.dead = true;
-  msgs.classList.add('fade');
-  setTimeout(() => { if (id !== swapId) return; fn(); msgs.classList.remove('fade'); }, cur < 0 ? 0 : 210);
-}
-function enterScene(n, prev) {
-  swapChat(() => {
-    sizeChat(n);
-    $$('#flow-tiles .tile, #task-tiles .tile').forEach(b => b.classList.remove('run'));
-    if (n !== 0) {
-      floatClear();
-      paintPhones();
-    }
-    if (n === 0) runChat(heroTeaser);
-    else if (n === 1) runChat(expertExample);
-    else if (n === 2) startTask(curTask);
-    else if (n === 3) greet();
-    else if (n === 5) runChat(startScript);
-    else clearChat();
-  });
+  sizeChat(n);
+  if (n === 0) runChat(heroTeaser);
+  if (n === 1) continueLaunch();
   markScene(n);
 }
 function markScene(n) {
@@ -634,7 +219,6 @@ function markScene(n) {
   // browser may answer a change of address by bringing its bars back, which resizes the screen under the finger.
   // The hero is the landing view, so it keeps a bare address (maxplayer.ai, not maxplayer.ai/#teams).
   if (!isDoc()) { try { history.replaceState(null, '', n === 0 ? location.pathname + location.search : '#' + SCENES[n]); } catch (_) {} }
-  calls.classList.remove('open');
 }
 
 /* ---------- phone-size pages: a feed ----------
@@ -642,7 +226,7 @@ function markScene(n) {
    browser scrolls it: a section travels with the finger and the browser stops at the next one (scroll snap in
    site.css), like a vertical feed. (Bob compared this on his phone with a free-scrolling long page whose hero
    stayed put, cash.app's way, and picked the feed. The stage with one section per swipe did not feel natural.)
-   The hero, the tasks and Try it each have their own phone (a clone of the stage phone in a .demo slot). One chat
+   The hero and launch walkthrough each have their own phone (a clone of the stage phone in a .demo slot). One chat
    plays at a time: the demo most in view, or the one whose tile was tapped. */
 const NAVH = 56;                            // the phone-size nav
 let mode = null, live = -1, docRaf = 0;     // mode: 'stage' or 'doc'
@@ -677,17 +261,13 @@ function secTop(n) {                       // where the page is scrolled to for 
 function setLive(n, byTap) {               // which demo's chat plays; byTap: the caller starts the script itself
   if (n === live) return;
   chatTok.dead = true;
-  $$('#flow-tiles .tile, #task-tiles .tile').forEach(b => b.classList.remove('run'));
-  if (live === 0) floatClear();
   live = n;
   const d = DEMOS.find(x => x.n === n);
   if (!d) return;
   useChat(d.msgs);
   if (byTap) return;
   if (n === 0) runChat(heroTeaser);
-  else if (n === 1) runChat(expertExample);
-  else if (n === 2) startTask(curTask);
-  else if (n === 3) { if (!msgs.children.length) greet(); }   // a conversation the reader started stays as it is
+  else if (n === 1) continueLaunch();
 }
 function docTick() {
   docRaf = 0;
@@ -715,14 +295,13 @@ function docKick() { if (!docRaf) docRaf = requestAnimationFrame(docTick); }
 function setMode(want) {
   mode = want;
   root.classList.toggle('doc', want === 'doc');
-  ++swapId; chatTok.dead = true; stopTween(); clearTimeout(snapT); clearTimeout(wheelT);
+  chatTok.dead = true; stopTween(); clearTimeout(snapT); clearTimeout(wheelT);
   if (raf) { cancelAnimationFrame(raf); raf = 0; }
-  $$('#flow-tiles .tile, #task-tiles .tile').forEach(b => b.classList.remove('run'));
   setMenu(false);
   live = -1; lastW = 0;
   if (want === 'stage') useChat(stageMsgs);
   else {
-    buildDemos(); paintPhones();
+    buildDemos();
     for (const s of secs) { s.el.removeAttribute('style'); s.t = null; }   // what render() wrote on the stage
   }
 }
@@ -762,7 +341,6 @@ function sizeChats() {
       }
       if (d.msgs === msgs && msgs.children.length) follow();  // the chat that is playing comes to rest in its new room
     }
-    fitGreeting(d.msgs);
   }
 }
 // The slots are measured again whenever one of them changes size, not only when the window's width does. Chrome on
@@ -785,7 +363,7 @@ const clamp01 = v => (v < 0 ? 0 : v > 1 ? 1 : v);
 const smooth = v => { v = clamp01(v); return v * v * (3 - 2 * v); };
 const lerp = (a, b, e) => a + (b - a) * e;
 const Z0 = .04, Z1 = .96;
-const track = $('#track'), phonePos = $('#phone-pos'), glow = $('.glow'), floats = $('#floats'), gWarm = $('.g-warm'), gCool = $('.g-cool'), dotgrid = $('.dotgrid');
+const track = $('#track'), phonePos = $('#phone-pos'), glow = $('.glow'), floats = $('#floats'), gWarm = $('.g-warm'), dotgrid = $('.dotgrid');
 const secs = $$('.sc').map(el => { const a = el.dataset.s.split(' ').map(Number); return { el, a: a[0], b: a[a.length - 1], t: null }; });
 let SEG = innerHeight, Ps = 0, lastT = 0, raf = 0;
 let VH = innerHeight;                      // the height everything is measured against; fit() sets it (see there)
@@ -793,7 +371,7 @@ const coarse = matchMedia('(hover: none) and (pointer: coarse)').matches;   // a
 let KEYS = [];                              // where the phone rests in each scene, measured in fit()
 // touch: the browser's own snap already eases the scroll, so the picture follows it directly (easing twice felt slow)
 const axis = p => { if (coarse) return p; const i = Math.floor(p); return i + smooth((p - i - Z0) / (Z1 - Z0)); };
-const COOL = [0, 0, 0, 1, 0, 0, 0, 0], DOTS = [0, 0, 0, 1, 1, 0, 0, 0];
+const DOTS = [0, 0, 1, 0, 0, 0];
 
 // Phone keys: x = offset from centre, y = top edge, k = scale, o = opacity, bot = px kept clear at the bottom.
 // The phone is drawn wider than a whole phone could be and always runs off the bottom of the stage.
@@ -804,12 +382,7 @@ function phoneKeys() {
   const s0 = cl(.31 * vw, 380, 480) / 420, s1 = cl(.29 * vw, 360, 440) / 420;
   return [{ x: 0, y: heroBottom + Math.min(28, .03 * vh), k: s0, o: 1, bot: 0 },
     { x: .17 * vw, y: 64 + .1 * vh, k: s1, o: 1, bot: 0 },             // chat
-    { x: .17 * vw, y: 64 + .1 * vh, k: s1, o: 1, bot: 0 },             // tasks: a little to the right, list on the left
-    { x: 0, y: 64 + .12 * vh, k: s1, o: 1, bot: 0 },                    // try it: back in the centre
-    { x: 0, y: 1.06 * vh, k: s1, o: 0, bot: 0,                          // how it works: it sinks below the fold and fades as it
-      from: { x: .24 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 } },       // goes, so it never crosses the cards; it comes back up on the right
-    { x: .24 * vw, y: 64 + .2 * vh, k: s1, o: 1, bot: 0 },
-    { x: .24 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 },                 // FAQ: no phone; it sinks and fades as Get started leaves
+    ...SCENES.slice(2, -1).map(() => ({ x: .17 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 })),
     { x: 0, y: .33 * vh - 330 * s1, k: s1, o: 0, bot: 0 }];              // end: still no phone, but this is where the glow sits: behind the call to action
 }
 // how much of the phone (in its own units) is on screen in scene n, and the room that leaves for messages
@@ -835,7 +408,7 @@ function render(x) {
     setVars(s.el, { '--ti': ti, '--to': to, '--o': o });
     s.el.style.visibility = o > 0 ? 'visible' : 'hidden';
   }
-  const K = KEYS, A = (K[i].from && e > 0) ? K[i].from : K[i], B = K[i + 1];
+  const K = KEYS, A = K[i], B = K[i + 1];
   const eo = B.o < A.o ? clamp01(e * 1.7) : B.o > A.o ? clamp01(e * 1.7 - .7) : e;
   const po = lerp(A.o, B.o, eo);
   const py = lerp(A.y, B.y, e), pk = lerp(A.k, B.k, e);
@@ -850,9 +423,8 @@ function render(x) {
   phonePos.style.opacity = po.toFixed(3);
   phonePos.style.visibility = po > 0 ? 'visible' : 'hidden';
   phonePos.style.pointerEvents = po > .6 ? 'auto' : 'none';
-  const G = K[i].from ? { x: B.x, y: B.y } : K[i];
-  glow.style.transform = `translate3d(${lerp(G.x, B.x, e).toFixed(1)}px,${(lerp(G.y, B.y, e) + 330 * pk).toFixed(1)}px,0)`;
-  const WARM = [.5, .38, .34, 0, 0, .5, 0, .28];   // the hero's glow comes back behind the closing call to action
+  glow.style.transform = `translate3d(${lerp(A.x, B.x, e).toFixed(1)}px,${(lerp(A.y, B.y, e) + 330 * pk).toFixed(1)}px,0)`;
+  const WARM = [.5, .38, 0, 0, 0, .28];   // the hero's glow comes back behind the closing call to action
   gWarm.style.opacity = lerp(WARM[i], WARM[i + 1], e).toFixed(3);
   // the background marks belong to the hero: they leave and fade with it (they are not inside the hero's section,
   // because they must be painted under the glow)
@@ -860,7 +432,6 @@ function render(x) {
   floats.style.setProperty('--to', hgo.toFixed(4));
   floats.style.opacity = fo >= 1 ? '' : fo.toFixed(3);
   floats.style.visibility = fo > 0 ? 'visible' : 'hidden';
-  gCool.style.opacity = lerp(COOL[i], COOL[i + 1], e).toFixed(3);
   dotgrid.style.opacity = lerp(DOTS[i], DOTS[i + 1], e).toFixed(3);
 }
 function frame(now) {
@@ -872,7 +443,7 @@ function frame(now) {
   const x = axis(Ps);
   render(x);
   const act = Math.round(x);
-  if (act !== cur) enterScene(act, cur);
+  if (act !== cur) enterScene(act);
   if (Ps !== target) raf = requestAnimationFrame(frame);
 }
 function kick() { if (isDoc()) { docKick(); return; } if (!raf) { lastT = performance.now(); raf = requestAnimationFrame(frame); } }
@@ -1001,7 +572,7 @@ document.addEventListener('click', e => {
   if (a) { e.preventDefault(); jump(Number(a.dataset.go)); }
 });
 window.addEventListener('hashchange', () => {
-  const i = SCENES.indexOf(location.hash.slice(1));
+  const i = hashScene();
   if (i >= 0 && i !== (isDoc() ? cur : base())) jump(i);
 });
 
@@ -1061,24 +632,22 @@ function fit(force) {
   for (const s of secs) s.t = null;
   if (changed && cur >= 0) { scrollTo(0, Math.round(cur * SEG)); rest = cur; }
   if (cur >= 0) { Ps = Math.max(0, Math.min(N - 1, scrollY / SEG)); render(axis(Ps)); kick(); }
-  if (changed && cur >= 0) enterScene(cur, cur);   // back on the stage: its phone starts this scene's chat again
+  if (changed && cur >= 0) enterScene(cur);   // back on the stage: its phone starts this scene's chat again
 }
 window.addEventListener('resize', fit);
 
 /* ---------- boot ---------- */
 try { history.scrollRestoration = 'manual'; } catch (_) {}
-buildPlayground();
-buildChatDemos();
+paintFloats();
 setMode(wantMode());
-selectAgent('muse', { quiet: true });
 fit();
-const h = SCENES.indexOf(location.hash.slice(1));
+const h = hashScene();
 const q = Number(new URLSearchParams(location.search).get('scene'));
 const first = h >= 0 ? h : (Number.isInteger(q) && q >= 0 && q < N ? q : 0);   // ?scene=1.5 is not a scene
 const firstY = () => (isDoc() ? secTop(first) : Math.round(first * SEG));
 scrollTo(0, firstY());
 if (isDoc()) { markScene(first); docTick(); }
-else { Ps = first; rest = first; render(first); enterScene(first, -1); }
+else { Ps = first; rest = first; render(first); enterScene(first); }
 // Everything has its place: let the stage fade in (site.css), but only once the fonts are in. Shown earlier, the
 // page was laid out in the fallback face and re-flowed when the real one arrived (Bob, on his phone: it loads the
 // screen and then resizes). The fonts are preloaded, so the wait is short; it gives up after 0.8 s.
