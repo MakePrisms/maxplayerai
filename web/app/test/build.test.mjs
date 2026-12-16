@@ -665,16 +665,16 @@ test("homepage signup: both entry points use the account origin, no email in fal
   const forms = [...home.matchAll(/<form class="signup"[^>]*>[\s\S]*?<\/form>/g)];
   assert.equal(forms.length, 2);
   for (const [i, [form]] of forms.entries()) {
-    assert.ok(form.includes('action="https://account.maxplayer.ai/"'));
+    assert.ok(form.includes('action="https://app.maxplayer.ai/account"'));
     assert.match(form, /<input type="email" required/);
     assert.doesNotMatch(form, /\sname=/i);
     const label = i === 0 ? "Get started" : "Get started for free";
     assert.ok(form.includes('type="submit">' + label + ' <svg'));
   }
   const header = home.match(/<header class="nav">([\s\S]*?)<\/header>/)[1];
-  assert.ok(header.includes('href="https://account.maxplayer.ai/#signup=">Sign up</a>'));
-  assert.ok(header.includes('href="https://account.maxplayer.ai/#signin">Log in</a>'));
-  assert.ok(header.includes('href="https://account.maxplayer.ai/chat" hidden>Open Chat</a>'));
+  assert.ok(header.includes('href="https://app.maxplayer.ai/account#signup=">Sign up</a>'));
+  assert.ok(header.includes('href="https://app.maxplayer.ai/account#signin">Log in</a>'));
+  assert.ok(header.includes('href="https://app.maxplayer.ai/chat" hidden>Open Chat</a>'));
 });
 
 test("homepage keeps examples and actions in the second scene only", () => {

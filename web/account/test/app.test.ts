@@ -607,7 +607,7 @@ test("while signing out, no other screen can start", async () => {
 });
 
 test("homepage signup: editable prefill only, then ordinary consent, verification and chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#signup=ada%2Bteam%40example.com" });
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=ada%2Bteam%40example.com" });
   await start(h);
   assert.equal(h.env.location.hash, "");
   assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada+team@example.com");
@@ -623,7 +623,7 @@ test("homepage signup: editable prefill only, then ordinary consent, verificatio
 });
 
 test("homepage Sign up opens a blank signup and clears a stale chat hint", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#signup=" });
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=" });
   h.env.doc.cookie = "__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Secure";
   await start(h);
   assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
@@ -631,7 +631,7 @@ test("homepage Sign up opens a blank signup and clears a stale chat hint", async
 });
 
 test("homepage sign in skips the welcome screen without creating a key", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#signin" });
+  const h = harness({ url: "https://app.maxplayer.ai/account#signin" });
   await start(h);
   assert.equal(h.env.location.hash, "");
   assert.ok(h.q("#import-nsec"));
