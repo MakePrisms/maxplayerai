@@ -29,6 +29,20 @@ document.addEventListener('click', e => {       // a link in the panel, or anywh
 window.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
 window.addEventListener('scroll', () => { if (nav.classList.contains('open') && Math.abs(scrollY - menuY) > 24) setMenu(false); }, { passive: true });
 
+// The account origin owns authentication. This hint only selects a shortcut.
+const [signupLink, loginLink, chatLink] = $$('.nav-account a');
+function syncAccountLinks() {
+  let signedIn = false;
+  try { signedIn = document.cookie.split(';').some(c => c.trim() === '__Secure-mp-chat=1'); }
+  catch { /* Blocked cookies: keep both entry points. */ }
+  signupLink.hidden = loginLink.hidden = signedIn;
+  chatLink.hidden = !signedIn;
+}
+syncAccountLinks();
+window.addEventListener('pageshow', syncAccountLinks);
+window.addEventListener('focus', syncAccountLinks);
+document.addEventListener('visibilitychange', syncAccountLinks);
+
 // Keep email out of query strings, analytics and server logs. Without
 // script the unnamed field is omitted and the normal account page opens.
 for (const form of $$('.signup')) {

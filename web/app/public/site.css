@@ -72,6 +72,15 @@ h1,h2,p,ol,ul{margin:0;padding:0}
 .btn:active{transform:scale(.97)}
 .btn svg{width:18px;height:18px}
 .btn.sm{height:38px;padding:0 17px;font-size:15px}
+.nav-account{display:flex;align-items:center;gap:8px;margin-left:auto}
+.nav-account [hidden]{display:none}
+.nav-account .login{color:#fff;background:rgba(255,255,255,.09)}
+.nav-account .login:hover{background:rgba(255,255,255,.16)}
+@media (max-width:389px){
+  .nav .nav-account .btn.sm{padding:0 9px;font-size:13px}
+  .nav-account{gap:5px}
+}
+@media (max-width:359px){.nav:has(.nav-account){padding:0 10px}}
 .lnk{font-size:16px;color:var(--ink2);border-bottom:1px solid rgba(255,255,255,.3);padding-bottom:1px;transition:color .2s,border-color .2s}
 .lnk:hover{color:#fff;border-color:#fff}
 

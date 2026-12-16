@@ -276,7 +276,7 @@ test("all site pages share navigation and footer links, with a current page and 
       assert.equal(script[2].trim(), "", `${page} has no inline script`);
     }
   };
-  const topNav = [["/", "Team"], ["https://account.maxplayer.ai/chat", "Chat"], ["/market", "Market"], ["/swarm", "Swarm"]];
+  const topNav = [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]];
   // The pages that keep the earlier look.
   const pages = ["mint.html", "tokens.html"];
   let expectedNav;
@@ -298,7 +298,7 @@ test("all site pages share navigation and footer links, with a current page and 
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     // bob: Skill and GitHub leave the top bar; since 2026-10-18 they are the footer's
     // third, dimmer row, under the Lab links.
-    assert.deepEqual(links(nav), topNav, `${page}: top nav is Team, Chat, Market, Swarm`);
+    assert.deepEqual(links(nav), topNav, `${page}: top nav is Team, Market, Swarm`);
     assert.ok(!html.includes('href="/sell"'), `${page}: nothing links the old seller page`);
     // Two rows on the right: the product pages, then Skill · GitHub · Terms · Privacy (the Lab row is gone, 2026-11-21).
     const rows = [...footer.matchAll(/<div class="foot-row[^"]*">([\s\S]*?)<\/div>/g)].map((m) => links(m[1]).map(([, text]) => text));
@@ -317,7 +317,7 @@ test("all site pages share navigation and footer links, with a current page and 
     const nav = html.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     const footer = html.match(/<nav class="ft-cols"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     assert.ok(nav && footer, `${page} has the new chrome`);
-    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), topNav, `${page}: top nav is Team, Chat, Market, Swarm`);
+    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), topNav, `${page}: top nav is Team, Market, Swarm`);
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     if (LEGAL.test(page)) {
       assert.equal([...nav.matchAll(/aria-current="page"/g)].length, 0, `${page} is not in the top nav, so nothing there is current`);
@@ -671,7 +671,10 @@ test("homepage signup: both entry points use the account origin, no email in fal
     const label = i === 0 ? "Get started" : "Get started for free";
     assert.ok(form.includes('type="submit">' + label + ' <svg'));
   }
-  assert.match(home, /href="https:\/\/account\.maxplayer\.ai\/#signin"/);
+  const header = home.match(/<header class="nav">([\s\S]*?)<\/header>/)[1];
+  assert.ok(header.includes('href="https://account.maxplayer.ai/#signup=">Sign up</a>'));
+  assert.ok(header.includes('href="https://account.maxplayer.ai/#signin">Log in</a>'));
+  assert.ok(header.includes('href="https://account.maxplayer.ai/chat" hidden>Open Chat</a>'));
 });
 
 test("homepage keeps examples and actions in the second scene only", () => {

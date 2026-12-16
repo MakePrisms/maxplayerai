@@ -395,10 +395,12 @@ test("sign out is disabled until a save action in this session, then deletes the
   h.confirmAnswer.value = false;
   h.q<HTMLButtonElement>("#sign-out").click();
   assert.ok(await new KeyStore(idb).load(), "a declined confirmation keeps the key");
+  assert.equal(h.env.doc.cookie, "__Secure-mp-chat=1");
   h.confirmAnswer.value = true;
   h.q<HTMLButtonElement>("#sign-out").click();
   await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
   assert.equal(await new KeyStore(idb).load(), null);
+  assert.equal(h.env.doc.cookie, "");
 });
 
 test("Sign in with a backed-up secret key: it never leaves the page, and a linked account goes straight to the chat", async () => {
@@ -614,9 +616,18 @@ test("homepage signup: editable prefill only, then ordinary consent, verificatio
     ["su-email", "su-name", "su-terms", "Send code"]);
   assert.equal(h.q<HTMLInputElement>("#su-terms").checked, false);
   assert.equal(await new KeyStore(h.idb).load(), null);
+  assert.equal(h.env.doc.cookie, "");
   await signUp(h, "Ada", "changed@example.com");
   await h.until(() => h.navigated.length > 0, "to the chat", 5000);
   assert.deepEqual(h.navigated, ["/chat"]);
+});
+
+test("homepage Sign up opens a blank signup and clears a stale chat hint", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/#signup=" });
+  h.env.doc.cookie = "__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Secure";
+  await start(h);
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
+  assert.equal(h.env.doc.cookie, "");
 });
 
 test("homepage sign in skips the welcome screen without creating a key", async () => {

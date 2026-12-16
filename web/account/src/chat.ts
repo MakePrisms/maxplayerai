@@ -21,6 +21,7 @@ import { npubOf } from "./keys.ts";
 import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton, composerSkeleton, inviteSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
+import { hintChat } from "./menu.ts";
 import { KeyStore } from "./store.ts";
 import { allowedTypes, settingTemplate, type Class } from "./attachments.ts";
 import { Files, type Picked } from "./chat-files.ts";
@@ -281,6 +282,7 @@ export class ChatPage {
     }
     // No key: the account page makes or signs in to one (spec §2). A key without a backup is fine
     // here; the account page asks for one with a banner that can be dismissed.
+    if (!key) hintChat(this.env.doc, false);
     if (!key && this.env.standalone) {
       return this.card("Sign in to Maxplayer Chat",
         this.el("p", {}, "This app has no key yet. On iPhone and iPad, Safari and the installed app can have separate storage."),
@@ -351,7 +353,11 @@ export class ChatPage {
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
     if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
-    if (s === "online") this.wasOnline = true;
+    if (s === "online" && !this.wasOnline) {
+      this.wasOnline = true;
+      hintChat(this.env.doc, true);
+    }
+    if (s === "not-member") hintChat(this.env.doc, false);
     if (back && this.room) void this.loadRoster(this.room.channel);
     // One grace period per outage, including the initial connection. Retries don't restart it.
     if (s === "connecting" || s === "offline") {

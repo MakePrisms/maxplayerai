@@ -45,7 +45,7 @@ for (const page of ["index.html", "chat.html"]) {
       assert.deepEqual(names(tabs(mine)), names(tabs(app(p))), p + " tabs");
       if (page !== "chat.html") assert.deepEqual(names(footer(mine)), names(footer(app(p))), p + " footer");
     }
-    assert.deepEqual(tabs(mine).map((l) => l.split(" ")[0]), ["Team", "Chat", "Market", "Swarm"]);
+    assert.deepEqual(tabs(mine).map((l) => l.split(" ")[0]), ["Team", "Market", "Swarm"]);
     // The logo goes home to www, in the nav and in the footer, with the site's mark and word.
     const logos = [...mine.matchAll(/<a class="logo" href="([^"]+)"[^>]*>.*?<\/a>/g)];
     assert.equal(logos.length, page === "chat.html" ? 1 : 2);

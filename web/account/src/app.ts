@@ -13,6 +13,7 @@ import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal
 import { newest, profileWithName, relaySelf, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton } from "./skeleton.ts";
+import { hintChat } from "./menu.ts";
 import { KeyStore, type StoredKey } from "./store.ts";
 import { waitForMembership } from "./wait.ts";
 
@@ -166,6 +167,7 @@ export class App {
       return this.storageRefused(e);
     }
     if (!this.key) {
+      hintChat(this.env.doc, false);
       if (entry === "#signin") return this.signInScreen();
       if (signup && !this.env.session.getItem(PENDING_JOIN_KEY)) {
         this.fromHomepage = true;
@@ -451,7 +453,10 @@ export class App {
       return this.retryScreen("Could not check your account", errorText(e), () => void this.afterKey());
     }
     if (!this.current(id)) return;
-    if (!status.registered) return this.signupScreen();
+    if (!status.registered) {
+      hintChat(this.env.doc, false);
+      return this.signupScreen();
+    }
     this.label = status.label;
     this.relayMember = status.relay_member;
     if (status.relay_member === "added") return this.finish(false);
@@ -707,6 +712,7 @@ export class App {
     // Not when joining a team failed (the panel says why), nor while the relay is still adding the
     // key (the chat would send the person straight back). /account stays on the account page.
     const relayReady = this.relayMember === null || this.relayMember === "added";
+    hintChat(this.env.doc, relayReady);
     if ((this.toChat || !this.onAccountPage()) && !this.joinError && relayReady) {
       this.toChat = false;
       this.env.session.removeItem(RETURN_KEY);
@@ -793,6 +799,7 @@ export class App {
       if (key?.startsWith("chat.last.") || key?.startsWith("maxplayer-expert:") || key?.startsWith("maxplayer-chat.experts:")) this.env.local.removeItem(key);
     }
     await this.store.clear();
+    hintChat(this.env.doc, false);
     this.reset();
     this.welcome();
   }
