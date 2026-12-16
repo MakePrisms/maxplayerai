@@ -484,7 +484,6 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 #su-destination { text-align: center; color: #b2b2ae; }
 #su-destination bdi { color: var(--ink); font-weight: 500; }
 .card:has(#su-destination) { max-width: 514px; }
-.card:has(#su-destination) > .btn { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 4px; }
 .card:has(.home-entry) .row { justify-content: center; }
 .card:has(.home-entry) .btn:not(.primary) { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 4px; }
 @media (max-width: 420px) {
