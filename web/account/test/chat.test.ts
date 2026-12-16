@@ -454,6 +454,31 @@ test("catchUpFilters: since = newest - 900, limit and until dropped; nothing see
   assert.deepEqual([0, 1000, 2000, 16000, 30000].map(nextBackoff), [1000, 2000, 4000, 30000, 30000]);
 });
 
+test("Enter sends short text without a temporary line widening or lifting the bubble", async () => {
+  const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
+  } });
+  try {
+    await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "composer");
+    // Capture the pending bubble before the fake relay echoes the message.
+    const pending: { row?: Element } = {};
+    h.relay.refuse = (event) => {
+      if (event.kind === 9) pending.row = h.q(".msg.mine.pending");
+      return null;
+    };
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "ok";
+    box.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }) as never);
+    await h.until(() => !!h.root.querySelector(".msg.mine:not(.pending)"), "confirmed");
+    const { row } = pending;
+    assert.ok(row);
+    assert.equal(row.querySelector(".meta [role=status] span")?.textContent, "Sending…");
+    assert.equal(row.querySelector(":scope > .status"), null);
+    assert.equal(h.qa(".msg.mine [role=status]").length, 0);
+    assert.deepEqual(texts(h), ["ok"]);
+  } finally { page.stop(); }
+});
+
 test("sending: pending until OK; no OK re-sends the same event id after reconnecting; duplicate counts as sent", async () => {
   const w = await world({
     hash: "#" + TEAM,
