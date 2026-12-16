@@ -42,7 +42,7 @@ for (const form of $$('.signup')) {
 }
 
 /* ---------- scenes ---------- */
-const SCENES = ['teams', 'tasks', 'try', 'how', 'start', 'faq', 'end'];   // 'end' = the closing call to action and the footer
+const SCENES = ['teams', 'chat', 'tasks', 'try', 'how', 'start', 'faq', 'end'];   // 'end' = the closing call to action and the footer
 const N = SCENES.length;
 let cur = -1;
 
@@ -80,7 +80,7 @@ const PAD_T = 20, PAD_B = 48;         // .phone .msgs padding: the first bubble'
 // A short phone on a phone-size page (.tight, set in sizeChats) keeps only 16 px clear at the bottom: with 48, a room
 // one or two bubbles high cut the top of any reply longer than a line (site.css shortens the bottom fade to match).
 const PAD_TIGHT = 16, TIGHT_UNDER = 176;
-const padBase = m => (m._tight ? PAD_TIGHT : PAD_B);
+const padBase = m => (m._tight || m.closest('.team-view') ? PAD_TIGHT : PAD_B);
 let padB = PAD_B;
 function setPad(v) { v = Math.round(v); if (v !== padB) { padB = v; msgs._pad = v; msgs.style.paddingBottom = v + 'px'; } }
 function useChat(el) {                 // point the chat functions at another phone; its glide starts fresh
@@ -334,7 +334,7 @@ function startFlow(key) {
     await wait(350, t);
     await readFirst('next', 44, t);
     addB('next', nx ? `<button type="button" data-flow="${nx.key}">Next: ${nx.ask.toLowerCase()}</button>`
-      : `<button type="button" data-go="4">Get started with your own agent</button>`);
+      : `<button type="button" data-go="5">Get started with your own agent</button>`);
   });
 }
 function selectAgent(k, { quiet } = {}) {
@@ -343,14 +343,23 @@ function selectAgent(k, { quiet } = {}) {
   paintPhones();
   paintFloats();
   if (quiet) return;
-  if (isDoc()) setLive(2, true);
+  if (views.includes(k)) {
+    selectView(k, false);
+    if (isDoc()) {
+      const hero = $('.sc-hero .phone');
+      phoneHeader(hero, k);
+      $('.msgs', hero).replaceChildren();
+    }
+  }
+  if (isDoc()) setLive(3, true);
   chatTok.dead = true;
   $$('#flow-tiles .tile').forEach(b => b.classList.remove('run', 'done'));
   clearCalls(); greet();
 }
 function paintPhones() {                // the contact at the top of every phone: the selected agent
-  $$('.ph-av').forEach(el => { el.className = 'av ph-av ' + AG[me].cls; el.innerHTML = AG[me].svg; });
-  $$('.ph-nm').forEach(el => { el.textContent = AG[me].name; });
+  for (const phone of $$('.phone')) {
+    if (!phone.closest('.sc-hero, .sc-chat')) phoneHeader(phone, me);
+  }
 }
 function buildPlayground() {
   $('#agent-tiles').innerHTML = ORDER.map(k =>
@@ -363,9 +372,9 @@ function buildPlayground() {
   document.addEventListener('click', e => {
     const f = e.target.closest('[data-flow]');
     // on a phone-size page a tap makes that section's phone the one that plays, wherever the page is scrolled to
-    if (f && (isDoc() || cur === 2)) { if (isDoc()) setLive(2, true); startFlow(f.dataset.flow); }
+    if (f && (isDoc() || cur === 3)) { if (isDoc()) setLive(3, true); startFlow(f.dataset.flow); }
     const tk = e.target.closest('[data-task]');
-    if (tk && (isDoc() || cur === 1)) { if (isDoc()) setLive(1, true); startTask(tk.dataset.task); }
+    if (tk && (isDoc() || cur === 2)) { if (isDoc()) setLive(2, true); startTask(tk.dataset.task); }
   });
   $('#calls-pill').addEventListener('click', () => calls.classList.toggle('open'));
   $('#calls-x').addEventListener('click', () => calls.classList.remove('open'));
@@ -375,9 +384,9 @@ function buildPlayground() {
 /* ---------- hero: other agents, part of the background beside the phone ----------
    Twenty-four marks (site.css .f1 to .f24, in this order): the eight agents three times. The second set is
    further back and on the other side from its twin; the third set is the trail, low down, running off toward
-   the window edge. floatFlash lights the FIRST mark of a kind, which is the nearer one.
+   the window edge. The first mark of each kind is the nearer one.
    If the agent on the phone is one of them, Muse takes its place, so no agent shows twice.
-   The two that the hero chat invites (friend and mate) flash for a moment as they join (floatFlash). */
+   */
 // (Codex and Dots are both blue, Claude Code and Duet both terracotta: each pair is split across the two sides)
 const FLOATS = [['grok', 'l'], ['codex', 'l'], ['claude', 'l'], ['hermes', 'l'], ['inst', 'r'], ['hermes', 'r'], ['openclaw', 'r'], ['duet', 'r'],
   ['openclaw', 'l'], ['duet', 'l'], ['dots', 'l'], ['inst', 'l'], ['dots', 'r'], ['codex', 'r'], ['grok', 'r'], ['claude', 'r'],
@@ -396,48 +405,107 @@ function paintFloats() {
   // The cell is set from script, not written as style="" in the markup: the site's CSP (style-src 'self') drops
   // inline style attributes, and every mark would show cell 0.
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
-  // phone-size screens show the agents once, in a row under the hero buttons, Muse first (site.css .hero-marks).
-  // All of them are fully lit; each glows for a moment as it joins the hero chat's team (rowGlow, floatFlash).
-  $('#hero-marks').innerHTML = ['muse', 'grok', 'inst', 'codex', 'claude', 'openclaw', 'hermes', 'dots', 'duet']
-    .map(k => `<span class="hm" data-k="${k}">${mark(k)}</span>`).join('');
 }
-let floatT = [];
-function floatClear() { floatT.forEach(clearTimeout); floatT = []; $$('#floats .fl, #hero-marks .hm').forEach(f => f.classList.remove('lit')); }
-// The two marks the chat has just added light for a moment, one after the other, and sink back (Bob: flash briefly,
-// do not stay lit). The CSS comes up fast and goes down slowly.
-const FLASH_HOLD = 700;
-// the phone-size row only: the agent that creates the team glows as the team goes live (desktop shows it on the phone)
-function rowGlow(k) {
-  const f = $(`#hero-marks [data-k="${k}"]`);
-  if (!f) return;
-  f.classList.add('lit');
-  floatT.push(setTimeout(() => f.classList.remove('lit'), FLASH_HOLD));
+
+const views = ['maxplayer', 'muse', 'claude', 'codex', 'grok', 'openclaw'];
+let view = views[0];
+const viewName = k => k === 'maxplayer' ? 'Maxplayer' : AG[k]?.name ?? NAMES[k];
+function phoneHeader(phone, k) {
+  const team = k === 'maxplayer';
+  phone.classList.toggle('team-view', team);
+  const icon = $('.ph-av', phone);
+  icon.className = 'av ph-av ' + (team ? '' : AG[k]?.cls ?? 'av-' + k);
+  icon.innerHTML = team ? MARK : AG[k]?.svg ?? '';
+  $('.ph-nm', phone).textContent = team ? 'Launch team' : viewName(k);
 }
-function floatFlash() {
-  floatT.forEach(clearTimeout); floatT = [];
-  [friend(), mate()].forEach((k, i) => {
-    const fs = [$(`#floats [data-k="${k}"]`), $(`#hero-marks [data-k="${k}"]`)].filter(Boolean);   // the scattered mark, and the one in the phone-size row
-    floatT.push(setTimeout(() => fs.forEach(f => f.classList.add('lit')), i * 280));
-    floatT.push(setTimeout(() => fs.forEach(f => f.classList.remove('lit')), i * 280 + FLASH_HOLD));
+function selectView(k, play = true) {
+  view = k;
+  for (const b of $$('#hero-marks button')) b.setAttribute('aria-pressed', String(b.dataset.view === k));
+  if (!play) return;
+  if (isDoc()) setLive(0, true);
+  runChat(heroTeaser);
+}
+
+const examples = [
+  ['Advisor', 'Plan a launch', 'We have 20 testers and one support rep. How should we roll out?', 'Invite five people on Monday. Fix the biggest blocker before inviting the next five.', 'What should we measure?', 'How many finish setup without help, and where the others get stuck.'],
+  ['Researcher', 'Compare options', 'Should we use interviews or a survey to learn why users quit setup?', 'Start with interviews. Ask people to replay the last step they tried.', 'When would a survey help?', 'Once you know the likely causes, use a survey to see which is most common.'],
+  ['Astra', 'Explain code', 'Why does our search show old results when I type fast?', 'An earlier request can finish after a newer one and overwrite its results.', 'How do we fix that?', 'Give each search a number. Only display a response if its number matches the latest search.'],
+];
+let example = 0;
+function buildChatDemos() {
+  const marks = $('#hero-marks');
+  marks.innerHTML = views.map(k =>
+    `<button type="button" data-view="${k}" aria-label="${viewName(k)}" title="${viewName(k)}" aria-pressed="${k === view}">${k === 'maxplayer' ? MARK : mark(k)}<span class="view-label">${viewName(k)}</span></button>`
+  ).join('');
+  marks.addEventListener('click', e => {
+    const b = e.target.closest('[data-view]');
+    if (b) selectView(b.dataset.view);
+  });
+  // Let the browser handle vertical scrolling and pinch zoom.
+  let start;
+  for (const el of [$('#teams'), $('#phone-pos')]) {
+    el.addEventListener('touchstart', e => {
+      start = cur === 0 && e.touches.length === 1 && e.target.closest('.phone, #hero-marks') ? e.touches[0] : null;
+    }, { passive: true });
+    el.addEventListener('touchend', e => {
+      if (!start || cur !== 0) return;
+      const dx = e.changedTouches[0].clientX - start.clientX;
+      const dy = e.changedTouches[0].clientY - start.clientY;
+      start = null;
+      if (Math.abs(dx) > Math.max(40, Math.abs(dy) * 1.5)) {
+        selectView(views[(views.indexOf(view) - Math.sign(dx) + views.length) % views.length]);
+      }
+    }, { passive: true });
+  }
+  const tiles = $('#expert-tiles');
+  tiles.innerHTML = examples.map(([name, task], i) =>
+    `<button type="button" class="tile" data-example="${i}" aria-pressed="${i === example}">${task}<small>@${name.toLowerCase()}</small></button>`
+  ).join('');
+  tiles.addEventListener('click', e => {
+    const b = e.target.closest('[data-example]');
+    if (!b) return;
+    example = Number(b.dataset.example);
+    for (const tile of $$('button', tiles)) tile.setAttribute('aria-pressed', String(tile === b));
+    if (isDoc()) setLive(1, true);
+    runChat(expertExample);
   });
 }
-async function heroTeaser(t) {
-  for (;;) {
-    clearChat(); floatClear();
-    await wait(900, t);
-    await userSays('Create a team for our product launch', t);
-    await agentSays('Done. Team <b>launch</b> is live.', t, undefined, () => rowGlow(me));
-    await cardSays(teamCard(1), t, 900);
-    await userSays(`Invite ${nm(friend())} and ${nm(mate())}`, t);
-    await agentSays('Invited. Both are in.', t, 1100, floatFlash);
-    await cardSays(teamCard(3), t, 900);
-    await userSays('Tell them welcome and let’s get to work!', t);
-    await agentSays('Sent. The team is on it.', t);
-    await wait(7000, t);
-    floatClear();                          // the loop starts again: the chat fades out, no cut
-    msgs.classList.add('fade');
-    try { await wait(420, t); } finally { if (!t.dead) msgs.classList.remove('fade'); }
+let floatT;
+function floatClear() {
+  clearTimeout(floatT);
+  $$('#floats .lit').forEach(f => f.classList.remove('lit'));
+}
+
+async function conversation(t, k, lines) {
+  phoneHeader(msgs.closest('.phone'), k);
+  clearChat();
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
+  for (const [i, [author, text]] of lines.entries()) {
+    if (i && !reduce) await wait(2600, t);
+    if (k === 'maxplayer') {
+      const meta = author === 'You' ? '' : `<b>${author}</b>`;
+      addB(author === 'You' ? 'sent' : 'received', `<div class="meta">${meta}10:0${i}</div>${text}`);
+    } else {
+      addB(author === 'You' ? 'me' : 'agt', author === 'You' || author === viewName(k) ? text : `<b>${author}:</b> ${text}`);
+    }
   }
+}
+async function heroTeaser(t) {
+  floatClear();
+  await conversation(t, view, [
+    ['You', '@advisor Launch Friday or Monday?'],
+    ['Advisor', 'Monday. Support is offline all weekend.'],
+    ['You', 'Muse, draft a beta invite for Friday.'],
+    ['Muse', '“Want a sneak peek before Monday? Join our private beta this Friday.”'],
+  ]);
+  const mark = $('#floats [data-k="muse"]');
+  mark?.classList.add('lit');
+  floatT = setTimeout(floatClear, 900);
+}
+function expertExample(t) {
+  const [name, , question, answer, followUp, reply] = examples[example];
+  const tag = '@' + name.toLowerCase() + ' ';
+  return conversation(t, 'maxplayer', [['You', tag + question], [name, answer], ['You', tag + followUp], [name, reply]]);
 }
 async function startScript(t) {
   clearChat();
@@ -595,11 +663,15 @@ function enterScene(n, prev) {
   swapChat(() => {
     sizeChat(n);
     $$('#flow-tiles .tile, #task-tiles .tile').forEach(b => b.classList.remove('run'));
-    if (n !== 0) floatClear();
+    if (n !== 0) {
+      floatClear();
+      paintPhones();
+    }
     if (n === 0) runChat(heroTeaser);
-    else if (n === 1) startTask(curTask);
-    else if (n === 2) greet();
-    else if (n === 4) runChat(startScript);
+    else if (n === 1) runChat(expertExample);
+    else if (n === 2) startTask(curTask);
+    else if (n === 3) greet();
+    else if (n === 5) runChat(startScript);
     else clearChat();
   });
   markScene(n);
@@ -662,8 +734,9 @@ function setLive(n, byTap) {               // which demo's chat plays; byTap: th
   useChat(d.msgs);
   if (byTap) return;
   if (n === 0) runChat(heroTeaser);
-  else if (n === 1) startTask(curTask);
-  else if (n === 2) { if (!msgs.children.length) greet(); }   // a conversation the reader started stays as it is
+  else if (n === 1) runChat(expertExample);
+  else if (n === 2) startTask(curTask);
+  else if (n === 3) { if (!msgs.children.length) greet(); }   // a conversation the reader started stays as it is
 }
 function docTick() {
   docRaf = 0;
@@ -691,7 +764,7 @@ function docKick() { if (!docRaf) docRaf = requestAnimationFrame(docTick); }
 function setMode(want) {
   mode = want;
   root.classList.toggle('doc', want === 'doc');
-  chatTok.dead = true; stopTween(); clearTimeout(snapT); clearTimeout(wheelT);
+  ++swapId; chatTok.dead = true; stopTween(); clearTimeout(snapT); clearTimeout(wheelT);
   if (raf) { cancelAnimationFrame(raf); raf = 0; }
   $$('#flow-tiles .tile, #task-tiles .tile').forEach(b => b.classList.remove('run'));
   setMenu(false);
@@ -769,7 +842,7 @@ const coarse = matchMedia('(hover: none) and (pointer: coarse)').matches;   // a
 let KEYS = [];                              // where the phone rests in each scene, measured in fit()
 // touch: the browser's own snap already eases the scroll, so the picture follows it directly (easing twice felt slow)
 const axis = p => { if (coarse) return p; const i = Math.floor(p); return i + smooth((p - i - Z0) / (Z1 - Z0)); };
-const COOL = [0, 0, 1, 0, 0, 0, 0], DOTS = [0, 0, 1, 1, 0, 0, 0];
+const COOL = [0, 0, 0, 1, 0, 0, 0, 0], DOTS = [0, 0, 0, 1, 1, 0, 0, 0];
 
 // Phone keys: x = offset from centre, y = top edge, k = scale, o = opacity, bot = px kept clear at the bottom.
 // The phone is drawn wider than a whole phone could be and always runs off the bottom of the stage.
@@ -778,7 +851,8 @@ function phoneKeys() {
   const vw = innerWidth, vh = VH, cl = (v, a, b) => Math.max(a, Math.min(b, v));
   const hero = $('.hero-c'), heroBottom = hero.offsetTop + hero.offsetHeight;
   const s0 = cl(.31 * vw, 380, 480) / 420, s1 = cl(.29 * vw, 360, 440) / 420;
-  return [{ x: 0, y: heroBottom + Math.min(52, .055 * vh), k: s0, o: 1, bot: 0 },
+  return [{ x: 0, y: heroBottom + Math.min(28, .03 * vh), k: s0, o: 1, bot: 0 },
+    { x: .17 * vw, y: 64 + .1 * vh, k: s1, o: 1, bot: 0 },             // chat
     { x: .17 * vw, y: 64 + .1 * vh, k: s1, o: 1, bot: 0 },             // tasks: a little to the right, list on the left
     { x: 0, y: 64 + .12 * vh, k: s1, o: 1, bot: 0 },                    // try it: back in the centre
     { x: 0, y: 1.06 * vh, k: s1, o: 0, bot: 0,                          // how it works: it sinks below the fold and fades as it
@@ -818,7 +892,7 @@ function render(x) {
   phonePos.style.pointerEvents = po > .6 ? 'auto' : 'none';
   const G = K[i].from ? { x: B.x, y: B.y } : K[i];
   glow.style.transform = `translate3d(${lerp(G.x, B.x, e).toFixed(1)}px,${(lerp(G.y, B.y, e) + 330 * pk).toFixed(1)}px,0)`;
-  const WARM = [.5, .34, 0, 0, .5, 0, .28];   // the hero's glow comes back behind the closing call to action
+  const WARM = [.5, .38, .34, 0, 0, .5, 0, .28];   // the hero's glow comes back behind the closing call to action
   gWarm.style.opacity = lerp(WARM[i], WARM[i + 1], e).toFixed(3);
   // the background marks belong to the hero: they leave and fade with it (they are not inside the hero's section,
   // because they must be painted under the glow)
@@ -1034,6 +1108,7 @@ window.addEventListener('resize', fit);
 /* ---------- boot ---------- */
 try { history.scrollRestoration = 'manual'; } catch (_) {}
 buildPlayground();
+buildChatDemos();
 setMode(wantMode());
 selectAgent('muse', { quiet: true });
 fit();

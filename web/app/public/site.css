@@ -24,7 +24,7 @@
 html{background:var(--bg);overscroll-behavior-y:none;scrollbar-width:none}
 html::-webkit-scrollbar{display:none}
 body{margin:0;background:var(--bg);font-family:var(--sans);color:var(--ink);-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility}
-#track{width:1px;height:700vh;pointer-events:none}
+#track{width:1px;height:800vh;pointer-events:none}
 #track i{display:block;height:var(--seg,100vh)}      /* one block per section (teams.js): the snap points on touch screens */
 /* The last block is as tall as the window can get. A phone's toolbar slides away and the window grows (about 80 px
    on an iPhone) while --seg keeps the height measured at load; the page then ended 80 px short of the last
@@ -431,14 +431,6 @@ body.ready #stage{animation:stagein .35s ease backwards}
   .glow .g-warm{background:radial-gradient(370px 350px at 392px 368px,rgba(255,40,0,0.350) 0%,rgba(255,40,0,0.344) 6.25%,rgba(255,40,0,0.326) 12.50%,rgba(255,40,0,0.298) 18.75%,rgba(255,40,0,0.263) 25%,rgba(255,40,0,0.224) 31.25%,rgba(255,40,0,0.184) 37.50%,rgba(255,40,0,0.146) 43.75%,rgba(255,40,0,0.111) 50%,rgba(255,40,0,0.081) 56.25%,rgba(255,40,0,0.057) 62.50%,rgba(255,40,0,0.038) 68.75%,rgba(255,40,0,0.024) 75%,rgba(255,40,0,0.014) 81.25%,rgba(255,40,0,0.007) 87.50%,rgba(255,40,0,0.003) 93.75%,rgba(255,40,0,0.000) 100%),radial-gradient(400px 380px at 840px 519px,rgba(255,138,28,0.460) 0%,rgba(255,138,28,0.452) 6.25%,rgba(255,138,28,0.428) 12.50%,rgba(255,138,28,0.392) 18.75%,rgba(255,138,28,0.346) 25%,rgba(255,138,28,0.295) 31.25%,rgba(255,138,28,0.242) 37.50%,rgba(255,138,28,0.191) 43.75%,rgba(255,138,28,0.146) 50%,rgba(255,138,28,0.107) 56.25%,rgba(255,138,28,0.075) 62.50%,rgba(255,138,28,0.050) 68.75%,rgba(255,138,28,0.032) 75%,rgba(255,138,28,0.019) 81.25%,rgba(255,138,28,0.010) 87.50%,rgba(255,138,28,0.004) 93.75%,rgba(255,138,28,0.000) 100%),radial-gradient(430px 400px at 488px 889px,rgba(255,223,0,0.440) 0%,rgba(255,223,0,0.432) 6.25%,rgba(255,223,0,0.410) 12.50%,rgba(255,223,0,0.375) 18.75%,rgba(255,223,0,0.331) 25%,rgba(255,223,0,0.282) 31.25%,rgba(255,223,0,0.231) 37.50%,rgba(255,223,0,0.183) 43.75%,rgba(255,223,0,0.140) 50%,rgba(255,223,0,0.102) 56.25%,rgba(255,223,0,0.072) 62.50%,rgba(255,223,0,0.048) 68.75%,rgba(255,223,0,0.030) 75%,rgba(255,223,0,0.018) 81.25%,rgba(255,223,0,0.009) 87.50%,rgba(255,223,0,0.004) 93.75%,rgba(255,223,0,0.000) 100%),radial-gradient(350px 350px at 888px 956px,rgba(194,32,0,0.420) 0%,rgba(194,32,0,0.413) 6.25%,rgba(194,32,0,0.391) 12.50%,rgba(194,32,0,0.358) 18.75%,rgba(194,32,0,0.316) 25%,rgba(194,32,0,0.269) 31.25%,rgba(194,32,0,0.221) 37.50%,rgba(194,32,0,0.175) 43.75%,rgba(194,32,0,0.133) 50%,rgba(194,32,0,0.098) 56.25%,rgba(194,32,0,0.069) 62.50%,rgba(194,32,0,0.046) 68.75%,rgba(194,32,0,0.029) 75%,rgba(194,32,0,0.017) 81.25%,rgba(194,32,0,0.009) 87.50%,rgba(194,32,0,0.003) 93.75%,rgba(194,32,0,0.000) 100%)}
   .glow .g-cool{background:radial-gradient(400px 380px at 440px 402px,rgba(43,43,42,0.520) 0%,rgba(43,43,42,0.511) 6.25%,rgba(43,43,42,0.484) 12.50%,rgba(43,43,42,0.443) 18.75%,rgba(43,43,42,0.391) 25%,rgba(43,43,42,0.333) 31.25%,rgba(43,43,42,0.273) 37.50%,rgba(43,43,42,0.216) 43.75%,rgba(43,43,42,0.165) 50%,rgba(43,43,42,0.121) 56.25%,rgba(43,43,42,0.085) 62.50%,rgba(43,43,42,0.057) 68.75%,rgba(43,43,42,0.036) 75%,rgba(43,43,42,0.021) 81.25%,rgba(43,43,42,0.011) 87.50%,rgba(43,43,42,0.004) 93.75%,rgba(43,43,42,0.000) 100%),radial-gradient(400px 380px at 792px 838px,rgba(51,51,49,0.520) 0%,rgba(51,51,49,0.511) 6.25%,rgba(51,51,49,0.484) 12.50%,rgba(51,51,49,0.443) 18.75%,rgba(51,51,49,0.391) 25%,rgba(51,51,49,0.333) 31.25%,rgba(51,51,49,0.273) 37.50%,rgba(51,51,49,0.216) 43.75%,rgba(51,51,49,0.165) 50%,rgba(51,51,49,0.121) 56.25%,rgba(51,51,49,0.085) 62.50%,rgba(51,51,49,0.057) 68.75%,rgba(51,51,49,0.036) 75%,rgba(51,51,49,0.021) 81.25%,rgba(51,51,49,0.011) 87.50%,rgba(51,51,49,0.004) 93.75%,rgba(51,51,49,0.000) 100%)}
   /* phone-glow:end */
-  /* phone-size hero: no room beside the phone for the scattered marks, so they sit in one row under the buttons, Muse
-     first, all fully lit (Bob). As the hero chat adds Muse, Grok Bot and Instinct to the team, each glows for a moment
-     with the same light as a called desktop mark (.fl::before). The marks shrink to fit a narrow screen. */
-  .hero-marks{display:flex;gap:9px;margin-top:20px}
-  .hm{position:relative;flex:0 1 28px;min-width:0;aspect-ratio:1;border-radius:50%}
-  .hm .av{position:relative;display:block;width:100%;height:100%}
-  .hm::before{content:"";position:absolute;inset:-19%;border-radius:50%;background:radial-gradient(closest-side,rgba(255,224,150,.6) 0,rgba(255,222,145,.55) 66%,rgba(255,200,100,.2) 84%,rgba(255,190,80,0) 100%);opacity:0;transition:opacity 2.6s ease}
-  .hm.lit::before{opacity:1;transition-duration:.25s}
   .hero-c h1{font-size:min(54px,11.6vw)}
   .cta-row{margin-top:16px;justify-content:flex-start}
   .rail{transform:none}
@@ -667,4 +659,55 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   .signup .btn svg{display:none}
   .signup input{padding:0 8px}
   .signup .btn{padding:0 10px}
+}
+
+/* A manually selected view, not a rotating carousel. */
+.hero-marks{display:flex;align-items:center;justify-content:center;gap:6px;margin-top:20px}
+.hero-marks button{display:inline-flex;align-items:center;justify-content:center;height:40px;min-width:40px;border-radius:24px;gap:8px;color:#eee}
+.hero-marks button:hover{background:#ffffff13}
+.hero-marks button[aria-pressed=true]{padding:0 14px 0 9px;box-shadow:inset 0 0 0 1px #ffffff40;background:#ffffff0a}
+.hero-marks .av,.hero-marks .mk{width:26px;height:26px}
+.hero-marks .mk,.team-view .mk{color:var(--giallo)}
+.view-label{font-size:15px}
+.hero-marks [aria-pressed=false] .view-label{display:none}
+.phone.team-view{background:#1a1a1a}
+.phone.team-view .hdr{display:flex;align-items:center;gap:10px;padding:12px 21px;border-bottom:1px solid #ffffff1f}
+.phone.team-view .hdr .av{background:none;width:30px;height:30px;border-radius:0}
+.team-view .mk{width:100%;height:100%}
+.phone.team-view .hdr .nm{font-size:20px;font-weight:500;letter-spacing:-.02em;padding:0;background:none;margin:0}
+.team-view .hdr::after{content:"···";margin-left:auto;letter-spacing:2px;font-weight:bold}
+.phone.team-view .msgs{--fb:14px;top:111px;height:calc(var(--mh,300px) + 13px);padding-inline:14px}
+.team-view .b{padding-block:5px;max-width:94%;font-size:16px;line-height:1.45;letter-spacing:0}
+.team-view .sent{align-self:flex-end;background:#393421;color:#fff7cd;border-radius:20px 20px 6px 20px}
+.team-view .received{align-self:flex-start;padding-left:2px;color:#efefed}
+.team-view .meta{display:flex;align-items:baseline;gap:8px;color:#aaa9a5;font-size:12px;margin-bottom:3px}
+.team-view .sent .meta{justify-content:flex-end;color:#c2bfa8}
+.team-view .meta b{color:white;font-size:15px}
+.sc-chat h2{margin-top:12px}
+.sc-chat .lede{margin-top:18px;font-size:clamp(17px,1.35vw,21px);line-height:1.4;color:var(--mut);max-width:30em}
+.sc-chat b{font-weight:500;color:white}
+#expert-tiles{margin-top:22px;grid-template-columns:1fr}
+#expert-tiles .tile{border-radius:0}
+#expert-tiles small{margin-left:auto;color:var(--mut)}
+@media(max-width:899px){
+  .hero-marks{justify-content:flex-start;gap:2px;margin-top:14px}
+  .hero-marks button{height:38px;min-width:34px}
+  .hero-marks .av,.hero-marks .mk{width:23px;height:23px}
+  .view-label{font-size:14px}
+  .sc-chat .lede,#expert-tiles{margin-top:12px}
+  #expert-tiles .tile{height:43px}
+}
+@media(max-width:370px){
+  .hero-marks button[aria-pressed=true]{padding:0 8px;gap:4px}
+  .hero-marks button{min-width:30px}
+  .hero-marks .av,.hero-marks .mk{width:21px;height:21px}
+}
+@media(max-width:899px) and (max-height:700px){
+  html.doc .sc-hero{height:auto}
+  html.doc .sc-hero .demo{flex:none;height:310px}
+}
+@media(min-width:900px) and (max-height:760px){
+  .hero-c{top:calc(var(--nav) + 8px)}
+  .hero-c h1{font-size:min(5.6vw,8.4vh)}
+  .hero-c .signup,.hero-marks,.pitch{margin-top:10px}
 }

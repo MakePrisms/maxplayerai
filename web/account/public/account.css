@@ -459,3 +459,17 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .install-actions button { flex: 1; padding: 0 12px; }
 .chat-update { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 14px; }
 .chat-update { position: fixed; z-index: 70; top: calc(10px + env(safe-area-inset-top)); left: 50%; transform: translateX(-50%); width: max-content; max-width: 96vw; padding: 8px 12px; }
+
+/* Continuation of the public site's email form. Keep the signer on this origin. */
+.card:has(.home-entry) { background: none; box-shadow: none; padding: 0; max-width: 510px; text-align: center; }
+.home-entry .entry-line { display: flex; gap: 4px; padding: 5px; border-radius: 32px; background: #ffffff0b; box-shadow: inset 0 0 0 1px #ffffff3d; }
+.home-entry .entry-line:focus-within { box-shadow: inset 0 0 0 1px var(--giallo); }
+.home-entry .entry-line input { min-width: 0; background: transparent; box-shadow: none; }
+.home-entry .entry-line .btn { flex: none; }
+.home-entry #su-email { border-radius: 28px; text-align: center; }
+.home-entry .check { align-self: center; text-align: left; }
+.card:has(.home-entry) .row { justify-content: center; }
+.card:has(.home-entry) .btn:not(.primary) { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 4px; }
+@media (max-width: 420px) {
+  .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
+}

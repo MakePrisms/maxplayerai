@@ -661,3 +661,16 @@ test("join.js only fills in the invite line and copies it", () => {
   }
   assert.ok(js.includes("join this team for me"), "it builds the line for the agent");
 });
+
+test("homepage signup: both entry points use the account origin, no email in fallback GET", () => {
+  const home = readFileSync(join(root, "dist", "index.html"), "utf8");
+  const forms = [...home.matchAll(/<form class="signup"[^>]*>[\s\S]*?<\/form>/g)];
+  assert.equal(forms.length, 2);
+  for (const [form] of forms) {
+    assert.ok(form.includes('action="https://account.maxplayer.ai/"'));
+    assert.match(form, /<input type="email" required/);
+    assert.doesNotMatch(form, /\sname=/i);
+    assert.match(form, /type="submit">Sign up for free/);
+  }
+  assert.match(home, /href="https:\/\/account\.maxplayer\.ai\/#signin"/);
+});

@@ -61,6 +61,7 @@ export class App {
   private inviteBroken = false;
   private screen = 0;
   private draft: SignupDraft | null = null;
+  private fromHomepage = false;
   /** Set by Create account and Sign in: once the account is ready, go straight to the chat. */
   private toChat = false;
 
@@ -166,7 +167,8 @@ export class App {
     }
     if (!this.key) {
       if (entry === "#signin") return this.signInScreen();
-      if (signup) {
+      if (signup && !this.env.session.getItem(PENDING_JOIN_KEY)) {
+        this.fromHomepage = true;
         const email = new URLSearchParams(entry.slice(1)).get("signup") ?? "";
         return this.signupScreen(email.length <= 254 && looksLikeEmail(email) ? email : "");
       }
@@ -246,6 +248,7 @@ export class App {
 
   /** New or returning: the only question. Keys come up only on Sign in, the one place they are needed. */
   private welcome(): void {
+    this.fromHomepage = false;
     this.show("Welcome to Maxplayer",
       this.inviteNote(),
       this.p("Chat with your team and your agents."),
@@ -469,7 +472,7 @@ export class App {
     const name = this.el("input", { type: "text", id: "su-name", name: "nickname", autocomplete: "nickname", maxlength: 64, required: true, value: this.draft?.label ?? "" });
     const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? prefill });
     const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
-    const submit = this.el("button", { type: "submit", class: "btn primary" }, prefill ? "Send code" : "Create account");
+    const submit = this.el("button", { type: "submit", class: "btn primary" }, this.fromHomepage ? "Send code" : "Create account");
     // No key yet on Create account: it is made when the form is sent. A key that is here already
     // (signed in, or a reload during signup) had no account when this form opened, so Back forgets
     // it, after asking once more: a code confirmed meanwhile (another tab, a late answer) made it one.
@@ -540,10 +543,29 @@ export class App {
       this.codeScreen();
     });
     // Kept in memory only, never in storage: a reload during signup asks for name and email again.
+    if (this.fromHomepage) {
+      this.styleEntry(form, name, submit, "Display name");
+      // Keep the editable address visible; an inbound hint must not silently
+      // determine where the code will be sent.
+      email.setAttribute("aria-label", "Email address");
+      email.placeholder = "Email address";
+      form.querySelector('label[for="su-email"]')?.classList.add("sr-only");
+      form.prepend(email);
+    }
     const formId = this.show("Create your account",
       this.inviteNote(),
       form,
       back);
+  }
+
+  /** Same controls and submit path; group the field and action like the homepage. */
+  private styleEntry(form: HTMLFormElement, field: HTMLInputElement, action: HTMLButtonElement, placeholder: string): void {
+    form.classList.add("home-entry");
+    const label = form.querySelector('label[for="' + field.id + '"]')!;
+    label.classList.add("sr-only");
+    field.placeholder = placeholder;
+    const line = this.el("div", { class: "entry-line" }, field, action);
+    label.after(line);
   }
 
   private codeScreen(): void {
@@ -577,6 +599,10 @@ export class App {
       else await this.finishing();
     });
     const resendErr = this.errorLine();
+    if (this.fromHomepage) {
+      submit.textContent = "Verify email";
+      this.styleEntry(form, code, submit, "6-digit code");
+    }
     const codeId = this.show("Check your email",
       this.p("We sent a 6-digit code to " + d.email + ". Enter it here."),
       form,
