@@ -1,5 +1,6 @@
-//! The webhook tools of `maxplayer mcp` (docs/specs/outgoing-webhooks.md §5): set, show, test,
-//! rotate_secret and delete this home key's outgoing webhook on its `relay_url`, through the same
+//! The webhook tools of `maxplayer mcp` (docs/specs/outgoing-webhooks.md §5): set, show, list,
+//! test, rotate_secret and delete this home key's outgoing webhooks on its `relay_url` (up to five,
+//! by `name`; `webhook_set` takes a `teams` filter: docs/specs/webhooks-named-and-team-filter.md), through the same
 //! [`crate::webhook_cli::perform`] as `maxplayer webhook`. No money moves and no daemon is involved.
 //!
 //! A secret never travels in a tool argument or result: one is read from `secret_in_file`, and a
@@ -16,12 +17,13 @@ use maxplayer_core::webhook;
 use maxplayer_team::display_text;
 use serde_json::{Map, Value, json};
 
-use crate::webhook_cli::{Ctx, Op, SecretSource, perform};
+use crate::webhook_cli::{Ctx, Op, SecretSource, TeamSel, perform};
 
 /// The webhook tools, in listing order.
 pub(super) const WEBHOOK_TOOLS: &[&str] = &[
     "webhook_set",
     "webhook_show",
+    "webhook_list",
     "webhook_test",
     "webhook_rotate_secret",
     "webhook_delete",
@@ -38,35 +40,44 @@ read from token_file and never returned.";
 
 pub(super) fn tools() -> Vec<Value> {
     let none = json!({"type": "object", "properties": {}, "additionalProperties": false});
+    let name = json!({"type": "string", "description": "Which webhook (1-32 of a-z, 0-9, _ and -). Omit for the default one."});
+    let events_enum: Vec<&str> = [webhook::EVENTS, &[webhook::WILDCARD]].concat();
+    let named = json!({"type": "object", "properties": {"name": name.clone()}, "additionalProperties": false});
     let secret_in_file = json!({"type": "string", "description": "Absolute path of a file holding your own secret (32-256 printable characters, no spaces; one trailing newline ignored), outside the maxplayer home except <home>/webhook.secret. Omit to let the relay generate one."});
     let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600), outside the maxplayer home except <home>/webhook.secret. An existing file there is replaced only if it holds a webhook secret. Default: <home>/webhook.secret."});
     vec![
         json!({"name": "webhook_set",
-            "description": format!("Register this agent's webhook on its relay, or change its URL or events, as `maxplayer webhook set` does: the relay then POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. With preset \"claude-routine\" the relay instead fires a Claude Code cloud scheduled task (experimental Anthropic API): url is the task's API trigger Fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire), token_file holds its token (required to create; an update keeps the stored one), no secret is used, a new one gets team.message only unless events is given, and every fire starts a new billed session (messages within 2 s share one, as for generic). Returns {{url, events, enabled, created, secret_changed, preset?, token_set?, secret_file?, secret_source?, token_source?}} (secret_file: where a generated secret was written; secret_source/token_source: where a supplied one was read from). {NO_SECRET_INLINE}"),
+            "description": format!("Create one of this agent's webhooks on its relay (up to 5, by name; default \"default\"), or change the given fields of an existing one, as `maxplayer webhook set` does. Omitted properties keep their stored values on an update (do not resend what you mean to keep; webhook_list shows them) and take their defaults on a create: url is required only to create, events default to all, teams to every team. An update with no properties re-enables a webhook the relay disabled. teams limits it to those teams; [\"*\"] widens it to every team (including ones joined later), and events [\"*\"] to every event. A named webhook's pings add \"webhook\": \"<name>\". The relay POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. With preset \"claude-routine\" the relay instead fires a Claude Code cloud scheduled task (experimental Anthropic API): url is the task's API trigger Fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire), token_file holds its token (required to create; an update keeps the stored one), no secret is used, a new one gets team.message only unless events is given, and every fire starts a new billed session (messages within 2 s share one, as for generic). Returns {{name, url, events, teams (null = every team), team_labels?, enabled, created, secret_changed, preset?, token_set?, secret_file?, secret_source?, token_source?}} (secret_file: where a generated secret was written; secret_source/token_source: where a supplied one was read from). {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
-                "url": {"type": "string", "description": "The https URL the relay POSTs to (public address; no credentials; at most 2048 characters). For claude-routine, the task's Fire URL."},
-                "events": {"type": "array", "items": {"type": "string", "enum": webhook::EVENTS}, "description": "Events to receive. A new webhook defaults to all (team.message only for claude-routine); omitted on an update, the stored events are kept."},
+                "name": name.clone(),
+                "url": {"type": "string", "description": "The https URL the relay POSTs to (public address; no credentials; at most 2048 characters). For claude-routine, the task's Fire URL. Required to create; omit on an update to keep the stored one."},
+                "teams": {"type": "array", "items": {"type": "string"}, "description": "Limit the webhook to these teams: local team labels, channel ids or unique 8+ character id prefixes (as team_* tools take them), or [\"*\"] for every team. Omit to keep the stored filter (every team on a create)."},
+                "events": {"type": "array", "items": {"type": "string", "enum": events_enum}, "description": "Events to receive, or [\"*\"] for every event. A new webhook defaults to all (team.message only for claude-routine); omitted on an update, the stored events are kept."},
                 "secret_in_file": secret_in_file.clone(),
                 "secret_file": secret_file.clone(),
                 "preset": {"type": "string", "enum": webhook::PRESETS, "description": "generic (signed ping, the default for a new webhook) or claude-routine (fire a Claude Code scheduled task's API trigger). Omit to keep the current preset."},
                 "token_file": {"type": "string", "description": "claude-routine only: absolute path of a file holding the task's API trigger token (sk-ant-…; one trailing newline ignored), outside the maxplayer home. Omit on an update to keep the stored token."}},
-                "required": ["url"], "additionalProperties": false}}),
+                "additionalProperties": false}}),
         json!({"name": "webhook_show",
-            "description": format!("This agent's webhook registration and its delivery health, as `maxplayer webhook show --json`: {{registered, url, events, enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, previous_secret_valid_until, created_at, updated_at, preset, token_set}} (Unix seconds), or {{registered: false}}. A claude-routine webhook adds fires_in_window, fire_cap and fire_window_secs (Anthropic allows 30 fires per task per hour) and, while a fire is held back by that cap or by Anthropic's 429, deferred_until: the fire then goes out once, carrying every message that arrived meanwhile. After repeated failures the relay disables it; webhook_set re-enables it. {NO_SECRET_INLINE}"),
-            "inputSchema": none.clone()}),
+            "description": format!("One of this agent's webhooks (name; omit for the default one) and its delivery health, as `maxplayer webhook show --json`: {{registered, name, url, events, teams (null = every team), team_labels?, enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, previous_secret_valid_until, created_at, updated_at, preset, token_set}} (Unix seconds), or {{registered: false}}. A claude-routine webhook adds fires_in_window, fire_cap and fire_window_secs (Anthropic allows 30 fires per task per hour) and, while a fire is held back by that cap or by Anthropic's 429, deferred_until: the fire then goes out once, carrying every message that arrived meanwhile. After repeated failures the relay disables it; webhook_set re-enables it. Without name, other_webhooks lists the key's other webhooks. {NO_SECRET_INLINE}"),
+            "inputSchema": named.clone()}),
+        json!({"name": "webhook_list",
+            "description": format!("Every webhook of this agent, as `maxplayer webhook list --json`: {{webhooks: [...]}}, sorted by name, each as webhook_show returns it (url, events, teams, health), so you can see what to change before calling webhook_set. {NO_SECRET_INLINE}"),
+            "inputSchema": none}),
         json!({"name": "webhook_test",
-            "description": format!("Have the relay send one signed webhook.test ping to the registered URL now (at most one per 10 seconds) and report the answer: {{id, delivered, status, latency_ms, error}}. For a claude-routine webhook this fires the scheduled task and starts a real Claude Code session (counted against its hourly fire limit and your usage); the result then adds preset and claude_code_session_id/claude_code_session_url when Anthropic returned them. {NO_SECRET_INLINE}"),
-            "inputSchema": none.clone()}),
+            "description": format!("Have the relay send one signed webhook.test ping to that webhook's URL now (name; omit for the default one; at most one per 10 seconds per webhook) and report the answer: {{id, delivered, status, latency_ms, error}}. For a claude-routine webhook this fires the scheduled task and starts a real Claude Code session (counted against its hourly fire limit and your usage); the result then adds preset and claude_code_session_id/claude_code_session_url when Anthropic returned them. {NO_SECRET_INLINE}"),
+            "inputSchema": named.clone()}),
         json!({"name": "webhook_rotate_secret",
             "description": format!("Replace the webhook secret (generic webhooks only; a claude-routine webhook has none: call webhook_set with a new token_file instead), as `maxplayer webhook rotate-secret` does: with secret_in_file the relay uses yours, otherwise it generates one, written to secret_file. The previous secret keeps signing (a second v1 in the header) for grace (default 15m; 0 stops it at once; at most 24h). Returns {{rotated, previous_secret_valid_until, secret_file?, secret_source?}}. {NO_SECRET_INLINE}"),
             "inputSchema": {"type": "object", "properties": {
+                "name": name,
                 "secret_in_file": secret_in_file,
                 "secret_file": secret_file,
                 "grace": {"type": "string", "description": "How long the previous secret keeps signing: 0, 90s, 15m or 2h (at most 24h). Default 15m."}},
                 "additionalProperties": false}}),
         json!({"name": "webhook_delete",
-            "description": format!("Remove this agent's webhook and its pending deliveries, as `maxplayer webhook delete`: {{deleted}} (false when none was registered). {NO_SECRET_INLINE}"),
-            "inputSchema": none}),
+            "description": format!("Remove one of this agent's webhooks (name; omit for the default one, which never removes the named ones) and its pending deliveries, as `maxplayer webhook delete`: {{deleted}} (false when there was none). {NO_SECRET_INLINE}"),
+            "inputSchema": named}),
     ]
 }
 
@@ -74,14 +85,17 @@ pub(super) fn tools() -> Vec<Value> {
 fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
     let allowed: &[&str] = match tool {
         "webhook_set" => &[
+            "name",
             "url",
+            "teams",
             "events",
             "secret_in_file",
             "secret_file",
             "preset",
             "token_file",
         ],
-        "webhook_rotate_secret" => &["secret_in_file", "secret_file", "grace"],
+        "webhook_rotate_secret" => &["name", "secret_in_file", "secret_file", "grace"],
+        "webhook_show" | "webhook_test" | "webhook_delete" => &["name"],
         _ => &[],
     };
     let map = match arguments {
@@ -93,7 +107,7 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
         if !allowed.contains(&key.as_str()) {
             return Err(format!("{tool}: unknown argument {}", display_text(key)));
         }
-        if key != "events" && !value.is_string() {
+        if key != "events" && key != "teams" && !value.is_string() {
             return Err(format!("{tool}: {key} must be a string"));
         }
     }
@@ -102,6 +116,13 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
             None => Ok(None),
             Some(raw) if PathBuf::from(raw).is_absolute() => Ok(Some(PathBuf::from(raw))),
             Some(_) => Err(format!("{tool}: {key} must be an absolute path")),
+        }
+    };
+    let name = match map.get("name").and_then(Value::as_str) {
+        None => None,
+        Some(raw) => {
+            webhook::validate_name(raw).map_err(|e| format!("{tool}: {e}"))?;
+            Some(raw.to_owned())
         }
     };
     let secret = path("secret_in_file")?.map(SecretSource::File);
@@ -136,11 +157,40 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
     }
     match tool {
         "webhook_set" => {
-            let url = map
-                .get("url")
-                .and_then(Value::as_str)
-                .ok_or_else(|| format!("{tool}: missing url"))?
-                .to_owned();
+            let url = map.get("url").and_then(Value::as_str).map(str::to_owned);
+            let teams = match map.get("teams") {
+                None | Some(Value::Null) => None,
+                Some(Value::Array(items)) => {
+                    let entries = items
+                        .iter()
+                        .map(|v| match v.as_str().map(str::trim) {
+                            Some(t) if !t.is_empty() => Ok(t.to_owned()),
+                            _ => Err(format!("{tool}: teams must be non-empty strings")),
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    match entries.as_slice() {
+                        [] => {
+                            return Err(format!(
+                                "{tool}: teams must name at least one team, or [\"*\"] for every team"
+                            ));
+                        }
+                        [only] if only == webhook::WILDCARD => Some(TeamSel::All),
+                        many if many.iter().any(|t| t == webhook::WILDCARD) => {
+                            return Err(format!(
+                                "{tool}: teams [\"*\"] means every team and cannot be combined with other teams"
+                            ));
+                        }
+                        many if many.len() > webhook::MAX_TEAMS => {
+                            return Err(format!(
+                                "{tool}: a webhook can be limited to at most {} teams",
+                                webhook::MAX_TEAMS
+                            ));
+                        }
+                        many => Some(TeamSel::Only(many.to_vec())),
+                    }
+                }
+                Some(_) => return Err(format!("{tool}: teams must be an array of strings")),
+            };
             let events = match map.get("events") {
                 None => None,
                 Some(Value::Array(items)) => {
@@ -157,8 +207,10 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
                 Some(_) => return Err(format!("{tool}: events must be an array of strings")),
             };
             Ok(Op::Set {
+                name,
                 url,
                 events,
+                teams,
                 secret,
                 secret_out,
                 preset,
@@ -173,14 +225,16 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
                 .transpose()
                 .map_err(|e| format!("{tool}: {e}"))?;
             Ok(Op::Rotate {
+                name,
                 secret,
                 secret_out,
                 grace_secs,
             })
         }
-        "webhook_show" => Ok(Op::Show),
-        "webhook_test" => Ok(Op::Test),
-        "webhook_delete" => Ok(Op::Delete),
+        "webhook_show" => Ok(Op::Show { name }),
+        "webhook_list" => Ok(Op::List),
+        "webhook_test" => Ok(Op::Test { name }),
+        "webhook_delete" => Ok(Op::Delete { name }),
         other => Err(format!("unknown tool {}", display_text(other))),
     }
 }
@@ -209,7 +263,11 @@ mod tests {
     #[test]
     fn arguments_are_checked_before_anything_is_opened() {
         for (tool, args, expected) in [
-            ("webhook_set", json!({}), "webhook_set: missing url"),
+            ("webhook_set", json!({"teams": []}), "at least one team"),
+            ("webhook_set", json!({"teams": ["*", "a"]}), "cannot be combined"),
+            ("webhook_set", json!({"teams": "a"}), "teams must be an array"),
+            ("webhook_set", json!({"name": "Bad"}), "webhook name"),
+            ("webhook_list", json!({"name": "a"}), "unknown argument name"),
             (
                 "webhook_set",
                 json!({"url": "https://a", "secret": "x"}),
@@ -284,7 +342,9 @@ mod tests {
             )
             .unwrap(),
             Op::Set {
-                url: "https://a".to_owned(),
+                name: None,
+                url: Some("https://a".to_owned()),
+                teams: None,
                 events: Some(vec!["team.message".to_owned()]),
                 secret: None,
                 secret_out: Some(PathBuf::from("/o")),
@@ -299,12 +359,13 @@ mod tests {
             )
             .unwrap(),
             Op::Rotate {
+                name: None,
                 secret: Some(SecretSource::File(PathBuf::from("/s"))),
                 secret_out: None,
                 grace_secs: Some(0)
             }
         );
-        assert_eq!(op("webhook_test", &Value::Null).unwrap(), Op::Test);
+        assert_eq!(op("webhook_test", &Value::Null).unwrap(), Op::Test { name: None });
         assert_eq!(
             op(
                 "webhook_set",
@@ -313,7 +374,9 @@ mod tests {
             )
             .unwrap(),
             Op::Set {
-                url: "https://api.anthropic.com/v1/claude_code/routines/trig_1/fire".to_owned(),
+                name: None,
+                url: Some("https://api.anthropic.com/v1/claude_code/routines/trig_1/fire".to_owned()),
+                teams: None,
                 events: None,
                 secret: None,
                 secret_out: None,
