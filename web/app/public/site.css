@@ -568,8 +568,6 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   .try-actions h3{margin:13px 0 6px;font-size:14px}
   .launch-steps .tile{height:37px}
   html.doc .sc-chat .demo.card{min-height:325px;overflow:clip}
-  .demo-panel:not([hidden]):has(button:nth-of-type(8)){display:grid;grid-template-columns:1fr 1fr;width:calc(100% - 28px)}
-  .demo-panel strong{grid-column:1/-1}
   .demo-panel button{padding-inline:8px}
 }
 @media(max-width:370px){
