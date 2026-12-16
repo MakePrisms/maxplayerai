@@ -664,11 +664,12 @@ test("homepage signup: both entry points use the account origin, no email in fal
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
   const forms = [...home.matchAll(/<form class="signup"[^>]*>[\s\S]*?<\/form>/g)];
   assert.equal(forms.length, 2);
-  for (const [form] of forms) {
+  for (const [i, [form]] of forms.entries()) {
     assert.ok(form.includes('action="https://account.maxplayer.ai/"'));
     assert.match(form, /<input type="email" required/);
     assert.doesNotMatch(form, /\sname=/i);
-    assert.match(form, /type="submit">Sign up for free/);
+    const label = i === 0 ? "Get started" : "Get started for free";
+    assert.ok(form.includes('type="submit">' + label + ' <svg'));
   }
   assert.match(home, /href="https:\/\/account\.maxplayer\.ai\/#signin"/);
 });
