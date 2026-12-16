@@ -221,7 +221,9 @@ from the last seen `created_at` minus 900 s, de-duplicating by event id (the sam
 
 Chat keeps the connection banner hidden for the first five seconds of an initial connection
 or outage. Trying to send or retry while disconnected shows it immediately. Connection attempts
-share one grace period; successful sign-in clears the warning.
+share one grace period; successful sign-in clears the warning. Installed chat starts a fresh
+five seconds on returning to the foreground and retries immediately if waiting in backoff,
+without interrupting a healthy socket or a sign-in already in progress.
 
 ### First-team onboarding
 
