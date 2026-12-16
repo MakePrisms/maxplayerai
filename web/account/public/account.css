@@ -206,7 +206,15 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .msg:not(.roster) { align-self: flex-start; max-width: min(82%, 38rem); padding: 11px 16px 13px; background: var(--panel); border-radius: 20px 20px 20px 6px; }
 .msg.mine:not(.roster) { position: relative; align-self: flex-end; background: #393421; border-radius: 20px 20px 6px 20px; }
 .msg.mine .text { color: #fff7cd; }
-.msg.mine .meta { justify-content: flex-end; color: #c2bfa8; }
+/* Keep outgoing times in the inter-message gap. Revealing them must not
+   reflow the feed, widen short replies or hide an attachment's Sending status. */
+.msg.mine { margin-top: 8px; }
+.msg.mine .meta { position: absolute; right: 6px; bottom: calc(100% + 3px); line-height: 16px; white-space: nowrap; color: #c2bfa8; }
+.msg.mine .meta > time { opacity: 0; }
+.messages.reading-history .msg.mine .meta > time { opacity: 1; }
+@media (prefers-reduced-motion: no-preference) {
+  .msg.mine .meta > time { transition: opacity 120ms ease-out; }
+}
 .msg.mine .who { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .msg .meta { display: flex; flex-wrap: wrap; color: #aaa9a5; gap: 8px; align-items: baseline; font-size: 12.5px; }
 .msg .who { color: #fff; font-size: 15px; font-weight: 600; }

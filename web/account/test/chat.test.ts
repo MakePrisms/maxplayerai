@@ -287,11 +287,21 @@ test("a new room starts pinned even after reading history in the last one", asyn
     await h.until(() => !!h.root.querySelector("#compose"), "room");
     const list = h.q<HTMLElement>(".messages");
     Object.defineProperty(list, "scrollHeight", { value: 1000 });
-    list.scrollTop = 50;
-    list.dispatchEvent(new h.window.Event("scroll") as never);
+    Object.defineProperty(list, "clientHeight", { value: 400 });
+    const scroll = (top: number) => {
+      list.scrollTop = top;
+      list.dispatchEvent(new h.window.Event("scroll") as never);
+    };
+    assert.ok(!list.classList.contains("reading-history"));
+    scroll(560);
+    assert.ok(list.classList.contains("reading-history"));
+    scroll(590);
+    assert.ok(!list.classList.contains("reading-history"));
+    scroll(50);
     assert.equal(page["pinned"], false);
     page.open(TEAM2);
     assert.equal(page["pinned"], true);
+    assert.ok(!list.classList.contains("reading-history"));
     assert.equal(h.q("#send-button").getAttribute("aria-label"), "Send");
     assert.equal(h.q("#send-button").textContent, "↑");
   } finally { page.stop(); }

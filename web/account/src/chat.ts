@@ -735,7 +735,9 @@ export class ChatPage {
   // ---------------------------------------------------------------- layout
 
   private feedResize?: ResizeObserver;
-  private pinned = true;
+  // Use one scroll state for following new messages and showing outgoing times.
+  private get pinned(): boolean { return !this.list.classList.contains("reading-history"); }
+  private set pinned(value: boolean) { this.list.classList.toggle("reading-history", !value); }
 
   // Safari's keyboard can shrink only the visual viewport. Release the override
   // during pinch zoom so a keyboard-sized height cannot outlive the keyboard.
