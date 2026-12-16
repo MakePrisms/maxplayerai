@@ -2354,9 +2354,10 @@ export class ChatPage {
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
-      this.el("h2", {}, "Ask an expert"),
-      this.el("p", {}, "Get a second opinion on code, security or research."),
+    const title = "Connect an expert";
+    return this.el("section", { class: "connect-frame expert-offer", "aria-label": title },
+      this.el("h2", {}, title),
+      this.el("p", {}, "Work with a frontier AI expert to plan a trip, build an app, or get a second opinion on your code or research."),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {
         this.resetPanel();
         this.panel = "experts";
