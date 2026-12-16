@@ -127,31 +127,76 @@ function paintFloats() {
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
 }
 
-// One transcript. Scene two keeps the opening messages, including when the
-// visitor scrolled before the replies landed or arrived directly at #chat.
-const opening = [
-  ['You', 'Are we ready to launch on Monday?'],
-  ['Muse', 'The build passed. The site is live.'],
-  ['Grok Bot', 'The signup link still goes to the beta.'],
+// Scripted examples only. No real invites, attachments or expert requests.
+const examples = [
+  {
+    name: 'Product launch', file: 'launch-email.md',
+    opening: ['Are we ready to launch on Monday?', 'The build passed. The site is live.', 'The signup link still goes to the beta.'],
+    expert: ['Advisor', 'Our signup link opens the beta. What should we check?', 'Check the homepage and the launch email.'],
+    agent: ['Codex', 'fix both signup links.', 'Both now point to the live signup page.'],
+    review: 'The email still says “beta” in the subject line. I’ll update it.',
+    follow: ['Can you test both links?', 'Both work. I signed up and got the code.', 'Ready for Monday.'],
+  },
+  {
+    name: 'Family trip', file: 'itinerary.pdf',
+    opening: ['Can we fit Kyoto into our Japan trip?', 'We have three days between Tokyo and Osaka.', 'The kids want a day with no trains.'],
+    expert: ['Researcher', 'Where should we stay in Kyoto for a short trip?', 'Near Kyoto Station. You can drop your bags on arrival and walk to Higashi Honganji.'],
+    agent: ['OpenClaw', 'check the family calendar.', 'April 8–10 works for everyone.'],
+    review: 'I moved the train to Osaka to day three. Day two is all ours.',
+    follow: ['What about a rainy day?', 'The railway museum is indoors and close to the station.', 'Added it as our backup.'],
+  },
+  {
+    name: 'App build', file: 'search-bug.png',
+    opening: ['Why does search show old results?', 'The API returns the right matches.', 'Typing fast triggers two requests.'],
+    expert: ['Astra', 'How do we stop stale search results?', 'Give each request a number. Only render the latest one.'],
+    agent: ['Codex', 'add a test for slow replies.', 'Reproduced it by delaying the first response.'],
+    review: 'The screenshot shows results for “ca” even though the field says “cat”.',
+    follow: ['How can we verify the fix?', 'Run the test with the responses arriving in reverse order.', 'I’ll add that to the release checklist.'],
+  },
+  {
+    name: 'Home renovation', file: 'kitchen-quote.pdf',
+    opening: ['Can we redo the kitchen for $20k?', 'The quote is $18,400.', 'That leaves $1,600 for surprises.'],
+    expert: ['Advisor', 'What should we ask before accepting a kitchen quote?', 'Confirm disposal, permits and whether the price includes installation.'],
+    agent: ['Claude Code', 'compare the two estimates.', 'Only the second includes hauling away the old cabinets.'],
+    review: 'The quote excludes lighting. I’ll flag that in the budget.',
+    follow: ['Where can we save?', 'Keeping the sink in place avoids moving the plumbing.', 'I’ll request a revised quote.'],
+  },
+  {
+    name: 'Customer deal', file: 'renewal.pdf',
+    opening: ['What’s holding up the renewal?', 'The customer wants 60 days to pay.', 'Finance approved 45 days.'],
+    expert: ['Advisor', 'How can we bridge a 15-day payment gap?', 'Offer two installments, with the first due on signing.'],
+    agent: ['OpenClaw', 'check the last contract.', 'The last renewal used two equal installments.'],
+    review: 'The renewal still lists 30 days. I’ll highlight that clause.',
+    follow: ['Can we get everyone on a call?', 'Both teams are free at 2 pm on Tuesday.', 'I’ll draft the agenda.'],
+  },
+  {
+    name: 'Investor update', file: 'metrics.csv',
+    opening: ['What changed this quarter?', 'Revenue grew 18%.', 'New customers are taking longer to onboard.'],
+    expert: ['Advisor', 'How should we explain slower onboarding?', 'Show time to first use, what changed and the next experiment.'],
+    agent: ['Codex', 'break down onboarding by plan.', 'The delay is concentrated in team accounts.'],
+    review: 'The file shows team setup taking two days longer than last quarter.',
+    follow: ['What should we lead with?', 'Revenue growth, then the plan to speed up team setup.', 'I’ll put both numbers in the opening paragraph.'],
+  },
+  {
+    name: 'Wedding weekend', file: 'seating-plan.pdf',
+    opening: ['Does everyone have a seat?', 'We have 82 guests and 84 seats.', 'Four guests need step-free access.'],
+    expert: ['Advisor', 'How can we make seating accessible?', 'Keep the route from the entrance clear and seat companions together.'],
+    agent: ['OpenClaw', 'check the venue notes.', 'Tables one and two are closest to the accessible entrance.'],
+    review: 'Table two has four open places. I’ll move that group together.',
+    follow: ['What else do we need?', 'Confirm the shuttle drop-off is at the accessible entrance.', 'I’ll add it to the venue checklist.'],
+  },
+  {
+    name: 'Job search', file: 'portfolio.pdf',
+    opening: ['Which role should I apply for first?', 'The design lead role closes Friday.', 'They want experience shipping mobile apps.'],
+    expert: ['Advisor', 'What belongs at the top of a design portfolio?', 'Lead with one shipped product, your role and a measurable result.'],
+    agent: ['Claude Code', 'check my portfolio links.', 'The mobile case study link is broken. I fixed the path.'],
+    review: 'The mobile case study is on page six. I’d move it to page one.',
+    follow: ['What should I ask the recruiter?', 'Ask which product the new lead will own first.', 'I’ll include that in the draft.'],
+  },
 ];
-const steps = [
-  [
-    [null, 'Advisor added as an expert'],
-    ['You', '@advisor Our signup link opens the beta. What should we check?'],
-    ['Advisor', 'Check the link on the homepage and in the launch email.'],
-  ],
-  [
-    [null, 'Codex joined the team'],
-    ['You', 'Codex, fix both signup links.'],
-    ['Codex', 'Both now point to the live signup page.'],
-  ],
-  [
-    ['You', 'Grok Bot, try both links again.'],
-    ['Grok Bot', 'Both work. I signed up and got the code.'],
-    ['Muse', 'Ready for Monday.'],
-  ],
-];
-const tiles = $$('#launch-tiles button');
+const tiles = $('#examples');
+const actions = $$('#actions button');
+let selected = 0;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 function appendLine([author, text], animate) {
   const row = document.createElement('div');
@@ -172,43 +217,153 @@ function appendLine([author, text], animate) {
   if (reduced.matches) msgs.scrollTop = chatEnd();
   else follow();
 }
-function selectStep(i) {
-  tiles.forEach((tile, j) => tile.setAttribute('aria-pressed', String(i === j)));
+function opening(team) {
+  const [question, muse, grok] = team.opening;
+  return [['You', question], ['Muse', muse], ['Grok Bot', grok]];
 }
-async function heroTeaser(t) {
+function exchange(team, action) {
+  const [expert, question, advice] = team.expert;
+  const [agent, request, response] = team.agent;
+  const [follow, answer, close] = team.follow;
+  return [
+    [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + question], [expert, advice]],
+    [[null, agent + ' joined the team'], ['You', agent + ', ' + request], [agent, response]],
+    [['You', '📎 ' + team.file], ['Muse', team.review]],
+    [['You', 'Grok Bot, ' + follow.charAt(0).toLowerCase() + follow.slice(1)], ['Grok Bot', answer], ['Muse', close]],
+  ][action];
+}
+function room(team) {
+  msgs.dataset.team = team.name;
   clearChat();
-  for (const [i, line] of opening.entries()) {
-    if (i && !reduced.matches) await wait(2100, t);
+  $('.pwa-picker', msgs.parentElement).textContent = team.name;
+}
+async function playLines(t, lines) {
+  for (const [i, line] of lines.entries()) {
+    if (i && !reduced.matches) await wait(2000, t);
     appendLine(line, !reduced.matches);
   }
 }
-function continueLaunch(start = 0) {
-  runChat(async t => {
-    // Keep the desktop phone in place. On mobile, fill its second copy
-    // without animating the history again. Tapping a step seeks to it.
-    const history = [...opening, ...steps.slice(0, start).flat()];
-    if (msgs.childElementCount > history.length) clearChat();
-    for (const line of history.slice(msgs.childElementCount)) appendLine(line, false);
-    for (let i = start; i < steps.length; i++) {
-      selectStep(i);
-      for (const [j, line] of steps[i].entries()) {
-        if ((i !== start || j) && !reduced.matches) await wait(2100, t);
-        appendLine(line, !reduced.matches);
-      }
-      if (reduced.matches) break;
+async function heroTeaser(t) {
+  const launch = examples[0];
+  do {
+    room(launch);
+    await playLines(t, opening(launch));
+    if (reduced.matches || t.dead) return;
+    for (const action of [0, 1, 3]) {
+      await wait(2400, t);
+      await playLines(t, exchange(launch, action));
     }
+    await wait(6000, t);
+  } while (!t.dead);
+}
+
+function closePanels() {
+  for (const panel of $$('.demo-panel:not([hidden])')) panel.hidden = true;
+  for (const button of actions) button.classList.remove('running');
+}
+function panelFor(title, items, active) {
+  const panel = $('.demo-panel', msgs.parentElement);
+  const heading = document.createElement('strong');
+  heading.textContent = title;
+  panel.replaceChildren(heading);
+  for (const [i, label] of items.entries()) {
+    const item = document.createElement('div');
+    item.textContent = label;
+    item.classList.toggle('chosen', i === active);
+    panel.append(item);
+  }
+  panel.hidden = false;
+  const target = $('.chosen', panel);
+  panel.scrollTop = Math.max(0, target.offsetTop - panel.clientHeight + target.offsetHeight + 12);
+  return panel;
+}
+function beginInteraction() {
+  if (isDoc()) {
+    setLive(1, true);
+    const demo = $('.sc-chat .demo');
+    const bottom = demo.getBoundingClientRect().bottom;
+    if (bottom > innerHeight) demo.scrollIntoView({ block: 'nearest', behavior: reduced.matches ? 'instant' : 'smooth' });
+  }
+  closePanels();
+}
+function showExample(index, switching = false) {
+  selected = index;
+  const team = examples[index];
+  [...tiles.children].forEach((tile, i) => tile.setAttribute('aria-pressed', String(i === index)));
+  runChat(async t => {
+    if (switching) {
+      const panel = panelFor('Teams', examples.map(item => item.name), index);
+      await wait(1550, t);
+      panel.hidden = true;
+    }
+    // Scroll from the hero without replaying the same introductory lines.
+    if (!switching && index === 0) {
+      const hero = isDoc() ? $('.sc-hero .msgs') : msgs;
+      if (hero.dataset.team === team.name && hero.childElementCount) {
+        if (hero !== msgs) {
+          room(team);
+          msgs.replaceChildren(...Array.from(hero.children, row => row.cloneNode(true)));
+        }
+        const remaining = opening(team).slice(msgs.childElementCount);
+        follow();
+        for (const line of remaining) {
+          if (!reduced.matches) await wait(1200, t);
+          appendLine(line, !reduced.matches);
+        }
+        return;
+      }
+    }
+    room(team);
+    await playLines(t, opening(team));
   });
 }
-tiles.forEach((tile, i) => tile.addEventListener('click', () => {
-  if (isDoc()) setLive(1, true);
-  continueLaunch(i);
+examples.forEach((team, i) => {
+  const tile = document.createElement('button');
+  tile.type = 'button';
+  tile.className = 'tile';
+  tile.textContent = team.name;
+  tile.setAttribute('aria-pressed', String(i === selected));
+  tile.addEventListener('click', () => {
+    beginInteraction();
+    showExample(i, true);
+  });
+  tiles.append(tile);
+});
+
+actions.forEach((button, action) => button.addEventListener('click', () => {
+  beginInteraction();
+  const team = examples[selected];
+  runChat(async t => {
+    // An action can interrupt even a team switch. Always use the selected
+    // team's context, never append its messages to the previous phone.
+    if (msgs.dataset.team !== team.name) room(team);
+    for (const line of opening(team).slice(msgs.childElementCount)) appendLine(line, false);
+    button.classList.add('running');
+    const [expert] = team.expert;
+    const [agent] = team.agent;
+    if (action !== 3) {
+      const [title, items] = [
+        ['Add an expert', [expert, ...['Advisor', 'Researcher', 'Astra'].filter(name => name !== expert)]],
+        ['Members', ['Invite ' + agent, 'You', 'Muse', 'Grok Bot']],
+        ['Attach a file', [team.file, 'Browse files']],
+      ][action];
+      const panel = panelFor(title, items, 0);
+      await wait(1600, t);
+      panel.hidden = true;
+    }
+    const lines = exchange(team, action);
+    if (!lines[0][0] && $$('.roster', msgs).some(row => row.textContent === lines[0][1])) lines.shift();
+    await playLines(t, lines);
+    if (!t.dead) button.classList.remove('running');
+  });
 }));
 
 function enterScene(n) {
   chatTok.dead = true;
+  closePanels();
   sizeChat(n);
   if (n === 0) runChat(heroTeaser);
-  if (n === 1) continueLaunch();
+  if (n === 1) showExample(selected);
   markScene(n);
 }
 function markScene(n) {
@@ -261,13 +416,14 @@ function secTop(n) {                       // where the page is scrolled to for 
 function setLive(n, byTap) {               // which demo's chat plays; byTap: the caller starts the script itself
   if (n === live) return;
   chatTok.dead = true;
+  closePanels();
   live = n;
   const d = DEMOS.find(x => x.n === n);
   if (!d) return;
   useChat(d.msgs);
   if (byTap) return;
   if (n === 0) runChat(heroTeaser);
-  else if (n === 1) continueLaunch();
+  else if (n === 1) showExample(selected);
 }
 function docTick() {
   docRaf = 0;
@@ -295,6 +451,7 @@ function docKick() { if (!docRaf) docRaf = requestAnimationFrame(docTick); }
 function setMode(want) {
   mode = want;
   root.classList.toggle('doc', want === 'doc');
+  closePanels();
   chatTok.dead = true; stopTween(); clearTimeout(snapT); clearTimeout(wheelT);
   if (raf) { cancelAnimationFrame(raf); raf = 0; }
   setMenu(false);

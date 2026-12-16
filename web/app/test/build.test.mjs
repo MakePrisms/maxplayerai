@@ -674,8 +674,14 @@ test("homepage signup: both entry points use the account origin, no email in fal
   assert.match(home, /href="https:\/\/account\.maxplayer\.ai\/#signin"/);
 });
 
-test("homepage keeps the launch story in the first two scenes only", () => {
+test("homepage keeps examples and actions in the second scene only", () => {
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
+  const walkthrough = home.split('id="chat"')[1].split("</section>")[0];
+  assert.match(walkthrough, /id="examples"/);
+  assert.match(walkthrough, /id="actions"/);
+  for (const action of ["Add an expert", "Invite an agent", "Share a file", "Send a message"]) {
+    assert.ok(walkthrough.includes(action));
+  }
   assert.deepEqual([...home.matchAll(/data-demo="(.*?)"/g)].map(m => m[1]), ["0", "1"]);
   assert.deepEqual([...home.matchAll(/data-s="(.*?)" id="(.*?)"/g)].map(m => [m[1], m[2]]),
     ["teams", "chat", "how", "start", "faq", "end"].map((id, i) => [String(i), id]));

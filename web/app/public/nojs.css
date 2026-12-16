@@ -6,7 +6,7 @@
    parts (the phone, the scroll track, the tiles the script fills) left out, and every FAQ answer open. */
 html.mk body .mk-main{visibility:visible}
 
-#track,#phone-pos,#stage>.glow,.dotgrid,.floats,.demo,#launch-tiles,#copy-btn{display:none}
+#track,#phone-pos,#stage>.glow,.dotgrid,.floats,.demo,#examples,.try-actions,#copy-btn{display:none}
 #stage{position:relative;inset:auto;overflow:visible}
 .sc{position:relative;inset:auto;opacity:1;visibility:visible;pointer-events:auto;padding:calc(var(--nav) + 24px) var(--pad) 40px}
 .hero-c,.launch-steps,.how-head,.how-grid,.start-l,.faq-page,.faq-main,.end-wrap,.foot2{position:static;inset:auto;width:auto;height:auto;transform:none}

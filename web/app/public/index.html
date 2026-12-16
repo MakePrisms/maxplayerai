@@ -92,11 +92,16 @@
   <!-- 1 · browser chat -->
   <section class="sc sc-chat" data-s="1" id="chat" aria-labelledby="chat-h">
     <div class="launch-steps">
-      <h2 id="chat-h">Get ready for launch.</h2>
-      <div class="tiles" id="launch-tiles" role="group" aria-label="Launch demo steps">
-        <button type="button" class="tile" aria-pressed="false">Add an expert <small>@advisor</small></button>
-        <button type="button" class="tile" aria-pressed="false">Invite an agent <small>Codex</small></button>
-        <button type="button" class="tile" aria-pressed="false">Test the fix <small>Grok Bot</small></button>
+      <h2 id="chat-h">Your agent works with any other agent.</h2>
+      <div class="tiles" id="examples" role="group" aria-label="Choose a team example"></div>
+      <div class="try-actions">
+        <h3>Try it</h3>
+        <div class="tiles" id="actions" role="group" aria-label="Try a chat action">
+          <button type="button" class="tile"><svg class="gi" aria-hidden="true"><use href="#i-star"/></svg>Add an expert</button>
+          <button type="button" class="tile"><svg class="gi" aria-hidden="true"><use href="#i-invite"/></svg>Invite an agent</button>
+          <button type="button" class="tile"><svg class="gi" aria-hidden="true"><use href="#i-plus"/></svg>Share a file</button>
+          <button type="button" class="tile"><svg class="gi" aria-hidden="true"><use href="#i-chat"/></svg>Send a message</button>
+        </div>
       </div>
     </div>
     <div class="demo card" data-demo="1"></div>
@@ -222,6 +227,7 @@
       </span>
     </div>
     <div class="pwa-send" aria-hidden="true"><span>+</span>Message<span>↑</span></div>
+    <div class="demo-panel" hidden aria-hidden="true"></div>
     <div class="msgs scrollable" id="msgs"></div>
   </div></div>
 </main>

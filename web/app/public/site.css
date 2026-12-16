@@ -502,12 +502,42 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .team-view .received{align-self:flex-start;background:#262625;border-radius:20px 20px 20px 6px;color:#efefed}
 .team-view .meta{display:flex;align-items:baseline;gap:8px;color:#aaa9a5;font-size:12.5px;margin-bottom:3px}
 .team-view .meta b{color:white;font-size:15px}
-#launch-tiles{margin-top:22px;grid-template-columns:1fr}
-#launch-tiles .tile{border-radius:0}
-#launch-tiles small{margin-left:auto;color:var(--mut)}
+/* Choose a team, then demonstrate an action inside the same room. */
+.launch-steps .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
+#examples{margin-top:26px}
+.launch-steps .tile{font-size:clamp(14px,1.2vw,17px);height:clamp(42px,6.4vh,58px)}
+.launch-steps .tile[aria-pressed=true]::after{content:"";width:7px;height:7px;border-radius:50%;margin-left:auto;background:var(--giallo)}
+.launch-steps .tile:first-child{border-top-left-radius:11px}
+.launch-steps .tile:nth-child(2){border-top-right-radius:11px}
+.launch-steps .tile:nth-last-child(2){border-bottom-left-radius:11px}
+.launch-steps .tile:last-child{border-bottom-right-radius:11px}
+.try-actions h3{font-weight:500;font-size:16px;color:var(--ink2);margin:24px 0 10px}
+#actions .running{background:#30302b;color:var(--giallo)}
+#actions .running svg{color:inherit}
+.demo-panel{position:absolute;z-index:4;top:62px;left:14px;width:290px;max-height:calc(var(--room) + 54px);overflow:auto;border-radius:22px;background:#222;padding:10px;border:1px solid #ffffff2e;box-shadow:0 16px 52px #0009}
+.demo-panel strong{display:block;padding:10px 12px;color:#aaa;font-size:14px;font-weight:500;text-transform:uppercase;letter-spacing:.02em}
+.demo-panel div{display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
+.demo-panel .chosen{background:#ffffff17;color:white}
+.demo-panel .chosen::after{content:"✓";margin-left:auto;color:var(--giallo)}
+.phone:has(.demo-panel:not([hidden])) :is(.msgs,.pwa-send){opacity:.35}
+@media(prefers-reduced-motion:no-preference){
+  .demo-panel:not([hidden]){animation:open-menu .2s ease-out}
+  @keyframes open-menu{from{opacity:0;transform:translateY(-8px)}}
+}
+@media(max-width:1100px){
+  .launch-steps .tile{gap:6px;padding-inline:9px;font-size:14px}
+  #actions .gi{width:17px;height:17px}
+}
 @media(max-width:899px){
-  #launch-tiles{margin-top:12px}
-  #launch-tiles .tile{height:43px}
+  .launch-steps h2{font-size:27px}
+  #examples{margin-top:14px}
+  .try-actions h3{margin:13px 0 6px;font-size:14px}
+  .launch-steps .tile{height:40px}
+  html.doc .sc-chat .demo.card{min-height:325px}
+}
+@media(max-width:370px){
+  .launch-steps .tile{padding-inline:7px;font-size:13px}
+  #actions .gi{display:none}
 }
 @media(max-width:899px) and (max-height:700px){
   html.doc .sc-hero{height:auto}
@@ -520,8 +550,6 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 }
 
 .team-view .roster{align-self:center;text-align:center;color:#bbb;font-size:14px;padding:2px}
-#launch-tiles .tile:first-child{border-radius:11px 11px 0 0}
-#launch-tiles .tile:last-child{border-radius:0 0 11px 11px}
 @media(min-width:900px){
   .start-l{left:50%;width:min(680px,88vw);translate:-50% 0}
   .start-l :is(h2,.ey,.lede){text-align:center}
