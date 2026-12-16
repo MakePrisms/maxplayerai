@@ -424,34 +424,33 @@ function startAction(action, autoplay = false) {
   const button = actions[action];
   beginInteraction();
   const team = examples[selected];
+  const opener = $('[data-demo-action="' + action + '"]', msgs.parentElement);
+  // The roster includes joins carried over from the hero, even before their replies.
+  const joined = new Set(msgs.dataset.team === team.name ? $$('.roster', msgs).map(row => row.dataset.participant) : []);
+  const items = action < 2
+    ? Object.keys(action === 0 ? team.experts : team.agents).filter(name => !joined.has(name))
+    : [team.file, team.extraFile[0]];
+  if (!items.length) {
+    opener.setAttribute('aria-expanded', 'true');
+    panelFor(action === 0 ? 'All experts added' : 'All agents invited', [], -1);
+    opener.focus({ preventScroll: true });
+    return;
+  }
   chatTok.dead = true;
   if (msgs.dataset.team !== team.name) room(team);
   for (const line of opening(team).slice(msgs.childElementCount)) appendLine(line, false);
   if (action === 3) return playAction(team, action);
-  const [title, items] = [
-    ['Add an expert', Object.keys(team.experts)],
-    ['Invite an agent', Object.keys(team.agents)],
-    ['Attach a file', [team.file, team.extraFile[0]]],
-  ][action];
-  const opener = $('[data-demo-action="' + action + '"]', msgs.parentElement);
+  const title = ['Add an expert', 'Invite an agent', 'Attach a file'][action];
   opener.setAttribute('aria-expanded', 'true');
   button.classList.add('running');
   const labels = action === 1 ? items.map(agentLabel) : items;
-  // Include participants inherited from the hero or chosen manually.
-  let next = 0;
-  if (autoplay && action < 2) {
-    const history = $$('[data-participant]', msgs).map(row => row.dataset.participant);
-    // Unused participants sort first; once everyone has replied, rotate.
-    const last = items.map(item => history.lastIndexOf(item));
-    next = last.indexOf(Math.min(...last));
-  }
-  const panel = panelFor(title, labels, autoplay ? next : -1, i => {
+  const panel = panelFor(title, labels, autoplay ? 0 : -1, i => {
     opener.focus({ preventScroll: true });
     playAction(team, action, items[i]);
   });
   if (autoplay) {
-    if (reduced.matches) playAction(team, action, items[next]);
-    else previewTimer = setTimeout(() => playAction(team, action, items[next]), 1200);
+    if (reduced.matches) playAction(team, action, items[0]);
+    else previewTimer = setTimeout(() => playAction(team, action, items[0]), 1200);
   } else {
     $('button', panel).focus({ preventScroll: true });
   }

@@ -551,7 +551,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .demo-panel button:is(:hover,.chosen,:focus-visible){color:#fff}
 .phone .demo-panel button:focus-visible{outline:none;text-decoration:underline;text-underline-offset:4px}
 .demo-panel.more{left:auto;right:14px;width:230px}
-.demo-panel .chosen::after{content:"✓";margin-left:auto;color:var(--giallo)}
+.demo-panel .chosen{background:rgba(255,255,255,.09);border-radius:22px}
 .phone:has(.demo-panel:not([hidden])) :is(.msgs,.pwa-send){opacity:.35}
 @media(prefers-reduced-motion:no-preference){
   .demo-panel:not([hidden]){animation:open-menu .2s ease-out}
