@@ -27,7 +27,7 @@ import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
 import { browserMedia } from "./media-browser.ts";
 import {
-  addressed, answerBody, answerPrefix, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
+  addressed, answerBody, answerPrefix, communityHandles, EXPERT_TAG, EXPERTS, ExpertError, ExpertSession, handleFor, HEARTBEAT_KIND, readRoster, rosterAddress,
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
@@ -35,6 +35,8 @@ import {
   MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, teamMetadata, validText, candidateChannels, removedChannels,
   type TeamEntry,
 } from "./teams.ts";
+
+const DISCONNECTED = "Disconnected. Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
@@ -295,6 +297,13 @@ export class ChatPage {
       this.signer = extensionSigner(nostr, key.pubkey);
     }
     this.me = this.signer.pubkey;
+    // Same account-scoped prefix as the roster, so sign-out clears the pins too.
+    try {
+      const saved = JSON.parse(this.env.local.getItem(this.expertsKey() + ":handles") ?? "{}");
+      for (const [tag, key] of Object.entries(saved)) {
+        if (handleFor(tag) === tag && typeof key === "string" && /^[a-f0-9]{64}$/.test(key)) this.handleOwners.set(tag, key);
+      }
+    } catch { /* Unavailable storage: keep page-local pins. */ }
     let self: string | null = null;
     try {
       self = await relaySelf(this.env.relayUrl, this.env.fetch);
@@ -341,21 +350,14 @@ export class ChatPage {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
-    if (this.env.standalone && this.room) {
-      this.refreshSend(this.room.channel);
-      this.warnIfDisconnected();
-    }
+    if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
     if (s === "online") this.wasOnline = true;
     if (back && this.room) void this.loadRoster(this.room.channel);
     // One grace period per outage, including the initial connection. Retries don't restart it.
     if (s === "connecting" || s === "offline") {
-      if (this.disconnectTimer === null) {
-        this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
-      }
-      return;
+      return this.startDisconnectGrace();
     }
-    this.env.timers.clearTimeout(this.disconnectTimer);
-    this.disconnectTimer = null;
+    this.cancelDisconnectGrace();
     if (this.stateLine) {
       this.stateLine.hidden = true;
       this.stateLine.textContent = "";
@@ -717,6 +719,7 @@ export class ChatPage {
       }
     }
     this.names = profileNames([...this.profiles.values()]);
+    this.updateHandles();
     this.renderMessages();
     // Experts' names (and so their handles) come from their profiles too.
     this.renderHeaderQuietly();
@@ -848,6 +851,7 @@ export class ChatPage {
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
     this.env.doc.addEventListener("keydown", this.escapePanel);
+    if (this.env.standalone) this.env.doc.addEventListener("visibilitychange", this.onVisibility);
     this.list = this.el("div", { class: "messages", role: "log", "aria-live": "polite", tabindex: "0" });
     // Keep the latest message in view when the keyboard or composer resizes the
     // feed, but never pull someone reading older history back to the bottom.
@@ -898,10 +902,37 @@ export class ChatPage {
     this.renderRoom();
   }
 
+  private cancelDisconnectGrace(): void {
+    this.env.timers.clearTimeout(this.disconnectTimer);
+    this.disconnectTimer = null;
+  }
+
+  private startDisconnectGrace(): void {
+    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
+    if (this.disconnectTimer === null) {
+      this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
+    }
+  }
+
+  // A suspended PWA can wake with an expired timer and a long socket retry delay.
+  private onVisibility = (): void => {
+    if (this.stopped || (this.connState !== "connecting" && this.connState !== "offline")) return;
+    if (this.env.doc.visibilityState === "hidden") {
+      this.cancelDisconnectGrace();
+      if (this.stateLine?.textContent === DISCONNECTED) {
+        this.stateLine.hidden = true;
+        this.stateLine.textContent = "";
+      }
+      return;
+    }
+    this.startDisconnectGrace();
+    if (this.connState === "offline") this.conn?.retryNow();
+  };
+
   private warnIfDisconnected(): void {
     const line = this.stateLine;
     if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
-    line.textContent = "Disconnected. Reconnecting…";
+    line.textContent = DISCONNECTED;
     line.hidden = false;
   }
 
@@ -1093,11 +1124,11 @@ export class ChatPage {
     box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
-      if (this.env.standalone && this.connState !== "online") return;
       const text = box.value;
       const files = this.files.count(channel);
       if (!text.trim() && !files) return;
       this.warnIfDisconnected();
+      if (this.env.standalone && this.connState !== "online") return;
       // Text is optional when a file is attached (§3.1).
       if (text.trim() && !validText(text)) {
         err.textContent = "A message is 1–" + MAX_TEXT_CHARS + " characters.";
@@ -1381,12 +1412,16 @@ export class ChatPage {
       ? [this.el("span", { class: "who", title: this.expertTitle(expert) }, this.expertName(expert)), this.el("span", { class: "tag" }, this.sellers.has(expert.pubkey) ? "Community expert" : "Expert"),
         this.el("span", { class: "via", title: npubOf(e.pubkey) }, "asked by " + this.displayName(e.pubkey))]
       : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
+    const files = this.files.attachments(e, this.room?.channel ?? "");
+    const stamp = this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
+    // A separate Sending line would move the preview down when a bottom-pinned chat gets the relay echo.
+    const sendingFile = files && out?.state === "pending";
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
-        this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }))),
+        sendingFile ? this.el("span", { class: "sending-file", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
       this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
-      this.files.attachments(e, this.room?.channel ?? ""));
-    this.outStatus(row, out);
+      files);
+    if (!sendingFile) this.outStatus(row, out);
     return row;
   }
 
@@ -1679,6 +1714,7 @@ export class ChatPage {
     this.env.timers.clearTimeout(this.expiryTimer);
     this.env.doc.removeEventListener("click", this.dismissOutside, true);
     this.env.doc.removeEventListener("keydown", this.escapePanel);
+    this.env.doc.removeEventListener("visibilitychange", this.onVisibility);
     if (this.addTeam) this.addTeam.disabled = true;
     this.env.timers.clearTimeout(this.starterTimer);
     this.connect?.stop();
@@ -1733,6 +1769,7 @@ export class ChatPage {
       this.sellers.set(pubkey, e);
       fresh.push(e);
     }
+    this.updateHandles();
     this.communityReady = true;
     if (this.communitySearch || this.panel === "members") this.renderHeaderQuietly();
     this.refreshComposer();
@@ -1749,22 +1786,47 @@ export class ChatPage {
     return this.names.get(e.pubkey) ?? e.name;
   }
 
-  /** The @handle: from the marketplace name, unless it is empty or another expert's; then the catalog id. */
-  expertHandle(e: Expert): string {
-    // A public profile cannot claim an official handle or redirect a mention by copying a name.
-    if (this.sellers.has(e.pubkey)) {
-      const slug = handleFor(this.expertName(e)) ?? "expert";
-      const suffix = e.pubkey.slice(0, 12);
-      const handle = slug.slice(0, 17) + "-" + suffix;
-      return this.official().some(x => this.expertHandle(x) === handle)
-        || [...this.sellers.keys()].some(key => key !== e.pubkey && key.startsWith(suffix)) ? e.id : handle;
+  private handleOwners = new Map<string, string>();
+  private communityTags = new Map<string, string>();
+
+  private updateHandles(): void {
+    const reserved = new Set(this.official().flatMap(e => [e.id, this.expertHandle(e)]));
+    const rostered = new Set<string>();
+    for (const roster of this.rosters.values()) {
+      for (const [key, line] of roster) if (readRoster(line)?.action === "added") rostered.add(key);
     }
+    const names = new Map<string, string>();
+    for (const e of this.sellers.values()) {
+      if (this.available(e) || rostered.has(e.pubkey)) names.set(e.pubkey, this.expertName(e));
+    }
+    // Allocation needs a scratch map for collisions within the batch. Discovery alone
+    // must not permanently reserve names, including temporary short-npub labels.
+    this.communityTags = communityHandles(names, reserved, new Map(this.handleOwners));
+    const before = this.handleOwners.size;
+    for (const key of rostered) {
+      const e = this.sellers.get(key) ?? this.official().find(x => x.pubkey === key);
+      if (!e) continue;
+      const tag = this.expertHandle(e);
+      if (handleFor(tag) === tag && !this.handleOwners.has(tag)) this.handleOwners.set(tag, key);
+    }
+    if (this.handleOwners.size !== before) {
+      try {
+        this.env.local.setItem(this.expertsKey() + ":handles", JSON.stringify(Object.fromEntries(this.handleOwners)));
+      } catch { /* Keep the page-local pins even if storage is full. */ }
+    }
+  }
+
+  /** Official names and catalog ids take priority over community profiles. */
+  expertHandle(e: Expert): string {
+    if (this.sellers.has(e.pubkey)) return this.communityTags.get(e.pubkey) ?? e.id;
     const own = (x: Expert) => {
       const n = this.names.get(x.pubkey);
       return (n != null ? handleFor(n) : null) ?? x.id;
     };
     const h = own(e);
     if (h === e.id) return h;
+    const owner = this.handleOwners.get(h);
+    if (owner && owner !== e.pubkey) return e.id;
     return this.official().some((x) => x !== e && (own(x) === h || x.id === h)) ? e.id : h;
   }
 
@@ -1836,6 +1898,7 @@ export class ChatPage {
     const gone = before.filter((e) => !after.includes(e));
     if (drop) for (const e of gone) void this.dropExpertHere(channel, e, false);
     if (after.length !== before.length || gone.length) {
+      this.updateHandles();
       if (this.room?.channel === channel) {
         this.renderHeaderQuietly();
         this.refreshComposer();
@@ -2135,7 +2198,7 @@ export class ChatPage {
     // A key in a browser extension cannot ask experts here (send ignores mentions): no hint to.
     if (!first || !this.secretKey) return "Message " + this.teamLabel(this.teams.find(t => t.channel === channel), channel);
     return added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel) ? "Ask " + this.expertName(added[0]!)
-      : "Message or @" + this.expertHandle(first);
+      : "Message";
   }
 
   /** The box's hint again (a name loaded, an expert came or went) without rebuilding it: the draft stays. */
@@ -2289,7 +2352,6 @@ export class ChatPage {
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    const n = this.official().length;
     return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
       this.el("h2", {}, "Ask an expert"),
       this.el("p", {}, "Get a second opinion on code, security or research."),
@@ -2299,6 +2361,6 @@ export class ChatPage {
         this.renderRoomHeader();
         this.header.querySelector<HTMLElement>("#experts-panel")?.scrollIntoView?.({ block: "nearest" });
         this.header.querySelector<HTMLElement>("#experts-panel button")?.focus();
-      } }, n === 1 ? "Browse experts" : "Browse " + n + " experts"));
+      } }, "Browse experts"));
   }
 }

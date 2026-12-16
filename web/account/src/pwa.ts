@@ -23,22 +23,31 @@ export function installButton(win: Window): HTMLButtonElement {
     dialog.close();
   });
   const install = h(doc, "button", { type: "button", class: "btn primary" }, "Install");
-  const dialog = h(doc, "dialog", { class: "install-guide", "aria-labelledby": "install-title" },
-    h(doc, "h2", { id: "install-title" }, "Install Maxplayer Chat"),
-    h(doc, "p", {}, "Back up your key first in My account → Settings. You may need to sign in again, especially on iPhone or iPad. Never share your secret key."),
-    h(doc, "a", { href: "/account" }, "My account"),
-    h(doc, "p", {}, ios ?
-      (iosOther ? "Open this page in Safari first. " : "") +
-      "In Safari, tap Share, then Add to Home Screen. Turn on Open as Web App if shown, then tap Add." :
-      safari ? "In Safari, choose File → Add to Dock." : "Select Install to continue in your browser."),
-    h(doc, "div", { class: "row" }, install, h(doc, "button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close")));
+  const steps = h(doc, "div", { class: "install-steps" });
   if (ios) {
-    const diagram = doc.querySelector<HTMLTemplateElement>("#ios-steps");
-    if (diagram) dialog.insertBefore(diagram.content.cloneNode(true), dialog.lastChild);
+    if (iosOther) steps.append(h(doc, "p", {}, "Open this page in Safari first."));
+    const icons = doc.querySelector<HTMLTemplateElement>("#ios-steps")?.content.querySelectorAll("svg");
+    steps.append(
+      h(doc, "ol", {},
+        h(doc, "li", {}, icons?.[0]?.cloneNode(true), "Tap Share"),
+        h(doc, "li", {}, icons?.[1]?.cloneNode(true), "Add to Home Screen")),
+      h(doc, "p", {}, "Turn on Open as Web App if shown. Tap Add."));
+  } else if (safari) {
+    steps.append(h(doc, "p", {}, "In Safari, choose ", h(doc, "strong", {}, "File → Add to Dock"), "."));
   }
+  const close = h(doc, "button", { type: "button", class: "btn", onclick: () => dialog.close() }, "Close");
+  const dialog = h(doc, "dialog", { class: "install-guide", "aria-labelledby": "install-title", "aria-describedby": "install-backup" },
+    h(doc, "h2", { id: "install-title" }, h(doc, "img", { src: "/app-192.png", alt: "", width: 44, height: 44 }), "Install Maxplayer Chat"),
+    h(doc, "p", { id: "install-backup" }, "Back up your key in ",
+      h(doc, "a", { href: "/account" }, "My account"), " → Settings.",
+      h(doc, "span", {}, ios ? "You may need it to sign in again. Never share it." : "Never share your secret key.")),
+    steps, h(doc, "div", { class: "install-actions" }, close, install));
   doc.body.appendChild(dialog);
   button.onclick = () => {
     install.hidden = !pending;
+    steps.hidden = !!pending || !steps.childElementCount;
+    close.textContent = pending ? "Cancel" : "Got it";
+    close.className = pending ? "btn" : "btn primary";
     dialog.showModal();
   };
   install.onclick = async () => {
@@ -52,7 +61,7 @@ export function installButton(win: Window): HTMLButtonElement {
   return button;
 }
 
-export async function registerChatWorker(win: Window): Promise<void> {
+export async function registerChatWorker(win: Window, standalone: boolean): Promise<void> {
   const sw = win.navigator.serviceWorker;
   if (!sw) return;
   const registration = await sw.register("/chat-worker.js", { scope: "/chat", updateViaCache: "none" });
@@ -60,6 +69,12 @@ export async function registerChatWorker(win: Window): Promise<void> {
   let notice: HTMLElement | undefined;
   function offer(worker: ServiceWorker) {
     if (!registration.active || worker.state !== "installed") return;
+    // The worker serves a cached shell. Make the next navigation fresh without
+    // interrupting drafts or uploads in this tab (or reloading any other client).
+    if (!standalone) {
+      worker.postMessage("activate");
+      return;
+    }
     notice?.remove();
     const reload = h(doc, "button", { type: "button", class: "btn sm primary" }, "Reload");
     notice = h(doc, "div", { class: "chat-update", role: "status" }, "Update available", reload,

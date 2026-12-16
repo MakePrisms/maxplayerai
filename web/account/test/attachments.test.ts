@@ -251,6 +251,31 @@ test("a refused upload turns its chip red with the relay's reason; nothing is po
   }
 });
 
+test("a pending image uses the timestamp slot instead of adding a line below the preview", async () => {
+  const { h, page } = await open();
+  try {
+    // Inspect the pending row before the relay echoes the message or acknowledges it.
+    const pending: { row?: Element } = {};
+    h.relay.refuse = (e) => {
+      if (e.kind === 9) pending.row = h.q(".msg.pending");
+      return null;
+    };
+    paste(h, [new File([png() as BlobPart], "cat.png", { type: "image/png" })]);
+    await h.until(() => ready(h, 1), "image ready");
+    submit(h.q("form.send"));
+    await h.until(() => !!h.root.querySelector(".msg:not(.pending) .image-frame"), "image confirmed");
+    const { row } = pending;
+    assert.ok(row);
+    assert.ok(row.querySelector(".image-frame"));
+    assert.equal(row.querySelector(".meta [role=status] span")?.textContent, "Sending…");
+    assert.equal(row.querySelector(".meta time")?.textContent, h.q(".msg .meta time").textContent);
+    assert.equal(row.querySelector(":scope > .status"), null);
+    assert.ok(!h.text().includes("Sending…"));
+  } finally {
+    page.stop();
+  }
+});
+
 test("a refused message with files shows the reason and Retry, which posts the same files again", async () => {
   const { h, page } = await open();
   try {

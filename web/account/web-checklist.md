@@ -13,11 +13,18 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
 - [ ] Select a less recent team, close and relaunch. Open a different team link.
   Check the picker, back navigation via account links, landscape safe areas, keyboard,
   scrolling and sending. Pending invites should never open automatically.
+- [ ] On a home-indicator iPhone, open the installed chat and focus Message. With the
+  keyboard raised, leave only the composer’s 12px padding above the keyboard toolbar.
+  Dismiss it while keeping focus, then rotate and repeat. The home indicator must
+  stay clear when the keyboard is down; pinch zoom must release keyboard sizing.
 - [ ] After worker activation, go offline and reload /chat. Expect an offline screen,
   not account navigation or stored history. Restore connectivity and verify recovery.
   Repeat while composing in a room; check disabled sends, unsent text, missed messages
   and no duplicates. Sign out and check session drafts are removed.
-- [ ] Keep two chat tabs open across a second build. Return to the foreground, defer
-  the update, then reload on request. Verify only the requesting tab reloads and its
-  text draft survives. Check Cache Storage for only the new static shell; test a failed
+- [ ] Keep two normal chat tabs open across a second build. Return to the foreground.
+  Neither should prompt or reload automatically. Verify the next manual refresh uses
+  the new build and the other tab keeps its draft.
+- [ ] With only the installed app open, deploy another build. Defer the update, then
+  reload on request after returning to the foreground. Verify the text draft survives.
+  Check Cache Storage for only the new static shell; test a failed
   install with a mismatched asset and verify the previous shell remains usable.

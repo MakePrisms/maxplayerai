@@ -151,6 +151,8 @@ test("only chat advertises the standalone app and its icons fit the declared siz
     return png.readUInt32BE(16) + "x" + png.readUInt32BE(20);
   };
   assert.equal(size("/apple-touch-icon.png"), "180x180");
+  const dock = app.icons.find(i => i.purpose === "maskable" && i.sizes === "1024x1024");
+  assert.equal(size(dock.src), "1024x1024");
   for (const purpose of ["any", "maskable"]) {
     for (const sizes of ["192x192", "512x512"]) {
       const icon = app.icons.find(i => i.purpose === purpose && i.sizes === sizes);
@@ -182,7 +184,7 @@ test("built worker only precaches pinned shell files and bypasses private reques
   const paths = ["/chat", "/chat.js" + stamp, "/account.css" + stamp, "/manifest.webmanifest",
     "/fonts/instrument-sans-normal-latin.woff2", "/fonts/work-sans-italic-logo.woff2",
     "/favicon-32.png", "/apple-touch-icon.png", "/app-192.png", "/app-512.png",
-    "/app-192-maskable.png", "/app-512-maskable.png"];
+    "/app-192-maskable.png", "/app-512-maskable.png", "/app-1024-maskable.png"];
   assert.deepEqual(files.map(r => r.url).sort(), paths.map(path => origin + path).sort());
   for (const file of files) {
     assert.match(file.integrity, /^sha256-/);

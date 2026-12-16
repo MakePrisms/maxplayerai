@@ -111,7 +111,7 @@ test("experts: add Advisor from the header; @advisor goes to Advisor alone; its 
   assert.match(h.q("#experts-panel").textContent!, /Experts only see messages you address to them/);
   h.button("Add Advisor").click();
   await added(h);
-  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @advisor");
+  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message");
   // Everyone in the team is told, in a line of its own, that Advisor is an expert and not a member.
   await h.until(() => lines(h).some((t) => t === "You added Advisor as an expert. It is not a member: it sees only messages that mention @advisor."), "the roster line");
   const line = h.relay.events.find((e) => e.kind === 9 && e.tags.some((t) => t[0] === "expert_roster"))!;
@@ -234,7 +234,7 @@ test("experts: named and described as on the marketplace (profile name and about
   assert.doesNotMatch(card.textContent!, /OpenCode|openrouter\/|Runs on/);
   h.button("Add opus-mp").click();
   await added(h);
-  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @opus-mp");
+  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message");
   await h.until(() => lines(h).some((t) => t?.startsWith("You added opus-mp as an expert. It is not a member")), "the roster line");
   say(h, "@advisor not the handle any more");
   say(h, "@opus-mp is this sound?");
@@ -281,7 +281,7 @@ test("experts: another member's roster line, however old, adds the expert here t
     ] });
   await added(h);
   assert.equal(h.q("#members-toggle").textContent, "2 members and 1 expert");
-  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message or @advisor");
+  assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message");
   say(h, "@advisor what do you think?");
   await h.until(() => rows(h).some((r) => r.text === "Noted: what do you think?" && !r.cls.includes("pending")), "my own answer", 8000);
   // The other member removes Advisor: it goes for me too, and my session with it is closed.
@@ -402,7 +402,7 @@ test("community: search, back, explicit mention only, private answer, reload and
   });
   let active = page;
   try {
-    const handle = "@pixel-" + market.seller.slice(0, 12);
+    const handle = "@pixel";
     h.button("Add an expert").click();
     assert.equal(h.qa(".expert-card").length, 0);
     h.button("All experts").click();
@@ -423,6 +423,7 @@ test("community: search, back, explicit mention only, private answer, reload and
     h.button("All experts").click();
     h.button("Add Pixel " + handle).click();
     await added(h);
+    assert.equal((h.q("#compose") as HTMLTextAreaElement).placeholder, "Message");
     say(h, "team only");
     await h.until(() => rows(h).some(r => r.text === "team only" && !r.cls.includes("pending")), "normal message");
     say(h, handle + " review the layout");
@@ -465,8 +466,8 @@ test("community: a copied official name cannot intercept an official mention", a
   try {
     h.button("Add an expert").click();
     h.button("All experts").click();
-    const handle = "@advisor-" + market.seller.slice(0, 12);
-    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === handle), "distinct handle");
+    await h.until(() => h.qa(".expert-handle").some(x => /^@advisor-[0-9]{4}$/.test(x.textContent!)), "distinct handle");
+    const handle = h.q(".expert-handle").textContent!;
     h.button("Add Advisor " + handle).click();
     await added(h);
     say(h, "@advisor official only");
@@ -484,7 +485,7 @@ test("community: Retry rechecks free availability and never stores a local roste
     h.button("Add an expert").click();
     h.button("All experts").click();
     await h.until(() => h.qa(".expert-card strong").some(x => x.textContent === "Pixel"), "free seller");
-    h.button("Add Pixel @pixel-" + market.seller.slice(0, 12)).click();
+    h.button("Add Pixel @pixel").click();
     await h.until(() => !!h.qa(".msg.roster.failed").length, "refused add");
     h.relay.refuse = null;
     const update = (tags: string[][], at: number) => h.relay.inject(finalizeEvent({ kind: 30340, created_at: at,
@@ -507,4 +508,31 @@ test("community: Retry rechecks free availability and never stores a local roste
     assert.equal(page.addedExperts(TEAM)[0]?.pubkey, market.seller);
     assert.equal((page as any).localExperts(TEAM).length, 0);
   } finally { page.stop(); }
+});
+
+test("community: a new seller cannot inherit a rostered mention after reload", async () => {
+  const { h, page, market, reopen, me } = await open({ experts: () => [], profile: "Pixel", heartbeat: free });
+  let active = page;
+  try {
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-handle").some(x => x.textContent === "@pixel"), "original");
+    const pins = () => JSON.parse(h.env.local.getItem(EXPERTS_KEY + ":" + me + ":handles") ?? "{}");
+    assert.deepEqual(pins(), {});
+    h.button("Add Pixel @pixel").click();
+    await added(h);
+    assert.equal(pins().pixel, market.seller);
+    page.stop();
+    h.relay.events = h.relay.events.filter(e => e.pubkey !== market.seller);
+    const other = generateSecretKey();
+    h.relay.events.push(
+      finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Pixel" }) }, other),
+      finalizeEvent({ kind: 30340, created_at: T, tags: [["d", "maxplayer-seller"], ...free], content: "" }, other));
+    active = reopen();
+    await h.until(() => !!h.root.querySelector("#compose"), "reload");
+    h.button("Add an expert").click();
+    h.button("All experts").click();
+    await h.until(() => h.qa(".expert-card strong").some(x => x.textContent === "Pixel"), "new seller");
+    assert.match(h.q(".expert-handle").textContent!, /^@pixel-[0-9]{4}$/);
+  } finally { active.stop(); }
 });

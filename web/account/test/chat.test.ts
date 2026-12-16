@@ -933,7 +933,7 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
     // One action, beside the invite: browse, not a default expert.
     assert.equal(h.qa(".expert-offer button").length, 1);
     assert.equal(h.qa("#experts-panel").length, 0);
-    h.button("Browse " + EXPERTS.length + " experts").click();
+    h.button("Browse experts").click();
     assert.equal(h.qa("#experts-panel .expert-card").length, EXPERTS.length);
     // Short visible label; the accessible name says which expert.
     assert.deepEqual([...new Set(h.qa("#experts-panel .expert-card button").map((b) => b.textContent))], ["Add"]);
@@ -1425,10 +1425,12 @@ test("a draft stays in its team through disconnection and clears on send", async
   page.open(TEAM);
   assert.equal(box().value, "still typing");
   h.relay.dropAll();
-  await h.until(() => /Reconnecting/.test(h.text()), "offline");
+  await h.until(() => h.q<HTMLButtonElement>("#send-button").disabled, "offline");
+  assert.ok(h.q(".conn").hidden, "a brief standalone reconnect stays quiet");
   assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
   submit(h.q("form.send"));
   assert.equal(box().value, "still typing");
+  assert.match(h.q(".conn").textContent ?? "", /Reconnecting/, "an attempted send explains the block");
   await h.until(() => !h.q<HTMLButtonElement>("#send-button").disabled, "reconnected");
   submit(h.q("form.send"));
   assert.equal(h.env.session.getItem("maxplayer-draft:" + w.me + ":" + TEAM), null);
@@ -1446,4 +1448,47 @@ test("cold offline launch stays on the cached page and resumes once online", asy
   h.window.dispatchEvent(new h.window.Event("online"));
   await h.until(() => h.navigated.length === 1, "resume");
   assert.deepEqual(h.navigated, ["/"]);
+});
+
+test("installed chat: background time does not trigger a banner; foreground retries once and warns if still down", async () => {
+  let down = false, attempts = 0;
+  const { h, page } = await world({ standalone: true, hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
+    const connect = h.relay.factory;
+    h.relay.factory = url => {
+      attempts++;
+      if (down) throw new Error("offline");
+      return connect(url);
+    };
+  } });
+  const visibility = (value: "visible" | "hidden") => {
+    Object.defineProperty(h.window.document, "visibilityState", { configurable: true, value });
+    h.window.document.dispatchEvent(new h.window.Event("visibilitychange"));
+  };
+  try {
+    await h.until(() => !!h.root.querySelector("#compose"), "room");
+    const line = h.q(".conn");
+    const initial = attempts;
+    visibility("hidden");
+    visibility("visible");
+    assert.equal(attempts, initial, "leave a healthy socket alone");
+    visibility("hidden");
+    down = true;
+    h.relay.dropAll();
+    // The first three retries span 1 + 2 + 4 seconds, longer than the grace period.
+    await h.until(() => attempts >= initial + 3, "background retries");
+    assert.ok(line.hidden, "no banner on waking");
+    const before = attempts;
+    visibility("visible");
+    assert.equal(attempts, before + 1, "retry now instead of waiting out backoff");
+    assert.ok(line.hidden, "give the foreground connection time to recover");
+    await h.until(() => !line.hidden, "persistent outage");
+    assert.match(line.textContent ?? "", /Reconnecting/);
+    down = false;
+    visibility("hidden");
+    visibility("visible");
+    await h.until(() => !h.q<HTMLButtonElement>("#send-button").disabled, "reconnected");
+    assert.ok(line.hidden);
+    assert.equal(h.relay.sockets.filter(s => s.authed).length, 2);
+  } finally { page.stop(); }
 });
