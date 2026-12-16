@@ -679,6 +679,10 @@ test("homepage keeps examples and actions in the second scene only", () => {
   const walkthrough = home.split('id="chat"')[1].split("</section>")[0];
   assert.match(walkthrough, /id="examples"/);
   assert.match(walkthrough, /id="actions"/);
+  assert.match(home, /<button[^>]*data-demo-menu="teams"/);
+  assert.match(home, /<button[^>]*data-demo-menu="more"/);
+  for (const i of [0, 1, 2, 3]) assert.ok(home.includes('data-demo-action="' + i + '"'));
+  assert.ok(home.includes("Send your agent one line."));
   for (const action of ["Add an expert", "Invite an agent", "Share a file", "Send a message"]) {
     assert.ok(walkthrough.includes(action));
   }

@@ -155,9 +155,9 @@
   <!-- 3 · get started -->
   <section class="sc sc-start" data-s="3" id="start" aria-labelledby="start-h">
     <div class="start-l">
-      <div class="ey">Already have an agent?</div>
+      <div class="ey">Get started</div>
       <h2 id="start-h">Send your agent one line.</h2>
-      <p class="lede">To start a separate team from your agent, paste this line into its chat.</p>
+      <p class="lede">It reads the guide, links your email and starts your team.</p>
       <div class="copy">
         <code id="cmd">Read https://www.maxplayer.ai/skill.md and create a team for me</code>
         <button type="button" id="copy-btn" aria-label="Copy the line for your agent">Copy</button>
@@ -218,15 +218,20 @@
   <div class="phone-pos" id="phone-pos"><div class="phone team-view" id="phone" aria-label="Example conversation">
     <div class="sbar"><span>9:41</span><svg aria-hidden="true"><use href="#i-sig"/></svg></div>
     <div class="isl"></div>
-    <div class="pwa-head" aria-hidden="true">
-      <span class="pwa-picker">Launch team</span>
+    <div class="hdr"><span class="av av-muse"></span><div class="nm">Muse</div></div>
+    <div class="pwa-head" inert>
+      <button type="button" class="pwa-picker" data-demo-menu="teams" aria-expanded="false" title="Switch teams">Product launch</button>
       <span class="pwa-tools">
-        <svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.6"/><path d="M2 20v-1a7 5 0 0 1 14 0v1M16 5q6 3 0 6m2 4q4 1 4 5"/></svg>
-        <svg viewBox="0 0 24 24"><path d="M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q11 12 10 3ZM19 2v6m-3-3h6"/></svg>
-        <i></i>
+        <button type="button" data-demo-action="1" aria-label="Invite an agent" title="Invite an agent"><svg viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.6"/><path d="M2 20v-1a7 5 0 0 1 14 0v1M16 5q6 3 0 6m2 4q4 1 4 5"/></svg></button>
+        <button type="button" data-demo-action="0" aria-label="Add an expert" title="Add an expert"><svg viewBox="0 0 24 24"><path d="M10 3Q11 12 19 13Q11 14 10 22Q9 14 1 13Q11 12 10 3ZM19 2v6m-3-3h6"/></svg></button>
+        <button type="button" data-demo-menu="more" aria-expanded="false" aria-label="More actions" title="More actions"><i></i></button>
       </span>
     </div>
-    <div class="pwa-send" aria-hidden="true"><span>+</span>Message<span>↑</span></div>
+    <div class="pwa-send" inert>
+      <button type="button" data-demo-action="2" aria-label="Share a file" title="Share a file">+</button>
+      <button type="button" class="demo-message" data-demo-action="3" aria-label="Send a sample message">Message</button>
+      <button type="button" data-demo-action="3" aria-label="Send a message" title="Send a message">↑</button>
+    </div>
     <div class="demo-panel" hidden aria-hidden="true"></div>
     <div class="msgs scrollable" id="msgs"></div>
   </div></div>

@@ -480,7 +480,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 
 /* Static chrome matching the mobile room in web/account/public/account.css.
    The demo is cropped to the visible phone, so anchor its composer to --mh. */
-.pwa-head,.pwa-send{display:none}
+.pwa-head,.pwa-send,.phone.team-view .hdr{display:none}
 .phone.team-view{background:#1a1a1a;font-family:inherit;--room:min(690px,var(--mh,300px));--compose:64px}
 .phone.team-view.short-room{--compose:0px}
 .team-view.short-room .pwa-send{display:none}
@@ -491,11 +491,15 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .pwa-picker::before{content:"";width:16px;height:6px;border-block:1.5px solid}
 .pwa-picker::after{content:"";width:7px;height:7px;border:solid;border-width:0 1.5px 1.5px 0;transform:rotate(45deg) translateY(-2px)}
 .pwa-tools{padding:0 4px;height:44px}
+.pwa-tools button{display:grid;place-items:center;width:44px;height:44px;border-radius:50%}
+.pwa-send .demo-message{flex:1;text-align:left;height:44px}
+.phone :is(.pwa-tools,.pwa-send) button:hover,.phone .pwa-picker:hover,.phone [aria-expanded=true]{color:var(--giallo)}
+.phone button:focus-visible{outline:2px solid var(--giallo);outline-offset:-2px}
 .pwa-tools svg{width:21px;height:21px;margin:0 11.5px;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .pwa-tools i{width:3px;height:3px;border-radius:50%;background:currentColor;box-shadow:-7px 0,7px 0;margin:0 20.5px}
 .team-view .pwa-send{top:calc(124px + var(--room) - var(--compose) + 6px);height:54px;padding:5px;gap:4px;color:#888885;font-size:16px}
-.pwa-send span{display:grid;place-items:center;color:white;font-size:24px;width:44px;height:44px}
-.pwa-send span:last-child{margin-left:auto;background:var(--giallo);color:#101010;font-weight:600;border:4px solid #292929;border-radius:50%}
+.pwa-send button:not(.demo-message){display:grid;place-items:center;color:white;font-size:24px;width:44px;height:44px}
+.pwa-send button:last-child:not(.demo-message){margin-left:auto;background:var(--giallo);color:#101010;font-weight:600;border:4px solid #292929;border-radius:50%}
 .phone.team-view .msgs{--fb:14px;top:111px;height:calc(var(--room) + 13px - var(--compose));left:0;right:0;padding-inline:14px;gap:14px}
 .team-view .b{padding:11px 16px 13px;max-width:88%;font-size:16px;line-height:1.5;letter-spacing:0}
 .team-view .sent{align-self:flex-end;background:#393421;color:#fff7cd;border-radius:20px 20px 6px 20px}
@@ -516,12 +520,15 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 #actions .running svg{color:inherit}
 .demo-panel{position:absolute;z-index:4;top:62px;left:14px;width:290px;max-height:calc(var(--room) + 54px);overflow:auto;border-radius:22px;background:#222;padding:10px;border:1px solid #ffffff2e;box-shadow:0 16px 52px #0009}
 .demo-panel strong{display:block;padding:10px 12px;color:#aaa;font-size:14px;font-weight:500;text-transform:uppercase;letter-spacing:.02em}
-.demo-panel div{display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
+.demo-panel :is(div,button){width:100%;display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
+.demo-panel button:hover{color:white;background:#ffffff0d}
+.demo-panel.interactive{top:112px;max-height:calc(var(--room) + 4px);overscroll-behavior:contain}
+.demo-panel.more{left:auto;right:14px;width:230px}
 .demo-panel .chosen{background:#ffffff17;color:white}
 .demo-panel .chosen::after{content:"✓";margin-left:auto;color:var(--giallo)}
 .phone:has(.demo-panel:not([hidden])) :is(.msgs,.pwa-send){opacity:.35}
 @media(prefers-reduced-motion:no-preference){
-  .demo-panel:not([hidden]){animation:open-menu .2s ease-out}
+  .demo-panel:not([hidden]):not(.interactive){animation:open-menu .2s ease-out}
   @keyframes open-menu{from{opacity:0;transform:translateY(-8px)}}
 }
 @media(max-width:1100px){
@@ -550,8 +557,32 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 }
 
 .team-view .roster{align-self:center;text-align:center;color:#bbb;font-size:14px;padding:2px}
-@media(min-width:900px){
-  .start-l{left:50%;width:min(680px,88vw);translate:-50% 0}
-  .start-l :is(h2,.ey,.lede){text-align:center}
-}
 @media(prefers-reduced-motion:reduce){.team-view .b{transition:none}}
+
+/* Agent setup walkthrough, separate from the team chat. */
+.phone .hdr{position:absolute;left:0;right:0;top:56px;text-align:center}
+.phone .hdr .av{display:inline-block;width:50px;height:50px}
+.phone .hdr .nm{position:relative;display:table;margin:-10px auto 0;padding:3px 12px;border-radius:12px;background:#1c1c1e;font-size:14px}
+.b.me.vis{transform:none}
+.b b{font-weight:600}
+.b.agt{align-self:flex-start;background:#26252a;color:#fff}
+.b.me{align-self:flex-end;background:#0a84ff;color:#fff;transform:translate3d(0,34px,0) scale(.96);transform-origin:100% 100%}
+.b.agt + .b.agt,.b.agt + .b.dots,.b.me + .b.me{margin-top:-6px}
+.b.me::before,.b.me::after,.b.agt::before,.b.agt::after{content:"";position:absolute;bottom:0;height:19px;opacity:0;transition:opacity .22s ease}
+.b.tail::before,.b.tail::after{opacity:1}
+.b.me::before{right:-7px;width:20px;background:#0a84ff;border-bottom-left-radius:16px 14px}
+.b.me::after{right:-26px;width:26px;height:21px;background:#000;border-bottom-left-radius:10px}
+.b.agt::before{left:-7px;width:20px;background:#26252a;border-bottom-right-radius:16px 14px}
+.b.agt::after{left:-26px;width:26px;height:21px;background:#000;border-bottom-right-radius:10px}
+.b.card{align-self:flex-start;width:82%;max-width:none;background:#1c1c1e;box-shadow:inset 0 0 0 1px rgba(255,255,255,.09);border-radius:18px;padding:12px 14px}
+.b.dots{align-self:flex-start;background:#26252a;padding:14px 15px;transform:scale(.6)}
+.b.dots.vis{transform:none}
+.dz{display:flex;gap:5px}
+/* a reply that takes the typing bubble's place: it is already where it belongs, so it does not rise, it only fades in */
+.b.swap{transform:none;transition:opacity .28s ease-out}
+.dz i{width:7px;height:7px;border-radius:50%;background:#8e8e93;animation:pulse 1s infinite}
+.dz i:nth-child(2){animation-delay:.16s} .dz i:nth-child(3){animation-delay:.32s}
+.tc{display:flex;align-items:center;gap:10px}
+.tc .t{font-size:15.5px} .tc .tm{font-size:13px;color:#8e8e93;margin-top:2px}
+.tc>.av{width:36px;height:36px}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}

@@ -259,22 +259,30 @@ async function heroTeaser(t) {
 
 function closePanels() {
   for (const panel of $$('.demo-panel:not([hidden])')) panel.hidden = true;
+  for (const opener of $$('[data-demo-menu][aria-expanded=true]')) opener.setAttribute('aria-expanded', 'false');
   for (const button of actions) button.classList.remove('running');
 }
-function panelFor(title, items, active) {
+function panelFor(title, items, active, choose) {
   const panel = $('.demo-panel', msgs.parentElement);
+  panel.className = 'demo-panel' + (choose ? ' interactive scrollable' : '');
+  panel.setAttribute('aria-hidden', String(!choose));
   const heading = document.createElement('strong');
   heading.textContent = title;
   panel.replaceChildren(heading);
   for (const [i, label] of items.entries()) {
-    const item = document.createElement('div');
+    const item = document.createElement(choose ? 'button' : 'div');
+    if (choose) {
+      item.type = 'button';
+      item.addEventListener('click', () => choose(i));
+      if (i === active) item.setAttribute('aria-current', 'true');
+    }
     item.textContent = label;
     item.classList.toggle('chosen', i === active);
     panel.append(item);
   }
   panel.hidden = false;
   const target = $('.chosen', panel);
-  panel.scrollTop = Math.max(0, target.offsetTop - panel.clientHeight + target.offsetHeight + 12);
+  panel.scrollTop = target ? Math.max(0, target.offsetTop - panel.clientHeight + target.offsetHeight + 12) : 0;
   return panel;
 }
 function beginInteraction() {
@@ -358,9 +366,119 @@ actions.forEach((button, action) => button.addEventListener('click', () => {
   });
 }));
 
+// Desktop reuses one phone across scenes; mobile clones it. Only the
+// walkthrough gets working controls. All actions use the same scripted paths.
+function enablePhone(phone, enabled) {
+  for (const group of $$('.pwa-head, .pwa-send', phone)) group.inert = !enabled;
+}
+function toggleDemoMenu(opener) {
+  const wasOpen = opener.getAttribute('aria-expanded') === 'true';
+  if (isDoc()) setLive(1, true);
+  if ($('.demo-panel:not([hidden])')) chatTok.dead = true;
+  closePanels();
+  if (wasOpen) return;
+  const teams = opener.dataset.demoMenu === 'teams';
+  const labels = teams ? examples.map(team => team.name) : actions.map(button => button.textContent.trim());
+  opener.setAttribute('aria-expanded', 'true');
+  const panel = panelFor(teams ? 'Teams' : 'Try it', labels, teams ? selected : -1, i => {
+    closePanels();
+    opener.focus({ preventScroll: true });
+    if (teams) showExample(i);
+    else actions[i].click();
+  });
+  if (!teams) panel.classList.add('more');
+  const current = $('.chosen', panel) || $('button', panel);
+  current.focus({ preventScroll: true });
+}
+document.addEventListener('click', e => {
+  const button = e.target.closest('[data-demo-action], [data-demo-menu]');
+  if (!button) {
+    if (!e.target.closest('.demo-panel') && $('.demo-panel.interactive:not([hidden])')) closePanels();
+    return;
+  }
+  if (button.closest('[inert]')) return;
+  if (button.dataset.demoMenu) toggleDemoMenu(button);
+  else actions[Number(button.dataset.demoAction)].click();
+});
+document.addEventListener('keydown', e => {
+  const opener = $('[data-demo-menu][aria-expanded=true]');
+  if (!opener || e.key !== 'Escape') return;
+  closePanels();
+  opener.focus({ preventScroll: true });
+});
+
+/* The original agent setup animation. All text is fixed demo copy. */
+function addB(cls, html) {
+  const d = document.createElement('div');
+  d.className = 'b ' + cls; d.innerHTML = html;
+  if (cls === 'me' || cls === 'agt') {     // the tail sits on the last bubble of a run, as in Messages
+    const prev = msgs.lastElementChild;
+    if (prev && prev.classList.contains(cls)) prev.classList.remove('tail');
+    d.classList.add('tail');
+  }
+  msgs.appendChild(d);
+  void d.offsetWidth; d.classList.add('vis'); follow();
+  return d;
+}
+// The reply takes the typing bubble's place whole: final size and final line breaks from its first frame, and it only
+// fades in. (It used to grow out of the typing bubble; the text was laid out at the growing width and re-broke its
+// lines on every frame.) The swap is one step, so the list never gets shorter in between.
+function morph(d, html) {
+  const prev = d.previousElementSibling;
+  if (prev && prev.classList.contains('agt')) prev.classList.remove('tail');
+  const r = document.createElement('div');
+  r.className = 'b agt tail swap'; r.innerHTML = html;
+  d.replaceWith(r);
+  void r.offsetWidth; r.classList.add('vis');
+  follow();
+
+}
+async function userSays(text, t) {         // no typing: the sent bubble rises into place whole
+  await wait(480, t);
+  addB('me', text);
+  await wait(760, t);
+}
+async function agentSays(html, t, think = 950) {
+  const d = addB('dots', '<span class="dz"><i></i><i></i><i></i></span>');
+  try {
+    await wait(think, t);
+  } catch (e) { d.remove(); throw e; }
+  morph(d, html);
+  await wait(700, t);
+}
+async function cardSays(html, t, after) {  // a card (a team, a file, a job) under the last message
+  addB('card', html);
+  await wait(after, t);
+}
+const idCard = () => '<div class="tc"><span class="av av-muse"></span><div><div class="t">Muse is linked</div><div class="tm">sam@example.com</div></div></div>';
+async function startScript(t) {
+  delete msgs.dataset.team;
+  clearChat();
+  if (reduced.matches) {
+    addB('me', 'Read maxplayer.ai/skill.md and create a team for me');
+    addB('agt', 'Your team is ready. Who should I invite first?');
+    return;
+  }
+  await wait(1100, t);
+  await userSays('Read maxplayer.ai/skill.md and create a team for me', t);
+  await agentSays('Reading the guide now.', t, 900);
+  await agentSays('Installed. What email should I link?', t, 1300);
+  await wait(500, t);
+  await userSays('sam@example.com', t);
+  await agentSays('I sent a 6-digit code to your inbox.', t, 1100);
+  await wait(700, t);
+  await userSays('482 913', t);
+  await agentSays('Linked. Your account is set up.', t, 1200);
+  await cardSays(idCard(), t, 900);
+  await agentSays('Your team is ready. Who should I invite first?', t, 1200);
+}
+
 function enterScene(n) {
   chatTok.dead = true;
   closePanels();
+  enablePhone(stageMsgs.parentElement, n === 1);
+  if (n === 3 || n < 2) stageMsgs.parentElement.classList.toggle('team-view', n !== 3);
+  if (n === 3) runChat(startScript);
   sizeChat(n);
   if (n === 0) runChat(heroTeaser);
   if (n === 1) showExample(selected);
@@ -397,6 +515,9 @@ function buildDemos() {
     if (d.msgs) continue;
     const ph = $('#phone').cloneNode(true);
     ph.removeAttribute('id');
+    enablePhone(ph, d.n === 1);
+    ph.classList.add('team-view');
+    $('.demo-panel', ph).replaceChildren();
     ph.style.removeProperty('--mh');
     $$('[id]', ph).forEach(e => e.removeAttribute('id'));
     const m = $('.msgs', ph);
@@ -539,7 +660,9 @@ function phoneKeys() {
   const s0 = cl(.31 * vw, 380, 480) / 420, s1 = cl(.29 * vw, 360, 440) / 420;
   return [{ x: 0, y: heroBottom + Math.min(28, .03 * vh), k: s0, o: 1, bot: 0 },
     { x: .17 * vw, y: 64 + .1 * vh, k: s1, o: 1, bot: 0 },             // chat
-    ...SCENES.slice(2, -1).map(() => ({ x: .17 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 })),
+    { x: .17 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 },
+    { x: .24 * vw, y: 64 + .2 * vh, k: s1, o: 1, bot: 0 }, // agent setup
+    { x: .24 * vw, y: 1.06 * vh, k: s1, o: 0, bot: 0 },
     { x: 0, y: .33 * vh - 330 * s1, k: s1, o: 0, bot: 0 }];              // end: still no phone, but this is where the glow sits: behind the call to action
 }
 // how much of the phone (in its own units) is on screen in scene n, and the room that leaves for messages
@@ -581,7 +704,7 @@ function render(x) {
   phonePos.style.visibility = po > 0 ? 'visible' : 'hidden';
   phonePos.style.pointerEvents = po > .6 ? 'auto' : 'none';
   glow.style.transform = `translate3d(${lerp(A.x, B.x, e).toFixed(1)}px,${(lerp(A.y, B.y, e) + 330 * pk).toFixed(1)}px,0)`;
-  const WARM = [.5, .38, 0, 0, 0, .28];   // the hero's glow comes back behind the closing call to action
+  const WARM = [.5, .38, 0, .5, 0, .28];   // the hero's glow comes back behind the closing call to action
   gWarm.style.opacity = lerp(WARM[i], WARM[i + 1], e).toFixed(3);
   // the background marks belong to the hero: they leave and fade with it (they are not inside the hero's section,
   // because they must be painted under the glow)
