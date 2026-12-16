@@ -152,13 +152,26 @@ export class App {
   // ---------------------------------------------------------------- start
 
   async start(): Promise<void> {
+    // The homepage sends only a prefill hint, never consent. Discard the
+    // fragment before loading keys, fetching terms or making any requests.
+    const { location, history } = this.env;
+    const entry = location.hash;
+    const signup = entry.startsWith("#signup=");
+    if (signup || entry === "#signin") history.replaceState(null, "", location.pathname + location.search);
     this.skeleton();
     try {
       this.key = await this.store.load();
     } catch (e) {
       return this.storageRefused(e);
     }
-    if (!this.key) return this.welcome();
+    if (!this.key) {
+      if (entry === "#signin") return this.signInScreen();
+      if (signup) {
+        const email = new URLSearchParams(entry.slice(1)).get("signup") ?? "";
+        return this.signupScreen(email.length <= 254 && looksLikeEmail(email) ? email : "");
+      }
+      return this.welcome();
+    }
     if (this.key.type === "local") {
       this.useSigner(localSigner(this.key.secretKey));
       return this.afterKey();
@@ -442,21 +455,21 @@ export class App {
     return this.finishing();
   }
 
-  private async signupScreen(): Promise<void> {
+  private async signupScreen(prefill = ""): Promise<void> {
     const id = this.skeleton("account");
     let versions: LegalVersions;
     try {
       versions = await fetchVersions(this.env.versionsUrl, this.env.fetch);
     } catch (e) {
       if (!this.current(id)) return;
-      return this.retryScreen("Could not load the Terms", errorText(e), () => void this.signupScreen());
+      return this.retryScreen("Could not load the Terms", errorText(e), () => void this.signupScreen(prefill));
     }
     if (!this.current(id)) return;
     const err = this.errorLine();
     const name = this.el("input", { type: "text", id: "su-name", name: "nickname", autocomplete: "nickname", maxlength: 64, required: true, value: this.draft?.label ?? "" });
-    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? "" });
+    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? prefill });
     const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
-    const submit = this.el("button", { type: "submit", class: "btn primary" }, "Create account");
+    const submit = this.el("button", { type: "submit", class: "btn primary" }, prefill ? "Send code" : "Create account");
     // No key yet on Create account: it is made when the form is sent. A key that is here already
     // (signed in, or a reload during signup) had no account when this form opened, so Back forgets
     // it, after asking once more: a code confirmed meanwhile (another tab, a late answer) made it one.

@@ -31,6 +31,16 @@ document.addEventListener('click', e => {       // a link in the panel, or anywh
 window.addEventListener('keydown', e => { if (e.key === 'Escape') setMenu(false); });
 window.addEventListener('scroll', () => { if (nav.classList.contains('open') && Math.abs(scrollY - menuY) > 24) setMenu(false); }, { passive: true });
 
+// Keep email out of query strings, analytics and server logs. Without
+// script the unnamed field is omitted and the normal account page opens.
+for (const form of $$('.signup')) {
+  form.addEventListener('submit', event => {
+    event.preventDefault();
+    const email = $('input', form).value.trim();
+    location.assign(form.action + '#' + new URLSearchParams({ signup: email }));
+  });
+}
+
 /* ---------- scenes ---------- */
 const SCENES = ['teams', 'tasks', 'try', 'how', 'start', 'faq', 'end'];   // 'end' = the closing call to action and the footer
 const N = SCENES.length;
@@ -945,7 +955,7 @@ window.addEventListener('touchcancel', touchOff, { passive: true });
 const base = () => (tween ? tween.to : Math.round(scrollY / SEG));
 const arrow = d => { if (!jumping) go(base() + d); };
 window.addEventListener('keydown', e => {
-  if (isDoc() || e.metaKey || e.ctrlKey || e.altKey) return;   // a phone-size page: the keys scroll it the usual way
+  if (isDoc() || e.target instanceof HTMLInputElement || e.metaKey || e.ctrlKey || e.altKey) return;   // a phone-size page: the keys scroll it the usual way
   const k = e.key;
   if (k === 'ArrowDown' || k === 'PageDown' || (k === ' ' && !e.shiftKey && !e.target.closest('button,a'))) { e.preventDefault(); arrow(1); }
   else if (k === 'ArrowUp' || k === 'PageUp' || (k === ' ' && e.shiftKey)) { e.preventDefault(); arrow(-1); }

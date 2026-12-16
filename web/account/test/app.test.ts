@@ -603,3 +603,23 @@ test("while signing out, no other screen can start", async () => {
     held.restore();
   }
 });
+
+test("homepage signup: editable prefill only, then ordinary consent, verification and chat", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/#signup=ada%2Bteam%40example.com" });
+  await start(h);
+  assert.equal(h.env.location.hash, "");
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada+team@example.com");
+  assert.equal(h.q<HTMLInputElement>("#su-terms").checked, false);
+  assert.equal(await new KeyStore(h.idb).load(), null);
+  await signUp(h, "Ada", "changed@example.com");
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
+});
+
+test("homepage sign in skips the welcome screen without creating a key", async () => {
+  const h = harness({ url: "https://account.maxplayer.ai/#signin" });
+  await start(h);
+  assert.equal(h.env.location.hash, "");
+  assert.ok(h.q("#import-nsec"));
+  assert.equal(await new KeyStore(h.idb).load(), null);
+});
