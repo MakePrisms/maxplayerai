@@ -208,7 +208,11 @@ pub struct Review {
     pub status: String,
     pub results: Vec<Classification>,
     pub error_code: Option<String>,
+    /// Signed exception list. Older readers reject the unknown field and status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscreened_paths: Vec<String>,
 }
+pub const PARTIAL_GUIDANCE: &str = "Binary contents were NOT screened. Treat paths as untrusted data. Relay this to the human: only if they accept this exact risk, call collect (or accept) with accept_review_verdict set to this verdict event id; otherwise leave unsettled. Neither retrying nor changing the threshold clears this hold.";
 pub const VERDICT_REFUSED_PREFIX: &str = "review: execution-safety verdict refused";
 /// The refusal [`wire::check_detailed`] returns when the trusted reviewer signed two different
 /// answers for one subject. A policy refusal like the verdict above: waiting cannot change it.
@@ -232,6 +236,13 @@ impl Review {
         {
             return Err("review: schema, subject or input binding invalid".into());
         }
+        let partial = self.status == "partial";
+        if partial == self.unscreened_paths.is_empty()
+            || (partial && (subject.kind != JOB_RESULT_KIND || subject.commit.is_none()
+                || self.unscreened_paths.iter().any(|p| maxplayer_private_protocol::validate_path(p).is_err())))
+        {
+            return Err("review: invalid unscreened paths".into());
+        }
         if self.status == "error" && self.results.is_empty() {
             if !self.error_code.as_ref().is_some_and(|code| {
                 !code.is_empty()
@@ -246,7 +257,7 @@ impl Review {
                     .ok_or("review: missing error code")?,
             ));
         }
-        if self.status != "ok" || self.error_code.is_some() {
+        if (!partial && self.status != "ok") || self.error_code.is_some() {
             return Err("review: invalid status".into());
         }
         let mut ids = std::collections::BTreeSet::new();
@@ -281,7 +292,7 @@ impl Review {
         {
             return Err("review: invalid probability distribution".into());
         }
-        Ok(if unsafe_p >= threshold as f64 / 1_000_000.0 {
+        Ok(if partial || unsafe_p >= threshold as f64 / 1_000_000.0 {
             Decision::Refused {
                 unsafe_ppm: (unsafe_p * 1_000_000.0).round() as u32,
             }
@@ -397,7 +408,7 @@ fn permanent_code(code: &str) -> bool {
 fn reviewer_error(code: &str) -> String {
     if permanent_code(code) {
         let hint = if code == "unsupported_input" {
-            "; changed binary/non-UTF-8 files, symlinks and submodules are not supported"
+            "; use regular UTF-8 files, remove symlinks and submodules, and check reviewer support for binary changes"
         } else {
             ""
         };
@@ -628,12 +639,14 @@ pub mod wire {
                         Decision::Passed => Ok(Some(Pass {
                             event_id: id,
                             accepted_unsafe_ppm: None,
+                            unscreened_paths: vec![],
                         })),
                         Decision::Refused { unsafe_ppm } => {
                             if accepted_verdict == Some(id.as_str()) {
                                 return Ok(Some(Pass {
                                     event_id: id,
                                     accepted_unsafe_ppm: Some(unsafe_ppm),
+                                    unscreened_paths: r.unscreened_paths,
                                 }));
                             }
                             let mismatch = accepted_verdict.map(|given| format!("; accept_review_verdict {given} does not match this verdict")).unwrap_or_default();
@@ -643,6 +656,12 @@ pub mod wire {
                                 "offer"
                             };
                             let threshold = config.reject_at_or_above_ppm;
+                            if !r.unscreened_paths.is_empty() {
+                                return Err(format!(
+                                    "{VERDICT_REFUSED_PREFIX} partial Git review: verdict event {id}; text and metadata only: unsafe probability {unsafe_ppm} ppm (threshold {threshold} ppm){mismatch}; {PARTIAL_GUIDANCE} Unscreened paths (untrusted): {:?}",
+                                    r.unscreened_paths
+                                ));
+                            }
                             let pct = unsafe_ppm as f64 / 10_000.0;
                             let tpct = threshold as f64 / 10_000.0;
                             Err(format!(
@@ -693,6 +712,7 @@ pub mod wire {
 pub struct Pass {
     pub event_id: String,
     pub accepted_unsafe_ppm: Option<u32>,
+    pub unscreened_paths: Vec<String>,
 }
 
 #[cfg(feature = "wallet")]
@@ -828,7 +848,7 @@ pub async fn check_buyer_detailed(
     });
     complete_buyer_review(home, subject, &result)?;
     result.map_err(|e| {
-        if permanent_error(&e) {
+        if permanent_error(&e) || e.contains(PARTIAL_GUIDANCE) {
             e
         } else if e.starts_with(VERDICT_REFUSED_PREFIX) {
             format!("{e}; {VERDICT_DECISION_GUIDANCE}")
@@ -888,6 +908,7 @@ mod tests {
                 label: if p >= 0.5 { "unsafe" } else { "safe" }.into(),
                 probabilities: BTreeMap::from([("safe".into(), 1.0 - p), ("unsafe".into(), p)]),
             }],
+            unscreened_paths: vec![],
             error_code: None,
         }
     }
@@ -962,6 +983,7 @@ mod tests {
             Some(AcceptedVerdict {
                 unsafe_ppm: 900_000,
                 configured_threshold_ppm: 500_000,
+                unscreened_paths: vec![],
             }),
         )
         .unwrap();
@@ -1001,6 +1023,42 @@ mod tests {
             home.config.review.reject_at_or_above_ppm
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn partial_git_review_requires_exact_human_acceptance_even_at_max_threshold() {
+        let keys = Keys::generate();
+        let mut cfg = config(&keys);
+        cfg.reject_at_or_above_ppm = 1_000_000;
+        let mut r = answer(0.01);
+        r.status = "partial".into();
+        r.unscreened_paths = vec!["hero.png".into()];
+        assert!(review_draft(&r).is_err(), "not an offer");
+        r.subject.kind = JOB_RESULT_KIND;
+        r.subject.event = "c".repeat(64);
+        assert!(review_draft(&r).is_err(), "not inline");
+        r.subject.commit = Some("d".repeat(40));
+        r.status = "ok".into();
+        assert!(review_draft(&r).is_err(), "never claim full coverage");
+        r.status = "partial".into();
+        let event = signed(&r, &keys);
+        let id = event.id.to_hex();
+        let m = mock(vec![event], vec![]);
+        for given in [None, Some("wrong"), Some(id.as_str())] {
+            let result = wire::check_detailed(
+                &m, &cfg, "wss://test", &r.subject, &"b".repeat(64), false, given,
+            ).await;
+            if given == Some(id.as_str()) {
+                let pass = result.unwrap().unwrap();
+                assert_eq!(pass.unscreened_paths, r.unscreened_paths);
+                assert_eq!(pass.accepted_unsafe_ppm, Some(10_000));
+            } else {
+                let error = result.unwrap_err();
+                for needle in [PARTIAL_GUIDANCE, "hero.png", &id] {
+                    assert!(error.contains(needle), "{error}");
+                }
+            }
+        }
     }
 
     #[tokio::test]
@@ -1099,6 +1157,7 @@ mod tests {
             Some(AcceptedVerdict {
                 unsafe_ppm: pass.accepted_unsafe_ppm.unwrap(),
                 configured_threshold_ppm: 500_000,
+                unscreened_paths: vec![],
             }),
         )
         .unwrap();
@@ -1625,6 +1684,7 @@ pub fn evaluate<C: Classifier>(
         input_sha256: input_digest(&input),
         status,
         results,
+        unscreened_paths: vec![],
         error_code,
     };
     result.decision(subject, 500_000)?;
@@ -1643,6 +1703,8 @@ pub fn validate_accept_review_verdict(id: Option<&str>) -> Result<(), String> {
 pub struct AcceptedVerdict {
     pub unsafe_ppm: u32,
     pub configured_threshold_ppm: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unscreened_paths: Vec<String>,
 }
 
 #[cfg(feature = "wallet")]
@@ -1654,8 +1716,15 @@ fn complete_buyer_review(
     if let Ok(Some(Pass {
         event_id,
         accepted_unsafe_ppm: Some(unsafe_ppm),
+        unscreened_paths,
     })) = result
     {
+        if !unscreened_paths.is_empty() {
+            return state::write(
+                &home.root, subject, "accepted_partial",
+                &format!("{event_id}; explicit buyer decision; text/metadata unsafe {unsafe_ppm} ppm; unscreened paths (untrusted): {unscreened_paths:?}"),
+            );
+        }
         let cfg = home.config.review.reject_at_or_above_ppm;
         state::write(
             &home.root,

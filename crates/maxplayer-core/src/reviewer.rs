@@ -260,6 +260,7 @@ fn parse_response(
             label: answer["choice"].as_str().ok_or("invalid_response")?.into(),
             probabilities,
         }],
+        unscreened_paths: vec![],
         error_code: None,
     };
     review.decision(subject, 500_000)?;
@@ -923,7 +924,7 @@ impl Store {
             let event = Event::from_json(event).map_err(|_| "review_store")?;
             let review: Review =
                 serde_json::from_str(&event.content).map_err(|_| "review_store")?;
-            if review.status == "ok" || old == request {
+            if matches!(review.status.as_str(), "ok" | "partial") || old == request {
                 return Ok(Some(event));
             }
         }
@@ -984,6 +985,7 @@ fn error_review(subject: &Subject, digest: String, code: &str) -> Review {
         input_sha256: digest,
         status: "error".into(),
         results: vec![],
+        unscreened_paths: vec![],
         error_code: Some(code.into()),
     }
 }

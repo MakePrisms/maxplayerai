@@ -140,7 +140,7 @@ pub(super) fn plan_with_inputs(
     };
     let mut options = git2::DiffOptions::new();
     // Do not let repository attributes suppress text from the security review.
-    // Binary/non-UTF-8 blobs are rejected explicitly below.
+    // Inspect both sides before asking libgit2 for a text patch.
     options.context_lines(3).force_text(true);
     let diff = repo
         .diff_tree_to_tree(baseline.as_ref(), Some(&tree), Some(&mut options))
@@ -163,11 +163,14 @@ pub(super) fn plan_with_inputs(
     if requests.state(&[])?.len() > 24 * 1024 {
         return Err("input_too_large".into());
     }
-    add_changes(&repo, &diff, &mut requests, None, &skip, deadline)?;
+    let mut paths = Vec::new();
+    add_changes(&repo, &diff, &mut requests, None, &skip, Some(&mut paths), deadline)?;
     if !requests.changes.is_empty() || requests.ranges.is_empty() {
         requests.flush()?;
     }
-    Plan::prepared(requests.file, requests.ranges, model, deadline)
+    let mut plan = Plan::prepared(requests.file, requests.ranges, model, deadline)?;
+    plan.unscreened_paths = paths;
+    Ok(plan)
 }
 
 /// Indices of the deltas in `diff` that ADD a buyer input exactly as the buyer supplied it: the
@@ -221,15 +224,15 @@ fn unchanged_inputs(
     Ok(skip)
 }
 
-/// Every delta of `diff` as bounded change items. Symlinks, submodules, binary and non-UTF-8
-/// blobs fail closed. `against` names the parent for a team commit (one diff per parent). Deltas
-/// whose index is in `skip` (unchanged buyer inputs, [`unchanged_inputs`]) are left out.
+/// Only job deliveries have a signed partial-review lane. Team roots also have
+/// no parent, so never infer permission from the absence of a baseline.
 fn add_changes(
     repo: &git2::Repository,
     diff: &git2::Diff<'_>,
     requests: &mut Requests,
     against: Option<&str>,
     skip: &std::collections::BTreeSet<usize>,
+    mut unscreened: Option<&mut Vec<String>>,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     for (i, delta) in diff.deltas().enumerate() {
@@ -239,7 +242,9 @@ fn add_changes(
         if skip.contains(&i) {
             continue;
         }
-        for file in [delta.old_file(), delta.new_file()] {
+        let mut binary = [false; 2];
+        let files = [delta.old_file(), delta.new_file()];
+        for (side, file) in files.iter().enumerate() {
             if file.id().is_zero() {
                 continue;
             }
@@ -270,12 +275,47 @@ fn add_changes(
                 || blob.content().contains(&0)
                 || std::str::from_utf8(blob.content()).is_err()
             {
-                return Err("unsupported_input".into());
+                if unscreened.is_none() {
+                    return Err("unsupported_input".into());
+                }
+                binary[side] = true;
             }
         }
         let mut header = json!({"status":format!("{:?}",delta.status()),"old_path":delta.old_file().path().and_then(Path::to_str),"new_path":delta.new_file().path().and_then(Path::to_str),"old_mode":i32::from(delta.old_file().mode()),"new_mode":i32::from(delta.new_file().mode())});
         if let Some(parent) = against {
             header["against_parent"] = json!(parent);
+        }
+        if binary.contains(&true) {
+            let paths = unscreened.as_deref_mut().ok_or("unsupported_input")?;
+            // Include verified IDs and omitted sides in the hashed provider state.
+            // Never pass a binary through the forced-text patcher.
+            for (side, file) in files.iter().enumerate() {
+                if file.id().is_zero() {
+                    continue;
+                }
+                let key = ["old", "new"][side];
+                header[key] = json!({"oid":file.id().to_string(),"binary_unscreened":binary[side]});
+                if binary[side] {
+                    let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
+                    if paths.last().map(String::as_str) != Some(path) {
+                        paths.push(path.to_owned());
+                        // Leave room for the subject, probabilities and envelope. Never truncate.
+                        if serde_json::to_vec(paths).map_err(|_| "invalid_input")?.len()
+                            > crate::review::MAX_REVIEW_BYTES / 2
+                        {
+                            return Err("input_too_large".into());
+                        }
+                    }
+                } else {
+                    // A binary-to-text replacement (or vice versa) must still screen
+                    // the entire text side.
+                    let blob = repo.find_blob(file.id()).map_err(|_| "input_unavailable")?;
+                    header["text_side"] = json!(key);
+                    header["patch"] = json!(std::str::from_utf8(blob.content()).map_err(|_| "unsupported_input")?);
+                }
+            }
+            requests.add(header)?;
+            continue;
         }
         let patch = git2::Patch::from_diff(diff, i).map_err(|_| "input_unavailable")?;
         if let Some(patch) = patch {
@@ -369,7 +409,7 @@ pub(super) fn team_plan(
         let diff = repo
             .diff_tree_to_tree(base.as_ref(), Some(&tree), Some(&mut options))
             .map_err(|_| "input_unavailable")?;
-        add_changes(&repo, &diff, &mut requests, parent.as_deref(), &Default::default(), deadline)?;
+        add_changes(&repo, &diff, &mut requests, parent.as_deref(), &Default::default(), None, deadline)?;
     }
     requests.flush_rest()?;
     Plan::prepared(requests.file, requests.ranges, model, deadline)
@@ -722,7 +762,7 @@ mod tests {
         assert_eq!(reconstructed, expected);
     }
     #[test]
-    fn changed_binary_fails_but_unchanged_binary_does_not_enter_diff() {
+    fn unchanged_binary_does_not_enter_diff() {
         let dir = tempfile::tempdir().unwrap();
         let repo = git2::Repository::init_bare(dir.path()).unwrap();
         let base = commit(&repo, &[("binary", b"\0bytes", 0o100644)], None);
@@ -735,30 +775,51 @@ mod tests {
             Some(base),
         );
         let subject = super::super::tests::subject();
-        assert!(
-            plan(
-                dir.path(),
-                &tip.to_string(),
-                Some(&base.to_string()),
-                "task",
-                &subject,
-                "model",
-                std::time::Instant::now() + WINDOW
-            )
-            .is_ok()
-        );
-        assert!(
-            plan(
-                dir.path(),
-                &tip.to_string(),
-                None,
-                "task",
-                &subject,
-                "model",
-                std::time::Instant::now() + WINDOW
-            )
-            .is_err()
-        );
+        let run = |base: Option<&str>| plan(
+            dir.path(), &tip.to_string(), base, "task", &subject, "model",
+            std::time::Instant::now() + WINDOW,
+        ).unwrap();
+        assert!(run(Some(&base.to_string())).unscreened_paths.is_empty());
+        assert_eq!(run(None).unscreened_paths, ["binary"]);
+    }
+
+    #[test]
+    fn partial_git_review_covers_binary_add_edit_delete_and_text_replacements() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let base = commit(&repo, &[
+            ("del.png", b"\0private", 0o100644),
+            ("edit.woff2", b"\xff", 0o100644),
+            ("mixed", b"\0bytes", 0o100644),
+            ("replace", b"old text", 0o100644),
+        ], None);
+        let tip = commit(&repo, &[
+            ("add", b"\0private", 0o100644),
+            ("edit.woff2", b"\0new", 0o100644),
+            ("mixed", b"new text", 0o100644),
+            ("replace", b"\xff", 0o100644),
+            ("source", b"screen this", 0o100644),
+        ], Some(base));
+        let p = plan(dir.path(), &tip.to_string(), Some(&base.to_string()), "task",
+            &super::super::tests::subject(), "model", std::time::Instant::now() + WINDOW).unwrap();
+        assert_eq!(p.unscreened_paths, ["add", "del.png", "edit.woff2", "mixed", "replace"]);
+        let text = states(&p)[0].to_string();
+        for needle in ["old text", "new text", "+screen this", "binary_unscreened", "Deleted", "Added", "Modified"] {
+            assert!(text.contains(needle), "{text}");
+        }
+        assert!(!text.contains("private"));
+    }
+
+    #[test]
+    fn partial_git_review_never_allows_symlinks_or_gitlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        for mode in [0o120000, 0o160000] {
+            let tip = commit(&repo, &[("link", b"target", mode)], None);
+            assert_eq!(plan(dir.path(), &tip.to_string(), None, "task",
+                &super::super::tests::subject(), "model", std::time::Instant::now() + WINDOW)
+                .unwrap_err(), "unsupported_input");
+        }
     }
     #[test]
     fn long_line_splits_without_losing_utf8_or_task_and_oversized_context_fails() {

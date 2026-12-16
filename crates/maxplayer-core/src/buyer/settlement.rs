@@ -173,7 +173,7 @@ pub(super) fn hint(f: &Facts) -> Value {
                     1,
                     None,
                     Some(detail),
-                    review_note(state),
+                    review_note(state, detail),
                 );
             }
             if let Some(error) = f.failure.as_deref() {
@@ -185,7 +185,7 @@ pub(super) fn hint(f: &Facts) -> Value {
                         1,
                         None,
                         Some(error),
-                        review_note("policy_refused"),
+                        review_note("policy_refused", error),
                     );
                 }
                 return body(
@@ -473,7 +473,10 @@ pub(super) fn take_throttle_retry(
 /// The note for a turn-1 delivery whose review did not pass. `collect` re-runs the review (accept
 /// reviews a delivery that has no bind yet), so it retries a review that did not FINISH (`error`:
 /// reviewer down, timed out, failed) but can never override one that refused the delivery.
-fn review_note(state: &str) -> String {
+fn review_note(state: &str, detail: &str) -> String {
+    if state == "policy_refused" && detail.contains(crate::review::PARTIAL_GUIDANCE) {
+        return crate::review::PARTIAL_GUIDANCE.into();
+    }
     match state {
         "error" => format!(
             "The delivery review did not finish ({state}: the reviewer was unreachable, timed out \

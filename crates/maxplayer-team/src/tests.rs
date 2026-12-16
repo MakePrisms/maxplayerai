@@ -41,6 +41,7 @@ fn signed_verdict(reviewer: &Keys, subject: &maxplayer_core::review::Subject, un
             label: if unsafe_p >= 0.5 { "unsafe" } else { "safe" }.into(),
             probabilities: probabilities.into_iter().collect(),
         }],
+        unscreened_paths: vec![],
         error_code: None,
     };
     let draft = maxplayer_core::review::review_draft(&verdict).unwrap();

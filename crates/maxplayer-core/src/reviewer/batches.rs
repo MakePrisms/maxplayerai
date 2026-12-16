@@ -20,6 +20,7 @@ pub(super) struct Plan {
     ranges: Vec<std::ops::Range<usize>>,
     pub digest: String,
     prepared: bool,
+    pub(super) unscreened_paths: Vec<String>,
 }
 impl Plan {
     #[cfg(test)]
@@ -182,6 +183,7 @@ impl Plan {
             ranges,
             digest: String::new(),
             prepared: false,
+            unscreened_paths: vec![],
         };
         if plan.ranges.len() == 1 {
             plan.digest = input_digest(&plan.body(0)?);
@@ -210,7 +212,7 @@ impl Plan {
         String::from_utf8(bytes).map_err(|_| "unsupported_input".into())
     }
     pub(super) fn prepared(input: std::fs::File, ranges: Vec<std::ops::Range<usize>>, model: &str, deadline: std::time::Instant) -> Result<Self, String> {
-        let mut plan = Self { input, len: 0, model: model.into(), source_hash: String::new(), ranges, digest: String::new(), prepared: true };
+        let mut plan = Self { input, len: 0, model: model.into(), source_hash: String::new(), ranges, digest: String::new(), prepared: true, unscreened_paths: vec![] };
         let mut hash = Sha256::new();
         hash.update(b"maxplayer-contextual-diff-v1\0");
         hash.update((plan.ranges.len() as u64).to_be_bytes());
@@ -269,6 +271,10 @@ impl Plan {
             }
         }
         let (mut review, model) = aggregate.ok_or("invalid_input")?;
+        if !self.unscreened_paths.is_empty() {
+            review.status = "partial".into();
+            review.unscreened_paths.clone_from(&self.unscreened_paths);
+        }
         review.input_sha256 = self.digest.clone();
         Ok((review, model))
     }

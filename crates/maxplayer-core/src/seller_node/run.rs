@@ -19520,7 +19520,7 @@ mod tests {
                 }
                 let subject = crate::review::Subject { offer: id.clone(), event: id.clone(), kind: JOB_OFFER_KIND, commit: None };
                 let review = crate::review::Review { schema: 1, subject,
-                    input_sha256: crate::review::input_digest(task.as_bytes()), status: "ok".into(), error_code: None,
+                    input_sha256: crate::review::input_digest(task.as_bytes()), status: "ok".into(), unscreened_paths: vec![], error_code: None,
                     results: vec![crate::review::Classification { classifier: crate::review::CLASSIFIER.into(),
                         version: "1".into(), label: if unsafe_p > 0.5 { "unsafe" } else { "safe" }.into(),
                         probabilities: std::collections::BTreeMap::from([("safe".into(),1.0-unsafe_p),("unsafe".into(),unsafe_p)]) }] };

@@ -8930,6 +8930,7 @@ mod review_verdict_settle_tests {
                 label: "unsafe".into(),
                 probabilities: BTreeMap::from([("safe".into(), 0.1), ("unsafe".into(), 0.9)]),
             }],
+            unscreened_paths: vec![],
             error_code: None,
         };
         let verdict = publish(
@@ -9182,6 +9183,7 @@ mod review_throttle_settle_tests {
             input_sha256: crate::review::input_digest(b"fixture"),
             status: "error".into(),
             results: vec![],
+            unscreened_paths: vec![],
             error_code: Some("rate_limited".into()),
         });
         settle_awarded(&context, None).await;
@@ -9249,6 +9251,7 @@ mod review_throttle_settle_tests {
                 label: "safe".into(),
                 probabilities: BTreeMap::from([("safe".into(), 0.9), ("unsafe".into(), 0.1)]),
             }],
+            unscreened_paths: vec![],
             error_code: None,
         });
         settle_awarded(&context, None).await;

@@ -28,6 +28,10 @@ pub fn write(root: &Path, subject: &Subject, state: &str, detail: &str) -> Resul
             SELLER_POLICY_REFUSAL_NEXT.into()
         } else if subject.kind == JOB_OFFER_KIND {
             format!("maxplayer review retry {}", subject.event)
+        } else if state == "accepted_partial" {
+            "Accepted by explicit buyer decision; binary contents remain unscreened.".into()
+        } else if state == "policy_refused" && detail.contains(PARTIAL_GUIDANCE) {
+            PARTIAL_GUIDANCE.into()
         } else if state == "policy_refused" {
             format!(
                 "Deterministic verdict: repeating collect or accept unchanged returns the same refusal; {VERDICT_DECISION_GUIDANCE}."
