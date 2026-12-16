@@ -259,12 +259,19 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
   .foot { flex-direction: column; gap: 22px; padding: 26px var(--pad) calc(30px + env(safe-area-inset-bottom, 0px)); }
 
   body:has(> .chat-root) > .nav { display: none; }
-  main.chat-root { padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); background: var(--well); }
+  main.chat-root {
+    /* iOS keeps reporting the home indicator inset even when the keyboard covers it.
+       fitViewport already shortens the chat; reserve only the remaining inset. */
+    --chat-covered: max(0px, 100dvh - var(--chat-height, 100dvh));
+    --chat-bottom: max(0px, env(safe-area-inset-bottom, 0px) - var(--chat-covered));
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) var(--chat-bottom) env(safe-area-inset-left);
+    background: var(--well);
+  }
   .chat { grid-template-columns: minmax(0, 1fr); gap: 0; }
   .side, .room-title h2 { display: none; }
   .chat:has(.show-teams) :is(.messages, .composer) { opacity: .45; }
   .side.show-teams { display: flex; position: absolute; z-index: 4; background: #222; box-shadow: 0 16px 52px #0009; border: 1px solid var(--edge2); top: 62px; left: 14px; width: min(290px, 100% - 28px); padding: 10px; }
-  .side.show-teams, .room-head > :is(.more-panel, .members-panel, .experts-panel, .files-panel) { max-height: calc(var(--chat-height, 100dvh) - 82px - env(safe-area-inset-top) - env(safe-area-inset-bottom)); }
+  .side.show-teams, .room-head > :is(.more-panel, .members-panel, .experts-panel, .files-panel) { max-height: calc(var(--chat-height, 100dvh) - 82px - env(safe-area-inset-top) - var(--chat-bottom)); }
   .room { border-radius: 0; box-shadow: none; }
   .room-head { padding: 10px 14px; border: 0; }
   .chat:has(.room-head > .teams-toggle) .picker-account { display: flex; }
