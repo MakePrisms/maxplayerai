@@ -229,10 +229,14 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .launch-steps h2{font-weight:400;font-size:clamp(34px,3.7vw,58px);line-height:1.04;letter-spacing:-.022em;text-wrap:balance}
 /* ---------- 3 · how it works: four cards, each a line of copy over a cropped piece of UI
    (after the "Everything you'd want in a teammate" cards on x.ai/bot) ---------- */
-.how-head{position:absolute;left:var(--pad);right:var(--pad);top:calc(var(--nav) + min(4vh,36px));text-align:center;transform:translate3d(0,calc(var(--ti) * 70px + var(--to) * -90px),0);will-change:transform}
+@media (min-width:900px){
+  .sc-how{display:flex;flex-direction:column;justify-content:center;padding:var(--nav) var(--pad) 0}
+  .how-grid{margin-top:clamp(28px,5vh,48px)}
+}
+.how-head{text-align:center;transform:translate3d(0,calc(var(--ti) * 70px + var(--to) * -90px),0);will-change:transform}
 .how-head h2{margin-top:8px;font-weight:400;font-size:clamp(32px,4vw,60px);line-height:1.05;letter-spacing:-.02em}
 .how-head p{margin:12px auto 0;max-width:640px;text-wrap:balance;font-size:clamp(16px,1.35vw,20px);line-height:1.38;letter-spacing:-.015em;color:var(--mut)}
-.how-grid{position:absolute;left:var(--pad);right:var(--pad);top:calc(var(--nav) + min(4vh,36px) + clamp(150px,21vh,196px));bottom:40px;display:grid;grid-template-columns:repeat(4,1fr);gap:clamp(12px,1.4vw,22px);align-items:center}
+.how-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:clamp(12px,1.4vw,22px);align-items:center}
 .hc{display:flex;flex-direction:column;height:min(364px,calc(100vh - var(--nav) - 290px));overflow:hidden;border-radius:24px;background:var(--panel);box-shadow:inset 0 0 0 1px rgba(255,255,255,.08);padding:26px 24px 0;will-change:transform;transform:translate3d(0,calc(var(--ti) * var(--rise,110px) + var(--to) * -60px),0)}
 .hc:nth-child(2){--rise:170px} .hc:nth-child(3){--rise:230px} .hc:nth-child(4){--rise:290px}
 .hc h3{margin:0;font-weight:500;font-size:clamp(18px,1.5vw,22px);line-height:1.15;letter-spacing:-.02em}
@@ -354,10 +358,10 @@ body.ready #stage{animation:stagein .35s ease backwards}
   .ey{font-size:14px}
   /* the list comes in from above and leaves upward faster than the phone rises, so the phone never touches the tiles */
   .launch-steps{top:calc(var(--nav) + 12px);right:var(--pad);width:auto;transform:translate3d(0,calc(var(--ti) * -30px + var(--to) * -250px),0)}
-  .how-head{text-align:left;top:calc(var(--nav) + 12px)}
+  .how-head{text-align:left}
   .how-head h2{font-size:30px}
   .how-head p{margin:8px 0 0;font-size:15px}
-  .how-grid{top:calc(var(--nav) + 170px);bottom:16px;grid-template-columns:1fr;gap:8px;align-items:stretch;align-content:start}
+  .how-grid{grid-template-columns:1fr;gap:8px;align-items:stretch;align-content:start}
   .hc{height:auto;padding:13px 16px 14px;border-radius:16px}
   .hc h3{font-size:17px}
   .hc>p{margin-top:4px;min-height:0;font-size:14px;line-height:1.35}
@@ -436,8 +440,7 @@ html.doc .sc-hero .demo{flex:1;min-height:0;margin:22px calc(var(--padx) * -1) 0
 /* launch walkthrough */
 html.doc .launch-steps{position:static;width:auto}
 /* how it works: the four cards in a column, sharing what is left of the screen, whatever its height */
-html.doc .how-head{position:static}
-html.doc .how-grid{position:static;flex:1;margin-top:22px;gap:10px;grid-template-rows:repeat(4,minmax(min-content,1fr));align-content:stretch}
+html.doc .how-grid{flex:1;margin-top:22px;gap:10px;grid-template-rows:repeat(4,minmax(min-content,1fr));align-content:stretch}
 html.doc .hc{justify-content:center;padding-top:10px;padding-bottom:10px}
 
 /* get started: the text takes most of the screen, so there is no phone here. It sits in the middle of the screen
