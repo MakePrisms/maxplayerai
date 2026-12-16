@@ -124,6 +124,9 @@ function paintFloats() {
     return `<span class="fl ${side} f${i + 1}" data-k="${k}"><span class="fl-in">${mark(k)}</span>` +
       `<span class="fl-soft" data-cx="${i % 6}" data-cy="${Math.floor(i / 6)}"></span></span>`;
   }).join('');
+  // Muse has its own artwork, outside the pre-rendered sprite.
+  $('#floats').insertAdjacentHTML('beforeend',
+    `<span class="fl r fl-muse" data-k="muse"><span class="fl-in">${mark('muse')}</span></span>`);
   // The cell is set from script, not written as style="" in the markup: the site's CSP (style-src 'self') drops
   // inline style attributes, and every mark would show cell 0.
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
