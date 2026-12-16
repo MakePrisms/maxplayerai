@@ -496,8 +496,8 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
    The demo is cropped to the visible phone, so anchor its composer to --mh. */
 .pwa-head,.pwa-send,.phone.team-view .hdr{display:none}
 .phone.team-view{background:#1a1a1a;font-family:inherit;--room:min(690px,var(--mh,300px));--compose:64px}
-.sc-hero .phone.team-view,.phone.team-view.short-room{--compose:0px}
-.sc-hero .team-view .pwa-send,.team-view.short-room .pwa-send{display:none}
+html.doc .phone.team-view,.phone.team-view.short-room{--compose:0px}
+html.doc .team-view .pwa-send,.team-view.short-room .pwa-send{display:none}
 /* Reserve the composer's space gradually as the stage phone rises. */
 #phone.team-view{--compose:clamp(0px,calc(var(--room) - 132px),64px)}
 #phone.team-view .msgs{overflow-anchor:none}
@@ -579,7 +579,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   #examples{margin-top:14px}
   .try-actions h3{margin:13px 0 6px;font-size:14px}
   .launch-steps .tile{height:37px}
-  /* Leave room for the frame, composer and three opening bubbles at the
+  /* Leave room for the frame, menus and three opening bubbles at the
      phone's actual scale. Short screens can scroll rather than clip replies. */
   html.doc{--demo-min:calc(var(--dtop) + 455px * var(--dps,.75))}
   html.doc .sc-chat .demo.card{min-height:max(325px,var(--demo-min));overflow:clip}
