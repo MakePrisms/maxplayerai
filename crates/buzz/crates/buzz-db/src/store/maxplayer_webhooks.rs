@@ -163,6 +163,22 @@ pub struct WebhookChange<'a> {
     /// Sealed secret for a registration this call creates (or switches back to
     /// `generic`) when `secret_enc` is None.
     pub fallback_secret_enc: Option<&'a str>,
+    /// What the caller validated against; checked under the lock.
+    pub expect: Expect<'a>,
+}
+
+/// The stored state a named `set` was validated against. The relay checks a URL against
+/// the effective preset (a `claude-routine` token may only go to the Anthropic fire URL)
+/// using a read made before the lock; the store refuses the write with
+/// [`SetOutcome::Stale`] when the row changed since, so the caller reads and checks again.
+#[derive(Debug, Clone, Copy)]
+pub enum Expect<'a> {
+    /// No check (the v1 wrappers: every field given, validated as given).
+    Any,
+    /// The name had no webhook.
+    Absent,
+    /// The name's webhook had this preset and URL.
+    Stored { preset: &'a str, url: &'a str },
 }
 
 /// How a named `set` ended.
@@ -178,6 +194,8 @@ pub enum SetOutcome {
     /// The name has no registration and the agent already has
     /// [`MAX_WEBHOOKS_PER_AGENT`]. Nothing written.
     LimitReached,
+    /// The row no longer matches [`WebhookChange::expect`]. Nothing written.
+    Stale,
 }
 
 /// What a v1 `set` changes (the [`DEFAULT_WEBHOOK_NAME`] registration, every field given
@@ -484,6 +502,7 @@ pub async fn set_webhook_with_preset(
         teams: TeamsChange::Keep,
         secret_enc: set.secret_enc,
         fallback_secret_enc: set.fallback_secret_enc,
+        expect: Expect::Any,
     };
     match set_named_webhook(pool, community, pubkey, change, preset).await? {
         SetOutcome::Written(written) => Ok(Some(written)),
@@ -494,6 +513,9 @@ pub async fn set_webhook_with_preset(
         SetOutcome::LimitReached => Err(crate::DbError::InvalidData(format!(
             "at most {MAX_WEBHOOKS_PER_AGENT} webhooks per key"
         ))),
+        SetOutcome::Stale => Err(crate::DbError::InvalidData(
+            "a v1 set expects nothing".to_owned(),
+        )),
     }
 }
 
@@ -529,6 +551,17 @@ pub async fn set_named_webhook(
         .await?
         .map(row_to_record)
         .transpose()?;
+    let fresh = match (change.expect, &existing) {
+        (Expect::Any, _) | (Expect::Absent, None) => true,
+        (Expect::Stored { preset, url }, Some(record)) => {
+            record.preset == preset && record.url == url
+        }
+        _ => false,
+    };
+    if !fresh {
+        tx.commit().await?;
+        return Ok(SetOutcome::Stale);
+    }
     let (url, teams) = match &existing {
         Some(record) => (
             change.url.unwrap_or(record.url.as_str()).to_owned(),

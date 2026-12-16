@@ -18,7 +18,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use buzz_db::maxplayer_webhooks::{
-    valid_webhook_name, FireSlot, PresetSet, SetOutcome, TeamsChange, WebhookChange,
+    valid_webhook_name, Expect, FireSlot, PresetSet, SetOutcome, TeamsChange, WebhookChange,
     WebhookRecord, DEFAULT_WEBHOOK_NAME, MAX_WEBHOOKS_PER_AGENT, MAX_WEBHOOK_TEAMS,
     PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
 };
@@ -178,7 +178,7 @@ pub fn parse_teams(teams: Option<Vec<String>>) -> Result<TeamsChange, String> {
         return Ok(TeamsChange::Keep);
     };
     if teams.iter().any(|t| t.trim() == WILDCARD) {
-        return if teams.len() == 1 {
+        return if teams.iter().all(|t| t.trim() == WILDCARD) {
             Ok(TeamsChange::All)
         } else {
             Err("teams: \"*\" (every team) cannot be combined with team ids".to_owned())
@@ -210,7 +210,7 @@ pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, Stri
         return Ok(every());
     };
     if events.iter().any(|e| e.trim() == WILDCARD) {
-        return if events.len() == 1 {
+        return if events.iter().all(|e| e.trim() == WILDCARD) {
             Ok(every())
         } else {
             Err("events: \"*\" (every event) cannot be combined with event names".to_owned())
@@ -307,111 +307,128 @@ pub async fn set(
     };
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
-    let stored = match state
-        .db
-        .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
-        .await
-    {
-        Ok(stored) => stored,
-        Err(e) => return internal(&format!("read failed: {e}")),
-    };
-    let preset = match request.preset.as_deref() {
-        Some(p @ (PRESET_GENERIC | PRESET_CLAUDE_ROUTINE)) => p.to_owned(),
-        Some(_) => return bad("unknown preset; expected generic or claude-routine"),
-        None => stored
-            .as_ref()
-            .map_or_else(|| PRESET_GENERIC.to_owned(), |r| r.preset.clone()),
-    };
-    let is_routine = preset == PRESET_CLAUDE_ROUTINE;
-    if is_routine && request.secret.is_some() {
-        return bad("a claude-routine webhook is not signed: it takes a token, not a secret");
-    }
-    if !is_routine && request.token.is_some() {
-        return bad("token is used only by the claude-routine preset");
-    }
-    let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
-    let check = |url: &str| {
-        if is_routine {
-            send::validate_routine_url(url, allow_http)
-        } else {
-            send::validate_url(url, allow_http)
+    // The URL is checked against the effective preset from a read made before the store's
+    // lock; the store refuses a write whose row changed since (Stale), and it is redone.
+    let mut attempt = 0;
+    let (outcome, explicit, generated, token_changed) = loop {
+        attempt += 1;
+        let stored = match state
+            .db
+            .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(e) => return internal(&format!("read failed: {e}")),
+        };
+        let preset = match request.preset.as_deref() {
+            Some(p @ (PRESET_GENERIC | PRESET_CLAUDE_ROUTINE)) => p.to_owned(),
+            Some(_) => return bad("unknown preset; expected generic or claude-routine"),
+            None => stored
+                .as_ref()
+                .map_or_else(|| PRESET_GENERIC.to_owned(), |r| r.preset.clone()),
+        };
+        let is_routine = preset == PRESET_CLAUDE_ROUTINE;
+        if is_routine && request.secret.is_some() {
+            return bad("a claude-routine webhook is not signed: it takes a token, not a secret");
         }
-    };
-    // A URL left out keeps the stored one, which must still fit the (possibly new) preset.
-    let url = match (request.url.as_deref(), &stored) {
-        (Some(url), _) => match check(url.trim()) {
-            Ok(url) => Some(url.to_string()),
-            Err(e) => return bad(e),
-        },
-        (None, Some(record)) => {
-            if let Err(e) = check(&record.url) {
-                return bad(&format!("{e}: give the url for this preset"));
+        if !is_routine && request.token.is_some() {
+            return bad("token is used only by the claude-routine preset");
+        }
+        let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
+        let check = |url: &str| {
+            if is_routine {
+                send::validate_routine_url(url, allow_http)
+            } else {
+                send::validate_url(url, allow_http)
             }
-            None
+        };
+        // A URL left out keeps the stored one, which must still fit the (possibly new) preset.
+        let url = match (request.url.as_deref(), &stored) {
+            (Some(url), _) => match check(url.trim()) {
+                Ok(url) => Some(url.to_string()),
+                Err(e) => return bad(e),
+            },
+            (None, Some(record)) => {
+                if let Err(e) = check(&record.url) {
+                    return bad(&format!("{e}: give the url for this preset"));
+                }
+                None
+            }
+            (None, None) => return bad("url is required to create a webhook"),
+        };
+        // Without events this is the create default; an update then keeps the stored ones.
+        let keep_events = request.events.is_none();
+        let events = match normalize_events_for(&preset, request.events.clone()) {
+            Ok(events) => events,
+            Err(e) => return bad(&e),
+        };
+        if let Some(secret) = &request.secret {
+            if let Err(e) = signing::validate_secret(secret) {
+                return bad(e);
+            }
         }
-        (None, None) => return bad("url is required to create a webhook"),
-    };
-    // Without events this is the create default; an update then keeps the stored ones.
-    let keep_events = request.events.is_none();
-    let events = match normalize_events_for(&preset, request.events) {
-        Ok(events) => events,
-        Err(e) => return bad(&e),
-    };
-    if let Some(secret) = &request.secret {
-        if let Err(e) = signing::validate_secret(secret) {
-            return bad(e);
+        if let Some(token) = &request.token {
+            if let Err(e) = validate_token(token) {
+                return bad(e);
+            }
         }
-    }
-    if let Some(token) = &request.token {
-        if let Err(e) = validate_token(token) {
-            return bad(e);
-        }
-    }
-    let token_changed = request.token.is_some();
-    let sealed_token = match request
-        .token
-        .as_deref()
-        .map(|t| seal_secret(&state.relay_keypair, t))
-        .transpose()
-    {
-        Ok(sealed) => sealed,
-        Err(e) => return internal(&format!("seal failed: {e}")),
-    };
-    // An explicit secret replaces the stored one. Without one, a generated candidate is
-    // stored only if this write creates the registration.
-    let (explicit, generated) = match request.secret {
-        Some(secret) => (Some(secret), None),
-        None => (None, Some(signing::generate_secret())),
-    };
-    let seal = |s: &Option<String>| {
-        s.as_deref()
-            .map(|s| seal_secret(&state.relay_keypair, s))
+        let token_changed = request.token.is_some();
+        let sealed_token = match request
+            .token
+            .as_deref()
+            .map(|t| seal_secret(&state.relay_keypair, t))
             .transpose()
+        {
+            Ok(sealed) => sealed,
+            Err(e) => return internal(&format!("seal failed: {e}")),
+        };
+        // An explicit secret replaces the stored one. Without one, a generated candidate is
+        // stored only if this write creates the registration.
+        let (explicit, generated) = match request.secret.clone() {
+            Some(secret) => (Some(secret), None),
+            None => (None, Some(signing::generate_secret())),
+        };
+        let seal = |s: &Option<String>| {
+            s.as_deref()
+                .map(|s| seal_secret(&state.relay_keypair, s))
+                .transpose()
+        };
+        let (sealed, sealed_generated) = match (seal(&explicit), seal(&generated)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
+        };
+        let outcome = state
+            .db
+            .maxplayer_set_named_webhook(
+                community,
+                &pubkey_bytes,
+                WebhookChange {
+                    name: &name,
+                    url: url.as_deref(),
+                    events: &events,
+                    keep_events,
+                    teams: teams.clone(),
+                    secret_enc: sealed.as_deref(),
+                    fallback_secret_enc: sealed_generated.as_deref(),
+                    expect: match &stored {
+                        Some(record) => Expect::Stored {
+                            preset: &record.preset,
+                            url: &record.url,
+                        },
+                        None => Expect::Absent,
+                    },
+                },
+                PresetSet {
+                    preset: &preset,
+                    token_enc: sealed_token.as_deref(),
+                },
+            )
+            .await;
+        if matches!(outcome, Ok(SetOutcome::Stale)) && attempt < 3 {
+            continue;
+        }
+        break (outcome, explicit, generated, token_changed);
     };
-    let (sealed, sealed_generated) = match (seal(&explicit), seal(&generated)) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
-    };
-    let outcome = state
-        .db
-        .maxplayer_set_named_webhook(
-            community,
-            &pubkey_bytes,
-            WebhookChange {
-                name: &name,
-                url: url.as_deref(),
-                events: &events,
-                keep_events,
-                teams,
-                secret_enc: sealed.as_deref(),
-                fallback_secret_enc: sealed_generated.as_deref(),
-            },
-            PresetSet {
-                preset: &preset,
-                token_enc: sealed_token.as_deref(),
-            },
-        )
-        .await;
     let written = match outcome {
         Ok(SetOutcome::Written(written)) => written,
         Ok(SetOutcome::TokenRequired) => {
@@ -421,6 +438,13 @@ pub async fn set(
             )
         }
         Ok(SetOutcome::UrlRequired) => return bad("url is required to create a webhook"),
+        Ok(SetOutcome::Stale) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                "the webhook changed while this request was handled; try again",
+            )
+            .into_response()
+        }
         Ok(SetOutcome::LimitReached) => {
             return api_error(
                 StatusCode::CONFLICT,

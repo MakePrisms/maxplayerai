@@ -752,14 +752,22 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let teams = match teams.as_slice() {
         [] => None,
-        [only] if only == webhook::WILDCARD => Some(TeamSel::All),
+        all if all.iter().all(|t| t == webhook::WILDCARD) => Some(TeamSel::All),
         many if many.iter().any(|t| t == webhook::WILDCARD) => {
             return Err("--team '*' means every team and cannot be combined with other teams".to_owned());
         }
-        many if many.len() > webhook::MAX_TEAMS => {
-            return Err(format!("a webhook can be limited to at most {} teams", webhook::MAX_TEAMS));
+        many => {
+            let mut unique: Vec<String> = Vec::new();
+            for team in many {
+                if !unique.contains(team) {
+                    unique.push(team.clone());
+                }
+            }
+            if unique.len() > webhook::MAX_TEAMS {
+                return Err(format!("a webhook can be limited to at most {} teams", webhook::MAX_TEAMS));
+            }
+            Some(TeamSel::Only(unique))
         }
-        many => Some(TeamSel::Only(many.to_vec())),
     };
     let allowed: &[&str] = match command {
         "set" => &[
@@ -1322,6 +1330,50 @@ mod tests {
         assert!(ctx.check_outside_home(&root.join("webhook-b.secret"), "--secret-out").is_ok());
         assert!(ctx.check_outside_home(&root.join("webhook-B.secret"), "--secret-out").is_err());
         assert!(ctx.check_outside_home(&root.join("config.toml"), "--secret-out").is_err());
+    }
+
+    /// Against a relay from before named webhooks, the new options fail with a sentence saying
+    /// what the relay lacks, and no secret file is written.
+    #[test]
+    fn an_old_relay_refuses_the_new_options_and_no_secret_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        maxplayer_core::home::bootstrap(&root).unwrap();
+        let refusal = |message: &str| ("400 Bad Request", json!({ "error": message }).to_string());
+        let (relay, server) = fake_relay(vec![
+            refusal("invalid request JSON: unknown field `name`, expected one of `url`, `events`, `secret`"),
+            refusal("invalid request JSON: unknown field `teams`, expected one of `url`, `events`, `secret`"),
+            refusal("unknown event \"*\"; expected one of team.message, team.member_joined"),
+            refusal("invalid request JSON: missing field `url` at line 1 column 2"),
+        ]);
+        let ctx = Ctx::open(Some(root.clone()), Some(relay)).unwrap();
+        let set = |name: Option<&str>, url: Option<&str>, events: Option<Vec<String>>, teams| Op::Set {
+            name: name.map(str::to_owned),
+            url: url.map(str::to_owned),
+            events,
+            teams,
+            secret: None,
+            secret_out: None,
+            preset: None,
+            token: None,
+        };
+        let cases = [
+            (set(Some("austria"), Some("https://a.example/x"), None, None), "named or team-filtered"),
+            (set(None, Some("https://a.example/x"), None, Some(TeamSel::All)), "named or team-filtered"),
+            (set(None, Some("https://a.example/x"), Some(vec!["*".to_owned()]), None), "--events '*'"),
+            (set(None, None, None, None), "--url on every set"),
+        ];
+        for (op, expected) in &cases {
+            let error = perform(&ctx, op).unwrap_err();
+            assert!(error.contains(expected), "{op:?}: {error}");
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
+        let secrets: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("webhook"))
+            .collect();
+        assert!(secrets.is_empty(), "{secrets:?}");
     }
 
     /// A secret never comes from argv; wrong combinations are refused before anything is opened.

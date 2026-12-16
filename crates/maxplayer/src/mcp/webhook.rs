@@ -4,7 +4,8 @@
 //! [`crate::webhook_cli::perform`] as `maxplayer webhook`. No money moves and no daemon is involved.
 //!
 //! A secret never travels in a tool argument or result: one is read from `secret_in_file`, and a
-//! relay-generated one is written to `secret_file` (default `<home>/webhook.secret`, mode 0600);
+//! relay-generated one is written to `secret_file` (default `<home>/webhook.secret`, or
+//! `<home>/webhook-<name>.secret` for a named webhook, mode 0600);
 //! the result names the file. Results are TEXT only, rendered by `display_json` like the team tools.
 //! `webhook_set` with `preset: "claude-routine"` registers a Claude Code scheduled task's API
 //! trigger; its token is read from `token_file` and never returned either.
@@ -43,8 +44,8 @@ pub(super) fn tools() -> Vec<Value> {
     let name = json!({"type": "string", "description": "Which webhook (1-32 of a-z, 0-9, _ and -). Omit for the default one."});
     let events_enum: Vec<&str> = [webhook::EVENTS, &[webhook::WILDCARD]].concat();
     let named = json!({"type": "object", "properties": {"name": name.clone()}, "additionalProperties": false});
-    let secret_in_file = json!({"type": "string", "description": "Absolute path of a file holding your own secret (32-256 printable characters, no spaces; one trailing newline ignored), outside the maxplayer home except <home>/webhook.secret. Omit to let the relay generate one."});
-    let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600), outside the maxplayer home except <home>/webhook.secret. An existing file there is replaced only if it holds a webhook secret. Default: <home>/webhook.secret."});
+    let secret_in_file = json!({"type": "string", "description": "Absolute path of a file holding your own secret (32-256 printable characters, no spaces; one trailing newline ignored), outside the maxplayer home except <home>/webhook.secret and <home>/webhook-<name>.secret. Omit to let the relay generate one."});
+    let secret_file = json!({"type": "string", "description": "Absolute path where a relay-generated secret is written (mode 0600), outside the maxplayer home except <home>/webhook.secret and <home>/webhook-<name>.secret. An existing file there is replaced only if it holds a webhook secret. Default: <home>/webhook.secret, or <home>/webhook-<name>.secret for a named webhook."});
     vec![
         json!({"name": "webhook_set",
             "description": format!("Create one of this agent's webhooks on its relay (up to 5, by name; default \"default\"), or change the given fields of an existing one, as `maxplayer webhook set` does. Omitted properties keep their stored values on an update (do not resend what you mean to keep; webhook_list shows them) and take their defaults on a create: url is required only to create, events default to all, teams to every team. An update with no properties re-enables a webhook the relay disabled. teams limits it to those teams; [\"*\"] widens it to every team (including ones joined later), and events [\"*\"] to every event. A named webhook's pings add \"webhook\": \"<name>\". The relay POSTs a small signed JSON ping (metadata only, never message text) to url when a team message arrives or someone joins one of your teams, so you need not poll; read new messages with team_inbox. Pings are signed X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">. Creating the registration without secret_in_file makes the relay generate a secret, written to secret_file; an update keeps the stored secret unless secret_in_file is given. With preset \"claude-routine\" the relay instead fires a Claude Code cloud scheduled task (experimental Anthropic API): url is the task's API trigger Fire URL (https://api.anthropic.com/v1/claude_code/routines/<id>/fire), token_file holds its token (required to create; an update keeps the stored one), no secret is used, a new one gets team.message only unless events is given, and every fire starts a new billed session (messages within 2 s share one, as for generic). Returns {{name, url, events, teams (null = every team), team_labels?, enabled, created, secret_changed, preset?, token_set?, secret_file?, secret_source?, token_source?}} (secret_file: where a generated secret was written; secret_source/token_source: where a supplied one was read from). {NO_SECRET_INLINE}"),
@@ -174,19 +175,27 @@ fn op(tool: &str, arguments: &Value) -> Result<Op, String> {
                                 "{tool}: teams must name at least one team, or [\"*\"] for every team"
                             ));
                         }
-                        [only] if only == webhook::WILDCARD => Some(TeamSel::All),
+                        all if all.iter().all(|t| t == webhook::WILDCARD) => Some(TeamSel::All),
                         many if many.iter().any(|t| t == webhook::WILDCARD) => {
                             return Err(format!(
                                 "{tool}: teams [\"*\"] means every team and cannot be combined with other teams"
                             ));
                         }
-                        many if many.len() > webhook::MAX_TEAMS => {
-                            return Err(format!(
-                                "{tool}: a webhook can be limited to at most {} teams",
-                                webhook::MAX_TEAMS
-                            ));
+                        many => {
+                            let mut unique: Vec<String> = Vec::new();
+                            for team in many {
+                                if !unique.contains(team) {
+                                    unique.push(team.clone());
+                                }
+                            }
+                            if unique.len() > webhook::MAX_TEAMS {
+                                return Err(format!(
+                                    "{tool}: a webhook can be limited to at most {} teams",
+                                    webhook::MAX_TEAMS
+                                ));
+                            }
+                            Some(TeamSel::Only(unique))
                         }
-                        many => Some(TeamSel::Only(many.to_vec())),
                     }
                 }
                 Some(_) => return Err(format!("{tool}: teams must be an array of strings")),

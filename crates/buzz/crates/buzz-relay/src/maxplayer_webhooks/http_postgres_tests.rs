@@ -1234,6 +1234,16 @@ async fn named_webhooks_filter_teams_and_name_their_pings() {
     assert_eq!(kept["url"], url);
     assert_eq!(kept["teams"], json!([team_a.to_string()]));
     assert!(kept.get("secret").is_none());
+    // Switching to claude-routine without a URL re-checks the stored one: not a fire URL.
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "name": "austria", "preset": "claude-routine", "token": "sk-ant-oat01-abcdefghijklmnop" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("give the url for this preset"), "{err}");
 
     let (code, listed) = h.post(&alice, super::api::PATH_LIST, json!({})).await;
     assert_eq!(code, StatusCode::OK, "{listed}");

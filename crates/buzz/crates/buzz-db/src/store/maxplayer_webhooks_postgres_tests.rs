@@ -3,8 +3,8 @@
 //! fence and purge are covered in
 //! `deletion::postgres_tests::maxplayer_webhooks_are_fenced_and_purged`.
 use crate::maxplayer_webhooks::{
-    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, PresetSet, SetOutcome,
-    TeamsChange, WebhookChange, WebhookSet, BREAKER_FAILURES, MAX_QUEUED_PER_WEBHOOK,
+    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, Expect, NewDelivery, PresetSet,
+    SetOutcome, TeamsChange, WebhookChange, WebhookSet, BREAKER_FAILURES, MAX_QUEUED_PER_WEBHOOK,
 };
 use crate::{Db, DbConfig};
 use buzz_core::CommunityId;
@@ -1765,6 +1765,7 @@ async fn set_named(
             teams,
             secret_enc: None,
             fallback_secret_enc: Some(&fallback),
+            expect: Expect::Any,
         },
         generic(),
     )
@@ -2028,5 +2029,131 @@ async fn a_named_set_changes_only_what_it_is_given() {
     assert!(revived.disabled_at.is_none());
     assert!(revived.generation > widened.generation);
     assert_eq!(revived.secret_enc, first.secret_enc);
+
+    // A write validated against a row that has changed since is refused, and writes nothing.
+    let all = events();
+    let stale = |expect| {
+        db.maxplayer_set_named_webhook(
+            community,
+            &agent,
+            WebhookChange {
+                name: "austria",
+                url: None,
+                events: &all,
+                keep_events: true,
+                teams: TeamsChange::All,
+                secret_enc: None,
+                fallback_secret_enc: Some("sealed-x"),
+                expect,
+            },
+            generic(),
+        )
+    };
+    for expect in [
+        Expect::Absent,
+        Expect::Stored { preset: "generic", url: "https://a.example/elsewhere" },
+        Expect::Stored { preset: "claude-routine", url: "https://a.example/austria" },
+    ] {
+        assert!(matches!(stale(expect).await.unwrap(), SetOutcome::Stale), "{expect:?}");
+    }
+    let unchanged = db
+        .maxplayer_get_named_webhook(community, &agent, "austria")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged.generation, revived.generation);
+    assert!(matches!(
+        stale(Expect::Stored { preset: "generic", url: "https://a.example/austria" })
+            .await
+            .unwrap(),
+        SetOutcome::Written(_)
+    ));
+    let other = [94u8; 32];
+    let all = events();
+    let created = db
+        .maxplayer_set_named_webhook(
+            community,
+            &other,
+            WebhookChange {
+                name: "new",
+                url: Some("https://a.example/new"),
+                events: &all,
+                keep_events: false,
+                teams: TeamsChange::Keep,
+                secret_enc: None,
+                fallback_secret_enc: Some("sealed-y"),
+                expect: Expect::Stored { preset: "generic", url: "https://a.example/new" },
+            },
+            generic(),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(created, SetOutcome::Stale), "a create expecting a row is stale");
+}
+
+/// Migration 100033 on a database with a v1 registration and a queued, still coalescing
+/// ping: the registration becomes `default` for every team with the same URL, secret and
+/// generation, the ping keeps coalescing and is claimed for `default`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn migration_100033_keeps_registrations_and_queued_pings() {
+    let (pool, _scratch) = crate::test_support::ScratchDb::migrated_through(
+        &crate::test_support::database_url(),
+        "wh_named_upgrade",
+        100_032,
+    )
+    .await;
+    let community = create_community(&pool).await;
+    let agent = [95u8; 32];
+    let team = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO maxplayer_agent_webhooks (community_id, pubkey, url, events, secret_enc, generation) \
+         VALUES ($1, $2, 'https://a.example/v1', ARRAY['team.message','team.member_joined'], 'sealed-v1', 7)",
+    )
+    .bind(community.as_uuid())
+    .bind(agent.as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let queued = ping(&agent, 7, "team.message", team, "m1");
+    sqlx::query(
+        "INSERT INTO maxplayer_webhook_outbox (community_id, id, pubkey, generation, event, team, payload) \
+         VALUES ($1, $2, $3, 7, 'team.message', $4, $5)",
+    )
+    .bind(community.as_uuid())
+    .bind(&queued.id)
+    .bind(agent.as_slice())
+    .bind(team)
+    .bind(&queued.payload)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    crate::migration::run_migrations(&pool).await.unwrap();
+    let db = Db::from_pool(pool.clone());
+    let record = db.maxplayer_get_webhook(community, &agent).await.unwrap().unwrap();
+    assert_eq!(record.name, "default");
+    assert_eq!(record.teams, None);
+    assert_eq!(record.url, "https://a.example/v1");
+    assert_eq!(record.secret_enc, "sealed-v1");
+    assert_eq!(record.generation, 7);
+    let names: Vec<String> = db
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.message", Some(team), OPEN)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["default"]);
+    // A ping queued after the upgrade folds into the one queued before it.
+    db.maxplayer_enqueue_webhook_deliveries(community, &[ping(&agent, 7, "team.message", team, "m2")])
+        .await
+        .unwrap();
+    assert_eq!(rows(&pool, community).await.len(), 1);
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].id, queued.id);
+    assert_eq!(claimed[0].name, "default");
+    assert_eq!(claimed[0].payload["message_id"], "m2");
 }
 
