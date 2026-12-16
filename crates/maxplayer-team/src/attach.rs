@@ -308,7 +308,11 @@ impl Home {
                         sha256: Some(m.sha256.clone()),
                         filename: m.filename.as_deref().map(cut),
                         dim: m.dim.as_deref().map(cut),
-                        allowed: setting.map(|s| s.as_ref().is_some_and(|types| types.iter().any(|t| t == kind))),
+                        allowed: setting.map(|s| match s {
+                            Some(types) => types.iter().any(|t| t == kind),
+                            // Written by older versions for a 39000 without the tag: the default.
+                            None => DEFAULT_ATTACHMENT_TYPES.contains(&kind),
+                        }),
                         screening: screening.state.into(),
                         verdict: screening.verdict,
                         unsafe_ppm: screening.unsafe_ppm,

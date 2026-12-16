@@ -229,7 +229,7 @@ export class ChatPage {
     });
   }
 
-  /** Per team, the types its newest relay-signed 39000 allows; empty when it has no attachments tag. */
+  /** Per team, the types its newest relay-signed 39000 allows; the default when it has no attachments tag. */
   private allowedCache = new Map<string, Set<Class>>();
   allowed(channel: string): Set<Class> {
     if (!this.allowedCache.has(channel)) this.allowedCache.set(channel, allowedTypes(teamMetadata([...this.memberEvents.values()], this.relayKey, channel)));

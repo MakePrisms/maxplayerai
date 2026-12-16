@@ -2748,8 +2748,10 @@ async fn validate_event_imeta(
 /// MAXPLAYER: refuse a channel event whose `imeta` tags name an attachment
 /// type the channel does not accept (docs/specs/team-attachment-setting.md).
 /// Runs on the claimed `m` before `verify_imeta_blobs`, which then holds each
-/// `m` to the MIME recorded for the stored blob. DM channels accept every type. A
-/// channel event without a channel row (none exists yet) accepts none.
+/// `m` to the MIME recorded for the stored blob. A channel accepts its
+/// effective set: the one an owner or admin chose, else the default. DM
+/// channels accept every type. A channel event without a channel row (none
+/// exists yet) accepts none.
 fn check_attachment_types(
     channel: Option<&buzz_db::channel::ChannelRecord>,
     imeta_tags: &[Vec<String>],
@@ -2758,7 +2760,9 @@ fn check_attachment_types(
     if channel.is_some_and(|c| c.channel_type == buzz_db::channel::ChannelType::Dm.as_str()) {
         return Ok(());
     }
-    let allowed = channel.map(|c| c.attachment_types.as_slice()).unwrap_or_default();
+    let allowed = channel
+        .map(|c| c.effective_attachment_types())
+        .unwrap_or_default();
     let used: Vec<&str> = imeta_tags
         .iter()
         .map(|tag| {
@@ -9133,7 +9137,9 @@ mod attachment_type_tests {
     use super::check_attachment_types;
     use buzz_db::channel::ChannelRecord;
 
-    fn channel(channel_type: &str, types: &[&str]) -> ChannelRecord {
+    /// A channel whose owner set `types` (`Some(&[])` is an explicit none);
+    /// `None` is a channel nobody set.
+    fn channel(channel_type: &str, types: Option<&[&str]>) -> ChannelRecord {
         let now = chrono::Utc::now();
         ChannelRecord {
             id: uuid::Uuid::nil(),
@@ -9162,7 +9168,7 @@ mod attachment_type_tests {
             join_role: "member".into(),
             unlisted: false,
             auto_join: false,
-            attachment_types: types.iter().map(|t| t.to_string()).collect(),
+            attachment_types: types.map(|types| types.iter().map(|t| t.to_string()).collect()),
         }
     }
 
@@ -9187,7 +9193,7 @@ mod attachment_type_tests {
     /// Mutation: skip the check, or classify by the url extension → RED.
     #[test]
     fn refuses_types_the_channel_does_not_accept() {
-        let none = channel("stream", &[]);
+        let none = channel("stream", Some(&[]));
         let msg = refusal(Some(&none), &[imeta("image/png")]).expect("refused");
         assert!(
             msg.contains(
@@ -9195,7 +9201,7 @@ mod attachment_type_tests {
             ),
             "{msg}"
         );
-        let images = channel("stream", &["image"]);
+        let images = channel("stream", Some(&["image"]));
         assert_eq!(refusal(Some(&images), &[imeta("image/png")]), None);
         let msg = refusal(Some(&images), &[imeta("application/pdf")]).expect("refused");
         assert!(msg.contains("restricted: file attachments are disabled"), "{msg}");
@@ -9211,7 +9217,7 @@ mod attachment_type_tests {
         let msg = refusal(Some(&images), &[imeta("image/png"), imeta("video/mp4")])
             .expect("refused");
         assert!(msg.contains("restricted: video attachments are disabled"), "{msg}");
-        let all = channel("forum", &["image", "video", "audio", "file"]);
+        let all = channel("forum", Some(&["image", "video", "audio", "file"]));
         assert_eq!(
             refusal(
                 Some(&all),
@@ -9226,9 +9232,29 @@ mod attachment_type_tests {
     /// missing row as "all" → RED.
     #[test]
     fn dms_accept_everything_and_a_missing_row_nothing() {
-        let dm = channel("dm", &[]);
+        let dm = channel("dm", Some(&[]));
         assert_eq!(refusal(Some(&dm), &[imeta("application/zip")]), None);
         assert!(refusal(None, &[imeta("image/png")]).is_some());
+    }
+
+    /// A channel nobody set accepts the default (image, video, file) and
+    /// refuses audio; an owner's explicit none still refuses everything.
+    /// Mutation: read an unset channel as none, or the default as all four
+    /// types → RED.
+    #[test]
+    fn an_unset_channel_accepts_the_default_types() {
+        let unset = channel("stream", None);
+        assert_eq!(
+            refusal(
+                Some(&unset),
+                &[imeta("image/png"), imeta("video/mp4"), imeta("application/pdf")]
+            ),
+            None
+        );
+        let msg = refusal(Some(&unset), &[imeta("audio/mpeg")]).expect("refused");
+        assert!(msg.contains("restricted: audio attachments are disabled"), "{msg}");
+        let none = channel("stream", Some(&[]));
+        assert!(refusal(Some(&none), &[imeta("image/png")]).is_some());
     }
 }
 

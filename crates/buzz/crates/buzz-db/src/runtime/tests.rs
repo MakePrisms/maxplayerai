@@ -3702,6 +3702,9 @@ mod thread_window_postgres_tests;
 #[path = "tests/listed_channel_name_postgres_tests.rs"]
 mod listed_channel_name_postgres_tests;
 
+#[path = "tests/attachment_settings_script_postgres_tests.rs"]
+mod attachment_settings_script_postgres_tests;
+
 #[path = "tests/reader_pool_postgres_tests.rs"]
 mod reader_pool_postgres_tests;
 

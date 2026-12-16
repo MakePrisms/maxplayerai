@@ -1,5 +1,5 @@
 {
-  "about": "Team attachments in the browser chat (spec web-chat-attachments.md §8): imeta fields -> what maxplayer-core team_attachments::imetas reads (null = invalid, shown as [attachment, invalid] and never fetched), plus the thumb kept under is_local_thumb_url; leading bytes (hex) -> classify (the page sniffs a subset itself and must agree on these); file names -> sanitize_filename; fixed Blossom kind 24242 inputs (secret key 32 bytes of 02) -> the unsigned event and its id. Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
+  "about": "Team attachments in the browser chat (spec web-chat-attachments.md §8): imeta fields -> what maxplayer-core team_attachments::imetas reads (null = invalid, shown as [attachment, invalid] and never fetched), plus the thumb kept under is_local_thumb_url; leading bytes (hex) -> classify (the page sniffs a subset itself and must agree on these); file names -> sanitize_filename; fixed Blossom kind 24242 inputs (secret key 32 bytes of 02) -> the unsigned event and its id; the tags of a relay-signed 39000 -> the team's allowed types as maxplayer-team team_attachments reads them (no attachments tag is the default image, video, file; a bare tag is none), in the relay's order. Regenerate with cargo test -p maxplayer-team --test web_rules -- --ignored regenerate_web_rules.",
   "blossom": [
     {
       "created_at": 1796900000,
@@ -1095,6 +1095,113 @@
       ],
       "relay": "ws://127.0.0.1:8080",
       "why": "a relay on a port: another port is another origin"
+    }
+  ],
+  "setting": [
+    {
+      "expected": [
+        "image",
+        "video",
+        "file"
+      ],
+      "tags": [
+        [
+          "name",
+          "crew"
+        ]
+      ],
+      "why": "no attachments tag: the default, as the relay enforces a team whose owner never chose"
+    },
+    {
+      "expected": [],
+      "tags": [
+        [
+          "attachments"
+        ]
+      ],
+      "why": "a bare tag: none (an owner's explicit choice)"
+    },
+    {
+      "expected": [
+        "image",
+        "video",
+        "file"
+      ],
+      "tags": [
+        [
+          "attachments",
+          "image",
+          "video",
+          "file"
+        ]
+      ],
+      "why": "the default list as the relay publishes it"
+    },
+    {
+      "expected": [
+        "image",
+        "file"
+      ],
+      "tags": [
+        [
+          "attachments",
+          "file",
+          "image"
+        ]
+      ],
+      "why": "values come back in the relay's order"
+    },
+    {
+      "expected": [
+        "audio"
+      ],
+      "tags": [
+        [
+          "attachments",
+          "audio"
+        ]
+      ],
+      "why": "audio is kept when listed"
+    },
+    {
+      "expected": [
+        "video"
+      ],
+      "tags": [
+        [
+          "attachments",
+          "Image",
+          "pdf",
+          "video"
+        ]
+      ],
+      "why": "unknown and differently cased values are dropped"
+    },
+    {
+      "expected": [],
+      "tags": [
+        [
+          "attachments",
+          "sound"
+        ]
+      ],
+      "why": "only unknown values: none"
+    },
+    {
+      "expected": [
+        "file"
+      ],
+      "tags": [
+        [
+          "attachments",
+          "file"
+        ],
+        [
+          "attachments",
+          "image"
+        ]
+      ],
+      "why": "the first attachments tag counts"
     }
   ]
 }

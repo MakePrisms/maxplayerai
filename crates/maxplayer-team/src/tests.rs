@@ -1464,9 +1464,11 @@ async fn members_lists_the_relay_signed_roster_with_roles_and_add_times() {
 }
 
 /// MAXPLAYER: a team's attachment setting is the newest relay-signed channel metadata's
-/// `attachments` tag: absent tag = none (as the relay reads it), bare = none, values kept in the
-/// relay's order and unknown ones dropped; another signer or channel never counts.
-/// Mutation: read the oldest metadata, keep unknown values, or read an absent tag as no setting → RED.
+/// `attachments` tag: absent tag = the default image, video and file (as the relay reads a team
+/// whose setting was never chosen), bare = none, values kept in the relay's order and unknown ones
+/// dropped; another signer or channel never counts.
+/// Mutation: read the oldest metadata, keep unknown values, read an absent tag as none or as no
+/// setting, or a bare tag as the default → RED.
 #[test]
 fn team_attachments_reads_the_newest_relay_signed_setting() {
     let (relay, forger) = (Keys::generate(), Keys::generate());
@@ -1478,7 +1480,11 @@ fn team_attachments_reads_the_newest_relay_signed_setting() {
     };
     assert_eq!(team_attachments(&[], &key, CH), None, "no metadata");
     let without = vec![meta(&relay, CH, vec![vec!["name", "crew"]], 100)];
-    assert_eq!(team_attachments(&without, &key, CH), Some(vec![]), "no tag is none (a 39000 signed before the relay had the setting)");
+    assert_eq!(
+        team_attachments(&without, &key, CH),
+        Some(vec!["image".into(), "video".into(), "file".into()]),
+        "no tag is the default (a 39000 signed before the relay had the setting)"
+    );
     let events = vec![
         meta(&relay, CH, vec![vec!["attachments", "image"]], 100),
         meta(&relay, CH, vec![vec!["attachments", "file", "bogus", "image"]], 200),

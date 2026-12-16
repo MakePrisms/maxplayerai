@@ -93,13 +93,22 @@ pub struct ChannelRecord {
     /// effective while the channel is open and unarchived; see
     /// [`group_metadata_tags`] and [`list_auto_join_channels`].
     pub auto_join: bool,
-    /// MAXPLAYER: the attachment types the channel accepts, in
-    /// [`buzz_core::channel::ATTACHMENT_TYPES`] order; empty means none. DM
-    /// channels ignore it (docs/specs/team-attachment-setting.md).
-    pub attachment_types: Vec<String>,
+    /// MAXPLAYER: the attachment types an owner or admin set for the channel,
+    /// in [`buzz_core::channel::ATTACHMENT_TYPES`] order (empty is none), or
+    /// `None` when nobody ever set them: the channel then accepts
+    /// [`buzz_core::channel::DEFAULT_ATTACHMENT_TYPES`]. Read it through
+    /// [`ChannelRecord::effective_attachment_types`]. DM channels ignore it
+    /// (docs/specs/team-attachment-setting.md).
+    pub attachment_types: Option<Vec<String>>,
 }
 
 impl ChannelRecord {
+    /// MAXPLAYER: the attachment types the channel accepts: the set an owner
+    /// or admin chose, else the default.
+    pub fn effective_attachment_types(&self) -> Vec<String> {
+        buzz_core::channel::effective_attachment_types(self.attachment_types.as_deref())
+    }
+
     /// The facts every group-state event publishes about this channel.
     pub fn identity(&self) -> ChannelIdentity {
         ChannelIdentity {
@@ -192,7 +201,8 @@ pub async fn create_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+               attachment_types_set
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -255,7 +265,8 @@ pub async fn create_channel_with_id(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+               attachment_types_set
         FROM channels WHERE community_id = $1 AND id = $2
         "#,
     )
@@ -545,7 +556,8 @@ pub(crate) async fn select_channel(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+               attachment_types_set
         FROM channels WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL
         "#,
     )
@@ -634,7 +646,8 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+                   attachment_types_set
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL AND visibility::text = $2
             ORDER BY created_at DESC
@@ -654,7 +667,8 @@ async fn list_channels_with_operation(
                    nip29_group_id, topic_required, max_members,
                    topic, topic_set_by, topic_set_at,
                    purpose, purpose_set_by, purpose_set_at,
-                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+                   ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+                   attachment_types_set
             FROM channels
             WHERE community_id = $1 AND deleted_at IS NULL
             ORDER BY created_at DESC
@@ -695,7 +709,8 @@ pub async fn list_auto_join_channels(
                nip29_group_id, topic_required, max_members,
                topic, topic_set_by, topic_set_at,
                purpose, purpose_set_by, purpose_set_at,
-               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types
+               ttl_seconds, ttl_deadline, labels, join_role, unlisted, auto_join, attachment_types,
+               attachment_types_set
         FROM channels
         WHERE community_id = $1 AND auto_join AND channel_type = 'stream'
           AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL
@@ -802,8 +817,107 @@ pub(crate) fn row_to_channel_record(row: sqlx::postgres::PgRow) -> Result<Channe
         // Selected by every channel-record query, like `join_role`.
         unlisted: row.try_get("unlisted")?,
         auto_join: row.try_get("auto_join")?,
-        attachment_types: row.try_get("attachment_types")?,
+        attachment_types: attachment_types_from_row(&row)?,
     })
+}
+
+/// MAXPLAYER: the stored attachment-type set, or `None` while
+/// `attachment_types_set` is false (never set: the default applies). Every
+/// channel-record query selects both columns.
+pub(crate) fn attachment_types_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> std::result::Result<Option<Vec<String>>, sqlx::Error> {
+    let set: bool = row.try_get("attachment_types_set")?;
+    set.then(|| row.try_get("attachment_types")).transpose()
+}
+
+/// MAXPLAYER: a channel whose live relay-signed kind:39000 does not publish
+/// the attachment types the relay enforces there.
+#[derive(Debug, Clone)]
+pub struct StaleAttachmentsMetadata {
+    /// Community that owns the channel.
+    pub community_id: CommunityId,
+    /// Canonical host for the owning community.
+    pub host: String,
+    /// The channel whose kind:39000 is stale.
+    pub channel_id: Uuid,
+}
+
+/// MAXPLAYER: one page of live, unarchived channels outside DMs, in active
+/// communities, whose newest relay-signed kind:39000 lacks the exact
+/// `attachments` tag [`group_metadata_tags`] would publish now: the default
+/// list while the set was never chosen, else the chosen set. A 39000 signed
+/// before the relay had the setting has no tag, and one signed before the
+/// default existed has a bare tag for a channel nobody set. Channels without
+/// any 39000 are left to `reconcile_channel_events`. An archived channel is
+/// skipped: it takes no new events, and unarchiving is a kind:9002, which
+/// re-signs its 39000 with the effective set.
+///
+/// Pages are in `(community_id, id)` order (the primary key), strictly after
+/// `after`, at most `limit` rows.
+pub async fn list_channels_with_stale_attachments_metadata_on(
+    connection: &mut sqlx::PgConnection,
+    relay_pubkey: &[u8],
+    after: Option<(CommunityId, Uuid)>,
+    limit: i64,
+) -> Result<Vec<StaleAttachmentsMetadata>> {
+    let mut default_tag = vec![buzz_core::channel::ATTACHMENTS_TAG.to_string()];
+    default_tag.extend(buzz_core::channel::effective_attachment_types(None));
+    let rows = sqlx::query(
+        r#"
+        SELECT ch.community_id, community.host, ch.id AS channel_id
+        FROM channels ch
+        JOIN communities community
+          ON community.id = ch.community_id
+         AND community.archived_at IS NULL
+         AND community.deleted_at IS NULL
+         AND community.deletion_state = 'active'
+        JOIN LATERAL (
+            SELECT meta.tags
+            FROM events meta
+            WHERE meta.community_id = ch.community_id
+              AND meta.channel_id = ch.id
+              AND meta.kind = 39000
+              AND meta.pubkey = $1
+              AND meta.deleted_at IS NULL
+            ORDER BY meta.created_at DESC, meta.id ASC
+            LIMIT 1
+        ) live_meta ON true
+        WHERE ch.deleted_at IS NULL
+          AND ch.archived_at IS NULL
+          AND ch.channel_type::text <> 'dm'
+          AND ($4::uuid IS NULL OR (ch.community_id, ch.id) > ($4::uuid, $5::uuid))
+          AND NOT EXISTS (
+              SELECT 1
+              FROM jsonb_array_elements(live_meta.tags) tag
+              WHERE tag = to_jsonb(CASE
+                  WHEN ch.attachment_types_set
+                      THEN ARRAY[$3::text] || ch.attachment_types
+                  ELSE $2::text[]
+              END)
+          )
+        ORDER BY ch.community_id, ch.id
+        LIMIT $6
+        "#,
+    )
+    .bind(relay_pubkey)
+    .bind(&default_tag)
+    .bind(buzz_core::channel::ATTACHMENTS_TAG)
+    .bind(after.map(|(community, _)| *community.as_uuid()))
+    .bind(after.map(|(_, channel)| channel))
+    .bind(limit)
+    .fetch_all(connection)
+    .await?;
+
+    rows.into_iter()
+        .map(|row| {
+            Ok(StaleAttachmentsMetadata {
+                community_id: CommunityId::from_uuid(row.try_get("community_id")?),
+                host: row.try_get("host")?,
+                channel_id: row.try_get("channel_id")?,
+            })
+        })
+        .collect()
 }
 
 /// Whether [`group_metadata_tags`] reads the member roster for `channel`:
@@ -996,11 +1110,12 @@ pub fn group_metadata_tags(channel: &ChannelRecord, members: &[MemberRecord]) ->
         tags.push(tag(&["auto_join"]));
     }
     // MAXPLAYER: the attachment types the relay accepts in this channel,
-    // always present outside DMs (a bare tag is none), so a client can tell
-    // "none" from a relay without the setting.
+    // always present outside DMs (a bare tag is none). A channel nobody set
+    // publishes the default list itself, so a client that reads the tag
+    // literally sees what the relay enforces.
     if channel.channel_type != ChannelType::Dm.as_str() {
         let mut attachments = vec![buzz_core::channel::ATTACHMENTS_TAG.to_string()];
-        attachments.extend(channel.attachment_types.iter().cloned());
+        attachments.extend(channel.effective_attachment_types());
         tags.push(attachments);
     }
     // Optional topic / purpose for richer client UX
@@ -1184,7 +1299,8 @@ pub struct ChannelUpdate {
     /// channel; `apply_channel_metadata_event` refuses it otherwise.
     pub auto_join: Option<bool>,
     /// MAXPLAYER: replacement attachment-type set (empty is none), or `None`
-    /// to leave unchanged. Callers validate with
+    /// to leave unchanged. Setting it marks the channel's set as chosen, so
+    /// the default no longer applies. Callers validate with
     /// `buzz_core::channel::parse_attachment_types`.
     pub attachment_types: Option<Vec<String>>,
 }
@@ -1477,6 +1593,7 @@ async fn update_channel_on(
     }
     if updates.attachment_types.is_some() {
         set_parts.push(format!("attachment_types = ${param_idx}"));
+        set_parts.push("attachment_types_set = TRUE".to_string());
         param_idx += 1;
     }
     if let Some(ref ttl) = updates.ttl_seconds {
@@ -2322,6 +2439,78 @@ impl Db {
         list_never_joined_auto_join_channels(&self.pool, community_id, pubkey).await
     }
 
+    /// MAXPLAYER: one page of channels whose live kind:39000 does not
+    /// publish the attachment types the relay enforces, for the background
+    /// re-sign after startup. See
+    /// [`list_channels_with_stale_attachments_metadata_on`].
+    ///
+    /// Served by the reader when one is configured and fresh, else by the
+    /// writer. A stale answer is safe: a channel the replica has not seen
+    /// fixed is re-signed once more with the same tags, and one it has not
+    /// seen go stale is left for the next start. The re-sign itself reads the
+    /// channel on the writer.
+    #[datastore_span(
+        name = "list_channels_with_stale_attachments_metadata",
+        system = "postgresql"
+    )]
+    pub async fn list_channels_with_stale_attachments_metadata(
+        &self,
+        relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<StaleAttachmentsMetadata>> {
+        let path = "list_channels_with_stale_attachments_metadata";
+        match self
+            .route_read(
+                path,
+                crate::RoutePredicate::Bounded,
+                crate::observability::ReaderOperation::Bootstrap,
+            )
+            .await?
+        {
+            crate::RouteDecision::Replica(mut tx, _entry, reason) => {
+                match list_channels_with_stale_attachments_metadata_on(
+                    &mut tx,
+                    relay_pubkey,
+                    after,
+                    limit,
+                )
+                .await
+                {
+                    Ok(page) => {
+                        Self::record_route(path, "replica", reason);
+                        Ok(page)
+                    }
+                    Err(e) => {
+                        tracing::warn!(path, "replica read failed; re-running on writer: {e}");
+                        Self::record_route(path, "writer", "replica_error");
+                        self.list_stale_attachments_metadata_on_writer(relay_pubkey, after, limit)
+                            .await
+                    }
+                }
+            }
+            crate::RouteDecision::Writer => {
+                self.list_stale_attachments_metadata_on_writer(relay_pubkey, after, limit)
+                    .await
+            }
+        }
+    }
+
+    async fn list_stale_attachments_metadata_on_writer(
+        &self,
+        relay_pubkey: &[u8],
+        after: Option<(CommunityId, Uuid)>,
+        limit: i64,
+    ) -> Result<Vec<StaleAttachmentsMetadata>> {
+        let mut connection = crate::observability::acquire_writer(
+            &self.pool,
+            crate::observability::WriterOperation::Maintenance,
+        )
+        .await?;
+        list_channels_with_stale_attachments_metadata_on(&mut connection, relay_pubkey, after, limit)
+            .await
+    }
+
     /// Lists channels during startup reconciliation.
     #[datastore_span(name = "list_channels_for_bootstrap", system = "postgresql")]
     pub async fn list_channels_for_bootstrap(
@@ -2579,7 +2768,7 @@ mod group_metadata_tag_tests {
             join_role: join_role.into(),
             unlisted: false,
             auto_join: false,
-            attachment_types: Vec::new(),
+            attachment_types: None,
         }
     }
 
@@ -2683,9 +2872,11 @@ mod group_metadata_tag_tests {
         assert_eq!(identity, expected.iter().collect::<Vec<_>>());
     }
 
-    /// MAXPLAYER: `attachments` is always present outside DMs, bare when
-    /// none, in the stored (canonical) order; never on a DM.
-    /// Mutation: publish it only when non-empty, or on DMs too → RED.
+    /// MAXPLAYER: `attachments` is always present outside DMs: the default
+    /// list while nobody set it, else the stored (canonical) set, bare when
+    /// that is none; never on a DM.
+    /// Mutation: publish an unset channel as bare, an explicit none as the
+    /// default, publish it only when non-empty, or on DMs too → RED.
     #[test]
     fn publishes_the_attachment_types_outside_dms() {
         let mut team = channel("open", "member");
@@ -2693,9 +2884,19 @@ mod group_metadata_tag_tests {
             |tags: &[Vec<String>]| tags.iter().find(|t| t[0] == "attachments").cloned();
         assert_eq!(
             attachments(&group_metadata_tags(&team, &[])),
+            Some(vec![
+                "attachments".into(),
+                "image".into(),
+                "video".into(),
+                "file".into()
+            ])
+        );
+        team.attachment_types = Some(Vec::new());
+        assert_eq!(
+            attachments(&group_metadata_tags(&team, &[])),
             Some(vec!["attachments".to_string()])
         );
-        team.attachment_types = vec!["image".into(), "file".into()];
+        team.attachment_types = Some(vec!["image".into(), "file".into()]);
         assert_eq!(
             attachments(&group_metadata_tags(&team, &[])),
             Some(vec!["attachments".into(), "image".into(), "file".into()])

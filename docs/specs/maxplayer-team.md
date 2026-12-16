@@ -71,7 +71,8 @@ maxplayer team follow <uuid> <owner hex> | unfollow <uuid>
 maxplayer team list [--json]
 maxplayer team members <team> [--json]              # the relay-signed 39002 list: role, name, key, add time
 maxplayer team settings <team> [--json] | settings <team> --attachments <types|none>
-                                                    # attachment types the team accepts (owner/admin sets;
+                                                    # attachment types the team accepts (default image,
+                                                    # video, file; owner/admin sets;
                                                     # docs/specs/team-attachment-setting.md)
 maxplayer team watch [--notify <cmd> [args…]]
 maxplayer team watch-status [--json]                # healthy: exit 0; starting, retrying, unhealthy

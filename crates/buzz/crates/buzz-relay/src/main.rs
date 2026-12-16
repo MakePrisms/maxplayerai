@@ -2158,6 +2158,33 @@ async fn serve(
     info!(addr = %config.bind_addr, "buzz-relay TCP listening");
     step.finish();
 
+    // MAXPLAYER: re-sign kind:39000s whose `attachments` tag is not the set
+    // the relay enforces (no tag, or a bare tag for a channel nobody set, which
+    // now accepts the default). Clients read the tag literally. In the
+    // background, after the health and public listeners are up, so a first
+    // start that re-signs every team does not hold up readiness; paged, and
+    // it stops between pages on shutdown.
+    let reconcile_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let started = std::time::Instant::now();
+        match buzz_relay::handlers::side_effects::reconcile_channel_attachment_metadata(
+            &reconcile_state,
+            buzz_relay::handlers::side_effects::ATTACHMENT_METADATA_RECONCILE_BATCH,
+        )
+        .await
+        {
+            Ok(summary) => info!(
+                count = summary.repaired,
+                failed = summary.failed,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "channel attachment metadata reconciled"
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "channel attachment metadata reconciliation failed")
+            }
+        }
+    });
+
     #[cfg(unix)]
     if let Some(ref uds_path) = config.uds_path {
         use std::os::unix::fs::FileTypeExt as _;
