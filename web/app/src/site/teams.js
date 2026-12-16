@@ -134,40 +134,68 @@ const examples = [
   {
     name: 'Product launch', file: 'launch-email.md',
     opening: ['Are we ready to launch on Monday?', 'The build passed. The site is live.', 'The signup link still goes to the beta.'],
-    question: 'Our signup link opens the beta. What should we check?',
-    experts: { Advisor: 'Check the homepage and the launch email.', Researcher: 'The release notes also link to the beta. Include them in the check.', Astra: 'Test the redirect in a private window with no beta cookies.' },
+    experts: {
+      Advisor: ['Where should we check for beta links?', 'Check the homepage and the launch email.'],
+      Researcher: ['Where else did we share the beta?', 'I found the old URL in the pinned community post.'],
+      Astra: ['How do we test signup as a new visitor?', 'Open a private window, sign up and confirm the code arrives.'],
+    },
+    agents: {
+      Codex: ['fix both signup links.', 'Both now point to the live signup page.'],
+      'Claude Code': ['rewrite the launch email opening.', '“We’re live. Create your first team for free today.”'],
+      OpenClaw: ['schedule a final signup check.', 'Added a Monday 8:30 check, 30 minutes before launch.'],
+    },
     extraFile: ['launch-checklist.pdf', 'The checklist still needs a signup test on mobile. I’ll take that.'],
-    agent: ['Codex', 'fix both signup links.', 'Both now point to the live signup page.'],
     review: 'The email still says “beta” in the subject line. I’ll update it.',
     follow: ['Can you test both links?', 'Both work. I signed up and got the code.', 'Ready for Monday.'],
   },
   {
     name: 'Family trip', file: 'itinerary.pdf',
     opening: ['Can we fit Kyoto into our Japan trip?', 'We have three days between Tokyo and Osaka.', 'The kids want a day with no trains.'],
-    question: 'Where should we stay in Kyoto for a short trip?',
-    experts: { Researcher: 'Near Kyoto Station. You can drop your bags on arrival and walk to Higashi Honganji.', Advisor: 'Pick one hotel for both nights so day two stays free.', Astra: 'Base the route around Kyoto Station and save an offline map.' },
+    experts: {
+      Researcher: ['Where should we stay in Kyoto for a short trip?', 'Near Kyoto Station. You can drop your bags on arrival and walk to Higashi Honganji.'],
+      Advisor: ['How do we keep day two relaxed?', 'Pick one neighborhood for the morning and leave the afternoon open.'],
+      Astra: ['What if we lose cell service?', 'Save the station map and hotel address in Japanese offline.'],
+    },
+    agents: {
+      OpenClaw: ['check the family calendar.', 'April 8–10 works for everyone.'],
+      Codex: ['compare our two hotel quotes.', 'With breakfast for four included, the station hotel saves us ¥6,000.'],
+      'Claude Code': ['draft a note to the hotel.', '“Could we leave our bags with you before check-in on April 8?”'],
+    },
     extraFile: ['train-times.png', 'The 10:15 train gets us there before lunch. I’ll add it.'],
-    agent: ['OpenClaw', 'check the family calendar.', 'April 8–10 works for everyone.'],
     review: 'I moved the train to Osaka to day three. Day two is all ours.',
     follow: ['What about a rainy day?', 'The railway museum is indoors and close to the station.', 'Added it as our backup.'],
   },
   {
     name: 'App build', file: 'search-bug.png',
     opening: ['Why does search show old results?', 'The API returns the right matches.', 'Typing fast triggers two requests.'],
-    question: 'How do we stop stale search results?',
-    experts: { Astra: 'Give each request a number. Only render the latest one.', Advisor: 'Keep the current results visible until the newest request finishes.', Researcher: 'Look at the request log. The first query finishes last.' },
+    experts: {
+      Astra: ['How do we stop stale search results?', 'Give each request a number. Only render the latest one.'],
+      Advisor: ['What should people see while they wait?', 'Keep the current results visible and show a small loading indicator.'],
+      Researcher: ['Which browsers are affected?', 'The same issue appears in both Safari and Chrome reports.'],
+    },
+    agents: {
+      Codex: ['add a test for slow replies.', 'Reproduced it by delaying the first response.'],
+      'Claude Code': ['patch the search results handler.', 'It now ignores replies that don’t match the latest query.'],
+      OpenClaw: ['arrange a mobile retest.', 'Booked a QA slot for both iOS and Android this afternoon.'],
+    },
     extraFile: ['requests.log', 'The first request took 840 ms. The second took just 90 ms.'],
-    agent: ['Codex', 'add a test for slow replies.', 'Reproduced it by delaying the first response.'],
     review: 'The screenshot shows results for “ca” even though the field says “cat”.',
     follow: ['How can we verify the fix?', 'Run the test with the responses arriving in reverse order.', 'I’ll add that to the release checklist.'],
   },
   {
     name: 'Customer deal', file: 'renewal.pdf',
     opening: ['What’s holding up the renewal?', 'The customer wants 60 days to pay.', 'Finance approved 45 days.'],
-    question: 'How can we bridge a 15-day payment gap?',
-    experts: { Advisor: 'Offer two installments, with the first due on signing.', Researcher: 'The last contract had a split payment schedule. Start there.', Astra: 'Model half on day 30 and half on day 60. That averages 45 days.' },
+    experts: {
+      Advisor: ['How should we open the negotiation?', 'Ask whether the customer needs all 60 days or just a smaller first payment.'],
+      Researcher: ['What does our payment policy allow?', 'Finance can approve a split if the average payment date is within 45 days.'],
+      Astra: ['Which split meets the 45-day limit?', 'Half on day 30 and half on day 60 averages 45 days.'],
+    },
+    agents: {
+      OpenClaw: ['check the last contract.', 'The last renewal used two equal installments.'],
+      Codex: ['calculate the amounts on a $24k renewal.', 'I added two $12,000 payments to the forecast.'],
+      'Claude Code': ['draft the payment clause.', '“Half is due 30 days after invoicing and the balance after 60 days.”'],
+    },
     extraFile: ['payment-plan.csv', 'Two equal payments fit the customer’s budget. I’ll draft the offer.'],
-    agent: ['OpenClaw', 'check the last contract.', 'The last renewal used two equal installments.'],
     review: 'The renewal still lists 30 days. I’ll highlight that clause.',
     follow: ['Can we get everyone on a call?', 'Both teams are free at 2 pm on Tuesday.', 'I’ll draft the agenda.'],
   },
@@ -216,12 +244,14 @@ function syncTeam() {
 function appendLine([author, text, joining], animate) {
   const row = document.createElement('div');
   row.className = 'b ' + (!author ? 'roster' : author === 'You' ? 'sent' : 'received');
-  if (joining || agents[author]) row.dataset.agent = joining || author;
+  const participant = joining || author;
+  if (agents[participant]) row.dataset.agent = participant;
+  if (participant && participant !== 'You') row.dataset.participant = participant;
   if (author && author !== 'You') {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const name = document.createElement('b');
-    name.textContent = agents[author] ? agentLabel(author) : author + ' · Expert';
+    name.textContent = agents[author] ? agentLabel(author) : author;
     meta.append(name);
     meta.append('10:' + String(msgs.childElementCount).padStart(2, '0'));
     row.append(meta);
@@ -239,17 +269,22 @@ function opening(team) {
   return [['You', question], ['Muse', muse], ['Grok Bot', grok]];
 }
 function exchange(team, action, choice) {
-  const expert = action === 0 && choice || Object.keys(team.experts)[0];
-  const [preferred, request, response] = team.agent;
-  const agent = action === 1 && choice || preferred;
-  const [file, review] = action === 2 && choice === team.extraFile[0] ? team.extraFile : [team.file, team.review];
+  if (action === 0) {
+    const expert = choice || Object.keys(team.experts)[0];
+    const [question, advice] = team.experts[expert];
+    return [[null, expert + ' added as an expert', expert], ['You', '@' + expert.toLowerCase() + ' ' + question], [expert, advice]];
+  }
+  if (action === 1) {
+    const agent = choice || Object.keys(team.agents)[0];
+    const [request, response] = team.agents[agent];
+    return [[null, agentLabel(agent) + ' joined the team', agent], ['You', 'Please ' + request], [agent, response]];
+  }
+  if (action === 2) {
+    const [file, review] = choice === team.extraFile[0] ? team.extraFile : [team.file, team.review];
+    return [['You', '📎 ' + file], ['Muse', review]];
+  }
   const [follow, answer, close] = team.follow;
-  return [
-    [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + team.question], [expert, team.experts[expert]]],
-    [[null, agentLabel(agent) + ' joined the team', agent], ['You', 'Please ' + request], [agent, response]],
-    [['You', '📎 ' + file], ['Muse', review]],
-    [['You', follow], ['Grok Bot', answer], ['Muse', close]],
-  ][action];
+  return [['You', follow], ['Grok Bot', answer], ['Muse', close]];
 }
 function room(team) {
   msgs.dataset.team = team.name;
@@ -378,7 +413,7 @@ function playAction(team, action, choice) {
   button.classList.add('running');
   runChat(async t => {
     const lines = exchange(team, action, choice);
-    if (!lines[0][0] && $$('.roster', msgs).some(row => row.textContent === lines[0][1])) lines.shift();
+    if (!lines[0][0] && $$('.roster', msgs).some(row => row.dataset.participant === choice)) lines.shift();
     await playLines(t, lines);
     if (!t.dead) button.classList.remove('running');
   });
@@ -393,23 +428,30 @@ function startAction(action, autoplay = false) {
   if (msgs.dataset.team !== team.name) room(team);
   for (const line of opening(team).slice(msgs.childElementCount)) appendLine(line, false);
   if (action === 3) return playAction(team, action);
-  const [agent] = team.agent;
   const [title, items] = [
     ['Add an expert', Object.keys(team.experts)],
-    ['Invite an agent', [agent, ...['Codex', 'Claude Code', 'OpenClaw'].filter(name => name !== agent)]],
+    ['Invite an agent', Object.keys(team.agents)],
     ['Attach a file', [team.file, team.extraFile[0]]],
   ][action];
   const opener = $('[data-demo-action="' + action + '"]', msgs.parentElement);
   opener.setAttribute('aria-expanded', 'true');
   button.classList.add('running');
   const labels = action === 1 ? items.map(agentLabel) : items;
-  const panel = panelFor(title, labels, autoplay ? 0 : -1, i => {
+  // Include participants inherited from the hero or chosen manually.
+  let next = 0;
+  if (autoplay && action < 2) {
+    const history = $$('[data-participant]', msgs).map(row => row.dataset.participant);
+    // Unused participants sort first; once everyone has replied, rotate.
+    const last = items.map(item => history.lastIndexOf(item));
+    next = last.indexOf(Math.min(...last));
+  }
+  const panel = panelFor(title, labels, autoplay ? next : -1, i => {
     opener.focus({ preventScroll: true });
     playAction(team, action, items[i]);
   });
   if (autoplay) {
-    if (reduced.matches) playAction(team, action, items[0]);
-    else previewTimer = setTimeout(() => playAction(team, action, items[0]), 1200);
+    if (reduced.matches) playAction(team, action, items[next]);
+    else previewTimer = setTimeout(() => playAction(team, action, items[next]), 1200);
   } else {
     $('button', panel).focus({ preventScroll: true });
   }
