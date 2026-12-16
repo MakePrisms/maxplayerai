@@ -13,6 +13,7 @@ import { fetchVersions, privacyUrl, termsUrl, type LegalVersions } from "./legal
 import { newest, profileWithName, relaySelf, signIn, type RelaySession, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionPubkey, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton } from "./skeleton.ts";
+import { hintChat } from "./menu.ts";
 import { KeyStore, type StoredKey } from "./store.ts";
 import { waitForMembership } from "./wait.ts";
 
@@ -63,6 +64,7 @@ export class App {
   private inviteBroken = false;
   private screen = 0;
   private draft: SignupDraft | null = null;
+  private fromHomepage = false;
   /** Set by Create account and Sign in: once the account is ready, go straight to the chat. */
   private toChat = false;
 
@@ -154,15 +156,29 @@ export class App {
   // ---------------------------------------------------------------- start
 
   async start(): Promise<void> {
+    // The homepage sends only a prefill hint, never consent. Discard the
+    // fragment before loading keys, fetching terms or making any requests.
+    const { location, history } = this.env;
+    const entry = location.hash;
+    const signup = entry.startsWith("#signup=");
+    if (signup || entry === "#signin") history.replaceState(null, "", location.pathname + location.search);
     this.skeleton();
     try {
       this.key = await this.store.load();
     } catch (e) {
       return this.storageRefused(e);
     }
-    const { origin, hash } = this.env.location;
-    if (origin === LEGACY_ORIGIN && this.onAccountPage() && hash === "#backup") return this.recovery();
-    if (!this.key) return this.welcome();
+    if (location.origin === LEGACY_ORIGIN && this.onAccountPage() && entry === "#backup") return this.recovery();
+    if (!this.key) {
+      hintChat(this.env.doc, false);
+      if (entry === "#signin") return this.signInScreen();
+      if (signup && !this.env.session.getItem(PENDING_JOIN_KEY)) {
+        this.fromHomepage = true;
+        const email = new URLSearchParams(entry.slice(1)).get("signup") ?? "";
+        return this.signupScreen(email.length <= 254 && looksLikeEmail(email) ? email : "");
+      }
+      return this.welcome();
+    }
     if (this.key.type === "local") {
       this.useSigner(localSigner(this.key.secretKey));
       return this.afterKey();
@@ -259,6 +275,7 @@ export class App {
 
   /** New or returning: the only question. Keys come up only on Sign in, the one place they are needed. */
   private welcome(): void {
+    this.fromHomepage = false;
     this.show("Welcome to Maxplayer",
       this.inviteNote(),
       this.p("Chat with your team and your agents."),
@@ -461,28 +478,31 @@ export class App {
       return this.retryScreen("Could not check your account", errorText(e), () => void this.afterKey());
     }
     if (!this.current(id)) return;
-    if (!status.registered) return this.signupScreen();
+    if (!status.registered) {
+      hintChat(this.env.doc, false);
+      return this.signupScreen();
+    }
     this.label = status.label;
     this.relayMember = status.relay_member;
     if (status.relay_member === "added") return this.finish(false);
     return this.finishing();
   }
 
-  private async signupScreen(): Promise<void> {
+  private async signupScreen(prefill = ""): Promise<void> {
     const id = this.skeleton("account");
     let versions: LegalVersions;
     try {
       versions = await fetchVersions(this.env.versionsUrl, this.env.fetch);
     } catch (e) {
       if (!this.current(id)) return;
-      return this.retryScreen("Could not load the Terms", errorText(e), () => void this.signupScreen());
+      return this.retryScreen("Could not load the Terms", errorText(e), () => void this.signupScreen(prefill));
     }
     if (!this.current(id)) return;
     const err = this.errorLine();
     const name = this.el("input", { type: "text", id: "su-name", name: "nickname", autocomplete: "nickname", maxlength: 64, required: true, value: this.draft?.label ?? "" });
-    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? "" });
+    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? prefill });
     const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
-    const submit = this.el("button", { type: "submit", class: "btn primary" }, "Create account");
+    const submit = this.el("button", { type: "submit", class: "btn primary" }, this.fromHomepage ? "Send code" : "Create account");
     // No key yet on Create account: it is made when the form is sent. A key that is here already
     // (signed in, or a reload during signup) had no account when this form opened, so Back forgets
     // it, after asking once more: a code confirmed meanwhile (another tab, a late answer) made it one.
@@ -504,13 +524,14 @@ export class App {
       if (registered) return void this.afterKey();
       return void this.forgetKey();
     });
+    const emailHint = this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint");
     const form = this.el("form", { method: "post", class: "stack", novalidate: true },
       this.el("label", { for: "su-name" }, "Your name"),
       name,
       this.p("Your teams see this name.", "hint"),
       this.el("label", { for: "su-email" }, "Email"),
       email,
-      this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint"),
+      emailHint,
       // The text is one span: label.check is a flex row, and loose text nodes would each get its gap.
       this.el("label", { for: "su-terms", class: "check" }, agree, this.el("span", {}, "I agree to the ",
         this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms of Service"), " and ",
@@ -553,10 +574,32 @@ export class App {
       this.codeScreen();
     });
     // Kept in memory only, never in storage: a reload during signup asks for name and email again.
+    if (this.fromHomepage) {
+      form.classList.add("home-entry");
+      name.placeholder = "Display name";
+      form.querySelector('label[for="su-name"]')?.classList.add("sr-only");
+      // Keep the editable address visible; an inbound hint must not silently
+      // determine where the code will be sent.
+      email.setAttribute("aria-label", "Email address");
+      email.placeholder = "Email address";
+      const emailLabel = form.querySelector('label[for="su-email"]')!;
+      emailLabel.classList.add("sr-only");
+      form.prepend(emailLabel, email, emailHint);
+    }
     const formId = this.show("Create your account",
       this.inviteNote(),
       form,
       back);
+  }
+
+  /** Same controls and submit path; group the field and action like the homepage. */
+  private styleEntry(form: HTMLFormElement, field: HTMLInputElement, action: HTMLButtonElement, placeholder: string): void {
+    form.classList.add("home-entry");
+    const label = form.querySelector('label[for="' + field.id + '"]')!;
+    label.classList.add("sr-only");
+    field.placeholder = placeholder;
+    const line = this.el("div", { class: "entry-line" }, field, action);
+    label.after(line);
   }
 
   private codeScreen(): void {
@@ -590,6 +633,10 @@ export class App {
       else await this.finishing();
     });
     const resendErr = this.errorLine();
+    if (this.fromHomepage) {
+      submit.textContent = "Verify email";
+      this.styleEntry(form, code, submit, "6-digit code");
+    }
     const codeId = this.show("Check your email",
       this.p("We sent a 6-digit code to " + d.email + ". Enter it here."),
       form,
@@ -690,6 +737,7 @@ export class App {
     // Not when joining a team failed (the panel says why), nor while the relay is still adding the
     // key (the chat would send the person straight back). /account stays on the account page.
     const relayReady = this.relayMember === null || this.relayMember === "added";
+    hintChat(this.env.doc, relayReady);
     if ((this.toChat || !this.onAccountPage()) && !this.joinError && relayReady) {
       this.toChat = false;
       this.env.session.removeItem(RETURN_KEY);
@@ -776,6 +824,7 @@ export class App {
       if (key?.startsWith("chat.last.") || key?.startsWith("maxplayer-expert:") || key?.startsWith("maxplayer-chat.experts:")) this.env.local.removeItem(key);
     }
     await this.store.clear();
+    hintChat(this.env.doc, false);
     this.reset();
     this.welcome();
   }

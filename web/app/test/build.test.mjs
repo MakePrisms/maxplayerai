@@ -276,7 +276,7 @@ test("all site pages share navigation and footer links, with a current page and 
       assert.equal(script[2].trim(), "", `${page} has no inline script`);
     }
   };
-  // bob (2026-11-20): the top nav is Teams and Market, on every page. Buy and Sell are sections of Market.
+  const topNav = [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]];
   // The pages that keep the earlier look.
   const pages = ["mint.html", "tokens.html"];
   let expectedNav;
@@ -290,8 +290,7 @@ test("all site pages share navigation and footer links, with a current page and 
     expectedFooter ??= links(footer);
     assert.deepEqual(links(nav), expectedNav, `${page} nav matches`);
     assert.deepEqual(links(footer), expectedFooter, `${page} footer matches`);
-    // bob (2026-11-21): Chat, Mint and Tokens are linked from no footer or nav for now; Swarm is a product page now,
-    // in the top nav and the footer, no longer marked Lab. The pages themselves stay up at their addresses.
+    // The old local /chat route redirects home. Chat lives on the account origin.
     for (const lab of ["/chat", "/mint", "/tokens"]) {
       assert.ok(!nav.includes(`href="${lab}"`) && !footer.includes(`href="${lab}"`), `${page}: ${lab} is not linked`);
     }
@@ -299,7 +298,7 @@ test("all site pages share navigation and footer links, with a current page and 
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     // bob: Skill and GitHub leave the top bar; since 2026-10-18 they are the footer's
     // third, dimmer row, under the Lab links.
-    assert.deepEqual(links(nav), [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]], `${page}: top nav is Team, Market, Swarm`);
+    assert.deepEqual(links(nav), topNav, `${page}: top nav is Team, Market, Swarm`);
     assert.ok(!html.includes('href="/sell"'), `${page}: nothing links the old seller page`);
     // Two rows on the right: the product pages, then Skill · GitHub · Terms · Privacy (the Lab row is gone, 2026-11-21).
     const rows = [...footer.matchAll(/<div class="foot-row[^"]*">([\s\S]*?)<\/div>/g)].map((m) => links(m[1]).map(([, text]) => text));
@@ -311,14 +310,14 @@ test("all site pages share navigation and footer links, with a current page and 
     assert.equal([...nav.matchAll(/aria-current="page"/g)].length, 0, `${page} is not in the top nav, so nothing there is current`);
     noInlineScript(html, page);
   }
-  // The two pages in the new look: the same two tabs, and a footer in four columns that leads to the same places.
+  // Pages in the new look: the same tabs, and a footer in four columns that leads to the same places.
   const absolute = (href, self) => (href.startsWith("#") ? self : href);
   for (const [page, route] of [["index.html", "/"], ["market.html", "/market"], ["terms-20261029.html", "/terms/20261029"], ["privacy-20261029.html", "/privacy/20261029"], ["fees-20261029.html", "/fees/20261029"], ["terms-20261123.html", "/terms/20261123"], ["privacy-20261123.html", "/privacy/20261123"], ["swarm.html", "/swarm"]]) {
     const html = readFileSync(join(root, "dist", page), "utf8");
     const nav = html.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     const footer = html.match(/<nav class="ft-cols"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     assert.ok(nav && footer, `${page} has the new chrome`);
-    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]], `${page}: top nav is Team, Market, Swarm`);
+    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), topNav, `${page}: top nav is Team, Market, Swarm`);
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     if (LEGAL.test(page)) {
       assert.equal([...nav.matchAll(/aria-current="page"/g)].length, 0, `${page} is not in the top nav, so nothing there is current`);
@@ -642,8 +641,7 @@ test("the Try it flow and its Vercel function are gone", () => {
   assert.ok(!existsSync(join(root, "src", "try")), "no buyer UI source remains");
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
   assert.ok(!home.includes("try-section"), "no Try it buyer flow on the homepage");
-  // bob (2026-11-19): the Teams homepage has a section called "Try it" (#try). It is a scripted demonstration in a
-  // phone mock-up: it posts no job and calls no function, which is what this test is about.
+  // The launch chat is a scripted illustration. It posts no job and calls no function.
   for (const bundle of ["terminal.js", "teams.js", "market.js"]) {
     const js = readFileSync(join(root, "dist", bundle), "utf8");
     assert.ok(!js.includes("/api/try") && !js.includes("bootTry") && !js.includes("/api/"), `${bundle} never loads the buyer UI or calls a function`);
@@ -660,4 +658,42 @@ test("join.js only fills in the invite line and copies it", () => {
     assert.ok(!js.includes(call), `join.js has no ${call}`);
   }
   assert.ok(js.includes("join this team for me"), "it builds the line for the agent");
+});
+
+test("homepage signup: both entry points use the account origin, no email in fallback GET", () => {
+  const home = readFileSync(join(root, "dist", "index.html"), "utf8");
+  const forms = [...home.matchAll(/<form class="signup"[^>]*>[\s\S]*?<\/form>/g)];
+  assert.equal(forms.length, 2);
+  for (const [i, [form]] of forms.entries()) {
+    assert.ok(form.includes('action="https://app.maxplayer.ai/account"'));
+    assert.match(form, /<input type="email" required/);
+    assert.doesNotMatch(form, /\sname=/i);
+    const label = i === 0 ? "Get started" : "Get started for free";
+    assert.ok(form.includes('type="submit">' + label + ' <svg'));
+  }
+  const header = home.match(/<header class="nav">([\s\S]*?)<\/header>/)[1];
+  assert.ok(header.includes('href="https://app.maxplayer.ai/account#signup=">Sign up</a>'));
+  assert.ok(header.includes('href="https://app.maxplayer.ai/account#signin">Log in</a>'));
+  assert.ok(header.includes('href="https://app.maxplayer.ai/chat" hidden>Open Chat</a>'));
+});
+
+test("homepage keeps examples and actions in the second scene only", () => {
+  const home = readFileSync(join(root, "dist", "index.html"), "utf8");
+  const walkthrough = home.split('id="chat"')[1].split("</section>")[0];
+  assert.ok(walkthrough.includes("Your agents work together."));
+  assert.ok(walkthrough.includes("Manage all your agents in one chat."));
+  assert.match(home.split('id="chat"')[0], /id="hero-marks"/);
+  assert.match(walkthrough, /id="examples"/);
+  assert.match(walkthrough, /id="actions"/);
+  assert.match(walkthrough, /id="team-row" role="group" aria-label="Agents and their owners"/);
+  assert.match(home, /<button[^>]*data-demo-menu="teams"/);
+  assert.match(home, /<button[^>]*data-demo-menu="more"/);
+  for (const i of [0, 1, 2, 3]) assert.ok(home.includes('data-demo-action="' + i + '"'));
+  assert.ok(home.includes("Send your agent one line."));
+  for (const action of ["Add an expert", "Invite an agent", "Share a file", "Send a message"]) {
+    assert.ok(walkthrough.includes(action));
+  }
+  assert.deepEqual([...home.matchAll(/data-demo="(.*?)"/g)].map(m => m[1]), ["0", "1"]);
+  assert.deepEqual([...home.matchAll(/data-s="(.*?)" id="(.*?)"/g)].map(m => [m[1], m[2]]),
+    ["teams", "chat", "how", "start", "faq", "end"].map((id, i) => [String(i), id]));
 });

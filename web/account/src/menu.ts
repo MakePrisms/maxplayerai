@@ -1,4 +1,14 @@
 /**
+ * A display hint for www only, never a credential. No key, identity or token
+ * crosses origins. The account and chat pages never read it for access.
+ */
+export function hintChat(doc: Document, ready: boolean): void {
+  try {
+    doc.cookie = `__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Max-Age=${ready ? 2592000 : 0}; Secure; SameSite=Strict`;
+  } catch { /* Blocking cookies must not block sign-in or sign-out. */ }
+}
+
+/**
  * The phone-size menu, as on www.maxplayer.ai (web/app/src/site/menu.ts): the button opens the tabs as a panel
  * under the nav; a link in the panel, a tap outside it, a scroll or Escape closes it.
  */

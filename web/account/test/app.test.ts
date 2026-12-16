@@ -395,10 +395,12 @@ test("sign out is disabled until a save action in this session, then deletes the
   h.confirmAnswer.value = false;
   h.q<HTMLButtonElement>("#sign-out").click();
   assert.ok(await new KeyStore(idb).load(), "a declined confirmation keeps the key");
+  assert.equal(h.env.doc.cookie, "__Secure-mp-chat=1");
   h.confirmAnswer.value = true;
   h.q<HTMLButtonElement>("#sign-out").click();
   await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
   assert.equal(await new KeyStore(idb).load(), null);
+  assert.equal(h.env.doc.cookie, "");
 });
 
 test("Sign in with a backed-up secret key: it never leaves the page, and a linked account goes straight to the chat", async () => {
@@ -602,6 +604,38 @@ test("while signing out, no other screen can start", async () => {
   } finally {
     held.restore();
   }
+});
+
+test("homepage signup: editable prefill only, then ordinary consent, verification and chat", async () => {
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=ada%2Bteam%40example.com" });
+  await start(h);
+  assert.equal(h.env.location.hash, "");
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada+team@example.com");
+  assert.match(h.q("#su-email").nextElementSibling!.textContent!, /never see your email/);
+  assert.deepEqual(h.qa(".home-entry input, .home-entry button").map(el => el.id || el.textContent),
+    ["su-email", "su-name", "su-terms", "Send code"]);
+  assert.equal(h.q<HTMLInputElement>("#su-terms").checked, false);
+  assert.equal(await new KeyStore(h.idb).load(), null);
+  assert.equal(h.env.doc.cookie, "");
+  await signUp(h, "Ada", "changed@example.com");
+  await h.until(() => h.navigated.length > 0, "to the chat", 5000);
+  assert.deepEqual(h.navigated, ["/chat"]);
+});
+
+test("homepage Sign up opens a blank signup and clears a stale chat hint", async () => {
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=" });
+  h.env.doc.cookie = "__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Secure";
+  await start(h);
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
+  assert.equal(h.env.doc.cookie, "");
+});
+
+test("homepage sign in skips the welcome screen without creating a key", async () => {
+  const h = harness({ url: "https://app.maxplayer.ai/account#signin" });
+  await start(h);
+  assert.equal(h.env.location.hash, "");
+  assert.ok(h.q("#import-nsec"));
+  assert.equal(await new KeyStore(h.idb).load(), null);
 });
 
 test("app migration: recover locally, then sign in with the file and finish the pending invite", async () => {
