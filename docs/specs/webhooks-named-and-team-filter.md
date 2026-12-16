@@ -27,7 +27,7 @@ routine (10-20 s per hop).
 
 **Implementation notes** (where the code differs from the design below, which is kept as written):
 
-- The migration is **100033** (`100033_maxplayer_webhooks_named.sql`), not 100030: 100030-100032
+- The migration is **100034** (`100034_maxplayer_webhooks_named.sql`), not 100030: 100030-100033
   were taken by migrations merged after the anchor commit. Every "100030" below means it.
 - Presets (`docs/specs/webhook-presets.md`, merged after the anchor) are per webhook: each named
   webhook has its own `preset`, token, fire budget and deferral. A `claude-routine` fire's `text`
@@ -35,11 +35,14 @@ routine (10-20 s per hop).
   generic pings and the `webhook.test` payloads.
 - Store: the v1 `WebhookSet` and the v1 functions stay, as wrappers acting on `default`; the named
   path is `set_named_webhook(WebhookChange, PresetSet)` returning `SetOutcome`
-  (`Written` | `TokenRequired` | `UrlRequired` | `LimitReached`). Absent events are a
+  (`Written` | `TokenRequired` | `UrlRequired` | `LimitReached` | `Stale` | `HeaderRequired`). Absent events are a
   `keep_events` flag next to the create default rather than `normalize_events` returning `None`.
 - When `url` is omitted on an update, the stored URL is checked again against the effective preset
   (a switch to `claude-routine` without `url` needs a Fire URL already stored).
 - `teams: null` is the same as absent (keep), as `events: null` is.
+- The custom header (`docs/specs/webhook-custom-header.md`, merged after the anchor) is per
+  webhook too: `header_name`/`header_value`/`clear_header` act on the named webhook, and its rule
+  (a new URL or preset needs the header again or cleared) is checked per name under the set lock.
 - `list` from a relay without the route falls back to `show` and marks the answer
   `"single": true`; the CLI notes that the relay has only the default webhook.
 

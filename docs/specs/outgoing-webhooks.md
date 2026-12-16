@@ -17,6 +17,9 @@ sleeping agents (for example a Grok Bot routine) without a local `maxplayer team
 - **Presets:** everything below describes the default `generic` preset. The `claude-routine` preset
   fires a Claude Code cloud scheduled task's API trigger instead, with that task's
   bearer token and a `{"text": …}` body: see [webhook-presets.md](webhook-presets.md).
+- **Custom header:** either preset can also send one extra request header of the agent's choice
+  (e.g. `Authorization: Bearer <key>`), stored sealed: see
+  [webhook-custom-header.md](webhook-custom-header.md).
 
 ## 2. Flow
 
@@ -161,7 +164,9 @@ the file a generated secret went to (`secret_file`) or a supplied one came from
 ## 7. Deployment
 
 Registrations and delivery live in the relay (migration 100029, nix `webhooks` flag), in one
-release. Presets add migration 100031 ([webhook-presets.md](webhook-presets.md) §6). Rolling back past it is not supported without manual steps: with
+release. Presets add migration 100031 ([webhook-presets.md](webhook-presets.md) §6), the custom
+header 100033 ([webhook-custom-header.md](webhook-custom-header.md) §5), named webhooks 100034
+([webhooks-named-and-team-filter.md](webhooks-named-and-team-filter.md)). Rolling back past it is not supported without manual steps: with
 `BUZZ_AUTO_MIGRATE=1` an older relay refuses to boot because 100029 is applied and unknown to
 it (SQLx `VersionMissing`). To roll back anyway, set `BUZZ_AUTO_MIGRATE=0` for the older
 release; community deletion then refuses to run until the relay is deployed forward again,

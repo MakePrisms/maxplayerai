@@ -6,7 +6,8 @@
 //! route takes an optional `name` (default `default`, the v1 registration), and `set` an
 //! optional team filter (maxplayerai `docs/specs/webhooks-named-and-team-filter.md`).
 //! A secret is returned once, only when the relay generated it; it is never logged and never
-//! shown again. A `claude-routine` registration's bearer token is never returned at all.
+//! shown again. A `claude-routine` registration's bearer token is never returned at all, nor
+//! is the value of a registration's extra header (only its name is shown).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -18,7 +19,8 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use buzz_db::maxplayer_webhooks::{
-    valid_webhook_name, Expect, FireSlot, PresetSet, SetOutcome, TeamsChange, WebhookChange,
+    valid_webhook_name, Expect, FireSlot, HeaderSet, PresetSet, SetOutcome, TeamsChange,
+    WebhookChange,
     WebhookRecord, DEFAULT_WEBHOOK_NAME, MAX_WEBHOOKS_PER_AGENT, MAX_WEBHOOK_TEAMS,
     PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
 };
@@ -28,7 +30,7 @@ use serde_json::json;
 
 use super::send::Auth;
 use super::{
-    new_event_id, open_secret, routine, seal_secret, send, signing, tag_webhook,
+    custom_header, new_event_id, open_secret, routine, seal_secret, send, signing, tag_webhook,
     EVENT_TEAM_MESSAGE, EVENT_TEST, SUBSCRIBABLE,
 };
 use crate::access::AccessSlot;
@@ -80,6 +82,16 @@ struct SetRequest {
     /// The `claude-routine` bearer token. Absent keeps the stored one.
     #[serde(default)]
     token: Option<String>,
+    /// The extra request header's name, with `header_value`. Both absent keep the stored
+    /// header.
+    #[serde(default)]
+    header_name: Option<String>,
+    /// The extra request header's value (a credential: sealed, never returned).
+    #[serde(default)]
+    header_value: Option<String>,
+    /// Drop the stored header.
+    #[serde(default)]
+    clear_header: bool,
 }
 
 // Hand-written so a debug log can never print a plaintext secret or token.
@@ -93,6 +105,12 @@ impl std::fmt::Debug for SetRequest {
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("preset", &self.preset)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("header_name", &self.header_name)
+            .field(
+                "header_value",
+                &self.header_value.as_ref().map(|_| "<redacted>"),
+            )
+            .field("clear_header", &self.clear_header)
             .finish()
     }
 }
@@ -305,6 +323,23 @@ pub async fn set(
         Ok(teams) => teams,
         Err(e) => return bad(&e),
     };
+    let header_given = request.header_name.is_some() || request.header_value.is_some();
+    if header_given && request.clear_header {
+        return bad("give header_name and header_value, or clear_header, not both");
+    }
+    let header_input = match (
+        request.header_name.as_deref(),
+        request.header_value.as_deref(),
+    ) {
+        (None, None) => None,
+        (Some(name), Some(value)) => {
+            if let Err(e) = custom_header::validate_value(value) {
+                return bad(e);
+            }
+            Some((name, value))
+        }
+        _ => return bad("header_name and header_value go together"),
+    };
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
     // The URL is checked against the effective preset from a read made before the store's
@@ -334,6 +369,24 @@ pub async fn set(
         if !is_routine && request.token.is_some() {
             return bad("token is used only by the claude-routine preset");
         }
+        // The header name's rules depend on the effective preset.
+        if let Some((name, _)) = header_input {
+            if let Err(e) = custom_header::validate_name(name, &preset) {
+                return bad(&e);
+            }
+        }
+        let sealed_header_value = match header_input
+            .map(|(_, value)| seal_secret(&state.relay_keypair, value))
+            .transpose()
+        {
+            Ok(sealed) => sealed,
+            Err(e) => return internal(&format!("seal failed: {e}")),
+        };
+        let header_set = match (header_input, sealed_header_value.as_deref()) {
+            (Some((name, _)), Some(value_enc)) => HeaderSet::Replace { name, value_enc },
+            _ if request.clear_header => HeaderSet::Clear,
+            _ => HeaderSet::Keep,
+        };
         let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
         let check = |url: &str| {
             if is_routine {
@@ -417,6 +470,7 @@ pub async fn set(
                         },
                         None => Expect::Absent,
                     },
+                    header: header_set,
                 },
                 PresetSet {
                     preset: &preset,
@@ -438,6 +492,13 @@ pub async fn set(
             )
         }
         Ok(SetOutcome::UrlRequired) => return bad("url is required to create a webhook"),
+        Ok(SetOutcome::HeaderRequired) => {
+            return bad(
+                "this webhook sends a custom header to its URL; to change the URL, give the \
+                 header again (header_name and header_value; CLI --header-file or \
+                 --header-env) or drop it (clear_header; CLI --no-header)",
+            )
+        }
         Ok(SetOutcome::Stale) => {
             return api_error(
                 StatusCode::CONFLICT,
@@ -471,6 +532,8 @@ pub async fn set(
         "preset": record.preset,
         "token_set": record.token_enc.is_some(),
         "token_changed": token_changed,
+        "header_name": record.header_name,
+        "header_changed": header_input.is_some() || request.clear_header,
     });
     if let Some(secret) = returned {
         response["secret"] = json!(secret);
@@ -508,6 +571,7 @@ fn shown(state: &AppState, r: &WebhookRecord) -> serde_json::Value {
         "updated_at": r.updated_at.timestamp(),
         "preset": r.preset,
         "token_set": r.token_enc.is_some(),
+        "header_name": r.header_name,
     });
     // claude-routine only, so a generic show is unchanged: the fire budget, and when
     // a fire held back by the cap or by Anthropic's 429 is due.
@@ -690,6 +754,15 @@ pub async fn test(
     let id = new_event_id();
     let mut payload = json!({ "id": id, "event": EVENT_TEST, "created_at": now.timestamp() });
     tag_webhook(&mut payload, &name);
+    // The extra header goes with the test too, whichever the preset.
+    let extra = match (&record.header_name, &record.header_value_enc) {
+        (Some(name), Some(sealed)) => match open_secret(&state.relay_keypair, sealed) {
+            Ok(value) => Some((name.as_str(), value)),
+            Err(e) => return internal(&format!("open failed: {e}")),
+        },
+        _ => None,
+    };
+    let extra = extra.as_ref().map(|(name, value)| (*name, value.as_str()));
     let result = if record.preset == PRESET_CLAUDE_ROUTINE {
         let token = match record
             .token_enc
@@ -723,7 +796,10 @@ pub async fn test(
         let result = send::post(
             &record.url,
             routine::body(&payload),
-            Auth::RoutineToken(&token),
+            Auth::RoutineToken {
+                token: &token,
+                header: extra,
+            },
             allow_http,
         )
         .await;
@@ -752,8 +828,12 @@ pub async fn test(
         }
         let body = payload.to_string().into_bytes();
         let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
-        let header = signing::signature_header(now.timestamp(), &body, &refs);
-        send::post(&record.url, body, Auth::Signature(&header), allow_http).await
+        let signature = signing::signature_header(now.timestamp(), &body, &refs);
+        let auth = send::Auth::Signature {
+            signature: &signature,
+            header: extra,
+        };
+        send::post(&record.url, body, auth, allow_http).await
     };
     let delivered = result.status.is_some_and(|s| (200..300).contains(&s));
     let mut response = json!({

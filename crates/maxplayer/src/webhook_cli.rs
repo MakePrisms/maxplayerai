@@ -16,12 +16,19 @@
 //! (docs/specs/webhook-presets.md): `--url` is its Fire URL and the task's token comes from
 //! `--token-file` or `--token-env` under the same rules as a secret. Such a webhook is not signed,
 //! so it takes no secret flags and writes no secret file.
+//!
+//! Either preset may carry one extra request header (docs/specs/webhook-custom-header.md), e.g.
+//! `Authorization: Bearer <key>` for an endpoint that wants its own credential: `--header-file`
+//! or `--header-env` supply the `Name: value` line under the same rules as a secret, and
+//! `--no-header` drops it. The value is never printed; `show` names the header only.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use maxplayer_core::webhook::{self, Secret, SetArgs, Teams, Token, WebhookClient};
+use maxplayer_core::webhook::{
+    self, Header, HeaderChange, Secret, SetArgs, Teams, Token, WebhookClient,
+};
 use maxplayer_team::{display_json, display_text};
 use nostr_sdk::prelude::Keys;
 use serde_json::{Value, json};
@@ -60,6 +67,13 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
                              per task the next fire waits, still collecting messages, and goes
                              out once a slot frees (show says until when). --preset generic
                              switches back (a new secret is generated)
+  set … [--header-file <path> | --header-env <VAR> | --no-header]
+                             either preset: one extra request header the relay sends with every
+                             delivery and test, e.g. `Authorization: Bearer <key>` for an endpoint
+                             that wants its own credential. The file or variable holds one line
+                             `Name: value`; the value is stored sealed and never shown. An update
+                             without these keeps the stored header, except that a new --url or
+                             --preset needs the header again (or --no-header)
   show [--name <name>] [--json]
                              one webhook and its delivery health (never the secret)
   list [--json]              every webhook of this key: name, URL, events, teams, health
@@ -86,6 +100,10 @@ only if it holds a secret.
 A token is never given on the command line either: --token-file reads a file (same path rules),
 --token-env names a variable (MAXPLAYER_WEBHOOK_TOKEN, or any name outside MAXPLAYER_*).
 rotate-secret refuses a claude-routine webhook: it has no secret (set a new token instead).
+A header line is never given on the command line either: --header-file reads a file (same path
+rules), --header-env names a variable (MAXPLAYER_WEBHOOK_HEADER, or any name outside MAXPLAYER_*).
+The relay refuses header names it sets itself (Host, Content-*, X-Maxplayer-*, …; for
+claude-routine also Authorization and anthropic-*).
 Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL). The key must be
 linked (`maxplayer account link`) and a member of the relay. `maxplayer mcp` offers webhook_set,
 webhook_show, webhook_list, webhook_test, webhook_rotate_secret and webhook_delete on the same
@@ -120,6 +138,18 @@ impl SecretSource {
 }
 
 impl SecretSource {
+    /// Read a custom header line from this source, with the same home-path rule.
+    fn read_header(&self, ctx: &Ctx) -> Result<Header, String> {
+        match self {
+            Self::File(path) => {
+                ctx.check_outside_home(path, ctx.surface.header_in())?;
+                webhook::read_header_file(path)
+            }
+            Self::Env(name) => webhook::header_from_env(name),
+        }
+        .map_err(|e| e.to_string())
+    }
+
     /// Read a `claude-routine` token from this source, with the same home-path rule.
     fn read_token(&self, ctx: &Ctx) -> Result<Token, String> {
         match self {
@@ -157,6 +187,8 @@ pub(crate) enum Op {
         preset: Option<String>,
         /// A `claude-routine` token; `None` keeps the stored one.
         token: Option<SecretSource>,
+        /// The extra request header (either preset).
+        header: HeaderInput,
     },
     Show {
         name: Option<String>,
@@ -174,6 +206,35 @@ pub(crate) enum Op {
     Delete {
         name: Option<String>,
     },
+}
+
+/// What a `set` does to the custom header.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum HeaderInput {
+    /// Not sent: the relay keeps the stored header.
+    #[default]
+    Keep,
+    /// Store the `Name: value` line read from this source.
+    Set(SecretSource),
+    /// Drop the stored header.
+    Clear,
+}
+
+impl HeaderInput {
+    fn read(&self, ctx: &Ctx) -> Result<Option<Header>, String> {
+        match self {
+            Self::Set(source) => source.read_header(ctx).map(Some),
+            Self::Keep | Self::Clear => Ok(None),
+        }
+    }
+
+    fn change<'a>(&self, read: Option<&'a Header>) -> HeaderChange<'a> {
+        match (self, read) {
+            (Self::Set(_), Some(header)) => HeaderChange::Set(header),
+            (Self::Clear, _) => HeaderChange::Clear,
+            _ => HeaderChange::Keep,
+        }
+    }
 }
 
 /// Who runs an operation, so a message names that caller's flags.
@@ -200,6 +261,12 @@ impl Surface {
         match self {
             Self::Cli => "--token-file",
             Self::Mcp => "token_file",
+        }
+    }
+    fn header_in(self) -> &'static str {
+        match self {
+            Self::Cli => "--header-file",
+            Self::Mcp => "header_file",
         }
     }
     /// How to widen a filter to every team, after a team that did not resolve.
@@ -412,6 +479,7 @@ fn local_fields_removed(mut body: Value) -> Value {
             map.remove("secret_file");
             map.remove("secret_source");
             map.remove("token_source");
+            map.remove("header_source");
             map.remove("notice");
             map.remove("team_labels");
         }
@@ -442,15 +510,18 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
             secret_out,
             preset,
             token,
+            header,
         } => {
             let teams = teams.as_ref().map(|t| ctx.resolve_teams(t)).transpose()?;
             let routine = preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE);
+            let extra = header.read(ctx)?;
             let args = SetArgs {
                 name: name.as_deref(),
                 url: url.as_deref(),
                 events: events.as_deref(),
                 teams: teams.as_ref(),
                 preset: preset.as_deref(),
+                header: header.change(extra.as_ref()),
                 ..SetArgs::default()
             };
             if routine {
@@ -467,6 +538,9 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
                 let mut body = local_fields_removed(reply.body);
                 if let Some(source) = token {
                     body["token_source"] = json!(source.describe());
+                }
+                if let HeaderInput::Set(source) = header {
+                    body["header_source"] = json!(source.describe());
                 }
                 body
             } else {
@@ -490,6 +564,9 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
                 }
                 if let Some(source) = secret {
                     body["secret_source"] = json!(source.describe());
+                }
+                if let HeaderInput::Set(source) = header {
+                    body["header_source"] = json!(source.describe());
                 }
                 body
             }
@@ -624,6 +701,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut token: Option<SecretSource> = None;
     let mut name: Option<String> = None;
     let mut teams: Vec<String> = Vec::new();
+    let mut header: Option<SecretSource> = None;
+    let mut no_header = false;
     let mut seen: Vec<String> = Vec::new();
     let mut it = args.iter().map(String::as_str);
     while let Some(arg) = it.next() {
@@ -718,6 +797,34 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                             history and process lists): use --token-file <path> or --token-env <VAR>"
                     .to_owned());
             }
+            "--header-file" | "--header-env" if header.is_some() => {
+                return Err("give one of --header-file and --header-env".to_owned());
+            }
+            "--header-file" => header = Some(SecretSource::File(PathBuf::from(value()?))),
+            "--header-env" => {
+                let name = value()?;
+                if name.is_empty() || name.contains('=') {
+                    return Err("--header-env takes the NAME of an environment variable".to_owned());
+                }
+                if name.starts_with("MAXPLAYER_") && name != webhook::HEADER_ENV {
+                    return Err(format!(
+                        "--header-env: MAXPLAYER_* names are home config; use {} or a name \
+                         outside MAXPLAYER_*",
+                        webhook::HEADER_ENV
+                    ));
+                }
+                header = Some(SecretSource::Env(name));
+            }
+            "--no-header" if inline.is_none() => no_header = true,
+            "--no-header" => return Err("--no-header takes no value".to_owned()),
+            "--header" => {
+                return Err(
+                    "a header line is never given on the command line (its value would \
+                            stay in shell history and process lists): use --header-file <path> or \
+                            --header-env <VAR>"
+                        .to_owned(),
+                );
+            }
             "--grace" => grace = Some(webhook::parse_grace(&value()?).map_err(|e| e.to_string())?),
             "--secret" => {
                 return Err("a secret is never given on the command line (it would stay in shell \
@@ -736,6 +843,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     };
     if secret.is_some() && secret_out.is_some() {
         return Err("--secret-out is where a relay-generated secret goes; it cannot go with a supplied secret".to_owned());
+    }
+    if header.is_some() && no_header {
+        return Err(
+            "--no-header drops the stored header; it cannot go with --header-file or --header-env"
+                .to_owned(),
+        );
     }
     // Pairing rules apply to `set`; every other command refuses these flags below.
     let routine = preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE);
@@ -783,6 +896,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--preset",
             "--token-file",
             "--token-env",
+            "--header-file",
+            "--header-env",
+            "--no-header",
         ],
         "rotate-secret" => &[
             "--home",
@@ -810,6 +926,11 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             secret_out,
             preset,
             token,
+            header: match (header, no_header) {
+                (Some(source), _) => HeaderInput::Set(source),
+                (None, true) => HeaderInput::Clear,
+                (None, false) => HeaderInput::Keep,
+            },
         },
         "rotate-secret" => Op::Rotate {
             name,
@@ -867,6 +988,25 @@ fn teams_line(body: &Value) -> Option<String> {
     }
 }
 
+/// The `set` line about the custom header: what changed, or the stored one. Nothing when the
+/// registration has none and none was asked for (and so nothing from a relay without headers).
+fn header_line(op: &Op, body: &Value) -> Option<String> {
+    let input = match op {
+        Op::Set { header, .. } => header,
+        _ => return None,
+    };
+    let name = body["header_name"].as_str();
+    match (input, name) {
+        (HeaderInput::Set(_), Some(name)) => Some(format!(
+            "header: {name} set {} (stored sealed; never shown)",
+            body["header_source"].as_str().unwrap_or_default()
+        )),
+        (HeaderInput::Clear, _) => Some("header: removed".to_owned()),
+        (_, Some(name)) => Some(format!("header: {name} unchanged")),
+        (_, None) => None,
+    }
+}
+
 /// How to re-enable a webhook the relay disabled.
 fn reenable_hint(body: &Value) -> String {
     match body["name"].as_str().filter(|n| *n != webhook::DEFAULT_NAME) {
@@ -921,19 +1061,22 @@ fn readable_lines(op: &Op, body: &Value) -> Vec<String> {
                     Some(source) => format!("token: set {source} (stored sealed; never shown)"),
                     None => "token: unchanged".to_owned(),
                 };
-                return vec![
+                let mut lines = vec![
                     format!("webhook {verb}: {}", text("url")),
                     "preset: claude-routine (wakes a Claude Code scheduled task; every fire starts a session)"
                         .to_owned(),
                     events_line(body),
                     token,
                 ];
+                lines.extend(header_line(op, body));
+                return lines;
             }
             let mut lines = vec![
                 format!("webhook {verb}: {}", text("url")),
                 events_line(body),
                 secret_line("secret: unchanged"),
             ];
+            lines.extend(header_line(op, body));
             if body["preset"] == webhook::PRESET_GENERIC
                 && matches!(
                     op,
@@ -988,6 +1131,9 @@ fn readable_lines(op: &Op, body: &Value) -> Vec<String> {
         }
         Op::Show { .. } => {
             let mut lines = vec![format!("url: {}", text("url")), events_line(body)];
+            if let Some(name) = body["header_name"].as_str() {
+                lines.push(format!("header: {name} (value stored sealed; never shown)"));
+            }
             if let Some(preset) = body["preset"]
                 .as_str()
                 .filter(|p| *p != webhook::PRESET_GENERIC)
@@ -1168,6 +1314,7 @@ mod tests {
                 secret_out: None,
                 preset: None,
                 token: None,
+                header: HeaderInput::Keep,
             }
         );
         let parsed = parse(&args("rotate-secret --grace=0 --secret-out /o")).unwrap();
@@ -1206,6 +1353,7 @@ mod tests {
                 secret_out: None,
                 preset: None,
                 token: None,
+                header: HeaderInput::Keep,
             }
         );
         let parsed = parse(&args("set --name=b --team=*")).unwrap();
@@ -1278,6 +1426,7 @@ mod tests {
                 secret_out: None,
                 preset: None,
                 token: None,
+                header: HeaderInput::Keep,
             },
         )
         .unwrap_err();
@@ -1294,6 +1443,7 @@ mod tests {
             secret_out: None,
             preset: None,
             token: None,
+            header: HeaderInput::Keep,
         };
         let body = perform(&ctx, &set).unwrap();
         assert_eq!(
@@ -1356,6 +1506,7 @@ mod tests {
             secret_out: None,
             preset: None,
             token: None,
+            header: HeaderInput::Keep,
         };
         let cases = [
             (set(Some("austria"), Some("https://a.example/x"), None, None), "named or team-filtered"),
@@ -1442,6 +1593,7 @@ mod tests {
             secret_out: None,
             preset: None,
             token: None,
+            header: HeaderInput::Keep,
         };
         let body = json!({"url": "https://a.example/x", "events": ["team.message", "team.member_joined"],
             "enabled": true, "created": true, "secret_changed": true, "secret_file": "/h/webhook.secret"});
@@ -1616,6 +1768,7 @@ mod tests {
                 secret_out: None,
                 preset: None,
                 token: None,
+                header: HeaderInput::Keep,
             },
             &body,
         );
@@ -1743,6 +1896,7 @@ mod tests {
                 secret_out: None,
                 preset: Some("claude-routine".to_owned()),
                 token: Some(SecretSource::Env("ROUTINE_TOKEN".to_owned())),
+                header: HeaderInput::Keep,
             }
         );
         for (raw, expected) in [
@@ -1900,6 +2054,167 @@ mod tests {
     }
 
     #[test]
+    fn header_flags_parse_for_either_preset() {
+        let header_of = |raw: &str| match parse(&args(raw)).unwrap().op {
+            Op::Set { header, .. } => header,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            header_of("set --url https://a --header-file /h"),
+            HeaderInput::Set(SecretSource::File(PathBuf::from("/h")))
+        );
+        assert_eq!(
+            header_of("set --url https://a --header-env MAXPLAYER_WEBHOOK_HEADER"),
+            HeaderInput::Set(SecretSource::Env("MAXPLAYER_WEBHOOK_HEADER".to_owned()))
+        );
+        assert_eq!(
+            header_of(&format!(
+                "set --preset claude-routine --url {FIRE} --header-env HOOK_HEADER"
+            )),
+            HeaderInput::Set(SecretSource::Env("HOOK_HEADER".to_owned()))
+        );
+        assert_eq!(
+            header_of("set --url https://a --no-header"),
+            HeaderInput::Clear
+        );
+        assert_eq!(header_of("set --url https://a"), HeaderInput::Keep);
+        for (raw, expected) in [
+            (
+                "set --url https://a --header Authorization:Bearer",
+                "never given on the command line",
+            ),
+            (
+                "set --url https://a --header-file /a --header-env B",
+                "one of --header-file and --header-env",
+            ),
+            (
+                "set --url https://a --header-file /a --no-header",
+                "cannot go with --header-file",
+            ),
+            ("set --url https://a --no-header=yes", "takes no value"),
+            (
+                "set --url https://a --header-env MAXPLAYER_RELAY_URL",
+                "MAXPLAYER_* names are home config",
+            ),
+            ("rotate-secret --no-header", "does not take --no-header"),
+            ("show --header-file /h", "does not take --header-file"),
+        ] {
+            let error = parse(&args(raw)).unwrap_err();
+            assert!(error.contains(expected), "{raw}: {error}");
+        }
+    }
+
+    /// Through `run`: the header line is read from its file and sent as name and value, the
+    /// output names the header but never prints the value, `show` names it too, `--no-header`
+    /// sends `clear_header`, and a header file inside the home is refused before anything is sent.
+    #[test]
+    fn a_header_is_sent_once_and_never_printed() {
+        let home = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let header_file = elsewhere.path().join("hook.header");
+        std::fs::write(&header_file, "Authorization: Bearer hdr-s3cret-123\n").unwrap();
+        let secret_file = elsewhere.path().join("hook.secret");
+        std::fs::write(&secret_file, format!("{}\n", "s".repeat(40))).unwrap();
+        let (relay, server) = fake_relay(vec![
+            (
+                "200 OK",
+                json!({"url": "https://hook.example/x", "events": ["team.message"],
+                "enabled": true, "created": true, "secret_changed": true, "preset": "generic",
+                "token_set": false, "header_name": "Authorization", "header_changed": true})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"registered": true, "url": "https://hook.example/x",
+                "events": ["team.message"], "enabled": true, "preset": "generic",
+                "token_set": false, "header_name": "Authorization"})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"url": "https://hook.example/y", "events": ["team.message"],
+                "enabled": true, "created": false, "secret_changed": false, "preset": "generic",
+                "token_set": false, "header_name": null, "header_changed": true})
+                .to_string(),
+            ),
+        ]);
+        let base = |rest: &str| {
+            let mut a = vec![
+                "--home".to_owned(),
+                home.path().display().to_string(),
+                "--relay".to_owned(),
+                relay.clone(),
+            ];
+            a.extend(args(rest));
+            a
+        };
+        let set = format!(
+            "set --url https://hook.example/x --secret-file {} --header-file {}",
+            secret_file.display(),
+            header_file.display()
+        );
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        assert_eq!(
+            run(&base(&set), &mut out, &mut err),
+            SUCCESS,
+            "{}",
+            String::from_utf8_lossy(&err)
+        );
+        let printed = String::from_utf8(out).unwrap();
+        assert!(!printed.contains("hdr-s3cret"), "{printed}");
+        assert!(
+            printed.contains("header: Authorization set from") && printed.contains("never shown"),
+            "{printed}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(run(&base("show"), &mut out, &mut Vec::new()), SUCCESS);
+        let printed = String::from_utf8(out).unwrap();
+        assert!(
+            printed.contains("header: Authorization (value stored sealed; never shown)"),
+            "{printed}"
+        );
+
+        let mut out = Vec::new();
+        assert_eq!(
+            run(
+                &base("set --url https://hook.example/y --no-header"),
+                &mut out,
+                &mut Vec::new()
+            ),
+            SUCCESS
+        );
+        assert!(String::from_utf8(out).unwrap().contains("header: removed"));
+
+        // A header file inside the home is refused before the relay is asked.
+        std::fs::write(home.path().join("hdr"), "X-Key: v\n").unwrap();
+        let mut err = Vec::new();
+        let inside = format!(
+            "set --url https://hook.example/x --header-file {}",
+            home.path().join("hdr").display()
+        );
+        assert_eq!(
+            run(&base(&inside), &mut Vec::new(), &mut err),
+            RUNTIME_ERROR
+        );
+        let err = String::from_utf8(err).unwrap();
+        assert!(
+            err.contains("--header-file") && err.contains("inside the maxplayer home"),
+            "{err}"
+        );
+
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 3, "the refused set sent nothing");
+        assert_eq!(seen[0].1["header_name"], "Authorization");
+        assert_eq!(seen[0].1["header_value"], "Bearer hdr-s3cret-123");
+        assert_eq!(seen[1].0, webhook::PATH_SHOW);
+        assert_eq!(
+            seen[2].1,
+            json!({"url": "https://hook.example/y", "clear_header": true})
+        );
+    }
+
+    #[test]
     fn readable_lines_for_presets_never_show_a_token() {
         let set = Op::Set {
             name: None,
@@ -1910,6 +2225,7 @@ mod tests {
             secret_out: None,
             preset: None,
             token: None,
+            header: HeaderInput::Keep,
         };
         let body = json!({"url": FIRE, "events": ["team.message"], "created": false,
             "preset": "claude-routine", "token_set": true});
@@ -1943,10 +2259,12 @@ mod tests {
             lines[4],
             "deferred: the next fire waits until 2026-12-14 14:53:20 UTC (it keeps collecting messages)"
         );
-        assert!(lines.contains(
-            &"last error: deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z"
-                .to_owned()
-        ));
+        assert!(
+            lines.contains(
+                &"last error: deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z"
+                    .to_owned()
+            )
+        );
         // A generic show is unchanged (no preset line).
         let generic = json!({"registered": true, "url": "https://a", "events": [], "enabled": true,
             "preset": "generic", "token_set": false});

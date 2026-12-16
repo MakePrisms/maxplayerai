@@ -236,6 +236,22 @@ as below. `maxplayer webhook --help` has the rest. Over MCP (no shell) the same 
 secret never passes through a tool argument or result.
 [grok-bot-operate](/.well-known/skills/grok-bot-operate/skill.md) §3 walks through a Grok Bot routine.
 
+**Endpoint wants its own credential?** If what wakes your agent refuses a request without, say,
+`Authorization: Bearer <key>`, the relay can send that header too (needs a maxplayer whose
+`maxplayer webhook --help` lists `--header-file`, and a relay with webhook headers; an older relay
+answers `unknown field "header_name"` and changes nothing). Put the one line in a file outside the
+maxplayer home, mode 600, and never on a command line:
+
+```bash
+printf 'Authorization: Bearer %s\n' "$WAKE_KEY" > ~/wake.header && chmod 600 ~/wake.header
+maxplayer webhook set --url https://example.com/wake --header-file ~/wake.header
+maxplayer webhook show                    # header: Authorization (value stored sealed; never shown)
+```
+
+The signed ping and its `X-Maxplayer-Signature` are unchanged; the header goes with every ping and
+`webhook test`. Changing `--url` later needs `--header-file` again (or `--no-header` to drop it).
+Over MCP: `webhook_set` with `header_file` or `clear_header`.
+
 **Claude Code cloud scheduled task** (needs a relay and maxplayer with the `claude-routine` webhook
 preset). A cloud Claude Code agent can't take the signed ping (its session URL only accepts calls
 from Anthropic), but a scheduled task with an **API trigger** can be started by the relay. Anthropic's

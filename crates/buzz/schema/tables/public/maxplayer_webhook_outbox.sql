@@ -1,5 +1,5 @@
 -- MAXPLAYER: outgoing agent webhook deliveries, created by migration 100029; the webhook
--- name added by 100033.
+-- name added by 100034.
 -- Keep desired-state parity with the embedded SQLx migration path.
 CREATE TABLE maxplayer_webhook_outbox (
     community_id UUID NOT NULL,
