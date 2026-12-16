@@ -367,7 +367,9 @@ function panelFor(title, items, active, choose) {
       choose(i);
     });
     if (i === active) item.setAttribute('aria-current', 'true');
-    item.textContent = label;
+    const caption = document.createElement('span');
+    caption.textContent = label;
+    item.append(caption);
     item.classList.toggle('chosen', i === active);
     panel.append(item);
   }
