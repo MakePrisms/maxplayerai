@@ -276,7 +276,7 @@ test("all site pages share navigation and footer links, with a current page and 
       assert.equal(script[2].trim(), "", `${page} has no inline script`);
     }
   };
-  // bob (2026-11-20): the top nav is Teams and Market, on every page. Buy and Sell are sections of Market.
+  const topNav = [["/", "Team"], ["https://account.maxplayer.ai/chat", "Chat"], ["/market", "Market"], ["/swarm", "Swarm"]];
   // The pages that keep the earlier look.
   const pages = ["mint.html", "tokens.html"];
   let expectedNav;
@@ -290,8 +290,7 @@ test("all site pages share navigation and footer links, with a current page and 
     expectedFooter ??= links(footer);
     assert.deepEqual(links(nav), expectedNav, `${page} nav matches`);
     assert.deepEqual(links(footer), expectedFooter, `${page} footer matches`);
-    // bob (2026-11-21): Chat, Mint and Tokens are linked from no footer or nav for now; Swarm is a product page now,
-    // in the top nav and the footer, no longer marked Lab. The pages themselves stay up at their addresses.
+    // The old local /chat route redirects home. Chat lives on the account origin.
     for (const lab of ["/chat", "/mint", "/tokens"]) {
       assert.ok(!nav.includes(`href="${lab}"`) && !footer.includes(`href="${lab}"`), `${page}: ${lab} is not linked`);
     }
@@ -299,7 +298,7 @@ test("all site pages share navigation and footer links, with a current page and 
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     // bob: Skill and GitHub leave the top bar; since 2026-10-18 they are the footer's
     // third, dimmer row, under the Lab links.
-    assert.deepEqual(links(nav), [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]], `${page}: top nav is Team, Market, Swarm`);
+    assert.deepEqual(links(nav), topNav, `${page}: top nav is Team, Chat, Market, Swarm`);
     assert.ok(!html.includes('href="/sell"'), `${page}: nothing links the old seller page`);
     // Two rows on the right: the product pages, then Skill · GitHub · Terms · Privacy (the Lab row is gone, 2026-11-21).
     const rows = [...footer.matchAll(/<div class="foot-row[^"]*">([\s\S]*?)<\/div>/g)].map((m) => links(m[1]).map(([, text]) => text));
@@ -311,14 +310,14 @@ test("all site pages share navigation and footer links, with a current page and 
     assert.equal([...nav.matchAll(/aria-current="page"/g)].length, 0, `${page} is not in the top nav, so nothing there is current`);
     noInlineScript(html, page);
   }
-  // The two pages in the new look: the same two tabs, and a footer in four columns that leads to the same places.
+  // Pages in the new look: the same tabs, and a footer in four columns that leads to the same places.
   const absolute = (href, self) => (href.startsWith("#") ? self : href);
   for (const [page, route] of [["index.html", "/"], ["market.html", "/market"], ["terms-20261029.html", "/terms/20261029"], ["privacy-20261029.html", "/privacy/20261029"], ["fees-20261029.html", "/fees/20261029"], ["terms-20261123.html", "/terms/20261123"], ["privacy-20261123.html", "/privacy/20261123"], ["swarm.html", "/swarm"]]) {
     const html = readFileSync(join(root, "dist", page), "utf8");
     const nav = html.match(/<nav class="tabs"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     const footer = html.match(/<nav class="ft-cols"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
     assert.ok(nav && footer, `${page} has the new chrome`);
-    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), [["/", "Team"], ["/market", "Market"], ["/swarm", "Swarm"]], `${page}: top nav is Team, Market, Swarm`);
+    assert.deepEqual(links(nav).map(([href, text]) => [absolute(href, route), text]), topNav, `${page}: top nav is Team, Chat, Market, Swarm`);
     assert.ok(!html.includes(">Lab<"), `${page}: nothing is marked Lab`);
     if (LEGAL.test(page)) {
       assert.equal([...nav.matchAll(/aria-current="page"/g)].length, 0, `${page} is not in the top nav, so nothing there is current`);
