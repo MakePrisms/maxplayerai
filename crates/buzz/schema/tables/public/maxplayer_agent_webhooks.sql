@@ -1,4 +1,5 @@
--- MAXPLAYER: outgoing agent webhooks, created by migration 100029; presets added by 100031
+-- MAXPLAYER: outgoing agent webhooks, created by migration 100029; presets added by 100031,
+-- names and team filters by 100033
 -- (maxplayerai docs/specs/outgoing-webhooks.md). Keep desired-state parity with the
 -- embedded SQLx migration path. No foreign keys (docs/database.md Rule 2).
 CREATE TABLE maxplayer_agent_webhooks (
@@ -28,7 +29,11 @@ CREATE TABLE maxplayer_agent_webhooks (
     routine_fires TIMESTAMPTZ[] NOT NULL DEFAULT '{}',
     -- claude-routine: a fire waiting on the hourly cap or on Anthropic's 429 is due then.
     deferred_until TIMESTAMPTZ,
-    PRIMARY KEY (community_id, pubkey),
+    -- 1-32 of [a-z0-9_-]; 'default' is the v1 registration.
+    name TEXT NOT NULL DEFAULT 'default' CHECK (name ~ '^[a-z0-9][a-z0-9_-]{0,31}$'),
+    -- NULL: every team the agent is in; otherwise only these team (channel) ids.
+    teams UUID[] CHECK (teams IS NULL OR cardinality(teams) BETWEEN 1 AND 50),
+    PRIMARY KEY (community_id, pubkey, name),
     CONSTRAINT maxplayer_agent_webhooks_preset_token_check
         CHECK ((preset = 'generic') = (token_enc IS NULL))
 );

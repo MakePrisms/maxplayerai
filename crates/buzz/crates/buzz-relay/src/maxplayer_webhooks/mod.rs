@@ -1,8 +1,10 @@
 //! MAXPLAYER: outgoing agent webhooks (maxplayerai `docs/specs/outgoing-webhooks.md`).
 //!
-//! An agent registers one HTTPS URL (`api`). When a message is stored in a private team
-//! channel it belongs to, or someone joins one, the relay queues a signed, metadata-only
-//! ping for it (`on_event_persisted`, `on_member_added`), and the delivery worker
+//! An agent registers up to five named webhooks (`api`), each optionally limited to some
+//! of its teams (maxplayerai `docs/specs/webhooks-named-and-team-filter.md`). When a
+//! message is stored in a private team channel it belongs to, or someone joins one, the
+//! relay queues a signed, metadata-only ping for each matching webhook
+//! (`on_event_persisted`, `on_member_added`), and the delivery worker
 //! (`worker`) POSTs it with retries. Message text never leaves the relay this way; the
 //! woken agent reads its inbox. Registrations and the outbox live in `buzz-db`'s
 //! `maxplayer_webhooks` store.
@@ -22,7 +24,7 @@ use std::sync::Arc;
 
 use buzz_core::kind::KIND_STREAM_MESSAGE;
 use buzz_core::{StoredEvent, TenantContext};
-use buzz_db::maxplayer_webhooks::{DeliveryAdmission, NewDelivery};
+use buzz_db::maxplayer_webhooks::{DeliveryAdmission, NewDelivery, DEFAULT_WEBHOOK_NAME};
 use chrono::{TimeDelta, Utc};
 use nostr::nips::nip44;
 use nostr::ToBech32 as _;
@@ -91,6 +93,15 @@ pub fn team_payload(
         payload["message_id"] = json!(message_id);
     }
     payload
+}
+
+/// Name the webhook in a ping: a named webhook's pings (and its `webhook.test`) carry
+/// `"webhook": "<name>"`, so one receiver can serve several; the `default` webhook's
+/// stay exactly v1's.
+pub fn tag_webhook(payload: &mut Value, name: &str) {
+    if name != DEFAULT_WEBHOOK_NAME {
+        payload["webhook"] = json!(name);
+    }
 }
 
 /// Seal a signing secret to the relay's own key (NIP-44 v2) for storage.
@@ -250,7 +261,13 @@ async fn fan_out(
     let candidates = candidates(members, &actor_bytes, &invite);
     let recipients = state
         .db
-        .maxplayer_webhook_recipients(community, &candidates, event, admission(&state.config))
+        .maxplayer_webhook_recipients(
+            community,
+            &candidates,
+            event,
+            Some(channel),
+            admission(&state.config),
+        )
         .await
         .map_err(|e| anyhow::anyhow!("recipient read: {e}"))?;
     if recipients.is_empty() {
@@ -266,10 +283,13 @@ async fn fan_out(
         .into_iter()
         .map(|r| {
             let id = new_event_id();
-            let payload = team_payload(&id, event, created_at, channel, actor_hex, message_id);
+            let mut payload =
+                team_payload(&id, event, created_at, channel, actor_hex, message_id);
+            tag_webhook(&mut payload, &r.name);
             NewDelivery {
                 id,
                 pubkey: r.pubkey,
+                name: r.name,
                 generation: r.generation,
                 event: event.to_owned(),
                 team: Some(channel),

@@ -569,6 +569,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             crate::maxplayer_webhooks::api::PATH_DELETE,
             post(crate::maxplayer_webhooks::api::delete),
         )
+        .route(
+            crate::maxplayer_webhooks::api::PATH_LIST,
+            post(crate::maxplayer_webhooks::api::list),
+        )
         // NIP-FI admin command API — authenticated by signed command JWT,
         // NOT by NIP-98.  Self-contained auth inside the handler.
         .route("/api/nip-fi/disconnect", post(api::nip_fi::disconnect))
