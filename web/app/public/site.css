@@ -591,7 +591,8 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 }
 
 .team-view .roster{align-self:center;text-align:center;color:#bbb;font-size:14px;padding:2px}
-@media(prefers-reduced-motion:reduce){.team-view .b{transition:none}}
+.phone.team-view .msgs.fade{opacity:0}
+@media(prefers-reduced-motion:reduce){.team-view .b,.phone.team-view .msgs{transition:none}}
 
 /* Agent setup walkthrough, separate from the team chat. */
 .phone .hdr{position:absolute;left:0;right:0;top:56px;text-align:center}

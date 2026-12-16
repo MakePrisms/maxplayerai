@@ -303,30 +303,22 @@ async function playLines(t, lines) {
     appendLine(line, !reduced.matches);
   }
 }
-async function heroTeaser(t, resume = false) {
+async function heroTeaser(t) {
   const launch = examples[0];
-  const intro = opening(launch);
-  const beats = [intro, ...[0, 1, 3].map(action => exchange(launch, action))];
-  const story = beats.flat();
+  if (msgs.childElementCount && !reduced.matches) {
+    // Swap the conversation only once the outgoing text is invisible.
+    const list = msgs;
+    list.classList.add('fade');
+    await Promise.allSettled(list.getAnimations().map(animation => animation.finished));
+    if (t.dead) return;
+  }
   do {
-    // Do not clear a visible conversation on a reverse scroll. Continue a
-    // matching launch script; let an interactive detour rest before looping.
-    const keep = resume && msgs.dataset.team === launch.name && msgs.childElementCount;
-    if (!keep) room(launch);
-    resume = false;
-    if (reduced.matches) {
-      await playLines(t, intro.slice(msgs.childElementCount));
-      return;
-    }
-    const matches = [...msgs.children].every((row, i) => row.lastChild?.textContent === story[i]?.[1]);
-    if (matches) {
-      let skip = msgs.childElementCount;
-      for (const beat of beats) {
-        if (skip >= beat.length) { skip -= beat.length; continue; }
-        if (msgs.childElementCount) await wait(skip ? 2000 : 2400, t);
-        await playLines(t, beat.slice(skip));
-        skip = 0;
-      }
+    room(launch);
+    await playLines(t, opening(launch));
+    if (reduced.matches || t.dead) return;
+    for (const action of [0, 1, 3]) {
+      await wait(2400, t);
+      await playLines(t, exchange(launch, action));
     }
     await wait(6000, t);
   } while (!t.dead);
@@ -587,8 +579,8 @@ function enterScene(n) {
   if (n === 3 || n < 2) stageMsgs.parentElement.classList.toggle('team-view', n !== 3);
   if (n === 3) runChat(startScript);
   if (n >= 2 || (n === 1 && cur > 1)) sizeChat(n);
-  if (n === 0) runChat(t => heroTeaser(t, cur === 1));
-  if (n === 1) showExample(selected);
+  if (n === 0) runChat(heroTeaser);
+  if (n === 1) { stageMsgs.classList.remove('fade'); showExample(selected); }
   markScene(n);
 }
 function markScene(n) {
@@ -643,6 +635,7 @@ function secTop(n) {                       // where the page is scrolled to for 
 }
 function setLive(n, byTap) {               // which demo's chat plays; byTap: the caller starts the script itself
   if (n === live) return;
+  msgs.classList.remove('fade');
   chatTok.dead = true;
   closePanels();
   live = n;
@@ -650,7 +643,7 @@ function setLive(n, byTap) {               // which demo's chat plays; byTap: th
   if (!d) return;
   useChat(d.msgs);
   if (byTap) return;
-  if (n === 0) runChat(t => heroTeaser(t, true));
+  if (n === 0) runChat(heroTeaser);
   else if (n === 1) showExample(selected);
 }
 function docTick() {
@@ -677,6 +670,7 @@ function docTick() {
 }
 function docKick() { if (!docRaf) docRaf = requestAnimationFrame(docTick); }
 function setMode(want) {
+  msgs.classList.remove('fade');
   mode = want;
   root.classList.toggle('doc', want === 'doc');
   closePanels();
@@ -837,14 +831,18 @@ function frame(now) {
   raf = 0;
   const dt = Math.min(64, Math.max(1, now - lastT)); lastT = now;
   const target = Math.max(0, Math.min(N - 1, scrollY / SEG));
+  const previous = Ps;
   Ps = coarse ? target : Ps + (target - Ps) * (1 - Math.exp(-dt / 100));   // a little weight behind the wheel; none behind a finger
   if (Math.abs(target - Ps) < .0004) Ps = target;
   const x = axis(Ps);
   render(x);
   const act = Math.round(x);
-  // Keep the walkthrough intact when scrubbing back and forth. Only take
-  // the phone back for the hero once it has actually returned to the top.
-  if (act !== cur && !(cur === 1 && act === 0 && x > 0)) enterScene(act);
+  // Fade early on the way up, but leave a dead band around halfway so
+  // small reversals do not repeatedly restart the launch script.
+  if (cur === 1) {
+    stageMsgs.classList.toggle('fade', Ps < previous && x < .78 && !reduced.matches);
+  }
+  if (act !== cur && !(cur === 1 && act === 0 && x > .32)) enterScene(act);
   if (Ps !== target) raf = requestAnimationFrame(frame);
 }
 function kick() { if (isDoc()) { docKick(); return; } if (!raf) { lastT = performance.now(); raf = requestAnimationFrame(frame); } }
