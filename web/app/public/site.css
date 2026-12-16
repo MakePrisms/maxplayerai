@@ -231,7 +231,7 @@ body.ready #stage{animation:stagein .35s ease backwards}
    (after the "Everything you'd want in a teammate" cards on x.ai/bot) ---------- */
 @media (min-width:900px){
   .sc-how{display:flex;flex-direction:column;justify-content:center;padding:var(--nav) var(--pad) 0}
-  .how-grid{margin-top:clamp(28px,5vh,48px)}
+  .how-grid{margin-top:clamp(48px,9vh,96px)}
 }
 .how-head{text-align:center;transform:translate3d(0,calc(var(--ti) * 70px + var(--to) * -90px),0);will-change:transform}
 .how-head h2{margin-top:8px;font-weight:400;font-size:clamp(32px,4vw,60px);line-height:1.05;letter-spacing:-.02em}
