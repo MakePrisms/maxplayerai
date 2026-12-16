@@ -875,6 +875,7 @@ function sizeChat(n) {
   const K = KEYS[n];
   if (K && K.y < VH * .9) setMessageHeight(msgs, Math.round(Math.max(110, phoneCut(K, VH) - 12 - 124 - (K.bot > 0 ? 60 : 22))));
 }
+let phoneCutOn = false;
 function setVars(el, vars) { for (const k in vars) el.style.setProperty(k, vars[k].toFixed(4)); }
 function render(x) {
   const i = Math.max(0, Math.min(N - 2, Math.floor(x))), e = x - i;
