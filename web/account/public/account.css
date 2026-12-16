@@ -310,7 +310,19 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
   background: linear-gradient(145deg, #20201f, #181818);
   --hint-height: 25px; --box-height: 85px; --note-height: 42px;
 }
-.connect-card h2 { font-size: 20px; line-height: 26px; margin: 0; }
+/* Center both choices as one group, including while the invite is loading. */
+.messages:has(> .expert-offer) .connect-frame:not(.expert-offer) { margin-bottom: 0; }
+.connect-frame.expert-offer { margin-top: 0; }
+.messages .connect-frame { --box-height: 54px; }
+.messages .connect-frame textarea { resize: none; padding: 9px 10px; font-size: 13px; line-height: 18px; word-break: break-all; }
+@container (max-width: 460px) {
+  .messages .connect-frame { --box-height: 82px; }
+  .messages .connect-frame textarea { padding-block: 7px; line-height: 17px; word-break: normal; }
+}
+@container (max-width: 330px) {
+  .messages .connect-frame { --box-height: 99px; }
+}
+.connect-frame h2 { font-size: 20px; line-height: 26px; margin: 0; }
 .connect-card .invite-hint { min-height: var(--hint-height); line-height: 25px; }
 .connect-frame .invite-box { height: var(--box-height); border-radius: 12px; }
 .connect-card textarea { display: block; resize: vertical; padding: 12px; font-size: 14px; line-height: 20px; overflow-wrap: anywhere; }
@@ -380,16 +392,10 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .msg.asking .status .btn { min-height: 32px; padding: 0 13px; font-size: 13.5px; }
 @keyframes think { 50% { opacity: 0.45; } }
 @media (prefers-reduced-motion: reduce) { .msg.asking .thinking { animation: none; } }
-/* A quiet continuation under "Connect your agent", not a second card. */
-.expert-offer { flex: none; align-self: center; width: min(100%, 30rem); margin: 20px 0 auto; padding: 20px 0 0; border-top: 1px solid var(--edge); display: flex; flex-direction: column; align-items: flex-start; gap: 12px; }
-.expert-offer h2 { margin: 0; font-size: 22px; font-weight: 600; letter-spacing: -0.035em; }
-.expert-offer p { margin: 0; color: var(--ink2); line-height: 1.45; }
-.expert-offer .btn.primary { min-height: 48px; border-radius: 24px; }
 @media (max-width: 600px) {
   .experts-list { max-height: 40vh; max-height: 40dvh; }
   .expert-card { padding: 12px; column-gap: 10px; }
   .expert-card .btn { min-height: 44px; padding: 0 13px; }
-  .expert-offer .btn { width: 100%; }
 }
 /* Attachments (docs/specs/web-chat-attachments.md §3) */
 .room.dropping { outline: 2px dashed var(--giallo); outline-offset: -6px; }

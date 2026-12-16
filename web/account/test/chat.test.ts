@@ -944,7 +944,7 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
   } finally { w.page.stop(); }
 });
 
-test("starter: beside the invite, offer Advisor and a way to see every expert", async () => {
+test("starter: offer a matching card to connect an expert alongside the agent invite", async () => {
   const w = await world({setup({h, me, relaySk}) {
     const channel = starterId(me);
     h.relay.refuse = e => {
@@ -959,7 +959,11 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
   const {h} = w;
   try {
     await h.until(() => !!h.root.querySelector(".expert-offer"), "expert offer");
-    assert.equal(h.q(".expert-offer h2").textContent, "Ask an expert");
+    const offer = h.q(".connect-frame.expert-offer");
+    assert.equal(offer.getAttribute("aria-label"), "Connect an expert");
+    assert.equal(offer.querySelector("h2")?.textContent, "Connect an expert");
+    assert.match(offer.querySelector("p")!.textContent!, /frontier expert.*plan a trip.*build an app.*second opinion/);
+    assert.equal(offer.querySelector(".btn.primary")?.textContent, "Browse experts");
     assert.equal(h.qa(".attachments-setting").length, 0, "no permissions form in the starter conversation");
     h.button("More options").click();
     h.button("Files").click();
