@@ -132,7 +132,9 @@ const examples = [
   {
     name: 'Product launch', file: 'launch-email.md',
     opening: ['Are we ready to launch on Monday?', 'The build passed. The site is live.', 'The signup link still goes to the beta.'],
-    expert: ['Advisor', 'Our signup link opens the beta. What should we check?', 'Check the homepage and the launch email.'],
+    question: 'Our signup link opens the beta. What should we check?',
+    experts: { Advisor: 'Check the homepage and the launch email.', Researcher: 'The release notes also link to the beta. Include them in the check.', Astra: 'Test the redirect in a private window with no beta cookies.' },
+    extraFile: ['launch-checklist.pdf', 'The checklist still needs a signup test on mobile. I’ll take that.'],
     agent: ['Codex', 'fix both signup links.', 'Both now point to the live signup page.'],
     review: 'The email still says “beta” in the subject line. I’ll update it.',
     follow: ['Can you test both links?', 'Both work. I signed up and got the code.', 'Ready for Monday.'],
@@ -140,7 +142,9 @@ const examples = [
   {
     name: 'Family trip', file: 'itinerary.pdf',
     opening: ['Can we fit Kyoto into our Japan trip?', 'We have three days between Tokyo and Osaka.', 'The kids want a day with no trains.'],
-    expert: ['Researcher', 'Where should we stay in Kyoto for a short trip?', 'Near Kyoto Station. You can drop your bags on arrival and walk to Higashi Honganji.'],
+    question: 'Where should we stay in Kyoto for a short trip?',
+    experts: { Researcher: 'Near Kyoto Station. You can drop your bags on arrival and walk to Higashi Honganji.', Advisor: 'Pick one hotel for both nights so day two stays free.', Astra: 'Base the route around Kyoto Station and save an offline map.' },
+    extraFile: ['train-times.png', 'The 10:15 train gets us there before lunch. I’ll add it.'],
     agent: ['OpenClaw', 'check the family calendar.', 'April 8–10 works for everyone.'],
     review: 'I moved the train to Osaka to day three. Day two is all ours.',
     follow: ['What about a rainy day?', 'The railway museum is indoors and close to the station.', 'Added it as our backup.'],
@@ -148,7 +152,9 @@ const examples = [
   {
     name: 'App build', file: 'search-bug.png',
     opening: ['Why does search show old results?', 'The API returns the right matches.', 'Typing fast triggers two requests.'],
-    expert: ['Astra', 'How do we stop stale search results?', 'Give each request a number. Only render the latest one.'],
+    question: 'How do we stop stale search results?',
+    experts: { Astra: 'Give each request a number. Only render the latest one.', Advisor: 'Keep the current results visible until the newest request finishes.', Researcher: 'Look at the request log. The first query finishes last.' },
+    extraFile: ['requests.log', 'The first request took 840 ms. The second took just 90 ms.'],
     agent: ['Codex', 'add a test for slow replies.', 'Reproduced it by delaying the first response.'],
     review: 'The screenshot shows results for “ca” even though the field says “cat”.',
     follow: ['How can we verify the fix?', 'Run the test with the responses arriving in reverse order.', 'I’ll add that to the release checklist.'],
@@ -156,7 +162,9 @@ const examples = [
   {
     name: 'Home renovation', file: 'kitchen-quote.pdf',
     opening: ['Can we redo the kitchen for $20k?', 'The quote is $18,400.', 'That leaves $1,600 for surprises.'],
-    expert: ['Advisor', 'What should we ask before accepting a kitchen quote?', 'Confirm disposal, permits and whether the price includes installation.'],
+    question: 'What should we ask before accepting a kitchen quote?',
+    experts: { Advisor: 'Confirm disposal, permits and whether the price includes installation.', Researcher: 'Ask for a line-by-line breakdown of materials and labor.', Astra: 'Ask for the cabinet dimensions before approving the layout.' },
+    extraFile: ['floor-plan.png', 'The new layout moves the sink. I’ll ask for a price without that change.'],
     agent: ['Claude Code', 'compare the two estimates.', 'Only the second includes hauling away the old cabinets.'],
     review: 'The quote excludes lighting. I’ll flag that in the budget.',
     follow: ['Where can we save?', 'Keeping the sink in place avoids moving the plumbing.', 'I’ll request a revised quote.'],
@@ -164,7 +172,9 @@ const examples = [
   {
     name: 'Customer deal', file: 'renewal.pdf',
     opening: ['What’s holding up the renewal?', 'The customer wants 60 days to pay.', 'Finance approved 45 days.'],
-    expert: ['Advisor', 'How can we bridge a 15-day payment gap?', 'Offer two installments, with the first due on signing.'],
+    question: 'How can we bridge a 15-day payment gap?',
+    experts: { Advisor: 'Offer two installments, with the first due on signing.', Researcher: 'The last contract had a split payment schedule. Start there.', Astra: 'Model half on day 30 and half on day 60. That averages 45 days.' },
+    extraFile: ['payment-plan.csv', 'Two equal payments fit the customer’s budget. I’ll draft the offer.'],
     agent: ['OpenClaw', 'check the last contract.', 'The last renewal used two equal installments.'],
     review: 'The renewal still lists 30 days. I’ll highlight that clause.',
     follow: ['Can we get everyone on a call?', 'Both teams are free at 2 pm on Tuesday.', 'I’ll draft the agenda.'],
@@ -172,7 +182,9 @@ const examples = [
   {
     name: 'Investor update', file: 'metrics.csv',
     opening: ['What changed this quarter?', 'Revenue grew 18%.', 'New customers are taking longer to onboard.'],
-    expert: ['Advisor', 'How should we explain slower onboarding?', 'Show time to first use, what changed and the next experiment.'],
+    question: 'How should we explain slower onboarding?',
+    experts: { Advisor: 'Show time to first use, what changed and the next experiment.', Researcher: 'Compare this quarter’s setup times with last quarter’s by plan.', Astra: 'Plot the median time to first use for each signup cohort.' },
+    extraFile: ['onboarding.csv', 'Most of the delay comes before the first teammate joins.'],
     agent: ['Codex', 'break down onboarding by plan.', 'The delay is concentrated in team accounts.'],
     review: 'The file shows team setup taking two days longer than last quarter.',
     follow: ['What should we lead with?', 'Revenue growth, then the plan to speed up team setup.', 'I’ll put both numbers in the opening paragraph.'],
@@ -180,7 +192,9 @@ const examples = [
   {
     name: 'Wedding weekend', file: 'seating-plan.pdf',
     opening: ['Does everyone have a seat?', 'We have 82 guests and 84 seats.', 'Four guests need step-free access.'],
-    expert: ['Advisor', 'How can we make seating accessible?', 'Keep the route from the entrance clear and seat companions together.'],
+    question: 'How can we make seating accessible?',
+    experts: { Advisor: 'Keep the route from the entrance clear and seat companions together.', Researcher: 'The venue map shows a ramp next to the east entrance.', Astra: 'Mark an accessible path on the seating chart and check every turn.' },
+    extraFile: ['venue-map.png', 'The east entrance leads straight to table one. I’ll mark it on the map.'],
     agent: ['OpenClaw', 'check the venue notes.', 'Tables one and two are closest to the accessible entrance.'],
     review: 'Table two has four open places. I’ll move that group together.',
     follow: ['What else do we need?', 'Confirm the shuttle drop-off is at the accessible entrance.', 'I’ll add it to the venue checklist.'],
@@ -188,7 +202,9 @@ const examples = [
   {
     name: 'Job search', file: 'portfolio.pdf',
     opening: ['Which role should I apply for first?', 'The design lead role closes Friday.', 'They want experience shipping mobile apps.'],
-    expert: ['Advisor', 'What belongs at the top of a design portfolio?', 'Lead with one shipped product, your role and a measurable result.'],
+    question: 'What belongs at the top of a design portfolio?',
+    experts: { Advisor: 'Lead with one shipped product, your role and a measurable result.', Researcher: 'The listing emphasizes mobile launches. Open with your app case study.', Astra: 'Show the working app first, then the design decisions behind it.' },
+    extraFile: ['job-description.pdf', 'They want a team lead. I’ll highlight your mentoring experience.'],
     agent: ['Claude Code', 'check my portfolio links.', 'The mobile case study link is broken. I fixed the path.'],
     review: 'The mobile case study is on page six. I’d move it to page one.',
     follow: ['What should I ask the recruiter?', 'Ask which product the new lead will own first.', 'I’ll include that in the draft.'],
@@ -221,14 +237,16 @@ function opening(team) {
   const [question, muse, grok] = team.opening;
   return [['You', question], ['Muse', muse], ['Grok Bot', grok]];
 }
-function exchange(team, action) {
-  const [expert, question, advice] = team.expert;
-  const [agent, request, response] = team.agent;
+function exchange(team, action, choice) {
+  const expert = action === 0 && choice || Object.keys(team.experts)[0];
+  const [preferred, request, response] = team.agent;
+  const agent = action === 1 && choice || preferred;
+  const [file, review] = action === 2 && choice === team.extraFile[0] ? team.extraFile : [team.file, team.review];
   const [follow, answer, close] = team.follow;
   return [
-    [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + question], [expert, advice]],
+    [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + team.question], [expert, team.experts[expert]]],
     [[null, agent + ' joined the team'], ['You', agent + ', ' + request], [agent, response]],
-    [['You', '📎 ' + team.file], ['Muse', team.review]],
+    [['You', '📎 ' + file], ['Muse', review]],
     [['You', 'Grok Bot, ' + follow.charAt(0).toLowerCase() + follow.slice(1)], ['Grok Bot', answer], ['Muse', close]],
   ][action];
 }
@@ -259,23 +277,25 @@ async function heroTeaser(t) {
 
 function closePanels() {
   for (const panel of $$('.demo-panel:not([hidden])')) panel.hidden = true;
-  for (const opener of $$('[data-demo-menu][aria-expanded=true]')) opener.setAttribute('aria-expanded', 'false');
+  for (const opener of $$('.phone [aria-expanded=true]')) opener.setAttribute('aria-expanded', 'false');
   for (const button of actions) button.classList.remove('running');
 }
 function panelFor(title, items, active, choose) {
   const panel = $('.demo-panel', msgs.parentElement);
-  panel.className = 'demo-panel' + (choose ? ' interactive scrollable' : '');
-  panel.setAttribute('aria-hidden', String(!choose));
+  panel.className = 'demo-panel scrollable';
+  panel.removeAttribute('aria-hidden');
   const heading = document.createElement('strong');
   heading.textContent = title;
   panel.replaceChildren(heading);
   for (const [i, label] of items.entries()) {
-    const item = document.createElement(choose ? 'button' : 'div');
-    if (choose) {
-      item.type = 'button';
-      item.addEventListener('click', () => choose(i));
-      if (i === active) item.setAttribute('aria-current', 'true');
-    }
+    const item = document.createElement('button');
+    item.type = 'button';
+    item.addEventListener('click', e => {
+      // A choice can replace this panel with another one in the same click.
+      e.stopPropagation();
+      choose(i);
+    });
+    if (i === active) item.setAttribute('aria-current', 'true');
     item.textContent = label;
     item.classList.toggle('chosen', i === active);
     panel.append(item);
@@ -290,7 +310,7 @@ function beginInteraction() {
     setLive(1, true);
     const demo = $('.sc-chat .demo');
     const bottom = demo.getBoundingClientRect().bottom;
-    if (bottom > innerHeight) demo.scrollIntoView({ block: 'nearest', behavior: reduced.matches ? 'instant' : 'smooth' });
+    if (bottom > innerHeight + 1) demo.scrollIntoView({ block: 'nearest', behavior: 'instant' });
   }
   closePanels();
 }
@@ -300,9 +320,18 @@ function showExample(index, switching = false) {
   [...tiles.children].forEach((tile, i) => tile.setAttribute('aria-pressed', String(i === index)));
   runChat(async t => {
     if (switching) {
-      const panel = panelFor('Teams', examples.map(item => item.name), index);
+      // Show the selected team even if the visitor dismisses the preview.
+      room(team);
+      $('.pwa-picker', msgs.parentElement).setAttribute('aria-expanded', 'true');
+      const panel = panelFor('Teams', examples.map(item => item.name), index, i => {
+        closePanels();
+        showExample(i);
+      });
+      const preview = panel.firstChild;
       await wait(1550, t);
-      panel.hidden = true;
+      if (panel.firstChild === preview && !panel.matches(':hover, :focus-within')) closePanels();
+      await playLines(t, opening(team));
+      return;
     }
     // Scroll from the hero without replaying the same introductory lines.
     if (!switching && index === 0) {
@@ -338,32 +367,38 @@ examples.forEach((team, i) => {
   tiles.append(tile);
 });
 
-actions.forEach((button, action) => button.addEventListener('click', () => {
-  beginInteraction();
-  const team = examples[selected];
+function playAction(team, action, choice) {
+  closePanels();
+  const button = actions[action];
+  button.classList.add('running');
   runChat(async t => {
-    // An action can interrupt even a team switch. Always use the selected
-    // team's context, never append its messages to the previous phone.
-    if (msgs.dataset.team !== team.name) room(team);
-    for (const line of opening(team).slice(msgs.childElementCount)) appendLine(line, false);
-    button.classList.add('running');
-    const [expert] = team.expert;
-    const [agent] = team.agent;
-    if (action !== 3) {
-      const [title, items] = [
-        ['Add an expert', [expert, ...['Advisor', 'Researcher', 'Astra'].filter(name => name !== expert)]],
-        ['Members', ['Invite ' + agent, 'You', 'Muse', 'Grok Bot']],
-        ['Attach a file', [team.file, 'Browse files']],
-      ][action];
-      const panel = panelFor(title, items, 0);
-      await wait(1600, t);
-      panel.hidden = true;
-    }
-    const lines = exchange(team, action);
+    const lines = exchange(team, action, choice);
     if (!lines[0][0] && $$('.roster', msgs).some(row => row.textContent === lines[0][1])) lines.shift();
     await playLines(t, lines);
     if (!t.dead) button.classList.remove('running');
   });
+}
+actions.forEach((button, action) => button.addEventListener('click', () => {
+  beginInteraction();
+  const team = examples[selected];
+  chatTok.dead = true;
+  if (msgs.dataset.team !== team.name) room(team);
+  for (const line of opening(team).slice(msgs.childElementCount)) appendLine(line, false);
+  if (action === 3) return playAction(team, action);
+  const [agent] = team.agent;
+  const [title, items] = [
+    ['Add an expert', Object.keys(team.experts)],
+    ['Invite an agent', [agent, ...['Codex', 'Claude Code', 'OpenClaw'].filter(name => name !== agent)]],
+    ['Attach a file', [team.file, team.extraFile[0]]],
+  ][action];
+  const opener = $('[data-demo-action="' + action + '"]', msgs.parentElement);
+  opener.setAttribute('aria-expanded', 'true');
+  button.classList.add('running');
+  const panel = panelFor(title, items, -1, i => {
+    opener.focus({ preventScroll: true });
+    playAction(team, action, items[i]);
+  });
+  $('button', panel).focus({ preventScroll: true });
 }));
 
 // Desktop reuses one phone across scenes; mobile clones it. Only the
@@ -372,11 +407,7 @@ function enablePhone(phone, enabled) {
   for (const group of $$('.pwa-head, .pwa-send', phone)) group.inert = !enabled;
 }
 function toggleDemoMenu(opener) {
-  const wasOpen = opener.getAttribute('aria-expanded') === 'true';
-  if (isDoc()) setLive(1, true);
-  if ($('.demo-panel:not([hidden])')) chatTok.dead = true;
-  closePanels();
-  if (wasOpen) return;
+  beginInteraction();
   const teams = opener.dataset.demoMenu === 'teams';
   const labels = teams ? examples.map(team => team.name) : actions.map(button => button.textContent.trim());
   opener.setAttribute('aria-expanded', 'true');
@@ -393,15 +424,16 @@ function toggleDemoMenu(opener) {
 document.addEventListener('click', e => {
   const button = e.target.closest('[data-demo-action], [data-demo-menu]');
   if (!button) {
-    if (!e.target.closest('.demo-panel') && $('.demo-panel.interactive:not([hidden])')) closePanels();
+    if (!e.target.closest('.demo-panel, #actions, #examples') && $('.demo-panel:not([hidden])')) closePanels();
     return;
   }
   if (button.closest('[inert]')) return;
-  if (button.dataset.demoMenu) toggleDemoMenu(button);
+  if (button.getAttribute('aria-expanded') === 'true') closePanels();
+  else if (button.dataset.demoMenu) toggleDemoMenu(button);
   else actions[Number(button.dataset.demoAction)].click();
 });
 document.addEventListener('keydown', e => {
-  const opener = $('[data-demo-menu][aria-expanded=true]');
+  const opener = $('.phone [aria-expanded=true]');
   if (!opener || e.key !== 'Escape') return;
   closePanels();
   opener.focus({ preventScroll: true });

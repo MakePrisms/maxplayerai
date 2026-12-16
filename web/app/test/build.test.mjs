@@ -677,6 +677,8 @@ test("homepage signup: both entry points use the account origin, no email in fal
 test("homepage keeps examples and actions in the second scene only", () => {
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
   const walkthrough = home.split('id="chat"')[1].split("</section>")[0];
+  assert.ok(walkthrough.includes("Your agents work together."));
+  assert.ok(walkthrough.includes("Manage all your agents in one chat."));
   assert.match(walkthrough, /id="examples"/);
   assert.match(walkthrough, /id="actions"/);
   assert.match(home, /<button[^>]*data-demo-menu="teams"/);

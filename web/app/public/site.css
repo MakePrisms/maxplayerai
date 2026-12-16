@@ -508,7 +508,13 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .team-view .meta b{color:white;font-size:15px}
 /* Choose a team, then demonstrate an action inside the same room. */
 .launch-steps .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
-#examples{margin-top:26px}
+.launch-steps p{margin-top:14px;color:var(--ink2);font-size:clamp(16px,1.4vw,21px);line-height:1.35;text-wrap:pretty}
+#examples{margin-top:20px}
+@media(min-width:900px) and (max-height:700px){
+  .launch-steps h2{font-size:34px}
+  .launch-steps p{margin-top:8px;font-size:16px}
+  #examples{margin-top:12px}
+}
 .launch-steps .tile{font-size:clamp(14px,1.2vw,17px);height:clamp(42px,6.4vh,58px)}
 .launch-steps .tile[aria-pressed=true]::after{content:"";width:7px;height:7px;border-radius:50%;margin-left:auto;background:var(--giallo)}
 .launch-steps .tile:first-child{border-top-left-radius:11px}
@@ -518,17 +524,16 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .try-actions h3{font-weight:500;font-size:16px;color:var(--ink2);margin:24px 0 10px}
 #actions .running{background:#30302b;color:var(--giallo)}
 #actions .running svg{color:inherit}
-.demo-panel{position:absolute;z-index:4;top:62px;left:14px;width:290px;max-height:calc(var(--room) + 54px);overflow:auto;border-radius:22px;background:#222;padding:10px;border:1px solid #ffffff2e;box-shadow:0 16px 52px #0009}
+.demo-panel{position:absolute;z-index:4;top:112px;left:14px;width:290px;max-height:calc(var(--room) + 4px);overscroll-behavior:contain;overflow:auto;border-radius:22px;background:#222;padding:10px;border:1px solid #ffffff2e;box-shadow:0 16px 52px #0009}
 .demo-panel strong{display:block;padding:10px 12px;color:#aaa;font-size:14px;font-weight:500;text-transform:uppercase;letter-spacing:.02em}
-.demo-panel :is(div,button){width:100%;display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
+.demo-panel button{width:100%;display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
 .demo-panel button:hover{color:white;background:#ffffff0d}
-.demo-panel.interactive{top:112px;max-height:calc(var(--room) + 4px);overscroll-behavior:contain}
 .demo-panel.more{left:auto;right:14px;width:230px}
 .demo-panel .chosen{background:#ffffff17;color:white}
 .demo-panel .chosen::after{content:"✓";margin-left:auto;color:var(--giallo)}
 .phone:has(.demo-panel:not([hidden])) :is(.msgs,.pwa-send){opacity:.35}
 @media(prefers-reduced-motion:no-preference){
-  .demo-panel:not([hidden]):not(.interactive){animation:open-menu .2s ease-out}
+  .demo-panel:not([hidden]){animation:open-menu .2s ease-out}
   @keyframes open-menu{from{opacity:0;transform:translateY(-8px)}}
 }
 @media(max-width:1100px){
@@ -537,10 +542,14 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 }
 @media(max-width:899px){
   .launch-steps h2{font-size:27px}
+  .launch-steps p{margin-top:8px;font-size:15px}
   #examples{margin-top:14px}
   .try-actions h3{margin:13px 0 6px;font-size:14px}
   .launch-steps .tile{height:40px}
-  html.doc .sc-chat .demo.card{min-height:325px}
+  html.doc .sc-chat .demo.card{min-height:325px;overflow:clip}
+  .demo-panel:not([hidden]):has(button:nth-of-type(8)){display:grid;grid-template-columns:1fr 1fr;width:calc(100% - 28px)}
+  .demo-panel strong{grid-column:1/-1}
+  .demo-panel button{padding-inline:8px}
 }
 @media(max-width:370px){
   .launch-steps .tile{padding-inline:7px;font-size:13px}
