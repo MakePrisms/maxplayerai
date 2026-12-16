@@ -384,7 +384,8 @@ jobs:
       contents: read
     services:
       postgres:
-        image: postgres:17
+        # Use the Docker Official Image on ECR Public to avoid Docker Hub token throttling.
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_PASSWORD: postgres
         ports:
