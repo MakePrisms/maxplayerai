@@ -937,7 +937,7 @@ test("starter: offer a matching card to connect an expert alongside the agent in
     const offer = h.q(".connect-frame.expert-offer");
     assert.equal(offer.getAttribute("aria-label"), "Connect an expert");
     assert.equal(offer.querySelector("h2")?.textContent, "Connect an expert");
-    assert.match(offer.querySelector("p")!.textContent!, /frontier AI expert.*plan a trip.*build an app.*second opinion/);
+    assert.match(offer.querySelector("p")!.textContent!, /frontier expert.*plan a trip.*build an app.*second opinion/);
     assert.equal(offer.querySelector(".btn.primary")?.textContent, "Browse experts");
     assert.equal(h.qa(".attachments-setting").length, 0, "no permissions form in the starter conversation");
     h.button("More options").click();

@@ -2357,7 +2357,7 @@ export class ChatPage {
     const title = "Connect an expert";
     return this.el("section", { class: "connect-frame expert-offer", "aria-label": title },
       this.el("h2", {}, title),
-      this.el("p", {}, "Work with a frontier AI expert to plan a trip, build an app, or get a second opinion on your code or research."),
+      this.el("p", {}, "Work with a frontier expert to plan a trip, build an app, or get a second opinion on your code or research."),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {
         this.resetPanel();
         this.panel = "experts";
