@@ -13,6 +13,10 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
 - [ ] Select a less recent team, close and relaunch. Open a different team link.
   Check the picker, back navigation via account links, landscape safe areas, keyboard,
   scrolling and sending. Pending invites should never open automatically.
+- [ ] On a home-indicator iPhone, open the installed chat and focus Message. With the
+  keyboard raised, leave only the composer’s 12px padding above the keyboard toolbar.
+  Dismiss it while keeping focus, then rotate and repeat. The home indicator must
+  stay clear when the keyboard is down; pinch zoom must release keyboard sizing.
 - [ ] After worker activation, go offline and reload /chat. Expect an offline screen,
   not account navigation or stored history. Restore connectivity and verify recovery.
   Repeat while composing in a room; check disabled sends, unsent text, missed messages
