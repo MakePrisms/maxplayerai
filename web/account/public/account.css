@@ -316,10 +316,11 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .messages .connect-frame { --box-height: 54px; }
 .messages .connect-frame textarea { resize: none; padding: 9px 10px; font-size: 13px; line-height: 18px; word-break: break-all; }
 @container (max-width: 460px) {
-  .messages .connect-frame { --box-height: 72px; }
+  .messages .connect-frame { --box-height: 82px; }
+  .messages .connect-frame textarea { padding-block: 7px; line-height: 17px; word-break: normal; }
 }
 @container (max-width: 330px) {
-  .messages .connect-frame { --box-height: 90px; }
+  .messages .connect-frame { --box-height: 99px; }
 }
 .connect-frame h2 { font-size: 20px; line-height: 26px; margin: 0; }
 .connect-card .invite-hint { min-height: var(--hint-height); line-height: 25px; }
