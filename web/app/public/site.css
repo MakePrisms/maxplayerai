@@ -249,10 +249,10 @@ body.ready #stage{animation:stagein .35s ease backwards}
 .mmsg .av{width:24px;height:24px;margin-top:1px}
 .mmsg b{display:block;font-weight:500;color:#fff;font-size:12.5px}
 .mmsg u{text-decoration:none;font-family:var(--mono);font-size:12px;color:#fff}
-.mrow.xp2 b{font-family:var(--mono);font-weight:400;font-size:13px}
-.mrow.xp2.on{box-shadow:inset 0 0 0 1px rgba(255,255,255,.4)}
-.mrow.pay{background:none;box-shadow:none;min-height:0;padding:0 4px 4px;justify-content:space-between;color:var(--mut);font-size:12.5px}
-.mrow.pay b{color:var(--giallo);font-weight:500}
+.delivery{padding:11px;gap:11px}
+.delivery svg{width:21px;height:21px;flex:none;stroke:var(--giallo);stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;fill:none}
+.delivery span{display:block;font-size:12px;color:#aaa9a5;margin-top:3px}
+.delivery::after{content:"";width:10px;height:5px;border:solid var(--green);border-width:0 0 2px 2px;transform:rotate(-45deg);margin:-3px 2px 0 auto;flex:none}
 
 /* ---------- 4 · get started ---------- */
 .start-l{position:absolute;left:var(--pad);top:calc(50% + var(--nav) / 2 - 20px);width:min(680px,calc(50vw + 24vw - var(--pw) / 2 - var(--pad) - 70px));transform:translate3d(0,calc(-50% + var(--ti) * 130px + var(--to) * -130px),0)}
@@ -382,8 +382,8 @@ body.ready #stage{animation:stagein .35s ease backwards}
   .mrow{font-size:12.5px;padding:6px 8px;gap:7px;min-height:38px}
   .mrow em{font-size:0;gap:0}
   .mrow .av,.mmsg .av{width:20px;height:20px}
-  .mrow.pay{font-size:11px}
-  .mrow.xp2 b{font-size:12px}
+  .delivery svg{width:16px;height:16px}
+  .delivery span{font-size:11px}
   .mb,.mmsg{font-size:12.5px}
 }
 @media (max-width:899px){ .floats{display:none} }   /* a phone-size screen has no band beside the phone */
