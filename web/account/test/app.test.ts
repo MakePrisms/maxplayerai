@@ -607,15 +607,14 @@ test("while signing out, no other screen can start", async () => {
 test("app migration: recover locally, then sign in with the file and finish the pending invite", async () => {
   const app = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   await start(app, takeJoinToken(app.env.location, app.env.history));
-  assert.match(app.text(), /Used account.maxplayer.ai/);
+  assert.doesNotMatch(app.text(), /account\.maxplayer\.ai/);
   app.button("Sign in").click();
-  const link = app.q<HTMLAnchorElement>('a[target="_blank"]');
-  assert.equal(link.href, ACCOUNT_URL + "#backup");
-  assert.equal(link.rel, "noopener noreferrer");
+  assert.doesNotMatch(app.text(), /Already used Maxplayer|account\.maxplayer\.ai/);
+  assert.ok(app.q("#import-file"));
   assert.equal(app.window.location.hash, "");
   assert.equal(await new KeyStore(app.idb).load(), null);
 
-  const old = harness({ url: link.href });
+  const old = harness({ url: ACCOUNT_URL + "#backup" });
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   await new KeyStore(old.idb).save({ type: "local", secretKey: sk, savedAt: null });
@@ -660,6 +659,6 @@ test("app migration: recovery is limited to the old origin and account path", as
     await start(h);
     assert.equal(h.screen(), "Welcome to Maxplayer");
     h.button("Sign in").click();
-    assert.equal(h.qa('a[href$="#backup"]').length, url.startsWith("https://app.maxplayer.ai/") ? 1 : 0);
+    assert.equal(h.qa('a[href$="#backup"]').length, 0);
   }
 });

@@ -102,8 +102,8 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   // connect-src origins, plus links the person may open (navigation, not fetch). Compared by origin,
   // so a look-alike host such as www.maxplayer.ai.example does not pass.
   const origins = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai", "https://buzz.xyz"];
-  // The account page compares its own origin and links to recovery; no new connect-src.
-  if (file === "dist/account.js") origins.push("https://account.maxplayer.ai", "https://app.maxplayer.ai");
+  // The account page checks the legacy origin for direct recovery; no new connect-src.
+  if (file === "dist/account.js") origins.push("https://account.maxplayer.ai");
   const found = [...js.matchAll(/(?:https?|wss?):\/\/[A-Za-z0-9.-]+[^"'\s`)]*/g)].map((m) => m[0]);
   assert.ok(found.length > 0);
   for (const url of found) {

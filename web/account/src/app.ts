@@ -50,7 +50,6 @@ export const NSEC_WARNING = "Anyone who has this text can post as you. Never pas
 interface SignupDraft { label: string; email: string; versions: LegalVersions }
 
 const LEGACY_ORIGIN = "https://account.maxplayer.ai";
-const APP_ORIGIN = "https://app.maxplayer.ai";
 
 export class App {
   private readonly store: KeyStore;
@@ -263,8 +262,6 @@ export class App {
     this.show("Welcome to Maxplayer",
       this.inviteNote(),
       this.p("Chat with your team and your agents."),
-      this.env.location.origin === APP_ORIGIN
-        ? this.p("Used account.maxplayer.ai before? Choose Sign in to keep your identity and teams.", "note") : null,
       this.button("Create account", () => void this.signupScreen(), "btn primary"),
       this.button("Sign in", () => this.signInScreen(), "btn"));
   }
@@ -321,11 +318,6 @@ export class App {
     const extSlot = this.el("div", { class: "stack", hidden: true });
     const id = this.show("Sign in",
       this.inviteNote(),
-      this.env.location.origin === APP_ORIGIN ? this.el("p", { class: "note" },
-        "Already used Maxplayer? Reconnect your Nostr extension or ",
-        this.el("a", { href: LEGACY_ORIGIN + ACCOUNT_PATH + "#backup", target: "_blank", rel: "noopener noreferrer" },
-          "download a backup from account.maxplayer.ai"),
-        " in the browser you used before. Return here and choose the file.") : null,
       this.p("Use the secret key you backed up: paste it, let your password manager fill it in, or choose your backup file."),
       form,
       this.el("label", { for: "import-file" }, "Or choose your backup file"),

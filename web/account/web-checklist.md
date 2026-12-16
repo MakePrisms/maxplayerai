@@ -38,8 +38,8 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
    From each origin check OPTIONS on /account/status (GET), /account/link/request,
    /account/link/confirm and /account/team/join (POST), requesting authorization,content-type.
    Require the matching Access-Control-Allow-Origin, not just a 200. Check www gets none.
-3. With a disposable linked account, visit app.maxplayer.ai and choose Sign in. Open the
-   backup link in the same browser/profile used for the old site. Compare the public key,
+3. With a disposable linked account, visit app.maxplayer.ai and choose Sign in. Open
+   https://account.maxplayer.ai/account#backup in a separate tab in the original browser profile. Compare the public key,
    import the file in the app tab, and compare My account again. Check the old site still
    works. Repeat with a Nostr extension. Do not upload backups or include them in reports.
 4. Test fresh signup, returning / → /chat, /account, team links, both hosts' /#join=
