@@ -28,3 +28,25 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
   reload on request after returning to the foreground. Verify the text draft survives.
   Check Cache Storage for only the new static shell; test a failed
   install with a mismatched asset and verify the previous shell remains usable.
+
+## Move from account.maxplayer.ai to app.maxplayer.ai
+
+1. Deploy the same web/account project on both hosts. Attach app.maxplayer.ai in Vercel,
+   use its requested DNS record and check TLS and project ownership before enabling access.
+   Keep the old host under our control. Never redirect its root, /account or /chat wholesale.
+2. Deploy registration with both exact HTTPS origins (check any corsAllowedOrigins override).
+   From each origin check OPTIONS on /account/status (GET), /account/link/request,
+   /account/link/confirm and /account/team/join (POST), requesting authorization,content-type.
+   Require the matching Access-Control-Allow-Origin, not just a 200. Check www gets none.
+3. With a disposable linked account, visit app.maxplayer.ai and choose Sign in. Open the
+   backup link in the same browser/profile used for the old site. Compare the public key,
+   import the file in the app tab, and compare My account again. Check the old site still
+   works. Repeat with a Nostr extension. Do not upload backups or include them in reports.
+4. Test fresh signup, returning / → /chat, /account, team links, both hosts' /#join=
+   links, sending, attachments, same-origin invite creation and private job rewrites.
+   Finish existing expert sessions on the old host; local history such as read markers
+   does not move. Install the new PWA separately and run the installation checks above.
+5. Only after verification switch public links (including www's join-link helper), CLI
+   help, skill copy and docs, and add the old-site notice. Keep old links and recovery
+   working. For rollback switch public links back; keep both origins and registration
+   active so users with keys only on the new host can still sign in and export them.

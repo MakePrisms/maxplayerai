@@ -97,10 +97,13 @@ test("the build stamps asset URLs and the bundle names no origin outside the CSP
   const chat = read("dist/chat.html");
   assert.match(chat, /src="\/chat\.js\?v=[0-9a-f]{12}"/);
   assert.match(chat, /href="\/account\.css\?v=[0-9a-f]{12}"/);
-  for (const js of [read("dist/account.js"), read("dist/chat.js")]) {
+  for (const file of ["dist/account.js", "dist/chat.js"]) {
+  const js = read(file);
   // connect-src origins, plus links the person may open (navigation, not fetch). Compared by origin,
   // so a look-alike host such as www.maxplayer.ai.example does not pass.
   const origins = ["wss://relay.maxplayer.ai", "https://relay.maxplayer.ai", "https://www.maxplayer.ai", "https://buzz.xyz"];
+  // The account page compares its own origin and links to recovery; no new connect-src.
+  if (file === "dist/account.js") origins.push("https://account.maxplayer.ai", "https://app.maxplayer.ai");
   const found = [...js.matchAll(/(?:https?|wss?):\/\/[A-Za-z0-9.-]+[^"'\s`)]*/g)].map((m) => m[0]);
   assert.ok(found.length > 0);
   for (const url of found) {
