@@ -595,6 +595,16 @@ fn turn_hint(turn: &Turn) -> Value {
                         throttle_note(at, &format!(" with turn={n}")),
                     );
                 }
+                if matches!(state.as_str(), "policy_refused" | "input_refused") {
+                    return body(
+                        MODE_AUTO,
+                        "failed",
+                        n,
+                        None,
+                        Some(detail),
+                        format!("Turn {n} was refused. Retrying unchanged input cannot resolve it. Later turns have no verdict override; leave this delivery unsettled."),
+                    );
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -1473,6 +1483,9 @@ mod tests {
                 ..Default::default()
             })
         };
+        let partial = turn(Some(("policy_refused".into(), crate::review::PARTIAL_GUIDANCE.into())), None);
+        assert!(note(&partial).contains("no verdict override"));
+        assert!(!note(&partial).contains("call collect"));
         let retrying = turn(hold.clone(), Some(1_700_000_065));
         assert_eq!(state(&retrying), ("auto", "settling", 2));
         assert!(

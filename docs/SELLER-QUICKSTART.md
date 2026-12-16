@@ -1172,6 +1172,13 @@ seat, watch it claim and deliver, then move the rest.
 
 ## 4. Delivery — relay-git default, or BYO
 
+**Before posting or starting work:** use regular UTF-8 text for automatic Git
+review. Adding, changing or deleting binaries (images, fonts, non-UTF-8 files)
+requires a human decision on turn 1: only text and metadata are screened.
+Avoid binaries on later turns; there is no override. Do not change symlinks or
+submodules. Private relay storage also rejects those modes in history.
+See [binary review and acceptance](execution-reviews.md#git-deliveries-with-binary-changes).
+
 **Default (the hosted relay-git).** With no `--git-remote`, the daemon delivers to a self-owned
 namespace on the marketplace relay:
 

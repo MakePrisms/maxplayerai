@@ -499,6 +499,11 @@ async fn stale_public_request_gets_a_signed_stale_request_error() {
 
 #[tokio::test]
 async fn private_git_review_reads_exact_commit_and_refuses_changed_binding() {
+    private_git_case(false).await;
+    private_git_case(true).await;
+}
+
+async fn private_git_case(binary: bool) {
     use crate::private_content as pc;
     let (mut evidence, _, _, policy) = pc::evidence::inline_fixture_with_text(
         true,
@@ -515,6 +520,9 @@ async fn private_git_review_reads_exact_commit_and_refuses_changed_binding() {
     let blob = repo.blob(b"private git file canary").unwrap();
     let mut tree = repo.treebuilder(None).unwrap();
     tree.insert("answer.txt", blob, 0o100644).unwrap();
+    if binary {
+        tree.insert("private-art.png", repo.blob(b"\0secret image").unwrap(), 0o100644).unwrap();
+    }
     // Both old bottlenecks: more than 256 files and more than 128 KiB of content.
     for n in 0..300 {
         let body = format!("private git file canary {n}: {}", "x".repeat(1024));
@@ -621,7 +629,19 @@ async fn private_git_review_reads_exact_commit_and_refuses_changed_binding() {
     let (review, _) = input.classify(&provider, &request.subject, tokio::time::Instant::now() + WINDOW).await.unwrap();
     http.await.unwrap();
     assert_eq!(calls.load(Ordering::SeqCst), count);
-    assert_eq!(review.decision(&request.subject, 500_000).unwrap(), Decision::Passed);
+    if binary {
+        assert_eq!(review.status, "partial");
+        assert_eq!(review.unscreened_paths, ["private-art.png"]);
+        let verdict = signed(&key(3), &review, &decoded, Some("fixture")).await.unwrap();
+        let sealed = private::wrap(&key(3), key(1).public_key(), &verdict).await.unwrap();
+        assert!(!sealed.content.contains("private-art.png"));
+        let opened = private::unwrap(&key(1), &sealed).await.unwrap();
+        let verified = crate::review::wire::verify(&opened, &key(3).public_key(), &request.subject).unwrap();
+        assert_eq!(verified, review);
+        assert!(matches!(verified.decision(&request.subject, 500_000).unwrap(), Decision::Refused { .. }));
+    } else {
+        assert_eq!(review.decision(&request.subject, 500_000).unwrap(), Decision::Passed);
+    }
     assert_eq!(review.input_sha256, input.digest);
     let mut changed = request;
     changed.subject.commit = Some("ff".repeat(20));

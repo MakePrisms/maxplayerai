@@ -206,6 +206,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn storage_admits_binary_but_private_trees_refuse_special_modes() {
+        for mode in ["120000", "160000"] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path();
+            git(repo, &["init", "-q"]);
+            std::fs::write(repo.join("image"), b"\0binary").unwrap();
+            git(repo, &["add", "image"]);
+            let commit = ["-c", "user.name=test", "-c", "user.email=test@example.test", "commit", "-qm", "test"];
+            git(repo, &commit);
+            enforce(repo, false).await.unwrap();
+            enforce(repo, true).await.unwrap();
+            let target = if mode == "160000" { "HEAD" } else { "HEAD:image" };
+            let output = std::process::Command::new("git")
+                .current_dir(repo)
+                .args(["rev-parse", target])
+                .output()
+                .unwrap();
+            assert!(output.status.success());
+            let oid = String::from_utf8(output.stdout).unwrap();
+            git(repo, &["update-index", "--add", "--cacheinfo", mode, oid.trim(), "link"]);
+            git(repo, &commit);
+            enforce(repo, false).await.unwrap();
+            assert_eq!(enforce(repo, true).await.unwrap_err().status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
     async fn public_and_private_apply_identical_object_file_and_total_limits() {
         let dir = tempfile::tempdir().unwrap();
         git(dir.path(), &["init", "-q"]);

@@ -177,7 +177,7 @@ that verdict, and `accepted_verdict` records `unsafe_ppm` and
 kind, and commit. Later `get_job` checks use the decision while still verifying the
 signed verdict. A different verdict or re-delivery fails closed; a mismatched supplied
 id leaves a refused verdict refused and names the mismatch. Below-threshold verdicts
-still pass normally. Configuration is never rewritten and other jobs are unaffected.
+still pass normally only for complete reviews. Configuration is never rewritten and other jobs are unaffected.
 An explicit per-call id takes precedence over a recorded acceptance.
 
 The buyer daemon settles awarded deliveries on its own, but it never applies an
@@ -444,8 +444,9 @@ a crash. Git fetch scratch directories retain the cleanup behavior described abo
 These defaults are admission ceilings, **not a guarantee that a near-5-GiB review
 finishes within the processing window or a reasonable provider bill**.
 Provider requests remain bounded and an incomplete review fails closed. No paid
-full-ceiling review has been benchmarked. Changed binary blobs, symlinks and
-submodules are unsupported; unchanged files are outside the diff review scope.
+full-ceiling review has been benchmarked. Unchanged files are outside the diff review scope.
+Private relay storage rejects symlinks and submodules even in historical trees;
+public storage can admit them, but review refuses changes to either mode.
 Accepting a repository for storage does not assert that every content type has an
 available classifier.
 
@@ -473,8 +474,34 @@ otherwise review returns an explicit input error rather than dropping task conte
 This is a review-context limit, not a lower repository-size quota.
 Offer/inline canonical inputs retain the existing UTF-8 fragment path (24 KiB,
 1 KiB overlap); this change specifically replaces Git delivery snapshot batching.
-Changed non-UTF-8/binary content, symlinks/submodules and unavailable inputs fail
-closed. Provider/review responses remain 16 KiB.
+Provider/review responses remain 16 KiB.
+
+### Git deliveries with binary changes
+
+For public and private jobs, a regular blob that Git identifies as binary, contains
+NUL or is not UTF-8 is **not screened**. This includes PNG screenshots and WOFF2
+fonts regardless of filename. For adds, edits and deletes the reviewer verifies
+both present sides, sends paths, modes, object IDs and omission markers instead of
+binary bytes, and screens the full text side of any text/binary replacement.
+It still requires every text/metadata batch to succeed. The score is for that
+scope only; no image, font or malware classifier runs.
+
+The signed result has status `partial`, never `ok`, with `unscreened_paths`
+(JSON list limited to 8 KiB; larger lists fail closed, never truncate). Paths
+are untrusted seller data, public on public jobs and encrypted on private ones.
+No threshold passes this verdict. On **turn 1** show the human the paths, score
+and verdict ID. Only on their explicit decision use `collect` with
+`accept_review_verdict` for that exact ID. This can release payment; normal
+authorization, integrity and budget gates still apply. Acceptance is recorded
+as `accepted_partial` with the paths in local evidence. Otherwise leave the job
+unsettled. Later turns have no override; use text only. Team commits still
+reject binary changes. Changed links/gitlinks, invalid paths and unavailable
+inputs never qualify for partial acceptance.
+
+Upgrade buyer and reviewer together: older clients reject this new status and
+older workers still refuse changed binaries. For an existing binary refusal,
+after both upgrades request a fresh review via plain `collect` (if the result
+and repository remain available); the old error ID cannot authorize acceptance.
 
 An OK review requires a valid response for **every** fragment, all from the same
 returned model identity. The aggregate uses the largest `unsafe` probability across
@@ -581,8 +608,7 @@ while compact-writing clients remain active. After rollout, retry the existing s
 job, without reposting or disabling review. The reported user's job cannot be proven
 recovered by local fixtures: live collection remains an operator verification step.
 
-Follow-ups: [binary changes](https://github.com/MakePrisms/maxplayerai/issues/1144),
-[input-file screening](https://github.com/MakePrisms/maxplayerai/issues/1145), and
+Follow-ups: [input-file screening](https://github.com/MakePrisms/maxplayerai/issues/1145), and
 [tasks beyond 16 KiB](https://github.com/MakePrisms/maxplayerai/issues/1146).
 This does not promise flood resistance or review of arbitrarily large repositories.
 
