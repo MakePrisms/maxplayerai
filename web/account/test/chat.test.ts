@@ -936,6 +936,7 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
     assert.doesNotMatch(h.text(), /not in a team yet|No teams yet|Choose a team|maxplayer team invite/);
     assert.ok(h.root.querySelector(".teams[aria-busy=true] .sk"));
     assert.ok(h.root.querySelector(".messages[aria-busy=true] .sk-invite"));
+    assert.ok(h.root.querySelector(".messages[aria-busy=true] .sk-invite + .sk-expert"));
     assert.ok(h.root.querySelector(".composer .sk-compose"));
     const create = h.relay.published.find(e => e.kind === 9007)!;
     h.relay.open()[0]!.raw(["OK", create.id, false, "refused"]);
@@ -1015,7 +1016,9 @@ test("starter: private owner creation, invite key, then a live agent retires the
   seen.observe(h.root, { subtree: true, childList: true });
   try {
     await h.until(() => !!h.root.querySelector(".invite-pending[aria-busy=true] .sk-invite"), "waiting on invite");
-    assert.equal(h.qa(".connect-card, .sk-msg, .invite-pending button, .invite-pending textarea").length, 0);
+    assert.equal(h.qa(".messages .connect-frame").length, 2);
+    assert.equal(h.qa(".messages .expert-offer button").length, 1);
+    assert.equal(h.qa(".connect-card, .sk-msg, .sk-expert, .invite-pending button, .invite-pending textarea").length, 0);
     assert.doesNotMatch(h.text(), /Creating your invite|Connect your agent|Copy instructions|No messages yet/);
     release();
     await h.until(() => h.text().includes("Copy instructions"), "connect card");
