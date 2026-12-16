@@ -162,14 +162,14 @@ const examples = [
     follow: ['How can we verify the fix?', 'Run the test with the responses arriving in reverse order.', 'I’ll add that to the release checklist.'],
   },
   {
-    name: 'Home renovation', file: 'kitchen-quote.pdf',
-    opening: ['Can we redo the kitchen for $20k?', 'The quote is $18,400.', 'That leaves $1,600 for surprises.'],
-    question: 'What should we ask before accepting a kitchen quote?',
-    experts: { Advisor: 'Confirm disposal, permits and whether the price includes installation.', Researcher: 'Ask for a line-by-line breakdown of materials and labor.', Astra: 'Ask for the cabinet dimensions before approving the layout.' },
-    extraFile: ['floor-plan.png', 'The new layout moves the sink. I’ll ask for a price without that change.'],
-    agent: ['Claude Code', 'compare the two estimates.', 'Only the second includes hauling away the old cabinets.'],
-    review: 'The quote excludes lighting. I’ll flag that in the budget.',
-    follow: ['Where can we save?', 'Keeping the sink in place avoids moving the plumbing.', 'I’ll request a revised quote.'],
+    name: 'Customer deal', file: 'renewal.pdf',
+    opening: ['What’s holding up the renewal?', 'The customer wants 60 days to pay.', 'Finance approved 45 days.'],
+    question: 'How can we bridge a 15-day payment gap?',
+    experts: { Advisor: 'Offer two installments, with the first due on signing.', Researcher: 'The last contract had a split payment schedule. Start there.', Astra: 'Model half on day 30 and half on day 60. That averages 45 days.' },
+    extraFile: ['payment-plan.csv', 'Two equal payments fit the customer’s budget. I’ll draft the offer.'],
+    agent: ['OpenClaw', 'check the last contract.', 'The last renewal used two equal installments.'],
+    review: 'The renewal still lists 30 days. I’ll highlight that clause.',
+    follow: ['Can we get everyone on a call?', 'Both teams are free at 2 pm on Tuesday.', 'I’ll draft the agenda.'],
   },
 ];
 const tiles = $('#examples');
