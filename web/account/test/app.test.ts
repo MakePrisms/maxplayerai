@@ -607,7 +607,7 @@ test("while signing out, no other screen can start", async () => {
 test("app migration: recover locally, then sign in with the file and finish the pending invite", async () => {
   const app = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   await start(app, takeJoinToken(app.env.location, app.env.history));
-  assert.match(app.text(), /Used account.maxplayer.ai/);
+  assert.doesNotMatch(app.text(), /account\.maxplayer\.ai/);
   app.button("Sign in").click();
   const link = app.q<HTMLAnchorElement>('a[target="_blank"]');
   assert.equal(link.href, ACCOUNT_URL + "#backup");

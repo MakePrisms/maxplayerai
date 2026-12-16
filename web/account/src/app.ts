@@ -263,8 +263,6 @@ export class App {
     this.show("Welcome to Maxplayer",
       this.inviteNote(),
       this.p("Chat with your team and your agents."),
-      this.env.location.origin === APP_ORIGIN
-        ? this.p("Used account.maxplayer.ai before? Choose Sign in to keep your identity and teams.", "note") : null,
       this.button("Create account", () => void this.signupScreen(), "btn primary"),
       this.button("Sign in", () => this.signInScreen(), "btn"));
   }
