@@ -494,13 +494,14 @@ export class App {
       if (registered) return void this.afterKey();
       return void this.forgetKey();
     });
+    const emailHint = this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint");
     const form = this.el("form", { method: "post", class: "stack", novalidate: true },
       this.el("label", { for: "su-name" }, "Your name"),
       name,
       this.p("Your teams see this name.", "hint"),
       this.el("label", { for: "su-email" }, "Email"),
       email,
-      this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint"),
+      emailHint,
       // The text is one span: label.check is a flex row, and loose text nodes would each get its gap.
       this.el("label", { for: "su-terms", class: "check" }, agree, this.el("span", {}, "I agree to the ",
         this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms of Service"), " and ",
@@ -544,13 +545,16 @@ export class App {
     });
     // Kept in memory only, never in storage: a reload during signup asks for name and email again.
     if (this.fromHomepage) {
-      this.styleEntry(form, name, submit, "Display name");
+      form.classList.add("home-entry");
+      name.placeholder = "Display name";
+      form.querySelector('label[for="su-name"]')?.classList.add("sr-only");
       // Keep the editable address visible; an inbound hint must not silently
       // determine where the code will be sent.
       email.setAttribute("aria-label", "Email address");
       email.placeholder = "Email address";
-      form.querySelector('label[for="su-email"]')?.classList.add("sr-only");
-      form.prepend(email);
+      const emailLabel = form.querySelector('label[for="su-email"]')!;
+      emailLabel.classList.add("sr-only");
+      form.prepend(emailLabel, email, emailHint);
     }
     const formId = this.show("Create your account",
       this.inviteNote(),

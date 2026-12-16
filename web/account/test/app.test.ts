@@ -609,6 +609,9 @@ test("homepage signup: editable prefill only, then ordinary consent, verificatio
   await start(h);
   assert.equal(h.env.location.hash, "");
   assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada+team@example.com");
+  assert.match(h.q("#su-email").nextElementSibling!.textContent!, /never see your email/);
+  assert.deepEqual(h.qa(".home-entry input, .home-entry button").map(el => el.id || el.textContent),
+    ["su-email", "su-name", "su-terms", "Send code"]);
   assert.equal(h.q<HTMLInputElement>("#su-terms").checked, false);
   assert.equal(await new KeyStore(h.idb).load(), null);
   await signUp(h, "Ada", "changed@example.com");

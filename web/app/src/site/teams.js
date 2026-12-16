@@ -444,8 +444,11 @@ function startAction(action, autoplay = false) {
     : [team.file, team.extraFile[0]];
   if (!items.length) {
     opener.setAttribute('aria-expanded', 'true');
-    panelFor(action === 0 ? 'All experts added' : 'All agents invited', [], -1);
-    opener.focus({ preventScroll: true });
+    const panel = panelFor(action === 0 ? 'All experts added' : 'All agents invited', ['Close'], -1, () => {
+      closePanels();
+      opener.focus({ preventScroll: true });
+    });
+    $('button', panel).focus({ preventScroll: true });
     return;
   }
   chatTok.dead = true;
@@ -840,7 +843,7 @@ function frame(now) {
   // Fade early on the way up, but leave a dead band around halfway so
   // small reversals do not repeatedly restart the launch script.
   if (cur === 1) {
-    stageMsgs.classList.toggle('fade', Ps < previous && x < .78 && !reduced.matches);
+    stageMsgs.classList.toggle('fade', Ps < previous && axis(target) <= .32 && x < .78 && !reduced.matches);
   }
   if (act !== cur && !(cur === 1 && act === 0 && x > .32)) enterScene(act);
   if (Ps !== target) raf = requestAnimationFrame(frame);
