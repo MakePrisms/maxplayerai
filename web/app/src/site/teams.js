@@ -413,10 +413,11 @@ const viewName = k => k === 'maxplayer' ? 'Maxplayer' : AG[k]?.name ?? NAMES[k];
 function phoneHeader(phone, k) {
   const team = k === 'maxplayer';
   phone.classList.toggle('team-view', team);
+  if (team) return;
   const icon = $('.ph-av', phone);
-  icon.className = 'av ph-av ' + (team ? '' : AG[k]?.cls ?? 'av-' + k);
-  icon.innerHTML = team ? MARK : AG[k]?.svg ?? '';
-  $('.ph-nm', phone).textContent = team ? 'Launch team' : viewName(k);
+  icon.className = 'av ph-av ' + (AG[k]?.cls ?? 'av-' + k);
+  icon.innerHTML = AG[k]?.svg ?? '';
+  $('.ph-nm', phone).textContent = viewName(k);
 }
 function selectView(k, play = true) {
   view = k;
@@ -494,9 +495,9 @@ async function heroTeaser(t) {
   floatClear();
   await conversation(t, view, [
     ['You', '@advisor Launch Friday or Monday?'],
-    ['Advisor', 'Monday. Support is offline all weekend.'],
-    ['You', 'Muse, draft a beta invite for Friday.'],
-    ['Muse', '“Want a sneak peek before Monday? Join our private beta this Friday.”'],
+    ['Advisor', 'Monday. Support is back then.'],
+    ['You', 'Muse, draft a preview invite.'],
+    ['Muse', '“Try the beta before Monday’s launch.”'],
   ]);
   const mark = $('#floats [data-k="muse"]');
   mark?.classList.add('lit');
@@ -708,6 +709,7 @@ function buildDemos() {
     if (d.msgs) continue;
     const ph = $('#phone').cloneNode(true);
     ph.removeAttribute('id');
+    ph.style.removeProperty('--mh');
     $$('[id]', ph).forEach(e => e.removeAttribute('id'));
     const m = $('.msgs', ph);
     m.innerHTML = ''; m.removeAttribute('style'); m.classList.remove('fade');
@@ -802,8 +804,8 @@ function sizeChats() {
     const hid = bar ? Math.max(0, Math.min(bar, below)) : 0;
     const top = parseFloat(getComputedStyle(d.el).getPropertyValue('--dtop')) || 22, room = d.el.clientHeight - hid;
     const H = Math.round(Math.max(110, (room - top) / s - 12 - 124 - 22)), mh = H + 'px', tight = H < TIGHT_UNDER;
-    if (d.msgs.style.getPropertyValue('--mh') !== mh || tight !== !!d.msgs._tight) {
-      d.msgs.style.setProperty('--mh', mh);
+    if (d.msgs.parentElement.style.getPropertyValue('--mh') !== mh || tight !== !!d.msgs._tight) {
+      setMessageHeight(d.msgs, H);
       if (tight !== !!d.msgs._tight) {     // the clear strip at the bottom changes: the list is padded from its base again
         d.msgs._tight = tight; d.msgs.classList.toggle('tight', tight);
         d.msgs._pad = padBase(d.msgs); d.msgs.style.paddingBottom = d.msgs._pad + 'px';
@@ -863,8 +865,16 @@ function phoneKeys() {
 }
 // how much of the phone (in its own units) is on screen in scene n, and the room that leaves for messages
 const phoneCut = (K, vh) => (vh - K.bot - K.y) / K.k;
-function sizeChat(n) { const K = KEYS[n]; if (K && K.y < VH * .9) msgs.style.setProperty('--mh', Math.max(110, phoneCut(K, VH) - 12 - 124 - (K.bot > 0 ? 60 : 22)).toFixed(0) + 'px'); }
-let phoneCutOn = false;
+function setMessageHeight(list, height) {
+  const phone = list.parentElement;
+  phone.style.setProperty('--mh', height + 'px');
+  // On a short crop, leave room for at least one full message.
+  phone.classList.toggle('short-room', height < 196);
+}
+function sizeChat(n) {
+  const K = KEYS[n];
+  if (K && K.y < VH * .9) setMessageHeight(msgs, Math.round(Math.max(110, phoneCut(K, VH) - 12 - 124 - (K.bot > 0 ? 60 : 22))));
+}
 function setVars(el, vars) { for (const k in vars) el.style.setProperty(k, vars[k].toFixed(4)); }
 function render(x) {
   const i = Math.max(0, Math.min(N - 2, Math.floor(x))), e = x - i;
