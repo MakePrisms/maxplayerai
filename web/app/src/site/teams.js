@@ -712,7 +712,11 @@ function sizeChats() {
     // taken off every slot; a card ends 18 px above the bottom of its section, so its chat lost 18 px for nothing.)
     const sec = d.el.closest('.sc'), below = d.el.getBoundingClientRect().bottom - sec.getBoundingClientRect().top - line;
     const hid = bar ? Math.max(0, Math.min(bar, below)) : 0;
-    const top = parseFloat(getComputedStyle(d.el).getPropertyValue('--dtop')) || 22, room = d.el.clientHeight - hid;
+    // The minimum slot can scroll into view on short screens. Do not shrink
+    // its messages again when the browser bars cover the bottom of the page.
+    const style = getComputedStyle(d.el);
+    const top = parseFloat(style.getPropertyValue('--dtop')) || 22;
+    const room = Math.max(d.el.clientHeight - hid, parseFloat(style.minHeight) || 0);
     const H = Math.round(Math.max(110, (room - top) / s - 12 - 124 - 22)), mh = H + 'px', tight = H < TIGHT_UNDER;
     if (d.msgs.parentElement.style.getPropertyValue('--mh') !== mh || tight !== !!d.msgs._tight) {
       setMessageHeight(d.msgs, H);
