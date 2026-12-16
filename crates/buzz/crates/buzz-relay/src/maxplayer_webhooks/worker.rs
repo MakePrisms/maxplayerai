@@ -207,6 +207,26 @@ impl RateLimiter {
 
 /// The secrets a delivery is signed with: the current one, then the previous one while
 /// its rotation grace lasts.
+/// The registration's extra request header with its value opened, if it has one. A value
+/// that does not open, or a header that fails the rules for the registration's preset,
+/// reads as unreadable: the delivery then fails at once (no retry could fix it) and is never
+/// sent without the header. A name without a value cannot be stored.
+pub(crate) fn custom_header(
+    keys: &nostr::Keys,
+    delivery: &ClaimedDelivery,
+) -> Result<Option<(String, String)>, String> {
+    match (&delivery.header_name, &delivery.header_value_enc) {
+        (None, None) => Ok(None),
+        (Some(name), Some(sealed)) => {
+            let value = open_secret(keys, sealed)?;
+            super::custom_header::validate_name(name, &delivery.preset)?;
+            super::custom_header::validate_value(&value).map_err(str::to_owned)?;
+            Ok(Some((name.clone(), value)))
+        }
+        _ => Err("incomplete stored header".to_owned()),
+    }
+}
+
 pub(crate) fn signing_secrets(
     keys: &nostr::Keys,
     delivery: &ClaimedDelivery,
@@ -368,17 +388,27 @@ async fn deliver(state: &AppState, delivery: ClaimedDelivery) {
         }
         return;
     }
-    let outcome = match signing_secrets(&state.relay_keypair, &delivery, now) {
-        Err(_) => DeliveryOutcome::Failed {
+    let outcome = match (
+        signing_secrets(&state.relay_keypair, &delivery, now),
+        custom_header(&state.relay_keypair, &delivery),
+    ) {
+        (Err(_), _) => DeliveryOutcome::Failed {
             status: None,
             error: "stored secret is unreadable; set the webhook again".to_owned(),
         },
-        Ok(secrets) => {
+        (_, Err(_)) => DeliveryOutcome::Failed {
+            status: None,
+            error: "stored header is unreadable; set the webhook again".to_owned(),
+        },
+        (Ok(secrets), Ok(extra)) => {
             let body = serde_json::to_vec(&delivery.payload).unwrap_or_default();
             let refs: Vec<&[u8]> = secrets.iter().map(|s| s.as_bytes()).collect();
-            let header = signing::signature_header(now.timestamp(), &body, &refs);
-            let result =
-                send::post(&delivery.url, body, Auth::Signature(&header), allow_http).await;
+            let signature = signing::signature_header(now.timestamp(), &body, &refs);
+            let auth = Auth::Signature {
+                signature: &signature,
+                header: extra.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+            };
+            let result = send::post(&delivery.url, body, auth, allow_http).await;
             classify(delivery.attempt, &result, Utc::now())
         }
     };
@@ -404,6 +434,13 @@ async fn deliver_routine(
         return Some(DeliveryOutcome::Failed {
             status: None,
             error: "stored token is unreadable; set the webhook again".to_owned(),
+        });
+    };
+    // Opened before a fire is counted, so an unreadable header never costs a slot.
+    let Ok(extra) = custom_header(&state.relay_keypair, delivery) else {
+        return Some(DeliveryOutcome::Failed {
+            status: None,
+            error: "stored header is unreadable; set the webhook again".to_owned(),
         });
     };
     let (cap, window) = routine::fire_cap(&state.config);
@@ -442,7 +479,11 @@ async fn deliver_routine(
         }
     };
     let body = routine::body(&delivery.payload);
-    let result = send::post(&delivery.url, body, Auth::RoutineToken(&token), allow_http).await;
+    let auth = Auth::RoutineToken {
+        token: &token,
+        header: extra.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
+    };
+    let result = send::post(&delivery.url, body, auth, allow_http).await;
     if !result.may_have_started_session() {
         if let Err(e) = state
             .db

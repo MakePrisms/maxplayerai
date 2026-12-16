@@ -8,6 +8,7 @@
 //! `maxplayer_webhooks` store.
 
 pub(crate) mod api;
+pub mod custom_header;
 pub mod routine;
 pub mod send;
 pub mod signing;
