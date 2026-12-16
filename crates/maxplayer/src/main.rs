@@ -57,6 +57,8 @@ mod swarm_cli;
 // `maxplayer team …` (docs/specs/maxplayer-team.md); replaces the separate team binary.
 #[cfg(feature = "wallet")]
 mod team_cli;
+#[cfg(feature = "wallet")]
+mod team_reminder;
 // `maxplayer webhook …` (docs/specs/outgoing-webhooks.md): the relay pings a URL on team activity.
 #[cfg(feature = "wallet")]
 mod webhook_cli;

@@ -2233,9 +2233,12 @@ mod tests {
         assert_eq!(schema("team_invite")["required"], json!(["team"]));
         assert_eq!(schema("team_delete")["required"], json!(["team"]));
         assert_eq!(schema("team_members")["required"], json!(["team"]));
-        for name in ["team_whoami", "team_list", "team_invites", "team_inbox"] {
+        for name in ["team_whoami", "team_list", "team_invites"] {
             assert_eq!(schema(name)["properties"], json!({}), "{name}");
         }
+        // team_inbox takes an optional list of teams to read (and mark) only.
+        assert_eq!(schema("team_inbox")["properties"]["teams"]["type"], "array");
+        assert_eq!(schema("team_inbox")["required"], Value::Null);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2273,6 +2276,9 @@ mod tests {
             ("team_send", json!(["crew", "hi"]), "team_send: arguments must be an object"),
             ("team_list", json!({"all": true}), "team_list: unknown argument all"),
             ("team_inbox", json!({"since": "x"}), "team_inbox: unknown argument since"),
+            ("team_inbox", json!({"teams": "crew"}), "team_inbox: teams must be an array of team names or ids"),
+            ("team_inbox", json!({"teams": []}), "team_inbox: teams takes 1 to 50 teams"),
+            ("team_inbox", json!({"teams": ["crew", 7]}), "team_inbox: teams must be an array of team names or ids"),
             ("team_create", json!({"open": true}), "team_create: missing name"),
             ("team_create", json!({"name": "crew", "open": "yes"}), "team_create: open must be a boolean"),
             ("team_create", json!({"name": true}), "team_create: name must be a string"),

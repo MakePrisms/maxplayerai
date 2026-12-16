@@ -2468,11 +2468,24 @@ impl Home {
     /// once. They are marked shown only after `render` has turned them into the output; an error
     /// from it (a caller past its deadline) marks nothing.
     pub fn take_inbox<T>(&self, render: impl FnOnce(&[(Stored, Status)]) -> Result<T>) -> Result<T> {
+        self.take_inbox_of(None, render)
+    }
+    /// [`Home::take_inbox`] limited to the channels in `only` when given: other channels' rows are
+    /// neither returned nor marked shown, so another reader of this home (a second bot on the same
+    /// key) still gets them. `None` is every team and follow.
+    pub fn take_inbox_of<T>(
+        &self,
+        only: Option<&BTreeSet<String>>,
+        render: impl FnOnce(&[(Stored, Status)]) -> Result<T>,
+    ) -> Result<T> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
         let mut out = vec![];
         for s in self.stored()? {
             if s.event.pubkey.to_hex() == self.me() {
+                continue;
+            }
+            if only.is_some_and(|channels| !channels.contains(&s.channel)) {
                 continue;
             }
             let status = self.status(&state, &s);
@@ -2487,6 +2500,12 @@ impl Home {
         let rendered = render(&out)?;
         self.save(&state)?;
         Ok(rendered)
+    }
+    /// The channels `teams` name, for [`Home::take_inbox_of`]: each a joined team (label, id or id
+    /// prefix) or a followed channel id. The first that names neither is an error.
+    pub fn inbox_channels(&self, teams: &[&str]) -> Result<BTreeSet<String>> {
+        let state = self.load()?;
+        teams.iter().map(|team| self.channel_of(&state, team)).collect()
     }
     /// A joined team (name, id or prefix) or a followed channel id.
     fn channel_of(&self, state: &State, team: &str) -> Result<String> {

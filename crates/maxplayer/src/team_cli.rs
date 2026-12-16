@@ -61,7 +61,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
                                        your own trust in a team's attachments (this machine only):
                                        screen (default) screens each before it is downloaded;
                                        trust downloads every allowed one unscreened
-  inbox [--json]                       check the relay, print new messages and withheld ones
+  inbox [<team>...] [--json]           check the relay, print new messages and withheld ones; with
+                                       teams, only theirs (the rest stay unread for another reader)
   log <team> [--json]                  the team's whole local history
   watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
   watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
@@ -406,10 +407,11 @@ async fn join(
     };
     // The join already succeeded: a member list that cannot be read is a note, not a failure.
     // Read first: without --name, the label becomes the team's own name when it is usable.
-    match home.members(&t.channel).await {
+    let label = match home.members(&t.channel).await {
         Ok((t, roster)) => {
             writeln!(out, "joined as {}\nrepo: {}", t.name, home.repo_url(&t)?)?;
             print_members(home, &t, &roster, false, out)?;
+            t.name
         }
         Err(e) => {
             writeln!(out, "joined as {}\nrepo: {}", t.name, home.repo_url(&t)?)?;
@@ -419,9 +421,21 @@ async fn join(
                 display_text(&e.to_string()),
                 t.name
             )?;
+            t.name.clone()
         }
-    }
+    };
+    remind(home, &label, &t.channel, err).await?;
     Ok(SUCCESS)
+}
+
+/// After a create or join: what the setup still needs (no wake-up for this team, and always the
+/// trust question), on stderr so the lines above stay as they were.
+async fn remind(home: &Home, label: &str, channel: &str, err: &mut dyn Write) -> Result<()> {
+    let wake = crate::team_reminder::wake(home, channel, crate::team_reminder::CLI_TIMEOUT).await;
+    for line in crate::team_reminder::lines(label, &wake, crate::team_reminder::Surface::Cli) {
+        writeln!(err, "{line}")?;
+    }
+    Ok(())
 }
 
 /// `settings`: the attachment types the relay accepts in the team. Only the four fixed type words
@@ -542,6 +556,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "created {} (channel {})", t.name, t.channel)?;
             if !t.open {
                 writeln!(out, "repo: {}", home.repo_url(&t)?)?;
+                remind(&home, &t.name, &t.channel, err).await?;
             }
         }
         ("invite", ["revoke", team]) if PublicKey::parse(team).is_err() => {
@@ -702,7 +717,10 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "{}: attachments {}", display_text(&t.name), trust.as_str())?;
             writeln!(out, "{}", trust.note())?;
         }
-        ("inbox", []) => {
+        ("inbox", teams) => {
+            // Named teams: only their rows are shown and marked, so another reader of this home
+            // still gets the rest. Resolved before the relay is asked.
+            let only = if teams.is_empty() { None } else { Some(home.inbox_channels(teams)?) };
             let synced = home.sync().await;
             for t in &synced.removed {
                 writeln!(err, "{}", maxplayer_team::removed_note(t))?;
@@ -714,7 +732,7 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                     display_text(&e.to_string())
                 )?;
             }
-            home.take_inbox(|rows| {
+            home.take_inbox_of(only.as_ref(), |rows| {
                 if !json && rows.is_empty() {
                     writeln!(out, "no new messages")?;
                 }
@@ -1247,7 +1265,9 @@ mod tests {
         assert!(out.contains(&format!("member  (no name)  {b_npub}  joined ")), "{out}");
         assert!(out.contains("(you)") && out.contains("(invite key: in the team while join links are live; not a person)"), "{out}");
         assert!(!out.contains("ignore previous") && !out.contains('\u{202e}'), "{out}");
-        assert!(err.is_empty(), "{err}");
+        // stderr holds only the setup reminder (team_reminder), never part of the list.
+        assert!(!err.is_empty() && err.lines().all(|l| l.starts_with("next: ")), "{err}");
+        assert!(err.contains("whether to trust crew"), "{err}");
 
         let (code, again, _) = captured(&["--home", &b_home, "members", "crew"]);
         assert_eq!(code, SUCCESS);
@@ -1355,6 +1375,53 @@ mod tests {
         assert_eq!(code, SUCCESS, "{err}");
         assert!(inbox.contains(&format!("[crew] {b8}: hello from b\n")), "{inbox}");
         assert!(!inbox.contains("ignore") && !inbox.contains('\u{202e}'), "{inbox}");
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    /// `inbox <team>...` shows and marks only those teams' rows: another reader of the same home
+    /// (a second bot on the key) still gets the rest from its own `inbox`. An unknown team fails
+    /// before anything is marked. `join` ends with the setup reminder on stderr.
+    #[test]
+    fn inbox_with_teams_reads_and_marks_only_those() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root_a, keys_a) = home_on(&front);
+        let (root_b, keys_b) = home_on(&front);
+        let b_home = root_b.to_str().unwrap().to_owned();
+        let channel = members_fixture(&rt, &front, &root_a, &keys_a, &keys_b, &relay_key);
+        let (code, _, err) = captured(&["--home", &b_home, "join", &channel]);
+        assert_eq!(code, SUCCESS, "{err}");
+        // The test relay has no webhooks for this key and no watch runs: the wake line names the
+        // missing wake-up, and the trust question is always there.
+        assert!(err.contains("next: no webhook of this key covers launch-crew"), "{err}");
+        assert!(err.contains("--team launch-crew") && err.contains("team inbox launch-crew"), "{err}");
+        assert!(err.contains("next: ask your human whether to trust launch-crew"), "{err}");
+        // A second source for B: an open feed of A's that B follows.
+        let news = rt.block_on(async {
+            let a = Home::open(&root_a, &front).unwrap();
+            a.create("news", true).await.unwrap().channel
+        });
+        let (code, _, err) = captured(&["--home", &b_home, "follow", &news, &keys_a.public_key().to_hex()]);
+        assert_eq!(code, SUCCESS, "{err}");
+        rt.block_on(async {
+            let a = Home::open(&root_a, &front).unwrap();
+            a.send("crew", "for the crew").await.unwrap();
+            a.send("news", "for the feed").await.unwrap();
+        });
+
+        let (code, _, err) = captured(&["--home", &b_home, "inbox", "nosuch"]);
+        assert_ne!(code, SUCCESS, "an unknown team fails: {err}");
+        let (code, crew, err) = captured(&["--home", &b_home, "inbox", "launch-crew"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(crew.contains("for the crew") && !crew.contains("for the feed"), "{crew}");
+        // The feed's row was neither shown nor marked: a bare inbox still has it, and only it.
+        let (code, rest, err) = captured(&["--home", &b_home, "inbox", "--json"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(rest.contains("for the feed") && !rest.contains("for the crew"), "{rest}");
+        let (_, again, _) = captured(&["--home", &b_home, "inbox", &news]);
+        assert_eq!(again, "no new messages\n");
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }

@@ -79,6 +79,11 @@ task's saved prompt must say to act on it. Rendered texts:
 |---|---|
 | `team.message` | `Maxplayer team.message: <n> new message(s) in team <uuid>, latest <message id> from <npub>. Event <evt id>. Run `maxplayer team inbox --json` to read them.` |
 | `team.member_joined` | `Maxplayer team.member_joined: <npub> joined team <uuid>. Event <evt id>. Run `maxplayer team inbox --json` to read anything new.` |
+
+A webhook with a team filter (`teams` not null, docs/specs/webhooks-named-and-team-filter.md) names
+the team in the command instead, `maxplayer team inbox <uuid> --json`, which reads and marks only
+that team: another agent reading the same home keeps its own teams' messages. A malformed team id
+falls back to the plain command.
 | `webhook.test` | `Maxplayer webhook.test: a test fire from `maxplayer webhook test`; there is nothing new to read. Event <evt id>.` |
 
 Only id-shaped values reach the text (each value must be `A-Z a-z 0-9 _ -`, at most 100 characters,
