@@ -1416,14 +1416,15 @@ export class ChatPage {
       : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
     const files = this.files.attachments(e, this.room?.channel ?? "");
     const stamp = this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
-    // A separate Sending line would move the preview down when a bottom-pinned chat gets the relay echo.
-    const sendingFile = files && out?.state === "pending";
+    // Keep Sending out of the bubble's layout: a separate line expands short
+    // replies and shifts the whole bottom-pinned feed when the relay confirms.
+    const sending = !expert && out?.state === "pending";
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
-        sendingFile ? this.el("span", { class: "sending-file", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
+        sending ? this.el("span", { class: "sending-stamp", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
       this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
       files);
-    if (!sendingFile) this.outStatus(row, out);
+    if (!sending) this.outStatus(row, out);
     return row;
   }
 
