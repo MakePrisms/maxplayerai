@@ -83,11 +83,13 @@ function chatEnd() {
   const last = msgs.lastElementChild;
   if (!last) return 0;
   const B = padBase(msgs), raw = last.offsetTop + last.offsetHeight + B - msgs.clientHeight;
-  if (raw <= 0) { setPad(B); return 0; }
+  // Keep the current scroll position reachable while the viewport expands.
+  // Otherwise the browser clamps it before the spring can glide back up.
+  if (raw <= 0) { setPad(msgs.scrollTop ? B + msgs.scrollTop - raw : B); return 0; }
   let end = raw;
   // any bubble may be the top one, also inside a run (3 px apart): the fade in site.css ends on the resting line
   for (const c of msgs.children) { const t = c.offsetTop - PAD_T; if (t >= raw - .5) { end = t; break; } }
-  setPad(B + end - raw);
+  setPad(B + Math.max(end, msgs.scrollTop) - raw);
   return end;
 }
 // The list glides to its end on one critically damped spring that is re-aimed every frame, so a bubble that is
@@ -298,15 +300,30 @@ async function playLines(t, lines) {
     appendLine(line, !reduced.matches);
   }
 }
-async function heroTeaser(t) {
+async function heroTeaser(t, resume = false) {
   const launch = examples[0];
+  const intro = opening(launch);
+  const beats = [intro, ...[0, 1, 3].map(action => exchange(launch, action))];
+  const story = beats.flat();
   do {
-    room(launch);
-    await playLines(t, opening(launch));
-    if (reduced.matches || t.dead) return;
-    for (const action of [0, 1, 3]) {
-      await wait(2400, t);
-      await playLines(t, exchange(launch, action));
+    // Do not clear a visible conversation on a reverse scroll. Continue a
+    // matching launch script; let an interactive detour rest before looping.
+    const keep = resume && msgs.dataset.team === launch.name && msgs.childElementCount;
+    if (!keep) room(launch);
+    resume = false;
+    if (reduced.matches) {
+      await playLines(t, intro.slice(msgs.childElementCount));
+      return;
+    }
+    const matches = [...msgs.children].every((row, i) => row.lastChild?.textContent === story[i]?.[1]);
+    if (matches) {
+      let skip = msgs.childElementCount;
+      for (const beat of beats) {
+        if (skip >= beat.length) { skip -= beat.length; continue; }
+        if (msgs.childElementCount) await wait(skip ? 2000 : 2400, t);
+        await playLines(t, beat.slice(skip));
+        skip = 0;
+      }
     }
     await wait(6000, t);
   } while (!t.dead);
@@ -566,8 +583,8 @@ function enterScene(n) {
   enablePhone(stageMsgs.parentElement, n === 1);
   if (n === 3 || n < 2) stageMsgs.parentElement.classList.toggle('team-view', n !== 3);
   if (n === 3) runChat(startScript);
-  sizeChat(n);
-  if (n === 0) runChat(heroTeaser);
+  if (n >= 2 || (n === 1 && cur > 1)) sizeChat(n);
+  if (n === 0) runChat(t => heroTeaser(t, cur === 1));
   if (n === 1) showExample(selected);
   markScene(n);
 }
@@ -630,7 +647,7 @@ function setLive(n, byTap) {               // which demo's chat plays; byTap: th
   if (!d) return;
   useChat(d.msgs);
   if (byTap) return;
-  if (n === 0) runChat(heroTeaser);
+  if (n === 0) runChat(t => heroTeaser(t, true));
   else if (n === 1) showExample(selected);
 }
 function docTick() {
@@ -760,9 +777,12 @@ function setMessageHeight(list, height) {
   // On a short crop, leave room for at least one full message.
   phone.classList.toggle('short-room', height < 196);
 }
+function messageHeight(K) {
+  return Math.round(Math.max(110, phoneCut(K, VH) - 12 - 124 - (K.bot > 0 ? 60 : 22)));
+}
 function sizeChat(n) {
   const K = KEYS[n];
-  if (K && K.y < VH * .9) setMessageHeight(msgs, Math.round(Math.max(110, phoneCut(K, VH) - 12 - 124 - (K.bot > 0 ? 60 : 22))));
+  if (K && K.y < VH * .9) setMessageHeight(msgs, messageHeight(K));
 }
 let phoneCutOn = false;
 function setVars(el, vars) { for (const k in vars) el.style.setProperty(k, vars[k].toFixed(4)); }
@@ -780,6 +800,15 @@ function render(x) {
   const po = lerp(A.o, B.o, eo);
   const py = lerp(A.y, B.y, e), pk = lerp(A.k, B.k, e);
   phonePos.style.transform = `translate3d(${lerp(A.x, B.x, e).toFixed(1)}px,${py.toFixed(1)}px,0) scale(${pk.toFixed(4)})`;
+  // The first two scenes share one phone. Size its chat from the actual
+  // moving frame, not the nearest scene's resting position.
+  if (x <= 1 || (i === 1 && cur < 2)) {
+    const h = messageHeight(x <= 1 ? { y: py, k: pk, bot: 0 } : K[1]);
+    if (stageMsgs.parentElement.style.getPropertyValue('--mh') !== h + 'px') {
+      setMessageHeight(stageMsgs, h);
+      if (stageMsgs.children.length) follow();
+    }
+  }
   const pb = lerp(A.bot, B.bot, e);
   const cutNow = pb > .5;                  // the phone is cut and faded only where it must stop above the bottom
   if (cutNow !== phoneCutOn) { phoneCutOn = cutNow; phonePos.classList.toggle('cut', cutNow); }
@@ -810,7 +839,9 @@ function frame(now) {
   const x = axis(Ps);
   render(x);
   const act = Math.round(x);
-  if (act !== cur) enterScene(act);
+  // Keep the walkthrough intact when scrubbing back and forth. Only take
+  // the phone back for the hero once it has actually returned to the top.
+  if (act !== cur && !(cur === 1 && act === 0 && x > 0)) enterScene(act);
   if (Ps !== target) raf = requestAnimationFrame(frame);
 }
 function kick() { if (isDoc()) { docKick(); return; } if (!raf) { lastT = performance.now(); raf = requestAnimationFrame(frame); } }

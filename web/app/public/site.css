@@ -490,6 +490,9 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .phone.team-view{background:#1a1a1a;font-family:inherit;--room:min(690px,var(--mh,300px));--compose:64px}
 .phone.team-view.short-room{--compose:0px}
 .team-view.short-room .pwa-send{display:none}
+/* Reserve the composer's space gradually as the stage phone rises. */
+#phone.team-view{--compose:clamp(0px,calc(var(--room) - 132px),64px)}
+#phone.team-view .msgs{overflow-anchor:none}
 .team-view .pwa-head,.team-view .pwa-send{position:absolute;display:flex;align-items:center;left:14px;right:14px}
 .team-view .pwa-head{top:62px;justify-content:space-between}
 .pwa-tools,.pwa-picker,.team-view .pwa-send{display:flex;align-items:center;border-radius:28px;background:#292929;box-shadow:inset 0 0 0 1px #ffffff17}
