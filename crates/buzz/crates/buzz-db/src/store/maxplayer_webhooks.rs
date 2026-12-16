@@ -75,6 +75,42 @@ pub struct WebhookRecord {
     /// `claude-routine`: a fire waiting on the hourly cap or on Anthropic's `429` is due then;
     /// no fire goes out before it. Cleared by the next delivered fire.
     pub deferred_until: Option<DateTime<Utc>>,
+    /// The name of the extra request header, in plain text.
+    pub header_name: Option<String>,
+    /// That header's value, sealed. Set exactly when `header_name` is.
+    pub header_value_enc: Option<String>,
+}
+
+/// What a `set` does to the registration's extra request header (maxplayerai
+/// `docs/specs/webhook-custom-header.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderSet<'a> {
+    /// Keep the stored header. Refused (nothing written) when the URL or preset changes on
+    /// a registration that holds one: see [`SetOutcome::HeaderRequired`].
+    Keep,
+    /// Store this header: its name and sealed value.
+    Replace {
+        /// Header name, already validated.
+        name: &'a str,
+        /// Sealed value.
+        value_enc: &'a str,
+    },
+    /// Drop the stored header.
+    Clear,
+}
+
+/// What [`set_webhook_with_header`] did.
+#[derive(Debug, Clone)]
+pub enum SetOutcome {
+    /// The registration was written.
+    Written(WebhookWritten),
+    /// Nothing written: a token-keeping set to a preset other than `generic` found no
+    /// registration of that preset (a token is needed to create one or switch to it).
+    TokenRequired,
+    /// Nothing written: the URL or preset changes on a registration that sends a header, and
+    /// the set neither gave a header nor cleared it. The value is a credential for the old
+    /// URL, and the name may be reserved under the new preset.
+    HeaderRequired,
 }
 
 /// The preset half of a `set`. `generic` clears any stored token. `claude-routine` with
@@ -194,6 +230,10 @@ pub struct ClaimedDelivery {
     pub preset: String,
     /// Sealed bearer token (`claude-routine` only).
     pub token_enc: Option<String>,
+    /// Extra request header name.
+    pub header_name: Option<String>,
+    /// That header's value, sealed.
+    pub header_value_enc: Option<String>,
     /// When the row was first queued (the oldest of any it was merged with).
     pub queued_at: DateTime<Utc>,
 }
@@ -219,13 +259,15 @@ fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
         token_enc: row.try_get("token_enc")?,
         routine_fires: row.try_get("routine_fires")?,
         deferred_until: row.try_get("deferred_until")?,
+        header_name: row.try_get("header_name")?,
+        header_value_enc: row.try_get("header_value_enc")?,
     })
 }
 
 const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret_enc, \
      prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, last_error, \
      consecutive_failures, generation, created_at, updated_at, preset, token_enc, \
-     routine_fires, deferred_until \
+     routine_fires, deferred_until, header_name, header_value_enc \
      FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
 
 // One statement, so a concurrent create or delete cannot split the decision:
@@ -237,11 +279,18 @@ const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret
 // `$8` is NULL. `created` is true when the row was inserted (xmax = 0);
 // `fallback_used` when the row now holds `$6` (a fresh NIP-44 ciphertext, so equality
 // means it was taken here).
+// The extra header (either preset): `$10`/`$11` a new name and sealed value, `$12` clears
+// it; neither keeps the stored one. The `WHERE` refuses an update (no row comes back,
+// nothing is written) that moves a header-holding row to another URL or preset without
+// giving or clearing the header. [`set_webhook_with_header`] checks the same under a row
+// lock first; this covers a row created between that check and the upsert.
 const UPSERT_RECORD: &str = r#"
     INSERT INTO maxplayer_agent_webhooks
-        (community_id, pubkey, url, events, secret_enc, preset, token_enc)
+        (community_id, pubkey, url, events, secret_enc, preset, token_enc,
+         header_name, header_value_enc)
     VALUES ($1, $2, $3, $4, COALESCE($5::text, $6::text), $7::text,
-        CASE WHEN $7::text = 'generic' THEN NULL ELSE $8::text END)
+        CASE WHEN $7::text = 'generic' THEN NULL ELSE $8::text END,
+        $10::text, $11::text)
     ON CONFLICT (community_id, pubkey) DO UPDATE SET
         url = EXCLUDED.url,
         events = CASE WHEN $9::bool THEN maxplayer_agent_webhooks.events
@@ -265,6 +314,14 @@ const UPSERT_RECORD: &str = r#"
         preset = EXCLUDED.preset,
         token_enc = CASE WHEN $7::text = 'generic' THEN NULL
             ELSE COALESCE($8::text, maxplayer_agent_webhooks.token_enc) END,
+        header_name = CASE
+            WHEN $12::bool THEN NULL
+            WHEN $10::text IS NOT NULL THEN $10::text
+            ELSE maxplayer_agent_webhooks.header_name END,
+        header_value_enc = CASE
+            WHEN $12::bool THEN NULL
+            WHEN $11::text IS NOT NULL THEN $11::text
+            ELSE maxplayer_agent_webhooks.header_value_enc END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -272,9 +329,14 @@ const UPSERT_RECORD: &str = r#"
         first_failure_at = NULL,
         generation = maxplayer_agent_webhooks.generation + 1,
         updated_at = now()
+    WHERE NOT (maxplayer_agent_webhooks.header_name IS NOT NULL
+        AND (maxplayer_agent_webhooks.url <> EXCLUDED.url
+            OR maxplayer_agent_webhooks.preset <> EXCLUDED.preset)
+        AND $10::text IS NULL AND NOT $12::bool)
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
         created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+        header_name, header_value_enc,
         (xmax = 0) AS created,
         COALESCE(secret_enc = $6::text, FALSE) AS fallback_used
 "#;
@@ -282,13 +344,18 @@ const UPSERT_RECORD: &str = r#"
 // A `claude-routine` set without a new token: only an existing `claude-routine` row is
 // updated (its token kept); anything else matches no row. Same re-enable, breaker reset
 // and generation bump as the upsert; `$6` keeps the stored events, and a URL change starts
-// a fresh fire budget.
+// a fresh fire budget. `$7`/`$8` a new header name and sealed value, `$9` clears it
+// (the URL guard ran under the row lock before this).
 const UPDATE_KEEPING_TOKEN: &str = r#"
     UPDATE maxplayer_agent_webhooks SET
         routine_fires = CASE WHEN url <> $3 THEN '{}' ELSE routine_fires END,
         deferred_until = CASE WHEN url <> $3 THEN NULL ELSE deferred_until END,
         url = $3,
         events = CASE WHEN $6::bool THEN events ELSE $4 END,
+        header_name = CASE WHEN $9::bool THEN NULL
+            WHEN $7::text IS NOT NULL THEN $7::text ELSE header_name END,
+        header_value_enc = CASE WHEN $9::bool THEN NULL
+            WHEN $8::text IS NOT NULL THEN $8::text ELSE header_value_enc END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -300,6 +367,7 @@ const UPDATE_KEEPING_TOKEN: &str = r#"
     RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
         disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
         created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+        header_name, header_value_enc,
         FALSE AS created, FALSE AS fallback_used
 "#;
 
@@ -354,12 +422,57 @@ pub async fn set_webhook_with_preset(
     set: WebhookSet<'_>,
     preset: PresetSet<'_>,
 ) -> Result<Option<WebhookWritten>> {
+    match set_webhook_with_header(pool, community, pubkey, set, preset, HeaderSet::Keep).await? {
+        SetOutcome::Written(written) => Ok(Some(written)),
+        SetOutcome::TokenRequired => Ok(None),
+        SetOutcome::HeaderRequired => Err(crate::DbError::InvalidData(
+            "the webhook sends a header to its URL; give it again for the new URL or clear it"
+                .to_owned(),
+        )),
+    }
+}
+
+/// [`set_webhook_with_preset`] with the registration's extra request header (either
+/// preset). A set that changes the URL or the preset of a registration holding a header
+/// writes nothing and returns [`SetOutcome::HeaderRequired`] unless `header` is `Replace`
+/// or `Clear`. The stored row is locked before that check, and the upsert repeats it for a
+/// row created meanwhile, so it holds under concurrent sets.
+pub async fn set_webhook_with_header(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    set: WebhookSet<'_>,
+    preset: PresetSet<'_>,
+    header: HeaderSet<'_>,
+) -> Result<SetOutcome> {
+    let (header_name, header_value_enc, clear_header) = match header {
+        HeaderSet::Keep => (None, None, false),
+        HeaderSet::Replace { name, value_enc } => (Some(name), Some(value_enc), false),
+        HeaderSet::Clear => (None, None, true),
+    };
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
+    if header == HeaderSet::Keep {
+        let stored = sqlx::query(
+            "SELECT url, preset FROM maxplayer_agent_webhooks \
+             WHERE community_id = $1 AND pubkey = $2 AND header_name IS NOT NULL FOR UPDATE",
+        )
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .fetch_optional(tx.conn())
+        .await?;
+        if let Some(stored) = stored {
+            let url: String = stored.try_get("url")?;
+            let stored_preset: String = stored.try_get("preset")?;
+            if url != set.url || stored_preset != preset.preset {
+                return Ok(SetOutcome::HeaderRequired);
+            }
+        }
+    }
     let row = if preset.preset != PRESET_GENERIC && preset.token_enc.is_none() {
         sqlx::query(UPDATE_KEEPING_TOKEN)
             .bind(community.as_uuid())
@@ -368,8 +481,12 @@ pub async fn set_webhook_with_preset(
             .bind(set.events)
             .bind(preset.preset)
             .bind(set.keep_events)
+            .bind(header_name)
+            .bind(header_value_enc)
+            .bind(clear_header)
             .fetch_optional(tx.conn())
             .await?
+            .map(Ok)
     } else {
         // Postgres checks NOT NULL and CHECK on the proposed INSERT row before ON
         // CONFLICT, so the inserted secret is never NULL when a fallback is given, and
@@ -385,17 +502,24 @@ pub async fn set_webhook_with_preset(
                 .bind(preset.preset)
                 .bind(preset.token_enc)
                 .bind(set.keep_events)
-                .fetch_one(tx.conn())
-                .await?,
+                .bind(header_name)
+                .bind(header_value_enc)
+                .bind(clear_header)
+                .fetch_optional(tx.conn())
+                .await?
+                // The upsert returns no row only when its header guard refused the update.
+                .ok_or(()),
         )
     };
     tx.commit().await?;
-    let Some(row) = row else {
-        return Ok(None);
+    let row = match row {
+        None => return Ok(SetOutcome::TokenRequired),
+        Some(Err(())) => return Ok(SetOutcome::HeaderRequired),
+        Some(Ok(row)) => row,
     };
     let created: bool = row.try_get("created")?;
     let fallback_secret_used: bool = row.try_get("fallback_used")?;
-    Ok(Some(WebhookWritten {
+    Ok(SetOutcome::Written(WebhookWritten {
         record: row_to_record(row)?,
         created,
         fallback_secret_used,
@@ -690,7 +814,7 @@ pub async fn claim_due_deliveries(
            AND w.enabled AND w.generation = o.generation AND {} \
          RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, o.created_at, \
                    w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until, \
-                   w.preset, w.token_enc",
+                   w.preset, w.token_enc, w.header_name, w.header_value_enc",
         admitted_sql("$5", "$6", "$7")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(claim))
@@ -722,6 +846,8 @@ pub async fn claim_due_deliveries(
                 prev_secret_until: row.try_get("prev_secret_until")?,
                 preset: row.try_get("preset")?,
                 token_enc: row.try_get("token_enc")?,
+                header_name: row.try_get("header_name")?,
+                header_value_enc: row.try_get("header_value_enc")?,
                 queued_at: row.try_get("created_at")?,
             })
         })
@@ -1196,6 +1322,20 @@ impl Db {
         preset: PresetSet<'_>,
     ) -> Result<Option<WebhookWritten>> {
         set_webhook_with_preset(&self.pool, community, pubkey, set, preset).await
+    }
+
+    /// MAXPLAYER: create or update an agent's webhook registration with a preset and the
+    /// `generic` extra request header (maxplayerai `docs/specs/webhook-custom-header.md`).
+    #[datastore_span(name = "maxplayer_set_webhook_with_header", system = "postgresql")]
+    pub async fn maxplayer_set_webhook_with_header(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        set: WebhookSet<'_>,
+        preset: PresetSet<'_>,
+        header: HeaderSet<'_>,
+    ) -> Result<SetOutcome> {
+        set_webhook_with_header(&self.pool, community, pubkey, set, preset, header).await
     }
 
     /// MAXPLAYER: replace an agent's webhook secret.

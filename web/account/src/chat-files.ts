@@ -38,7 +38,7 @@ export interface FilesPort {
   signer(): Signer;
   /** Unix seconds. */
   now(): number;
-  /** The team's allowed types from the relay's newest 39000; empty when it has no attachments tag. */
+  /** The team's allowed types from the relay's newest 39000; the default when it has no attachments tag. */
   allowed(channel: string): Set<Class>;
   /** An owner or admin of the team (39002 role). */
   privileged(channel: string): boolean;

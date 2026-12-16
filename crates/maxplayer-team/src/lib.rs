@@ -279,7 +279,8 @@ pub struct State {
     pub trusted_fetches: BTreeSet<String>,
     /// Each team's attachment setting as last read from the relay, for `allowed` in `inbox` and
     /// `log`. `fetch` and `send` read it fresh. `None` (written by older versions for a 39000
-    /// without the tag) is read as none, like an empty set.
+    /// without the tag) is read as the default ([`DEFAULT_ATTACHMENT_TYPES`]), as the relay reads
+    /// a team whose setting was never chosen.
     #[serde(default)]
     pub attachment_settings: BTreeMap<String, Option<Vec<String>>>,
 }
@@ -725,16 +726,22 @@ fn newest_metadata<'a>(events: &'a [Event], relay_pubkey: &str, channel: &str) -
 pub const ATTACHMENTS_TAG: &str = "attachments";
 /// Every attachment type, in the order the relay publishes them.
 pub const ATTACHMENT_TYPES: [&str; 4] = ["image", "video", "audio", "file"];
+/// What a team accepts until an owner or admin chooses: every type but audio, which the relay
+/// does not accept uploads of yet. The relay applies the same default and publishes it.
+pub const DEFAULT_ATTACHMENT_TYPES: [&str; 3] = ["image", "video", "file"];
 
 /// A team's attachment setting from its newest relay-signed channel metadata (39000): `None` when
 /// there is no such metadata, else the types it names, in [`ATTACHMENT_TYPES`] order. No
-/// attachments tag is none, as the relay treats it: a 39000 signed before the relay had the setting
-/// carries no tag. A value this client does not know is left out, so only the four fixed words are
+/// attachments tag is the default ([`DEFAULT_ATTACHMENT_TYPES`]), as the relay treats a team whose
+/// setting was never chosen: a 39000 signed before the relay had the setting carries no tag. A bare
+/// tag is none. A value this client does not know is left out, so only the four fixed words are
 /// ever shown. Each event's signature is checked.
 pub fn team_attachments(events: &[Event], relay_pubkey: &str, channel: &str) -> Option<Vec<String>> {
     let newest = newest_metadata(events, relay_pubkey, channel)?;
-    let tag = newest.tags.iter().find(|t| t.as_slice().first().map(String::as_str) == Some(ATTACHMENTS_TAG));
-    let values = tag.map(|t| &t.as_slice()[1..]).unwrap_or_default();
+    let Some(tag) = newest.tags.iter().find(|t| t.as_slice().first().map(String::as_str) == Some(ATTACHMENTS_TAG)) else {
+        return Some(DEFAULT_ATTACHMENT_TYPES.iter().map(|t| t.to_string()).collect());
+    };
+    let values = &tag.as_slice()[1..];
     Some(ATTACHMENT_TYPES.iter().filter(|ty| values.iter().any(|v| v == *ty)).map(|ty| ty.to_string()).collect())
 }
 
@@ -1705,7 +1712,7 @@ impl Home {
         Ok((Roster { members, incomplete, team_name: None }, team_name(&lists, relay_key, channel)))
     }
     /// `settings <team>`: the team's attachment setting as the relay publishes it in its signed
-    /// channel metadata (39000); no attachments tag is none.
+    /// channel metadata (39000); no attachments tag is the default ([`team_attachments`]).
     pub async fn settings(&self, team: &str) -> Result<(Team, Vec<String>)> {
         let t = self.load()?.resolve(team)?.clone();
         if self.past_deadline() {

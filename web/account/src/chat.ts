@@ -230,7 +230,7 @@ export class ChatPage {
     });
   }
 
-  /** Per team, the types its newest relay-signed 39000 allows; empty when it has no attachments tag. */
+  /** Per team, the types its newest relay-signed 39000 allows; the default when it has no attachments tag. */
   private allowedCache = new Map<string, Set<Class>>();
   allowed(channel: string): Set<Class> {
     if (!this.allowedCache.has(channel)) this.allowedCache.set(channel, allowedTypes(teamMetadata([...this.memberEvents.values()], this.relayKey, channel)));
@@ -741,7 +741,9 @@ export class ChatPage {
   // ---------------------------------------------------------------- layout
 
   private feedResize?: ResizeObserver;
-  private pinned = true;
+  // Use one scroll state for following new messages and showing outgoing times.
+  private get pinned(): boolean { return !this.list.classList.contains("reading-history"); }
+  private set pinned(value: boolean) { this.list.classList.toggle("reading-history", !value); }
 
   // Safari's keyboard can shrink only the visual viewport. Release the override
   // during pinch zoom so a keyboard-sized height cannot outlive the keyboard.
@@ -1420,14 +1422,15 @@ export class ChatPage {
       : [this.el("span", { class: "who", title: npubOf(e.pubkey) }, this.displayName(e.pubkey))];
     const files = this.files.attachments(e, this.room?.channel ?? "");
     const stamp = this.el("time", { datetime: when.toISOString() }, when.toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }));
-    // A separate Sending line would move the preview down when a bottom-pinned chat gets the relay echo.
-    const sendingFile = files && out?.state === "pending";
+    // Keep Sending out of the bubble's layout: a separate line expands short
+    // replies and shifts the whole bottom-pinned feed when the relay confirms.
+    const sending = !expert && out?.state === "pending";
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
-        sendingFile ? this.el("span", { class: "sending-file", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
+        sending ? this.el("span", { class: "sending-stamp", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
       this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
       files);
-    if (!sendingFile) this.outStatus(row, out);
+    if (!sending) this.outStatus(row, out);
     return row;
   }
 
@@ -2358,9 +2361,10 @@ export class ChatPage {
   /** Beside "Connect your agent" in a new team: the other way to start (no agent needed). */
   private expertOffer(channel: string): HTMLElement {
     // One action: the panel lists every expert, says what they see and lets you add one.
-    return this.el("section", { class: "expert-offer", "aria-label": "Ask an expert" },
-      this.el("h2", {}, "Ask an expert"),
-      this.el("p", {}, "Get a second opinion on code, security or research."),
+    const title = "Connect an expert";
+    return this.el("section", { class: "connect-frame expert-offer", "aria-label": title },
+      this.el("h2", {}, title),
+      this.el("p", {}, "Work with a frontier expert to plan a trip, build an app, or get a second opinion on your code or research."),
       this.el("button", { type: "button", class: "btn primary", onclick: () => {
         this.resetPanel();
         this.panel = "experts";

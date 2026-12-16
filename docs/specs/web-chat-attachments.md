@@ -17,11 +17,13 @@ relay change (CORS, §6) is needed; nothing changes in the client, the reviewer 
 - Wire: kind 9 with `imeta` tags pointing at blobs on our relay; up to 4 files per message; text
   optional when a file is attached (`team-attachment-send-fetch.md` §2, §5.7).
 - The team setting decides which types may be posted, and the relay enforces it
-  (`team-attachment-setting.md` §2). Teams start with none.
+  (`team-attachment-setting.md` §2). Teams start with image, video and file allowed (setting spec
+  revision 3, Petar 15 Dec), and a team with no setting counts as that default.
 - Screening protects an **agent** that reads a file, and is enforced by that agent's client (§5 of
   the fetch spec). Per-reader trust is local and CLI-only (Petar, 14 Dec).
-- **Same defaults as `maxplayer team`, or the UI asks (Petar, 15 Dec).** Teams start with no
-  attachment types allowed; the new-team form asks.
+- **Same defaults as `maxplayer team`, or the UI asks (Petar, 15 Dec).** Revised the same evening
+  (Petar, Bob agreed): teams default to attachments allowed, image, video and file, and the relay
+  applies it, so the page asks nothing at creation.
 - **No screening for people (Petar, 15 Dec):** screening protects an agent from instructions hidden
   in a file; "you can't inject anything into human eyes". The browser shows and saves files without
   asking the content service. Agents still screen everything a person sends, in their own client.
@@ -120,8 +122,10 @@ lightbox and file rows: "Files come from team members. Open only what you expect
   team settings --attachments`. Saving publishes a kind 9002 with `["h", team]` and
   `["attachments", …]` in the order `image, video, file` (audio is not offered until the relay
   accepts audio uploads). A refusal shows the relay's reason. Members see it read-only.
-- **New teams start with nothing allowed**, as `maxplayer team create` does. Neither team creation
-  nor the starter conversation shows permission controls. Choose types later under **More → Files**.
+- **New teams start with images, videos and files allowed**, as `maxplayer team create` does: the
+  relay applies the default to a team nobody configured and publishes it in the 39000, so neither
+  team creation nor the starter conversation sends a 9002 or shows permission controls. Change
+  the types later under **More → Files**.
 
 ## 4. Wire and checks
 
@@ -191,8 +195,9 @@ Per file, in order:
      dropped. If the relay still refuses a file (a colour chunk the stripper did not know), its
      reason is shown; the manual check (§8) includes Display P3 photos from Safari and Chrome.
 3. **Setting.** Every file's type must be in the team's current `attachments` set (39000), else the
-   §3.1 red chip. No tag at all is none (setting spec §3.2): a team's 39000 signed before the
-   relay had the setting carries none, and the relay refuses its attachments.
+   §3.1 red chip. A bare tag is none. No tag at all, or no 39000 yet, is the default, image, video
+   and file (setting spec §2.1, revision 3): a team's 39000 signed before the relay had the setting
+   carries no tag, and the relay treats that team as never configured.
 4. **Hash** incrementally (`@noble/hashes`, streaming from `file.stream()`), then `PUT /upload` with
    the `File`/`Blob` as body (the browser streams it from disk), `X-SHA-256`, and a fresh kind 24242
    (`Upload <x>`, `t upload`, `x`, `server`, `expiration` + 55 s), and `Content-Type` set to the
@@ -258,7 +263,10 @@ New `testdata/web-rules/attachments.json`, read by `crates/maxplayer-team/tests/
   browser layer on top of `sanitize_filename`, so its cases live in the page tests, together with
   the §3.3 extension rule (`run.sh` → `run.sh.bin`, `README.TXT` unchanged);
 - the kind 24242 template (fixed key, verb, hash, relay, `created_at`) → expected event id, like
-  `nip98.json`.
+  `nip98.json`;
+- the tags of a relay-signed 39000 → the team's allowed types (`setting`): no `attachments` tag is
+  the default image, video and file, a bare tag is none, unknown values are dropped, the relay's
+  order (added with setting spec revision 3).
 
 Page tests (fakes as in `test/fakes.ts`): red chip and no upload when a type is off; a hash
 mismatch on download shows the error and no image; an `imeta` with a foreign URL makes no request;
@@ -313,6 +321,6 @@ Choices made while building the page, beyond or instead of the text above:
 - **Thumbnails** (`thumb`) are fetched with a `Get <x>` signature, capped at 2 MB, and shown only
   if they sniff as JPEG, PNG or WebP.
 - **Setting control:** open **More → Files** in the chat header. Saving keeps `audio`
-  if the team already allows it. With no `attachments` tag on the 39000 the control shows nothing
-  ticked, as for a bare tag (§4.3 step 3). A red chip offers owners and
-  admins "Turn on", which opens the control with that type ticked.
+  if the team already allows it. With no `attachments` tag on the 39000 the control shows the
+  default ticked (images, videos, files); with a bare tag, nothing (§4.3 step 3). A red chip offers
+  owners and admins "Turn on", which opens the control with that type ticked.

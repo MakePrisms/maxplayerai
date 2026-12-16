@@ -637,3 +637,62 @@ test("homepage sign in skips the welcome screen without creating a key", async (
   assert.ok(h.q("#import-nsec"));
   assert.equal(await new KeyStore(h.idb).load(), null);
 });
+
+test("app migration: recover locally, then sign in with the file and finish the pending invite", async () => {
+  const app = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
+  await start(app, takeJoinToken(app.env.location, app.env.history));
+  assert.doesNotMatch(app.text(), /account\.maxplayer\.ai/);
+  app.button("Sign in").click();
+  assert.doesNotMatch(app.text(), /Already used Maxplayer|account\.maxplayer\.ai/);
+  assert.ok(app.q("#import-file"));
+  assert.equal(app.window.location.hash, "");
+  assert.equal(await new KeyStore(app.idb).load(), null);
+
+  const old = harness({ url: ACCOUNT_URL + "#backup" });
+  const sk = generateSecretKey();
+  const pk = getPublicKey(sk);
+  await new KeyStore(old.idb).save({ type: "local", secretKey: sk, savedAt: null });
+  await start(old);
+  assert.equal(old.q("#npub").textContent, nip19.npubEncode(pk));
+  assert.equal(old.downloads.length, 0);
+  assert.ok(!old.text().includes(nip19.nsecEncode(sk)));
+  old.button("Download backup file").click();
+  assert.equal(old.service.calls.length, 0);
+  assert.deepEqual(old.navigated, []);
+  assert.equal(old.downloads.length, 1);
+
+  app.service.linked.set(pk, { label: "Ada", email: "a@example.com", member: "added" });
+  app.relay.members.add(pk);
+  const input = app.q<HTMLInputElement>("#import-file");
+  const { name, text } = old.downloads[0]!;
+  Object.defineProperty(input, "files", { value: [new app.window.File([text], name)] });
+  input.dispatchEvent(new app.window.Event("change") as unknown as Event);
+  await app.until(() => app.navigated.length > 0, "invite after import");
+  assert.deepEqual(app.navigated, ["/chat#" + CHANNEL]);
+  assert.equal(getPublicKey(await storedKey(app)), pk);
+  assert.equal(getPublicKey(await storedKey(old)), pk);
+});
+
+test("app migration: missing and extension keys never offer an export or create a key", async () => {
+  for (const key of [null, { type: "extension" as const, pubkey: getPublicKey(generateSecretKey()) }]) {
+    const h = harness({ url: ACCOUNT_URL + "#backup" });
+    const store = new KeyStore(h.idb);
+    if (key) await store.save(key);
+    await start(h);
+    assert.match(h.text(), key ? /same Nostr extension/ : /No key found/);
+    assert.equal(h.qa("button").length, 0);
+    assert.equal(h.service.calls.length, 0);
+    assert.deepEqual(await store.load(), key);
+  }
+});
+
+test("app migration: recovery is limited to the old origin and account path", async () => {
+  for (const url of ["https://app.maxplayer.ai/account#backup", "https://account.maxplayer.ai.example/account#backup",
+    "https://account.maxplayer.ai/#backup", ACCOUNT_URL]) {
+    const h = harness({ url });
+    await start(h);
+    assert.equal(h.screen(), "Welcome to Maxplayer");
+    h.button("Sign in").click();
+    assert.equal(h.qa('a[href$="#backup"]').length, 0);
+  }
+});

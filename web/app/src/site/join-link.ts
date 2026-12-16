@@ -19,7 +19,7 @@ export function inviteLink(origin: string, pathname: string): string | null {
 }
 
 /** The account page (web/account), where a person joins without an agent. */
-export const ACCOUNT_ORIGIN = "https://account.maxplayer.ai";
+export const ACCOUNT_ORIGIN = "https://app.maxplayer.ai";
 
 /**
  * "Join in your browser" (docs/specs/web-team-chat.md §5.5): the account page with the token in the fragment, so it

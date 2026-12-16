@@ -20,7 +20,7 @@ import { waitForMembership } from "./wait.ts";
 export interface Env {
   doc: Document;
   root: HTMLElement;
-  location: LocationLike;
+  location: LocationLike & { origin: string };
   history: HistoryLike;
   session: Storage;
   local: Storage;
@@ -49,6 +49,8 @@ export const KEY_STAYS = "Your key stays in this browser. It is never sent to Ma
 export const NSEC_WARNING = "Anyone who has this text can post as you. Never paste it into a chat or send it to anyone.";
 
 interface SignupDraft { label: string; email: string; versions: LegalVersions }
+
+const LEGACY_ORIGIN = "https://account.maxplayer.ai";
 
 export class App {
   private readonly store: KeyStore;
@@ -166,6 +168,7 @@ export class App {
     } catch (e) {
       return this.storageRefused(e);
     }
+    if (location.origin === LEGACY_ORIGIN && this.onAccountPage() && entry === "#backup") return this.recovery();
     if (!this.key) {
       hintChat(this.env.doc, false);
       if (entry === "#signin") return this.signInScreen();
@@ -181,6 +184,28 @@ export class App {
       return this.afterKey();
     }
     return this.extensionReturn(this.key.pubkey);
+  }
+
+  /** No account lookup, invite redemption or automatic export on a recovery link. */
+  private recovery(): void {
+    const key = this.key;
+    const account = this.el("a", { href: ACCOUNT_PATH }, "Return to account");
+    if (!key || key.type === "extension") {
+      this.show("Sign in on app.maxplayer.ai",
+        this.p(key ? "Use the same Nostr extension and account on app.maxplayer.ai. Your key stays in the extension."
+          : "No key found here. Open this page in the browser and profile you used before, or use your existing backup or Nostr extension."),
+        account);
+      return;
+    }
+    const pk = localSigner(key.secretKey).pubkey;
+    this.show("Back up your account",
+      this.p("Check your public key before continuing:"),
+      this.el("code", { id: "npub" }, npubOf(pk)),
+      this.p("The file contains your secret key. Anyone with it can act as you. Keep it private.", "note warn"),
+      this.button("Download backup file", () => this.env.download(keyFileName(pk), keyFileText(key.secretKey)), "btn primary"),
+      this.p("Return to app.maxplayer.ai, choose Sign in and select the file. Check that your public key matches before clearing any site data."),
+      this.p("Finish active expert sessions on the old site. Read markers and local preferences stay here.", "fine"),
+      account);
   }
 
   private storageRefused(e: unknown): void {

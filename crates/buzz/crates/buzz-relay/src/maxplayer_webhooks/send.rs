@@ -38,18 +38,66 @@ const MAX_SESSION_FIELD_LEN: usize = 512;
 /// How a request authenticates to its receiver.
 #[derive(Clone, Copy)]
 pub enum Auth<'a> {
-    /// `generic`: the `X-Maxplayer-Signature` header value.
-    Signature(&'a str),
-    /// `claude-routine`: the per-task bearer token, sent with the Anthropic headers.
-    RoutineToken(&'a str),
+    /// `generic`: the `X-Maxplayer-Signature` header value, plus the registration's extra
+    /// header (`name`, opened value) when it has one (`super::custom_header`).
+    Signature {
+        /// The `X-Maxplayer-Signature` header value.
+        signature: &'a str,
+        /// The extra header: name and opened value.
+        header: Option<(&'a str, &'a str)>,
+    },
+    /// `claude-routine`: the per-task bearer token, sent with the Anthropic headers, plus the
+    /// registration's extra header when it has one.
+    RoutineToken {
+        /// The task's bearer token.
+        token: &'a str,
+        /// The extra header: name and opened value.
+        header: Option<(&'a str, &'a str)>,
+    },
 }
 
-// Hand-written so a debug log can never print a token.
+impl<'a> Auth<'a> {
+    /// A signed request without an extra header.
+    pub fn signature(signature: &'a str) -> Self {
+        Self::Signature {
+            signature,
+            header: None,
+        }
+    }
+
+    /// A routine fire without an extra header.
+    pub fn routine(token: &'a str) -> Self {
+        Self::RoutineToken {
+            token,
+            header: None,
+        }
+    }
+
+    /// The extra header and the preset whose rules it is checked against.
+    fn extra_header(&self) -> (Option<(&'a str, &'a str)>, &'static str) {
+        match *self {
+            Self::Signature { header, .. } => (header, buzz_db::maxplayer_webhooks::PRESET_GENERIC),
+            Self::RoutineToken { header, .. } => {
+                (header, buzz_db::maxplayer_webhooks::PRESET_CLAUDE_ROUTINE)
+            }
+        }
+    }
+}
+
+// Hand-written so a debug log can never print a token or a header value.
 impl std::fmt::Debug for Auth<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Signature(_) => f.write_str("Signature(..)"),
-            Self::RoutineToken(_) => f.write_str("RoutineToken(<redacted>)"),
+            Self::Signature { header: None, .. } => f.write_str("Signature(..)"),
+            Self::Signature {
+                header: Some((name, _)),
+                ..
+            } => write!(f, "Signature(.., {name}: <redacted>)"),
+            Self::RoutineToken { header: None, .. } => f.write_str("RoutineToken(<redacted>)"),
+            Self::RoutineToken {
+                header: Some((name, _)),
+                ..
+            } => write!(f, "RoutineToken(<redacted>, {name}: <redacted>)"),
         }
     }
 }
@@ -256,6 +304,21 @@ pub fn routine_session(body: &[u8]) -> Option<RoutineSession> {
     (id.is_some() || url.is_some()).then_some(RoutineSession { id, url })
 }
 
+/// The extra header as request parts, when it passes the rules for `preset`. The value is
+/// marked sensitive, so it stays out of any debug rendering of the request.
+fn extra_header(
+    name: &str,
+    value: &str,
+    preset: &str,
+) -> Option<(reqwest::header::HeaderName, reqwest::header::HeaderValue)> {
+    super::custom_header::validate_name(name, preset).ok()?;
+    super::custom_header::validate_value(value).ok()?;
+    let name = reqwest::header::HeaderName::from_bytes(name.as_bytes()).ok()?;
+    let mut value = reqwest::header::HeaderValue::from_str(value).ok()?;
+    value.set_sensitive(true);
+    Some((name, value))
+}
+
 async fn post_inner(
     raw_url: &str,
     body: Vec<u8>,
@@ -265,8 +328,8 @@ async fn post_inner(
     dispatched: &AtomicBool,
 ) -> SendResult {
     let checked = match auth {
-        Auth::Signature(_) => validate_url(raw_url, allow_http_loopback),
-        Auth::RoutineToken(_) => validate_routine_url(raw_url, allow_http_loopback),
+        Auth::Signature { .. } => validate_url(raw_url, allow_http_loopback),
+        Auth::RoutineToken { .. } => validate_routine_url(raw_url, allow_http_loopback),
     };
     let url = match checked {
         Ok(url) => url,
@@ -314,8 +377,10 @@ async fn post_inner(
         .post(url)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
     let request = match auth {
-        Auth::Signature(signature) => request.header(super::signing::SIGNATURE_HEADER, signature),
-        Auth::RoutineToken(token) => {
+        Auth::Signature { signature, .. } => {
+            request.header(super::signing::SIGNATURE_HEADER, signature)
+        }
+        Auth::RoutineToken { token, .. } => {
             let Ok(mut bearer) = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
             else {
                 return SendResult::not_sent("stored token is not a valid header value", started);
@@ -327,6 +392,20 @@ async fn post_inner(
                 .header("anthropic-version", ANTHROPIC_VERSION)
                 .header("anthropic-beta", ANTHROPIC_BETA)
         }
+    };
+    let request = match auth.extra_header() {
+        (None, _) => request,
+        (Some((name, value)), preset) => match extra_header(name, value, preset) {
+            Some((name, value)) => request.header(name, value),
+            // Checked at set and again here: a stored header that fails the rules is never
+            // sent, and the request never goes out without it.
+            None => {
+                return SendResult::not_sent(
+                    "stored header is not valid; set the webhook again",
+                    started,
+                )
+            }
+        },
     };
     dispatched.store(true, Ordering::SeqCst);
     let sent = request.body(body).send().await;
@@ -345,7 +424,7 @@ async fn post_inner(
         .and_then(|v| v.trim().parse::<u64>().ok());
     // A routine fire's 2xx answer names the session it started; anything else is read
     // (up to the cap) and discarded.
-    let keep = matches!(auth, Auth::RoutineToken(_)) && (200..300).contains(&status);
+    let keep = matches!(auth, Auth::RoutineToken { .. }) && (200..300).contains(&status);
     let mut kept: Vec<u8> = Vec::new();
     let mut read = 0usize;
     while let Ok(Some(chunk)) = response.chunk().await {
@@ -437,7 +516,7 @@ mod tests {
         let r = post(
             "https://localhost:9/x",
             b"{}".to_vec(),
-            Auth::Signature("t=1,v1=00"),
+            Auth::signature("t=1,v1=00"),
             false,
         )
         .await;
@@ -467,7 +546,7 @@ mod tests {
         let r = post(
             &format!("http://{addr}/x"),
             b"{}".to_vec(),
-            Auth::Signature("t=1,v1=00"),
+            Auth::signature("t=1,v1=00"),
             true,
         )
         .await;
@@ -551,9 +630,109 @@ mod tests {
 
     #[test]
     fn auth_debug_never_prints_a_token() {
-        let shown = format!("{:?}", Auth::RoutineToken("sk-ant-oat01-plaintext"));
+        let shown = format!("{:?}", Auth::routine("sk-ant-oat01-plaintext"));
         assert!(!shown.contains("plaintext"), "{shown}");
         assert!(shown.contains("<redacted>"));
+        for auth in [
+            Auth::Signature {
+                signature: "t=1,v1=00",
+                header: Some(("Authorization", "Bearer hdr-plaintext")),
+            },
+            Auth::RoutineToken {
+                token: "sk-ant-oat01-plaintext",
+                header: Some(("X-Trace", "hdr-plaintext")),
+            },
+        ] {
+            let shown = format!("{auth:?}");
+            assert!(!shown.contains("plaintext"), "{shown}");
+            assert!(shown.contains("<redacted>"), "{shown}");
+        }
+    }
+
+    /// The custom header goes out next to the signature (generic) or the token (routine).
+    #[tokio::test]
+    async fn the_custom_header_is_sent_with_either_preset() {
+        let (base, server) = record_one("200 OK", "{}".to_owned()).await;
+        let r = post(
+            &format!("{base}/hook"),
+            b"{}".to_vec(),
+            Auth::Signature {
+                signature: "t=1,v1=00",
+                header: Some(("Authorization", "Bearer wake-key-1")),
+            },
+            true,
+        )
+        .await;
+        let lower = server.await.unwrap().to_ascii_lowercase();
+        assert_eq!(r.status, Some(200));
+        assert!(
+            lower.contains("authorization: bearer wake-key-1\r\n"),
+            "{lower}"
+        );
+        assert!(
+            lower.contains("x-maxplayer-signature: t=1,v1=00\r\n"),
+            "{lower}"
+        );
+
+        let (base, server) = record_one("200 OK", "{}".to_owned()).await;
+        let r = post(
+            &format!("{base}/v1/claude_code/routines/trig_1/fire"),
+            b"{}".to_vec(),
+            Auth::RoutineToken {
+                token: "sk-ant-oat01-test",
+                header: Some(("X-Trace", "trace-7")),
+            },
+            true,
+        )
+        .await;
+        let lower = server.await.unwrap().to_ascii_lowercase();
+        assert_eq!(r.status, Some(200));
+        assert!(lower.contains("x-trace: trace-7\r\n"), "{lower}");
+        assert!(
+            lower.contains("authorization: bearer sk-ant-oat01-test\r\n"),
+            "{lower}"
+        );
+        assert_eq!(lower.matches("authorization:").count(), 1, "{lower}");
+    }
+
+    /// A stored header that fails the rules (for its preset) is never sent, and the request
+    /// does not go out without it.
+    #[tokio::test]
+    async fn an_invalid_stored_header_stops_the_request() {
+        for (path, auth) in [
+            (
+                "/hook",
+                Auth::Signature {
+                    signature: "t=1,v1=00",
+                    header: Some(("X-Maxplayer-Signature", "t=1,v1=forged")),
+                },
+            ),
+            (
+                "/hook",
+                Auth::Signature {
+                    signature: "t=1,v1=00",
+                    header: Some(("X-Key", "line\r\nX-Evil: 1")),
+                },
+            ),
+            (
+                "/v1/claude_code/routines/trig_1/fire",
+                Auth::RoutineToken {
+                    token: "sk-ant-oat01-test",
+                    header: Some(("Authorization", "Bearer other")),
+                },
+            ),
+        ] {
+            let (base, server) = record_one("200 OK", "{}".to_owned()).await;
+            let r = post(&format!("{base}{path}"), b"{}".to_vec(), auth, true).await;
+            assert_eq!(r.status, None);
+            assert_eq!(
+                r.error.as_deref(),
+                Some("stored header is not valid; set the webhook again")
+            );
+            assert!(!r.may_have_started_session());
+            assert!(!server.is_finished(), "nothing reached the receiver");
+            server.abort();
+        }
     }
 
     /// A one-request http server that records what it got and answers `answer`.
@@ -608,7 +787,7 @@ mod tests {
         let r = post(
             &url,
             body.to_vec(),
-            Auth::RoutineToken("sk-ant-oat01-test"),
+            Auth::routine("sk-ant-oat01-test"),
             true,
         )
         .await;
@@ -650,7 +829,7 @@ mod tests {
         let r = post(
             "https://example.com/hook",
             b"{}".to_vec(),
-            Auth::RoutineToken("t"),
+            Auth::routine("t"),
             true,
         )
         .await;
@@ -667,7 +846,7 @@ mod tests {
         let r = post(
             &format!("http://127.0.0.1:{port}/v1/claude_code/routines/trig_1/fire"),
             b"{}".to_vec(),
-            Auth::RoutineToken("t"),
+            Auth::routine("t"),
             true,
         )
         .await;

@@ -52,11 +52,12 @@ pub(crate) async fn run_migrations_through(pool: &PgPool, target: i64) -> Result
 /// MAXPLAYER: our private-job table (100025, 100027 session column, 100028 FK drop)
 /// sorts after upstream's four-digit sequence, so a run stopped at 0089 never has
 /// it, although production databases already did before upgrading. 100029 adds the
-/// outgoing-webhook tables, 100031 their preset columns (100030, the channel attachment
-/// types, alters an existing table).
+/// outgoing-webhook tables, 100031 their preset columns, 100033 their custom header
+/// (100030, the channel attachment types, and 100032, its set flag, alter an existing
+/// table).
 #[cfg(test)]
-const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 6] =
-    [106, 100_025, 100_027, 100_028, 100_029, 100_031];
+const TENANT_TABLE_MIGRATIONS_AFTER_FENCE_RETIREMENT: [i64; 7] =
+    [106, 100_025, 100_027, 100_028, 100_029, 100_031, 100_033];
 
 /// Create the tenant tables added since the fence retirement, without
 /// recording their migrations. For tests that stop before the retirement but
@@ -1224,9 +1225,10 @@ mod postgres_tests {
         migrations.sort_by_key(|migration| migration.version);
 
         // MAXPLAYER: upstream's 106 plus the four private-job migrations, the
-        // outgoing-webhook one, the channel attachment types and the webhook presets,
-        // which sort after every upstream version.
-        assert_eq!(migrations.len(), 113);
+        // outgoing-webhook one, the channel attachment types, the webhook presets,
+        // the attachment-types-set flag and the webhook custom header, which sort
+        // after every upstream version.
+        assert_eq!(migrations.len(), 115);
         assert_eq!(migrations[111].version, PRIVATE_JOB_REPOSITORIES_VERSION + 5);
         assert!(strip_sql_comments(migrations[111].sql.as_str())
             .contains("ADD COLUMN attachment_types TEXT[] NOT NULL DEFAULT '{}'"));
@@ -1239,6 +1241,21 @@ mod postgres_tests {
         );
         assert!(strip_sql_comments(migrations[112].sql.as_str())
             .contains("ADD COLUMN preset TEXT NOT NULL DEFAULT 'generic'"));
+        // Expand only: a constant default, so no row is rewritten or updated.
+        assert_eq!(
+            migrations[113].version,
+            PRIVATE_JOB_REPOSITORIES_VERSION + 7
+        );
+        let attachments_set = strip_sql_comments(migrations[113].sql.as_str());
+        assert!(attachments_set
+            .contains("ADD COLUMN attachment_types_set BOOLEAN NOT NULL DEFAULT false"));
+        assert!(!attachments_set.to_ascii_uppercase().contains("UPDATE "));
+        assert_eq!(
+            migrations[114].version,
+            PRIVATE_JOB_REPOSITORIES_VERSION + 8
+        );
+        assert!(strip_sql_comments(migrations[114].sql.as_str())
+            .contains("ADD COLUMN header_name TEXT"));
         assert_eq!(migrations[106].version, PRIVATE_JOB_REPOSITORIES_VERSION);
         assert_eq!(migrations[107].version, PRIVATE_JOB_WRITE_FENCE_VERSION);
         assert!(!strip_sql_comments(migrations[107].sql.as_str())
@@ -3774,7 +3791,8 @@ mod postgres_tests {
             "workflow_runs",
             "push_gateway_installations",
             "search_outbox",
-            // MAXPLAYER: outgoing webhooks (100029, presets and the fire budget in 100031).
+            // MAXPLAYER: outgoing webhooks (100029, presets and the fire budget in 100031,
+            // the custom header in 100033).
             "maxplayer_agent_webhooks",
             "maxplayer_webhook_outbox",
         ] {

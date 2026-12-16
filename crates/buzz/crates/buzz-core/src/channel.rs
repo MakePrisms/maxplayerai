@@ -163,6 +163,23 @@ pub const ATTACHMENTS_TAG: &str = "attachments";
 /// Every attachment type, in the order kind:39000 publishes them.
 pub const ATTACHMENT_TYPES: [&str; 4] = ["image", "video", "audio", "file"];
 
+/// The types a channel accepts while no owner or admin has set them: every
+/// type but `audio`, which the upload path refuses until it accepts audio.
+/// In [`ATTACHMENT_TYPES`] order.
+pub const DEFAULT_ATTACHMENT_TYPES: [&str; 3] = ["image", "video", "file"];
+
+/// The types a channel accepts: the stored set, or [`DEFAULT_ATTACHMENT_TYPES`]
+/// when none was ever set (`None`). An explicit empty set stays none.
+pub fn effective_attachment_types(stored: Option<&[String]>) -> Vec<String> {
+    match stored {
+        Some(types) => types.to_vec(),
+        None => DEFAULT_ATTACHMENT_TYPES
+            .iter()
+            .map(|t| (*t).to_string())
+            .collect(),
+    }
+}
+
 /// The attachment type of an `imeta` MIME type: `image`, `video` or `audio`
 /// by its top-level type, `file` for everything else.
 pub fn attachment_type_for_mime(mime: &str) -> &'static str {
@@ -626,8 +643,8 @@ impl FromStr for MemberRole {
 #[cfg(test)]
 mod tests {
     use super::{
-        attachment_type_for_mime, attachments_disabled_refusal, parse_attachment_types,
-        canonical_channel_name, channel_name_error, channel_type_from_group_state_tags,
+        attachment_type_for_mime, attachments_disabled_refusal, effective_attachment_types,
+        parse_attachment_types, canonical_channel_name, channel_name_error, channel_type_from_group_state_tags,
         decide_member_put, group_state_identity_tags, parse_channel_labels, ChannelJoinRole,
         ChannelLabelError, ChannelType, MemberPut, MemberPutDenial, MemberRole,
         LEGACY_CHANNEL_TYPES, MAX_CHANNEL_LABELS, RESERVED_CHANNEL_LABELS,
@@ -991,6 +1008,20 @@ mod tests {
         ] {
             assert!(parse_attachment_types(bad.iter().copied()).is_err(), "{bad:?}");
         }
+    }
+
+    /// A channel nobody set accepts image, video and file (not audio, which
+    /// the upload path refuses); a stored set, the empty one included, is
+    /// kept as it is. Mutation: default to none, add audio, or read an empty
+    /// set as unset → RED.
+    #[test]
+    fn unset_attachment_types_are_the_default() {
+        assert_eq!(effective_attachment_types(None), ["image", "video", "file"]);
+        assert!(effective_attachment_types(Some(&[])).is_empty());
+        assert_eq!(
+            effective_attachment_types(Some(&["audio".to_string()])),
+            ["audio"]
+        );
     }
 
     #[test]

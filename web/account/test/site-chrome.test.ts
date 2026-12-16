@@ -76,6 +76,25 @@ test("the account footer disappears while the chat skeleton takes over on deskto
   }
 });
 
+test("only outgoing timestamps hide at the live edge of the conversation", () => {
+  for (const history of [false, true]) {
+    const win = new Window();
+    const doc = win.document;
+    const style = doc.createElement("style");
+    style.textContent = account("account.css");
+    doc.head.appendChild(style);
+    doc.body.innerHTML = `<div class="messages${history ? " reading-history" : ""}">
+      <article class="msg mine"><div class="meta"><time>10:00</time></div></article>
+      <article class="msg expert"><div class="meta"><time>10:01</time></div></article>
+    </div>`;
+    const css = (selector: string) => win.getComputedStyle(doc.querySelector(selector)!);
+    assert.equal(css(".mine time").opacity, history ? "1" : "0");
+    assert.equal(css(".mine .meta").position, "absolute");
+    assert.notEqual(css(".expert time").opacity, "0");
+    assert.notEqual(css(".expert .meta").position, "absolute");
+  }
+});
+
 test("the stylesheet's fonts are served from this origin", () => {
   const css = account("account.css");
   const urls = [...css.matchAll(/url\("([^"]+)"\)/g)].map((m) => m[1]!).filter(url => !url.startsWith("data:image/svg+xml,"));

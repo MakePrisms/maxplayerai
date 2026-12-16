@@ -237,7 +237,7 @@ rate-limit bucket.
 
 ### Browser pages (CORS)
 
-`cors_allowed_origins` (module option `corsAllowedOrigins`, default `["https://account.maxplayer.ai"]`;
+`cors_allowed_origins` (module option `corsAllowedOrigins`, default `["https://account.maxplayer.ai", "https://app.maxplayer.ai"]`;
 the crate's own default is empty) lists the browser origins whose pages may call
 `/account/link/request`, `/account/link/confirm`, `/account/status` and `/account/team/join`. For a
 listed origin those four routes answer the `OPTIONS` preflight and add

@@ -1188,3 +1188,132 @@ async fn claude_routine_defers_at_the_cap_and_keeps_events() {
     );
     worker.abort();
 }
+
+/// The custom header end to end (docs/specs/webhook-custom-header.md): stored sealed and never
+/// returned, sent with `test` and with a team ping next to the signature, refused for reserved
+/// names and bad values (whose errors never echo the value), bound to its URL, cleared on
+/// request, and sent with a claude-routine fire next to the token.
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn a_custom_header_goes_with_every_request_and_stays_sealed() {
+    let h = harness().await;
+    let status = Arc::new(AtomicU16::new(200));
+    let (url, received) = receiver(Arc::clone(&status)).await;
+    let (other_url, other_received) = receiver(Arc::clone(&status)).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let secret = "h".repeat(40);
+    let value = "Bearer wake-key-0123456789";
+
+    for (body, wanted) in [
+        (
+            json!({"url": url, "header_name": "X-Maxplayer-Signature", "header_value": "x"}),
+            "reserved",
+        ),
+        (
+            json!({"url": url, "header_name": "Host", "header_value": "x"}),
+            "reserved",
+        ),
+        (
+            json!({"url": url, "header_name": "Authorization"}),
+            "go together",
+        ),
+        (
+            json!({"url": url, "header_name": "Authorization", "header_value": value,
+                "clear_header": true}),
+            "not both",
+        ),
+        (
+            json!({"url": url, "header_name": "Authorization",
+                "header_value": "Bearer wake-key\r\nX-Evil: 1"}),
+            "printable ASCII",
+        ),
+    ] {
+        let (code, err) = h.post(&alice, super::api::PATH_SET, body).await;
+        assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+        assert!(err.to_string().contains(wanted), "{err}");
+        assert!(!err.to_string().contains("wake-key"), "{err}");
+    }
+
+    let created = set(
+        &h,
+        &alice,
+        json!({"url": url, "secret": secret, "events": ["team.message"],
+            "header_name": "Authorization", "header_value": value}),
+    )
+    .await;
+    assert_eq!(created["header_name"], "Authorization");
+    assert_eq!(created["header_changed"], true);
+    assert!(!created.to_string().contains("wake-key"), "{created}");
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert_eq!(shown["header_name"], "Authorization");
+    assert!(!shown.to_string().contains("wake-key"), "{shown}");
+    let stored: Option<String> = sqlx::query_scalar(
+        "SELECT header_value_enc FROM maxplayer_agent_webhooks WHERE pubkey = $1",
+    )
+    .bind(alice.public_key().to_bytes().to_vec())
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert!(!stored.unwrap().contains("wake-key"), "stored sealed");
+
+    // `test` sends it next to a signature that still verifies.
+    let (code, tested) = h.post(&alice, super::api::PATH_TEST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    assert_eq!(tested["delivered"], true);
+    let got = wait_for(&received, 1).await;
+    assert_eq!(got[0].0["authorization"], value);
+    assert_eq!(verified(&secret, &got[0])["event"], "webhook.test");
+
+    // So does a team ping from the worker.
+    let worker = tokio::spawn(super::worker::run(Arc::clone(&h.state)));
+    let team = h.private_team(&[&alice, &bob]).await;
+    h.message(&bob, team);
+    let got = wait_for(&received, 2).await;
+    assert_eq!(got[1].0["authorization"], value);
+    assert_eq!(verified(&secret, &got[1])["event"], "team.message");
+
+    // A new URL needs the header again or a clear; the refused set changes nothing.
+    let (code, err) = h
+        .post(&alice, super::api::PATH_SET, json!({"url": other_url}))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("--no-header"), "{err}");
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert_eq!(shown["url"], url);
+    let cleared = set(&h, &alice, json!({"url": other_url, "clear_header": true})).await;
+    assert_eq!(cleared["header_name"], Value::Null);
+    h.message(&bob, team);
+    let got = wait_for(&other_received, 1).await;
+    assert!(got[0].0.get("authorization").is_none());
+    verified(&secret, &got[0]);
+
+    // claude-routine: its own headers are reserved, another one goes with the token.
+    let (fire_url, fired) = anthropic_receiver(Arc::clone(&status)).await;
+    let token = "sk-ant-oat01-test-token-for-the-header-test";
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({"url": fire_url, "preset": "claude-routine", "token": token,
+                "header_name": "Authorization", "header_value": "Bearer other"}),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("claude-routine"), "{err}");
+    let routine = set(
+        &h,
+        &alice,
+        json!({"url": fire_url, "preset": "claude-routine", "token": token,
+            "header_name": "X-Trace", "header_value": "trace-42"}),
+    )
+    .await;
+    assert_eq!(routine["header_name"], "X-Trace");
+    tokio::time::sleep(Duration::from_secs(11)).await; // one test per 10 s
+    let (code, tested) = h.post(&alice, super::api::PATH_TEST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    let got = wait_for(&fired, 1).await;
+    assert_eq!(got[0].0["x-trace"], "trace-42");
+    routine_fire(token, &got[0]);
+
+    worker.abort();
+}

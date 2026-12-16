@@ -27,7 +27,7 @@ test("the token is read only from a /join/<token> path", () => {
 
 // docs/specs/web-team-chat.md §5.5: the token rides in the fragment, which the browser never sends to a server.
 test("\"Join in your browser\" opens the account page with the token in the fragment", () => {
-  assert.equal(ACCOUNT_ORIGIN, "https://account.maxplayer.ai");
+  assert.equal(ACCOUNT_ORIGIN, "https://app.maxplayer.ai");
   const url = new URL(browserJoinUrl(TOKEN));
   assert.equal(url.origin, ACCOUNT_ORIGIN);
   assert.equal(url.pathname, "/");

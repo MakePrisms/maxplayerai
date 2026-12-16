@@ -42,9 +42,12 @@ CREATE TABLE channels (
     -- channel listings for non-members. Matters only while the channel is open.
     unlisted        BOOLEAN NOT NULL DEFAULT FALSE,
     auto_join       BOOLEAN NOT NULL DEFAULT false,
-    -- MAXPLAYER: attachment types the channel accepts (image, video, audio,
-    -- file), published in kind:39000; empty means none.
+    -- MAXPLAYER: attachment types an owner or admin set for the channel
+    -- (image, video, audio, file); empty means none. Read only while
+    -- attachment_types_set is true; until then the channel accepts the default
+    -- (image, video, file). The relay publishes the set it accepts in kind:39000.
     attachment_types TEXT[] NOT NULL DEFAULT '{}',
+    attachment_types_set BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (community_id, id),
     CONSTRAINT chk_channels_id_not_nil CHECK (id <> '00000000-0000-0000-0000-000000000000'::uuid)
 );

@@ -287,11 +287,21 @@ test("a new room starts pinned even after reading history in the last one", asyn
     await h.until(() => !!h.root.querySelector("#compose"), "room");
     const list = h.q<HTMLElement>(".messages");
     Object.defineProperty(list, "scrollHeight", { value: 1000 });
-    list.scrollTop = 50;
-    list.dispatchEvent(new h.window.Event("scroll") as never);
+    Object.defineProperty(list, "clientHeight", { value: 400 });
+    const scroll = (top: number) => {
+      list.scrollTop = top;
+      list.dispatchEvent(new h.window.Event("scroll") as never);
+    };
+    assert.ok(!list.classList.contains("reading-history"));
+    scroll(560);
+    assert.ok(list.classList.contains("reading-history"));
+    scroll(590);
+    assert.ok(!list.classList.contains("reading-history"));
+    scroll(50);
     assert.equal(page["pinned"], false);
     page.open(TEAM2);
     assert.equal(page["pinned"], true);
+    assert.ok(!list.classList.contains("reading-history"));
     assert.equal(h.q("#send-button").getAttribute("aria-label"), "Send");
     assert.equal(h.q("#send-button").textContent, "↑");
   } finally { page.stop(); }
@@ -442,6 +452,31 @@ test("catchUpFilters: since = newest - 900, limit and until dropped; nothing see
   assert.deepEqual(catchUpFilters(f, 10_000), [{ kinds: [9], "#h": [TEAM], since: 10_000 - 900 }]);
   assert.deepEqual(catchUpFilters([{ kinds: [9], since: 9_500 }], 10_000), [{ kinds: [9], since: 9_500 }], "a later since is kept");
   assert.deepEqual([0, 1000, 2000, 16000, 30000].map(nextBackoff), [1000, 2000, 4000, 30000, 30000]);
+});
+
+test("Enter sends short text without a temporary line widening or lifting the bubble", async () => {
+  const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
+    h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
+  } });
+  try {
+    await h.until(() => !!h.root.querySelector("#compose") && /No messages yet/.test(h.text()), "composer");
+    // Capture the pending bubble before the fake relay echoes the message.
+    const pending: { row?: Element } = {};
+    h.relay.refuse = (event) => {
+      if (event.kind === 9) pending.row = h.q(".msg.mine.pending");
+      return null;
+    };
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "ok";
+    box.dispatchEvent(new h.window.KeyboardEvent("keydown", { key: "Enter", bubbles: true }) as never);
+    await h.until(() => !!h.root.querySelector(".msg.mine:not(.pending)"), "confirmed");
+    const { row } = pending;
+    assert.ok(row);
+    assert.equal(row.querySelector(".meta [role=status] span")?.textContent, "Sending…");
+    assert.equal(row.querySelector(":scope > .status"), null);
+    assert.equal(h.qa(".msg.mine [role=status]").length, 0);
+    assert.deepEqual(texts(h), ["ok"]);
+  } finally { page.stop(); }
 });
 
 test("sending: pending until OK; no OK re-sends the same event id after reconnecting; duplicate counts as sent", async () => {
@@ -909,7 +944,7 @@ test("starter: keep skeletons through delayed creation, then show retry on refus
   } finally { w.page.stop(); }
 });
 
-test("starter: beside the invite, offer Advisor and a way to see every expert", async () => {
+test("starter: offer a matching card to connect an expert alongside the agent invite", async () => {
   const w = await world({setup({h, me, relaySk}) {
     const channel = starterId(me);
     h.relay.refuse = e => {
@@ -924,7 +959,11 @@ test("starter: beside the invite, offer Advisor and a way to see every expert", 
   const {h} = w;
   try {
     await h.until(() => !!h.root.querySelector(".expert-offer"), "expert offer");
-    assert.equal(h.q(".expert-offer h2").textContent, "Ask an expert");
+    const offer = h.q(".connect-frame.expert-offer");
+    assert.equal(offer.getAttribute("aria-label"), "Connect an expert");
+    assert.equal(offer.querySelector("h2")?.textContent, "Connect an expert");
+    assert.match(offer.querySelector("p")!.textContent!, /frontier expert.*plan a trip.*build an app.*second opinion/);
+    assert.equal(offer.querySelector(".btn.primary")?.textContent, "Browse experts");
     assert.equal(h.qa(".attachments-setting").length, 0, "no permissions form in the starter conversation");
     h.button("More options").click();
     h.button("Files").click();

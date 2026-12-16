@@ -39,8 +39,8 @@ No hosted bridge, no new service, no relay or seller change.
   the roster can be removed from Members while known to the page.
 - Community handles include a public key suffix; session and roster identity use the full key.
   A community expert always requires an explicit mention, even in an otherwise empty team.
-- In a new team, under **Connect your agent**, **Ask an expert** has one action, **Browse N
-  experts**, which opens the panel, so a person can start without connecting an agent.
+- In a new team, **Connect an expert** appears in a matching card below **Connect your agent**.
+  Its **Browse experts** button opens the panel without connecting an agent or adding an expert.
 - **The team's experts are everyone's.** Adding or removing one posts a roster line to the team
   (§3.1), shown as one line across the chat (`You added opus-mp as an expert. It is not a
   member: it sees only messages that mention @opus-mp.`), so every member knows it is an expert and
