@@ -481,8 +481,10 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .home-entry .entry-line:focus-within { box-shadow: inset 0 0 0 1px var(--giallo); }
 .home-entry .entry-line input { min-width: 0; background: transparent; box-shadow: none; }
 .home-entry .entry-line .btn { flex: none; }
-.home-entry #su-email, .home-entry #su-name { border-radius: 28px; text-align: center; }
-.home-entry .check { align-self: center; text-align: left; }
+#su-destination { text-align: center; color: #b2b2ae; }
+#su-destination bdi { color: var(--ink); font-weight: 500; }
+.card:has(#su-destination) { max-width: 514px; }
+.card:has(#su-destination) > .btn { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 4px; }
 .card:has(.home-entry) .row { justify-content: center; }
 .card:has(.home-entry) .btn:not(.primary) { background: none; box-shadow: none; text-decoration: underline; text-underline-offset: 4px; }
 @media (max-width: 420px) {

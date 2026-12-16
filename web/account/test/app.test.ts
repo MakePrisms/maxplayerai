@@ -606,20 +606,51 @@ test("while signing out, no other screen can start", async () => {
   }
 });
 
-test("homepage signup: editable prefill only, then ordinary consent, verification and chat", async () => {
+test("homepage signup: show the destination under Send code, require consent and verify before chat", async () => {
   const h = harness({ url: "https://app.maxplayer.ai/account#signup=ada%2Bteam%40example.com" });
   await start(h);
   assert.equal(h.env.location.hash, "");
-  assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada+team@example.com");
-  assert.match(h.q("#su-email").nextElementSibling!.textContent!, /never see your email/);
-  assert.deepEqual(h.qa(".home-entry input, .home-entry button").map(el => el.id || el.textContent),
-    ["su-email", "su-name", "su-terms", "Send code"]);
+  assert.equal(h.q('label[for="su-name"]').textContent, "Your display name");
+  assert.deepEqual(h.qa("form input, form button").map(el => el.id || el.textContent),
+    ["su-name", "su-terms", "Send code"]);
+  assert.equal(h.q("form button + #su-destination").textContent, "We’ll send a 6-digit code to ada+team@example.com.");
+  assert.equal(h.button("Send code").getAttribute("aria-describedby"), "su-destination");
   assert.equal(h.q<HTMLInputElement>("#su-terms").checked, false);
+  type(h.q("#su-name"), "Ada");
+  submit(h.q("form"));
+  assert.match(h.text(), /Agree to the Terms/);
   assert.equal(await new KeyStore(h.idb).load(), null);
+  assert.equal(h.service.calls.length, 0);
   assert.equal(h.env.doc.cookie, "");
-  await signUp(h, "Ada", "changed@example.com");
+  h.q<HTMLInputElement>("#su-terms").checked = true;
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Check your email", "code screen");
+  assert.equal(h.service.calls.find(c => c.path === "/account/link/request")?.body.email, "ada+team@example.com");
+  type(h.q("#su-code"), "482 913");
+  submit(h.q("form"));
   await h.until(() => h.navigated.length > 0, "to the chat", 5000);
   assert.deepEqual(h.navigated, ["/chat"]);
+});
+
+test("homepage signup: correcting an address after sending restores editable fields", async () => {
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=ada%40example.com" });
+  await start(h);
+  type(h.q("#su-name"), "Ada");
+  h.q<HTMLInputElement>("#su-terms").checked = true;
+  submit(h.q("form"));
+  await h.until(() => h.screen() === "Check your email", "code screen");
+  h.button("Change email or name").click();
+  await h.until(() => h.screen() === "Create your account", "edit form");
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "ada@example.com");
+  assert.equal(h.q<HTMLInputElement>("#su-name").value, "Ada");
+  assert.equal(h.qa("#su-destination").length, 0);
+});
+
+test("homepage signup: an invalid hint falls back to an editable email", async () => {
+  const h = harness({ url: "https://app.maxplayer.ai/account#signup=not-an-email" });
+  await start(h);
+  assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
+  assert.equal(h.qa("#su-destination").length, 0);
 });
 
 test("homepage Sign up opens a blank signup and clears a stale chat hint", async () => {
