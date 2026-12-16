@@ -487,6 +487,8 @@ export class ChatPage {
     let team = this.starterRoom();
     if (!team) {
       if (wanted || !this.canStart()) return;
+      // Only now do we know this is first-team setup, not a returning conversation.
+      this.list.append(...starterSkeleton(this.env.doc));
       try {
         const channel = starterId(this.me);
         const label = this.env.session.getItem("maxplayer-label:" + this.me) ??
@@ -1118,8 +1120,7 @@ export class ChatPage {
       clear(this.list);
       this.busy(this.list, !why && !this.discovered, "Loading messages");
       if (!why && !this.discovered) {
-        this.list.append(...starterSkeleton(this.env.doc));
-        // The same shapes as chat.html's first paint, header and box included: nothing jumps.
+        // Keep the same neutral frame as chat.html until we know which room to open.
         this.composer.appendChild(composerSkeleton(this.env.doc));
       } else this.list.appendChild(this.el("div", { class: "empty" }, this.el("p", {}, why ?? (this.teams.length ? "Choose a team." : "No teams yet."))));
       return;

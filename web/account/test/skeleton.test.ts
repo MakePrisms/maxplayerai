@@ -6,7 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Window } from "happy-dom";
-import { accountSkeleton, chatSkeleton } from "../src/skeleton.ts";
+import { accountSkeleton, chatSkeleton, starterSkeleton } from "../src/skeleton.ts";
 
 const read = (p: string) => readFileSync(new URL("../" + p, import.meta.url), "utf8");
 
@@ -34,12 +34,21 @@ test("chat.html starts with the chat skeleton the script shows, in main.chat-roo
   const chat = chatSkeleton(doc);
   assert.equal(chat.querySelectorAll(".sk-row").length, 1);
   assert.equal(chat.querySelectorAll(".sk-msg").length, 0);
-  assert.ok(chat.querySelector(".messages .sk-invite .invite-box"));
-  assert.equal(chat.querySelectorAll(".messages > .connect-frame").length, 2);
-  assert.equal(chat.querySelectorAll(".messages > .connect-frame[aria-hidden=true] .sk-btn").length, 2);
-  assert.ok(chat.querySelector(".sk-invite + .sk-expert .sk-expert-copy"));
+  assert.equal(chat.querySelectorAll(".messages .connect-frame").length, 0, "team not known yet");
+  assert.ok(chat.querySelector(".room-head .sk-title"));
+  assert.ok(chat.querySelector(".composer .sk-compose"));
   assert.equal(chat.querySelector(".messages button, .messages textarea"), null);
   assert.doesNotMatch(p.html, /<h1|…/);
+});
+
+test("only starter setup reserves the matching agent and expert cards", () => {
+  const doc = new Window().document as unknown as Document;
+  const list = doc.createElement("div");
+  list.append(...starterSkeleton(doc));
+  assert.ok(list.querySelector(".sk-invite .invite-box"));
+  assert.equal(list.querySelectorAll(".connect-frame[aria-hidden=true] .sk-btn").length, 2);
+  assert.ok(list.querySelector(".sk-invite + .sk-expert .sk-expert-copy"));
+  assert.equal(list.querySelector("button, textarea"), null);
 });
 
 test("no step of either page says Loading… or similar on screen", () => {

@@ -69,6 +69,6 @@ export function chatSkeleton(doc: Document): HTMLElement {
     h(doc, "aside", { class: "side", "aria-hidden": "true" }, h(doc, "div", { class: "side-title" }, "Teams"), teamRowsSkeleton(doc)),
     h(doc, "section", { class: "room", "aria-hidden": "true" },
       h(doc, "header", { class: "room-head" }, ...roomHeadSkeleton(doc)),
-      h(doc, "div", { class: "messages" }, ...starterSkeleton(doc)),
+      h(doc, "div", { class: "messages" }),
       h(doc, "div", { class: "composer" }, composerSkeleton(doc))));
 }

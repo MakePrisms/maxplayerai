@@ -349,7 +349,7 @@ test("loading never moves: while the room shows a skeleton it always has a heade
       h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]));
       new (h.window as any).MutationObserver(() => {
         const room = h.root.querySelector(".room");
-        if (!room?.querySelector(".sk-msgs, .sk-invite")) return;
+        if (!room?.querySelector(".sk-compose, .sk-msgs, .sk-invite")) return;
         const head = room.querySelector(".room-head");
         const box = room.querySelector(".composer");
         const shape = (head?.querySelector(".sk-leave, .room-tools") ? "head" : "NO-HEAD") + "+" + (box?.querySelector(".sk-compose, #compose") ? "box" : "NO-BOX");
@@ -640,6 +640,29 @@ test("an explicit room link wins over newer activity elsewhere", async () => {
   try {
     await w.h.until(() => texts(w.h).includes("linked"), "linked conversation");
     assert.equal(w.h.window.location.hash, "#" + TEAM);
+  } finally { w.page.stop(); }
+});
+
+test("Open Chat goes straight to the newest opened team's history without flashing setup", async () => {
+  const seen = new Set<string>();
+  const w = await world({ setup({ h, me, relaySk, alice }) {
+    for (const channel of [TEAM, OTHER]) {
+      h.relay.events.push(...team(relaySk, channel, channel, [me, getPublicKey(alice)]));
+    }
+    h.relay.events.push(msg(alice, TEAM, "older", T - 100), msg(alice, OTHER, "latest", T));
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
+    new h.window.MutationObserver(records => {
+      for (const r of records) for (const node of r.addedNodes) {
+        if (!(node instanceof h.window.Element)) continue;
+        for (const cls of [".connect-frame", ".sk-msgs"]) {
+          if (node.matches(cls) || node.querySelector(cls)) seen.add(cls);
+        }
+      }
+    }).observe(h.root as unknown as InstanceType<typeof h.window.Node>, { subtree: true, childList: true });
+  } });
+  try {
+    await w.h.until(() => texts(w.h).includes("latest"), "newest team's history");
+    assert.deepEqual([...seen], [".sk-msgs"]);
   } finally { w.page.stop(); }
 });
 
