@@ -496,8 +496,8 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
    The demo is cropped to the visible phone, so anchor its composer to --mh. */
 .pwa-head,.pwa-send,.phone.team-view .hdr{display:none}
 .phone.team-view{background:#1a1a1a;font-family:inherit;--room:min(690px,var(--mh,300px));--compose:64px}
-.phone.team-view.short-room{--compose:0px}
-.team-view.short-room .pwa-send{display:none}
+.sc-hero .phone.team-view,.phone.team-view.short-room{--compose:0px}
+.sc-hero .team-view .pwa-send,.team-view.short-room .pwa-send{display:none}
 /* Reserve the composer's space gradually as the stage phone rises. */
 #phone.team-view{--compose:clamp(0px,calc(var(--room) - 132px),64px)}
 #phone.team-view .msgs{overflow-anchor:none}
@@ -604,7 +604,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 
 .team-view .roster{align-self:center;text-align:center;color:#bbb;font-size:14px;padding:2px}
 .phone.team-view .msgs.fade{opacity:0}
-@media(prefers-reduced-motion:reduce){.team-view .b,.phone.team-view .msgs{transition:none}}
+
 
 /* Agent setup walkthrough, separate from the team chat. */
 .phone .hdr{position:absolute;left:0;right:0;top:56px;text-align:center}
@@ -633,3 +633,8 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .tc .t{font-size:15.5px} .tc .tm{font-size:13px;color:#8e8e93;margin-top:2px}
 .tc>.av{width:36px;height:36px}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+
+@media(prefers-reduced-motion:reduce){
+  .phone .b,.phone .b::before,.phone .b::after,.phone.team-view .msgs{transition:none}
+  .phone .dz i{animation:none}
+}

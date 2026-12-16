@@ -109,6 +109,12 @@ function chatEnd() {
 // The list glides to its end on one critically damped spring that is re-aimed every frame, so a bubble that is
 // still growing, or a second bubble that arrives early, bends the same motion instead of starting a new one.
 function follow() {
+  if (reduced.matches) {
+    cancelAnimationFrame(sraf);
+    sraf = 0;
+    msgs.scrollTop = chatEnd();
+    return;
+  }
   sidle = 0;
   if (sraf) return;
   sp = msgs.scrollTop; sv = 0; slast = performance.now();
@@ -280,8 +286,7 @@ function appendLine([author, text, joining], animate) {
   syncTeam();
   if (animate) void row.offsetWidth;
   row.classList.add('vis');
-  if (reduced.matches) msgs.scrollTop = chatEnd();
-  else follow();
+  follow();
 }
 function opening(team) {
   const [question, muse, grok] = team.opening;
@@ -311,9 +316,10 @@ function room(team) {
   syncTeam();
   $('.pwa-picker', msgs.parentElement).textContent = team.name;
 }
+// Reduced motion changes how a message appears, not the story or its pacing.
 async function playLines(t, lines) {
   for (const [i, line] of lines.entries()) {
-    if (i && !reduced.matches) await wait(2000, t);
+    if (i) await wait(2000, t);
     appendLine(line, !reduced.matches);
   }
 }
@@ -329,7 +335,7 @@ async function heroTeaser(t) {
   do {
     room(launch);
     await playLines(t, opening(launch));
-    if (reduced.matches || t.dead) return;
+    if (t.dead) return;
     for (const action of [0, 1, 3]) {
       await wait(2400, t);
       await playLines(t, exchange(launch, action));
@@ -410,7 +416,7 @@ function showExample(index, switching = false) {
         const remaining = opening(team).slice(msgs.childElementCount);
         follow();
         for (const line of remaining) {
-          if (!reduced.matches) await wait(1200, t);
+          await wait(1200, t);
           appendLine(line, !reduced.matches);
         }
         return;
@@ -478,8 +484,7 @@ function startAction(action, autoplay = false) {
     playAction(team, action, items[i]);
   });
   if (autoplay) {
-    if (reduced.matches) playAction(team, action, items[0]);
-    else previewTimer = setTimeout(() => playAction(team, action, items[0]), 1200);
+    previewTimer = setTimeout(() => playAction(team, action, items[0]), 1200);
   } else {
     $('button', panel).focus({ preventScroll: true });
   }
@@ -570,11 +575,6 @@ const idCard = () => '<div class="tc"><span class="av av-muse"></span><div><div 
 async function startScript(t) {
   delete msgs.dataset.team;
   clearChat();
-  if (reduced.matches) {
-    addB('me', 'Read maxplayer.ai/skill.md and create a team for me');
-    addB('agt', 'Your team is ready. Who should I invite first?');
-    return;
-  }
   await wait(1100, t);
   await userSays('Read maxplayer.ai/skill.md and create a team for me', t);
   await agentSays('Reading the guide now.', t, 900);
