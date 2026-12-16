@@ -920,6 +920,47 @@ mod tests {
     }
 
     #[test]
+    fn names_teams_and_wildcards() {
+        assert_eq!(webhook_name(None).unwrap(), "default");
+        assert_eq!(webhook_name(Some("austria-2")).unwrap(), "austria-2");
+        for bad in ["", "-x", "Austria", "a b", &"a".repeat(33)] {
+            assert!(webhook_name(Some(bad)).is_err(), "{bad:?}");
+        }
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(matches!(parse_teams(None), Ok(TeamsChange::Keep)));
+        assert!(matches!(parse_teams(Some(vec!["*".into()])), Ok(TeamsChange::All)));
+        match parse_teams(Some(vec![a.to_string(), b.to_string(), a.to_string()])) {
+            Ok(TeamsChange::Only(teams)) => assert_eq!(teams, vec![a, b]),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_teams(Some(vec![])).is_err());
+        assert!(parse_teams(Some(vec!["*".into(), a.to_string()])).is_err());
+        assert!(parse_teams(Some(vec!["austria".into()])).is_err());
+        let many: Vec<String> = (0..=MAX_WEBHOOK_TEAMS)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        assert!(parse_teams(Some(many)).is_err());
+        assert_eq!(
+            normalize_events(Some(vec!["*".into()])).unwrap(),
+            normalize_events(None).unwrap()
+        );
+        assert!(normalize_events(Some(vec!["*".into(), "team.message".into()])).is_err());
+    }
+
+    /// A named, url-less update body parses; `teams: null` is absent (keep).
+    #[test]
+    fn named_set_bodies_parse() {
+        let update: SetRequest = parse(br#"{"name":"austria","teams":null}"#).ok().unwrap();
+        assert!(update.url.is_none() && update.teams.is_none());
+        assert_eq!(update.name.as_deref(), Some("austria"));
+        let create: SetRequest =
+            parse(br#"{"url":"https://x.example","name":"b","teams":["*"]}"#).ok().unwrap();
+        assert_eq!(create.teams, Some(vec!["*".to_owned()]));
+        assert!(parse::<NameRequest>(br#"{"name":"b"}"#).is_ok());
+        assert!(parse::<NameRequest>(br#"{"name":"b","url":"x"}"#).is_err());
+    }
+
+    #[test]
     fn requests_refuse_unknown_fields() {
         assert!(parse::<SetRequest>(br#"{"url":"https://x.example","secret_file":"/x"}"#).is_err());
         assert!(parse::<EmptyRequest>(b"").is_ok());

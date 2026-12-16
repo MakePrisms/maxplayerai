@@ -3,8 +3,8 @@
 //! fence and purge are covered in
 //! `deletion::postgres_tests::maxplayer_webhooks_are_fenced_and_purged`.
 use crate::maxplayer_webhooks::{
-    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, WebhookSet, BREAKER_FAILURES,
-    MAX_QUEUED_PER_AGENT,
+    ClaimedDelivery, DeliveryAdmission, DeliveryOutcome, NewDelivery, PresetSet, SetOutcome,
+    TeamsChange, WebhookChange, WebhookSet, BREAKER_FAILURES, MAX_QUEUED_PER_WEBHOOK,
 };
 use crate::{Db, DbConfig};
 use buzz_core::CommunityId;
@@ -78,6 +78,7 @@ fn ping(pubkey: &[u8], generation: i64, event: &str, team: Uuid, message: &str) 
     NewDelivery {
         id: id.clone(),
         pubkey: pubkey.to_vec(),
+        name: "default".to_owned(),
         generation,
         event: event.to_owned(),
         team: Some(team),
@@ -269,7 +270,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
 
     let candidates = vec![a.to_vec(), b.to_vec(), c.to_vec(), d.to_vec()];
     let messages = db
-        .maxplayer_webhook_recipients(community, &candidates, "team.message", OPEN)
+        .maxplayer_webhook_recipients(community, &candidates, "team.message", None, OPEN)
         .await
         .unwrap();
     assert_eq!(
@@ -280,7 +281,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
         vec![a.to_vec()]
     );
     let joins = db
-        .maxplayer_webhook_recipients(community, &candidates, "team.member_joined", OPEN)
+        .maxplayer_webhook_recipients(community, &candidates, "team.member_joined", None, OPEN)
         .await
         .unwrap();
     assert_eq!(
@@ -288,7 +289,7 @@ async fn recipients_are_enabled_subscribed_candidates() {
         vec![a.to_vec(), b.to_vec()]
     );
     assert!(db
-        .maxplayer_webhook_recipients(community, &[], "team.message", OPEN)
+        .maxplayer_webhook_recipients(community, &[], "team.message", None, OPEN)
         .await
         .unwrap()
         .is_empty());
@@ -528,7 +529,7 @@ async fn outcomes_health_and_breaker() {
     assert!(!open.enabled);
     assert!(open.disabled_at.is_some());
     assert!(db
-        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.member_joined", OPEN)
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.member_joined", None, OPEN)
         .await
         .unwrap()
         .is_empty());
@@ -900,6 +901,7 @@ async fn banned_and_removed_agents_get_no_pings() {
                     community,
                     &candidates,
                     "team.member_joined",
+                    None,
                     admission,
                 )
                 .await
@@ -1015,7 +1017,7 @@ async fn pruning_discovery_and_the_queue_cap() {
     assert!(rows(pool, community).await.is_empty());
 
     // The cap: a full queue takes no new row, but a message still folds.
-    let full: Vec<NewDelivery> = (0..(MAX_QUEUED_PER_AGENT + 5))
+    let full: Vec<NewDelivery> = (0..(MAX_QUEUED_PER_WEBHOOK + 5))
         .map(|_| ping(&agent, generation, "team.member_joined", team, ""))
         .collect();
     db.maxplayer_enqueue_webhook_deliveries(community, &full[..full.len() - 6])
@@ -1033,7 +1035,7 @@ async fn pruning_discovery_and_the_queue_cap() {
     let queued = rows(pool, community).await;
     assert_eq!(
         queued.len() as i64,
-        MAX_QUEUED_PER_AGENT,
+        MAX_QUEUED_PER_WEBHOOK,
         "the queue is capped"
     );
     db.maxplayer_enqueue_webhook_deliveries(
@@ -1052,7 +1054,7 @@ async fn pruning_discovery_and_the_queue_cap() {
     .await
     .unwrap();
     let queued = rows(pool, community).await;
-    assert_eq!(queued.len() as i64, MAX_QUEUED_PER_AGENT);
+    assert_eq!(queued.len() as i64, MAX_QUEUED_PER_WEBHOOK);
     let folded = queued.iter().find(|(e, ..)| e == "team.message").unwrap();
     assert_eq!(folded.3["message_id"], "m2", "a fold is taken at the cap");
 }
@@ -1224,7 +1226,7 @@ async fn presets_keep_and_clear_the_token() {
     .unwrap()
     .unwrap();
     let recipients = db
-        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.message", OPEN)
+        .maxplayer_webhook_recipients(community, &[agent.to_vec()], "team.message", None, OPEN)
         .await
         .unwrap();
     assert_eq!(recipients.len(), 1);
@@ -1273,7 +1275,7 @@ async fn routine_fires_count_over_a_rolling_window() {
     let t0 = Utc::now() - TimeDelta::minutes(50);
     let at = |m: i64| t0 + TimeDelta::minutes(m);
     let reserve =
-        |now, enforce| db.maxplayer_reserve_routine_fire(community, &agent, now, 3, hour, enforce);
+        |now, enforce| db.maxplayer_reserve_routine_fire(community, &agent, "default", now, 3, hour, enforce);
     for m in [0, 20, 40] {
         assert!(
             matches!(reserve(at(m), true).await.unwrap(), FireSlot::Reserved(_)),
@@ -1315,7 +1317,7 @@ async fn routine_fires_count_over_a_rolling_window() {
         stored.routine_fires
     );
     // A fire that started no session gives its slot back.
-    db.maxplayer_release_routine_fire(community, &agent, reserved)
+    db.maxplayer_release_routine_fire(community, &agent, "default", reserved)
         .await
         .unwrap();
     let stored = db
@@ -1728,3 +1730,303 @@ async fn a_set_without_events_keeps_them() {
         messages
     );
 }
+
+
+// ---- Named webhooks and the team filter (docs/specs/webhooks-named-and-team-filter.md) ----
+
+fn generic() -> PresetSet<'static> {
+    PresetSet {
+        preset: "generic",
+        token_enc: None,
+    }
+}
+
+/// A named set: `url` None keeps it, `events` None keeps them.
+async fn set_named(
+    db: &Db,
+    community: CommunityId,
+    agent: &[u8],
+    name: &str,
+    url: Option<&str>,
+    events: Option<&[String]>,
+    teams: TeamsChange,
+) -> SetOutcome {
+    let all = self::events();
+    // A fresh value per call, as the relay seals a fresh secret for every set.
+    let fallback = format!("sealed-generated-{}", Uuid::new_v4().simple());
+    db.maxplayer_set_named_webhook(
+        community,
+        agent,
+        WebhookChange {
+            name,
+            url,
+            events: events.unwrap_or(&all),
+            keep_events: events.is_none(),
+            teams,
+            secret_enc: None,
+            fallback_secret_enc: Some(&fallback),
+        },
+        generic(),
+    )
+    .await
+    .expect("set named webhook")
+}
+
+fn written(outcome: SetOutcome) -> crate::maxplayer_webhooks::WebhookWritten {
+    match outcome {
+        SetOutcome::Written(w) => w,
+        other => panic!("expected a write, got {other:?}"),
+    }
+}
+
+fn named_ping(agent: &[u8], name: &str, generation: i64, team: Uuid, message: &str) -> NewDelivery {
+    let mut delivery = ping(agent, generation, "team.message", team, message);
+    delivery.name = name.to_owned();
+    delivery
+}
+
+/// A webhook limited to team A is a recipient for A only; `default` (every team) for both.
+/// Pings coalesce per webhook, are claimed with their webhook's name, and deleting or
+/// rotating one webhook leaves the agent's others alone.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn named_webhooks_filter_by_team_and_stay_isolated() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [90u8; 32];
+    let (team_a, team_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let default_gen = register(&db, community, &agent, "https://a.example/all").await;
+    let austria = written(
+        set_named(
+            &db,
+            community,
+            &agent,
+            "austria",
+            Some("https://a.example/austria"),
+            None,
+            TeamsChange::Only(vec![team_a]),
+        )
+        .await,
+    );
+    assert!(austria.created && austria.fallback_secret_used);
+    assert_eq!(austria.record.teams, Some(vec![team_a]));
+    assert_eq!(austria.record.name, "austria");
+
+    let names = |team| {
+        let db = &db;
+        async move {
+            let mut names: Vec<String> = db
+                .maxplayer_webhook_recipients(
+                    community,
+                    &[agent.to_vec()],
+                    "team.message",
+                    Some(team),
+                    OPEN,
+                )
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            names.sort();
+            names
+        }
+    };
+    assert_eq!(names(team_a).await, ["austria", "default"]);
+    assert_eq!(names(team_b).await, ["default"]);
+
+    // Two pings for the same team coalesce per webhook, not across webhooks.
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[
+            named_ping(&agent, "default", default_gen, team_a, "m1"),
+            named_ping(&agent, "austria", austria.record.generation, team_a, "m1"),
+        ],
+    )
+    .await
+    .unwrap();
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[
+            named_ping(&agent, "default", default_gen, team_a, "m2"),
+            named_ping(&agent, "austria", austria.record.generation, team_a, "m2"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows(db.pool(), community).await.len(), 2);
+    let mut claimed: Vec<(String, serde_json::Value)> = claim(&db, community)
+        .await
+        .into_iter()
+        .map(|c| (c.name, c.payload["message_id"].clone()))
+        .collect();
+    claimed.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(
+        claimed,
+        [
+            ("austria".to_owned(), json!("m2")),
+            ("default".to_owned(), json!("m2"))
+        ]
+    );
+
+    // Rotating austria's secret leaves default's; deleting austria drops only its rows.
+    assert!(db
+        .maxplayer_rotate_named_webhook_secret(community, &agent, "austria", "sealed-2", None)
+        .await
+        .unwrap());
+    let default = db.maxplayer_get_webhook(community, &agent).await.unwrap().unwrap();
+    assert_eq!(default.secret_enc, "sealed-1");
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[
+            named_ping(&agent, "default", default_gen, team_b, "m3"),
+            named_ping(&agent, "austria", austria.record.generation, team_a, "m3"),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(db
+        .maxplayer_delete_named_webhook(community, &agent, "austria")
+        .await
+        .unwrap());
+    let left: Vec<String> = sqlx::query_scalar(
+        "SELECT name FROM maxplayer_webhook_outbox WHERE community_id = $1 AND state = 'pending'",
+    )
+    .bind(community.as_uuid())
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(left, ["default"]);
+    assert!(db.maxplayer_get_webhook(community, &agent).await.unwrap().is_some());
+    // The v1 delete only removes default.
+    written(
+        set_named(&db, community, &agent, "b", Some("https://a.example/b"), None, TeamsChange::Keep)
+            .await,
+    );
+    assert!(db.maxplayer_delete_webhook(community, &agent).await.unwrap());
+    let names: Vec<String> = db
+        .maxplayer_list_webhooks(community, &agent)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.name)
+        .collect();
+    assert_eq!(names, ["b"]);
+}
+
+/// At most five webhooks per key: a sixth create is refused (an update is not), also when
+/// creates race.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_sixth_webhook_is_refused() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [91u8; 32];
+    for name in ["default", "a", "b", "c", "d"] {
+        assert!(
+            written(
+                set_named(&db, community, &agent, name, Some("https://a.example/h"), None, TeamsChange::Keep)
+                    .await
+            )
+            .created
+        );
+    }
+    assert!(matches!(
+        set_named(&db, community, &agent, "e", Some("https://a.example/h"), None, TeamsChange::Keep).await,
+        SetOutcome::LimitReached
+    ));
+    assert!(!written(
+        set_named(&db, community, &agent, "d", Some("https://a.example/d"), None, TeamsChange::Keep).await
+    )
+    .created);
+    assert!(matches!(
+        set_named(&db, community, &agent, "new", None, None, TeamsChange::Keep).await,
+        SetOutcome::UrlRequired
+    ));
+
+    let racer = [92u8; 32];
+    for name in ["a", "b", "c", "d"] {
+        written(
+            set_named(&db, community, &racer, name, Some("https://a.example/h"), None, TeamsChange::Keep)
+                .await,
+        );
+    }
+    let create = |name: &'static str| {
+        set_named(&db, community, &racer, name, Some("https://a.example/h"), None, TeamsChange::Keep)
+    };
+    let (x, y, z) = tokio::join!(create("x"), create("y"), create("z"));
+    let created = [x, y, z]
+        .into_iter()
+        .filter(|o| matches!(o, SetOutcome::Written(w) if w.created))
+        .count();
+    assert_eq!(created, 1);
+    assert_eq!(db.maxplayer_list_webhooks(community, &racer).await.unwrap().len(), 5);
+}
+
+/// `set` changes only the fields given: a URL-less update keeps the URL, events and teams;
+/// `All` widens the filter to every team (NULL); an empty update re-enables a webhook the
+/// breaker turned off, keeping its secret and generation-bumping like v1.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_named_set_changes_only_what_it_is_given() {
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [93u8; 32];
+    let (team_a, team_b) = (Uuid::new_v4(), Uuid::new_v4());
+    let only_messages = vec!["team.message".to_owned()];
+    let first = written(
+        set_named(
+            &db,
+            community,
+            &agent,
+            "austria",
+            Some("https://a.example/austria"),
+            Some(&only_messages),
+            TeamsChange::Only(vec![team_a, team_b]),
+        )
+        .await,
+    )
+    .record;
+
+    let kept = written(
+        set_named(&db, community, &agent, "austria", None, None, TeamsChange::Keep).await,
+    );
+    assert!(!kept.created && !kept.fallback_secret_used);
+    assert_eq!(kept.record.url, "https://a.example/austria");
+    assert_eq!(kept.record.events, only_messages);
+    assert_eq!(kept.record.teams, Some(vec![team_a, team_b]));
+    assert_eq!(kept.record.secret_enc, first.secret_enc);
+
+    let narrowed = written(
+        set_named(&db, community, &agent, "austria", None, None, TeamsChange::Only(vec![team_b]))
+            .await,
+    )
+    .record;
+    assert_eq!(narrowed.teams, Some(vec![team_b]));
+    assert_eq!(narrowed.url, "https://a.example/austria");
+    let widened = written(
+        set_named(&db, community, &agent, "austria", None, None, TeamsChange::All).await,
+    )
+    .record;
+    assert_eq!(widened.teams, None);
+    assert_eq!(widened.events, only_messages);
+
+    sqlx::query(
+        "UPDATE maxplayer_agent_webhooks SET enabled = FALSE, disabled_at = now() \
+         WHERE community_id = $1 AND pubkey = $2 AND name = 'austria'",
+    )
+    .bind(community.as_uuid())
+    .bind(agent.as_slice())
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let revived = written(
+        set_named(&db, community, &agent, "austria", None, None, TeamsChange::Keep).await,
+    )
+    .record;
+    assert!(revived.enabled);
+    assert!(revived.disabled_at.is_none());
+    assert!(revived.generation > widened.generation);
+    assert_eq!(revived.secret_enc, first.secret_enc);
+}
+
