@@ -35,6 +35,10 @@ test("chat.html starts with the chat skeleton the script shows, in main.chat-roo
   assert.equal(chat.querySelectorAll(".sk-row").length, 1);
   assert.equal(chat.querySelectorAll(".sk-msg").length, 0);
   assert.ok(chat.querySelector(".messages .sk-invite .invite-box"));
+  assert.equal(chat.querySelectorAll(".messages > .connect-frame").length, 2);
+  assert.equal(chat.querySelectorAll(".messages > .connect-frame[aria-hidden=true] .sk-btn").length, 2);
+  assert.ok(chat.querySelector(".sk-invite + .sk-expert .sk-expert-copy"));
+  assert.equal(chat.querySelector(".messages button, .messages textarea"), null);
   assert.doesNotMatch(p.html, /<h1|…/);
 });
 
