@@ -343,14 +343,6 @@ function selectAgent(k, { quiet } = {}) {
   paintPhones();
   paintFloats();
   if (quiet) return;
-  if (views.includes(k)) {
-    selectView(k, false);
-    if (isDoc()) {
-      const hero = $('.sc-hero .phone');
-      phoneHeader(hero, k);
-      $('.msgs', hero).replaceChildren();
-    }
-  }
   if (isDoc()) setLive(3, true);
   chatTok.dead = true;
   $$('#flow-tiles .tile').forEach(b => b.classList.remove('run', 'done'));
@@ -358,7 +350,12 @@ function selectAgent(k, { quiet } = {}) {
 }
 function paintPhones() {                // the contact at the top of every phone: the selected agent
   for (const phone of $$('.phone')) {
-    if (!phone.closest('.sc-hero, .sc-chat')) phoneHeader(phone, me);
+    if (phone.closest('.sc-hero, .sc-chat')) continue;
+    phone.classList.remove('team-view');
+    const icon = $('.ph-av', phone);
+    icon.className = 'av ph-av ' + AG[me].cls;
+    icon.innerHTML = AG[me].svg;
+    $('.ph-nm', phone).textContent = AG[me].name;
   }
 }
 function buildPlayground() {
@@ -407,26 +404,6 @@ function paintFloats() {
   for (const el of $('#floats').querySelectorAll('.fl-soft')) { el.style.setProperty('--cx', el.dataset.cx); el.style.setProperty('--cy', el.dataset.cy); }
 }
 
-const views = ['maxplayer', 'muse', 'claude', 'codex', 'grok', 'openclaw'];
-let view = views[0];
-const viewName = k => k === 'maxplayer' ? 'Maxplayer' : AG[k]?.name ?? NAMES[k];
-function phoneHeader(phone, k) {
-  const team = k === 'maxplayer';
-  phone.classList.toggle('team-view', team);
-  if (team) return;
-  const icon = $('.ph-av', phone);
-  icon.className = 'av ph-av ' + (AG[k]?.cls ?? 'av-' + k);
-  icon.innerHTML = AG[k]?.svg ?? '';
-  $('.ph-nm', phone).textContent = viewName(k);
-}
-function selectView(k, play = true) {
-  view = k;
-  for (const b of $$('#hero-marks button')) b.setAttribute('aria-pressed', String(b.dataset.view === k));
-  if (!play) return;
-  if (isDoc()) setLive(0, true);
-  runChat(heroTeaser);
-}
-
 const examples = [
   ['Advisor', 'Plan a launch', 'We have 20 testers and one support rep. How should we roll out?', 'Invite five people on Monday. Fix the biggest blocker before inviting the next five.', 'What should we measure?', 'How many finish setup without help, and where the others get stuck.'],
   ['Researcher', 'Compare options', 'Should we use interviews or a survey to learn why users quit setup?', 'Start with interviews. Ask people to replay the last step they tried.', 'When would a survey help?', 'Once you know the likely causes, use a survey to see which is most common.'],
@@ -434,30 +411,6 @@ const examples = [
 ];
 let example = 0;
 function buildChatDemos() {
-  const marks = $('#hero-marks');
-  marks.innerHTML = views.map(k =>
-    `<button type="button" data-view="${k}" aria-label="${viewName(k)}" title="${viewName(k)}" aria-pressed="${k === view}">${k === 'maxplayer' ? MARK : mark(k)}<span class="view-label">${viewName(k)}</span></button>`
-  ).join('');
-  marks.addEventListener('click', e => {
-    const b = e.target.closest('[data-view]');
-    if (b) selectView(b.dataset.view);
-  });
-  // Let the browser handle vertical scrolling and pinch zoom.
-  let start;
-  for (const el of [$('#teams'), $('#phone-pos')]) {
-    el.addEventListener('touchstart', e => {
-      start = cur === 0 && e.touches.length === 1 && e.target.closest('.phone, #hero-marks') ? e.touches[0] : null;
-    }, { passive: true });
-    el.addEventListener('touchend', e => {
-      if (!start || cur !== 0) return;
-      const dx = e.changedTouches[0].clientX - start.clientX;
-      const dy = e.changedTouches[0].clientY - start.clientY;
-      start = null;
-      if (Math.abs(dx) > Math.max(40, Math.abs(dy) * 1.5)) {
-        selectView(views[(views.indexOf(view) - Math.sign(dx) + views.length) % views.length]);
-      }
-    }, { passive: true });
-  }
   const tiles = $('#expert-tiles');
   tiles.innerHTML = examples.map(([name, task], i) =>
     `<button type="button" class="tile" data-example="${i}" aria-pressed="${i === example}">${task}<small>@${name.toLowerCase()}</small></button>`
@@ -477,23 +430,19 @@ function floatClear() {
   $$('#floats .lit').forEach(f => f.classList.remove('lit'));
 }
 
-async function conversation(t, k, lines) {
-  phoneHeader(msgs.closest('.phone'), k);
+async function conversation(t, lines) {
+  msgs.closest('.phone').classList.add('team-view');
   clearChat();
   const reduce = matchMedia('(prefers-reduced-motion: reduce)').matches;
   for (const [i, [author, text]] of lines.entries()) {
     if (i && !reduce) await wait(2600, t);
-    if (k === 'maxplayer') {
-      const meta = author === 'You' ? '' : `<b>${author}</b>`;
-      addB(author === 'You' ? 'sent' : 'received', `<div class="meta">${meta}10:0${i}</div>${text}`);
-    } else {
-      addB(author === 'You' ? 'me' : 'agt', author === 'You' || author === viewName(k) ? text : `<b>${author}:</b> ${text}`);
-    }
+    const meta = author === 'You' ? '' : `<b>${author}</b>`;
+    addB(author === 'You' ? 'sent' : 'received', `<div class="meta">${meta}10:0${i}</div>${text}`);
   }
 }
 async function heroTeaser(t) {
   floatClear();
-  await conversation(t, view, [
+  await conversation(t, [
     ['You', '@advisor Launch Friday or Monday?'],
     ['Advisor', 'Monday. Support is back then.'],
     ['You', 'Muse, draft a preview invite.'],
@@ -506,7 +455,7 @@ async function heroTeaser(t) {
 function expertExample(t) {
   const [name, , question, answer, followUp, reply] = examples[example];
   const tag = '@' + name.toLowerCase() + ' ';
-  return conversation(t, 'maxplayer', [['You', tag + question], [name, answer], ['You', tag + followUp], [name, reply]]);
+  return conversation(t, [['You', tag + question], [name, answer], ['You', tag + followUp], [name, reply]]);
 }
 async function startScript(t) {
   clearChat();
