@@ -277,5 +277,5 @@ Unit tests need no database. The integration tests (`tests/service.rs`) create a
 database owned by a fresh NOSUPERUSER role for every test. They run the real HTTP server
 against a fake relay that applies buzz-relay's 9030/9031 rules (admin role, ±120 s,
 member-not-found) and a fake Resend. Without the env var they fail, they don't skip. CI uses
-a `postgres:17` service container. If an HTTP proxy is set in your shell, unset it: the tests
+a `public.ecr.aws/docker/library/postgres:17` service container. If an HTTP proxy is set in your shell, unset it: the tests
 talk to `127.0.0.1`.
