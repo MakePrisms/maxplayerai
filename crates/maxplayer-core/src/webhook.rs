@@ -54,6 +54,11 @@ const MAX_RESPONSE_BYTES: u64 = 64 * 1024;
 pub const SECRET_ENV: &str = "MAXPLAYER_WEBHOOK_SECRET";
 /// The variable `--token-env` is meant for, reserved like [`SECRET_ENV`].
 pub const TOKEN_ENV: &str = "MAXPLAYER_WEBHOOK_TOKEN";
+/// The variable `--header-env` is meant for, reserved like [`SECRET_ENV`].
+pub const HEADER_ENV: &str = "MAXPLAYER_WEBHOOK_HEADER";
+/// Longest custom header name and value, as the relay checks them.
+pub const MAX_HEADER_NAME_LEN: usize = 64;
+pub const MAX_HEADER_VALUE_LEN: usize = 4096;
 /// The v1 preset: a signed ping to any https URL.
 pub const PRESET_GENERIC: &str = "generic";
 /// Fire a Claude Code cloud scheduled task's API trigger.
@@ -110,6 +115,92 @@ impl std::fmt::Debug for Token {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Token(<redacted>)")
     }
+}
+
+/// A webhook's extra request header (`docs/specs/webhook-custom-header.md`), sent by the relay
+/// with every delivery. The name is not secret; the value is a credential: `Debug` never shows
+/// it, and errors never contain it. Read it with [`Header::value`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct Header {
+    name: String,
+    value: String,
+}
+
+impl Header {
+    /// Parse one `Name: value` line (curl style): the name is what comes before the first `:`,
+    /// the value the rest with surrounding spaces and tabs trimmed. Checks the shape the relay
+    /// accepts; which names are reserved is the relay's call (it depends on the preset).
+    pub fn parse(line: &str) -> Result<Self, WebhookError> {
+        let bad = |why: &str| WebhookError::Input(why.to_owned());
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(bad(
+                "a custom header is one line `Name: value` (no `:` found)",
+            ));
+        };
+        let name = name.trim_matches([' ', '\t']);
+        let tchar = |b: u8| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b);
+        if name.is_empty() || name.len() > MAX_HEADER_NAME_LEN || !name.bytes().all(tchar) {
+            return Err(bad(
+                "a custom header name is 1-64 characters of an HTTP header name (letters, digits \
+                 and !#$%&'*+-.^_`|~), before the `:`",
+            ));
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if value.is_empty()
+            || value.len() > MAX_HEADER_VALUE_LEN
+            || !value
+                .bytes()
+                .all(|b| b == b'\t' || (0x20..0x7f).contains(&b))
+        {
+            return Err(bad(
+                "a custom header value is 1-4096 printable ASCII characters on one line, after \
+                 the `:`",
+            ));
+        }
+        Ok(Self {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        })
+    }
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+    pub fn value(&self) -> &str {
+        &self.value
+    }
+}
+
+impl std::fmt::Debug for Header {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Header({}: <redacted>)", self.name)
+    }
+}
+
+/// What a `set` does to the stored custom header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderChange<'a> {
+    /// Send no header fields: the relay keeps the stored header (v1 body).
+    Keep,
+    /// Store this header.
+    Set(&'a Header),
+    /// Drop the stored header.
+    Clear,
+}
+
+/// Read a custom header line from `path`, with the same file rules as [`read_secret_file`].
+pub fn read_header_file(path: &Path) -> Result<Header, WebhookError> {
+    let raw = read_credential_file(path, "header")?;
+    Header::parse(&raw).map_err(|e| WebhookError::Input(format!("{e} (in {})", path.display())))
+}
+
+/// Read a custom header line from the environment variable `name`.
+pub fn header_from_env(name: &str) -> Result<Header, WebhookError> {
+    let value = std::env::var(name).map_err(|_| {
+        WebhookError::Input(format!(
+            "the environment variable {name} is not set (or not UTF-8)"
+        ))
+    })?;
+    Header::parse(&value).map_err(|e| WebhookError::Input(format!("{e} (in ${name})")))
 }
 
 /// The relay's rule for a `claude-routine` token. The error never contains the token.
@@ -504,7 +595,30 @@ impl WebhookClient {
         preset: Option<&str>,
         token: Option<&Token>,
     ) -> Result<Reply, WebhookError> {
+        self.set_with_header(url, events, secret, preset, token, HeaderChange::Keep)
+    }
+
+    /// [`Self::set_with_preset`] with the custom header. [`HeaderChange::Keep`] sends no header
+    /// fields, so the body is the same as without this; `Set` sends `header_name` and
+    /// `header_value`, `Clear` sends `clear_header: true`.
+    pub fn set_with_header(
+        &self,
+        url: &str,
+        events: Option<&[String]>,
+        secret: Option<&Secret>,
+        preset: Option<&str>,
+        token: Option<&Token>,
+        header: HeaderChange<'_>,
+    ) -> Result<Reply, WebhookError> {
         let mut body = json!({ "url": url.trim() });
+        match header {
+            HeaderChange::Keep => {}
+            HeaderChange::Set(header) => {
+                body["header_name"] = json!(header.name());
+                body["header_value"] = json!(header.value());
+            }
+            HeaderChange::Clear => body["clear_header"] = json!(true),
+        }
         if let Some(events) = events {
             body["events"] = json!(events);
         }
@@ -1075,6 +1189,76 @@ mod tests {
         );
         assert!(reply.body.get("token").is_none(), "{}", reply.body);
         assert!(!format!("{reply:?}").contains("sk-ant"));
+    }
+
+    #[test]
+    fn header_fields_are_sent_only_when_asked() {
+        let header = Header::parse("Authorization: Bearer key-123").unwrap();
+        for (change, wanted) in [
+            (HeaderChange::Keep, json!({"url": "https://hook.example/x"})),
+            (
+                HeaderChange::Set(&header),
+                json!({"url": "https://hook.example/x", "header_name": "Authorization",
+                    "header_value": "Bearer key-123"}),
+            ),
+            (
+                HeaderChange::Clear,
+                json!({"url": "https://hook.example/x", "clear_header": true}),
+            ),
+        ] {
+            let (relay, server) = serve(
+                "200 OK",
+                r#"{"url":"https://hook.example/x","header_name":"Authorization"}"#,
+            );
+            WebhookClient::new(&relay, Keys::generate())
+                .unwrap()
+                .set_with_header("https://hook.example/x", None, None, None, None, change)
+                .unwrap();
+            let sent: Value = serde_json::from_slice(&server.join().unwrap().body).unwrap();
+            assert_eq!(sent, wanted);
+        }
+    }
+
+    #[test]
+    fn header_lines_parse_like_curl_and_never_show_the_value() {
+        let h = Header::parse("Authorization:   Bearer abc def\t").unwrap();
+        assert_eq!((h.name(), h.value()), ("Authorization", "Bearer abc def"));
+        let h = Header::parse("X-Api-Key:k:with:colons").unwrap();
+        assert_eq!((h.name(), h.value()), ("X-Api-Key", "k:with:colons"));
+        assert_eq!(
+            format!("{:?}", Header::parse("X-Key: s3cret-value").unwrap()),
+            "Header(X-Key: <redacted>)"
+        );
+        for bad in [
+            "no colon s3cret-value",
+            ": s3cret-value",
+            "Bad Name: s3cret-value",
+            "X-Key:",
+            "X-Key:   ",
+            "X-Key: s3cret-value\nX-Evil: 1",
+            "X-Key: s3cret-val\u{e9}ue",
+        ] {
+            let error = Header::parse(bad).unwrap_err().to_string();
+            assert!(!error.contains("s3cret"), "{error}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hook.header");
+        fs::write(&path, "Authorization: Bearer from-file\n").unwrap();
+        let h = read_header_file(&path).unwrap();
+        assert_eq!((h.name(), h.value()), ("Authorization", "Bearer from-file"));
+        fs::write(&path, "Authorization Bearer s3cret-value\n").unwrap();
+        let error = read_header_file(&path).unwrap_err().to_string();
+        assert!(
+            error.contains("hook.header") && !error.contains("s3cret"),
+            "{error}"
+        );
+        let error = header_from_env("MAXPLAYER_WEBHOOK_TEST_HEADER_UNSET_4e2a")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("MAXPLAYER_WEBHOOK_TEST_HEADER_UNSET_4e2a"),
+            "{error}"
+        );
     }
 
     #[test]

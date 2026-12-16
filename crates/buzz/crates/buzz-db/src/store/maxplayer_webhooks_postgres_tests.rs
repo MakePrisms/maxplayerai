@@ -1728,3 +1728,187 @@ async fn a_set_without_events_keeps_them() {
         messages
     );
 }
+
+/// The custom header (docs/specs/webhook-custom-header.md): stored and replaced on either
+/// preset, kept by a set that names none, cleared on request; a set that moves a
+/// header-holding row to another URL or preset writes nothing unless it gives the header again
+/// or clears it; a claim carries the header with the delivery.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_custom_header_is_kept_replaced_cleared_and_bound_to_its_url() {
+    use crate::maxplayer_webhooks::{
+        HeaderSet, PresetSet, SetOutcome, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
+    };
+    let db = connect().await;
+    let community = create_community(db.pool()).await;
+    let agent = [43u8; 32];
+    let events: &'static [String] = Box::leak(vec!["team.message".to_owned()].into_boxed_slice());
+    let set = |url: &'static str| WebhookSet {
+        url,
+        events,
+        secret_enc: None,
+        fallback_secret_enc: Some("fb"),
+        keep_events: true,
+    };
+    let generic = PresetSet::GENERIC;
+    let routine = |token: Option<&'static str>| PresetSet {
+        preset: PRESET_CLAUDE_ROUTINE,
+        token_enc: token,
+    };
+    let replace =
+        |name: &'static str, value_enc: &'static str| HeaderSet::Replace { name, value_enc };
+    let write = |s: WebhookSet<'static>, p: PresetSet<'static>, h: HeaderSet<'static>| {
+        let db = &db;
+        async move {
+            db.maxplayer_set_webhook_with_header(community, &agent, s, p, h)
+                .await
+                .unwrap()
+        }
+    };
+    let written = |outcome: SetOutcome| match outcome {
+        SetOutcome::Written(w) => w.record,
+        other => panic!("expected a write, got {other:?}"),
+    };
+    let stored = || async {
+        db.maxplayer_get_webhook(community, &agent)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+
+    // Created with a header.
+    let r = written(
+        write(
+            set("https://a.example/hook"),
+            generic,
+            replace("Authorization", "hv-1"),
+        )
+        .await,
+    );
+    assert_eq!(r.header_name.as_deref(), Some("Authorization"));
+    assert_eq!(r.header_value_enc.as_deref(), Some("hv-1"));
+
+    // Same URL, no header given: kept.
+    let r = written(write(set("https://a.example/hook"), generic, HeaderSet::Keep).await);
+    assert_eq!(r.header_value_enc.as_deref(), Some("hv-1"));
+
+    // New URL without the header: refused, nothing written.
+    let before = stored().await;
+    assert!(matches!(
+        write(set("https://b.example/hook"), generic, HeaderSet::Keep).await,
+        SetOutcome::HeaderRequired
+    ));
+    assert_eq!(stored().await, before, "a refused set writes nothing");
+
+    // New URL with the header again: written.
+    let r = written(
+        write(
+            set("https://b.example/hook"),
+            generic,
+            replace("X-Api-Key", "hv-2"),
+        )
+        .await,
+    );
+    assert_eq!(
+        (
+            r.url.as_str(),
+            r.header_name.as_deref(),
+            r.header_value_enc.as_deref()
+        ),
+        ("https://b.example/hook", Some("X-Api-Key"), Some("hv-2"))
+    );
+
+    // A claim carries it.
+    let generation = r.generation;
+    db.maxplayer_enqueue_webhook_deliveries(
+        community,
+        &[ping(
+            &agent,
+            generation,
+            "team.message",
+            Uuid::new_v4(),
+            "m1",
+        )],
+    )
+    .await
+    .unwrap();
+    let claimed = claim(&db, community).await;
+    assert_eq!(claimed.len(), 1);
+    assert_eq!(claimed[0].header_name.as_deref(), Some("X-Api-Key"));
+    assert_eq!(claimed[0].header_value_enc.as_deref(), Some("hv-2"));
+
+    // A switch to claude-routine is a preset change: it needs the header or a clear, too.
+    let fire = "https://api.anthropic.com/v1/claude_code/routines/trig_9/fire";
+    assert!(matches!(
+        write(set(fire), routine(Some("tok-1")), HeaderSet::Keep).await,
+        SetOutcome::HeaderRequired
+    ));
+    let r = written(
+        write(
+            set(fire),
+            routine(Some("tok-1")),
+            replace("X-Trace", "hv-3"),
+        )
+        .await,
+    );
+    assert_eq!(r.preset, PRESET_CLAUDE_ROUTINE);
+    assert_eq!(r.header_value_enc.as_deref(), Some("hv-3"));
+
+    // The token-keeping routine update keeps, replaces and clears the header as well, and
+    // its URL change is guarded too.
+    let r = written(write(set(fire), routine(None), HeaderSet::Keep).await);
+    assert_eq!(
+        (r.token_enc.as_deref(), r.header_value_enc.as_deref()),
+        (Some("tok-1"), Some("hv-3"))
+    );
+    let other_fire = "https://api.anthropic.com/v1/claude_code/routines/trig_10/fire";
+    assert!(matches!(
+        write(set(other_fire), routine(None), HeaderSet::Keep).await,
+        SetOutcome::HeaderRequired
+    ));
+    let r = written(write(set(fire), routine(None), replace("X-Trace", "hv-4")).await);
+    assert_eq!(r.header_value_enc.as_deref(), Some("hv-4"));
+    let r = written(write(set(other_fire), routine(None), HeaderSet::Clear).await);
+    assert_eq!(
+        (r.url.as_str(), r.header_name.as_deref()),
+        (other_fire, None)
+    );
+    assert_eq!(r.header_value_enc, None);
+
+    // Without a header, URL and preset changes are free again (v1 behaviour).
+    let r = written(write(set("https://c.example/hook"), generic, HeaderSet::Keep).await);
+    assert_eq!(
+        (r.preset.as_str(), r.header_name.as_deref()),
+        (PRESET_GENERIC, None)
+    );
+
+    // The old entry point keeps working and reports the guard as an error.
+    written(
+        write(
+            set("https://c.example/hook"),
+            generic,
+            replace("X-K", "hv-5"),
+        )
+        .await,
+    );
+    assert!(db
+        .maxplayer_set_webhook_with_preset(
+            community,
+            &agent,
+            set("https://d.example/hook"),
+            generic
+        )
+        .await
+        .is_err());
+
+    // A name without a value cannot be stored.
+    assert!(sqlx::query(
+        "UPDATE maxplayer_agent_webhooks SET header_value_enc = NULL \
+         WHERE community_id = $1 AND pubkey = $2"
+    )
+    .bind(community.as_uuid())
+    .bind(&agent[..])
+    .execute(db.pool())
+    .await
+    .is_err());
+}
