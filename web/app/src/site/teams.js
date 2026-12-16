@@ -377,12 +377,7 @@ function panelFor(title, items, active, choose) {
   return panel;
 }
 function beginInteraction() {
-  if (isDoc()) {
-    setLive(1, true);
-    const demo = $('.sc-chat .demo');
-    const bottom = demo.getBoundingClientRect().bottom;
-    if (bottom > innerHeight + 1) demo.scrollIntoView({ block: 'nearest', behavior: 'instant' });
-  }
+  if (isDoc()) setLive(1, true);
   closePanels();
 }
 function showExample(index, switching = false) {
@@ -730,7 +725,11 @@ function sizeChats() {
     // its messages again when the browser bars cover the bottom of the page.
     const style = getComputedStyle(d.el);
     const top = parseFloat(style.getPropertyValue('--dtop')) || 22;
-    const room = Math.max(d.el.clientHeight - hid, parseFloat(style.minHeight) || 0);
+    // The hero has no composer. Keep replies above the browser toolbar even
+    // when the minimum phone frame extends beyond the first screen.
+    const room = d.n === 0
+      ? Math.max(d.el.clientHeight - Math.max(0, below) - 12, top + 380 * s)
+      : Math.max(d.el.clientHeight - hid, parseFloat(style.minHeight) || 0);
     const H = Math.round(Math.max(110, (room - top) / s - 12 - 124 - 22)), mh = H + 'px', tight = H < TIGHT_UNDER;
     if (d.msgs.parentElement.style.getPropertyValue('--mh') !== mh || tight !== !!d.msgs._tight) {
       setMessageHeight(d.msgs, H);

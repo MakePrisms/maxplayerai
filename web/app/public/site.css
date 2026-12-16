@@ -435,7 +435,7 @@ html.doc .sc-hero .g-warm{opacity:.5}
 /* hero: one screen; the phone runs off its bottom */
 html.doc .sc-hero{height:100vh;height:100lvh;min-height:480px;padding:calc(var(--nav) + 14px) var(--padx) 0;overflow:hidden}
 html.doc .hero-c{position:static}
-html.doc .sc-hero .demo{flex:1;min-height:0;margin:22px calc(var(--padx) * -1) 0}
+html.doc .sc-hero .demo{--dtop:14px;flex:1;min-height:0;margin:6px calc(var(--padx) * -1) 0}
 
 /* launch walkthrough */
 html.doc .launch-steps{position:static;width:auto}
@@ -584,7 +584,7 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   html.doc{--demo-min:calc(var(--dtop) + 455px * var(--dps,.75))}
   html.doc .sc-chat .demo.card{min-height:max(325px,var(--demo-min));overflow:clip}
   html.doc .sc-hero{height:auto;min-height:100vh;min-height:100lvh}
-  html.doc .sc-hero .demo{min-height:var(--demo-min)}
+  html.doc .sc-hero .demo{min-height:calc(var(--dtop) + 391px * var(--dps,.75))}
   html.doc .team-view .msgs{gap:8px}
   html.doc .team-view .b{padding:8px 12px;line-height:1.3;max-width:92%}
   .demo-panel button{padding-inline:8px}
@@ -593,8 +593,16 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
   .launch-steps .tile{padding-inline:7px;font-size:13px}
   #actions .gi{display:none}
 }
-@media(max-width:899px) and (max-height:700px){
-  html.doc .sc-hero .demo{flex:none;height:310px}
+/* Fit the choices in the visible phone instead of scrolling the page on tap. */
+@media(max-width:899px) and (max-height:740px){
+  .sc-chat .demo-panel:not([hidden]){display:grid;grid-template-columns:repeat(2,minmax(0,1fr));width:calc(100% - 28px);padding:6px}
+  .sc-chat .demo-panel strong{grid-column:1/-1;padding:5px 8px}
+  .sc-chat .demo-panel button{overflow-wrap:anywhere}
+}
+@media(max-width:899px) and (max-height:620px){
+  .sc-chat .launch-steps h2{font-size:21px}
+  .sc-chat #examples,.sc-chat .try-actions h3{margin-top:7px}
+  html.doc .sc-chat .demo.card{margin-top:8px;--dtop:10px}
 }
 @media(min-width:900px) and (max-height:760px){
   .hero-c{top:calc(var(--nav) + 8px)}
