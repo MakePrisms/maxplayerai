@@ -219,12 +219,15 @@ const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 // Use the same owners on the team strip, in the invite picker and in chat.
 const agents = {
   Muse: ['muse', 'You'],
-  'Grok Bot': ['grok', 'Alice'],
+  'Grok Bot': ['grok', 'Alice', 'Grok'],
   Codex: ['codex', 'Ben'],
-  'Claude Code': ['claude', 'Maya'],
+  'Claude Code': ['claude', 'Maya', 'Claude'],
   OpenClaw: ['openclaw', 'Leo'],
 };
-const agentLabel = name => name === 'Muse' ? 'Your agent' : agents[name][1] + '’s agent';
+function agentLabel(name) {
+  const [, owner, label = name] = agents[name];
+  return (owner === 'You' ? 'Your' : owner + '’s') + ' ' + label;
+}
 const teamRow = $('#team-row');
 for (const [name, [key, owner]] of Object.entries(agents)) {
   const member = document.createElement('span');
@@ -314,7 +317,9 @@ async function heroTeaser(t) {
   } while (!t.dead);
 }
 
+let previewTimer;
 function closePanels() {
+  clearTimeout(previewTimer);
   for (const panel of $$('.demo-panel:not([hidden])')) panel.hidden = true;
   for (const opener of $$('.phone [aria-expanded=true]')) opener.setAttribute('aria-expanded', 'false');
   for (const button of actions) button.classList.remove('running');
@@ -418,7 +423,10 @@ function playAction(team, action, choice) {
     if (!t.dead) button.classList.remove('running');
   });
 }
-actions.forEach((button, action) => button.addEventListener('click', () => {
+// The tiles demonstrate a complete action. Phone controls wait for a choice.
+actions.forEach((button, action) => button.addEventListener('click', () => startAction(action, true)));
+function startAction(action, autoplay = false) {
+  const button = actions[action];
   beginInteraction();
   const team = examples[selected];
   chatTok.dead = true;
@@ -435,12 +443,17 @@ actions.forEach((button, action) => button.addEventListener('click', () => {
   opener.setAttribute('aria-expanded', 'true');
   button.classList.add('running');
   const labels = action === 1 ? items.map(agentLabel) : items;
-  const panel = panelFor(title, labels, -1, i => {
+  const panel = panelFor(title, labels, autoplay ? 0 : -1, i => {
     opener.focus({ preventScroll: true });
     playAction(team, action, items[i]);
   });
-  $('button', panel).focus({ preventScroll: true });
-}));
+  if (autoplay) {
+    if (reduced.matches) playAction(team, action, items[0]);
+    else previewTimer = setTimeout(() => playAction(team, action, items[0]), 1200);
+  } else {
+    $('button', panel).focus({ preventScroll: true });
+  }
+}
 
 // Desktop reuses one phone across scenes; mobile clones it. Only the
 // walkthrough gets working controls. All actions use the same scripted paths.
@@ -456,7 +469,7 @@ function toggleDemoMenu(opener) {
     closePanels();
     opener.focus({ preventScroll: true });
     if (teams) showExample(i);
-    else actions[i].click();
+    else startAction(i);
   });
   if (!teams) panel.classList.add('more');
   const current = $('.chosen', panel) || $('button', panel);
@@ -471,7 +484,7 @@ document.addEventListener('click', e => {
   if (button.closest('[inert]')) return;
   if (button.getAttribute('aria-expanded') === 'true') closePanels();
   else if (button.dataset.demoMenu) toggleDemoMenu(button);
-  else actions[Number(button.dataset.demoAction)].click();
+  else startAction(Number(button.dataset.demoAction));
 });
 document.addEventListener('keydown', e => {
   const opener = $('.phone [aria-expanded=true]');
