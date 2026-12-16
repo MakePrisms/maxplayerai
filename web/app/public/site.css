@@ -547,10 +547,10 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 #actions .running svg{color:inherit}
 .demo-panel{position:absolute;z-index:4;top:112px;left:14px;width:290px;max-height:calc(var(--room) + 4px);overscroll-behavior:contain;overflow:auto;border-radius:22px;background:#222;padding:10px;border:1px solid #ffffff2e;box-shadow:0 16px 52px #0009}
 .demo-panel strong{display:block;padding:10px 12px;color:#aaa;font-size:14px;font-weight:500;text-transform:uppercase;letter-spacing:.02em}
-.demo-panel button{width:100%;display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce;border-radius:22px}
-.demo-panel button:hover{color:white;background:#ffffff0d}
+.demo-panel button{width:100%;display:flex;align-items:center;height:44px;font-size:16px;padding:0 12px;color:#d2d2ce}
+.demo-panel button:is(:hover,.chosen,:focus-visible){color:#fff}
+.phone .demo-panel button:focus-visible{outline:none;text-decoration:underline;text-underline-offset:4px}
 .demo-panel.more{left:auto;right:14px;width:230px}
-.demo-panel .chosen{background:#ffffff17;color:white}
 .demo-panel .chosen::after{content:"✓";margin-left:auto;color:var(--giallo)}
 .phone:has(.demo-panel:not([hidden])) :is(.msgs,.pwa-send){opacity:.35}
 @media(prefers-reduced-motion:no-preference){
