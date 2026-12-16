@@ -500,7 +500,10 @@ export class App {
     if (!this.current(id)) return;
     const err = this.errorLine();
     const name = this.el("input", { type: "text", id: "su-name", name: "nickname", autocomplete: "nickname", maxlength: 64, required: true, value: this.draft?.label ?? "" });
-    const email = this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? prefill });
+    // Only the initial homepage handoff supplies a destination. Blank signup and
+    // “Change email or name” from verification still need an editable address.
+    const destination = prefill.trim();
+    const email = destination ? null : this.el("input", { type: "email", id: "su-email", name: "email", autocomplete: "email", required: true, value: this.draft?.email ?? "" });
     const agree = this.el("input", { type: "checkbox", id: "su-terms", required: true });
     const submit = this.el("button", { type: "submit", class: "btn primary" }, this.fromHomepage ? "Send code" : "Create account");
     // No key yet on Create account: it is made when the form is sent. A key that is here already
@@ -524,30 +527,33 @@ export class App {
       if (registered) return void this.afterKey();
       return void this.forgetKey();
     });
-    const emailHint = this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint");
+    const note = destination ? this.el("p", { id: "su-destination", class: "fine" },
+      "We’ll send a 6-digit code to ", this.el("bdi", { dir: "ltr" }, destination), ".") : null;
+    if (note) submit.setAttribute("aria-describedby", note.id);
     const form = this.el("form", { method: "post", class: "stack", novalidate: true },
-      this.el("label", { for: "su-name" }, "Your name"),
+      this.el("label", { for: "su-name" }, "Your display name"),
       name,
       this.p("Your teams see this name.", "hint"),
-      this.el("label", { for: "su-email" }, "Email"),
+      email && this.el("label", { for: "su-email" }, "Email"),
       email,
-      emailHint,
+      email && this.p("We'll send you a 6-digit code. Your teams never see your email.", "hint"),
       // The text is one span: label.check is a flex row, and loose text nodes would each get its gap.
       this.el("label", { for: "su-terms", class: "check" }, agree, this.el("span", {}, "I agree to the ",
         this.el("a", { href: termsUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Terms of Service"), " and ",
         this.el("a", { href: privacyUrl(versions), target: "_blank", rel: "noopener noreferrer" }, "Privacy Policy"), ".")),
-      submit, err);
+      submit, note, err);
     form.addEventListener("submit", async (ev) => {
       ev.preventDefault();
       if (submit.disabled) return;
       const label = normalizeLabel(name.value);
       if (!label) return this.setError(err, "Use 1–64 letters, digits, spaces, dots, underscores or dashes for your name.");
-      if (!looksLikeEmail(email.value)) return this.setError(err, "That email address does not look right.");
+      const address = email ? email.value.trim() : destination;
+      if (!looksLikeEmail(address)) return this.setError(err, "That email address does not look right.");
       if (!agree.checked) return this.setError(err, "Agree to the Terms of Service and Privacy Policy to continue.");
       this.setError(err, null);
       submit.disabled = true;
       back.disabled = true;
-      const draft = { label, email: email.value.trim(), versions };
+      const draft = { label, email: address, versions };
       if (!this.key) {
         const sk = createKey();
         const key: StoredKey = { type: "local", secretKey: sk, savedAt: null };
@@ -573,19 +579,6 @@ export class App {
       this.draft = draft;
       this.codeScreen();
     });
-    // Kept in memory only, never in storage: a reload during signup asks for name and email again.
-    if (this.fromHomepage) {
-      form.classList.add("home-entry");
-      name.placeholder = "Display name";
-      form.querySelector('label[for="su-name"]')?.classList.add("sr-only");
-      // Keep the editable address visible; an inbound hint must not silently
-      // determine where the code will be sent.
-      email.setAttribute("aria-label", "Email address");
-      email.placeholder = "Email address";
-      const emailLabel = form.querySelector('label[for="su-email"]')!;
-      emailLabel.classList.add("sr-only");
-      form.prepend(emailLabel, email, emailHint);
-    }
     const formId = this.show("Create your account",
       this.inviteNote(),
       form,
