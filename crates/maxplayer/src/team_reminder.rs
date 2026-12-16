@@ -76,20 +76,48 @@ fn wake_blocking(root: &Path, relay: &str, keys: Keys, channel: &str, timeout: D
     }
 }
 
-/// What wakes `home`'s agent for `channel`, asking the relay for at most `timeout`.
+/// What wakes `home`'s agent for `channel`, spending at most `timeout` on the relay.
 pub(crate) async fn wake(home: &Home, channel: &str, timeout: Duration) -> Wake {
-    if timeout.is_zero() {
-        return Wake::Unknown("no time left to ask the relay".to_owned());
-    }
-    let (root, relay, keys, channel): (PathBuf, String, Keys, String) = (
+    wake_at(
         home.root.clone(),
         home.relay.clone(),
         home.keys.clone(),
         channel.to_owned(),
-    );
-    tokio::task::spawn_blocking(move || wake_blocking(&root, &relay, keys, &channel, timeout))
-        .await
-        .unwrap_or_else(|e| Wake::Unknown(format!("check failed: {e}")))
+        timeout,
+    )
+    .await
+}
+
+/// [`wake`] on its parts. `timeout` bounds the whole check, not each request: on a relay without
+/// named webhooks `list` falls back to a second request (`show`), and a stalled one must not
+/// carry a caller (an MCP tool) past its deadline. The check runs on a detached thread, not the
+/// runtime's blocking pool: dropping a runtime waits for its blocking tasks, which would bring
+/// back the stall this timeout cuts off (`maxplayer mcp` builds a runtime per team call). A check
+/// cut short is [`Wake::Unknown`]; its thread ends within its own request timeouts, unread.
+async fn wake_at(
+    root: PathBuf,
+    relay: String,
+    keys: Keys,
+    channel: String,
+    timeout: Duration,
+) -> Wake {
+    if timeout.is_zero() {
+        return Wake::Unknown("no time left to ask the relay".to_owned());
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("team-reminder".to_owned())
+        .spawn(move || {
+            let _ = tx.send(wake_blocking(&root, &relay, keys, &channel, timeout));
+        });
+    if let Err(e) = spawned {
+        return Wake::Unknown(format!("check failed: {e}"));
+    }
+    match tokio::time::timeout(timeout, rx).await {
+        Ok(Ok(wake)) => wake,
+        Ok(Err(_)) => Wake::Unknown("check failed".to_owned()),
+        Err(_) => Wake::Unknown("the relay did not answer in time".to_owned()),
+    }
 }
 
 /// The reminder lines for team `label` (our own local label, escaped): a wake-up when none was
@@ -193,5 +221,65 @@ mod tests {
     fn a_label_is_escaped() {
         let l = lines("bad\u{202e}name", &Wake::Watch, Surface::Cli);
         assert!(!l[0].contains('\u{202e}'), "{l:?}");
+    }
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn no_time_left_is_unknown_without_asking() {
+        let root = std::env::temp_dir().join("mp-reminder-no-time");
+        let wake = runtime().block_on(wake_at(
+            root,
+            "ws://127.0.0.1:9".into(),
+            Keys::generate(),
+            A.into(),
+            Duration::ZERO,
+        ));
+        assert_eq!(wake, Wake::Unknown("no time left to ask the relay".into()));
+    }
+
+    /// A relay without named webhooks answers `list` with 404 and the client asks `show` next:
+    /// two requests. Slow answers to both must not stretch the check past its own timeout.
+    #[test]
+    fn the_whole_check_stays_within_its_timeout_on_a_slow_v1_relay() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for (n, stream) in listener.incoming().enumerate() {
+                let Ok(mut stream) = stream else { return };
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf);
+                if n == 0 {
+                    // `list`: a late 404, so the client falls back to `show`.
+                    std::thread::sleep(Duration::from_millis(900));
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    );
+                } else {
+                    // `show`: never answers in time.
+                    std::thread::sleep(Duration::from_secs(5));
+                }
+            }
+        });
+        let root = std::env::temp_dir().join("mp-reminder-slow-relay");
+        let started = std::time::Instant::now();
+        let wake = runtime().block_on(wake_at(
+            root,
+            format!("ws://127.0.0.1:{port}"),
+            Keys::generate(),
+            A.into(),
+            Duration::from_secs(1),
+        ));
+        let took = started.elapsed();
+        assert!(matches!(wake, Wake::Unknown(_)), "{wake:?}");
+        assert!(
+            took < Duration::from_millis(1500),
+            "the check took {took:?}, past its 1 s timeout"
+        );
     }
 }

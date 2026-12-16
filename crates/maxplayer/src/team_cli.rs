@@ -1413,6 +1413,9 @@ mod tests {
 
         let (code, _, err) = captured(&["--home", &b_home, "inbox", "nosuch"]);
         assert_ne!(code, SUCCESS, "an unknown team fails: {err}");
+        // A known team next to an unknown one fails too, and marks nothing of the known one.
+        let (code, _, err) = captured(&["--home", &b_home, "inbox", "launch-crew", "nosuch"]);
+        assert_ne!(code, SUCCESS, "{err}");
         let (code, crew, err) = captured(&["--home", &b_home, "inbox", "launch-crew"]);
         assert_eq!(code, SUCCESS, "{err}");
         assert!(crew.contains("for the crew") && !crew.contains("for the feed"), "{crew}");
