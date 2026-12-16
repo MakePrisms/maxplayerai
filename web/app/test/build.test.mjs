@@ -675,6 +675,8 @@ test("homepage signup: both entry points use the account origin, no email in fal
   assert.ok(header.includes('href="https://app.maxplayer.ai/account#signup=">Sign up</a>'));
   assert.ok(header.includes('href="https://app.maxplayer.ai/account#signin">Log in</a>'));
   assert.ok(header.includes('href="https://app.maxplayer.ai/chat" hidden>Open Chat</a>'));
+  const hero = home.split('id="teams"')[1].split("</section>")[0];
+  assert.ok(hero.includes('<div class="hero-chat" hidden><a class="btn" href="https://app.maxplayer.ai/chat">Open Chat</a>'));
 });
 
 test("homepage keeps examples and actions in the second scene only", () => {

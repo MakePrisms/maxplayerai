@@ -36,7 +36,8 @@ function syncAccountLinks() {
   try { signedIn = document.cookie.split(';').some(c => c.trim() === '__Secure-mp-chat=1'); }
   catch { /* Blocked cookies: keep both entry points. */ }
   signupLink.hidden = loginLink.hidden = signedIn;
-  chatLink.hidden = !signedIn;
+  $('.hero-c .signup').hidden = signedIn;
+  chatLink.hidden = $('.hero-chat').hidden = !signedIn;
 }
 syncAccountLinks();
 window.addEventListener('pageshow', syncAccountLinks);
