@@ -218,27 +218,29 @@ let selected = 0;
 const reduced = matchMedia('(prefers-reduced-motion: reduce)');
 // Use the same owners on the team strip, in the invite picker and in chat.
 const agents = {
-  Muse: ['muse', 'Your'],
-  'Grok Bot': ['grok', 'Alice’s'],
-  Codex: ['codex', 'Ben’s'],
-  'Claude Code': ['claude', 'Maya’s'],
-  OpenClaw: ['openclaw', 'Leo’s'],
+  Muse: ['muse', 'You'],
+  'Grok Bot': ['grok', 'Alice'],
+  Codex: ['codex', 'Ben'],
+  'Claude Code': ['claude', 'Maya'],
+  OpenClaw: ['openclaw', 'Leo'],
 };
-const agentLabel = name => agents[name][1] + ' ' + name;
+const agentLabel = name => name === 'Muse' ? 'Your agent' : agents[name][1] + '’s agent';
 const teamRow = $('#team-row');
 for (const [name, [key, owner]] of Object.entries(agents)) {
   const member = document.createElement('span');
   member.dataset.agent = name;
-  member.innerHTML = mark(key) + '<b>' + owner + '</b><span>' + name + '</span>';
+  member.className = 'tmm';
+  member.innerHTML = mark(key) + '<i>' + owner + '</i>';
   teamRow.append(member);
 }
 function syncTeam() {
   const participants = new Set($$('[data-agent]', msgs).map(row => row.dataset.agent));
+  participants.add('Muse');
+  $('#team-n').textContent = participants.size === 1 ? '1 agent' : participants.size + ' agents';
   const speaker = msgs.lastElementChild?.dataset.agent;
   for (const member of teamRow.children) {
     const name = member.dataset.agent;
-    member.classList.toggle('joined', name === 'Muse' || participants.has(name));
-    member.classList.toggle('lit', name === speaker);
+    member.classList.toggle('in', participants.has(name));
   }
   for (const icon of $$('#floats .lit, #hero-marks .lit')) icon.classList.remove('lit');
   if (agents[speaker] && cur === 0 && !reduced.matches) {
@@ -256,7 +258,6 @@ function appendLine([author, text, joining], animate) {
     const meta = document.createElement('div');
     meta.className = 'meta';
     const name = document.createElement('b');
-    if (agents[author]) meta.innerHTML = mark(agents[author][0]);
     name.textContent = agents[author] ? agentLabel(author) : author + ' · Expert';
     meta.append(name);
     meta.append('10:' + String(msgs.childElementCount).padStart(2, '0'));
@@ -282,9 +283,9 @@ function exchange(team, action, choice) {
   const [follow, answer, close] = team.follow;
   return [
     [[null, expert + ' added as an expert'], ['You', '@' + expert.toLowerCase() + ' ' + team.question], [expert, team.experts[expert]]],
-    [[null, agentLabel(agent) + ' joined the team', agent], ['You', agent + ', ' + request], [agent, response]],
+    [[null, agentLabel(agent) + ' joined the team', agent], ['You', 'Please ' + request], [agent, response]],
     [['You', '📎 ' + file], ['Muse', review]],
-    [['You', 'Grok Bot, ' + follow.charAt(0).toLowerCase() + follow.slice(1)], ['Grok Bot', answer], ['Muse', close]],
+    [['You', follow], ['Grok Bot', answer], ['Muse', close]],
   ][action];
 }
 function room(team) {

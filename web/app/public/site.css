@@ -510,27 +510,22 @@ html.doc .ft-l small{position:absolute;left:var(--padx);bottom:calc(16px + env(s
 .team-view .b{padding:11px 16px 13px;max-width:88%;font-size:16px;line-height:1.5;letter-spacing:0}
 .team-view .sent{align-self:flex-end;background:#393421;color:#fff7cd;border-radius:20px 20px 6px 20px}
 .team-view .received{align-self:flex-start;background:#262625;border-radius:20px 20px 20px 6px;color:#efefed}
-.team-view .meta{display:flex;align-items:center;gap:8px;color:#aaa9a5;font-size:12.5px;margin-bottom:3px}
+.team-view .meta{display:flex;align-items:baseline;gap:8px;color:#aaa9a5;font-size:12.5px;margin-bottom:3px}
 .team-view .meta b{color:white;font-size:15px}
-.team-view .meta .av{width:19px;height:19px}
-#team-row{display:flex;justify-content:space-between;gap:4px;margin-top:24px}
-#team-row>[data-agent]{flex:1;display:grid;justify-items:center;gap:2px;font-size:13px;color:var(--ink2);opacity:.54}
-#team-row b{font-size:15px;font-weight:500;color:white}
-#team-row .av{width:40px;height:40px;margin-bottom:6px}
-#team-row .joined{opacity:1}
-#team-row .lit b{color:var(--giallo)}
-#team-row .lit .av{box-shadow:0 0 0 2px var(--giallo),0 0 20px #ffe07966}
-@media(prefers-reduced-motion:no-preference){
-  #team-row>[data-agent],#team-row .av,#team-row b{transition:opacity .35s,box-shadow .35s,color .35s}
-}
-@media(max-height:760px),(max-width:1100px){
-  #team-row{margin-top:14px}
-  #team-row .av{width:30px;height:30px;margin-bottom:3px}
-  #team-row b{font-size:13px}
-  #team-row>[data-agent]{font-size:11px}
-}
-@media(max-width:370px){
-  #team-row>[data-agent]{font-size:10px}
+.team{margin-top:20px}
+.team-h{display:flex;align-items:baseline;gap:10px;font-size:13px;color:var(--mut)}
+.team-h b{font-weight:500;color:var(--ink2)}
+.team-row{margin-top:11px;display:grid;grid-template-columns:repeat(8,minmax(0,48px));gap:10px;min-height:60px}
+.tmm{min-width:0;text-align:center;opacity:.26;transition:opacity .6s ease}
+.tmm.in{opacity:1}
+.tmm .av{display:block;width:100%;max-width:40px;height:auto;aspect-ratio:1;margin:0 auto}
+.tmm i{display:block;margin-top:6px;font-style:normal;font-size:11.5px;line-height:1;color:var(--mut);white-space:nowrap}
+@media(max-width:1199px){.team-row{gap:6px}.tmm i{font-size:10.5px}}
+@media(max-width:899px){
+  .team{margin-top:10px}
+  .team-h{display:none}
+  .team-row{margin-top:0;grid-template-columns:repeat(8,minmax(0,28px));gap:6px;min-height:28px}
+  .tmm i{display:none}
 }
 /* Choose a team, then demonstrate an action inside the same room. */
 .launch-steps .tiles{grid-template-columns:repeat(2,minmax(0,1fr))}
