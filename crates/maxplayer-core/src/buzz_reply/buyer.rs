@@ -560,6 +560,12 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let mut home = crate::home::bootstrap(root.path()).unwrap();
         let buyer = f.scope.buyer;
+        let key = f.scope.seller.to_hex();
+        home.config.privacy.private_content_v2 = true;
+        home.config.privacy.private_job_repos = true;
+        home.config.privacy.private_jobs = true;
+        home.config.privacy.git_base = Some("https://git.example/jobs/".into());
+        home.config.privacy.service_pubkey = Some(Keys::generate().public_key().to_hex());
         home.config.seller = Some(
             serde_json::from_value(serde_json::json!({
                 "rate_sats":0,"takes_no_payment":true,"git_remote":"relay-git","agents":["codex"],
@@ -574,11 +580,17 @@ mod tests {
             ))
             .to_event_draft();
         let plain = draft.clone();
-        delivery::advertise_pair(&mut draft, &home);
+        delivery::advertise_pair(&mut draft, &home, &key);
         assert_eq!(draft.tags, plain.tags);
         home.config.privacy.buzz_buyer_pubkey = Some(buyer.to_hex());
         home.config.privacy.buzz_handle = Some(f.scope.handle.clone());
-        delivery::advertise_pair(&mut draft, &home);
+        delivery::advertise_pair(&mut draft, &home, &buyer.to_hex());
+        assert_eq!(draft.tags, plain.tags);
+        home.config.privacy.private_jobs = false;
+        delivery::advertise_pair(&mut draft, &home, &key);
+        assert_eq!(draft.tags, plain.tags);
+        home.config.privacy.private_jobs = true;
+        delivery::advertise_pair(&mut draft, &home, &key);
         let beat = builders::sign(&f.seller, draft).unwrap();
         assert!(!serde_json::to_string(&beat)
             .unwrap()
@@ -619,7 +631,7 @@ mod tests {
             .accept_offers_only_from
             .push(f.scope.member.to_hex());
         let mut changed = plain.clone();
-        delivery::advertise_pair(&mut changed, &home);
+        delivery::advertise_pair(&mut changed, &home, &key);
         assert_eq!(changed.tags, plain.tags);
     }
 }

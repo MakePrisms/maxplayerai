@@ -49,7 +49,13 @@ pub(super) fn paired_seat(beat: &EventDraft) -> bool {
     })
 }
 
-pub(crate) fn advertise_pair(beat: &mut EventDraft, home: &crate::home::MaxplayerHome) {
+/// The configured handle must exactly match the published kind-0 display_name
+/// (or name when display_name is absent). A rename requires re-pairing.
+pub(crate) fn advertise_pair(
+    beat: &mut EventDraft,
+    home: &crate::home::MaxplayerHome,
+    seller: &str,
+) {
     let cfg = &home.config.privacy;
     let (Some(buyer), Some(handle), Some(seat)) = (
         &cfg.buzz_buyer_pubkey,
@@ -58,7 +64,8 @@ pub(crate) fn advertise_pair(beat: &mut EventDraft, home: &crate::home::Maxplaye
     ) else {
         return;
     };
-    if seat.accept_offers_only_from.as_slice() != std::slice::from_ref(buyer)
+    if buyer == seller
+        || seat.accept_offers_only_from.as_slice() != std::slice::from_ref(buyer)
         || !crate::home::buyer_pubkey_is_reachable(buyer)
         || handle.is_empty()
         || handle.len() > 64

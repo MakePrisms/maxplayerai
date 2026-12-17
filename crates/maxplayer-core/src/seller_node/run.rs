@@ -9543,7 +9543,7 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
-        crate::buzz_reply::delivery::advertise_pair(&mut draft, self.node.home());
+        crate::buzz_reply::delivery::advertise_pair(&mut draft, self.node.home(), &self.seller_pubkey.to_hex());
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
