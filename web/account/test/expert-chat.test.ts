@@ -126,6 +126,7 @@ test("experts: add Advisor from the header; @advisor goes to Advisor alone; its 
   await h.until(() => rows(h).some((r) => r.cls.includes("expert") && r.text === "Noted: is our launch plan sound?" && !r.cls.includes("pending")), "Advisor's answer", 8000);
   const answer = rows(h).find((r) => r.text === "Noted: is our launch plan sound?")!;
   assert.equal(answer.who, "Advisor");
+  assert.equal(h.q(".msg.mine .inline-expert").textContent, "@advisor");
   assert.equal(answer.via, "asked by You");
   assert.equal(h.qa(".msg.asking").length, 0, "the thinking row is gone");
 
@@ -246,12 +247,28 @@ test("experts: named and described as on the marketplace (profile name and about
   page.stop();
 });
 
+test("incoming handles: preserve text, skip emails, unknown handles, markup and links", async () => {
+  const content = "Hey (@SaGe), me@sage @sage-2 https://example.com/@sage <b>hi</b>";
+  const { h, page } = await open({ others: 2, before: ([sender, sage]) => [
+    finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Sage" }) }, sage!),
+    finalizeEvent({ kind: 9, created_at: T, tags: [["h", TEAM]], content }, sender!),
+  ] });
+  try {
+    await h.until(() => !!h.root.querySelector(".msg .inline-member"), "inline mention");
+    assert.deepEqual(h.qa(".msg .inline-member").map(el => el.textContent), ["@SaGe"]);
+    assert.equal(h.q(".msg .text").textContent, content);
+    assert.equal(h.q(".msg .text a").textContent, "https://example.com/@sage");
+    assert.equal(h.qa(".msg .text b").length, 0);
+  } finally { page.stop(); }
+});
+
 test("member mentions: select two members, notify once each, and never infer from pasted text", async () => {
   const { h, page, market, otherSks } = await open({ others: 2, extension: true, before: keys =>
     keys.map((sk, i) => finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: i ? "Sage" : "Bob Browser" }) }, sk)) });
   try {
     await h.until(() => page.displayName(getPublicKey(otherSks[0]!)) === "Bob Browser", "member names");
     const box = typeInBox(h, "@bo");
+    assert.equal(h.q("#mention-list [role=option]").textContent, "@bob-browserMember");
     press(h, "Enter");
     assert.equal(box.value, "@bob-browser ");
     typeInBox(h, box.value + "@sa");
@@ -265,6 +282,7 @@ test("member mentions: select two members, notify once each, and never infer fro
     assert.ok(verifyEvent(JSON.parse(JSON.stringify(event))));
     assert.deepEqual(event.tags, [["h", TEAM], ...otherSks.map(sk => ["p", getPublicKey(sk)])]);
     assert.equal(event.content, "@bob-browser @sage @sage hi");
+    assert.deepEqual(h.qa(".msg.mine .inline-member").map(el => el.textContent), ["@bob-browser", "@sage", "@sage"]);
     typeInBox(h, "@sa");
     press(h, "Tab");
     typeInBox(h, "plain message");
@@ -327,6 +345,7 @@ test("experts: @ in the box lists the team's experts; typing narrows it, Enter p
   assert.equal(h.q("#mention-list").hidden, false);
   assert.deepEqual(h.qa("#mention-list .mention-role").map(o => o.textContent), ["Member", "Expert"]);
   assert.equal(h.q("#mention-list .expert-handle").textContent, "@opus-mp");
+  assert.equal(h.q("#mention-list .expert-handle").parentElement!.textContent, "@opus-mpExpert");
   typeInBox(h, "hey @zz-no-such-handle");
   assert.equal(h.q("#mention-list").hidden, true, "nothing matches: no list");
   const box = typeInBox(h, "hey @op");

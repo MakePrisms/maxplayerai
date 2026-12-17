@@ -136,9 +136,29 @@ export function visibleText(text: string): string {
 const URL_RE = /https:\/\/[^\s<>"'\u0000-\u001f\u007f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]+/gu;
 const TRAILING = /[.,;:!?)\]}'"]+$/;
 
-/** Text and https links only (spec §5.3): createTextNode and <a>, nothing else. */
-export function renderText(doc: Document, text: string): Node[] {
+type HandleRoles = ReadonlyMap<string, "member" | "expert">;
+
+/** Style known handles in plain text only. Never parse HTML or change link targets. */
+export function renderText(doc: Document, text: string, roles?: HandleRoles): Node[] {
   const out: Node[] = [];
+  const plain = (part: string) => {
+    let pos = 0;
+    if (roles?.size && part.includes("@")) {
+      for (const m of part.matchAll(/(?:^|[\s(])@([\w-]+)/g)) {
+        const role = roles.get(m[1]!.toLowerCase());
+        if (!role) continue;
+        const end = m.index! + m[0].length;
+        const start = end - m[1]!.length - 1;
+        if (start > pos) out.push(doc.createTextNode(visibleText(part.slice(pos, start))));
+        const span = doc.createElement("span");
+        span.className = "inline-" + role;
+        span.textContent = part.slice(start, end);
+        out.push(span);
+        pos = end;
+      }
+    }
+    if (pos < part.length) out.push(doc.createTextNode(visibleText(part.slice(pos))));
+  };
   let last = 0;
   for (const m of text.matchAll(URL_RE)) {
     let url = m[0];
@@ -152,7 +172,7 @@ export function renderText(doc: Document, text: string): Node[] {
       ok = false;
     }
     if (!ok) continue;
-    if (start > last) out.push(doc.createTextNode(visibleText(text.slice(last, start))));
+    if (start > last) plain(text.slice(last, start));
     const a = doc.createElement("a");
     a.href = url;
     a.rel = "noopener noreferrer nofollow";
@@ -163,7 +183,7 @@ export function renderText(doc: Document, text: string): Node[] {
     out.push(a);
     last = start + url.length;
   }
-  if (last < text.length) out.push(doc.createTextNode(visibleText(text.slice(last))));
+  if (last < text.length) plain(text.slice(last));
   return out;
 }
 
@@ -1073,7 +1093,7 @@ export class ChatPage {
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
     if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && !this.list.querySelector(".msg.asking") && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
-      this.list.appendChild(this.messageRow(fresh[0]!, null));
+      this.list.appendChild(this.messageRow(fresh[0]!, null, fresh[0]!.content.includes("@") ? this.handleRoles(room.channel) : undefined));
       room.lastShown = fresh[0]!;
       this.markRead(room.channel, fresh[0]!.created_at);
       if (atEnd) this.list.scrollTop = this.list.scrollHeight;
@@ -1404,20 +1424,21 @@ export class ChatPage {
     }
     else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
     else if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
+    const roles = this.handleRoles(room.channel);
     let last = 0;
     for (const e of shown) {
-      this.list.appendChild(this.messageRow(e, null));
+      this.list.appendChild(this.messageRow(e, null, roles));
       last = Math.max(last, e.created_at);
     }
     room.lastShown = shown.at(-1) ?? null;
-    for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
+    for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o, roles));
     for (const a of this.asks.get(room.channel) ?? []) this.list.appendChild(this.askRow(room.channel, a));
     if (last) this.markRead(room.channel, last);
     // On short screens keep the top of the invite visible instead of jumping to its footer.
     if ((shown.length || room.outgoing.size) && (scrollToEnd || atEnd)) this.list.scrollTop = this.list.scrollHeight;
   }
 
-  private messageRow(e: Event, out: Outgoing | null): HTMLElement {
+  private messageRow(e: Event, out: Outgoing | null, roles?: HandleRoles): HTMLElement {
     const when = new Date(e.created_at * 1000);
     const line = this.rosterRow(e, out);
     if (line) return line;
@@ -1438,7 +1459,7 @@ export class ChatPage {
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
         sending ? this.el("span", { class: "sending-stamp", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
-      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
+      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text, roles)),
       files);
     if (!sending) this.outStatus(row, out);
     return row;
@@ -2235,6 +2256,17 @@ export class ChatPage {
     if (box && this.room) box.placeholder = this.composePlaceholder(this.room.channel);
   }
 
+  // Visual only: a handle in text is not evidence of a notification or an expert job.
+  private handleRoles(channel: string): HandleRoles {
+    const roles = new Map<string, "member" | "expert">();
+    for (const m of this.mentionOptions(channel)) if (m.member) roles.set(m.handle, "member");
+    // The picker omits the viewer, but incoming messages can address them.
+    const mine = handleFor(this.names.get(this.me) ?? shortNpub(this.me));
+    if (mine) roles.set(mine, "member");
+    for (const e of this.addedExperts(channel)) roles.set(this.expertHandle(e), "expert");
+    return roles;
+  }
+
   private mentionOptions(channel: string): Mention[] {
     const experts = this.addedExperts(channel);
     const reserved = new Set(experts.map(e => this.expertHandle(e)));
@@ -2327,11 +2359,11 @@ export class ChatPage {
           // Keeps the focus (and the caret) in the box.
           onmousedown: (ev) => ev.preventDefault(),
           onclick: () => pick(e) },
-          this.el("strong", { title: npubOf(e.pubkey) }, e.name),
-          this.el("span", { class: e.member ? "member-handle" : "expert-handle" }, "@" + e.handle),
+          this.el("span", { class: e.member ? "member-handle" : "expert-handle", title: e.name + " · " + npubOf(e.pubkey) }, "@" + e.handle),
           this.el("span", { class: "mention-role" }, e.member ? "Member" : "Expert")));
       });
       list.hidden = !shown.length;
+      if (active === 0) list.scrollTop = 0;
       box.setAttribute("aria-expanded", String(!!shown.length));
       if (shown.length) box.setAttribute("aria-activedescendant", "mention-" + active);
       else box.removeAttribute("aria-activedescendant");
