@@ -1,5 +1,6 @@
 //! Shared closed private-content v2 schemas. No wallet, network or lifecycle runtime.
 pub mod mint;
+pub mod picker;
 pub mod strict_json;
 pub mod wire;
 
