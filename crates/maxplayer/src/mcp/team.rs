@@ -123,6 +123,8 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "team": team.clone(),
                 "text": {"type": "string", "description": "The message, 1-8000 characters (optional when attach is given)."},
+                "mentions": {"type": "array", "items": {"type": "string"},
+                    "description": "Mention the person or agent addressed (member npub, hex key or unique name), especially for questions, replies and completion reports. Omit for broadcasts."},
                 "attach": {"type": "array", "maxItems": 4, "items": {"type": "string"},
                     "description": "Up to 4 absolute file paths to attach, in order."}},
                 "required": ["team"], "additionalProperties": false}}),
@@ -152,7 +154,7 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
         "team_create" => (&["name", "open"], &["name"]),
         "team_invite" => (&["team", "npub", "link"], &["team"]),
         "team_join" => (&["uuid", "link", "name"], &[]),
-        "team_send" => (&["team", "text", "attach"], &["team"]),
+        "team_send" => (&["team", "text", "attach", "mentions"], &["team"]),
         "team_fetch" => (&["team", "message", "index"], &["team", "message"]),
         "team_members" => (&["team"], &["team"]),
         "team_settings" => (&["team"], &["team"]),
@@ -172,6 +174,12 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
         let boolean = key == "open" || (tool == "team_invite" && key == "link");
         if boolean && !value.is_boolean() {
             return Err(format!("{tool}: {key} must be a boolean"));
+        }
+        if key == "mentions" {
+            if !value.as_array().is_some_and(|a| a.iter().all(Value::is_string)) {
+                return Err(format!("{tool}: mentions must be an array of member names or keys"));
+            }
+            continue;
         }
         if key == "attach" {
             let paths = value.as_array().ok_or(format!("{tool}: attach must be an array of absolute paths"))?;
@@ -345,8 +353,9 @@ pub(super) async fn run(
                 .and_then(Value::as_array)
                 .map(|a| a.iter().filter_map(Value::as_str).map(std::path::PathBuf::from).collect())
                 .unwrap_or_default();
+            let mentions: Vec<_> = args.get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
             let sent = team
-                .send_with(arg("team").unwrap_or_default(), arg("text").unwrap_or_default(), &paths)
+                .send_mentioning(arg("team").unwrap_or_default(), arg("text").unwrap_or_default(), &paths, &mentions)
                 .await
                 .map_err(text)?;
             serde_json::to_value(&sent).map_err(text)
@@ -497,6 +506,10 @@ mod attachment_tests {
         let ok = |tool: &str, v: Value| arguments(tool, &v);
         assert!(ok("team_send", json!({"team": "crew", "attach": ["/tmp/a.png"]})).is_ok(), "attach without text");
         assert!(ok("team_send", json!({"team": "crew", "text": "hi"})).is_ok());
+        assert!(ok("team_send", json!({"team": "crew", "text": "hi", "mentions": ["alice"]})).is_ok());
+        for bad in [json!("alice"), json!(["alice", 1])] {
+            assert!(ok("team_send", json!({"team": "crew", "text": "hi", "mentions": bad})).is_err());
+        }
         assert!(ok("team_send", json!({"team": "crew"})).unwrap_err().contains("missing text (or attach)"));
         assert!(ok("team_send", json!({"team": "crew", "attach": []})).is_err());
         assert!(ok("team_send", json!({"team": "crew", "attach": ["a.png"]})).unwrap_err().contains("absolute"));
