@@ -161,25 +161,33 @@ async fn mint_answers_on_a_sign_in_required_relay() {
 async fn mint_answers_again_after_the_relay_drops_its_connection() {
     let relay = AuthRelay::start(AuthRelayOptions::default()).await;
     let (mint, task, _dir) = start_mint(&relay.url).await;
+    // Requests are ephemeral: one published before the mint has signed in and re-sent its REQ is
+    // lost, so the first request waits for that too.
+    all_hear(&relay, 1).await;
     assert!(
         info_after_sign_in(&relay.url, &mint, Duration::from_secs(5))
             .await
-            .is_some()
+            .is_some(),
+        "no answer before the drop: {:?}",
+        relay.counters
     );
-    let connections = Counters::get(&relay.counters.connections);
     relay.drop_connections();
     // nostr-sdk reconnects after its retry interval (10 s +/- 3 s) and re-sends the REQ on the new
     // socket BEFORE the new sign-in, so only the re-send after sign-in restores live delivery.
+    // Wait for the MINT's own second sign-in, not just any new socket: the info client above can
+    // come back on the same timer even after `shutdown()` (nostr-sdk 0.44 `disconnect` can lose to
+    // its own reconnect loop), and its socket alone opened this barrier while the mint was still
+    // away, so the request below reached no one.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(25);
-    while Counters::get(&relay.counters.connections) <= connections {
+    while relay.counters.sign_ins(&mint.public_key()) < 2 {
         assert!(
             tokio::time::Instant::now() < deadline,
-            "mint never reconnected"
+            "mint never reconnected: {:?}",
+            relay.counters
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    // The sidecar is the only client until the next info call.
-    all_hear(&relay, connections + 1).await;
+    all_hear(&relay, Counters::get(&relay.counters.connections)).await;
     assert!(
         info_after_sign_in(&relay.url, &mint, Duration::from_secs(5))
             .await

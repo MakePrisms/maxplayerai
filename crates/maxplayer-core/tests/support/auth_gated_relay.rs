@@ -84,6 +84,8 @@ pub struct Counters {
     /// Per connection: the kind of its first EVENT and the time since its first REQ on the same
     /// socket. Relative and intra-socket, so connect and mint latency don't enter it (#1156 N2).
     pub req_to_first_event: std::sync::Mutex<Vec<(u64, Duration)>>,
+    /// The key of every accepted sign-in, in order, so a test can tell whose socket came back.
+    pub signed_in: std::sync::Mutex<Vec<PublicKey>>,
 }
 
 /// Per-connection pre-sign-in subscriptions (id -> EOSE passed), mirrored into `Counters::deaf`
@@ -144,6 +146,16 @@ impl Drop for OpenSubs {
 impl Counters {
     pub fn get(value: &AtomicUsize) -> usize {
         value.load(Ordering::SeqCst)
+    }
+
+    /// Accepted sign-ins by `key`, counting every socket it opened.
+    pub fn sign_ins(&self, key: &PublicKey) -> usize {
+        self.signed_in
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|signed| *signed == key)
+            .count()
     }
 }
 
@@ -265,8 +277,9 @@ async fn connection(
                 match v[0].as_str() {
                     Some("AUTH") => {
                         counters.auth_attempts.fetch_add(1, Ordering::SeqCst);
+                        let auth = serde_json::from_value::<Event>(v[1].clone());
                         let ok = !options.refuse_auth
-                            && serde_json::from_value::<Event>(v[1].clone()).is_ok_and(|e| {
+                            && auth.as_ref().is_ok_and(|e| {
                                 e.verify().is_ok()
                                     && options.members.is_none_or(|m| m.contains(&e.pubkey))
                                     && e.kind == Kind::Authentication
@@ -274,9 +287,10 @@ async fn connection(
                                         .iter()
                                         .any(|t| t.as_slice() == ["challenge", challenge.as_str()])
                             });
-                        if ok {
+                        if let (true, Ok(auth)) = (ok, &auth) {
                             authenticated = true;
                             counters.auths.fetch_add(1, Ordering::SeqCst);
+                            counters.signed_in.lock().unwrap().push(auth.pubkey);
                         }
                         let reason = match (ok, options.buzz_refusal) {
                             (true, _) => "",
