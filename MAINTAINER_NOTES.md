@@ -11,6 +11,16 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.6-rc2
+
+- Publish the bump PR's merge commit as a GitHub prerelease and npm `rc`. Keep npm `latest`
+  and the website's stable pins on 0.8.5. Base: main through #1670 (`138b5e5d`).
+- Client changes since rc1: team mentions (#1663), thread replies (#1664) and the browser
+  join host in CLI help (#1659). Web chat mentions and styling (#1666, #1668) deploy separately.
+- No new relay, reviewer or registration service deployment is needed. No store migration.
+  Buyer schema 12 and seller schema 17 are unchanged from rc1.
+- Sandbox image tag: `maxplayer-sandbox:v0.8.6-rc2`.
+
 ## v0.8.6-rc1
 
 - Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.5) unchanged. Built from
