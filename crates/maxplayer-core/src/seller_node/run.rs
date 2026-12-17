@@ -4073,11 +4073,13 @@ fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
 /// The same holds for [`crate::session::NEEDS_INPUT_MARKER`]: a clarifying question is a model
 /// that read the prompt and asked the buyer something, not a quota or provider error. An
 /// incomplete Team chat question ("tell me the latest....") drew exactly that reply and took
-/// research-mp out of the pool for 4.5 min (#1266).
+/// research-mp out of the pool for 4.5 min (#1266). The prompt asks for it on "a line that
+/// begins" the marker, at the end of the reply, so it counts only at the start of a line: a
+/// mid-line mention (a vendor error quoting a prompt snippet) proves nothing.
 fn no_sentinel_strikes_harness(last_agent_message: Option<&str>) -> bool {
     !last_agent_message.is_some_and(|m| {
         m.contains(crate::engine::INLINE_ANSWER_MARKER)
-            || m.contains(crate::session::NEEDS_INPUT_MARKER)
+            || m.lines().any(|line| line.trim_start().starts_with(crate::session::NEEDS_INPUT_MARKER))
     })
 }
 
@@ -4151,6 +4153,10 @@ mod no_sentinel_strike_tests {
         }
         // Text with neither marker still strikes: a vendor error must keep dropping the harness.
         assert!(no_sentinel_strikes_harness(Some("MAXPLAYER-NEEDS-INPUT")));
+        // Mid-line is not the shape the prompt asks for (a quoted prompt snippet): still strikes.
+        assert!(no_sentinel_strikes_harness(Some(&format!(
+            "error: request rejected (prompt said: end with {Q} and a question)"
+        ))));
         assert!(no_sentinel_strikes_harness(Some("429 rate limited: upgrade your plan")));
     }
 }
@@ -4705,6 +4711,18 @@ mod container_delivery_tests {
         assert!(!truncated);
         assert_eq!(
             container_no_sentinel_feedback(Some(&whole), truncated, true),
+            (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
+        );
+        // A cut clarifying question is not an inline answer: still no_sentinel, never "too long"
+        // (#1266: it no longer strikes the harness, but it is not delivered as an answer either).
+        let (asked, truncated) = container_cut(&format!(
+            "{}\n{}",
+            crate::session::NEEDS_INPUT_MARKER,
+            "é".repeat(2100)
+        ));
+        assert!(truncated);
+        assert_eq!(
+            container_no_sentinel_feedback(Some(&asked), truncated, true),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
         // A cut vendor error (no marker) is still a run that proved nothing.
@@ -13973,7 +13991,8 @@ impl SellerNodeRunner {
                 } else if answered {
                     opline!(
                         "seller node execute fail job_id={job_id}: delivery refused no_sentinel — \
-                         {detail} (the agent answered, so the harness is not struck)"
+                         {detail} (the reply carried the answer or needs-input marker, so the \
+                         harness is not struck)"
                     );
                 } else {
                     opline!("seller node execute fail job_id={job_id}: delivery refused no_sentinel — {detail}");
