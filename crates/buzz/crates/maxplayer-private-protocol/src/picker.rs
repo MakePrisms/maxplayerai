@@ -46,6 +46,7 @@ pub fn available(beat: &Event, now: Timestamp) -> bool {
 /// Point-in-time view built from latest signed records, not from name-search
 /// results. Reserve ordinary member names too. Rebuild when listings change.
 pub struct Directory<'a> {
+    ambiguous: BTreeSet<String>,
     entries: BTreeMap<PublicKey, (String, &'a Event, Timestamp)>,
 }
 impl<'a> Directory<'a> {
@@ -54,7 +55,7 @@ impl<'a> Directory<'a> {
         reserved: impl IntoIterator<Item = &'a str>,
         now: Timestamp,
     ) -> Self {
-        let mut entries = BTreeMap::new();
+        let mut entries: BTreeMap<PublicKey, (String, &Event, Timestamp)> = BTreeMap::new();
         let mut used: BTreeSet<String> =
             reserved.into_iter().map(str::to_ascii_lowercase).collect();
         let mut ambiguous = BTreeSet::new();
@@ -76,7 +77,7 @@ impl<'a> Directory<'a> {
             };
             let Some(handle) = meta
                 .get("display_name")
-                .filter(|v| !v.is_null())
+                .filter(|v| v.as_str().is_some_and(|s| !s.is_empty()))
                 .or_else(|| meta.get("name"))
                 .and_then(|v| v.as_str())
             else {
@@ -90,18 +91,30 @@ impl<'a> Directory<'a> {
             {
                 continue;
             }
-            let name = handle.to_ascii_lowercase();
-            if !used.insert(name.clone()) {
-                ambiguous.insert(name);
-            }
             if !seen.insert(key) {
-                entries.remove(&key);
+                if !entries
+                    .get(&key)
+                    .is_some_and(|(_, p, t)| p.id == profile.id && *t == beat.created_at)
+                {
+                    entries.remove(&key);
+                }
                 continue;
             }
             entries.insert(key, (handle.to_owned(), profile, beat.created_at));
         }
-        entries.retain(|_, (name, _, _)| !ambiguous.contains(&name.to_ascii_lowercase()));
-        Self { entries }
+        // Name collisions suppress discovery, never the key of an existing link.
+        for (handle, _, _) in entries.values() {
+            let name = handle.to_ascii_lowercase();
+            if !used.insert(name.clone()) {
+                ambiguous.insert(name);
+            }
+        }
+        Self { entries, ambiguous }
+    }
+
+    fn unique(&self, key: PublicKey, now: Timestamp) -> Option<(&str, &'a Event)> {
+        self.get(key, now)
+            .filter(|(name, _)| !self.ambiguous.contains(&name.to_ascii_lowercase()))
     }
 
     pub fn get(&self, key: PublicKey, now: Timestamp) -> Option<(&str, &'a Event)> {
@@ -117,7 +130,7 @@ impl<'a> Directory<'a> {
         let prefix = prefix.to_ascii_lowercase();
         self.entries
             .keys()
-            .filter_map(|key| self.get(*key, now))
+            .filter_map(|key| self.unique(*key, now))
             .filter(|(name, _)| name.to_ascii_lowercase().starts_with(&prefix))
             .take(limit.min(50))
             .map(|(_, e)| e)
@@ -144,7 +157,8 @@ pub struct Link {
     channel: String,
     seller: PublicKey,
     last: EventId,
-    stamp: (u64, u16),
+    stamp: Option<(u64, u16)>,
+    pinned: Option<String>,
     active: Option<EventId>,
 }
 impl Link {
@@ -154,7 +168,8 @@ impl Link {
             channel: channel.into(),
             seller,
             last: EventId::from_byte_array([0; 32]),
-            stamp: (0, 0),
+            stamp: None,
+            pinned: None,
             active: None,
         }
     }
@@ -192,17 +207,21 @@ impl Link {
         {
             return None;
         }
-        Some((
-            self.seller,
-            self.active?,
-            directory.get(self.seller, now)?.0,
-        ))
+        let name = directory.get(self.seller, now)?.0;
+        if self.pinned.as_deref() != Some(name) {
+            return None;
+        }
+        Some((self.seller, self.active?, name))
     }
 
     fn in_scope(&self, access: &Access<'_>) -> bool {
         access.community == self.community
             && access.channel == self.channel
-            && !self.channel.is_empty()
+            && self.channel.len() == 36
+            && self.channel.bytes().enumerate().all(|(i, c)| match i {
+                8 | 13 | 18 | 23 => c == b'-',
+                _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+            })
     }
 
     /// Return the replacement state to commit atomically with authorization.
@@ -253,6 +272,7 @@ impl Link {
                 [k, v]
                     if k == "ms"
                         && ms.is_none()
+                        && !v.is_empty()
                         && v.len() <= 3
                         && v.bytes().all(|b| b.is_ascii_digit()) =>
                 {
@@ -264,11 +284,12 @@ impl Link {
         if !channel || !target {
             return Err(Error("incomplete picker command"));
         }
-        if self.last == command.id {
+        // ACK an exact retry without reactivating or projecting an offline key.
+        if self.stamp.is_some() && self.last == command.id {
             return Ok(self.clone());
         }
         let stamp = (at, ms.unwrap_or(0));
-        if stamp <= self.stamp || (add && directory.get(self.seller, now).is_none()) {
+        if self.stamp.is_some_and(|prev| stamp <= prev) {
             return Err(Error("stale command or unavailable expert"));
         }
         let active = if add {
@@ -278,7 +299,22 @@ impl Link {
         };
         Ok(Self {
             last: command.id,
-            stamp,
+            stamp: Some(stamp),
+            pinned: if !add {
+                None
+            } else if self.active.is_some() {
+                self.resolve(access, directory, now)
+                    .ok_or(Error("inactive expert"))?;
+                self.pinned.clone()
+            } else {
+                Some(
+                    directory
+                        .unique(self.seller, now)
+                        .ok_or(Error("unavailable or ambiguous expert"))?
+                        .0
+                        .to_owned(),
+                )
+            },
             active,
             ..self.clone()
         })
@@ -385,6 +421,31 @@ mod tests {
         let remove = sign(&actor, REMOVE, &[h, target], "", 1002);
         assert!(initial.apply(&a, &add, &offline, now).is_err());
         let linked = initial.apply(&a, &add, &d, now).unwrap();
+        let (other, beat) = listing(&Keys::generate(), "CALC-lab");
+        let collision = Directory::new([(&p, &b), (&other, &beat)], [], now);
+        assert!(initial.apply(&a, &add, &collision, now).is_err());
+        assert!(linked.resolve(&a, &collision, now).is_some());
+        assert_eq!(
+            Directory::new([(&p, &b), (&p, &b)], [], now)
+                .search("calc", 5, now)
+                .len(),
+            1
+        );
+        let bad_room = "00000000-0000-0000-0000-00000000000A";
+        let bad = Link::new(a.community, bad_room, p.pubkey);
+        let cmd = sign(&actor, ADD, &[&["h", bad_room], target], "", 1001);
+        assert!(
+            bad.apply(
+                &Access {
+                    channel: bad_room,
+                    ..a
+                },
+                &cmd,
+                &d,
+                now
+            )
+            .is_err()
+        );
         assert!(linked.apply(&a, &add, &d, now).unwrap() == linked);
         assert_eq!(linked.generation(), Some(add.id));
         assert_eq!(linked.bot_row(&a, &d, now).unwrap(), ["p", &key, "", "bot"]);
