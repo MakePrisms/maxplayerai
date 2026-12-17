@@ -8551,7 +8551,7 @@ impl SellerNodeRunner {
                                     "seller node RELAY-CLOSED AWAITING AUTH: the {label} subscription \
                                      was closed ({reason}) on a session that is {}; the next \
                                      completed NIP-42 auth re-issues it, so no reconnect is forced \
-                                     unless no auth follows within {}s",
+                                     unless no auth follows within {}s of the first pending close",
                                     if nip42_authed { "being re-challenged" } else { "not signed in yet" },
                                     self.auth_after_close_grace.as_secs()
                                 );
@@ -8727,11 +8727,11 @@ impl SellerNodeRunner {
                                 ),
                                 Err(error) => {
                                     queue_full.end_boot_replay();
-                                    close_awaiting_auth = awaited_close;
                                     opline!(
                                         "seller node RELAY-AUTH RESUBSCRIBE failed ({error}); the \
                                          next completed auth or the wrap backfill retries"
-                                    )
+                                    );
+                                    close_awaiting_auth = awaited_close;
                                 }
                             }
                         }
