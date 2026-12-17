@@ -19,9 +19,16 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
     let signer = signer::spawn(&home).unwrap();
     let seller = signer.public_key_hex().to_owned();
     let mut f = Fixture::new();
-    f.seller = Keys::parse(&crate::home::read_secret_key_hex(&home).unwrap()).unwrap();
-    f.scope.seller = f.seller.public_key();
-    f.beat = builders::sign(&f.seller, crate::job_lifecycle::event_to_draft(&f.beat)).unwrap();
+    let sign = async |draft: EventDraft| {
+        let signed = signer
+            .sign(draft, Timestamp::now().as_secs() as i64)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Event>(&signed.json).unwrap()
+    };
+    f.scope.seller = PublicKey::from_hex(&seller).unwrap();
+    f.beat = sign(crate::job_lifecycle::event_to_draft(&f.beat)).await;
     f.now = f.beat.created_at;
     let q = f.admit(&f.sign(f.draft(), f.now.as_secs())).unwrap();
     let s = &f.scope;
@@ -47,11 +54,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         &["codex".into()],
         &crate::heartbeat::SeatCapability::default(),
     );
-    let claim = builders::sign(
-        &f.seller,
-        carriers::project(&offer, &local, None, None, &policy.host).unwrap(),
-    )
-    .unwrap();
+    let claim = sign(carriers::project(&offer, &local, None, None, &policy.host).unwrap()).await;
     let local = gateway::award_draft(&id, &claim.id.to_hex(), &buyer, &seller);
     let award = builders::sign(
         &f.buyer,
@@ -118,7 +121,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
     );
     let result = privacy::project(&home, &seller, &id, draft.clone(), None).unwrap();
     assert!(result.content.is_empty());
-    let event = builders::sign(&f.seller, result).unwrap();
+    let event = sign(result).await;
     assert_eq!(
         wire::validate_private(&event, &Policy::from_home(&home).unwrap().host)
             .unwrap()
