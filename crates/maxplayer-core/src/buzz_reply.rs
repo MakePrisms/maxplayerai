@@ -69,7 +69,7 @@ impl ReplyBinding {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr_sdk::prelude::{EventBuilder, Keys, Kind, Tag};
+    use nostr_sdk::prelude::Keys;
 
     fn binding(keys: &Keys) -> ReplyBinding {
         ReplyBinding {
@@ -83,8 +83,8 @@ mod tests {
     }
 
     fn sign(keys: &Keys, draft: EventDraft) -> Event {
-        EventBuilder::new(Kind::from(draft.kind), draft.content)
-            .tags(draft.tags.into_iter().map(|t| Tag::parse(t.0).unwrap()))
+        crate::gateway::nostr::event_builder(&draft)
+            .unwrap()
             .custom_created_at(Timestamp::from(100))
             .sign_with_keys(keys)
             .unwrap()
