@@ -1561,6 +1561,28 @@ fn own_echoes_use_no_unbound_inbox_quota() {
     b.text = "not what I sent".into();
     let forged = PreparedContent::new(b).unwrap();
     assert!(db.stage(&forged, &me, 100).unwrap(), "only an identical copy is skipped");
+    // Prepared but never enqueued (crash before the outbox write): authored() still holds it,
+    // through content_prepared, so its echo is not new either.
+    let mut b = body();
+    b.message_id = random_id().unwrap();
+    let prepared = db.prepare_once("own-echo-prepared-only", b).unwrap();
+    assert!(!db.stage(&prepared, &me, 100).unwrap(), "a prepared-only echo is not new");
+    assert!(db.staged(&me, &prepared.body().job_id, &prepared.body().message_id, 100).unwrap().is_none());
+}
+
+#[cfg(feature = "wallet")]
+#[test]
+fn admission_refusals_are_only_the_bounded_inbox_errors() {
+    for refusal in [
+        "conflicting pending logical content id",
+        "conflicting logical content id",
+        "pending content inbox full",
+    ] {
+        assert!(store::is_admission_refusal(&Error(refusal)), "{refusal}");
+    }
+    for fault in ["content database failure", "not a content recipient", "content outbox full"] {
+        assert!(!store::is_admission_refusal(&Error(fault)), "{fault}");
+    }
 }
 
 #[cfg(feature = "wallet")]
