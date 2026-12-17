@@ -372,10 +372,59 @@ impl Home {
         )
     }
 
+    /// Resolve only explicit mentions. Missing profiles can hide a duplicate name, so
+    /// require the relay's end-of-stored-events marker, not a timed-out partial read.
+    async fn mention_tags(&self, client: &Client, channel: &str, relay_key: &str, mentions: &[&str]) -> Result<Vec<Tag>> {
+        use maxplayer_core::seller_node::stored_read::{StoredRead, read_stored};
+
+        let relay = client.relay(&self.relay).await?;
+        let read = async |filter| match read_stored(&relay, vec![filter], self.read_wait()).await {
+            StoredRead::Complete(events) => Ok(events),
+            StoredRead::Incomplete { reason, .. } => Err(format!("could not verify mentions: {reason}")),
+        };
+        let filter = Filter::new().kind(Kind::Custom(MEMBER_LIST_KIND)).author(PublicKey::from_hex(relay_key)?).identifier(channel);
+        let lists = read(filter).await?;
+        let list = member_list(&lists, relay_key, channel).ok_or("no signed member list for mentions")?;
+        let members: BTreeSet<_> = list.into_iter().map(|(k, _)| k)
+            .filter(|k| k != &self.invite_key && k != INVITE_PUBKEY).collect();
+        let mut names = BTreeMap::new();
+        if mentions.iter().any(|m| PublicKey::parse(m).is_err()) {
+            let authors: Vec<_> = members.iter().map(|k| PublicKey::from_hex(k)).collect::<std::result::Result<_, _>>()?;
+            for chunk in authors.chunks(PROFILE_AUTHORS_PER_READ) {
+                let profiles = read(Filter::new().kind(Kind::Metadata).authors(chunk.to_vec())).await?;
+                names.extend(profile_names(&profiles));
+            }
+        }
+        let mut recipients = BTreeSet::new();
+        for who in mentions {
+            let key = match PublicKey::parse(who) {
+                Ok(key) => key.to_hex(),
+                Err(_) => {
+                    let mut matches = names.iter().filter(|(_, name)| name.eq_ignore_ascii_case(who));
+                    let (key, _) = matches.next().ok_or("unknown mention; use a team member's npub")?;
+                    if matches.next().is_some() {
+                        return Err("ambiguous mention; use a team member's npub".into());
+                    }
+                    key.clone()
+                }
+            };
+            if !members.contains(&key) {
+                return Err("mention is not a current team member".into());
+            }
+            recipients.insert(key);
+        }
+        recipients.into_iter().map(|key| Ok(Tag::parse(["p", &key])?)).collect()
+    }
+
     /// `send <team> [--attach <path>]... [<text>]` (§2): checks every file locally and against the
     /// team's setting before anything is uploaded, uploads them in order, then posts one message
     /// with an `imeta` per file. Without files, text is required as before.
     pub async fn send_with(&self, team: &str, text: &str, paths: &[PathBuf]) -> Result<Sent> {
+        self.send_mentioning(team, text, paths, &[]).await
+    }
+
+    /// Like `send_with`, with explicit Buzz mentions of current members.
+    pub async fn send_mentioning(&self, team: &str, text: &str, paths: &[PathBuf], mentions: &[&str]) -> Result<Sent> {
         if paths.len() > ta::MAX_PER_MESSAGE {
             return Err(format!("at most {} files per message", ta::MAX_PER_MESSAGE).into());
         }
@@ -410,6 +459,13 @@ impl Home {
             let http = self.http()?;
             let origin = self.media()?;
             let mut tags = vec![Tag::parse(["h", t.channel.as_str()])?];
+            if !mentions.is_empty() {
+                if t.open {
+                    return Err("an open channel has no members to mention".into());
+                }
+                let key = relay_key.as_deref().ok_or("could not verify mentions without the relay's key")?;
+                tags.extend(self.mention_tags(&client, &t.channel, key, mentions).await?);
+            }
             let mut sent = vec![];
             for local in &locals {
                 if self.past_deadline() {
@@ -445,7 +501,7 @@ impl Home {
             if self.past_deadline() {
                 return Err("ran out of time; not sent".into());
             }
-            let event = EventBuilder::new(Kind::Custom(9), text).tags(tags).sign_with_keys(&self.keys)?;
+            let event = EventBuilder::new(Kind::Custom(9), text).allow_self_tagging().tags(tags).sign_with_keys(&self.keys)?;
             review::message_repo(&event).map_err(|e| format!("message not sent: {e}"))?;
             let out = client.send_event(&event).await?;
             if out.success.is_empty() {

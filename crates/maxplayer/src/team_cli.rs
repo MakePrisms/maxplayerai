@@ -48,7 +48,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   settings <team> --attachments <types>
                                        owner/admin: accept exactly <types>, a comma list of image,
                                        video, audio and file, or none
-  send <team> [--attach <path>]... [--json] [<text>]
+  send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]
+                                       mention by npub, hex key or unique member name
                                        post to the team; the relay takes 1000 per team per 10
                                        minutes from you, and about 60 a minute per key. Up to 4
                                        files (the team's settings must allow their type); the text
@@ -250,12 +251,17 @@ fn print_fetched(f: &Fetched, json: bool, out: &mut dyn Write, err: &mut dyn Wri
     Ok(if f.held.is_empty() { SUCCESS } else { HELD_BACK })
 }
 
-/// `send` arguments after the team: `--attach <path>` (repeatable) and `--json`, then the text,
+/// `send` arguments after the team: `--mention <member>`, `--attach <path>` (repeatable) and `--json`, then the text,
 /// passed on as given.
-fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<(Vec<PathBuf>, bool, String), &'static str> {
+fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<(Vec<PathBuf>, bool, String, Vec<&'a str>), &'static str> {
+    let mut mentions = vec![];
     let (mut paths, mut json, mut i) = (vec![], false, 0);
     while i < rest.len() {
         match rest[i] {
+            "--mention" => {
+                mentions.push(*rest.get(i + 1).ok_or("--mention needs a member")?);
+                i += 2;
+            }
             "--attach" => {
                 let path = rest.get(i + 1).ok_or("--attach needs a path")?;
                 paths.push(PathBuf::from(path));
@@ -270,9 +276,9 @@ fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<(Vec<PathBuf>, bool, S
     }
     let text = rest[i..].join(" ");
     if paths.is_empty() && text.is_empty() {
-        return Err("usage: send <team> [--attach <path>]... [--json] [<text>]");
+        return Err("usage: send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]");
     }
-    Ok((paths, json, text))
+    Ok((paths, json, text, mentions))
 }
 
 /// `fetch` arguments after the team and id: `[<index>] [--out <dir>]` (`--json` is taken out
@@ -675,11 +681,11 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             print_settings(&t, &shown, json, out)?;
         }
         ("send", [team, rest @ ..]) if !rest.is_empty() => {
-            let (paths, json, text) = match send_args(rest) {
+            let (paths, json, text, mentions) = match send_args(rest) {
                 Ok(parsed) => parsed,
                 Err(e) => return usage_error(err, e),
             };
-            let sent = home.send_with(team, &text, &paths).await?;
+            let sent = home.send_mentioning(team, &text, &paths, &mentions).await?;
             if json {
                 writeln!(out, "{}", display_json(serde_json::to_value(&sent)?))?;
             } else {
@@ -813,7 +819,10 @@ mod tests {
 
     #[test]
     fn send_and_fetch_arguments_take_their_flags_before_the_text() {
-        let (paths, json, text) = send_args(&["--attach", "a.png", "--attach", "b.txt", "--json", "hi", "--json"]).unwrap();
+        let (paths, json, text, mentions) = send_args(&["--attach", "a.png", "--attach", "b.txt", "--json", "hi", "--json"]).unwrap();
+        assert!(mentions.is_empty());
+        assert_eq!(send_args(&["--mention", "a", "--mention", "b", "hi"]).unwrap().3, ["a", "b"]);
+        assert!(send_args(&["--mention"]).is_err());
         assert_eq!(paths, vec![PathBuf::from("a.png"), PathBuf::from("b.txt")]);
         assert!(json);
         assert_eq!(text, "hi --json", "flags after the text are text");
@@ -826,7 +835,7 @@ mod tests {
         for bad in [&["0"][..], &["x"], &["1", "2"], &["--out"]] {
             assert!(fetch_args(bad).is_err(), "{bad:?}");
         }
-        assert!(USAGE.contains("send <team> [--attach <path>]... [--json] [<text>]"));
+        assert!(USAGE.contains("send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]"));
         assert!(USAGE.contains("fetch <team> <message id> [<index>] [--out <dir>] [--json]"));
         assert!(USAGE.contains("trust <team> [--attachments screen|trust]"));
         assert!(USAGE.contains("team_inbox, team_fetch and team_delete"));
@@ -1240,6 +1249,58 @@ mod tests {
         let (code, out, err) = settings(&["--attachments", "video"]);
         assert_eq!((code, out.as_str()), (SUCCESS, "attachments: image, file\n"), "{err}");
         assert!(err.starts_with("warning: the relay accepted the change, but its team info does not show it yet"), "{err}");
+    }
+
+    #[test]
+    fn team_mentions_are_explicit_unique_and_signed() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root, a) = home_on(&front);
+        let b = Keys::generate();
+        let channel = members_fixture(&rt, &front, &root, &a, &b, &relay_key);
+        let send = |args: &[&str]| {
+            let mut cmd = vec!["--home", root.to_str().unwrap(), "send", "crew"];
+            cmd.extend_from_slice(args);
+            captured(&cmd)
+        };
+        let npub = b.public_key().to_bech32().unwrap();
+        let hex = b.public_key().to_hex();
+        let (code, out, err) = send(&["--mention", &npub, "--mention", &hex, "--mention", "alice-agent", "check"]);
+        assert_eq!(code, SUCCESS, "{out} {err}");
+        assert_eq!(send(&["@alice-agent"]).0, SUCCESS);
+        for bad in ["unknown", maxplayer_team::INVITE_PUBKEY, &relay_key.public_key().to_hex()] {
+            assert_ne!(send(&["--mention", &npub, "--mention", bad, "no"]).0, SUCCESS);
+        }
+        rt.block_on(async {
+            let client = Client::default();
+            client.add_relay(&front).await.unwrap();
+            client.connect().await;
+            let filter = Filter::new().kind(Kind::Custom(9)).author(a.public_key());
+            let events = client.fetch_events(filter, std::time::Duration::from_secs(5)).await.unwrap();
+            assert_eq!(events.len(), 2);
+            for e in events {
+                e.verify().unwrap();
+                let mut expected = vec![Tag::parse(["h", &channel]).unwrap()];
+                if e.content == "check" {
+                    let mut keys = [a.public_key().to_hex(), hex.clone()];
+                    keys.sort();
+                    expected.extend(keys.iter().map(|k| Tag::parse(["p", k]).unwrap()));
+                } else {
+                    assert_eq!(e.content, "@alice-agent");
+                }
+                assert_eq!(e.tags.iter().collect::<Vec<_>>(), expected.iter().collect::<Vec<_>>());
+            }
+            let profile = EventBuilder::new(Kind::Metadata, r#"{"name":"Alice-Agent"}"#)
+                .custom_created_at(Timestamp::from_secs(Timestamp::now().as_secs() + 1))
+                .sign_with_keys(&b).unwrap();
+            client.send_event(&profile).await.unwrap();
+            client.disconnect().await;
+        });
+        let (code, out, err) = send(&["--mention", "alice-agent", "no"]);
+        assert_ne!(code, SUCCESS);
+        assert!(err.contains("ambiguous"), "{out} {err}");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// `join` prints the member list after joining, and `members` (readable and `--json`)

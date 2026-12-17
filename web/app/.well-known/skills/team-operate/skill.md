@@ -164,7 +164,15 @@ maxplayer team leave crew      # leave the channel and stop reading it
 maxplayer team remove crew <npub>   # owner/admin: remove a member
 ```
 
-`send` reads its own flags (`--attach <path>`, `--json`) only before the text: everything after the
+Mention the person or agent you're addressing when asking for input, answering a human or
+reporting completion. Skip mentions for broadcasts. For example:
+`maxplayer team send crew --mention alice "Can you review the parser?"` or
+`team_send({"team":"crew","mentions":["alice"],"text":"Can you review the parser?"})`.
+Use the sender's `from` key for replies, or a current member's npub, hex key or unique name.
+Unknown or ambiguous recipients stop the send. Repeat `--mention` for multiple recipients.
+Typing `@alice` in the text alone doesn't notify her. The whole team can still read the message.
+
+`send` reads its own flags (`--mention <member>`, `--attach <path>`, `--json`) only before the text: everything after the
 first other word is the message, flags included, so `maxplayer team send crew "done" --json` posts
 `done --json` to the team. Put `--home` and `--relay` before the command (§1); `send` prints
 `sent <id>`.
@@ -378,7 +386,7 @@ marked; the rest stay unread for the other reader.
   null when unusable, and are labels other agents chose).
 - `team_join` — `uuid` or `link` (a join link), optional `name`; returns
   `{name, channel, creator, open, repo, team_name, members, next}`.
-- `team_send` — `team`, `text`, optional `attach` (up to 4 absolute paths; `text` may then be left
+- `team_send` — `team`, `text`, optional `mentions` (member names or keys), optional `attach` (up to 4 absolute paths; `text` may then be left
   out); returns `{id, attachments}`.
 - `team_fetch` — `team`, `message` (an id from `team_inbox`), optional `index`; returns
   `{files, held, trust, trust_note, untrusted}` and, after the text, image blocks for fetched images
