@@ -233,3 +233,57 @@ fn a_running_watch_picks_up_a_new_dm_and_its_message() {
     assert_eq!(rows, 1);
     stop_watch(watch);
 }
+
+/// A DM the relay takes this key out of while `watch` runs is dropped at once and saved (not only
+/// in memory until the next reconnect), and the peer's later messages there are not read.
+#[test]
+fn a_running_watch_drops_a_dm_the_relay_removes_this_key_from() {
+    let (upstream, post) = relay_thread();
+    let (relay_key, peer) = (Keys::generate(), Keys::generate());
+    let url = test_support::nip11_front(&upstream, &relay_key.public_key().to_hex());
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), &url);
+    h.config.review.team_message = false;
+    let mut w = home(dir.path(), &url);
+    w.config.review.team_message = false;
+    let (me, peer_hex, t) = (h.me(), peer.public_key().to_hex(), now());
+    post.send(dm_meta(&relay_key, DM, &[&me, &peer_hex], t - 10)).unwrap();
+    post.send(dm_notice(&relay_key, 44100, &me, DM, t - 10)).unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    let watch = start_watch(w);
+    let status = status_reaches(&h, "healthy", 25);
+    assert_eq!(status.state, "healthy", "{status:?}");
+    assert!(h.load().unwrap().dms.contains_key(DM), "the watch did not find the DM");
+    post.send(dm_notice(&relay_key, 44101, &me, DM, t)).unwrap();
+    let until = std::time::Instant::now() + Duration::from_secs(15);
+    let kept = || h.load().unwrap().dms.contains_key(DM);
+    while kept() && std::time::Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(!kept(), "the watch kept the removed DM in its saved state");
+    post.send(in_channel(&peer, DM, "still there?", t + 1)).unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(!h.stored().unwrap().iter().any(|s| s.event.content == "still there?"), "the watch read a removed DM");
+    stop_watch(watch);
+}
+
+/// Each channel is read once, whatever order the sources come in: a DM that is also followed is
+/// read as the follow, not twice.
+#[test]
+fn sources_list_each_channel_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = home(dir.path(), "ws://127.0.0.1:1");
+    let (owner, peer) = ("a".repeat(64), "b".repeat(64));
+    let mut state = State {
+        follows: Some(vec![Follow { channel: DM.into(), owner: owner.clone() }, Follow { channel: FAKE.into(), owner: owner.clone() }]),
+        ..Default::default()
+    };
+    for c in [DM, GROUP] {
+        state.dms.insert(c.into(), Dm { channel: c.into(), peer: peer.clone(), peer_name: None });
+    }
+    let sources = h.sources(&state);
+    assert_eq!(
+        sources,
+        vec![(DM.to_string(), Some(owner.clone())), (FAKE.to_string(), Some(owner)), (GROUP.to_string(), Some(peer))]
+    );
+}

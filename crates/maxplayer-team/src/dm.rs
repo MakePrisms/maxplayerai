@@ -158,7 +158,9 @@ impl Home {
         }
         candidates.extend(state.dms.keys().cloned());
         let follows: BTreeSet<String> = self.follows(state).into_iter().map(|f| f.channel).collect();
-        candidates.retain(|c| review::repo_id(c).is_some() && !state.teams.contains_key(c) && !follows.contains(c));
+        // A followed channel is not taken up as a DM, but a DM already known is still checked (and
+        // forgotten when the relay says so) even if it was followed since.
+        candidates.retain(|c| review::repo_id(c).is_some() && !state.teams.contains_key(c) && (!follows.contains(c) || state.dms.contains_key(c)));
         let candidates: Vec<String> = candidates.into_iter().collect();
         let mut metadata: Vec<Event> = vec![];
         for chunk in candidates.chunks(DM_METADATA_PER_READ) {

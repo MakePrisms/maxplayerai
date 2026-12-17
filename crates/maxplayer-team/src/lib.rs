@@ -2038,8 +2038,11 @@ impl Home {
     fn sources(&self, state: &State) -> Vec<(String, Option<String>)> {
         let mut out: Vec<_> = state.teams.keys().map(|c| (c.clone(), None)).collect();
         out.extend(self.follows(state).into_iter().map(|f| (f.channel, Some(f.owner))));
-        out.extend(state.dms.values().filter(|d| !state.teams.contains_key(&d.channel)).map(|d| (d.channel.clone(), Some(d.peer.clone()))));
-        out.dedup_by(|a, b| a.0 == b.0);
+        out.extend(state.dms.values().map(|d| (d.channel.clone(), Some(d.peer.clone()))));
+        // Each channel once, the first source winning (a team over a follow over a DM): the list is
+        // not sorted, so duplicates need not be next to each other.
+        let mut seen = BTreeSet::new();
+        out.retain(|(c, _)| seen.insert(c.clone()));
         out
     }
     fn source_filter(channel: &str, owner: Option<&str>) -> Result<Filter> {
@@ -2414,6 +2417,8 @@ impl Home {
             client.subscribe(dm_adds, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
+        // Channels whose live DM add notice was already looked up this session.
+        let mut checked_adds: BTreeSet<String> = BTreeSet::new();
         // The pool reads nothing, without an error, from a relay it could not reach: not healthy.
         if !client.relay(&self.relay).await?.is_connected() {
             return Err("could not reach the relay".into());
@@ -2459,27 +2464,28 @@ impl Home {
                     let dropped = async {
                         let _lock = self.lock_async().await?;
                         let mut state = self.load()?;
+                        let dms = state.dms.len();
                         let removed = self.drop_removed(client, &mut state, relay_key).await;
-                        if !removed.is_empty() {
+                        // A DM forgotten alone (no team dropped) is saved too.
+                        if !removed.is_empty() || state.dms.len() != dms {
                             self.save(&state)?;
                         }
-                        Ok(removed)
+                        Ok((removed, self.sources(&state)))
                     };
-                    for t in self.while_refreshing(status, dropped).await? {
-                        maxplayer_core::opline!("{}", removed_note(&t));
-                        sources.retain(|(c, _)| *c != t.channel);
+                    let (removed, live) = self.while_refreshing(status, dropped).await?;
+                    for t in &removed {
+                        maxplayer_core::opline!("{}", removed_note(t));
                     }
-                    // A DM dropped with it is no longer read either.
-                    if let Ok(state) = self.load() {
-                        let live = self.sources(&state);
-                        sources.retain(|s| live.contains(s));
-                    }
+                    // A team or DM dropped is no longer read.
+                    sources.retain(|s| live.contains(s));
                 }
                 Ok(Ok(RelayPoolNotification::Event { event, .. })) if event.kind == Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => {
                     // Decided on the relay's signed notices and DM metadata as read now; a channel
                     // already read (its own add replayed by the subscription) changes nothing.
                     let Some(channel) = tag_value(&event, "h") else { continue };
-                    if sources.iter().any(|(c, _)| *c == channel) {
+                    // A group DM's add (never a source) is replayed on every reconnect for the
+                    // clock-skew window: look it up once per session, not once per replay.
+                    if sources.iter().any(|(c, _)| *c == channel) || !checked_adds.insert(channel) {
                         continue;
                     }
                     let found = async {
