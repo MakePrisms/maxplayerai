@@ -276,6 +276,24 @@ test("member mentions: select two members, notify once each, and never infer fro
   } finally { page.stop(); }
 });
 
+test("member mentions: a restored draft keeps a renamed member but prunes a stale selection", async () => {
+  const { h, page, me, otherSks, reopen } = await open({ others: 2 });
+  const old = h.q("#compose");
+  page.stop();
+  const key = "maxplayer-draft:" + me + ":" + TEAM;
+  const [kept, stale] = otherSks.map(sk => getPublicKey(sk));
+  h.env.session.setItem(key, "@old-name hi");
+  h.env.session.setItem(key + ":mentions", JSON.stringify([["old-name", kept], ["gone", stale]]));
+  const again = reopen();
+  try {
+    await h.until(() => !!h.root.querySelector("#compose") && h.q("#compose") !== old, "restored draft");
+    submit(h.q("form.send"));
+    const post = () => h.relay.events.find(e => e.kind === 9 && e.content === "@old-name hi");
+    await h.until(() => !!post(), "restored post");
+    assert.deepEqual(post()!.tags, [["h", TEAM], ["p", kept]]);
+  } finally { again.stop(); }
+});
+
 test("member mentions: duplicate labels cannot take the expert handle or start an expert job", async () => {
   const { h, page, market, otherSks } = await open({ others: 2, before: keys =>
     keys.map(sk => finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Advisor" }) }, sk)) });

@@ -1552,7 +1552,7 @@ export class ChatPage {
       return;
     }
     if (!this.currentMentions(channel, recipients)) {
-      this.showError("Team mentions changed during upload. Choose the members again.");
+      if (this.room?.channel === channel) this.showError("Team mentions changed during upload. Choose the members again.");
       return;
     }
     // The box is emptied only now, and only if it still holds what was sent.
@@ -2255,8 +2255,13 @@ export class ChatPage {
   // Never redirect a selected handle to a new member or a newly added expert.
   private currentMentions(channel: string, selected: Map<string, string>): boolean {
     if (!selected.size) return true;
-    const members = new Map(this.mentionOptions(channel).filter(m => m.member).map(m => [m.handle, m.pubkey]));
-    return [...selected].every(([handle, pk]) => members.get(handle) === pk);
+    const options = this.mentionOptions(channel).filter(m => m.member);
+    const members = new Set(options.map(m => m.pubkey));
+    const owners = new Map(options.map(m => [m.handle, m.pubkey]));
+    const experts = new Set(this.addedExperts(channel).map(e => this.expertHandle(e)));
+    // A profile can arrive after selection. Keep the pinned key unless it left or the handle was taken.
+    return [...selected].every(([handle, pk]) => members.has(pk) && !experts.has(handle)
+      && (!owners.has(handle) || owners.get(handle) === pk));
   }
 
   /**
@@ -2269,14 +2274,18 @@ export class ChatPage {
     const selected = new Map<string, string>();
     try {
       const saved = JSON.parse(this.env.session.getItem(draft) ?? "[]");
-      for (const [handle, pk] of saved) if (typeof handle === "string" && typeof pk === "string") selected.set(handle, pk);
+      for (const [handle, pk] of saved) if (typeof handle === "string" && typeof pk === "string" && /^[0-9a-f]{64}$/.test(pk)) selected.set(handle, pk);
     } catch { /* No saved picks. */ }
-    const save = () => {
-      this.saveDraft(channel, box.value);
+    const prune = () => {
       // Only explicit picker selections notify. Pasted or quoted text cannot ping a team.
       if (!selected.size) return;
       const tokens = new Set(Array.from(box.value.matchAll(/(?:^|[\s(])@([\w-]+)/g), m => m[1]!.toLowerCase()));
       for (const handle of selected.keys()) if (!tokens.has(handle)) selected.delete(handle);
+    };
+    prune();
+    const save = () => {
+      this.saveDraft(channel, box.value);
+      prune();
       try {
         if (selected.size) this.env.session.setItem(draft, JSON.stringify([...selected]));
         else this.env.session.removeItem(draft);
@@ -2372,7 +2381,7 @@ export class ChatPage {
       }
       return false;
     };
-    return { list, key, recipients: () => new Map(selected), reset: () => { close(); selected.clear(); } };
+    return { list, key, recipients: () => { prune(); return new Map(selected); }, reset: () => { close(); selected.clear(); } };
   }
 
   private expertsPanel(channel: string): HTMLElement {
