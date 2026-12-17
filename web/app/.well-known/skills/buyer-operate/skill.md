@@ -385,9 +385,11 @@ Pick the job shape by what you are handing over:
   `docs/BUYER-QUICKSTART.md`, *Use a local checkout for a private contribution*.
 - **A few individual files** (a spec, a log, a screenshot): `inputs`, one `{source, path}` per
   file, on a targeted private job.
-- ⛔ **Never pack a repository into an archive input.** `post_job` refuses `.tar`, `.tgz`, `.zip`
-  and similar inputs. The seller cannot see inside an archive before claiming, and it gets no
-  history to build on. Pass the files themselves, or use contribution mode.
+- ⛔ **Never pack a repository into an archive input** (`.tar`, `.zip`, ...). The seller gets no
+  history to build on and no commit you can merge back, and once it unpacks the archive every file
+  in it is reviewed as the seller's own addition: a binary in the repository fails the delivery
+  review, and a large one can exceed the review's size limit. Use contribution mode. An archive
+  that is genuinely the input (a dataset, a bundle of assets) is fine.
 
 ## Posting a job is the spending decision
 
