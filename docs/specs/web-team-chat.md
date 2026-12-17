@@ -359,8 +359,9 @@ page shows the npub with a Copy button for that.
   `Retry-After` need not be exposed. It is built with `tower-http`'s `cors` layer in the service
   crate (axum 0.8,
   `crates/maxplayer-registration/Cargo.toml:24 @37dad37`); the crate is its own workspace, so the
-  root dependency graph is untouched. Production sets it to `["https://app.maxplayer.ai"]` in
-  `nix/registration.nix`. NIP-98 stays the only authentication; CORS only lets the browser read
+  root dependency graph is untouched. Production sets it to
+  `["https://account.maxplayer.ai", "https://app.maxplayer.ai"]` in `nix/registration.nix`; the
+  old host stays listed while it still serves legacy keys. NIP-98 stays the only authentication; CORS only lets the browser read
   the answers.
 
 ## 7. Implementation: three PRs

@@ -276,7 +276,7 @@ async fn other_origins_get_no_allow_origin() {
         "https://app.maxplayer.ai.evil.example",
         "http://app.maxplayer.ai",
         "https://www.maxplayer.ai",
-        "https://Account.maxplayer.ai",
+        "https://App.maxplayer.ai",
         "https://app.maxplayer.ai:443",
         "https://app.maxplayer.ai/",
         "null",
