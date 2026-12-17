@@ -683,6 +683,9 @@ impl SellerNodeRunner {
         if content.body().kind != pc::ContentType::FollowUp {
             return Err(pc::Error("follow-up carries another content type"));
         }
+        crate::buzz_reply::turn::validate(
+            self.node.home(), &mut ctx, &offer, event, &content, now_secs(),
+        )?;
         Ok(content.body().text.clone())
     }
 
@@ -1768,6 +1771,9 @@ impl SellerNodeRunner {
                     );
                     return Err(reply_too_long());
                 }
+                crate::buzz_reply::turn::prepare(
+                    home, self.node.signer(), r.job_id, r.fid, r.turn, answer,
+                ).await.map_err(|e| delivery_failed(e.to_string()))?;
                 // The buyer reviews a private turn's RESULT with the offer's whole task beside it,
                 // and turn n ≥ 2 carries more tags than turn 1's reservation covered (`reply`,
                 // `turn_status`, `context`, `creq`): measure exactly this result, with the tags

@@ -32,7 +32,7 @@ pub(crate) fn binding(
         || !tags.participants.contains(seller)
         || !matches!(tags.values("param:accepts-delivery"),Some([v]) if v=="inline")
         || end <= start
-        || end > start.saturating_add(300)
+        || end > start.saturating_add(900)
         || now > end
         || start > now.saturating_add(15)
         || task.body().requested_output.as_deref() != Some("text/markdown")

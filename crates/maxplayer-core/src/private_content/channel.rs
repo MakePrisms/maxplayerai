@@ -152,10 +152,10 @@ impl ContentContext {
             &self.policy.host,
         )?;
         let mut body = proposed.body().clone();
-        // Only a locally pre-signed first answer may supply a nested event.
+        // Only a locally pre-signed answer may supply a nested event.
         // Never copy the rest of the stored body: prepare_once compares the
         // newly derived selection, recipients, text and dispatch atomically.
-        if kind == ContentType::Answer && intent == format!("answer:{}", offer.id.to_hex()) {
+        if kind == ContentType::Answer && intent.starts_with("answer:") {
             if let Some(saved) = self.store.saved_intent(intent)? {
                 body.buzz_reply_v1 = saved.body().buzz_reply_v1.clone();
             }

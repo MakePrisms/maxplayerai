@@ -5,6 +5,7 @@
 pub mod buyer;
 pub mod delivery;
 pub(crate) mod route;
+pub(crate) mod turn;
 
 use crate::gateway::{EventDraft, TagSpec};
 use crate::kinds::TEAM_MESSAGE_KIND;

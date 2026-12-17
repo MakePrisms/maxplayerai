@@ -87,8 +87,20 @@ pub(crate) async fn seller_inline_answer_fits(
     } = &probe;
     // Building the request only fails on this answer's own content (its serialized body over the
     // limit, say): the same inputs already passed the worst-case probe. Retrying cannot help.
-    let inline = budget_request(request, claim, award, policy, Reserve::Inline(answer, tags))
+    let mut inline = budget_request(request, claim, award, policy, Reserve::Inline(answer, tags))
         .map_err(|error| format!("review: permanent input error (answer): {error}"))?;
+    // A Buzz turn stores its independently signed event before this probe.
+    // Measure that exact envelope, not the shorter, plain-text-only estimate.
+    if let Some(fid) = tags.followup_id
+        && home.config.privacy.buzz_buyer_pubkey.is_some()
+        && let Some((ctx, _)) = crate::seller_node::privacy::known(home, signer.public_key_hex(), job)
+            .map_err(|e| e.to_string())?
+        && let Some(saved) = ctx.store.saved_intent(&format!("answer:{fid}")).map_err(|e| e.to_string())?
+        && saved.body().buzz_reply_v1.is_some()
+    {
+        inline.delivery.as_mut().ok_or_else(|| reviewer_error("invalid_subject"))?
+            .answer_envelope = Some(saved.envelope().to_owned());
+    }
     fits(&Identity::Seller(signer), &inline, reviewer).await
 }
 

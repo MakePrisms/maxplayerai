@@ -225,7 +225,7 @@ pub struct ContentBody {
     /// Preserve exact bytes (including signature) for content-intent equality.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_reply_v1: Option<String>,
-    /// Signed original question, carried only in a private initial task.
+    /// Signed original question, carried in a private task or session follow-up.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_question_v1: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -327,7 +327,7 @@ impl ContentBody {
             contribution.validate(&self.job_id)?;
         }
         if let Some(json) = &self.buzz_question_v1 {
-            if self.kind != ContentType::Task || self.revision != 0 || !self.attachments.is_empty()
+            if !matches!(self.kind, ContentType::Task | ContentType::FollowUp) || self.revision != 0 || !self.attachments.is_empty()
                 || self.contribution.is_some() || json.is_empty() || json.len() > 16384
                 || self.text.len() > 4096 {
                 return Err(Error("invalid Buzz task"));
