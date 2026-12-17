@@ -252,6 +252,7 @@ impl Question {
 #[cfg(test)]
 mod tests {
     mod free_tests;
+    mod seller_tests;
     use super::*;
     use crate::{
         gateway::{self, EventDraft, TagSpec},

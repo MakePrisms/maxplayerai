@@ -66,7 +66,13 @@ impl ReplyBinding {
         {
             return Err(Error("invalid private Buzz answer context"));
         }
-        let intent = format!("buzz-reply-v1:{}:{}", self.offer.to_hex(), self.turn);
+        // First-turn receipts and the seller outbox MUST share one intent.
+        // A concurrent ordinary result wins or conflicts; it cannot be replaced.
+        let intent = if self.turn.get() == 1 {
+            format!("answer:{}", self.offer.to_hex())
+        } else {
+            format!("buzz-reply-v1:{}:{}", self.offer.to_hex(), self.turn)
+        };
         let json = if let Some(old) = store.saved_intent(&intent)? {
             old.body()
                 .buzz_reply_v1
