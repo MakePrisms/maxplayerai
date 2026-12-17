@@ -230,6 +230,26 @@ pub struct Stored {
     pub error: Option<String>,
 }
 
+impl Stored {
+    /// (root, parent), matching Buzz's nip10::parse_thread_markers: last valid
+    /// marker wins, a direct reply omits root, and a root alone is not a reply.
+    pub fn thread(&self) -> Option<(String, String)> {
+        let (mut root, mut parent) = (None, None);
+        for tag in self.event.tags.iter() {
+            if let [kind, id, _, marker, ..] = tag.as_slice()
+                && kind == "e" && id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())
+            {
+                match marker.as_str() {
+                    "root" => root = Some(id.as_str()),
+                    "reply" => parent = Some(id.as_str()),
+                    _ => {}
+                }
+            }
+        }
+        parent.map(|id| (root.unwrap_or(id).to_ascii_lowercase(), id.to_ascii_lowercase()))
+    }
+}
+
 /// What [`Home::sync`] did: the teams it dropped because the relay says this key is no longer in
 /// them, and the catch-up's result (channels with newly delivered messages).
 pub struct Synced {
@@ -1081,6 +1101,10 @@ impl Home {
                 match st {
                     Status::Delivered => {
                         v["text"] = s.event.content.clone().into();
+                        if let Some((root, parent)) = s.thread() {
+                            v["reply_to"] = parent.into();
+                            v["thread_root"] = root.into();
+                        }
                         if maxplayer_core::team_attachments::has_imeta(&s.event) {
                             v["attachments"] = serde_json::to_value(self.attachments(&state, s)).unwrap_or_default();
                             v["attachments_trust"] = state.trust(&s.channel).as_str().into();

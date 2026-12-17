@@ -48,7 +48,8 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
   settings <team> --attachments <types>
                                        owner/admin: accept exactly <types>, a comma list of image,
                                        video, audio and file, or none
-  send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]
+  send <team> [--reply-to <id>] [--mention <member>]... [--attach <path>]... [--json] [<text>]
+                                       reply to a message id from inbox --json or log --json
                                        mention by npub, hex key or unique member name
                                        post to the team; the relay takes 1000 per team per 10
                                        minutes from you, and about 60 a minute per key. Up to 4
@@ -170,6 +171,9 @@ fn print_entries(
         match st {
             Status::Delivered => {
                 writeln!(out, "[{label}] {who}: {}", display_text(&s.event.content))?;
+                if let Some((root, parent)) = s.thread() {
+                    writeln!(out, "  reply to {parent} (thread {root})")?;
+                }
                 let attachments = home.attachments(&state, s);
                 for a in &attachments {
                     writeln!(out, "  {}", attachment_line(a))?;
@@ -251,13 +255,29 @@ fn print_fetched(f: &Fetched, json: bool, out: &mut dyn Write, err: &mut dyn Wri
     Ok(if f.held.is_empty() { SUCCESS } else { HELD_BACK })
 }
 
-/// `send` arguments after the team: `--mention <member>`, `--attach <path>` (repeatable) and `--json`, then the text,
-/// passed on as given.
-fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<(Vec<PathBuf>, bool, String, Vec<&'a str>), &'static str> {
+#[derive(Debug)]
+struct SendArgs<'a> {
+    paths: Vec<PathBuf>,
+    json: bool,
+    text: String,
+    mentions: Vec<&'a str>,
+    reply_to: Option<&'a str>,
+}
+
+/// Flags are read only before the first word of the message.
+fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<SendArgs<'a>, &'static str> {
+    let mut reply_to = None;
     let mut mentions = vec![];
     let (mut paths, mut json, mut i) = (vec![], false, 0);
     while i < rest.len() {
         match rest[i] {
+            "--reply-to" => {
+                if reply_to.is_some() {
+                    return Err("only one --reply-to is allowed");
+                }
+                reply_to = Some(*rest.get(i + 1).ok_or("--reply-to needs a message id")?);
+                i += 2;
+            }
             "--mention" => {
                 mentions.push(*rest.get(i + 1).ok_or("--mention needs a member")?);
                 i += 2;
@@ -276,9 +296,9 @@ fn send_args<'a>(rest: &[&'a str]) -> std::result::Result<(Vec<PathBuf>, bool, S
     }
     let text = rest[i..].join(" ");
     if paths.is_empty() && text.is_empty() {
-        return Err("usage: send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]");
+        return Err("usage: send <team> [--reply-to <id>] [--mention <member>]... [--attach <path>]... [--json] [<text>]");
     }
-    Ok((paths, json, text, mentions))
+    Ok(SendArgs { paths, json, text, mentions, reply_to })
 }
 
 /// `fetch` arguments after the team and id: `[<index>] [--out <dir>]` (`--json` is taken out
@@ -681,11 +701,11 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             print_settings(&t, &shown, json, out)?;
         }
         ("send", [team, rest @ ..]) if !rest.is_empty() => {
-            let (paths, json, text, mentions) = match send_args(rest) {
+            let SendArgs { paths, json, text, mentions, reply_to } = match send_args(rest) {
                 Ok(parsed) => parsed,
                 Err(e) => return usage_error(err, e),
             };
-            let sent = home.send_mentioning(team, &text, &paths, &mentions).await?;
+            let sent = home.send_message(team, &text, &paths, &mentions, reply_to).await?;
             if json {
                 writeln!(out, "{}", display_json(serde_json::to_value(&sent)?))?;
             } else {
@@ -819,14 +839,17 @@ mod tests {
 
     #[test]
     fn send_and_fetch_arguments_take_their_flags_before_the_text() {
-        let (paths, json, text, mentions) = send_args(&["--attach", "a.png", "--attach", "b.txt", "--json", "hi", "--json"]).unwrap();
+        let SendArgs { paths, json, text, mentions, reply_to } = send_args(&["--attach", "a.png", "--attach", "b.txt", "--json", "hi", "--json"]).unwrap();
+        assert!(reply_to.is_none());
+        assert!(send_args(&["--reply-to"]).is_err());
+        assert!(send_args(&["--reply-to", "a", "--reply-to", "b", "hi"]).is_err());
         assert!(mentions.is_empty());
-        assert_eq!(send_args(&["--mention", "a", "--mention", "b", "hi"]).unwrap().3, ["a", "b"]);
+        assert_eq!(send_args(&["--mention", "a", "--mention", "b", "hi"]).unwrap().mentions, ["a", "b"]);
         assert!(send_args(&["--mention"]).is_err());
         assert_eq!(paths, vec![PathBuf::from("a.png"), PathBuf::from("b.txt")]);
         assert!(json);
         assert_eq!(text, "hi --json", "flags after the text are text");
-        assert_eq!(send_args(&["--attach", "a.png"]).unwrap().2, "");
+        assert_eq!(send_args(&["--attach", "a.png"]).unwrap().text, "");
         assert!(send_args(&["--attach"]).is_err());
         assert!(send_args(&["--json"]).is_err(), "no file and no text");
         assert_eq!(fetch_args(&[]).unwrap(), (None, None));
@@ -835,7 +858,7 @@ mod tests {
         for bad in [&["0"][..], &["x"], &["1", "2"], &["--out"]] {
             assert!(fetch_args(bad).is_err(), "{bad:?}");
         }
-        assert!(USAGE.contains("send <team> [--mention <member>]... [--attach <path>]... [--json] [<text>]"));
+        assert!(USAGE.contains("send <team> [--reply-to <id>] [--mention <member>]... [--attach <path>]... [--json] [<text>]"));
         assert!(USAGE.contains("fetch <team> <message id> [<index>] [--out <dir>] [--json]"));
         assert!(USAGE.contains("trust <team> [--attachments screen|trust]"));
         assert!(USAGE.contains("team_inbox, team_fetch and team_delete"));
@@ -1249,6 +1272,60 @@ mod tests {
         let (code, out, err) = settings(&["--attachments", "video"]);
         assert_eq!((code, out.as_str()), (SUCCESS, "attachments: image, file\n"), "{err}");
         assert!(err.starts_with("warning: the relay accepted the change, but its team info does not show it yet"), "{err}");
+    }
+
+    #[test]
+    fn team_thread_replies_preserve_the_root_and_immediate_parent() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root, a) = home_on(&front);
+        let b = Keys::generate();
+        let channel = members_fixture(&rt, &front, &root, &a, &b, &relay_key);
+        let home = root.to_str().unwrap();
+        let send = |args: &[&str]| {
+            let mut cmd = vec!["--home", home, "send", "crew", "--json"];
+            cmd.extend_from_slice(args);
+            let (code, out, err) = captured(&cmd);
+            assert_eq!(code, SUCCESS, "{out} {err}");
+            serde_json::from_str::<serde_json::Value>(&out).unwrap()["id"].as_str().unwrap().to_owned()
+        };
+        let first = send(&["topic"]);
+        let second = send(&["--reply-to", &first, "direct"]);
+        let who = b.public_key().to_hex();
+        let third = send(&["--mention", &who, "--reply-to", &second, "nested"]);
+        let (code, _, _) = captured(&["--home", home, "send", "crew", "--reply-to", &"0".repeat(64), "unknown"]);
+        assert_ne!(code, SUCCESS);
+
+        let h = Home::open(&root, &front).unwrap();
+        let rows = h.log("crew").unwrap();
+        assert_eq!(rows.len(), 3);
+        let json = h.entries_json(&rows).unwrap();
+        for ((s, _), entry) in rows.iter().zip(json.as_array().unwrap()) {
+            s.event.verify().unwrap();
+            let mut tags = vec![Tag::parse(["h", &channel]).unwrap()];
+            match s.event.content.as_str() {
+                "topic" => {
+                    assert!(entry.get("reply_to").is_none() && entry.get("thread_root").is_none());
+                }
+                "direct" => {
+                    tags.push(Tag::parse(["e", &first, "", "reply"]).unwrap());
+                    assert_eq!(entry["reply_to"], first);
+                    assert_eq!(entry["thread_root"], first);
+                }
+                "nested" => {
+                    tags.push(Tag::parse(["e", &first, "", "root"]).unwrap());
+                    tags.push(Tag::parse(["e", &second, "", "reply"]).unwrap());
+                    tags.push(Tag::parse(["p", &who]).unwrap());
+                    assert_eq!(entry["id"], third);
+                    assert_eq!(entry["reply_to"], second);
+                    assert_eq!(entry["thread_root"], first);
+                }
+                _ => panic!("unexpected post"),
+            }
+            assert!(s.event.tags.iter().eq(tags.iter()));
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

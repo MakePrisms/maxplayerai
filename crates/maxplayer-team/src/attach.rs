@@ -420,11 +420,11 @@ impl Home {
     /// team's setting before anything is uploaded, uploads them in order, then posts one message
     /// with an `imeta` per file. Without files, text is required as before.
     pub async fn send_with(&self, team: &str, text: &str, paths: &[PathBuf]) -> Result<Sent> {
-        self.send_mentioning(team, text, paths, &[]).await
+        self.send_message(team, text, paths, &[], None).await
     }
 
-    /// Like `send_with`, with explicit Buzz mentions of current members.
-    pub async fn send_mentioning(&self, team: &str, text: &str, paths: &[PathBuf], mentions: &[&str]) -> Result<Sent> {
+    /// Like `send_with`, with explicit Buzz mentions and an optional reply target.
+    pub async fn send_message(&self, team: &str, text: &str, paths: &[PathBuf], mentions: &[&str], reply_to: Option<&str>) -> Result<Sent> {
         if paths.len() > ta::MAX_PER_MESSAGE {
             return Err(format!("at most {} files per message", ta::MAX_PER_MESSAGE).into());
         }
@@ -434,6 +434,17 @@ impl Home {
         let state = self.load()?;
         let t = state.resolve(team)?.clone();
         let label = display_text(&t.name);
+        let mut tags = vec![Tag::parse(["h", t.channel.as_str()])?];
+        if let Some(id) = reply_to {
+            let parent = self.find_message(&t.channel, id)?;
+            if let Status::Withheld { state, .. } = self.status(&state, &parent) {
+                return Err(format!("reply target is withheld ({state})").into());
+            }
+            if let Some((root, _)) = parent.thread() {
+                tags.push(Tag::parse(["e", &root, "", "root"])?);
+            }
+            tags.push(Tag::parse(["e", &parent.event.id.to_hex(), "", "reply"])?);
+        }
         let owned: Vec<PathBuf> = paths.to_vec();
         let locals = tokio::task::spawn_blocking(move || owned.iter().map(|p| blossom::inspect(p)).collect::<std::result::Result<Vec<_>, String>>())
             .await??;
@@ -458,7 +469,6 @@ impl Home {
             }
             let http = self.http()?;
             let origin = self.media()?;
-            let mut tags = vec![Tag::parse(["h", t.channel.as_str()])?];
             if !mentions.is_empty() {
                 if t.open {
                     return Err("an open channel has no members to mention".into());
