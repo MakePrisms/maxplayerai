@@ -472,7 +472,7 @@ fn tools() -> Value {
                             "source": {"type":"string", "description":"Local regular file to snapshot"},
                             "path": {"type":"string", "description":"Relative path in the job input snapshot"}
                         }, "required": ["source", "path"] },
-                        "description": "Required input files, snapshotted before posting. Requires a targeted private job; no post-award input upload."
+                        "description": "Required input files, snapshotted before posting: a few individual files the task needs (a spec, a log, a sample). Requires a targeted private job; no post-award input upload. To give the seller a git repository, do NOT pack it into an archive input (.tar, .zip, ...); use contribution mode (base_local_path + target_repo_owner + target_repo_url + base_branch + base_oid), which uploads that commit to the job's own relay repository so the seller works on real history and the review sees only the seller's changes."
                     },
                     "untargeted": {
                         "type": "boolean",

@@ -91,6 +91,25 @@ pub(super) fn plan(
     model: &str,
     deadline: std::time::Instant,
 ) -> Result<Plan, String> {
+    plan_with_inputs(path, commit, base, &[], task, subject, model, deadline)
+}
+
+/// [`plan`] for a job whose authenticated task carries buyer input files. `inputs` comes only from
+/// the buyer-authored task content bound to the signed offer (`resolve_offer`), never from the
+/// delivery. A delivered file the buyer itself supplied, at the same path, byte for byte, is not the
+/// seller's change and is left out of the diff (see [`unchanged_inputs`]); anything else, a changed
+/// or re-moded input included, is reviewed as usual.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_with_inputs(
+    path: &Path,
+    commit: &str,
+    base: Option<&str>,
+    inputs: &[crate::private_content::Attachment],
+    task: &str,
+    subject: &Subject,
+    model: &str,
+    deadline: std::time::Instant,
+) -> Result<Plan, String> {
     let repo = git2::Repository::open_bare(path).map_err(|_| "input_unavailable")?;
     crate::private_content::repositories::check_object_quotas(&repo)
         .map_err(|_| "input_too_large")?;
@@ -126,8 +145,14 @@ pub(super) fn plan(
     let diff = repo
         .diff_tree_to_tree(baseline.as_ref(), Some(&tree), Some(&mut options))
         .map_err(|_| "input_unavailable")?;
+    let skip = unchanged_inputs(&repo, &diff, inputs, deadline)?;
+    let mut context =
+        json!({"task":task,"subject":subject,"base_commit":base,"delivered_commit":commit});
+    if !skip.is_empty() {
+        context["unchanged_buyer_inputs"] = json!(skip.len());
+    }
     let mut requests = Requests {
-        context: json!({"task":task,"subject":subject,"base_commit":base,"delivered_commit":commit}),
+        context,
         changes: vec![],
         file: private_spool()?,
         ranges: vec![],
@@ -138,26 +163,81 @@ pub(super) fn plan(
     if requests.state(&[])?.len() > 24 * 1024 {
         return Err("input_too_large".into());
     }
-    add_changes(&repo, &diff, &mut requests, None, deadline)?;
+    add_changes(&repo, &diff, &mut requests, None, &skip, deadline)?;
     if !requests.changes.is_empty() || requests.ranges.is_empty() {
         requests.flush()?;
     }
     Plan::prepared(requests.file, requests.ranges, model, deadline)
 }
 
+/// Indices of the deltas in `diff` that ADD a buyer input exactly as the buyer supplied it: the
+/// path is a manifest path, the mode is a plain file (`0o100644`, what every input is snapshotted
+/// as), and the blob's size and SHA-256 equal the manifest's. The manifest is authenticated buyer
+/// content, so a seller cannot widen this set: hiding a file needs its exact bytes at its exact
+/// path, which is the buyer's own input. A modified or deleted input, an input moved to another
+/// path or made executable, and every other file stay in the diff.
+fn unchanged_inputs(
+    repo: &git2::Repository,
+    diff: &git2::Diff<'_>,
+    inputs: &[crate::private_content::Attachment],
+    deadline: std::time::Instant,
+) -> Result<std::collections::BTreeSet<usize>, String> {
+    use sha2::{Digest, Sha256};
+    let mut skip = std::collections::BTreeSet::new();
+    if inputs.is_empty() {
+        return Ok(skip);
+    }
+    let odb = repo.odb().map_err(|_| "input_unavailable")?;
+    for (i, delta) in diff.deltas().enumerate() {
+        // Same deadline as `add_changes`: this pass hashes blobs too.
+        if std::time::Instant::now() >= deadline {
+            return Err("input_unavailable".into());
+        }
+        let new = delta.new_file();
+        if delta.status() != git2::Delta::Added
+            || new.mode() != git2::FileMode::Blob
+            || new.id().is_zero()
+        {
+            continue;
+        }
+        let Some(path) = new.path().and_then(Path::to_str) else {
+            continue;
+        };
+        let Some(input) = inputs.iter().find(|input| input.path == path) else {
+            continue;
+        };
+        let (len, kind) = odb
+            .read_header(new.id())
+            .map_err(|_| "input_unavailable")?;
+        if kind != git2::ObjectType::Blob || len as u64 != input.size_bytes {
+            continue;
+        }
+        verify_object(repo, new.id(), git2::ObjectType::Blob)?;
+        let blob = repo.find_blob(new.id()).map_err(|_| "input_unavailable")?;
+        if hex::encode(Sha256::digest(blob.content())) == input.sha256 {
+            skip.insert(i);
+        }
+    }
+    Ok(skip)
+}
 
 /// Every delta of `diff` as bounded change items. Symlinks, submodules, binary and non-UTF-8
-/// blobs fail closed. `against` names the parent for a team commit (one diff per parent).
+/// blobs fail closed. `against` names the parent for a team commit (one diff per parent). Deltas
+/// whose index is in `skip` (unchanged buyer inputs, [`unchanged_inputs`]) are left out.
 fn add_changes(
     repo: &git2::Repository,
     diff: &git2::Diff<'_>,
     requests: &mut Requests,
     against: Option<&str>,
+    skip: &std::collections::BTreeSet<usize>,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     for (i, delta) in diff.deltas().enumerate() {
         if std::time::Instant::now() >= deadline {
             return Err("input_unavailable".into());
+        }
+        if skip.contains(&i) {
+            continue;
         }
         for file in [delta.old_file(), delta.new_file()] {
             if file.id().is_zero() {
@@ -289,18 +369,20 @@ pub(super) fn team_plan(
         let diff = repo
             .diff_tree_to_tree(base.as_ref(), Some(&tree), Some(&mut options))
             .map_err(|_| "input_unavailable")?;
-        add_changes(&repo, &diff, &mut requests, parent.as_deref(), deadline)?;
+        add_changes(&repo, &diff, &mut requests, parent.as_deref(), &Default::default(), deadline)?;
     }
     requests.flush_rest()?;
     Plan::prepared(requests.file, requests.ranges, model, deadline)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn relay_plan(
     relay: &str,
     url: &str,
     branch: &str,
     commit: &str,
     base: Option<&str>,
+    inputs: &[crate::private_content::Attachment],
     task: &str,
     subject: &Subject,
     model: &str,
@@ -323,7 +405,7 @@ pub(super) fn relay_plan(
     )
     .map_err(|_| "input_unavailable")?;
     verify_fetched_tip(&repo, commit)?;
-    plan(&scratch.0, commit, base, task, subject, model, deadline)
+    plan_with_inputs(&scratch.0, commit, base, inputs, task, subject, model, deadline)
 }
 
 #[cfg(test)]
@@ -360,6 +442,157 @@ mod tests {
                 serde_json::from_str(body["state"].as_str().unwrap()).unwrap()
             })
             .collect()
+    }
+    fn input(path: &str, bytes: &[u8]) -> crate::private_content::Attachment {
+        use sha2::{Digest, Sha256};
+        crate::private_content::Attachment {
+            repo_id: "a".repeat(64),
+            commit_oid: "b".repeat(40),
+            path: path.into(),
+            size_bytes: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(bytes)),
+        }
+    }
+    fn plan_inputs(
+        dir: &Path,
+        tip: git2::Oid,
+        base: Option<git2::Oid>,
+        inputs: &[crate::private_content::Attachment],
+    ) -> Result<Plan, String> {
+        plan_with_inputs(
+            dir,
+            &tip.to_string(),
+            base.map(|b| b.to_string()).as_deref(),
+            inputs,
+            "task",
+            &super::super::tests::subject(),
+            "model",
+            std::time::Instant::now() + WINDOW,
+        )
+    }
+    const TAR: &[u8] = b"repo/\0\0\0binary tar bytes\xff";
+    #[test]
+    fn an_unchanged_binary_buyer_input_is_left_out_of_an_artifact_job_diff() {
+        // The incident: an inputs-only job has no base, so the delivery is diffed against the empty
+        // tree, and the buyer's own repo.tar used to fail the review as a "changed binary".
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let tip = commit(
+            &repo,
+            &[
+                ("repo.tar", TAR, 0o100644),
+                ("REPORT.md", b"SELLER_TEXT\n", 0o100644),
+            ],
+            None,
+        );
+        assert_eq!(plan_inputs(dir.path(), tip, None, &[]).unwrap_err(), "unsupported_input");
+        let p = plan_inputs(dir.path(), tip, None, &[input("repo.tar", TAR)]).unwrap();
+        let text = serde_json::to_string(&states(&p)).unwrap();
+        assert!(text.contains("+SELLER_TEXT"), "the seller's own file is still reviewed: {text}");
+        assert!(!text.contains("repo.tar"), "{text}");
+        assert_eq!(states(&p)[0]["context"]["unchanged_buyer_inputs"], 1);
+    }
+    #[test]
+    fn a_buyer_input_the_seller_changed_moved_or_made_executable_is_still_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let inputs = [input("repo.tar", TAR), input("notes.txt", b"BUYER_NOTE\n")];
+        // Changed bytes at the input path: the seller's file, not the buyer's.
+        let changed = commit(&repo, &[("repo.tar", b"\0tampered", 0o100644)], None);
+        assert_eq!(plan_inputs(dir.path(), changed, None, &inputs).unwrap_err(), "unsupported_input");
+        // The buyer's exact bytes under another name.
+        let moved = commit(&repo, &[("other.tar", TAR, 0o100644)], None);
+        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap_err(), "unsupported_input");
+        // The buyer's exact bytes, made executable.
+        let exec = commit(&repo, &[("repo.tar", TAR, 0o100755)], None);
+        assert_eq!(plan_inputs(dir.path(), exec, None, &inputs).unwrap_err(), "unsupported_input");
+        // A text input with one edited line shows up as the seller's addition.
+        let edited = commit(&repo, &[("notes.txt", b"SELLER_EDIT\n", 0o100644)], None);
+        let text =
+            serde_json::to_string(&states(&plan_inputs(dir.path(), edited, None, &inputs).unwrap()))
+                .unwrap();
+        assert!(text.contains("+SELLER_EDIT"), "{text}");
+    }
+    /// A commit of `files` at nested paths (the treebuilder helper above takes names only).
+    fn commit_paths(repo: &git2::Repository, files: &[(&str, &[u8], u32)]) -> git2::Oid {
+        let mut index = git2::Index::new().unwrap();
+        for (path, bytes, mode) in files {
+            index
+                .add(&git2::IndexEntry {
+                    ctime: git2::IndexTime::new(0, 0),
+                    mtime: git2::IndexTime::new(0, 0),
+                    dev: 0,
+                    ino: 0,
+                    mode: *mode,
+                    uid: 0,
+                    gid: 0,
+                    file_size: bytes.len() as u32,
+                    id: repo.blob(bytes).unwrap(),
+                    flags: 0,
+                    flags_extended: 0,
+                    path: path.as_bytes().to_vec(),
+                })
+                .unwrap();
+        }
+        let tree = repo.find_tree(index.write_tree_to(repo).unwrap()).unwrap();
+        let sig = git2::Signature::now("test", "test@example.test").unwrap();
+        repo.commit(None, &sig, &sig, "test", &tree, &[]).unwrap()
+    }
+    #[test]
+    fn a_symlink_case_variant_or_replaced_base_file_at_an_input_path_is_still_reviewed() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let inputs = [input("repo.tar", TAR)];
+        // A symlink whose target bytes equal the input: not a plain file, fails closed.
+        let link = commit(&repo, &[("repo.tar", TAR, 0o120000)], None);
+        assert_eq!(plan_inputs(dir.path(), link, None, &inputs).unwrap_err(), "unsupported_input");
+        // The input's bytes under a case variant of its path: exact path match only.
+        let case = commit(&repo, &[("Repo.tar", TAR, 0o100644)], None);
+        assert_eq!(plan_inputs(dir.path(), case, None, &inputs).unwrap_err(), "unsupported_input");
+        // Contribution base already holds a file at the input path and the seller replaces it with
+        // the input's bytes: a Modified delta, never skipped.
+        let base = commit(&repo, &[("repo.tar", b"BASE\n", 0o100644)], None);
+        let replaced = commit(&repo, &[("repo.tar", TAR, 0o100644)], Some(base));
+        assert_eq!(
+            plan_inputs(dir.path(), replaced, Some(base), &inputs).unwrap_err(),
+            "unsupported_input"
+        );
+    }
+    #[test]
+    fn a_delivery_of_only_unchanged_inputs_still_yields_one_reviewable_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let tip = commit_paths(&repo, &[("repo.tar", TAR, 0o100644), ("dir/fixture.bin", TAR, 0o100644)]);
+        let inputs = [input("repo.tar", TAR), input("dir/fixture.bin", TAR)];
+        let p = plan_inputs(dir.path(), tip, None, &inputs).unwrap();
+        let states = states(&p);
+        assert_eq!(states.len(), 1);
+        assert_eq!(states[0]["changes"], json!([]));
+        assert_eq!(states[0]["context"]["unchanged_buyer_inputs"], 2);
+        // A nested input path matches exactly too: the same bytes one directory over are reviewed.
+        let moved = commit_paths(&repo, &[("other/fixture.bin", TAR, 0o100644)]);
+        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap_err(), "unsupported_input");
+    }
+    #[test]
+    fn an_unchanged_buyer_input_is_left_out_of_a_contribution_diff_too() {
+        // Contribution + inputs: the seller's baseline is the pinned base plus the input files, a
+        // commit the offer does not name, so the diff runs against the base and the inputs show up
+        // as added. The manifest match drops them; the seller's edit to the base is reviewed.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let base = commit(&repo, &[("src.rs", b"fn old() {}\n", 0o100644)], None);
+        let tip = commit(
+            &repo,
+            &[
+                ("src.rs", b"fn new() {}\n", 0o100644),
+                ("fixture.bin", TAR, 0o100644),
+            ],
+            Some(base),
+        );
+        let p = plan_inputs(dir.path(), tip, Some(base), &[input("fixture.bin", TAR)]).unwrap();
+        let text = serde_json::to_string(&states(&p)).unwrap();
+        assert!(text.contains("+fn new() {}") && text.contains("-fn old() {}"), "{text}");
+        assert!(!text.contains("fixture.bin"), "{text}");
     }
     #[test]
     fn diff_includes_add_edit_delete_modes_but_not_unchanged_files() {

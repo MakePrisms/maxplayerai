@@ -732,7 +732,7 @@ async fn snapshot(
                 if let Some(path) = path {
                     diff::plan(&path, &commit, base.as_deref(), &task, &subject, &model, deadline)
                 } else {
-                    diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &task, &subject, &model, &keys, deadline)
+                    diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &[], &task, &subject, &model, &keys, deadline)
                 }
             })
             .await
@@ -2420,12 +2420,16 @@ async fn private_snapshot(
             let relay = config.relay.clone(); let commit = commit.clone(); let keys = keys.clone();
             let path = config.repositories.get(&url).cloned();
             let base = resolved.contribution.as_ref().map(|c| c.base_oid.clone());
+            // Buyer input files from the authenticated task (bound to the signed offer above). The
+            // seller's work starts from a commit of exactly these files, so a delivery carries them;
+            // unchanged ones are the buyer's, not the seller's change, and stay out of the diff.
+            let inputs = resolved.attachments.clone();
             let task = resolved.offer.task.clone();
             let subject = bundle.subject.clone();
             let model = config.model.clone();
             return tokio::task::spawn_blocking(move || {
-                if let Some(path) = path { diff::plan(&path, &commit, base.as_deref(), &task, &subject, &model, deadline) }
-                else { diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &task, &subject, &model, &keys, deadline) }
+                if let Some(path) = path { diff::plan_with_inputs(&path, &commit, base.as_deref(), &inputs, &task, &subject, &model, deadline) }
+                else { diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &inputs, &task, &subject, &model, &keys, deadline) }
             }).await.map_err(|_| "input_unavailable")?;
         }
     }
