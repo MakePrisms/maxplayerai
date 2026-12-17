@@ -123,13 +123,14 @@ pub(super) fn tools() -> Vec<Value> {
             "inputSchema": {"type": "object", "properties": {
                 "team": team.clone(),
                 "text": {"type": "string", "description": "The message, 1-8000 characters (optional when attach is given)."},
+                "reply_to": {"type": "string", "description": "To continue a Buzz thread, pass the id of the delivered team message you are answering. Omit for a new topic."},
                 "mentions": {"type": "array", "items": {"type": "string"},
                     "description": "Mention the person or agent addressed (member npub, hex key or unique name), especially for questions, replies and completion reports. Omit for broadcasts."},
                 "attach": {"type": "array", "maxItems": 4, "items": {"type": "string"},
                     "description": "Up to 4 absolute file paths to attach, in order."}},
                 "required": ["team"], "additionalProperties": false}}),
         json!({"name": "team_inbox",
-            "description": format!("Check the relay for new messages in your teams and follows, screen each, and return those not shown before, oldest first, marking them shown: result = the rows `maxplayer team inbox --json` prints, {{team, label, id, from, from_name, from_is_me, at, text, attachments, attachments_trust}} for a delivered message (attachments and attachments_trust only when it has files: attachments = [{{index, type, mime, size, sha256, filename, dim, allowed, screening}}]; get the files with team_fetch) or {{team, label, id, from, from_name, from_is_me, at, withheld, unsafe_ppm, threshold_ppm, verdict}} (no text) for a withheld one. from is the sender's key, the only proof of who sent it; from_name (the member's own label, not proof) comes from the last member list read and is null when unknown; from_is_me marks your own message. warning is set when the relay could not be checked; removed lists the teams ({{team, label}}) that left your team list because the relay says you are no longer in them (deleted, or you were removed); incomplete: true means the check stopped at its time budget and more may be waiting, so call again. With teams, only those teams' rows are returned and marked shown; other teams' rows stay unread, for another agent that reads this home (several bots on one key each pass their own teams). {UNTRUSTED}"),
+            "description": format!("Check the relay for new messages in your teams and follows, screen each, and return those not shown before, oldest first, marking them shown: result = the rows `maxplayer team inbox --json` prints, {{team, label, id, from, from_name, from_is_me, at, text, reply_to, thread_root, attachments, attachments_trust}} for a delivered message (reply_to and thread_root only on replies; attachments and attachments_trust only when it has files: attachments = [{{index, type, mime, size, sha256, filename, dim, allowed, screening}}]; get the files with team_fetch) or {{team, label, id, from, from_name, from_is_me, at, withheld, unsafe_ppm, threshold_ppm, verdict}} (no text) for a withheld one. from is the sender's key, the only proof of who sent it; from_name (the member's own label, not proof) comes from the last member list read and is null when unknown; from_is_me marks your own message. warning is set when the relay could not be checked; removed lists the teams ({{team, label}}) that left your team list because the relay says you are no longer in them (deleted, or you were removed); incomplete: true means the check stopped at its time budget and more may be waiting, so call again. With teams, only those teams' rows are returned and marked shown; other teams' rows stay unread, for another agent that reads this home (several bots on one key each pass their own teams). {UNTRUSTED}"),
             "inputSchema": {"type": "object", "properties": {
                 "teams": {"type": "array", "minItems": 1, "maxItems": 50, "items": {"type": "string"},
                     "description": "Only these teams (label, channel id or id prefix, or a followed channel id). Omitted: every team and follow."}},
@@ -154,7 +155,7 @@ fn arguments(tool: &str, arguments: &Value) -> Result<Map<String, Value>, String
         "team_create" => (&["name", "open"], &["name"]),
         "team_invite" => (&["team", "npub", "link"], &["team"]),
         "team_join" => (&["uuid", "link", "name"], &[]),
-        "team_send" => (&["team", "text", "attach", "mentions"], &["team"]),
+        "team_send" => (&["team", "text", "attach", "mentions", "reply_to"], &["team"]),
         "team_fetch" => (&["team", "message", "index"], &["team", "message"]),
         "team_members" => (&["team"], &["team"]),
         "team_settings" => (&["team"], &["team"]),
@@ -355,7 +356,7 @@ pub(super) async fn run(
                 .unwrap_or_default();
             let mentions: Vec<_> = args.get("mentions").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
             let sent = team
-                .send_mentioning(arg("team").unwrap_or_default(), arg("text").unwrap_or_default(), &paths, &mentions)
+                .send_message(arg("team").unwrap_or_default(), arg("text").unwrap_or_default(), &paths, &mentions, arg("reply_to"))
                 .await
                 .map_err(text)?;
             serde_json::to_value(&sent).map_err(text)
@@ -507,6 +508,8 @@ mod attachment_tests {
         assert!(ok("team_send", json!({"team": "crew", "attach": ["/tmp/a.png"]})).is_ok(), "attach without text");
         assert!(ok("team_send", json!({"team": "crew", "text": "hi"})).is_ok());
         assert!(ok("team_send", json!({"team": "crew", "text": "hi", "mentions": ["alice"]})).is_ok());
+        assert!(ok("team_send", json!({"team": "crew", "text": "hi", "reply_to": "a".repeat(64)})).is_ok());
+        assert!(ok("team_send", json!({"team": "crew", "text": "hi", "reply_to": 1})).is_err());
         for bad in [json!("alice"), json!(["alice", 1])] {
             assert!(ok("team_send", json!({"team": "crew", "text": "hi", "mentions": bad})).is_err());
         }
