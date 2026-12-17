@@ -795,7 +795,7 @@ pub async fn test(
         };
         let result = send::post(
             &record.url,
-            routine::body(&payload),
+            routine::body(&payload, false),
             Auth::RoutineToken {
                 token: &token,
                 header: extra,

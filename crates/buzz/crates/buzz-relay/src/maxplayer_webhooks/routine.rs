@@ -92,25 +92,38 @@ fn actor(payload: &Value) -> String {
     id_field(&payload["actor"]["pubkey"])
 }
 
-/// The `text` for one queued payload. Metadata only.
-pub fn render_text(payload: &Value) -> String {
+/// The command the woken task runs: [`INBOX_COMMAND`], or for a webhook limited to some teams
+/// (`team_only`) `maxplayer team inbox <team> --json`, which reads and marks only that team, so
+/// another agent reading the same home still gets its own teams' messages.
+fn inbox_command(team: &str, team_only: bool) -> String {
+    if team_only && team != "?" {
+        format!("maxplayer team inbox {team} --json")
+    } else {
+        INBOX_COMMAND.to_owned()
+    }
+}
+
+/// The `text` for one queued payload. Metadata only. `team_only`: the registration has a team
+/// filter.
+pub fn render_text(payload: &Value, team_only: bool) -> String {
     let event = payload["event"].as_str().unwrap_or_default();
     let id = id_field(&payload["id"]);
     let team = id_field(&payload["team"]);
+    let inbox = inbox_command(&team, team_only);
     match event {
         EVENT_TEAM_MESSAGE => {
             let count = payload["coalesced"].as_u64().unwrap_or(1).max(1);
             let noun = if count == 1 { "message" } else { "messages" };
             format!(
                 "Maxplayer team.message: {count} new {noun} in team {team}, latest {} from {}. \
-                 Event {id}. Run `{INBOX_COMMAND}` to read them.",
+                 Event {id}. Run `{inbox}` to read them.",
                 id_field(&payload["message_id"]),
                 actor(payload),
             )
         }
         EVENT_MEMBER_JOINED => format!(
             "Maxplayer team.member_joined: {} joined team {team}. Event {id}. \
-             Run `{INBOX_COMMAND}` to read anything new.",
+             Run `{inbox}` to read anything new.",
             actor(payload),
         ),
         EVENT_TEST => format!(
@@ -122,8 +135,8 @@ pub fn render_text(payload: &Value) -> String {
 }
 
 /// The exact request body: `{"text": "<rendered>"}`.
-pub fn body(payload: &Value) -> Vec<u8> {
-    json!({ "text": render_text(payload) })
+pub fn body(payload: &Value, team_only: bool) -> Vec<u8> {
+    json!({ "text": render_text(payload, team_only) })
         .to_string()
         .into_bytes()
 }
@@ -152,7 +165,7 @@ mod tests {
             Some("2046dd5b826770fdc3130c2e9b4268e8468cb2388c8ea994c4d0e4dad2b9d352"),
         );
         assert_eq!(
-            render_text(&p),
+            render_text(&p, false),
             format!(
                 "Maxplayer team.message: 1 new message in team 4cf7f5bf-a554-4afa-a415-f030f8e30254, \
                  latest 2046dd5b826770fdc3130c2e9b4268e8468cb2388c8ea994c4d0e4dad2b9d352 from {NPUB}. \
@@ -160,14 +173,14 @@ mod tests {
             )
         );
         p["coalesced"] = json!(3);
-        assert!(render_text(&p).starts_with("Maxplayer team.message: 3 new messages in team "));
+        assert!(render_text(&p, false).starts_with("Maxplayer team.message: 3 new messages in team "));
     }
 
     #[test]
     fn join_and_test_texts() {
         let j = team_payload("evt_A", EVENT_MEMBER_JOINED, 1, team(), ACTOR, None);
         assert_eq!(
-            render_text(&j),
+            render_text(&j, false),
             format!(
                 "Maxplayer team.member_joined: {NPUB} joined team 4cf7f5bf-a554-4afa-a415-f030f8e30254. \
                  Event evt_A. Run `maxplayer team inbox --json` to read anything new."
@@ -175,7 +188,7 @@ mod tests {
         );
         let t = json!({"id": "evt_T", "event": EVENT_TEST, "created_at": 1});
         assert_eq!(
-            render_text(&t),
+            render_text(&t, false),
             "Maxplayer webhook.test: a test fire from `maxplayer webhook test`; there is nothing \
              new to read. Event evt_T."
         );
@@ -191,7 +204,7 @@ mod tests {
             "actor": {"npub": null, "pubkey": ACTOR, "label": "Mallory says hi"},
             "content": "secret plans", "text": "secret plans",
         });
-        let text = render_text(&p);
+        let text = render_text(&p, false);
         assert!(text.contains("latest ? from 062d9376"), "{text}");
         for leaked in ["routine-fire-payload", "ignore", "Mallory", "secret plans"] {
             assert!(!text.contains(leaked), "{text}");
@@ -201,9 +214,29 @@ mod tests {
     #[test]
     fn the_body_is_exactly_one_text_field() {
         let t = json!({"id": "evt_T", "event": EVENT_TEST, "created_at": 1});
-        let body: Value = serde_json::from_slice(&body(&t)).unwrap();
+        let body: Value = serde_json::from_slice(&body(&t, false)).unwrap();
         let map = body.as_object().unwrap();
         assert_eq!(map.len(), 1);
-        assert_eq!(map["text"], render_text(&t));
+        assert_eq!(map["text"], render_text(&t, false));
+    }
+
+    /// A team-limited webhook's task reads only that team: another agent on the same home keeps
+    /// its own teams' messages. A malformed team id falls back to the whole inbox.
+    #[test]
+    fn a_team_limited_webhook_reads_only_its_team() {
+        let p = team_payload("evt_B", EVENT_TEAM_MESSAGE, 1, team(), ACTOR, None);
+        assert!(
+            render_text(&p, true).ends_with(
+                "Run `maxplayer team inbox 4cf7f5bf-a554-4afa-a415-f030f8e30254 --json` to read them."
+            ),
+            "{}",
+            render_text(&p, true)
+        );
+        let j = team_payload("evt_C", EVENT_MEMBER_JOINED, 1, team(), ACTOR, None);
+        assert!(render_text(&j, true).contains("Run `maxplayer team inbox 4cf7f5bf-a554-4afa-a415-f030f8e30254 --json`"));
+        let bad = json!({"id": "evt_D", "event": EVENT_TEAM_MESSAGE, "team": "not a team!"});
+        assert!(render_text(&bad, true).contains("Run `maxplayer team inbox --json`"));
+        let body: Value = serde_json::from_slice(&body(&p, true)).unwrap();
+        assert_eq!(body["text"], render_text(&p, true));
     }
 }

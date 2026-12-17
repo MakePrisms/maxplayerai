@@ -489,7 +489,7 @@ async fn deliver_routine(
             return None;
         }
     };
-    let body = routine::body(&delivery.payload);
+    let body = routine::body(&delivery.payload, delivery.teams.is_some());
     let auth = Auth::RoutineToken {
         token: &token,
         header: extra.as_ref().map(|(n, v)| (n.as_str(), v.as_str())),
