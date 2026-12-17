@@ -90,6 +90,16 @@ pub(crate) async fn prepare(
     id: &str,
     answer: &str,
 ) -> Result<()> {
+    prepare_at(home, signer, id, answer, Timestamp::now()).await
+}
+
+pub(super) async fn prepare_at(
+    home: &MaxplayerHome,
+    signer: &SignerHandle,
+    id: &str,
+    answer: &str,
+    now: Timestamp,
+) -> Result<()> {
     let cfg = &home.config.privacy;
     let pin = cfg.buzz_buyer_pubkey.clone().zip(cfg.buzz_handle.clone());
     let seller = signer.public_key_hex();
@@ -103,7 +113,6 @@ pub(crate) async fn prepare(
     if tags.get("discovery") != Some("targeted") {
         return Ok(());
     }
-    let now = Timestamp::now();
     let task = ctx.accept_content(&offer, &offer, None, None, None, now.as_secs())?;
     if task.body().buzz_question_v1.is_none() {
         return Ok(());
@@ -120,6 +129,7 @@ pub(crate) async fn prepare(
         .store
         .selection(id)?
         .ok_or(Error("missing Buzz award"))?;
+    pc::lifecycle::validate_selection(&offer, &claim, &award, &ctx.policy.host)?;
     if claim.pubkey != route.seller {
         return Err(Error("wrong Buzz award"));
     }
@@ -145,9 +155,11 @@ pub(crate) async fn prepare(
             .map_err(|_| Error("invalid saved Buzz reply"))?
             .created_at
     } else {
-        now
+        // binding already bounded the signed start to now + 15s and
+        // checked the deadline. Never backdate before buyer admission.
+        now.max(offer.created_at)
     };
-    if at < offer.created_at || at > now {
+    if at < offer.created_at || at > now.max(offer.created_at) {
         return Err(Error("invalid Buzz signing time"));
     }
     route

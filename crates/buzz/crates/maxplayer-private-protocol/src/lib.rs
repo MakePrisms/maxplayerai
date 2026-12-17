@@ -327,7 +327,7 @@ impl ContentBody {
             contribution.validate(&self.job_id)?;
         }
         if let Some(json) = &self.buzz_question_v1 {
-            if self.kind != ContentType::Task || !self.attachments.is_empty()
+            if self.kind != ContentType::Task || self.revision != 0 || !self.attachments.is_empty()
                 || self.contribution.is_some() || json.is_empty() || json.len() > 16384
                 || self.text.len() > 4096 {
                 return Err(Error("invalid Buzz task"));
