@@ -225,6 +225,9 @@ pub struct ContentBody {
     /// Preserve exact bytes (including signature) for content-intent equality.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub buzz_reply_v1: Option<String>,
+    /// Signed original question, carried only in a private initial task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buzz_question_v1: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -322,6 +325,13 @@ impl ContentBody {
         }
         if let Some(contribution) = &self.contribution {
             contribution.validate(&self.job_id)?;
+        }
+        if let Some(json) = &self.buzz_question_v1 {
+            if self.kind != ContentType::Task || !self.attachments.is_empty()
+                || self.contribution.is_some() || json.is_empty() || json.len() > 16384
+                || self.text.len() > 4096 {
+                return Err(Error("invalid Buzz task"));
+            }
         }
         if let Some(json) = &self.buzz_reply_v1 {
             if self.kind != ContentType::Answer || self.revision != 0
@@ -440,7 +450,7 @@ impl PreparedContent {
                 return Err(Error("missing content field"));
             }
         }
-        for key in ["requested_output", "dispatch", "contribution", "buzz_reply_v1"] {
+        for key in ["requested_output", "dispatch", "contribution", "buzz_reply_v1", "buzz_question_v1"] {
             if object.get(key).is_some_and(serde_json::Value::is_null) {
                 return Err(Error("null optional content field"));
             }

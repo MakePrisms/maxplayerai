@@ -223,6 +223,7 @@ impl FreeBuyer {
             || tags.get("visibility") != Some("private")
             || tags.get("discovery") != Some("targeted")
             || !only_seller(&tags, scope.seller)
+            || task.body().buzz_question_v1.as_deref() != Some(q.original.as_str())
             || task.body().text != q.prompt
             || !task.body().attachments.is_empty()
         {

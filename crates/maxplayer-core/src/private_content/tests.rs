@@ -14,6 +14,7 @@ pub(super) fn body() -> ContentBody {
     recipients.sort();
     ContentBody {
         buzz_reply_v1: None,
+        buzz_question_v1: None,
         schema: BODY_SCHEMA.into(),
         job_id: "10".repeat(32),
         offer_id: None,

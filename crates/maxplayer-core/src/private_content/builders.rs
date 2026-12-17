@@ -25,6 +25,21 @@ pub fn prepare_offer(
     options: OfferOptions<'_>,
     host: &HostPolicy,
 ) -> Result<PreparedOffer> {
+    prepare_with_question(keys, request, options, host, None)
+}
+
+pub(crate) fn prepare_with_question(
+    keys: &Keys,
+    request: &OfferDraft,
+    options: OfferOptions<'_>,
+    host: &HostPolicy,
+    buzz_question_v1: Option<String>,
+) -> Result<PreparedOffer> {
+    if buzz_question_v1.is_some() && (options.visibility != Visibility::Private
+        || request.seller_pubkey.is_none() || !request.payment_mode.is_free()
+        || request.amount_sats != 0) {
+        return Err(Error("Buzz requires a free private targeted offer"));
+    }
     super::require_hex(options.job_id, 32)?;
     super::require_hex(options.service, 32)?;
     let targeted = request.seller_pubkey.is_some();
@@ -121,6 +136,7 @@ pub fn prepare_offer(
         recipients.dedup();
         let body = ContentBody {
             buzz_reply_v1: None,
+            buzz_question_v1,
             schema: BODY_SCHEMA.into(),
             job_id: options.job_id.into(),
             offer_id: None,

@@ -33,6 +33,7 @@ pub struct Question {
     scope: Association,
     id: EventId,
     prompt: String,
+    original: String,
     admitted: Timestamp,
 }
 impl Association {
@@ -69,53 +70,12 @@ impl Association {
         beat: &Event,
         now: Timestamp,
     ) -> Result<Question> {
-        let t = now.as_secs();
-        if origin != self.community
-            || self.member == self.seller
-            || q.pubkey != self.member
-            || q.kind.as_u16() != TEAM_MESSAGE_KIND
-            || q.content.len() > 4096
-            || q.created_at.as_secs() < t.saturating_sub(60)
-            || q.created_at.as_secs() > t.saturating_add(15)
-            || self.handle.is_empty()
-            || self
-                .handle
-                .chars()
-                .any(|c| c.is_whitespace() || c.is_control() || c == '@')
-            || q.verify().is_err()
-        {
-            return Err(Error("invalid Buzz question"));
+        if origin != self.community {
+            return Err(Error("invalid Buzz origin"));
         }
-        let mut channel = false;
-        let mut addressed = false;
-        let mut label = false;
-        let mut ms = false;
-        let mut client = false;
-        for tag in q.tags.iter() {
-            match tag.as_slice() {
-                [k, v] if k == "h" && !channel && v == &self.channel.to_string() => channel = true,
-                [k, v] if k == "p" && !addressed && v == &self.seller.to_hex() => addressed = true,
-                // Stock Buzz may attach display metadata. It can never replace a p tag.
-                [k, v, _] if k == "mention" && !label && v == &self.seller.to_hex() => label = true,
-                [k, v] if k == "ms" && !ms && v.parse::<u64>().is_ok() => ms = true,
-                [k, v] if k == "client-id" && !client && !v.is_empty() && v.len() <= 128 => {
-                    client = true
-                }
-                _ => return Err(Error("unexpected Buzz routing tag")),
-            }
-        }
-        let prompt = q
-            .content
-            .strip_prefix('@')
-            .and_then(|s| s.strip_prefix(&self.handle))
-            .map(|s| s.strip_prefix(':').unwrap_or(s))
-            .and_then(|s| s.strip_prefix(char::is_whitespace))
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && !s.split_whitespace().any(|w| w.starts_with('@')))
-            .ok_or(Error("expected one explicit Buzz mention"))?;
-        if !channel
-            || !addressed
-            || beat.pubkey != self.seller
+        let prompt =
+            addressed_prompt(q, self.member, self.seller, self.channel, &self.handle, now)?;
+        if beat.pubkey != self.seller
             || !picker::available(beat, now)
             || !delivery::advertised(&crate::job_lifecycle::event_to_draft(beat))
         {
@@ -125,9 +85,66 @@ impl Association {
             scope: self.clone(),
             id: q.id,
             prompt: prompt.into(),
+            original: serde_json::to_string(q).map_err(|_| Error("invalid Buzz question"))?,
             admitted: now,
         })
     }
+}
+
+pub(super) fn addressed_prompt<'a>(
+    q: &'a Event,
+    member: PublicKey,
+    seller: PublicKey,
+    channel_id: Uuid,
+    handle: &str,
+    now: Timestamp,
+) -> Result<&'a str> {
+    let t = now.as_secs();
+    if member == seller
+        || q.pubkey != member
+        || q.kind.as_u16() != TEAM_MESSAGE_KIND
+        || q.content.len() > 4096
+        || q.created_at.as_secs() < t.saturating_sub(60)
+        || q.created_at.as_secs() > t.saturating_add(15)
+        || handle.is_empty()
+        || handle
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '@')
+        || q.verify().is_err()
+    {
+        return Err(Error("invalid Buzz question"));
+    }
+    let mut channel = false;
+    let mut addressed = false;
+    let mut label = false;
+    let mut ms = false;
+    let mut client = false;
+    for tag in q.tags.iter() {
+        match tag.as_slice() {
+            [k, v] if k == "h" && !channel && v == &channel_id.to_string() => channel = true,
+            [k, v] if k == "p" && !addressed && v == &seller.to_hex() => addressed = true,
+            // Stock Buzz may attach display metadata. It can never replace a p tag.
+            [k, v, _] if k == "mention" && !label && v == &seller.to_hex() => label = true,
+            [k, v] if k == "ms" && !ms && v.parse::<u64>().is_ok() => ms = true,
+            [k, v] if k == "client-id" && !client && !v.is_empty() && v.len() <= 128 => {
+                client = true
+            }
+            _ => return Err(Error("unexpected Buzz routing tag")),
+        }
+    }
+    let prompt = q
+        .content
+        .strip_prefix('@')
+        .and_then(|s| s.strip_prefix(handle))
+        .map(|s| s.strip_prefix(':').unwrap_or(s))
+        .and_then(|s| s.strip_prefix(char::is_whitespace))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.split_whitespace().any(|w| w.starts_with('@')))
+        .ok_or(Error("expected one explicit Buzz mention"))?;
+    if !channel || !addressed {
+        return Err(Error("missing Buzz recipient"));
+    }
+    Ok(prompt)
 }
 
 impl Question {
@@ -136,8 +153,7 @@ impl Question {
     }
 
     /// Prepare once for the durable outbox, never regenerate on retry. This
-    /// prepares the marketplace task only; separate private route negotiation
-    /// is required before dispatch. No transcript or channel data in model text.
+    /// prepares the marketplace task only; the signed original stays inside the encrypted task. No transcript or channel data in model text.
     pub fn prepare(
         &self,
         current: &Association,
@@ -159,7 +175,7 @@ impl Question {
         )
         .with_payment_mode(PaymentMode::None)
         .accepting_delivery(["inline"]);
-        builders::prepare_offer(
+        builders::prepare_with_question(
             keys,
             &draft,
             builders::OfferOptions {
@@ -171,6 +187,7 @@ impl Question {
                 contribution: None,
             },
             &policy.host,
+            Some(self.original.clone()),
         )
     }
 
@@ -214,7 +231,8 @@ impl Question {
                 .as_deref()
                 .ok_or(Error("missing private Buzz task"))?,
         )?;
-        if task.body().text != self.prompt
+        if task.body().buzz_question_v1.as_deref() != Some(self.original.as_str())
+            || task.body().text != self.prompt
             || !task.body().attachments.is_empty()
             || verified.answer.as_deref() != Some(reviewed_text)
         {

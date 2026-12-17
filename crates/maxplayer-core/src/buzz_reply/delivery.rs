@@ -170,6 +170,7 @@ mod tests {
             recipients,
             text: "secret answer".into(),
             buzz_reply_v1: None,
+            buzz_question_v1: None,
             requested_output: None,
             dispatch: None,
             attachments: vec![],

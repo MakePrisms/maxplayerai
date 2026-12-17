@@ -34,7 +34,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
     let s = &f.scope;
     let mut ctx = ContentContext::open(&home, &seller).unwrap();
     let policy = &ctx.policy;
-    let offer = q
+    let prepared = q
         .prepare(
             s,
             &f.buyer,
@@ -42,8 +42,32 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
             &"31".repeat(32),
             Timestamp::from(f.now.as_secs() + 300),
         )
+        .unwrap();
+    let offer = prepared.event;
+    let task = prepared.task.unwrap();
+    assert!(!serde_json::to_string(&offer)
         .unwrap()
-        .event;
+        .contains(&q.id().to_hex()));
+    let wrapped =
+        crate::private_content::transport::wrap(&f.buyer, s.seller, task.envelope().into())
+            .await
+            .unwrap();
+    let incoming = signer
+        .unwrap_private_content(wrapped)
+        .await
+        .unwrap()
+        .unwrap();
+    ctx.stage(&incoming, f.now.as_secs()).unwrap();
+    assert!(ctx.resolve_offer(&offer, f.now.as_secs()).is_err());
+    home.config.privacy.buzz_buyer_pubkey = Some(Keys::generate().public_key().to_hex());
+    home.config.privacy.buzz_handle = Some(s.handle.clone());
+    let mut wrong = ContentContext::open(&home, &seller).unwrap();
+    assert!(wrong.resolve_offer(&offer, f.now.as_secs()).is_err());
+    home.config.privacy.buzz_buyer_pubkey = Some(s.buyer.to_hex());
+    let mut ctx = ContentContext::open(&home, &seller).unwrap();
+    let executable = ctx.resolve_offer(&offer, f.now.as_secs()).unwrap();
+    assert_eq!(executable.offer.task, "private question");
+    let policy = &ctx.policy;
     let id = offer.id.to_hex();
     let buyer = s.buyer.to_hex();
     let local = gateway::claim_draft(
@@ -84,10 +108,19 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         offer: offer.id,
         turn: std::num::NonZeroU32::MIN,
     };
-    let signed = binding
-        .prepare_private_answer(&signer, &mut ctx.store, body.clone(), f.now)
-        .await
+    drop(ctx);
+    use crate::buzz_reply::route;
+    route::prepare(&home, &signer, &id, "42").await.unwrap();
+    route::prepare(&home, &signer, &id, "42").await.unwrap();
+    assert!(route::prepare(&home, &signer, &id, "other").await.is_err());
+    let ctx = ContentContext::open(&home, &seller).unwrap();
+    let signed = ctx
+        .store
+        .saved_intent(&format!("answer:{id}"))
+        .unwrap()
         .unwrap();
+    let reply: Event = serde_json::from_str(signed.body().buzz_reply_v1.as_ref().unwrap()).unwrap();
+    assert!(binding.verifies(&reply, "42", f.now, Timestamp::now()));
     drop(ctx);
     let mut receipt = ReceiptPreimage {
         protocol: ReceiptProtocol::V1,
@@ -128,6 +161,20 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
             .get("content-commitment"),
         Some(signed.commitment())
     );
+    privacy::record_publication(&home, &seller, &event).unwrap();
+    let ctx = ContentContext::open(&home, &seller).unwrap();
+    let copies = ctx.store.pending(&seller, 10).unwrap();
+    let copy = copies.iter().find(|c| c.recipient == buyer).unwrap();
+    assert!(copy.content.envelope() == signed.envelope());
+    let encrypted = signer
+        .wrap_private_content(copy.content.clone(), buyer)
+        .await
+        .unwrap()
+        .unwrap();
+    let opened = crate::private_content::transport::unwrap_content(&f.buyer, &encrypted)
+        .await
+        .unwrap();
+    assert!(opened.envelope() == signed.envelope());
     let mut changed = draft;
     changed.content = "43".into();
     assert!(privacy::project(&home, &seller, &id, changed, None).is_err());

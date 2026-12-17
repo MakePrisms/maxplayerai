@@ -14,6 +14,7 @@ pub struct ContentContext {
     pub policy: Policy,
     pub store: ContentStore,
     recipient: String,
+    buzz_pin: Option<(String, String)>,
 }
 impl ContentContext {
     pub fn open(home: &MaxplayerHome, recipient: &str) -> Result<Self> {
@@ -24,6 +25,8 @@ impl ContentContext {
             policy,
             store,
             recipient: recipient.into(),
+            buzz_pin: home.config.privacy.buzz_buyer_pubkey.clone()
+                .zip(home.config.privacy.buzz_handle.clone()),
         })
     }
     pub fn recipient(&self) -> &str {
@@ -47,6 +50,14 @@ impl ContentContext {
         } else {
             None
         };
+        if let Some(task) = content.as_ref() {
+            if task.body().buzz_question_v1.is_some()
+                && super::wire::validate_private(offer, &self.policy.host)?.participants.contains(&self.recipient) {
+                crate::buzz_reply::route::binding(
+                    offer, task, &self.policy, &self.recipient, self.buzz_pin.as_ref(), now,
+                )?;
+            }
+        }
         super::lifecycle::resolve_offer(
             offer,
             content.as_ref(),
