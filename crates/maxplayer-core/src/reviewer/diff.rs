@@ -163,13 +163,17 @@ pub(super) fn plan_with_inputs(
     if requests.state(&[])?.len() > 24 * 1024 {
         return Err("input_too_large".into());
     }
-    let mut paths = Vec::new();
-    add_changes(&repo, &diff, &mut requests, None, &skip, Some(&mut paths), deadline)?;
+    let mut assets = GitAssets::default();
+    add_changes(&repo, &diff, &mut requests, None, &skip, Some(&mut assets), deadline)?;
     if !requests.changes.is_empty() || requests.ranges.is_empty() {
         requests.flush()?;
     }
     let mut plan = Plan::prepared(requests.file, requests.ranges, model, deadline)?;
-    plan.unscreened_paths = paths;
+    if !assets.paths.is_empty() || assets.coverage != AssetCoverage::default() {
+        plan.coverage = Some(assets.coverage);
+        plan.media = assets.media;
+        plan.unscreened_paths = assets.paths;
+    }
     Ok(plan)
 }
 
@@ -224,6 +228,53 @@ fn unchanged_inputs(
     Ok(skip)
 }
 
+#[derive(Default)]
+struct GitAssets {
+    coverage: AssetCoverage,
+    paths: Vec<String>,
+    media: Vec<assets::Media>,
+    retained: usize,
+}
+
+impl GitAssets {
+    fn add(&mut self, file: &git2::DiffFile<'_>, bytes: &[u8], side: &str, requests: &Requests) -> Result<Value, String> {
+        let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
+        let mut info = json!({"oid":file.id().to_string()});
+        let executable = file.mode() == git2::FileMode::BlobExecutable;
+        let paths = if let Some(mime) = assets::git_mime(bytes) {
+            let context = json!({"git":requests.context, "path":path, "side":side, "mime":mime});
+            let media = assets::Media::git(bytes, &mime, context, requests.deadline)?;
+            self.retained += media.size();
+            if self.retained > 32 * 1024 * 1024 {
+                return Err("input_too_large".into());
+            }
+            info["screened"] = media.manifest();
+            self.media.push(media);
+            &mut self.coverage.screened
+        } else if fonts::recognized(bytes) {
+            fonts::validate(bytes, requests.deadline)?;
+            info["validated"] = json!("ots");
+            &mut self.coverage.validated
+        } else {
+            info["binary_unscreened"] = json!(true);
+            &mut self.paths
+        };
+        if paths.last().map(String::as_str) != Some(path) {
+            paths.push(path.to_owned());
+        }
+        if executable && self.paths.last().map(String::as_str) != Some(path) {
+            info["executable_not_reviewed"] = json!(true);
+            self.paths.push(path.to_owned());
+        }
+        if serde_json::to_vec(&(&self.coverage, &self.paths)).map_err(|_| "invalid_input")?.len()
+            > crate::review::MAX_REVIEW_BYTES / 2
+        {
+            return Err("input_too_large".into());
+        }
+        Ok(info)
+    }
+}
+
 /// Only job deliveries have a signed partial-review lane. Team roots also have
 /// no parent, so never infer permission from the absence of a baseline.
 fn add_changes(
@@ -232,7 +283,7 @@ fn add_changes(
     requests: &mut Requests,
     against: Option<&str>,
     skip: &std::collections::BTreeSet<usize>,
-    mut unscreened: Option<&mut Vec<String>>,
+    mut assets: Option<&mut GitAssets>,
     deadline: std::time::Instant,
 ) -> Result<(), String> {
     for (i, delta) in diff.deltas().enumerate() {
@@ -271,11 +322,12 @@ fn add_changes(
             }
             verify_object(repo, file.id(), git2::ObjectType::Blob)?;
             let blob = repo.find_blob(file.id()).map_err(|_| "input_unavailable")?;
-            if blob.is_binary()
+            if (assets.is_some() && (assets::git_mime(blob.content()).is_some() || fonts::recognized(blob.content())))
+                || blob.is_binary()
                 || blob.content().contains(&0)
                 || std::str::from_utf8(blob.content()).is_err()
             {
-                if unscreened.is_none() {
+                if assets.is_none() {
                     return Err("unsupported_input".into());
                 }
                 binary[side] = true;
@@ -286,7 +338,7 @@ fn add_changes(
             header["against_parent"] = json!(parent);
         }
         if binary.contains(&true) {
-            let paths = unscreened.as_deref_mut().ok_or("unsupported_input")?;
+            let assets = assets.as_deref_mut().ok_or("unsupported_input")?;
             // Include verified IDs and omitted sides in the hashed provider state.
             // Never pass a binary through the forced-text patcher.
             for (side, file) in files.iter().enumerate() {
@@ -294,19 +346,11 @@ fn add_changes(
                     continue;
                 }
                 let key = ["old", "new"][side];
-                header[key] = json!({"oid":file.id().to_string(),"binary_unscreened":binary[side]});
                 if binary[side] {
-                    let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
-                    if paths.last().map(String::as_str) != Some(path) {
-                        paths.push(path.to_owned());
-                        // Leave room for the subject, probabilities and envelope. Never truncate.
-                        if serde_json::to_vec(paths).map_err(|_| "invalid_input")?.len()
-                            > crate::review::MAX_REVIEW_BYTES / 2
-                        {
-                            return Err("input_too_large".into());
-                        }
-                    }
+                    let blob = repo.find_blob(file.id()).map_err(|_| "input_unavailable")?;
+                    header[key] = assets.add(file, blob.content(), key, requests)?;
                 } else {
+                    header[key] = json!({"oid":file.id().to_string()});
                     // A binary-to-text replacement (or vice versa) must still screen
                     // the entire text side.
                     let blob = repo.find_blob(file.id()).map_err(|_| "input_unavailable")?;
@@ -808,6 +852,57 @@ mod tests {
             assert!(text.contains(needle), "{text}");
         }
         assert!(!text.contains("private"));
+    }
+
+    #[test]
+    #[ignore = "requires Linux prlimit and ots-sanitize on PATH"]
+    fn git_assets_validate_real_font_without_provider_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let font = std::fs::read("../../web/app/public/fonts/jetbrains-mono-normal-400.woff2").unwrap();
+        let run = |bytes: &[u8], mode| {
+            let id = commit(&repo, &[("asset.bin", bytes, mode)], None);
+            plan(dir.path(), &id.to_string(), None, "task", &super::super::tests::subject(),
+                "model", std::time::Instant::now() + WINDOW)
+        };
+        let p = run(&font, 0o100644).unwrap();
+        assert_eq!(p.coverage.unwrap().validated, ["asset.bin"]);
+        assert!(p.media.is_empty() && p.unscreened_paths.is_empty());
+        assert!(run(&font[..64], 0o100644).is_err());
+        assert_eq!(run(&font, 0o100755).unwrap().unscreened_paths, ["asset.bin"]);
+    }
+
+    #[tokio::test]
+    async fn git_assets_use_shared_media_and_fail_closed() {
+        use super::super::tests::{http_provider, response};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let png = assets::tests::png(12, 12, false);
+        let pdf = assets::tests::hidden_text_pdf(false);
+        let tip = commit(&repo, &[("a.bin", &png, 0o100644), ("b", &pdf, 0o100644)], None);
+        let mut subject = super::super::tests::subject();
+        subject.kind = JOB_RESULT_KIND;
+        subject.event = "b".repeat(64);
+        subject.commit = Some(tip.to_string());
+        let run = |id: git2::Oid| plan(dir.path(), &id.to_string(), None, "task",
+            &subject, "model", std::time::Instant::now() + WINDOW);
+        let p = run(tip).unwrap();
+        assert_eq!(p.media.len(), 2);
+        assert_eq!(p.digest, run(tip).unwrap().digest);
+        let (provider, _, server) = http_provider(vec![
+            (200, None, response(0.01)), (200, None, response(0.91)), (200, None, response(0.1)),
+        ]).await;
+        let (r, _) = p.classify(&provider, &subject, tokio::time::Instant::now() + WINDOW).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(r.status, "ok");
+        assert_eq!(r.asset_coverage.as_ref().unwrap().screened, ["a.bin", "b"]);
+        assert_eq!(r.decision(&subject, 500_000).unwrap(), Decision::Refused { unsafe_ppm: 910_000 });
+        let (provider, _, server) = http_provider(vec![(200, None, response(0.01)), (400, None, vec![])]).await;
+        assert!(p.classify(&provider, &subject, tokio::time::Instant::now() + WINDOW).await.is_err());
+        server.await.unwrap();
+        for bad in [&png[..12], b"%PDF-1.4 invalid", b"wOF2"] {
+            assert!(run(commit(&repo, &[("bad", bad, 0o100644)], None)).is_err());
+        }
     }
 
     #[test]

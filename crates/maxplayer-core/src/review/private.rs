@@ -941,6 +941,7 @@ mod tests {
                         ]),
                     }]
                 },
+                asset_coverage: None,
                 unscreened_paths: vec![],
                 error_code: error.then(|| "provider_unavailable".into()),
             };

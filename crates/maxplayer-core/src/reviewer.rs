@@ -2,9 +2,10 @@
 //! Git objects are fetched from the configured relay into disposable bare repositories.
 //! No checkout, hooks, builds or arbitrary-URL fetches. Private review inputs and
 //! results travel only through authenticated recipient-encrypted messages.
-mod attachments;
+mod assets;
 mod batches;
 mod diff;
+mod fonts;
 use batches::Plan;
 use std::sync::Arc;
 use crate::gateway::{MAXPLAYER_TAG, TagSpec};
@@ -260,6 +261,7 @@ fn parse_response(
             label: answer["choice"].as_str().ok_or("invalid_response")?.into(),
             probabilities,
         }],
+        asset_coverage: None,
         unscreened_paths: vec![],
         error_code: None,
     };
@@ -985,6 +987,7 @@ fn error_review(subject: &Subject, digest: String, code: &str) -> Review {
         input_sha256: digest,
         status: "error".into(),
         results: vec![],
+        asset_coverage: None,
         unscreened_paths: vec![],
         error_code: Some(code.into()),
     }
@@ -1626,13 +1629,13 @@ async fn team_review(
         // Every verdict of this branch, ok or error, carries the blob's own hash
         // (team-attachment-send-fetch.md §5.4 step 4).
         let x = subject.commit.clone().unwrap_or_default();
-        let deadline = deadline.min(tokio::time::Instant::now() + attachments::BUDGET);
-        let (review, model) = match attachments::screen(config, keys, provider, &bundle, deadline).await {
+        let deadline = deadline.min(tokio::time::Instant::now() + assets::BUDGET);
+        let (review, model) = match assets::screen(config, keys, provider, &bundle, deadline).await {
             Ok((mut review, model)) => {
                 review.input_sha256 = x;
                 (review, Some(model))
             }
-            Err(code) => (error_review(subject, x, &attachments::error_code(&code)), None),
+            Err(code) => (error_review(subject, x, &assets::error_code(&code)), None),
         };
         let event = match signed(keys, &review, request, model.as_deref()).await {
             Ok(event) => event,

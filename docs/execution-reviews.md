@@ -443,7 +443,7 @@ a crash. Git fetch scratch directories retain the cleanup behavior described abo
 
 These defaults are admission ceilings, **not a guarantee that a near-5-GiB review
 finishes within the processing window or a reasonable provider bill**.
-Provider requests remain bounded and an incomplete review fails closed. No paid
+Text provider requests remain bounded and an incomplete review fails closed. No paid
 full-ceiling review has been benchmarked. Unchanged files are outside the diff review scope.
 Private relay storage rejects symlinks and submodules even in historical trees;
 public storage can admit them, but review refuses changes to either mode.
@@ -460,7 +460,7 @@ refuse changed provisioning limits rather than assuming unsupported capacity.
 Per-account storage budgeting and disk-watermark admission are separate follow-up
 work; existing relay operation/cache concurrency controls are preserved.
 
-Signed source events remain bounded at 128 KiB. Provider requests remain bounded
+Signed source events remain bounded at 128 KiB. Text provider requests remain bounded
 at 128 KiB serialized, with at most 30 KiB of state (conservative UTF-8 byte budget
 for TypeSafe's [32k-token state + question limit](https://docs.typesafe.ai/models)).
 Git diffs are packed into complete JSON requests with at most 24 KiB of state.
@@ -478,30 +478,40 @@ Provider/review responses remain 16 KiB.
 
 ### Git deliveries with binary changes
 
-For public and private jobs, a regular blob that Git identifies as binary, contains
-NUL or is not UTF-8 is **not screened**. This includes PNG screenshots and WOFF2
-fonts regardless of filename. For adds, edits and deletes the reviewer verifies
-both present sides, sends paths, modes, object IDs and omission markers instead of
-binary bytes, and screens the full text side of any text/binary replacement.
-It still requires every text/metadata batch to succeed. The score is for that
-scope only; no image, font or malware classifier runs.
+On public and private jobs the reviewer verifies both sides of a change against
+the pinned baseline. It screens text (including the full text side of a mixed
+replacement), paths, modes and blob IDs. For assets it uses bytes, not extensions:
 
-The signed result has status `partial`, never `ok`, with `unscreened_paths`
-(JSON list limited to 8 KiB; larger lists fail closed, never truncate). Paths
-are untrusted seller data, public on public jobs and encrypted on private ones.
-No threshold passes this verdict. On **turn 1** show the human the paths, score
-and verdict ID. Only on their explicit decision use `collect` with
-`accept_review_verdict` for that exact ID. This can release payment; normal
-authorization, integrity and budget gates still apply. Acceptance is recorded
-as `accepted_partial` with the paths in local evidence. Otherwise leave the job
-unsettled. Later turns have no override; use text only. Team commits still
-reject binary changes. Changed links/gitlinks, invalid paths and unavailable
-inputs never qualify for partial acceptance.
+- PNG, JPEG, GIF, WebP and PDF use the same screening module as Teams attachments.
+  Up to four sampled animation frames, extracted PDF text and up to eight embedded
+  PDF images go through TypeSafe. The diff digest includes prepared content hashes.
+  At most 32 MiB of prepared media is retained per review.
+- Passive WOFF, WOFF2, TTF and OTF fonts up to 16 MiB require successful OpenType
+  Sanitizer validation. The Linux reviewer needs `prlimit` and `ots-sanitize` on its
+  trusted PATH (included in the NixOS service). Limits: 256 MiB address space,
+  3 CPU seconds, 5 seconds elapsed per file. No font contents go to TypeSafe.
+  Validation does not replace the original, guarantee safe installation or scan for malware.
+- Other binary changes and executable binary assets require a decision by default.
+  Decode, validation or provider failures are errors, **not** eligible exceptions.
+  Changed symlinks and gitlinks remain unsupported. Team commit rules are unchanged.
 
-Upgrade buyer and reviewer together: older clients reject this new status and
-older workers still refuse changed binaries. For an existing binary refusal,
-after both upgrades request a fresh review via plain `collect` (if the result
-and repository remain available); the old error ID cannot authorize acceptance.
+Signed Git asset verdicts list `asset_coverage.screened`, `asset_coverage.validated`
+and, for `partial` only, `unscreened_paths`. A path can occur in more than one
+list (e.g. different old and new formats). The combined lists are bounded to
+8 KiB, never truncated. Paths are untrusted, public on public jobs and encrypted
+on private jobs. A partial verdict cannot pass by changing the threshold alone.
+On **turn 1**, show the human the paths, score and verdict ID. Only with explicit
+approval use `collect` with `accept_review_verdict` for that exact ID. This can
+release payment. Otherwise leave unsettled. Later turns have no manual override.
+
+For a standing exception, set `trust_binary_seller_pubkeys = ["<seller hex public key>"]`
+under `[review]` and restart the buyer daemon. This permits unscreened binary
+changes from that seller on any turn **only** with the new signed asset coverage
+and a screened score strictly below the local threshold. Unlike `skip_seller_pubkeys`,
+it never disables review. Partial acceptance is recorded as `accepted_partial`.
+Authorization, integrity and payment limits still apply. Upgrade buyer and
+reviewer together: older buyers reject unfamiliar fields; old partial verdicts
+do not qualify for standing trust.
 
 An OK review requires a valid response for **every** fragment, all from the same
 returned model identity. The aggregate uses the largest `unsafe` probability across

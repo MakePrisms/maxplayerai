@@ -20,6 +20,8 @@ pub(super) struct Plan {
     ranges: Vec<std::ops::Range<usize>>,
     pub digest: String,
     prepared: bool,
+    pub(super) media: Vec<assets::Media>,
+    pub(super) coverage: Option<AssetCoverage>,
     pub(super) unscreened_paths: Vec<String>,
 }
 impl Plan {
@@ -183,7 +185,7 @@ impl Plan {
             ranges,
             digest: String::new(),
             prepared: false,
-            unscreened_paths: vec![],
+            media: vec![], coverage: None, unscreened_paths: vec![],
         };
         if plan.ranges.len() == 1 {
             plan.digest = input_digest(&plan.body(0)?);
@@ -212,7 +214,7 @@ impl Plan {
         String::from_utf8(bytes).map_err(|_| "unsupported_input".into())
     }
     pub(super) fn prepared(input: std::fs::File, ranges: Vec<std::ops::Range<usize>>, model: &str, deadline: std::time::Instant) -> Result<Self, String> {
-        let mut plan = Self { input, len: 0, model: model.into(), source_hash: String::new(), ranges, digest: String::new(), prepared: true, unscreened_paths: vec![] };
+        let mut plan = Self { input, len: 0, model: model.into(), source_hash: String::new(), ranges, digest: String::new(), prepared: true, media: vec![], coverage: None, unscreened_paths: vec![] };
         let mut hash = Sha256::new();
         hash.update(b"maxplayer-contextual-diff-v1\0");
         hash.update((plan.ranges.len() as u64).to_be_bytes());
@@ -242,7 +244,7 @@ impl Plan {
         )?;
         provider_body(&input, &self.model)
     }
-    pub async fn classify(
+    pub(super) async fn classify_text(
         &self,
         provider: &TypeSafe,
         subject: &Subject,
@@ -256,21 +258,24 @@ impl Plan {
             .buffer_unordered(CONCURRENCY);
         let mut aggregate: Option<(Review, String)> = None;
         while let Some((review, model)) = results.try_next().await? {
-            if let Some((worst, prior_model)) = &mut aggregate {
-                if *prior_model != model {
-                    return Err("provider_model_changed".into());
-                }
-                // Conservative max, not a claim of a calibrated joint probability.
-                if review.results[0].probabilities["unsafe"]
-                    > worst.results[0].probabilities["unsafe"]
-                {
-                    *worst = review;
-                }
-            } else {
-                aggregate = Some((review, model));
-            }
+            assets::take(&mut aggregate, (review, model))?;
         }
         let (mut review, model) = aggregate.ok_or("invalid_input")?;
+        review.input_sha256 = self.digest.clone();
+        Ok((review, model))
+    }
+    pub async fn classify(
+        &self,
+        provider: &TypeSafe,
+        subject: &Subject,
+        deadline: tokio::time::Instant,
+    ) -> Result<(Review, String), String> {
+        let mut aggregate = Some(self.classify_text(provider, subject, deadline).await?);
+        for media in &self.media {
+            assets::take(&mut aggregate, media.classify(provider, subject, &self.model, deadline).await?)?;
+        }
+        let (mut review, model) = aggregate.ok_or("invalid_input")?;
+        review.asset_coverage.clone_from(&self.coverage);
         if !self.unscreened_paths.is_empty() {
             review.status = "partial".into();
             review.unscreened_paths.clone_from(&self.unscreened_paths);

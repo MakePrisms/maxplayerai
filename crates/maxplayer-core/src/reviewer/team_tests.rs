@@ -179,7 +179,7 @@ async fn attachment_scenario() {
         .unwrap();
     let x = hex::encode(Sha256::digest(&png));
     let (origin, downloads) = media_server(png.clone()).await;
-    *attachments::TEST_MEDIA_ORIGIN.lock().unwrap() = Some(origin);
+    *assets::TEST_MEDIA_ORIGIN.lock().unwrap() = Some(origin);
     // One provider response: the PNG's image request. A second call would fail.
     let (provider, calls, http) = super::tests::http_provider(vec![(200, None, super::tests::response(0.01))]).await;
     let dir = tempfile::tempdir().unwrap();
@@ -245,7 +245,7 @@ async fn attachment_scenario() {
     assert_eq!(got[0].decision(&video.subject, 500_000).unwrap(), crate::review::Decision::Error("unsupported_input".into()));
     assert_eq!(got[0].input_sha256, y);
     assert_eq!(downloads.load(std::sync::atomic::Ordering::SeqCst), 1);
-    *attachments::TEST_MEDIA_ORIGIN.lock().unwrap() = None;
+    *assets::TEST_MEDIA_ORIGIN.lock().unwrap() = None;
     worker.abort();
     let _ = worker.await;
     http.abort();

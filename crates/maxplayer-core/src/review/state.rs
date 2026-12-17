@@ -29,7 +29,7 @@ pub fn write(root: &Path, subject: &Subject, state: &str, detail: &str) -> Resul
         } else if subject.kind == JOB_OFFER_KIND {
             format!("maxplayer review retry {}", subject.event)
         } else if state == "accepted_partial" {
-            "Accepted by explicit buyer decision; binary contents remain unscreened.".into()
+            "Accepted under buyer policy; listed binary contents remain unscreened.".into()
         } else if state == "policy_refused" && detail.contains(PARTIAL_GUIDANCE) {
             PARTIAL_GUIDANCE.into()
         } else if state == "policy_refused" {

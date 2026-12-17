@@ -8930,6 +8930,7 @@ mod review_verdict_settle_tests {
                 label: "unsafe".into(),
                 probabilities: BTreeMap::from([("safe".into(), 0.1), ("unsafe".into(), 0.9)]),
             }],
+            asset_coverage: None,
             unscreened_paths: vec![],
             error_code: None,
         };
@@ -9183,6 +9184,7 @@ mod review_throttle_settle_tests {
             input_sha256: crate::review::input_digest(b"fixture"),
             status: "error".into(),
             results: vec![],
+            asset_coverage: None,
             unscreened_paths: vec![],
             error_code: Some("rate_limited".into()),
         });
@@ -9251,6 +9253,7 @@ mod review_throttle_settle_tests {
                 label: "safe".into(),
                 probabilities: BTreeMap::from([("safe".into(), 0.9), ("unsafe".into(), 0.1)]),
             }],
+            asset_coverage: None,
             unscreened_paths: vec![],
             error_code: None,
         });

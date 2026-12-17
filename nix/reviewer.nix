@@ -90,6 +90,7 @@ in
       # is remote, this absent local unit does not become a requirement.
       after = [ "network-online.target" "buzz-relay.service" ];
       environment.RUST_LOG = "info";
+      path = [ pkgs.util-linux pkgs.opentype-sanitizer ];
       serviceConfig = {
         Type = "simple";
         ExecStart = start;

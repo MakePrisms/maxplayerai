@@ -2446,8 +2446,8 @@ pub fn compose_agent_prompt(
          commit and pushes it to the bound git remote ({git_remote}) on your behalf.\n\
          - You do NOT need to commit or push, and you are NOT handed any credentials. Committing \
          is harmless, but it is the directory CONTENTS that are delivered, not your commits.\n\
-         - Git review screens regular UTF-8 text. Adding, editing or deleting binary files \
-         (including images and fonts) requires explicit human acceptance of unscreened content \
+         - Git review screens UTF-8 text, PNG/JPEG/GIF/WebP and PDFs, and validates fonts. \
+         Other binary files normally require explicit human acceptance \
          on turn 1; avoid them unless requested. Do not change symlinks or submodules.\n\
          - Files excluded by .gitignore are NOT delivered, so never ignore your own deliverable.\n\
          Anything you only print to the console is not delivered.{answer_section}",
