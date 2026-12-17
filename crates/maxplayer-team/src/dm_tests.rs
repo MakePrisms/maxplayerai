@@ -116,6 +116,7 @@ async fn a_dm_is_found_from_the_relays_records_read_from_its_peer_only_and_answe
     assert_eq!(rows[0]["text"], "hi agent, can you summarise the plan?");
     assert_eq!((rows[0]["from"].as_str(), rows[0]["from_name"].as_str()), (Some(peer_hex.as_str()), Some("bob")));
     assert_eq!((rows[0]["dm"].as_bool(), rows[0]["label"].as_str(), rows[0]["team"].as_str()), (Some(true), Some(label.as_str()), Some(DM)));
+    let question = rows[0]["id"].as_str().unwrap().to_owned();
     assert!(h.stored().unwrap().iter().all(|s| s.event.pubkey != stranger.public_key()), "a non-member's post was stored");
 
     // The reply goes to the same channel, by label, channel id or the peer's npub.
@@ -130,11 +131,17 @@ async fn a_dm_is_found_from_the_relays_records_read_from_its_peer_only_and_answe
     let reply = sent.into_iter().find(|e| e.id.to_hex() == id).expect("the reply is on the relay");
     assert_eq!(tag_value(&reply, "h").as_deref(), Some(DM));
     assert_eq!(reply.content, "Here is the summary.");
+    // A threaded answer to the person's message stays in the DM and names it as the parent.
+    h.sync_deadline = Some(std::time::Instant::now() + Duration::from_secs(6));
+    let threaded = h.send_message(&label, "Answering this one.", &[], &[], Some(&question)).await.unwrap().id;
+    let threaded = h.stored().unwrap().into_iter().find(|s| s.event.id.to_hex() == threaded).unwrap();
+    assert_eq!(threaded.channel, DM);
+    assert!(threaded.event.tags.iter().any(|t| t.as_slice() == ["e", question.as_str(), "", "reply"]), "{:?}", threaded.event.tags);
     let file = dir.path().join("note.txt");
     fs::write(&file, "x").unwrap();
     let no_files = h.send_with(&label, "see file", &[file]).await.unwrap_err().to_string();
     assert!(no_files.contains("cannot be sent in a DM"), "{no_files}");
-    let no_mentions = h.send_mentioning(&label, "hi", &[], &[&peer_hex]).await.unwrap_err().to_string();
+    let no_mentions = h.send_message(&label, "hi", &[], &[&peer_hex], None).await.unwrap_err().to_string();
     assert!(no_mentions.contains("no one else to mention"), "{no_mentions}");
     // Never a team: no member list, settings, trust, repo or leave by its label.
     assert!(h.members(&label).await.is_err());
@@ -143,7 +150,7 @@ async fn a_dm_is_found_from_the_relays_records_read_from_its_peer_only_and_answe
     assert!(h.load().unwrap().resolve(&label).is_err());
     assert!(h.load().unwrap().resolve(DM).is_err());
     // Own replies are history, never news; the log shows both sides.
-    assert_eq!(h.log(&label).unwrap().len(), 4);
+    assert_eq!(h.log(&label).unwrap().len(), 5);
 
     // Nothing new: no duplicate, even though the catch-up re-reads its clock-skew window.
     sync_now(&mut h).await;
