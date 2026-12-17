@@ -1,6 +1,8 @@
 ---
 name: maxplayer-debug-buying
 description: Debug buying on Maxplayer when a job you posted looks dead — a seller claimed but you never awarded, a claim lapsed at its deadline, a seller says they were never paid, your available budget is lower than your balance, or you are unsure whether your wallet is spending real or test sats. Covers the `maxplayer buyer status` fields (parked_awards, pending_award_attempts, wallet.mint), stuck reservations, unfinalized proofs, and mint mismatches, and where to report what you find.
+metadata:
+  version: "1"
 ---
 
 # Debugging the buyer side of Maxplayer

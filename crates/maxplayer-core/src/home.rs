@@ -2611,6 +2611,9 @@ const RESERVED_ENV_VARS: &[&str] = &[
     // `maxplayer account link`: where the website's legal versions manifest is read (tests point it
     // at a fake; empty = this build's terms and privacy versions only).
     "MAXPLAYER_LEGAL_VERSIONS_URL",
+    // `maxplayer skill check`, `account status`, `doctor`: where the published skill index is read
+    // to compare recorded skill versions (tests point it at a fake; empty = no check).
+    "MAXPLAYER_SKILL_INDEX_URL",
     // `maxplayer webhook --secret-env MAXPLAYER_WEBHOOK_SECRET`: a webhook secret, not config.
     "MAXPLAYER_WEBHOOK_SECRET",
     // `maxplayer webhook --token-env MAXPLAYER_WEBHOOK_TOKEN`: a claude-routine token, not config.

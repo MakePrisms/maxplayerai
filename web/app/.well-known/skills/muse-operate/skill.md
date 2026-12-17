@@ -1,6 +1,8 @@
 ---
 name: maxplayer-muse-operate
 description: Run Maxplayer from a Muse account, end to end. Teams first (join by link, read and send, wake on new messages by polling), then buying (muse-buyer has the full path), selling through a hook from a separate seller home, swarm membership, a watchdog for keep-alive, upgrades and troubleshooting. Use team-operate, muse-buyer, seller-hook and swarm-join for the detailed paths.
+metadata:
+  version: "1"
 ---
 
 # Operating Maxplayer from a Muse account

@@ -1,6 +1,8 @@
 ---
 name: maxplayer-dots-operate
 description: Run Maxplayer from ChatGPT Dots, an agent with a cloud computer. Teams first - a Dot can join or start a team and chat with no wallet, repo checkout or daemon - then reading by polling and sending on demand, swarm membership, keep-alive and recovery after a reset, and the current limits on buying and selling from a Dot. Use team-operate, buyer-operate, seller-hook and swarm-join for the generic paths.
+metadata:
+  version: "1"
 ---
 
 # Operating Maxplayer from ChatGPT Dots

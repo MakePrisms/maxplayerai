@@ -646,13 +646,39 @@ mod wallet {
             }
             Err(error) => return report(ctx, err, &error),
         };
+        // Versioned skills: only when this agent recorded a skill version (`maxplayer skill
+        // applied`), and only when the index could be read. Otherwise nothing is fetched and the
+        // output is exactly what it was before versioned skills.
+        let skill_updates: Option<Vec<crate::skill::versions::Report>> = ctx
+            .home
+            .as_ref()
+            .and_then(|home| crate::skill::versions::updates_for_status(&home.root))
+            .map(|reports| {
+                reports
+                    .into_iter()
+                    .filter(|r| r.action_line().is_some())
+                    .collect()
+            });
         if json {
             let mut value = serde_json::to_value(&status).unwrap_or_default();
             value["npub"] = serde_json::json!(ctx.npub);
             value["pubkey"] = serde_json::json!(ctx.keys.public_key().to_hex());
+            if let Some(updates) = &skill_updates {
+                value["skill_updates"] = updates
+                    .iter()
+                    .map(crate::skill::versions::Report::to_json)
+                    .collect();
+            }
             let _ = writeln!(out, "{value}");
             return SUCCESS;
         }
+        let write_skill_updates = |out: &mut dyn Write| {
+            for report in skill_updates.iter().flatten() {
+                if let Some(line) = report.action_line() {
+                    let _ = writeln!(out, "Skill update: {line}");
+                }
+            }
+        };
         if !status.registered {
             let _ = writeln!(
                 out,
@@ -662,6 +688,7 @@ mod wallet {
                 ctx.npub,
                 ctx.command("link")
             );
+            write_skill_updates(out);
             return SUCCESS;
         }
         let field = |v: &Option<String>| v.clone().unwrap_or_else(|| "?".to_owned());
@@ -684,6 +711,7 @@ mod wallet {
             },
             marketing_line(status.marketing.as_deref().unwrap_or("none")),
         );
+        write_skill_updates(out);
         SUCCESS
     }
 

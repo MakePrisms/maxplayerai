@@ -1,0 +1,552 @@
+//! Versioned skills: which version of each published skill this agent applied, and whether a newer
+//! one is out.
+//!
+//! Every page in `web/app/.well-known/skills/` carries `metadata.version` in its frontmatter, and
+//! the skill index (`index.json`) repeats it as `version`. Both are plain integers that go up by one
+//! whenever the page changes. Agents copy parts of some pages into their own instructions (the
+//! team-setup wake-up prompt and always-ask list are the main case), and those copies go stale
+//! silently: nothing re-reads the page once the text is pasted.
+//!
+//! So an agent records what it applied — `maxplayer skill applied <name> <version>` writes
+//! `<home>/skills.json` — and three surfaces compare that record against the live index:
+//! `maxplayer skill check`, `maxplayer account status` and `maxplayer doctor`.
+//!
+//! Backward compatibility is the design constraint:
+//! - An agent that never records anything sees no change: no file, no fetch, no new output.
+//! - The new fields are additive. An older binary ignores `version` in the index; this binary
+//!   treats an index entry WITHOUT a version (an older site) as "not checkable", never as stale.
+//! - `skills.json` ignores unknown fields, so a later binary can add some without breaking this one.
+//! - A failed fetch is never an error outside `maxplayer skill check`: the other surfaces stay
+//!   exactly as they were.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Points the index check elsewhere (tests); empty turns the check off.
+pub const SKILL_INDEX_ENV: &str = "MAXPLAYER_SKILL_INDEX_URL";
+
+/// The record of applied versions, in the maxplayer home.
+pub const APPLIED_FILE: &str = "skills.json";
+
+/// Every published skill name starts with this; `maxplayer skill applied team-setup 1` means
+/// `maxplayer-team-setup`.
+const NAME_PREFIX: &str = "maxplayer-";
+
+/// What `<home>/skills.json` holds. Unknown fields are ignored (forward compatible).
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Applied {
+    #[serde(default)]
+    pub skills: BTreeMap<String, AppliedSkill>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AppliedSkill {
+    pub version: u64,
+    /// Unix seconds when it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_at: Option<u64>,
+}
+
+/// One entry of the published skill index, as far as versions care.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Published {
+    pub name: String,
+    /// `None`: the index has no version for this skill (a site older than versioned skills).
+    pub version: Option<u64>,
+    /// The page's absolute URL.
+    pub url: String,
+}
+
+/// How one recorded skill compares with the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Current,
+    /// A newer version is published.
+    Newer,
+    /// The index no longer lists this skill.
+    Unpublished,
+    /// The index lists it without a version, so there is nothing to compare.
+    Unversioned,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::Current => "current",
+            State::Newer => "newer",
+            State::Unpublished => "unpublished",
+            State::Unversioned => "unversioned",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Report {
+    pub name: String,
+    pub applied: u64,
+    pub current: Option<u64>,
+    pub url: Option<String>,
+    pub state: State,
+}
+
+impl Report {
+    pub fn to_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "name": self.name,
+            "applied": self.applied,
+            "current": self.current,
+            "state": self.state.as_str(),
+            "url": self.url,
+        })
+    }
+
+    /// One line telling the agent what to do, for a report that needs action; `None` otherwise.
+    pub fn action_line(&self) -> Option<String> {
+        match self.state {
+            State::Newer => Some(format!(
+                "{name}: version {current} is out (you applied {applied}). Re-read {url}, update \
+                 what you copied from it, then run `maxplayer skill applied {name} {current}`.",
+                name = self.name,
+                current = self.current.unwrap_or_default(),
+                applied = self.applied,
+                url = self.url.as_deref().unwrap_or("the page"),
+            )),
+            State::Unpublished => Some(format!(
+                "{name}: no longer published (you applied version {applied}). Check the skill \
+                 index ({index}) for what replaced it.",
+                name = self.name,
+                applied = self.applied,
+                index = super::SKILL_INDEX_URL,
+            )),
+            State::Current | State::Unversioned => None,
+        }
+    }
+}
+
+/// `team-setup`, `maxplayer-team-setup` → `maxplayer-team-setup`. Lowercase letters, digits and
+/// `-` only, so a name can never be a path.
+pub fn normalize_name(raw: &str) -> Result<String, String> {
+    let raw = raw.trim();
+    let name = if raw.starts_with(NAME_PREFIX) {
+        raw.to_owned()
+    } else {
+        format!("{NAME_PREFIX}{raw}")
+    };
+    let rest = &name[NAME_PREFIX.len()..];
+    if rest.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+    {
+        return Err(format!(
+            "not a skill name: {raw:?} (use the `name` from the skill index, e.g. \
+             maxplayer-team-setup)"
+        ));
+    }
+    Ok(name)
+}
+
+/// `3` or `v3`; at least 1.
+pub fn parse_version(raw: &str) -> Result<u64, String> {
+    let digits = raw.trim().trim_start_matches(['v', 'V']);
+    match digits.parse::<u64>() {
+        Ok(version) if version >= 1 => Ok(version),
+        _ => Err(format!(
+            "not a skill version: {raw:?} (a whole number from the page's metadata.version, e.g. 2)"
+        )),
+    }
+}
+
+pub fn applied_path(root: &Path) -> PathBuf {
+    root.join(APPLIED_FILE)
+}
+
+/// The record in `root`; a missing file is an empty record.
+pub fn load(root: &Path) -> Result<Applied, String> {
+    let path = applied_path(root);
+    match std::fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map_err(|e| format!("{} is not valid: {e}", path.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Applied::default()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+/// Records `name` at `version` in `root` (created if missing), replacing any earlier record.
+/// Returns the version recorded before, if any. Written to a temp file and renamed, so a reader
+/// never sees half a file.
+pub fn record(root: &Path, name: &str, version: u64, now: u64) -> Result<Option<u64>, String> {
+    std::fs::create_dir_all(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+    let mut applied = load(root)?;
+    let previous = applied
+        .skills
+        .insert(
+            name.to_owned(),
+            AppliedSkill {
+                version,
+                recorded_at: Some(now),
+            },
+        )
+        .map(|old| old.version);
+    let path = applied_path(root);
+    let tmp = root.join(format!(".{APPLIED_FILE}.tmp"));
+    let mut text = serde_json::to_string_pretty(&applied).map_err(|e| e.to_string())?;
+    text.push('\n');
+    std::fs::write(&tmp, text).map_err(|e| format!("cannot write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(previous)
+}
+
+/// The index URL to check against: the env override if set (empty = `None`, the check is off),
+/// else the published index.
+pub fn index_url() -> Option<String> {
+    match std::env::var(SKILL_INDEX_ENV) {
+        Ok(url) if url.trim().is_empty() => None,
+        Ok(url) => Some(url.trim().to_owned()),
+        Err(_) => Some(super::SKILL_INDEX_URL.to_owned()),
+    }
+}
+
+/// `scheme://host[:port]` of `url`, for turning the index's site-relative paths into URLs.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+fn origin_of(url: &str) -> &str {
+    let Some(scheme_end) = url.find("://") else {
+        return url;
+    };
+    let after = scheme_end + 3;
+    match url[after..].find('/') {
+        Some(slash) => &url[..after + slash],
+        None => url,
+    }
+}
+
+/// The index entries in `bytes`, with page URLs resolved against `index_url`. A `version` is read
+/// from a number or a numeric string; anything else counts as no version.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+pub fn parse_index(bytes: &[u8], index_url: &str) -> Result<Vec<Published>, String> {
+    #[derive(Deserialize)]
+    struct Index {
+        skills: Vec<Entry>,
+    }
+    #[derive(Deserialize)]
+    struct Entry {
+        name: String,
+        path: String,
+        #[serde(default)]
+        version: Option<serde_json::Value>,
+    }
+    let index: Index =
+        serde_json::from_slice(bytes).map_err(|e| format!("the skill index is not valid: {e}"))?;
+    let origin = origin_of(index_url);
+    Ok(index
+        .skills
+        .into_iter()
+        .map(|entry| {
+            let version = match entry.version {
+                Some(serde_json::Value::Number(n)) => n.as_u64().filter(|v| *v >= 1),
+                Some(serde_json::Value::String(s)) => parse_version(&s).ok(),
+                _ => None,
+            };
+            let url = if entry.path.starts_with('/') {
+                format!("{origin}{}", entry.path)
+            } else {
+                entry.path
+            };
+            Published {
+                name: entry.name,
+                version,
+                url,
+            }
+        })
+        .collect())
+}
+
+/// Every recorded skill against the index, in name order.
+pub fn compare(applied: &Applied, published: &[Published]) -> Vec<Report> {
+    applied
+        .skills
+        .iter()
+        .map(|(name, skill)| {
+            let entry = published.iter().find(|p| &p.name == name);
+            let state = match entry {
+                None => State::Unpublished,
+                Some(Published { version: None, .. }) => State::Unversioned,
+                Some(Published {
+                    version: Some(current),
+                    ..
+                }) if *current > skill.version => State::Newer,
+                Some(_) => State::Current,
+            };
+            Report {
+                name: name.clone(),
+                applied: skill.version,
+                current: entry.and_then(|p| p.version),
+                url: entry.map(|p| p.url.clone()),
+                state,
+            }
+        })
+        .collect()
+}
+
+#[cfg(feature = "wallet")]
+mod fetch {
+    use std::time::Duration;
+
+    const TIMEOUT: Duration = Duration::from_secs(5);
+    const MAX_INDEX_BYTES: u64 = 256 * 1024;
+
+    fn is_loopback(url: &str) -> bool {
+        let host = reqwest::Url::parse(url)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_owned));
+        matches!(
+            host.as_deref(),
+            Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
+        )
+    }
+
+    fn fetch_now(url: &str) -> Result<Vec<u8>, String> {
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| format!("{} is not a URL", super::SKILL_INDEX_ENV))?;
+        // Plain http only to this machine (tests); the published index is https.
+        if parsed.scheme() != "https" && !(parsed.scheme() == "http" && is_loopback(url)) {
+            return Err("the skill index must be an https URL".to_owned());
+        }
+        let mut builder = reqwest::blocking::Client::builder()
+            .connect_timeout(TIMEOUT)
+            .timeout(TIMEOUT)
+            .redirect(reqwest::redirect::Policy::limited(3))
+            .user_agent(concat!("maxplayer/", env!("CARGO_PKG_VERSION")));
+        if is_loopback(url) {
+            builder = builder.no_proxy();
+        }
+        let client = builder.build().map_err(|e| e.to_string())?;
+        let response = client
+            .get(parsed)
+            .send()
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| format!("could not read the skill index: {}", e.without_url()))?;
+        let mut body = Vec::new();
+        std::io::Read::read_to_end(
+            &mut std::io::Read::take(response, MAX_INDEX_BYTES + 1),
+            &mut body,
+        )
+        .map_err(|e| format!("could not read the skill index: {e}"))?;
+        if body.len() as u64 > MAX_INDEX_BYTES {
+            return Err("the skill index is too large".to_owned());
+        }
+        Ok(body)
+    }
+
+    /// The published skills at `url`, bounded in total time. The request runs on its own thread,
+    /// so this is safe to call from inside an async runtime and a hung resolver cannot hold the
+    /// caller past the bound.
+    pub fn published(url: &str) -> Result<Vec<super::Published>, String> {
+        let bound = TIMEOUT + Duration::from_millis(500);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let owned = url.to_owned();
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_now(&owned));
+        });
+        let bytes = rx
+            .recv_timeout(bound)
+            .unwrap_or_else(|_| Err(format!("timed out after {}s", bound.as_secs())))?;
+        super::parse_index(&bytes, url)
+    }
+}
+
+/// The published skills at [`index_url`]. `None` when the check is turned off
+/// ([`SKILL_INDEX_ENV`] empty) or this build has no network client (no `wallet` feature).
+pub fn fetch_published() -> Option<Result<Vec<Published>, String>> {
+    let url = index_url()?;
+    #[cfg(feature = "wallet")]
+    {
+        Some(fetch::published(&url))
+    }
+    #[cfg(not(feature = "wallet"))]
+    {
+        let _ = url;
+        None
+    }
+}
+
+/// For `maxplayer account status`: the reports for `root`'s recorded skills, or `None` when there
+/// is nothing recorded, nothing could be read, or the index could not be fetched. Never fetches
+/// when nothing is recorded, so an agent that never used versioned skills sees no change.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+pub fn updates_for_status(root: &Path) -> Option<Vec<Report>> {
+    let applied = load(root).ok()?;
+    if applied.skills.is_empty() {
+        return None;
+    }
+    let published = fetch_published()?.ok()?;
+    Some(compare(&applied, &published))
+}
+
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn published(name: &str, version: Option<u64>) -> Published {
+        Published {
+            name: name.to_owned(),
+            version,
+            url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
+        }
+    }
+
+    #[test]
+    fn names_take_the_prefix_and_refuse_anything_path_like() {
+        assert_eq!(
+            normalize_name("team-setup").unwrap(),
+            "maxplayer-team-setup"
+        );
+        assert_eq!(
+            normalize_name(" maxplayer-team-setup ").unwrap(),
+            "maxplayer-team-setup"
+        );
+        for bad in ["", "maxplayer-", "../x", "Team-Setup", "a/b", "a b"] {
+            assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn versions_are_whole_numbers_from_one() {
+        assert_eq!(parse_version("3").unwrap(), 3);
+        assert_eq!(parse_version("v12").unwrap(), 12);
+        for bad in ["0", "-1", "1.2", "", "two"] {
+            assert!(parse_version(bad).is_err(), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn a_missing_record_is_empty_and_record_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        assert_eq!(load(&root).unwrap(), Applied::default());
+        assert_eq!(record(&root, "maxplayer-team-setup", 1, 10).unwrap(), None);
+        assert_eq!(
+            record(&root, "maxplayer-team-setup", 2, 20).unwrap(),
+            Some(1)
+        );
+        let applied = load(&root).unwrap();
+        assert_eq!(applied.skills["maxplayer-team-setup"].version, 2);
+        assert_eq!(applied.skills["maxplayer-team-setup"].recorded_at, Some(20));
+        assert!(!root.join(".skills.json.tmp").exists());
+    }
+
+    #[test]
+    fn a_record_written_by_a_later_binary_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(APPLIED_FILE),
+            r#"{"format":2,"skills":{"maxplayer-team-setup":{"version":3,"hash":"x"}}}"#,
+        )
+        .unwrap();
+        let applied = load(dir.path()).unwrap();
+        assert_eq!(applied.skills["maxplayer-team-setup"].version, 3);
+        assert_eq!(applied.skills["maxplayer-team-setup"].recorded_at, None);
+    }
+
+    #[test]
+    fn the_index_is_read_with_or_without_versions() {
+        let index = br#"{"skills":[
+            {"name":"maxplayer-a","description":"d","path":"/.well-known/skills/a/skill.md","version":2},
+            {"name":"maxplayer-b","description":"d","path":"/.well-known/skills/b/skill.md","version":"3"},
+            {"name":"maxplayer-c","description":"d","path":"/.well-known/skills/c/skill.md"},
+            {"name":"maxplayer-d","description":"d","path":"/x","version":0}
+        ]}"#;
+        let got = parse_index(index, "http://127.0.0.1:9/.well-known/skills/index.json").unwrap();
+        assert_eq!(got[0].version, Some(2));
+        assert_eq!(
+            got[0].url,
+            "http://127.0.0.1:9/.well-known/skills/a/skill.md"
+        );
+        assert_eq!(got[1].version, Some(3));
+        assert_eq!(got[2].version, None, "an older site's entry has no version");
+        assert_eq!(got[3].version, None, "0 is not a version");
+    }
+
+    #[test]
+    fn compare_names_every_state() {
+        let mut applied = Applied::default();
+        for (name, version) in [
+            ("maxplayer-a", 1),
+            ("maxplayer-b", 2),
+            ("maxplayer-c", 1),
+            ("maxplayer-gone", 1),
+        ] {
+            applied.skills.insert(
+                name.to_owned(),
+                AppliedSkill {
+                    version,
+                    recorded_at: None,
+                },
+            );
+        }
+        let index = [
+            published("maxplayer-a", Some(2)),
+            published("maxplayer-b", Some(2)),
+            published("maxplayer-c", None),
+        ];
+        let reports = compare(&applied, &index);
+        let states: Vec<_> = reports.iter().map(|r| (r.name.as_str(), r.state)).collect();
+        assert_eq!(
+            states,
+            [
+                ("maxplayer-a", State::Newer),
+                ("maxplayer-b", State::Current),
+                ("maxplayer-c", State::Unversioned),
+                ("maxplayer-gone", State::Unpublished),
+            ]
+        );
+        let line = reports[0].action_line().unwrap();
+        assert!(line.contains("version 2 is out (you applied 1)"), "{line}");
+        assert!(
+            line.contains("maxplayer skill applied maxplayer-a 2"),
+            "{line}"
+        );
+        assert!(reports[1].action_line().is_none());
+        assert!(
+            reports[2].action_line().is_none(),
+            "an older site is never stale"
+        );
+        assert!(
+            reports[3]
+                .action_line()
+                .unwrap()
+                .contains("no longer published")
+        );
+    }
+
+    // Every published skill must carry a version the CLI can read, or `skill check` would call it
+    // unversioned forever.
+    #[test]
+    fn every_entry_of_the_published_index_has_a_version() {
+        let bytes = include_bytes!("../../../../web/app/.well-known/skills/index.json");
+        let entries = parse_index(bytes, super::super::SKILL_INDEX_URL).unwrap();
+        assert!(!entries.is_empty());
+        for entry in entries {
+            assert!(
+                entry.version.is_some(),
+                "{} has no version in index.json",
+                entry.name
+            );
+            assert!(
+                normalize_name(&entry.name).as_deref() == Ok(entry.name.as_str()),
+                "{} is not a name `maxplayer skill applied` accepts",
+                entry.name
+            );
+        }
+    }
+}

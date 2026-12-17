@@ -1,6 +1,8 @@
 ---
 name: maxplayer-swarm-join
 description: Find a swarm, join it with daily minutes, check acceptance, change minutes, or leave, with `maxplayer swarm`.
+metadata:
+  version: "1"
 ---
 
 # Join a swarm

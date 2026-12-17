@@ -80,6 +80,9 @@ struct State {
     /// real service, link requests also accept the versions it lists.
     legal_manifest: Option<Value>,
     legal_fetches: usize,
+    /// What `GET /.well-known/skills/index.json` serves (the website's skill index); `None` = 404.
+    skill_index: Option<Value>,
+    skill_index_fetches: usize,
 }
 
 pub struct FakeRegistration {
@@ -145,6 +148,8 @@ impl FakeRegistration {
             relay_member: "added".into(),
             legal_manifest: None,
             legal_fetches: 0,
+            skill_index: None,
+            skill_index_fetches: 0,
         }));
         let shared = state.clone();
         std::thread::spawn(move || {
@@ -168,6 +173,20 @@ impl FakeRegistration {
 
     pub fn legal_fetches(&self) -> usize {
         self.state.lock().unwrap().legal_fetches
+    }
+
+    /// Served at `/.well-known/skills/index.json`, where the CLI tests point
+    /// `MAXPLAYER_SKILL_INDEX_URL`.
+    pub fn set_skill_index(&self, index: Value) {
+        self.state.lock().unwrap().skill_index = Some(index);
+    }
+
+    pub fn clear_skill_index(&self) {
+        self.state.lock().unwrap().skill_index = None;
+    }
+
+    pub fn skill_index_fetches(&self) -> usize {
+        self.state.lock().unwrap().skill_index_fetches
     }
 
     /// The code the next `link/request` "emails".
@@ -278,6 +297,18 @@ fn serve(stream: TcpStream, state: &Mutex<State>) {
             state.legal_fetches += 1;
             match &state.legal_manifest {
                 Some(manifest) => ok(200, manifest.clone()),
+                None => fail(404, "not_found", "no such page"),
+            }
+        };
+        return write_answer(stream, answer);
+    }
+    if method == "GET" && path == "/.well-known/skills/index.json" {
+        // The website too: unsigned, and not one of the recorded requests.
+        let answer = {
+            let mut state = state.lock().unwrap();
+            state.skill_index_fetches += 1;
+            match &state.skill_index {
+                Some(index) => ok(200, index.clone()),
                 None => fail(404, "not_found", "no such page"),
             }
         };

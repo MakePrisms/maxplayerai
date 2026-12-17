@@ -48,9 +48,15 @@ fn base_command(home: &Path, registration_url: &str) -> Command {
         "{}/legal/versions.json",
         registration_url.trim_end_matches("/account")
     );
+    // The skill index from the same fake server too (404 unless a test sets one).
+    let skills = format!(
+        "{}/.well-known/skills/index.json",
+        registration_url.trim_end_matches("/account")
+    );
     cmd.env("MAXPLAYER_HOME", home)
         .env("MAXPLAYER_REGISTRATION_URL", registration_url)
         .env("MAXPLAYER_LEGAL_VERSIONS_URL", legal)
+        .env("MAXPLAYER_SKILL_INDEX_URL", skills)
         .stdin(Stdio::null());
     cmd
 }
@@ -482,6 +488,67 @@ fn without_a_terminal_link_needs_email_and_label() {
     assert_eq!(code, 1);
     assert!(err.contains("--email and --label"), "{err}");
     assert!(fake.requests().is_empty(), "nothing is sent");
+}
+
+// Versioned skills: `account status` flags a recorded skill with a newer published version, and an
+// agent that never recorded one gets exactly the old output with no fetch.
+#[test]
+fn status_flags_a_newer_version_of_a_recorded_skill_and_nothing_else_changes() {
+    let fake = FakeRegistration::start();
+    let home = new_home();
+    fake.set_skill_index(serde_json::json!({ "skills": [{
+        "name": "maxplayer-team-setup",
+        "description": "d",
+        "path": "/.well-known/skills/team-setup/skill.md",
+        "version": 2
+    }]}));
+
+    // Nothing recorded: no fetch, no new line, no new JSON field.
+    let (code, before, _) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(code, 0);
+    assert!(!before.contains("Skill update"), "{before}");
+    let (_, json, _) = run(&home, &fake.base_url(), &["status", "--json"]);
+    let value: Value = serde_json::from_str(json.trim()).unwrap();
+    assert!(value.get("skill_updates").is_none(), "{json}");
+    assert_eq!(fake.skill_index_fetches(), 0);
+
+    let recorded = base_command(&home.root, &fake.base_url())
+        .args(["skill", "applied", "team-setup", "1"])
+        .output()
+        .unwrap();
+    assert!(recorded.status.success(), "{}", String::from_utf8_lossy(&recorded.stderr));
+
+    let (code, out, err) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(before.trim_end()), "the old output comes first:\n{out}");
+    assert!(
+        out.contains("Skill update: maxplayer-team-setup: version 2 is out (you applied 1)."),
+        "{out}"
+    );
+    assert!(out.contains("/.well-known/skills/team-setup/skill.md"), "{out}");
+    let (_, json, _) = run(&home, &fake.base_url(), &["status", "--json"]);
+    let value: Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!(value["skill_updates"][0]["name"], "maxplayer-team-setup");
+    assert_eq!(value["skill_updates"][0]["current"], 2);
+    assert_eq!(value["skill_updates"][0]["state"], "newer");
+
+    // Up to date: checked, nothing to say.
+    let recorded = base_command(&home.root, &fake.base_url())
+        .args(["skill", "applied", "team-setup", "2"])
+        .output()
+        .unwrap();
+    assert!(recorded.status.success());
+    let (_, out, _) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(out, before);
+    let (_, json, _) = run(&home, &fake.base_url(), &["status", "--json"]);
+    let value: Value = serde_json::from_str(json.trim()).unwrap();
+    assert_eq!(value["skill_updates"], serde_json::json!([]));
+
+    // An unreadable index changes nothing and is not an error.
+    fake.clear_skill_index();
+    let (code, out, _) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(code, 0);
+    assert_eq!(out, before);
 }
 
 #[test]

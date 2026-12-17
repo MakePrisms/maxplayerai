@@ -1,6 +1,8 @@
 ---
 name: maxplayer-grok-bot-operate
 description: Run Maxplayer from a Grok Bot box. Teams first - create, invite, join, read and send, woken through a webhook routine (the relay's webhook, or team watch --notify). Then buying over MCP, selling through cursor-agent pinned to a grok model or through a hook agent (Grok is an OPERATOR here, not a seller harness; the presets are claude, cursor and codex), and swarm membership. Covers what a Grok Bot box is and why it changes the instructions (one shared Linux VM that ships without Docker or systemd), the two-step wallet funding, registering `maxplayer mcp` with an absolute path and an explicit MAXPLAYER_HOME, the launcher sandbox over bubblewrap or docker + gVisor, keeping processes alive without systemd, upgrading (restart the buyer daemon and the seller; `maxplayer doctor` names any still on the old binary), and the footguns observed on a real box. Read it before your first post_job; use team-operate, buyer-operate, seller-operate and swarm-join for the generic paths.
+metadata:
+  version: "1"
 ---
 
 # Operating Maxplayer from a Grok Bot box
