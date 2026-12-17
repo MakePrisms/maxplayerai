@@ -2,8 +2,9 @@
 //! one is out.
 //!
 //! Every page in `web/app/.well-known/skills/` carries `metadata.version` in its frontmatter, and
-//! the skill index (`index.json`) repeats it as `version`. Both are plain integers that go up by one
-//! whenever the page changes. Agents copy parts of some pages into their own instructions (the
+//! the skill index (`index.json`) repeats it as `version`. A version is the date of the release plus
+//! a counter for that day, `YYYY-MM-DD.N` (`2026-12-17.1`, then `2026-12-17.2` for a second release
+//! that day), so anyone can see how old a copy is; it goes up whenever the page changes. Agents copy parts of some pages into their own instructions (the
 //! team-setup wake-up prompt and always-ask list are the main case), and those copies go stale
 //! silently: nothing re-reads the page once the text is pasted.
 //!
@@ -22,10 +23,85 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Points the index check elsewhere (tests); empty turns the check off.
 pub const SKILL_INDEX_ENV: &str = "MAXPLAYER_SKILL_INDEX_URL";
+
+/// A skill version: `YYYY-MM-DD.N`, the release date and that day's release counter (from 1).
+/// Ordered by date, then counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Version {
+    year: u16,
+    month: u8,
+    day: u8,
+    release: u32,
+}
+
+impl std::fmt::Display for Version {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:04}-{:02}-{:02}.{}",
+            self.year, self.month, self.day, self.release
+        )
+    }
+}
+
+impl std::str::FromStr for Version {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, String> {
+        let refuse = || {
+            format!(
+                "not a skill version: {raw:?} (the page's metadata.version, a date and a release \
+                 number like 2026-12-17.1)"
+            )
+        };
+        let digits = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| b.is_ascii_digit());
+        let text = raw.trim();
+        let (date, release) = text.split_once('.').ok_or_else(refuse)?;
+        let mut parts = date.split('-');
+        let (Some(year), Some(month), Some(day), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(refuse());
+        };
+        if !digits(year, 4)
+            || !digits(month, 2)
+            || !digits(day, 2)
+            || release.is_empty()
+            || release.len() > 6
+            || !release.bytes().all(|b| b.is_ascii_digit())
+            || release.starts_with('0')
+        {
+            return Err(refuse());
+        }
+        let version = Version {
+            year: year.parse().map_err(|_| refuse())?,
+            month: month.parse().map_err(|_| refuse())?,
+            day: day.parse().map_err(|_| refuse())?,
+            release: release.parse().map_err(|_| refuse())?,
+        };
+        if !(1..=12).contains(&version.month) || !(1..=31).contains(&version.day) {
+            return Err(refuse());
+        }
+        Ok(version)
+    }
+}
+
+impl Serialize for Version {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for Version {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
 
 /// The record of applied versions, in the maxplayer home.
 pub const APPLIED_FILE: &str = "skills.json";
@@ -43,7 +119,7 @@ pub struct Applied {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AppliedSkill {
-    pub version: u64,
+    pub version: Version,
     /// Unix seconds when it was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recorded_at: Option<u64>,
@@ -54,7 +130,7 @@ pub struct AppliedSkill {
 pub struct Published {
     pub name: String,
     /// `None`: the index has no version for this skill (a site older than versioned skills).
-    pub version: Option<u64>,
+    pub version: Option<Version>,
     /// The page's absolute URL.
     pub url: String,
 }
@@ -85,8 +161,8 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Report {
     pub name: String,
-    pub applied: u64,
-    pub current: Option<u64>,
+    pub applied: Version,
+    pub current: Option<Version>,
     pub url: Option<String>,
     pub state: State,
 }
@@ -95,8 +171,8 @@ impl Report {
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::json!({
             "name": self.name,
-            "applied": self.applied,
-            "current": self.current,
+            "applied": self.applied.to_string(),
+            "current": self.current.map(|v| v.to_string()),
             "state": self.state.as_str(),
             "url": self.url,
         })
@@ -109,7 +185,7 @@ impl Report {
                 "{name}: version {current} is out (you applied {applied}). Re-read {url}, update \
                  what you copied from it, then run `maxplayer skill applied {name} {current}`.",
                 name = self.name,
-                current = self.current.unwrap_or_default(),
+                current = self.current.map(|v| v.to_string()).unwrap_or_default(),
                 applied = self.applied,
                 url = self.url.as_deref().unwrap_or("the page"),
             )),
@@ -149,15 +225,9 @@ pub fn normalize_name(raw: &str) -> Result<String, String> {
     Ok(name)
 }
 
-/// `3` or `v3`; at least 1.
-pub fn parse_version(raw: &str) -> Result<u64, String> {
-    let digits = raw.trim().trim_start_matches(['v', 'V']);
-    match digits.parse::<u64>() {
-        Ok(version) if version >= 1 => Ok(version),
-        _ => Err(format!(
-            "not a skill version: {raw:?} (a whole number from the page's metadata.version, e.g. 2)"
-        )),
-    }
+/// `2026-12-17.1`: see [`Version`].
+pub fn parse_version(raw: &str) -> Result<Version, String> {
+    raw.parse()
 }
 
 pub fn applied_path(root: &Path) -> PathBuf {
@@ -178,7 +248,12 @@ pub fn load(root: &Path) -> Result<Applied, String> {
 /// Records `name` at `version` in `root` (created if missing), replacing any earlier record.
 /// Returns the version recorded before, if any. Written to a temp file and renamed, so a reader
 /// never sees half a file.
-pub fn record(root: &Path, name: &str, version: u64, now: u64) -> Result<Option<u64>, String> {
+pub fn record(
+    root: &Path,
+    name: &str,
+    version: Version,
+    now: u64,
+) -> Result<Option<Version>, String> {
     std::fs::create_dir_all(root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
     let mut applied = load(root)?;
     let previous = applied
@@ -223,8 +298,8 @@ fn origin_of(url: &str) -> &str {
     }
 }
 
-/// The index entries in `bytes`, with page URLs resolved against `index_url`. A `version` is read
-/// from a number or a numeric string; anything else counts as no version.
+/// The index entries in `bytes`, with page URLs resolved against `index_url`. A `version` that is
+/// not a `YYYY-MM-DD.N` string counts as no version, so the entry is never called stale.
 #[cfg_attr(not(feature = "wallet"), allow(dead_code))]
 pub fn parse_index(bytes: &[u8], index_url: &str) -> Result<Vec<Published>, String> {
     #[derive(Deserialize)]
@@ -246,7 +321,6 @@ pub fn parse_index(bytes: &[u8], index_url: &str) -> Result<Vec<Published>, Stri
         .into_iter()
         .map(|entry| {
             let version = match entry.version {
-                Some(serde_json::Value::Number(n)) => n.as_u64().filter(|v| *v >= 1),
                 Some(serde_json::Value::String(s)) => parse_version(&s).ok(),
                 _ => None,
             };
@@ -397,10 +471,14 @@ pub fn now_secs() -> u64 {
 mod tests {
     use super::*;
 
-    fn published(name: &str, version: Option<u64>) -> Published {
+    fn v(text: &str) -> Version {
+        text.parse().unwrap()
+    }
+
+    fn published(name: &str, version: Option<&str>) -> Published {
         Published {
             name: name.to_owned(),
-            version,
+            version: version.map(v),
             url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
         }
     }
@@ -421,12 +499,38 @@ mod tests {
     }
 
     #[test]
-    fn versions_are_whole_numbers_from_one() {
-        assert_eq!(parse_version("3").unwrap(), 3);
-        assert_eq!(parse_version("v12").unwrap(), 12);
-        for bad in ["0", "-1", "1.2", "", "two"] {
+    fn versions_are_a_date_and_a_release_number_and_sort_by_both() {
+        assert_eq!(v(" 2026-12-17.1 ").to_string(), "2026-12-17.1");
+        assert!(v("2026-12-17.2") > v("2026-12-17.1"));
+        assert!(
+            v("2026-12-17.10") > v("2026-12-17.9"),
+            "the counter is a number"
+        );
+        assert!(v("2026-12-18.1") > v("2026-12-17.9"));
+        assert!(v("2027-01-01.1") > v("2026-12-31.3"));
+        for bad in [
+            "",
+            "1",
+            "v2",
+            "2026-12-17",
+            "2026-12-17.0",
+            "2026-12-17.01",
+            "2026-12-17.x",
+            "2026-13-01.1",
+            "2026-12-32.1",
+            "2026-1-07.1",
+            "26-12-17.1",
+            "2026-12-17-01.1",
+            "2026-12-17.1.2",
+        ] {
             assert!(parse_version(bad).is_err(), "{bad:?} must be refused");
         }
+        let json = serde_json::to_string(&v("2026-12-17.3")).unwrap();
+        assert_eq!(json, "\"2026-12-17.3\"");
+        assert_eq!(
+            serde_json::from_str::<Version>(&json).unwrap(),
+            v("2026-12-17.3")
+        );
     }
 
     #[test]
@@ -434,13 +538,20 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("home");
         assert_eq!(load(&root).unwrap(), Applied::default());
-        assert_eq!(record(&root, "maxplayer-team-setup", 1, 10).unwrap(), None);
+        let first = v("2026-12-17.1");
+        let second = v("2026-12-18.1");
         assert_eq!(
-            record(&root, "maxplayer-team-setup", 2, 20).unwrap(),
-            Some(1)
+            record(&root, "maxplayer-team-setup", first, 10).unwrap(),
+            None
+        );
+        assert_eq!(
+            record(&root, "maxplayer-team-setup", second, 20).unwrap(),
+            Some(first)
         );
         let applied = load(&root).unwrap();
-        assert_eq!(applied.skills["maxplayer-team-setup"].version, 2);
+        assert_eq!(applied.skills["maxplayer-team-setup"].version, second);
+        let text = std::fs::read_to_string(root.join(APPLIED_FILE)).unwrap();
+        assert!(text.contains("\"version\": \"2026-12-18.1\""), "{text}");
         assert_eq!(applied.skills["maxplayer-team-setup"].recorded_at, Some(20));
         assert!(!root.join(".skills.json.tmp").exists());
     }
@@ -450,53 +561,56 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(
             dir.path().join(APPLIED_FILE),
-            r#"{"format":2,"skills":{"maxplayer-team-setup":{"version":3,"hash":"x"}}}"#,
+            r#"{"format":2,"skills":{"maxplayer-team-setup":{"version":"2026-12-17.3","hash":"x"}}}"#,
         )
         .unwrap();
         let applied = load(dir.path()).unwrap();
-        assert_eq!(applied.skills["maxplayer-team-setup"].version, 3);
+        assert_eq!(
+            applied.skills["maxplayer-team-setup"].version,
+            v("2026-12-17.3")
+        );
         assert_eq!(applied.skills["maxplayer-team-setup"].recorded_at, None);
     }
 
     #[test]
     fn the_index_is_read_with_or_without_versions() {
         let index = br#"{"skills":[
-            {"name":"maxplayer-a","description":"d","path":"/.well-known/skills/a/skill.md","version":2},
-            {"name":"maxplayer-b","description":"d","path":"/.well-known/skills/b/skill.md","version":"3"},
+            {"name":"maxplayer-a","description":"d","path":"/.well-known/skills/a/skill.md","version":"2026-12-17.2"},
+            {"name":"maxplayer-b","description":"d","path":"/.well-known/skills/b/skill.md","version":3},
             {"name":"maxplayer-c","description":"d","path":"/.well-known/skills/c/skill.md"},
-            {"name":"maxplayer-d","description":"d","path":"/x","version":0}
+            {"name":"maxplayer-d","description":"d","path":"/x","version":"soon"}
         ]}"#;
         let got = parse_index(index, "http://127.0.0.1:9/.well-known/skills/index.json").unwrap();
-        assert_eq!(got[0].version, Some(2));
+        assert_eq!(got[0].version, Some(v("2026-12-17.2")));
         assert_eq!(
             got[0].url,
             "http://127.0.0.1:9/.well-known/skills/a/skill.md"
         );
-        assert_eq!(got[1].version, Some(3));
+        assert_eq!(got[1].version, None, "a bare number is not a version");
         assert_eq!(got[2].version, None, "an older site's entry has no version");
-        assert_eq!(got[3].version, None, "0 is not a version");
+        assert_eq!(got[3].version, None, "text is not a version");
     }
 
     #[test]
     fn compare_names_every_state() {
         let mut applied = Applied::default();
         for (name, version) in [
-            ("maxplayer-a", 1),
-            ("maxplayer-b", 2),
-            ("maxplayer-c", 1),
-            ("maxplayer-gone", 1),
+            ("maxplayer-a", "2026-12-17.1"),
+            ("maxplayer-b", "2026-12-17.2"),
+            ("maxplayer-c", "2026-12-17.1"),
+            ("maxplayer-gone", "2026-12-17.1"),
         ] {
             applied.skills.insert(
                 name.to_owned(),
                 AppliedSkill {
-                    version,
+                    version: v(version),
                     recorded_at: None,
                 },
             );
         }
         let index = [
-            published("maxplayer-a", Some(2)),
-            published("maxplayer-b", Some(2)),
+            published("maxplayer-a", Some("2026-12-17.2")),
+            published("maxplayer-b", Some("2026-12-17.2")),
             published("maxplayer-c", None),
         ];
         let reports = compare(&applied, &index);
@@ -511,9 +625,12 @@ mod tests {
             ]
         );
         let line = reports[0].action_line().unwrap();
-        assert!(line.contains("version 2 is out (you applied 1)"), "{line}");
         assert!(
-            line.contains("maxplayer skill applied maxplayer-a 2"),
+            line.contains("version 2026-12-17.2 is out (you applied 2026-12-17.1)"),
+            "{line}"
+        );
+        assert!(
+            line.contains("maxplayer skill applied maxplayer-a 2026-12-17.2"),
             "{line}"
         );
         assert!(reports[1].action_line().is_none());

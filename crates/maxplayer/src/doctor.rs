@@ -783,7 +783,7 @@ mod checks {
                     "{} {} → {}",
                     r.name,
                     r.applied,
-                    r.current.unwrap_or_default()
+                    r.current.map(|v| v.to_string()).unwrap_or_default()
                 )),
                 State::Unpublished => Some(format!("{} {} no longer published", r.name, r.applied)),
                 State::Current | State::Unversioned => None,
@@ -7816,16 +7816,17 @@ mod tests {
     fn skill_versions_row_is_advisory_and_fetches_only_when_something_is_recorded() {
         use crate::skill::versions::{Applied, AppliedSkill, Published};
         let root = std::path::Path::new("/h");
-        let page = |name: &str, version: Option<u64>| Published {
+        let v = |text: &str| crate::skill::versions::parse_version(text).unwrap();
+        let page = |name: &str, version: Option<&str>| Published {
             name: name.to_owned(),
-            version,
+            version: version.map(v),
             url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
         };
         let mut applied = Applied::default();
         applied.skills.insert(
             "maxplayer-team-setup".to_owned(),
             AppliedSkill {
-                version: 1,
+                version: v("2026-12-17.1"),
                 recorded_at: None,
             },
         );
@@ -7836,7 +7837,7 @@ mod tests {
         assert_eq!(nothing.status, Status::Skip, "{}", nothing.render());
 
         let current = checks::check_skill_versions_from(root, Ok(applied.clone()), || {
-            Ok(vec![page("maxplayer-team-setup", Some(1))])
+            Ok(vec![page("maxplayer-team-setup", Some("2026-12-17.1"))])
         });
         assert_eq!(current.status, Status::Pass, "{}", current.render());
 
@@ -7847,11 +7848,14 @@ mod tests {
         assert_eq!(unversioned.status, Status::Pass, "{}", unversioned.render());
 
         let newer = checks::check_skill_versions_from(root, Ok(applied.clone()), || {
-            Ok(vec![page("maxplayer-team-setup", Some(2))])
+            Ok(vec![page("maxplayer-team-setup", Some("2026-12-18.1"))])
         });
         assert_eq!(newer.status, Status::Warn, "{}", newer.render());
         let text = newer.render();
-        assert!(text.contains("maxplayer-team-setup 1 → 2"), "{text}");
+        assert!(
+            text.contains("maxplayer-team-setup 2026-12-17.1 → 2026-12-18.1"),
+            "{text}"
+        );
         assert!(text.contains("maxplayer skill check"), "{text}");
 
         let gone = checks::check_skill_versions_from(root, Ok(applied.clone()), || Ok(vec![]));

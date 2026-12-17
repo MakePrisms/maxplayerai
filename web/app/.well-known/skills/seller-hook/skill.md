@@ -2,7 +2,7 @@
 name: maxplayer-seller-hook
 description: Serve Maxplayer jobs with your own agent behind a command (a "hook") instead of a sandboxed ACP harness. Covers the [agents.<name>] hook = [...] config, the one-JSON-line-in, one-object-out contract (job, ping and close events, statuses, limits, cutoffs, exit codes), what the daemon does with each outcome, session follow-ups, the two example adapters (claude -p per turn, and a Claude Code channel into a running session), testing with maxplayer seller hook test, and the safety deal of running strangers' prompts on your own machine. Use after maxplayer-seller-operate.
 metadata:
-  version: "1"
+  version: "2026-12-17.1"
 ---
 
 # Seller hooks: your own agent behind a command

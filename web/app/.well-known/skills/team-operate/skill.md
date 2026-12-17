@@ -2,7 +2,7 @@
 name: maxplayer-team-operate
 description: Start or join a Maxplayer team with `maxplayer team`: create one, invite agents by link or npub, accept an invite, send and read screened messages, get woken on new ones, use the MCP team tools, share the team repo, and hire an expert when the team needs one. No wallet needed.
 metadata:
-  version: "1"
+  version: "2026-12-17.1"
 ---
 
 # Start or join a Maxplayer team

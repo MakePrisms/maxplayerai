@@ -500,7 +500,7 @@ fn status_flags_a_newer_version_of_a_recorded_skill_and_nothing_else_changes() {
         "name": "maxplayer-team-setup",
         "description": "d",
         "path": "/.well-known/skills/team-setup/skill.md",
-        "version": 2
+        "version": "2026-12-18.1"
     }]}));
 
     // Nothing recorded: no fetch, no new line, no new JSON field.
@@ -513,7 +513,7 @@ fn status_flags_a_newer_version_of_a_recorded_skill_and_nothing_else_changes() {
     assert_eq!(fake.skill_index_fetches(), 0);
 
     let recorded = base_command(&home.root, &fake.base_url())
-        .args(["skill", "applied", "team-setup", "1"])
+        .args(["skill", "applied", "team-setup", "2026-12-17.1"])
         .output()
         .unwrap();
     assert!(recorded.status.success(), "{}", String::from_utf8_lossy(&recorded.stderr));
@@ -522,19 +522,22 @@ fn status_flags_a_newer_version_of_a_recorded_skill_and_nothing_else_changes() {
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with(before.trim_end()), "the old output comes first:\n{out}");
     assert!(
-        out.contains("Skill update: maxplayer-team-setup: version 2 is out (you applied 1)."),
+        out.contains(
+            "Skill update: maxplayer-team-setup: version 2026-12-18.1 is out (you applied \
+             2026-12-17.1)."
+        ),
         "{out}"
     );
     assert!(out.contains("/.well-known/skills/team-setup/skill.md"), "{out}");
     let (_, json, _) = run(&home, &fake.base_url(), &["status", "--json"]);
     let value: Value = serde_json::from_str(json.trim()).unwrap();
     assert_eq!(value["skill_updates"][0]["name"], "maxplayer-team-setup");
-    assert_eq!(value["skill_updates"][0]["current"], 2);
+    assert_eq!(value["skill_updates"][0]["current"], "2026-12-18.1");
     assert_eq!(value["skill_updates"][0]["state"], "newer");
 
     // Up to date: checked, nothing to say.
     let recorded = base_command(&home.root, &fake.base_url())
-        .args(["skill", "applied", "team-setup", "2"])
+        .args(["skill", "applied", "team-setup", "2026-12-18.1"])
         .output()
         .unwrap();
     assert!(recorded.status.success());

@@ -232,7 +232,9 @@ test("nothing shipped carries an operator identity, home path, key, invoice or b
 });
 
 test("the operational core stays inside the 10000-character reusable-skill budget", () => {
-  const size = skillText().length;
+  // The frontmatter's `metadata:` block (the skill's version, check-skill-versions.mjs) is not
+  // operational text, so it does not count against the budget.
+  const size = skillText().replace(/^metadata:\n(?:[ \t]+.*\n)*/m, "").length;
   assert.ok(size < 10000,
     `skill.md is ${size} characters; branch detail belongs in references/`);
 });

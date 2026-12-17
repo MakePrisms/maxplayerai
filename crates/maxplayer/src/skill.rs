@@ -221,7 +221,11 @@ fn run_applied(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
                 let _ = writeln!(
                     out,
                     "{}",
-                    serde_json::json!({ "name": name, "version": version, "previous": previous })
+                    serde_json::json!({
+                        "name": name,
+                        "version": version.to_string(),
+                        "previous": previous.map(|p| p.to_string()),
+                    })
                 );
             } else {
                 let was = previous
@@ -363,7 +367,7 @@ fn write_usage(out: &mut dyn Write) {
          maxplayer skill check [--home <dir>] [--json]   # compare the recorded versions with the published skill index\n\
          \n\
          <name> is the skill's `name` (e.g. maxplayer-team-setup; the maxplayer- prefix may be left off) and\n\
-         <version> its `metadata.version`. `maxplayer account status` and `maxplayer doctor` also flag a\n\
+         <version> its `metadata.version`, a date and release number like 2026-12-17.1. `maxplayer account status` and `maxplayer doctor` also flag a\n\
          recorded skill with a newer version. Index: {SKILL_INDEX_URL} ({} overrides it; empty = off).\n\
          Exit codes: 0 success, 1 usage error, 2 runtime error (check: the index could not be read)",
         versions::SKILL_INDEX_ENV
@@ -554,19 +558,25 @@ mod tests {
         assert_eq!(code, 0);
         assert!(out.starts_with("No skill versions recorded"), "{out}");
 
-        let (code, out, err) = run_args(&home_args(home, &["applied", "team-setup", "1"]));
+        let (code, out, err) =
+            run_args(&home_args(home, &["applied", "team-setup", "2026-12-17.1"]));
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("Recorded maxplayer-team-setup version 1 in"), "{out}");
+        assert!(
+            out.contains("Recorded maxplayer-team-setup version 2026-12-17.1 in"),
+            "{out}"
+        );
 
-        let (code, out, _) =
-            run_args(&home_args(home, &["applied", "maxplayer-team-setup", "v2", "--json"]));
+        let (code, out, _) = run_args(&home_args(
+            home,
+            &["applied", "maxplayer-team-setup", "2026-12-18.2", "--json"],
+        ));
         assert_eq!(code, 0);
         let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-        assert_eq!(value["version"], 2);
-        assert_eq!(value["previous"], 1);
+        assert_eq!(value["version"], "2026-12-18.2");
+        assert_eq!(value["previous"], "2026-12-17.1");
 
         let (_, out, _) = run_args(&home_args(home, &["applied"]));
-        assert_eq!(out, "maxplayer-team-setup  version 2\n");
+        assert_eq!(out, "maxplayer-team-setup  version 2026-12-18.2\n");
     }
 
     #[test]
@@ -575,10 +585,11 @@ mod tests {
         let home = dir.path().to_str().unwrap();
         for tail in [
             &["applied", "team-setup"][..],
-            &["applied", "team-setup", "0"],
-            &["applied", "../etc", "1"],
-            &["applied", "team-setup", "1", "extra"],
-            &["applied", "team-setup", "1", "--force"],
+            &["applied", "team-setup", "1"],
+            &["applied", "team-setup", "2026-12-17"],
+            &["applied", "../etc", "2026-12-17.1"],
+            &["applied", "team-setup", "2026-12-17.1", "extra"],
+            &["applied", "team-setup", "2026-12-17.1", "--force"],
         ] {
             let (code, out, err) = run_args(&home_args(home, tail));
             assert_eq!(code, 1, "{tail:?}: {err}");
@@ -589,7 +600,7 @@ mod tests {
         let missing = dir.path().join("typo");
         let (code, _, err) = run_args(&home_args(
             missing.to_str().unwrap(),
-            &["applied", "team-setup", "1"],
+            &["applied", "team-setup", "2026-12-17.1"],
         ));
         assert_eq!(code, 2);
         assert!(err.contains("no maxplayer home"), "{err}");
@@ -612,21 +623,28 @@ mod tests {
     #[test]
     fn check_says_what_to_update_and_reports_json() {
         let dir = tempfile::tempdir().unwrap();
-        versions::record(dir.path(), "maxplayer-team-setup", 1, 0).unwrap();
-        versions::record(dir.path(), "maxplayer-team-operate", 3, 0).unwrap();
-        let page = |name: &str, version| versions::Published {
+        let v = |text: &str| versions::parse_version(text).unwrap();
+        versions::record(dir.path(), "maxplayer-team-setup", v("2026-12-17.1"), 0).unwrap();
+        versions::record(dir.path(), "maxplayer-team-operate", v("2026-12-17.3"), 0).unwrap();
+        let page = |name: &str, version: &str| versions::Published {
             name: name.to_owned(),
-            version: Some(version),
+            version: Some(v(version)),
             url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
         };
-        let index = vec![page("maxplayer-team-setup", 2), page("maxplayer-team-operate", 3)];
+        let index = vec![
+            page("maxplayer-team-setup", "2026-12-18.1"),
+            page("maxplayer-team-operate", "2026-12-17.3"),
+        ];
         let home = dir.path().to_str().unwrap();
 
         let (code, out, err) = check_with(&home_args(home, &[]), Some(Ok(index.clone())));
         assert_eq!(code, 0, "{err}");
-        assert!(out.contains("maxplayer-team-operate: version 3 is current."), "{out}");
         assert!(
-            out.contains("maxplayer-team-setup: version 2 is out (you applied 1)"),
+            out.contains("maxplayer-team-operate: version 2026-12-17.3 is current."),
+            "{out}"
+        );
+        assert!(
+            out.contains("maxplayer-team-setup: version 2026-12-18.1 is out (you applied 2026-12-17.1)"),
             "{out}"
         );
 
@@ -640,8 +658,8 @@ mod tests {
             .find(|s| s["name"] == "maxplayer-team-setup")
             .unwrap();
         assert_eq!(setup["state"], "newer");
-        assert_eq!(setup["applied"], 1);
-        assert_eq!(setup["current"], 2);
+        assert_eq!(setup["applied"], "2026-12-17.1");
+        assert_eq!(setup["current"], "2026-12-18.1");
 
         // An unreadable index is the one place this is an error.
         let (code, out, err) =
