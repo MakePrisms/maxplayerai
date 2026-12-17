@@ -16,6 +16,9 @@ fn db_error(_: rusqlite::Error) -> Error {
 }
 impl ContentStore {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::initialize(Self::private_connection(path)?)
+    }
+    pub(crate) fn private_connection(path: &Path) -> Result<Connection> {
         // Establish restrictive mode BEFORE sqlite writes plaintext (including rollback journals).
         use std::fs::OpenOptions;
         #[cfg(unix)]
@@ -42,7 +45,7 @@ impl ContentStore {
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         ).map_err(db_error)?;
-        Self::initialize(db)
+        Ok(db)
     }
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {

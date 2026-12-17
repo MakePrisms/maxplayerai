@@ -2,6 +2,7 @@
 //! The caller authenticates the origin and membership, atomically reserves the
 //! question id and rate budget, and persists admission plus exact offer before
 //! dispatch. Never reconstruct the association or review from seller input.
+pub mod free;
 use super::{delivery, ReplyBinding};
 use crate::{
     gateway::{OfferDraft, PaymentMode},
@@ -250,6 +251,7 @@ impl Question {
 
 #[cfg(test)]
 mod tests {
+    mod free_tests;
     use super::*;
     use crate::{
         gateway::{self, EventDraft, TagSpec},
