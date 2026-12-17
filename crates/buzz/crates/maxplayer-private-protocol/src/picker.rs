@@ -137,7 +137,8 @@ pub struct Access<'a> {
 
 /// Persist per (community, channel, seller), including removal tombstones.
 /// The activation event id is the generation token. A re-add gets a new id.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Link {
     community: PublicKey,
     channel: String,
@@ -169,19 +170,33 @@ impl Link {
         directory: &Directory<'_>,
         now: Timestamp,
     ) -> Option<[String; 4]> {
-        self.active?;
-        directory.get(self.seller, now)?;
-        (self.in_scope(reader)
-            && reader.members.contains(&reader.actor)
-            && !reader.members.contains(&self.seller))
-        .then(|| {
-            [
-                "p".into(),
-                self.seller.to_hex(),
-                String::new(),
-                "bot".into(),
-            ]
-        })
+        self.resolve(reader, directory, now)?;
+        Some([
+            "p".into(),
+            self.seller.to_hex(),
+            String::new(),
+            "bot".into(),
+        ])
+    }
+
+    /// Resolve only for a current human reader. The generation changes on re-add.
+    pub fn resolve<'a>(
+        &self,
+        reader: &Access<'_>,
+        directory: &'a Directory<'_>,
+        now: Timestamp,
+    ) -> Option<(PublicKey, EventId, &'a str)> {
+        if !self.in_scope(reader)
+            || !reader.members.contains(&reader.actor)
+            || reader.members.contains(&self.seller)
+        {
+            return None;
+        }
+        Some((
+            self.seller,
+            self.active?,
+            directory.get(self.seller, now)?.0,
+        ))
     }
 
     fn in_scope(&self, access: &Access<'_>) -> bool {
@@ -384,7 +399,8 @@ mod tests {
         );
         let gone = linked.apply(&a, &remove, &offline, now).unwrap();
         assert!(gone.bot_row(&a, &d, now).is_none());
-        assert!(gone.apply(&a, &add, &d, now).is_err());
+        let restored: Link = serde_json::from_slice(&serde_json::to_vec(&gone).unwrap()).unwrap();
+        assert!(restored.apply(&a, &add, &d, now).is_err());
         let again = sign(
             &actor,
             ADD,

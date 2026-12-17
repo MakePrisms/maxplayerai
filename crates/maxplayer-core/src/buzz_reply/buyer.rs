@@ -10,6 +10,7 @@ use crate::{
         builders, evidence::PrivateEvidence, runtime::Policy, wire, Error, PreparedContent, Result,
     },
 };
+use maxplayer_private_protocol::picker;
 use nostr_sdk::{Event, EventId, Keys, PublicKey, Timestamp};
 use uuid::Uuid;
 
@@ -19,7 +20,7 @@ use uuid::Uuid;
 pub struct Association {
     pub community: PublicKey,
     pub channel: Uuid,
-    pub generation: Uuid,
+    pub generation: EventId,
     pub member: PublicKey,
     pub seller: PublicKey,
     pub buyer: PublicKey,
@@ -34,6 +35,30 @@ pub struct Question {
     admitted: Timestamp,
 }
 impl Association {
+    /// Build from a trusted current channel snapshot and stored link only.
+    pub fn from_picker(
+        access: &picker::Access<'_>,
+        link: &picker::Link,
+        directory: &picker::Directory<'_>,
+        buyer: PublicKey,
+        now: Timestamp,
+    ) -> Option<Self> {
+        let (seller, generation, handle) = link.resolve(access, directory, now)?;
+        let channel = Uuid::parse_str(access.channel).ok()?;
+        if channel.to_string() != access.channel {
+            return None;
+        }
+        Some(Self {
+            community: access.community,
+            channel,
+            generation,
+            member: access.actor,
+            seller,
+            buyer,
+            handle: handle.to_owned(),
+        })
+    }
+
     /// Accept the simple root-message form only. Unknown tags (including edits,
     /// quotes, reply context and display-only references) are not requests.
     pub fn admit(
@@ -90,9 +115,7 @@ impl Association {
         if !channel
             || !addressed
             || beat.pubkey != self.seller
-            || beat.created_at > now
-            || beat.created_at.as_secs() < t.saturating_sub(600)
-            || beat.verify().is_err()
+            || !picker::available(beat, now)
             || !delivery::advertised(&crate::job_lifecycle::event_to_draft(beat))
         {
             return Err(Error("unavailable Buzz seller"));
@@ -250,7 +273,7 @@ mod tests {
             let scope = Association {
                 community: Keys::generate().public_key(),
                 channel: Uuid::from_u128(1),
-                generation: Uuid::from_u128(2),
+                generation: EventId::from_byte_array([2; 32]),
                 buyer: buyer.public_key(),
                 member: member.public_key(),
                 seller: seller.public_key(),
@@ -296,6 +319,44 @@ mod tests {
                 .admit(self.scope.community, q, &self.beat, self.now)
         }
     }
+    #[test]
+    fn picker_link_controls_buyer_admission() {
+        let f = Fixture::new();
+        let profile = builders::sign(
+            &f.seller,
+            EventDraft::new(0, vec![], r#"{"name":"calc-lab"}"#),
+        )
+        .unwrap();
+        let now = Timestamp::now();
+        let dir = picker::Directory::new([(&profile, &f.beat)], [], now);
+        let members = std::collections::BTreeSet::from([f.scope.member]);
+        let room = f.scope.channel.to_string();
+        let access = picker::Access {
+            community: f.scope.community,
+            channel: &room,
+            actor: f.scope.member,
+            members: &members,
+            may_manage: true,
+        };
+        let link = picker::Link::new(access.community, &room, f.scope.seller);
+        assert!(Association::from_picker(&access, &link, &dir, f.scope.buyer, now).is_none());
+        let cmd = f.sign(
+            EventDraft::new(picker::ADD, f.draft().tags, ""),
+            now.as_secs(),
+        );
+        let linked = link.apply(&access, &cmd, &dir, now).unwrap();
+        let auth = Association::from_picker(&access, &linked, &dir, f.scope.buyer, now).unwrap();
+        assert_eq!(auth.generation, cmd.id);
+        assert!(auth
+            .admit(
+                access.community,
+                &f.sign(f.draft(), now.as_secs()),
+                &f.beat,
+                now
+            )
+            .is_ok());
+    }
+
     #[test]
     fn only_fresh_unambiguous_originals() {
         let f = Fixture::new();
@@ -359,7 +420,7 @@ mod tests {
         let deadline = Timestamp::from(f.now.as_secs() + 300);
         let job = "33".repeat(32);
         let mut removed = s.clone();
-        removed.generation = Uuid::from_u128(3);
+        removed.generation = EventId::from_byte_array([3; 32]);
         assert!(q
             .prepare(&removed, &f.buyer, &policy, &job, deadline)
             .is_err());
