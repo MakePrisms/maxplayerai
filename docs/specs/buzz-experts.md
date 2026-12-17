@@ -63,7 +63,9 @@ with exactly these ordered tags (placeholders denote strings):
 
 Use canonical lowercase hyphenated UUIDs, lowercase hex IDs and keys, and
 positive decimal turns starting at 1 without padding. Channel readers can
-correlate replies with offer IDs. Keep the same signed bytes across retries.
+correlate replies with offer IDs. Persist a fixed `created_at` per turn
+before signing. Store the signed bytes before delivery and reuse them on
+retry; a stable event ID alone does not guarantee identical signatures.
 Before settlement and again before publication, verify ID, signature,
 awarded author, signing time within the persisted job window, all tags
 against trusted state and byte equality with the reviewed answer. Require
@@ -93,7 +95,8 @@ request, payer and policy; refuse ambiguous routes. Never charge a free route.
   wallet-wide daily caps. Charge each turn separately; count outstanding
   holds across UTC midnight. Reject over-cap requests visibly. Revoke new
   commitments immediately; honor already committed obligations.
-- Persist reserved → submitted → settled or released. Reuse the existing
+- Persist reserved → submitted → settled or released. Put the new per-user and daily
+  hold ledger ahead of the existing
   payment gate (`crates/maxplayer-core/src/authorize_pay.rs:289 @88f7a0fb`).
   After 60 seconds show pending, not failed. Reconcile unknown outcomes;
   release only on confirmed nonpayment. Never pay again because posting
