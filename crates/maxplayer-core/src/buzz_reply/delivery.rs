@@ -187,6 +187,11 @@ mod tests {
             .await
             .unwrap();
         assert!(first.envelope() == retry.envelope());
+        assert!(signer
+            .wrap_private_content(retry.clone(), Keys::generate().public_key().to_hex())
+            .await
+            .unwrap()
+            .is_err());
         let wrap = signer
             .wrap_private_content(retry, buyer.public_key().to_hex())
             .await

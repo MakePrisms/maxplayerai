@@ -885,6 +885,10 @@ impl PendingCopy {
         if keys.public_key().to_hex() != self.content.body().author {
             return Err(Error("wrong content signer"));
         }
+        let body = self.content.body();
+        if body.buzz_reply_v1.is_some() && !body.recipients.contains(&self.recipient) {
+            return Err(Error("unbound Buzz delivery recipient"));
+        }
         super::transport::wrap(
             keys,
             PublicKey::from_hex(&self.recipient).map_err(|_| Error("invalid recipient"))?,
