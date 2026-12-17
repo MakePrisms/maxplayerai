@@ -35,6 +35,7 @@ fn restart_reuses_exact_offer_stop_and_removal_block_handoff() {
     assert_eq!(db.pending(f.now).unwrap(), vec![q.id]);
     let mut original = None;
     let scope = &f.scope;
+    let mut second = FreeBuyer::open(&path).unwrap();
     let attempt = db.handoff(
         scope,
         scope.community,
@@ -44,6 +45,26 @@ fn restart_reuses_exact_offer_stop_and_removal_block_handoff() {
         &p,
         |question, prepared| {
             assert_eq!(question.id(), q.id);
+            assert!(second.pending(f.now)?.is_empty());
+            assert!(second
+                .handoff(
+                    scope,
+                    scope.community,
+                    &q,
+                    &f.beat,
+                    f.now,
+                    &p,
+                    |_, _| panic!("racing handoff")
+                )
+                .is_err());
+            // The control writer must succeed while the sink is still running.
+            second.set_enabled(false)?;
+            second.set_enabled(true)?;
+            let mut tags = wire::validate_private(&prepared.event, &p.host)?;
+            assert!(free::only_seller(&tags, scope.seller));
+            assert!(!free::only_seller(&tags, scope.member));
+            tags.participants.insert(scope.member.to_hex());
+            assert!(!free::only_seller(&tags, scope.seller));
             assert_eq!(prepared.event.id, offer);
             assert!(!prepared.event.content.contains("private question"));
             assert_eq!(

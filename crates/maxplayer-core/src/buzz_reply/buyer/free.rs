@@ -16,6 +16,16 @@ const PER_KEY: u64 = 5;
 const PER_ROOM: u64 = 20;
 const MAX_PENDING: u64 = 1024;
 
+fn seconds(now: Timestamp) -> Result<i64> {
+    let t = i64::try_from(now.as_secs()).map_err(|_| Error("invalid Buzz time"))?;
+    t.checked_add(300).ok_or(Error("invalid Buzz time"))?;
+    Ok(t)
+}
+
+pub(super) fn only_seller(tags: &wire::Tags, seller: PublicKey) -> bool {
+    tags.participants.len() == 1 && tags.participants.contains(&seller.to_hex())
+}
+
 fn db_error(_: rusqlite::Error) -> Error {
     Error("Buzz buyer database failure")
 }
@@ -56,6 +66,8 @@ impl FreeBuyer {
           generation TEXT NOT NULL, seller TEXT NOT NULL, buyer TEXT NOT NULL,
           admitted INTEGER NOT NULL, offer TEXT UNIQUE NOT NULL,
           carrier TEXT, envelope TEXT, CHECK((carrier IS NULL)=(envelope IS NULL)));
+        CREATE TABLE IF NOT EXISTS buzz_leases(
+          question TEXT PRIMARY KEY, token TEXT NOT NULL, until_sec INTEGER NOT NULL);
         CREATE INDEX IF NOT EXISTS buzz_member_time ON buzz_requests(member,admitted);
         CREATE INDEX IF NOT EXISTS buzz_room_time ON buzz_requests(room,admitted);
         CREATE INDEX IF NOT EXISTS buzz_pending ON buzz_requests(admitted) WHERE carrier IS NOT NULL;").map_err(db_error)?;
@@ -87,6 +99,7 @@ impl FreeBuyer {
         keys: &Keys,
         policy: &Policy,
     ) -> Result<Admission> {
+        let t = seconds(now)?;
         let q = scope.admit(origin, question, heartbeat, now)?;
         let tx = self
             .db
@@ -104,7 +117,7 @@ impl FreeBuyer {
         if seen {
             return Ok(Admission::Duplicate);
         }
-        let t = i64::try_from(now.as_secs()).map_err(|_| Error("invalid admission time"))?;
+
         let member = scope.member.to_hex();
         let room = format!("{}:{}", scope.community.to_hex(), scope.channel);
         let (by_key, by_room): (u64, u64) = tx
@@ -119,6 +132,8 @@ impl FreeBuyer {
         if by_key >= PER_KEY || by_room >= PER_ROOM {
             return Err(Error("Buzz request limit reached"));
         }
+        tx.execute("DELETE FROM buzz_leases WHERE until_sec<=?", [t])
+            .map_err(db_error)?;
         // Clear stale payloads without freeing question IDs or quota slots.
         tx.execute("UPDATE buzz_requests SET carrier=NULL,envelope=NULL WHERE carrier IS NOT NULL AND admitted<?",[t-60]).map_err(db_error)?;
         let pending: u64 = tx
@@ -151,13 +166,11 @@ impl FreeBuyer {
     /// Recover the next bounded batch of original signed event IDs to resolve
     /// against the authorized relay. Never treat stored rows as permissions.
     pub fn pending(&self, now: Timestamp) -> Result<Vec<EventId>> {
+        let t = seconds(now)?;
         check_enabled(&self.db)?;
-        let mut stmt=self.db.prepare("SELECT question FROM buzz_requests WHERE carrier IS NOT NULL AND admitted BETWEEN ?1 AND ?2 ORDER BY admitted,question LIMIT 1024").map_err(db_error)?;
+        let mut stmt=self.db.prepare("SELECT question FROM buzz_requests WHERE carrier IS NOT NULL AND admitted BETWEEN ?1 AND ?2 AND NOT EXISTS (SELECT 1 FROM buzz_leases l WHERE l.question=buzz_requests.question AND l.until_sec>?2) ORDER BY admitted,question LIMIT 1024").map_err(db_error)?;
         let ids = stmt
-            .query_map(
-                params![now.as_secs().saturating_sub(60), now.as_secs()],
-                |r| r.get::<_, String>(0),
-            )
+            .query_map(params![t - 60, t], |r| r.get::<_, String>(0))
             .map_err(db_error)?;
         ids.map(|id| {
             EventId::from_hex(&id.map_err(db_error)?).map_err(|_| Error("invalid Buzz question id"))
@@ -169,6 +182,9 @@ impl FreeBuyer {
     /// never network I/O. A crash after enqueue replays exactly the same bytes.
     /// Retain the original admission time for reply verification. A downstream
     /// publisher must recheck stop, association and free terms before sending.
+    /// Committing a 5s lease authorizes this local attempt. No writer lock
+    /// crosses the callback. An expired lease may redeliver the SAME offer;
+    /// the durable sink must deduplicate it and never publish inline.
     pub fn handoff(
         &mut self,
         scope: &Association,
@@ -179,6 +195,7 @@ impl FreeBuyer {
         policy: &Policy,
         enqueue: impl FnOnce(&Question, PreparedOffer) -> Result<()>,
     ) -> Result<()> {
+        let t = seconds(now)?;
         let mut q = scope.admit(origin, question, beat, now)?;
         let tx = self
             .db
@@ -205,7 +222,7 @@ impl FreeBuyer {
             || tags.get("param:payment") != Some("none")
             || tags.get("visibility") != Some("private")
             || tags.get("discovery") != Some("targeted")
-            || !tags.participants.contains(&scope.seller.to_hex())
+            || !only_seller(&tags, scope.seller)
             || task.body().text != q.prompt
             || !task.body().attachments.is_empty()
         {
@@ -221,18 +238,60 @@ impl FreeBuyer {
             &policy.service,
             &policy.host,
         )?;
-        enqueue(
+        let token = pc::random_id()?;
+        let claimed = tx
+            .execute(
+                "INSERT INTO buzz_leases(question,token,until_sec) VALUES(?1,?2,?3)
+            ON CONFLICT(question) DO UPDATE SET token=excluded.token,until_sec=excluded.until_sec
+            WHERE buzz_leases.until_sec<=?4",
+                params![id, token, t + 5, t],
+            )
+            .map_err(db_error)?;
+        if claimed != 1 {
+            return Err(Error("Buzz handoff already leased"));
+        }
+        tx.commit().map_err(db_error)?;
+        let outcome = enqueue(
             &q,
             PreparedOffer {
                 event,
                 task: Some(task),
             },
-        )?;
-        tx.execute(
-            "UPDATE buzz_requests SET carrier=NULL,envelope=NULL WHERE question=?",
-            [id],
-        )
-        .map_err(db_error)?;
-        tx.commit().map_err(db_error)
+        );
+        let tx = self
+            .db
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(db_error)?;
+        if tx
+            .execute(
+                "DELETE FROM buzz_leases WHERE question=? AND token=?",
+                params![id, token],
+            )
+            .map_err(db_error)?
+            != 1
+        {
+            return Err(Error("Buzz handoff lease lost"));
+        }
+        if outcome.is_ok() && tx.execute(
+            "UPDATE buzz_requests SET carrier=NULL,envelope=NULL WHERE question=? AND offer=? AND carrier IS NOT NULL",
+            params![id,oid],
+        ).map_err(db_error)? != 1 {
+            return Err(Error("Buzz handoff changed"));
+        }
+        tx.commit().map_err(db_error)?;
+        outcome
+    }
+}
+
+#[cfg(test)]
+mod bounds_tests {
+    use super::*;
+    #[test]
+    fn bound_times_include_deadline_headroom() {
+        let last = i64::MAX as u64 - 300;
+        assert_eq!(seconds(Timestamp::from(last)).unwrap(), last as i64);
+        for bad in [last + 1, u64::MAX] {
+            assert!(seconds(Timestamp::from(bad)).is_err());
+        }
     }
 }
