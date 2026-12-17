@@ -11,7 +11,11 @@ const UNKNOWN_TTL_SECS: u64 = 24 * 60 * 60;
 pub struct ContentStore {
     db: Connection,
 }
-fn db_error(_: rusqlite::Error) -> Error {
+/// The returned error stays static (callers match and print it), so the SQLite cause
+/// (busy lock, I/O error, full disk, constraint, missing row) goes to the operator log
+/// here. Debug carries the extended result code; it never includes row values.
+fn db_error(error: rusqlite::Error) -> Error {
+    crate::opline!("content database error: {error:?}");
     Error("content database failure")
 }
 impl ContentStore {
