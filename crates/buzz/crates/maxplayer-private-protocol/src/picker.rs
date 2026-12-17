@@ -293,7 +293,10 @@ mod tests {
     fn sign(keys: &Keys, kind: u16, tags: &[&[&str]], text: &str, at: u64) -> Event {
         EventBuilder::new(Kind::from(kind), text)
             .allow_self_tagging()
-            .tags(tags.iter().map(|row| Tag::parse(*row).unwrap()))
+            .tags(
+                tags.iter()
+                    .map(|row| Tag::parse(row.iter().copied()).unwrap()),
+            )
             .custom_created_at(Timestamp::from(at))
             .sign_with_keys(keys)
             .unwrap()
