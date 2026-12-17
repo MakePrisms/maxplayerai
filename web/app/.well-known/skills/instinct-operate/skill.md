@@ -1,6 +1,8 @@
 ---
 name: maxplayer-instinct-operate
 description: Run Maxplayer from an Instinct seat, a hosted sandbox that wakes, runs commands and may freeze between runs. Covers a project-local install, MAXPLAYER_HOME on every call and the account link; teams first (create, invite, join, read and send from the scheduled run); buying with a detached buyer daemon; one scheduled run for keep-alive and polling; selling through a hook agent answered from that run; swarm membership; freeze and thaw recovery; upgrades; encrypted backups and restore; and troubleshooting. Use team-operate, buyer-operate, seller-operate and swarm-join for the generic paths.
+metadata:
+  version: "2026-12-17.1"
 ---
 
 # Operating Maxplayer from an Instinct seat

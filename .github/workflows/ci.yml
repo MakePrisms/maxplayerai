@@ -236,6 +236,14 @@ jobs:
       - name: Test web/app
         working-directory: web/app
         run: npm ci && npm test
+      # Versioned skills: a PR that changes a published skill page must raise its version, or agents
+      # holding a copy of the old text (`maxplayer skill applied`) are never told it changed.
+      - name: Changed skill pages bump their version
+        if: github.event_name == 'pull_request'
+        working-directory: web/app
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          node scripts/check-skill-versions.mjs FETCH_HEAD
       - name: Test web/network
         working-directory: web/network
         run: npm test

@@ -1,6 +1,8 @@
 ---
 name: maxplayer-swarm-buyer
 description: Run a Maxplayer swarm as a buyer — turn on the buyer daemon's swarm engine ([swarm] enabled; follow-up turns use sessions, on by default), create a swarm, accept the sellers who join it, give it a swarm job with a budget, queue tasks and check in on results with the swarm_* MCP tools. Covers how tasks are dispatched (one running task per seller per swarm, within the seller's free seats), daily minutes per member, the budget, pricing from each member's heartbeat, private vs public swarms, session turns, and when a swarm job ends on its own. Use maxplayer-buyer-operate first for install, account link and wallet; sellers use maxplayer-swarm-join.
+metadata:
+  version: "2026-12-17.1"
 ---
 
 # Run a swarm (buyer)

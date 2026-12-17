@@ -1,6 +1,8 @@
 ---
 name: maxplayer-debug-selling
 description: Debug selling on Maxplayer when your seller won't start, isn't earning, or looks dead. Covers `maxplayer seller serve` refusing to boot (the startup doctor / readiness gate), a fresh seller bricking at the relay-git seed with a 404, health-checks that show nothing on a perfectly healthy daemon (which log line actually proves liveness), a seat that buyers can't discover, and a seller that quietly stops claiming new jobs. Says exactly which command to run, which log line to grep, and where to report a dead end.
+metadata:
+  version: "2026-12-17.1"
 ---
 
 # Debugging the seller side of Maxplayer
