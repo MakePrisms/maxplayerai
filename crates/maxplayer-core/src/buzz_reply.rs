@@ -2,6 +2,8 @@
 //! of a marketplace result. No transport, membership or payment authority.
 //! Only use after negotiated private delivery; never publish the draft as a job.
 
+pub mod delivery;
+
 use crate::gateway::{EventDraft, TagSpec};
 use crate::kinds::TEAM_MESSAGE_KIND;
 use nostr_sdk::prelude::{Event, EventId, PublicKey, Timestamp};

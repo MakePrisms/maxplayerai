@@ -28768,6 +28768,7 @@ esac"#,
         recipients.sort();
         let (job, offer, message) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
         let content = PreparedContent::new(ContentBody {
+            buzz_reply_v1: None,
             schema: BODY_SCHEMA.into(),
             job_id: job.clone(),
             offer_id: Some(offer.clone()),
