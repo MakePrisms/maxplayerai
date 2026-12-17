@@ -654,6 +654,42 @@ fn post_job_payment_mode(
     Ok(mode)
 }
 
+/// File-name endings `post_job inputs` refuses: an archive of a directory or repository. Agents
+/// reached for `repo.tar` to hand a seller their repository; the seller cannot see inside it before
+/// claiming, and the repository belongs in contribution mode, where the seller gets real history.
+const ARCHIVE_INPUT_SUFFIXES: &[&str] = &[
+    ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz", ".tbz2", ".tar.xz", ".txz", ".tar.zst",
+    ".tzst", ".zip", ".7z", ".rar",
+];
+
+/// Refuse an archive passed as a `post_job` input, before anything is snapshotted or posted, with
+/// the two supported ways instead: the files themselves as separate inputs, or a git repository in
+/// contribution mode. Both the snapshot `path` and the local `source` name are checked.
+fn post_job_inputs_check(inputs: &[crate::private_content::inputs::InputFile]) -> Result<(), String> {
+    for input in inputs {
+        let source = input
+            .source
+            .file_name()
+            .map(|name| name.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let path = input.path.to_ascii_lowercase();
+        if ARCHIVE_INPUT_SUFFIXES
+            .iter()
+            .any(|suffix| path.ends_with(suffix) || source.ends_with(suffix))
+        {
+            return Err(format!(
+                "post_job inputs: {:?} is an archive; refused. Pass the files themselves as \
+                 separate inputs (each one {{source, path}}). To give the seller a git repository, \
+                 use contribution mode instead: base_local_path (your local checkout) with \
+                 target_repo_owner, target_repo_url, base_branch and base_oid; the seller then \
+                 works on that commit and its history in the job's own relay repository",
+                input.path
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Resolve the offer kind from the contribution pins: all four present ⇒ contribution; none ⇒
 /// from-scratch; a partial set is refused so the core never sees a half-specified contribution.
 fn post_job_kind(params: &PostJobParams) -> Result<JobKind, String> {
@@ -703,6 +739,9 @@ async fn post_job(context: &Arc<BuyerContext>, id: Value, params: Value) -> Resp
         Ok(mode) => mode,
         Err(message) => return Response::err(id, CODE_METHOD_NOT_FOUND, message),
     };
+    if let Err(message) = post_job_inputs_check(&params.inputs) {
+        return Response::err(id, CODE_METHOD_NOT_FOUND, message);
+    }
     let max_session_sats = match post_job_session_cap(
         params.max_session_sats,
         context.home.config.sessions.enabled(),
@@ -8625,6 +8664,37 @@ mod tests {
             spec.base_local_path.as_deref(),
             Some(std::path::Path::new("/private/checkout"))
         );
+    }
+
+    /// An archive input (the `repo.tar` an agent bundled its repository into) is refused before
+    /// anything is posted, by either name, and the refusal names contribution mode; plain files,
+    /// including binary ones, still pass.
+    #[test]
+    fn post_job_refuses_an_archive_input_and_points_at_contribution_mode() {
+        let inputs = |pairs: &[(&str, &str)]| -> Vec<crate::private_content::inputs::InputFile> {
+            let body = json!({
+                "task": "t", "output": "text/plain", "amount_sats": 1,
+                "inputs": pairs.iter().map(|(s, p)| json!({"source": s, "path": p})).collect::<Vec<_>>(),
+            });
+            serde_json::from_value::<PostJobParams>(body).expect("post_job params").inputs
+        };
+        for pair in [
+            ("/work/repo.tar", "repo.tar"),
+            ("/work/src.TGZ", "src.tgz"),
+            ("/work/bundle.zip", "input/bundle"),
+            ("/work/notes", "notes.tar.zst"),
+        ] {
+            let error = post_job_inputs_check(&inputs(&[("/work/a.md", "a.md"), pair]))
+                .expect_err("an archive input is refused");
+            assert!(error.contains("base_local_path") && error.contains("separate inputs"), "{error}");
+        }
+        post_job_inputs_check(&inputs(&[
+            ("/work/a.md", "a.md"),
+            ("/work/logo.png", "assets/logo.png"),
+            ("/work/data.parquet", "data.parquet"),
+        ]))
+        .expect("plain files pass");
+        post_job_inputs_check(&[]).expect("no inputs pass");
     }
 
     /// The mode a `post_job` request body resolves to, going through the REAL deserializer — so a
