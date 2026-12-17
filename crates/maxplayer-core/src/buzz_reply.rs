@@ -3,6 +3,7 @@
 //! Only use after negotiated private delivery; never publish the draft as a job.
 
 use crate::gateway::{EventDraft, TagSpec};
+use crate::kinds::TEAM_MESSAGE_KIND;
 use nostr_sdk::prelude::{Event, EventId, PublicKey, Timestamp};
 use std::num::NonZeroU32;
 use uuid::Uuid;
@@ -39,7 +40,7 @@ impl ReplyBinding {
 
     /// For the serialized seller signer. No buyer-supplied tags or event kind.
     pub fn draft(&self, answer: &str) -> EventDraft {
-        EventDraft::new(9, self.tags().into(), answer)
+        EventDraft::new(TEAM_MESSAGE_KIND, self.tags().into(), answer)
     }
 
     /// Match the exact reviewed plaintext and routing tuple. The caller
@@ -53,7 +54,7 @@ impl ReplyBinding {
         earliest: Timestamp,
         latest: Timestamp,
     ) -> bool {
-        reply.kind.as_u16() == 9
+        reply.kind.as_u16() == TEAM_MESSAGE_KIND
             && reply.pubkey == self.seller
             && (earliest..=latest).contains(&reply.created_at)
             && reply.content == reviewed_answer
@@ -111,6 +112,7 @@ mod tests {
         );
         let at = event.created_at;
         assert!(b.verifies(&event, "42", at, at));
+        assert!(!b.verifies(&event, "42", Timestamp::from(101), Timestamp::from(99)));
         assert!(!b.verifies(&event, "42", Timestamp::from(101), Timestamp::from(102)));
         assert!(!b.verifies(&event, "42", Timestamp::from(98), Timestamp::from(99)));
     }
@@ -137,7 +139,10 @@ mod tests {
         let keys = Keys::generate();
         let b = binding(&keys);
         let draft = b.draft("42");
-        for (i, j) in [(0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2)] {
+        let mut swapped = draft.clone();
+        swapped.tags.swap(0, 2);
+        assert!(!accepts(&b, &sign(&keys, swapped)));
+        for (i, j) in [(3, 0), (0, 1), (1, 1), (1, 2), (1, 3), (2, 1), (3, 1), (3, 2)] {
             let mut wrong = draft.clone();
             wrong.tags[i].0[j].push('1');
             assert!(!accepts(&b, &sign(&keys, wrong)), "tag {i} field {j}");
