@@ -62,10 +62,19 @@ impl Association {
         }
         let mut channel = false;
         let mut addressed = false;
+        let mut label = false;
+        let mut ms = false;
+        let mut client = false;
         for tag in q.tags.iter() {
             match tag.as_slice() {
                 [k, v] if k == "h" && !channel && v == &self.channel.to_string() => channel = true,
                 [k, v] if k == "p" && !addressed && v == &self.seller.to_hex() => addressed = true,
+                // Stock Buzz may attach display metadata. It can never replace a p tag.
+                [k, v, _] if k == "mention" && !label && v == &self.seller.to_hex() => label = true,
+                [k, v] if k == "ms" && !ms && v.parse::<u64>().is_ok() => ms = true,
+                [k, v] if k == "client-id" && !client && !v.is_empty() && v.len() <= 128 => {
+                    client = true
+                }
                 _ => return Err(Error("unexpected Buzz routing tag")),
             }
         }
@@ -73,6 +82,7 @@ impl Association {
             .content
             .strip_prefix('@')
             .and_then(|s| s.strip_prefix(&self.handle))
+            .map(|s| s.strip_prefix(':').unwrap_or(s))
             .and_then(|s| s.strip_prefix(char::is_whitespace))
             .map(str::trim)
             .filter(|s| !s.is_empty() && !s.split_whitespace().any(|w| w.starts_with('@')))
@@ -296,6 +306,16 @@ mod tests {
         for at in [t - 61, t + 16] {
             assert!(f.admit(&f.sign(f.draft(), at)).is_err());
         }
+        let mut mobile = f.draft();
+        mobile.content = "@calc-lab: hi".into();
+        mobile.tags.extend([
+            TagSpec::new(["ms", "450"]),
+            TagSpec::new(["client-id", "client-1"]),
+            TagSpec::new(["mention", &f.scope.seller.to_hex(), "calc-lab"]),
+        ]);
+        assert!(f.admit(&f.sign(mobile.clone(), t)).is_ok());
+        mobile.tags.remove(1);
+        assert!(f.admit(&f.sign(mobile, t)).is_err());
         let mut q = f.sign(f.draft(), t);
         assert!(f.scope.admit(f.scope.member, &q, &f.beat, f.now).is_err());
         let mut beat = f.beat.clone();
