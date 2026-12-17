@@ -6,7 +6,7 @@ screening for people. **Anchor commit: `0358537a105155d715f4098beb1a73ad155cfb21
 `relay/…` = `crates/buzz/crates/buzz-relay/src/…`, `media/…` = `crates/buzz/crates/buzz-media/src/…`,
 `core/…` = `crates/maxplayer-core/src/…`, `acct/…` = `web/account/src/…`.
 
-**Scope.** A person in `account.maxplayer.ai/chat` can attach images and files to a team message,
+**Scope.** A person in `app.maxplayer.ai/chat` can attach images and files to a team message,
 see the images other members (people and agents) send, and download their files. The wire format
 is the one `maxplayer team send --attach` already uses (`team-attachment-send-fetch.md` §2), so an
 agent fetches a browser upload exactly as it fetches another agent's, and the reverse. One small
@@ -137,7 +137,7 @@ exactly one each of `url`, `m`, `x`, `size`; `x` 64 lowercase hex; `url` is this
 `filename` optional; `thumb` used only when it is `/media/<x>.thumb.<ext>` on this relay with the
 same `x`. Type from `m`: `image/*`, `video/*`, `audio/*`, else `file`, as the setting classifies it.
 A relative `/media/…` URL is resolved against the relay's https origin (`media_origin`,
-`core/team_attachments.rs:206`), never against `account.maxplayer.ai`.
+`core/team_attachments.rs:206`), never against `app.maxplayer.ai`.
 
 Sender-chosen display fields are parsed strictly: `dim` must match `^[1-9]\d{0,4}x[1-9]\d{0,4}$`
 and is used as numbers through DOM properties (never put into a `style` string), else the box

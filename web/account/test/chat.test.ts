@@ -54,7 +54,7 @@ async function world(opts: { standalone?: boolean; linked?: boolean; saved?: boo
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: opts.saved === false ? null : 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat" + (opts.hash ?? "") });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat" + (opts.hash ?? "") });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   if (opts.linked !== false) h.relay.members.add(me);
@@ -70,7 +70,7 @@ const texts = (h: Harness) => h.qa(".msg .text").map((e) => e.textContent);
 const teamsShown = (h: Harness) => h.qa(".team .team-name").map((e) => e.textContent);
 
 test("/chat without a key sends the person to / and asks to come back to /chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage(chatEnv(h));
   await page.start();
   assert.deepEqual(h.navigated, ["/"]);
@@ -175,7 +175,7 @@ test("messages signed by the invite key are dropped", async () => {
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat#" + TEAM });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat#" + TEAM });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.members.add(me);
@@ -1465,7 +1465,7 @@ test("installed chat restores only opened teams, below explicit links", async ()
 });
 
 test("installed chat without a key explains recovery before leaving chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage({ ...chatEnv(h), standalone: true });
   await page.start();
   assert.match(h.text(), /backup file/);
@@ -1503,7 +1503,7 @@ test("a draft stays in its team through disconnection and clears on send", async
 });
 
 test("cold offline launch stays on the cached page and resumes once online", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage(chatEnv(h));
   Object.defineProperty(h.window.navigator, "onLine", { value: false, configurable: true });
   await page.start();

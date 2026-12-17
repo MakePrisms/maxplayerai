@@ -246,7 +246,7 @@ listed origin those four routes answer the `OPTIONS` preflight and add
 and every other origin, gets no CORS header. With the list empty the service sends none at all. It
 only lets the page read the answers: each call is still authenticated by its NIP-98 header. Check
 it after a deploy with
-`curl -si -X OPTIONS https://relay.maxplayer.ai/account/status -H 'Origin: https://account.maxplayer.ai' -H 'Access-Control-Request-Method: GET' | grep -i access-control`.
+`curl -si -X OPTIONS https://relay.maxplayer.ai/account/status -H 'Origin: https://app.maxplayer.ai' -H 'Access-Control-Request-Method: GET' | grep -i access-control`.
 
 ### Backups
 

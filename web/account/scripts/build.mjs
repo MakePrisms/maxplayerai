@@ -1,5 +1,5 @@
 /**
- * Build account.maxplayer.ai into dist/: one minified ES module for the page plus the static shell.
+ * Build app.maxplayer.ai into dist/: one minified ES module for the page plus the static shell.
  * Asset URLs are stamped with a content hash (?v=…), as web/app does, so a deploy never mixes a
  * fresh index.html with a stale script.
  *

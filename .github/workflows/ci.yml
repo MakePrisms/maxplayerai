@@ -220,7 +220,7 @@ jobs:
   # devDependencies (lockfile-pinned) before testing; web/network still declares zero npm
   # dependencies, so `npm test` runs directly. Kept as one job for both directories
   # since neither takes meaningfully long; split them if that changes. web/account (the
-  # account.maxplayer.ai page) is its own esbuild package like web/app, and its tests also read
+  # app.maxplayer.ai page) is its own esbuild package like web/app, and its tests also read
   # testdata/web-rules, the cases the Rust tests check (docs/specs/web-team-chat.md §7.1).
   web-tests:
     name: JS test suites (web/app, web/network, web/account)

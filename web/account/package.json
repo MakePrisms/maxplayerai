@@ -6,7 +6,7 @@
   "engines": {
     "node": ">=22"
   },
-  "description": "account.maxplayer.ai: a browser-held Nostr key, email linking and team invite links. Static, no third-party scripts.",
+  "description": "app.maxplayer.ai: a browser-held Nostr key, email linking and team invite links. Static, no third-party scripts.",
   "scripts": {
     "build": "node scripts/build.mjs",
     "typecheck": "tsc --noEmit",

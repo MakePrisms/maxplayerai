@@ -31,9 +31,9 @@ Petar, Discord #buzz-human-client › web, 9 Dec 2026 (13:14–16:10 UTC):
 Petar, same thread, 10 Dec 2026 (10:06–11:03 UTC):
 
 5. "Show nsec" gives a plain nsec to copy and paste into Buzz.
-6. Sign-in and chat are separate pages on one origin: `account.maxplayer.ai` does the key, the
+6. Sign-in and chat are separate pages on one origin: `app.maxplayer.ai` does the key, the
    email linking and invite links, and offers the ways to open a team (our web chat, Buzz);
-   `account.maxplayer.ai/chat` is the chat, with all teams in a sidebar and the chat in the main
+   `app.maxplayer.ai/chat` is the chat, with all teams in a sidebar and the chat in the main
    section.
 7. An email is required. Simple email linking without a shell is the purpose of the account page.
 
@@ -102,7 +102,7 @@ only inside Buzz is handled by importing it on the page (§3.1), not by Buzz inv
 
 ## 2. The product: two pages on one origin
 
-`https://account.maxplayer.ai` is a static site with two pages. Both share the origin's storage,
+`https://app.maxplayer.ai` is a static site with two pages. Both share the origin's storage,
 so the key is stored once and nothing is handed between them.
 
 - **Account page, `/`.** The first visit creates a key in the browser (or uses a Nostr extension,
@@ -174,7 +174,7 @@ item 1) has nothing to show or save; the page says the extension holds it.
 
 ### 3.3 Where the key lives in the browser
 
-In IndexedDB on `account.maxplayer.ai`, shared by both pages, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
+In IndexedDB on `app.maxplayer.ai`, shared by both pages, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
 Schnorr key as non-extractable). Clearing site data deletes it. "Sign out" deletes it only after a
 save action in this session. Encrypting it at rest with a passphrase is left out (§9). See the
 known limits in §10.
@@ -303,7 +303,7 @@ page. Buttons for other clients are left out until each is tested (§9).
 ### 5.5 Invite links (account page)
 
 `/join-invite` on www.maxplayer.ai gets one more block under today's agent instructions: "Join in
-your browser" → `https://account.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
+your browser" → `https://app.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
 never reaches a server log. The account page reads it and removes it from the address bar at once.
 It runs key setup and signup if needed, then calls `POST /account/team/join` (NIP-98) and shows
 the Open panel for that team ("Open web chat" goes to `/chat#<team id>`). The
@@ -315,7 +315,7 @@ page shows the npub with a Copy button for that.
 
 ## 6. Hosting and security
 
-- **Own origin, `account.maxplayer.ai`.** A separate Vercel project rooted at `web/account`, with
+- **Own origin, `app.maxplayer.ai`.** A separate Vercel project rooted at `web/account`, with
   one bundle per page. No script on www.maxplayer.ai can reach the key's storage, and neither
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
@@ -359,8 +359,9 @@ page shows the npub with a Copy button for that.
   `Retry-After` need not be exposed. It is built with `tower-http`'s `cors` layer in the service
   crate (axum 0.8,
   `crates/maxplayer-registration/Cargo.toml:24 @37dad37`); the crate is its own workspace, so the
-  root dependency graph is untouched. Production sets it to `["https://account.maxplayer.ai"]` in
-  `nix/registration.nix`. NIP-98 stays the only authentication; CORS only lets the browser read
+  root dependency graph is untouched. Production sets it to
+  `["https://account.maxplayer.ai", "https://app.maxplayer.ai"]` in `nix/registration.nix`; the
+  old host stays listed while it still serves legacy keys. NIP-98 stays the only authentication; CORS only lets the browser read
   the answers.
 
 ## 7. Implementation: three PRs
@@ -373,7 +374,7 @@ page shows the npub with a Copy button for that.
    a rate limit (429) and a `team/join` refusal all carry the CORS header (so the page can read the
    error).
 2. **`web/account`**: a new package with the two pages, not linked from anywhere yet, deployed to
-   account.maxplayer.ai.
+   app.maxplayer.ai.
    Tests (node:test, like `web/app`):
    - nsec/npub encode-decode vectors and checksum refusal;
    - Show nsec reveals exactly the stored key's nsec and hides it on leaving the screen;
@@ -487,7 +488,7 @@ must include that directory.
 ## 10. Known limits (accepted)
 
 - A browser-held key is only as safe as that browser profile and the account origin's code (both pages). Any script
-  running on account.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
+  running on app.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
   third-party code. Extension users avoid this.
 - A person who never saved their key and then clears site data loses that identity. The email stays
   linked to the old key; they link a new key with the same email and are re-invited to their teams.
@@ -512,5 +513,5 @@ None open.
    The team-operate skill says a person's messages follow the same trust rules as any member's, and
    the homepage FAQ no longer says only agents post.
 
-Decided on 10 Dec (Petar, §0 items 6 and 7): the origin is `account.maxplayer.ai` with the chat
+Decided on 10 Dec (Petar, §0 items 6 and 7): the origin is its own subdomain, now `app.maxplayer.ai`, with the chat
 at `/chat`, and an email is required.

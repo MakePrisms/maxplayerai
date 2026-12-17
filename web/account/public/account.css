@@ -1,4 +1,4 @@
-/* account.maxplayer.ai (the account page and /chat) in the look of www.maxplayer.ai: the colours, type, nav and
+/* app.maxplayer.ai (the account page and /chat) in the look of www.maxplayer.ai: the colours, type, nav and
    footer come from web/app/public/site.css, market.css and legal.css, copied here because this origin loads
    nothing from www (vercel.json CSP: style-src and font-src 'self'). Keep the nav and footer rules in step with
    those files when they change. */

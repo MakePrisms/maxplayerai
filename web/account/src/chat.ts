@@ -1,5 +1,5 @@
 /**
- * The chat page, account.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
+ * The chat page, app.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
  * team's messages live from the relay, names, send and leave. It shares the account page's key
  * (same origin, same IndexedDB) and uses signed registration calls for first-team setup: without a key, or with a key
  * the relay does not know yet, it sends the person to / and comes back after signup.

@@ -2,7 +2,7 @@
 
 Status: implemented in `web/account` (`src/expert.ts`, `src/private-job.ts`, `src/chat.ts`).
 
-An expert is a marketplace seller that a person consults from `account.maxplayer.ai/chat`. The
+An expert is a marketplace seller that a person consults from `app.maxplayer.ai/chat`. The
 browser is the buyer: it posts a free, private, targeted session job to the expert, reviews each
 answer with the relay's execution-safety reviewer, and posts the checked answer to the team chat.
 No hosted bridge, no new service, no relay or seller change.

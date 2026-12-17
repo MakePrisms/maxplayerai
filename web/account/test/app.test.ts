@@ -10,7 +10,9 @@ import * as nip19 from "nostr-tools/nip19";
 import { App, BACKUP_DISMISSED } from "../src/app.ts";
 
 /** The account page itself (the chat's Account link); / opens the chat once the account is ready. */
-const ACCOUNT_URL = "https://account.maxplayer.ai/account";
+const ACCOUNT_URL = "https://app.maxplayer.ai/account";
+// The old host, where keys made before the move to app.maxplayer.ai still live (recovery only).
+const LEGACY_ACCOUNT_URL = "https://account.maxplayer.ai/account";
 import { RETURN_KEY } from "../src/config.ts";
 import { takeJoinToken } from "../src/invite.ts";
 import { KeyStore } from "../src/store.ts";
@@ -332,7 +334,7 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
 });
 
 test("invite link: #join= is gone from the address before the first request, signup runs, then the team is joined and opened in the chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#join=" + TOKEN });
+  const h = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   assert.equal(h.window.location.hash, "");
   const app = new App(h.env, join);
@@ -355,7 +357,7 @@ test("invite link: #join= is gone from the address before the first request, sig
 });
 
 test("a refused invite shows the service's text and keeps the account usable", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#join=" + TOKEN });
+  const h = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   h.service.joinError = { status: 410, error: "invite_expired", message: "this invite link has expired" };
   await new App(h.env, join).start();
@@ -694,7 +696,7 @@ test("app migration: recover locally, then sign in with the file and finish the 
   assert.equal(app.window.location.hash, "");
   assert.equal(await new KeyStore(app.idb).load(), null);
 
-  const old = harness({ url: ACCOUNT_URL + "#backup" });
+  const old = harness({ url: LEGACY_ACCOUNT_URL + "#backup" });
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   await new KeyStore(old.idb).save({ type: "local", secretKey: sk, savedAt: null });
@@ -721,7 +723,7 @@ test("app migration: recover locally, then sign in with the file and finish the 
 
 test("app migration: missing and extension keys never offer an export or create a key", async () => {
   for (const key of [null, { type: "extension" as const, pubkey: getPublicKey(generateSecretKey()) }]) {
-    const h = harness({ url: ACCOUNT_URL + "#backup" });
+    const h = harness({ url: LEGACY_ACCOUNT_URL + "#backup" });
     const store = new KeyStore(h.idb);
     if (key) await store.save(key);
     await start(h);

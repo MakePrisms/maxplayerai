@@ -1,5 +1,5 @@
 /**
- * Entry for account.maxplayer.ai/. The invite fragment is taken (and removed from the address bar)
+ * Entry for app.maxplayer.ai/. The invite fragment is taken (and removed from the address bar)
  * before anything else, so no request ever starts while the token is still in the URL.
  */
 import type { WindowNostr } from "nostr-tools/nip07";
