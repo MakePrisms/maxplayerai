@@ -4069,8 +4069,16 @@ fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
 /// the gate does not accept, an empty answer, a cut or unauthenticated outcome), delivery and
 /// payment are refused as before, but the harness proved it is alive and stays in the pool (rc2
 /// sweep: codex/opencode/muse answers on the marker line were refused AND dropped the harness).
+///
+/// The same holds for [`crate::session::NEEDS_INPUT_MARKER`]: a clarifying question is a model
+/// that read the prompt and asked the buyer something, not a quota or provider error. An
+/// incomplete Team chat question ("tell me the latest....") drew exactly that reply and took
+/// research-mp out of the pool for 4.5 min (#1266).
 fn no_sentinel_strikes_harness(last_agent_message: Option<&str>) -> bool {
-    !last_agent_message.is_some_and(|m| m.contains(crate::engine::INLINE_ANSWER_MARKER))
+    !last_agent_message.is_some_and(|m| {
+        m.contains(crate::engine::INLINE_ANSWER_MARKER)
+            || m.contains(crate::session::NEEDS_INPUT_MARKER)
+    })
 }
 
 /// The feedback for a turn-1 container `NoSentinel` outcome that is not delivered.
@@ -4124,6 +4132,26 @@ mod no_sentinel_strike_tests {
         ] {
             assert!(!no_sentinel_strikes_harness(Some(&refused)), "{refused:?}");
         }
+    }
+
+    /// #1266: the research-mp reply to an incomplete Team chat question. A clarifying question
+    /// is a live model, so it never strikes, wherever the marker sits.
+    #[test]
+    fn a_clarifying_question_never_strikes_the_harness() {
+        use crate::session::NEEDS_INPUT_MARKER as Q;
+        for asked in [
+            format!(
+                "{Q} What topic or item do you want \"the latest\" on, and what timeframe or \
+                 format should the answer use?"
+            ),
+            format!("{Q}\nwhich db?"),
+            format!("I need one detail first.\n{Q}\nwhich branch?"),
+        ] {
+            assert!(!no_sentinel_strikes_harness(Some(&asked)), "{asked:?}");
+        }
+        // Text with neither marker still strikes: a vendor error must keep dropping the harness.
+        assert!(no_sentinel_strikes_harness(Some("MAXPLAYER-NEEDS-INPUT")));
+        assert!(no_sentinel_strikes_harness(Some("429 rate limited: upgrade your plan")));
     }
 }
 
@@ -12758,7 +12786,7 @@ impl SellerNodeRunner {
                         );
                     } else {
                         opline!(
-                            "seller node execute job_id={job_id}: reply carried the answer marker but was refused; harness not struck"
+                            "seller node execute job_id={job_id}: reply carried the answer or needs-input marker but was refused; harness not struck"
                         );
                     }
                     let (reason_code, feedback) = match error {
