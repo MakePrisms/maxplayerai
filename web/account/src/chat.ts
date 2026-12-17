@@ -177,6 +177,8 @@ function chunks<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
+type Mention = { name: string; handle: string; pubkey: string; member: boolean };
+
 type Panel = "teams" | "members" | "experts" | "more" | "files";
 
 export class ChatPage {
@@ -1130,7 +1132,6 @@ export class ChatPage {
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
     box.value = this.readDraft(channel);
-    box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
       const text = box.value;
@@ -1144,6 +1145,12 @@ export class ChatPage {
         err.hidden = false;
         return;
       }
+      const recipients = mentions.recipients();
+      if (!this.currentMentions(channel, recipients)) {
+        err.textContent = "Team mentions changed. Remove the old @handle and choose again.";
+        err.hidden = false;
+        return;
+      }
       if (files) {
         const why = this.sendingFiles.has(channel) ? null : this.files.blocked(channel);
         if (why) {
@@ -1152,13 +1159,14 @@ export class ChatPage {
           return;
         }
         err.hidden = true;
-        void this.sendWithFiles(channel, text.trim() ? text : "", box);
+        void this.sendWithFiles(channel, text.trim() ? text : "", box, recipients, mentions.reset);
         return;
       }
       err.hidden = true;
       box.value = "";
+      mentions.reset();
       this.saveDraft(channel, "");
-      void this.send(channel, text);
+      void this.send(channel, text, recipients);
     };
     // A picture on the clipboard joins the files instead of pasting nothing.
     box.addEventListener("paste", (ev) => {
@@ -1509,7 +1517,10 @@ export class ChatPage {
   private saveDraft(channel: string, text: string): void {
     try {
       if (text) this.env.session.setItem(this.draftKey(channel), text);
-      else this.env.session.removeItem(this.draftKey(channel));
+      else {
+        this.env.session.removeItem(this.draftKey(channel));
+        this.env.session.removeItem(this.draftKey(channel) + ":mentions");
+      }
     } catch { /* Storage full: leave the live composer usable. */ }
   }
 
@@ -1525,7 +1536,7 @@ export class ChatPage {
   }
 
   /** Upload every file, then post one kind 9 with an imeta per file (§4.3); nothing is posted until all are up. */
-  private async sendWithFiles(channel: string, text: string, box: HTMLTextAreaElement): Promise<void> {
+  private async sendWithFiles(channel: string, text: string, box: HTMLTextAreaElement, recipients: Map<string, string>, reset: () => void): Promise<void> {
     if (this.sendingFiles.has(channel)) return;
     this.sendingFiles.add(channel);
     this.refreshSend(channel);
@@ -1540,13 +1551,18 @@ export class ChatPage {
       if (this.room?.channel === channel) this.showError(this.files.blocked(channel) ?? "Not every file is on the relay: fix or remove the ones in red, then Send again.");
       return;
     }
+    if (!this.currentMentions(channel, recipients)) {
+      this.showError("Team mentions changed during upload. Choose the members again.");
+      return;
+    }
     // The box is emptied only now, and only if it still holds what was sent.
     if (box.value === text || (!text && !box.value.trim())) {
       box.value = "";
+      reset();
       const draft = this.readDraft(channel);
       if (draft === text || (!text && !draft.trim())) this.saveDraft(channel, "");
     }
-    await this.send(channel, text, imeta);
+    await this.send(channel, text, recipients, imeta);
   }
 
   private outStatus(row: HTMLElement, out: Outgoing | null): void {
@@ -1578,22 +1594,23 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- send and leave
 
-  private async send(channel: string, text: string, imeta: string[][] = []): Promise<void> {
+  private async send(channel: string, text: string, recipients: Map<string, string>, imeta: string[][] = []): Promise<void> {
     // Decided before sending: the question goes to the team as typed, and only the addressed text
     // goes to the expert, once the team has it.
     const added = this.addedExperts(channel);
     // Only official experts get the single-expert shortcut. Community requests require an @mention.
     const implicit = added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel);
     const to = this.secretKey && text ? addressed(text, added, implicit, (e) => this.expertHandle(e)) : null;
-    const event = await this.signMessage(channel, text, imeta);
+    const tags = [...new Set(recipients.values())].map(pk => ["p", pk]);
+    const event = await this.signMessage(channel, text, [...tags, ...imeta]);
     // Signed: the files are in the message now; a refusal keeps them there, with Retry.
     if (event && imeta.length) this.files.clear(channel);
     if (event && await this.deliver(channel, event) && to) for (const e of to.experts) this.askExpert(channel, e, to.ask);
   }
 
-  private async signMessage(channel: string, text: string, imeta: string[][] = []): Promise<Event | null> {
+  private async signMessage(channel: string, text: string, tags: string[][]): Promise<Event | null> {
     try {
-      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000), imeta));
+      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000), tags));
     } catch (e) {
       this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
       return null;
@@ -2218,18 +2235,60 @@ export class ChatPage {
     if (box && this.room) box.placeholder = this.composePlaceholder(this.room.channel);
   }
 
+  private mentionOptions(channel: string): Mention[] {
+    const experts = this.addedExperts(channel);
+    const reserved = new Set(experts.map(e => this.expertHandle(e)));
+    const names = new Map<string, string>();
+    for (const [pk] of this.teams.find(t => t.channel === channel)?.members ?? []) {
+      if (pk === this.me || pk === this.inviteKey) continue;
+      names.set(pk, handleFor(this.displayName(pk)) ?? "member-" + pk.slice(0, 8));
+    }
+    const handles = communityHandles(names, reserved, new Map());
+    return [
+      ...Array.from(handles, ([pubkey, handle]) => ({ pubkey, handle, name: this.displayName(pubkey), member: true })),
+      ...experts.filter(e => this.available(e)).map(e => ({
+        pubkey: e.pubkey, handle: this.expertHandle(e), name: this.expertName(e), member: false,
+      })),
+    ];
+  }
+
+  // Never redirect a selected handle to a new member or a newly added expert.
+  private currentMentions(channel: string, selected: Map<string, string>): boolean {
+    if (!selected.size) return true;
+    const members = new Map(this.mentionOptions(channel).filter(m => m.member).map(m => [m.handle, m.pubkey]));
+    return [...selected].every(([handle, pk]) => members.get(handle) === pk);
+  }
+
   /**
-   * "@" in the box lists the team's experts, as Discord and X list people: typing narrows the list,
+   * "@" in the box lists members and experts, as Discord and X list people: typing narrows the list,
    * Up and Down choose, Enter or Tab (or a click) put the whole handle in, Escape closes it. So the
-   * person sees which expert a mention reaches before sending.
+   * person sees who a mention reaches before sending.
    */
-  private mentionPicker(channel: string, box: HTMLTextAreaElement): { list: HTMLElement; key(k: KeyboardEvent): boolean } {
-    const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Experts in this team", hidden: true });
+  private mentionPicker(channel: string, box: HTMLTextAreaElement) {
+    const draft = this.draftKey(channel) + ":mentions";
+    const selected = new Map<string, string>();
+    try {
+      const saved = JSON.parse(this.env.session.getItem(draft) ?? "[]");
+      for (const [handle, pk] of saved) if (typeof handle === "string" && typeof pk === "string") selected.set(handle, pk);
+    } catch { /* No saved picks. */ }
+    const save = () => {
+      this.saveDraft(channel, box.value);
+      // Only explicit picker selections notify. Pasted or quoted text cannot ping a team.
+      if (!selected.size) return;
+      const tokens = new Set(Array.from(box.value.matchAll(/(?:^|[\s(])@([\w-]+)/g), m => m[1]!.toLowerCase()));
+      for (const handle of selected.keys()) if (!tokens.has(handle)) selected.delete(handle);
+      try {
+        if (selected.size) this.env.session.setItem(draft, JSON.stringify([...selected]));
+        else this.env.session.removeItem(draft);
+      } catch { /* Still usable without storage. */ }
+    };
+    box.addEventListener("input", save);
+    const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Team members and experts", hidden: true });
     // A combobox whose popup is the list (ARIA 1.2): expanded while it shows.
     box.setAttribute("role", "combobox");
     box.setAttribute("aria-controls", "mention-list");
     box.setAttribute("aria-expanded", "false");
-    let shown: Expert[] = [];
+    let shown: Mention[] = [];
     let active = 0;
     // Where the "@" being completed starts in the box.
     let at = -1;
@@ -2241,11 +2300,12 @@ export class ChatPage {
       box.setAttribute("aria-expanded", "false");
       box.removeAttribute("aria-activedescendant");
     };
-    const pick = (e: Expert) => {
+    const pick = (e: Mention) => {
       const caret = box.selectionStart ?? box.value.length;
-      const insert = "@" + this.expertHandle(e) + " ";
+      const insert = "@" + e.handle + " ";
       box.value = box.value.slice(0, at) + insert + box.value.slice(caret);
-      this.saveDraft(channel, box.value);
+      if (e.member) selected.set(e.handle, e.pubkey);
+      save();
       const to = at + insert.length;
       box.setSelectionRange(to, to);
       close();
@@ -2258,7 +2318,9 @@ export class ChatPage {
           // Keeps the focus (and the caret) in the box.
           onmousedown: (ev) => ev.preventDefault(),
           onclick: () => pick(e) },
-          this.el("strong", {}, this.expertName(e)), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))));
+          this.el("strong", { title: npubOf(e.pubkey) }, e.name),
+          this.el("span", { class: e.member ? "member-handle" : "expert-handle" }, "@" + e.handle),
+          this.el("span", { class: "mention-role" }, e.member ? "Member" : "Expert")));
       });
       list.hidden = !shown.length;
       box.setAttribute("aria-expanded", String(!!shown.length));
@@ -2271,11 +2333,11 @@ export class ChatPage {
       const m = /(^|[\s(])@([\w-]*)$/.exec(box.value.slice(0, caret));
       if (!m) return close();
       const q = m[2]!.toLowerCase();
-      const experts = this.addedExperts(channel).filter(e => this.available(e));
-      const hit = (e: Expert, f: (s: string) => boolean) => f(this.expertHandle(e)) || f(this.expertName(e).toLowerCase());
-      const first = experts.filter((e) => hit(e, (s) => s.startsWith(q)));
-      const next = [...first, ...experts.filter((e) => !first.includes(e) && hit(e, (s) => s.includes(q)))];
-      if (next.length !== shown.length || next.some((e, i) => e !== shown[i])) active = 0;
+      const options = this.mentionOptions(channel);
+      const hit = (e: Mention, f: (s: string) => boolean) => f(e.handle) || f(e.name.toLowerCase());
+      const first = options.filter(e => hit(e, s => s.startsWith(q)));
+      const next = [...first, ...options.filter(e => !hit(e, s => s.startsWith(q)) && hit(e, s => s.includes(q)))];
+      if (next.length !== shown.length || next.some((e, i) => e.handle !== shown[i]?.handle)) active = 0;
       at = caret - m[2]!.length - 1;
       shown = next;
       draw();
@@ -2292,6 +2354,7 @@ export class ChatPage {
         active = (active + (k.key === "ArrowDown" ? 1 : shown.length - 1)) % shown.length;
         k.preventDefault();
         draw();
+        list.children[active]?.scrollIntoView?.({ block: "nearest" });
         return true;
       }
       // Shift+Tab still moves the focus back.
@@ -2309,7 +2372,7 @@ export class ChatPage {
       }
       return false;
     };
-    return { list, key };
+    return { list, key, recipients: () => new Map(selected), reset: () => { close(); selected.clear(); } };
   }
 
   private expertsPanel(channel: string): HTMLElement {

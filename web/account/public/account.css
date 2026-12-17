@@ -384,6 +384,9 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .mention-list { position: absolute; left: 12px; right: 12px; bottom: 100%; z-index: 5; margin: 0 0 6px; padding: 6px; list-style: none; max-height: 240px; overflow-y: auto; border-radius: 14px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge2), 0 8px 24px rgba(0, 0, 0, 0.45); }
 .mention-list[hidden] { display: none; }
 .mention { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 8px 10px; border-radius: 10px; color: var(--ink); font-size: 15px; cursor: pointer; }
+.mention strong, .member-handle { overflow-wrap: anywhere; min-width: 0; }
+.member-handle { font: 12px/1.4 var(--mono); }
+.mention-role { margin-left: auto; font-size: 12px; color: var(--mut); }
 .mention.active, .mention:hover { background: rgba(255, 223, 0, 0.1); }
 /* Answers read as chat messages: a bold name and a small mono label, no rail. */
 .msg.expert .meta { align-items: center; gap: 8px; flex-wrap: wrap; }

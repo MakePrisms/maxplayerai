@@ -5,7 +5,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
-import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nostr-tools/pure";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent, type Event } from "nostr-tools/pure";
 import { ChatPage, EXPERTS_KEY } from "../src/chat.ts";
 import { KeyStore } from "../src/store.ts";
 import type { Expert } from "../src/expert.ts";
@@ -246,6 +246,59 @@ test("experts: named and described as on the marketplace (profile name and about
   page.stop();
 });
 
+test("member mentions: select two members, notify once each, and never infer from pasted text", async () => {
+  const { h, page, market, otherSks } = await open({ others: 2, extension: true, before: keys =>
+    keys.map((sk, i) => finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: i ? "Sage" : "Bob Browser" }) }, sk)) });
+  try {
+    await h.until(() => page.displayName(getPublicKey(otherSks[0]!)) === "Bob Browser", "member names");
+    const box = typeInBox(h, "@bo");
+    press(h, "Enter");
+    assert.equal(box.value, "@bob-browser ");
+    typeInBox(h, box.value + "@sa");
+    h.q("#mention-list [role=option]").click();
+    assert.equal(box.value, "@bob-browser @sage ");
+    typeInBox(h, box.value + "@sage hi");
+    const posts = () => h.relay.events.filter(e => e.kind === 9);
+    submit(h.q("form.send"));
+    await h.until(() => posts().length === 1, "signed mention");
+    const event = posts()[0]!;
+    assert.ok(verifyEvent(JSON.parse(JSON.stringify(event))));
+    assert.deepEqual(event.tags, [["h", TEAM], ...otherSks.map(sk => ["p", getPublicKey(sk)])]);
+    assert.equal(event.content, "@bob-browser @sage @sage hi");
+    typeInBox(h, "@sa");
+    press(h, "Tab");
+    typeInBox(h, "plain message");
+    typeInBox(h, "quoted @sage and user@bob-browser");
+    submit(h.q("form.send"));
+    await h.until(() => posts().length === 2, "ordinary message");
+    assert.deepEqual(posts()[1]!.tags, [["h", TEAM]]);
+    assert.deepEqual(market.questions, []);
+  } finally { page.stop(); }
+});
+
+test("member mentions: duplicate labels cannot take the expert handle or start an expert job", async () => {
+  const { h, page, market, otherSks } = await open({ others: 2, before: keys =>
+    keys.map(sk => finalizeEvent({ kind: 0, created_at: T, tags: [], content: JSON.stringify({ name: "Advisor" }) }, sk)) });
+  try {
+    h.button("Add an expert").click();
+    h.button("Add Advisor").click();
+    await added(h);
+    await h.until(() => otherSks.every(sk => page.displayName(getPublicKey(sk)) === "Advisor"), "both names");
+    const box = typeInBox(h, "@advisor");
+    const handles = h.qa("#mention-list .member-handle").map(e => e.textContent);
+    assert.equal(new Set(handles).size, 2);
+    for (const handle of handles) assert.match(handle!, /^@advisor-[0-9]{4}$/);
+    assert.equal(h.q("#mention-list .expert-handle").textContent, "@advisor");
+    press(h, "Enter");
+    const content = box.value + "hi";
+    say(h, content);
+    const sent = () => h.relay.events.find(e => e.kind === 9 && e.content === content);
+    await h.until(() => !!sent(), "member post");
+    assert.deepEqual(sent()!.tags, [["h", TEAM], ["p", otherSks.map(sk => getPublicKey(sk)).sort()[0]]]);
+    assert.deepEqual(market.questions, []);
+  } finally { page.stop(); }
+});
+
 test("experts: @ in the box lists the team's experts; typing narrows it, Enter puts the whole handle in and does not send", async () => {
   const { h, page } = await open({ others: 1, profile: "opus-mp" });
   h.button("Add an expert").click();
@@ -254,8 +307,9 @@ test("experts: @ in the box lists the team's experts; typing narrows it, Enter p
   await added(h);
   typeInBox(h, "hey @");
   assert.equal(h.q("#mention-list").hidden, false);
-  assert.deepEqual(h.qa("#mention-list [role=option]").map((o) => o.textContent), ["opus-mp@opus-mp"]);
-  typeInBox(h, "hey @zz");
+  assert.deepEqual(h.qa("#mention-list .mention-role").map(o => o.textContent), ["Member", "Expert"]);
+  assert.equal(h.q("#mention-list .expert-handle").textContent, "@opus-mp");
+  typeInBox(h, "hey @zz-no-such-handle");
   assert.equal(h.q("#mention-list").hidden, true, "nothing matches: no list");
   const box = typeInBox(h, "hey @op");
   assert.equal(box.getAttribute("aria-activedescendant"), "mention-0");

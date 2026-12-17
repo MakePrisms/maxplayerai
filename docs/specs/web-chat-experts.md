@@ -51,11 +51,15 @@ No hosted bridge, no new service, no relay or seller change.
 - The member count reads `4 members and 1 expert`; the list shows each expert by name only, in
   yellow, after the members. The box says `Message`, or `Ask Advisor`
   when the person is alone in the team with exactly one official expert and no other experts (then no mention is needed).
-- **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
-  opens a list of the team's experts above the box: name and handle. Typing narrows it
+- **@ lists team members and experts.** Typing `@` (at the start, after a space or `(`, as a mention)
+  lists other members (people and agents, not the invite key) and added experts above the box: name, handle and role. Typing narrows it
   (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
   puts `@handle ` in place of what was typed (Enter does not send), Escape closes it. An address
   such as `me@example` opens nothing.
+- Picking a member adds one signed `p` tag per distinct selected key to the kind 9 team message
+  for Buzz notifications. Typing or pasting a member name alone does not notify. Removing the
+  handle drops the selection. Duplicate names and expert collisions get distinct member handles.
+  Member picks do not request expert jobs; the expert addressing rules below still apply.
 - Sending `@advisor …` posts the message to the team as usual (kind 9), then a status row under it
   follows the job: *Sending your question privately… → Picked up your question… → Thinking… →
   Running the safety check…*. Errors replace the row with the reason, **Ask again** and **Dismiss**.
