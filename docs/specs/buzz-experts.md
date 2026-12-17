@@ -28,7 +28,8 @@ and posts its result. Native Buzz needs a seller-authored chat event instead.
    membership, association generation and exactly one explicit seller key
    mention. The display name is not authorization. Do not route edits,
    quoted mentions, seller answers or ambiguous references. Reject events
-   older than 60 seconds or over 5 seconds ahead. Stock events may not sign
+   older than 60 seconds. Allow at most 15 seconds of future clock skew,
+   capped by the relay's own acceptance window. Stock events may not sign
    a community: require a pinned origin and unambiguous channel binding;
    never infer either from untrusted forwarding headers.
 4. The hosted buyer has no spending authority. Require zero sats and
@@ -66,8 +67,12 @@ positive decimal turns starting at 1 without padding. Channel readers can
 correlate replies with offer IDs. Persist a fixed `created_at` per turn
 before signing. Store the signed bytes before delivery and reuse them on
 retry; a stable event ID alone does not guarantee identical signatures.
+Limit v1 to a single nonblank answer of at most 8,000 UTF-8 bytes. Enforce
+this before signing and before settlement, including checking that the encoded
+event fits the destination relay's limits. Reject rather than split or truncate.
 Before settlement and again before publication, verify ID, signature,
-awarded author, signing time within the persisted job window, all tags
+awarded author, signing time within the persisted turn window (from the
+triggering request through that turn's deadline), all tags
 against trusted state and byte equality with the reviewed answer. Require
 a passing authenticated review; hold missing or failed verdicts. Reject
 extra tags and never repair or re-sign a mismatched response.
