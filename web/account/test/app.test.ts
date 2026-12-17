@@ -27,8 +27,9 @@ async function start(h: Harness, join: ReturnType<typeof takeJoinToken> = null):
  * Clearing the chat hint writes it with Max-Age=0. happy-dom stores that as expiring at
  * Date.now() and drops a cookie only once its expiry is strictly in the past
  * (CookieExpireUtility.hasExpired: `expires < Date.now()`). So a hint cleared within the same
- * millisecond still reads back as "__Secure-mp-chat=1"; a browser drops it at once. A hint
- * written with any positive Max-Age still reads back here.
+ * millisecond still reads back as "__Secure-mp-chat=1"; a browser drops it at once. The wait
+ * is one clock tick (~2 ms), so a hint written with a positive Max-Age (whole seconds; the
+ * page uses 30 days) still reads back here.
  */
 async function cookiesAfterClockTick(h: Harness): Promise<string> {
   const now = Date.now();
