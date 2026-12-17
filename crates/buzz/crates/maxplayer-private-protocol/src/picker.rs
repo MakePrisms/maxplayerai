@@ -59,15 +59,31 @@ impl<'a> Directory<'a> {
         let mut used: BTreeSet<String> =
             reserved.into_iter().map(str::to_ascii_lowercase).collect();
         let mut ambiguous = BTreeSet::new();
-        let mut seen = BTreeSet::new();
+        let mut seen = BTreeMap::new();
         for (profile, beat) in records {
             let key = profile.pubkey;
+            // Do not let iteration order choose between two signed versions,
+            // even when one is an opt-out or both share a timestamp.
             if beat.pubkey != key
+                || beat.kind.as_u16() != 30340
                 || profile.kind.as_u16() != 0
-                || profile.created_at > now
                 || profile.content.len() > 16384
-                || !available(beat, now)
+                || beat.tags.len() > 128
+                || beat.content.len() > 16384
                 || profile.verify().is_err()
+                || beat.verify().is_err()
+            {
+                continue;
+            }
+            let version = (profile.id, beat.id);
+            if let Some(previous) = seen.insert(key, version) {
+                if previous != version {
+                    entries.remove(&key);
+                }
+                continue;
+            }
+            if profile.created_at > now
+                || !available(beat, now)
                 || strict_json::validate(profile.content.as_bytes()).is_err()
             {
                 continue;
@@ -83,21 +99,7 @@ impl<'a> Directory<'a> {
             else {
                 continue;
             };
-            if handle.is_empty()
-                || handle.len() > 64
-                || !handle
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            {
-                continue;
-            }
-            if !seen.insert(key) {
-                if !entries
-                    .get(&key)
-                    .is_some_and(|(_, p, t)| p.id == profile.id && *t == beat.created_at)
-                {
-                    entries.remove(&key);
-                }
+            if !valid_handle(handle) {
                 continue;
             }
             entries.insert(key, (handle.to_owned(), profile, beat.created_at));
@@ -148,9 +150,24 @@ pub struct Access<'a> {
     pub members: &'a BTreeSet<PublicKey>,
 }
 
+fn valid_handle(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
+fn valid_channel(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
+        })
+}
+
 /// Persist per (community, channel, seller), including removal tombstones.
 /// The activation event id is the generation token. A re-add gets a new id.
-#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Link {
     community: PublicKey,
@@ -160,6 +177,52 @@ pub struct Link {
     stamp: Option<(u64, u16)>,
     pinned: Option<String>,
     active: Option<EventId>,
+}
+// A structurally valid link is not proof of authorization. Load only
+// from trusted local storage and check against the current Access snapshot.
+impl<'de> serde::Deserialize<'de> for Link {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Saved {
+            community: PublicKey,
+            channel: String,
+            seller: PublicKey,
+            last: EventId,
+            stamp: Option<(u64, u16)>,
+            pinned: Option<String>,
+            active: Option<EventId>,
+        }
+        let Saved {
+            community,
+            channel,
+            seller,
+            last,
+            stamp,
+            pinned,
+            active,
+        } = Saved::deserialize(d)?;
+        let zero = EventId::from_byte_array([0; 32]);
+        if !valid_channel(&channel)
+            || stamp.is_some_and(|(_, ms)| ms > 999)
+            || stamp.is_some() != (last != zero)
+            || active.is_some() != pinned.is_some()
+            || active == Some(zero)
+            || (active.is_some() && stamp.is_none())
+            || pinned.as_deref().is_some_and(|s| !valid_handle(s))
+        {
+            return Err(serde::de::Error::custom("invalid stored expert link"));
+        }
+        Ok(Self {
+            community,
+            channel,
+            seller,
+            last,
+            stamp,
+            pinned,
+            active,
+        })
+    }
 }
 impl Link {
     pub fn new(community: PublicKey, channel: &str, seller: PublicKey) -> Self {
@@ -194,7 +257,9 @@ impl Link {
         ])
     }
 
-    /// Resolve only for a current human reader. The generation changes on re-add.
+    /// Resolve only for a current human reader. Handles are pinned byte-for-byte.
+    /// A renamed seller is unavailable under the new handle until remove + add.
+    /// Removal by key still works while renamed or offline.
     pub fn resolve<'a>(
         &self,
         reader: &Access<'_>,
@@ -217,11 +282,7 @@ impl Link {
     fn in_scope(&self, access: &Access<'_>) -> bool {
         access.community == self.community
             && access.channel == self.channel
-            && self.channel.len() == 36
-            && self.channel.bytes().enumerate().all(|(i, c)| match i {
-                8 | 13 | 18 | 23 => c == b'-',
-                _ => c.is_ascii_digit() || (b'a'..=b'f').contains(&c),
-            })
+            && valid_channel(&self.channel)
     }
 
     /// Return the replacement state to commit atomically with authorization.
@@ -399,9 +460,32 @@ mod tests {
         );
     }
     #[test]
+    fn conflicting_same_second_heartbeats_cannot_select_a_winner() {
+        let k = Keys::generate();
+        let (p, b) = listing(&k, "calc-lab");
+        let now = Timestamp::from(1001);
+        let mut tags: Vec<_> = b.tags.iter().cloned().collect();
+        tags.push(Tag::parse(["extra", "1"]).unwrap());
+        let alt = EventBuilder::new(Kind::from(30340), "")
+            .tags(tags)
+            .custom_created_at(b.created_at)
+            .sign_with_keys(&k)
+            .unwrap();
+        assert!(available(&alt, now));
+        assert_ne!(alt.id, b.id);
+        for pair in [[&b, &alt, &b], [&alt, &b, &b]] {
+            assert!(
+                Directory::new(pair.map(|beat| (&p, beat)), [], now)
+                    .get(p.pubkey, now)
+                    .is_none()
+            );
+        }
+    }
+    #[test]
     fn native_add_offline_remove_and_readd_never_change_membership() {
         let actor = Keys::generate();
-        let (p, b) = listing(&Keys::generate(), "calc-lab");
+        let seller = Keys::generate();
+        let (p, b) = listing(&seller, "calc-lab");
         let now = Timestamp::from(1005);
         let d = Directory::new([(&p, &b)], [], now);
         let offline = Directory::new([], [], now);
@@ -461,6 +545,31 @@ mod tests {
                 )
                 .is_none()
         );
+        for (field, value) in [
+            ("stamp", serde_json::json!(null)),
+            ("stamp", serde_json::json!([1001, 1000])),
+            ("active", serde_json::json!("00".repeat(32))),
+            ("last", serde_json::json!("00".repeat(32))),
+            ("pinned", serde_json::json!("@other")),
+            ("channel", serde_json::json!("invalid")),
+            ("active", serde_json::json!(null)),
+            ("pinned", serde_json::json!(null)),
+        ] {
+            let mut data = serde_json::to_value(&linked).unwrap();
+            data[field] = value;
+            assert!(serde_json::from_value::<Link>(data).is_err(), "{field}");
+        }
+        let (profile, beat) = listing(&seller, "renamed");
+        let renamed = Directory::new([(&profile, &beat)], [], now);
+        assert!(linked.resolve(&a, &renamed, now).is_none());
+        let readd = sign(&actor, ADD, &[h, target], "", 1003);
+        assert!(linked.apply(&a, &readd, &renamed, now).is_err());
+        let fresh = linked
+            .apply(&a, &remove, &renamed, now)
+            .unwrap()
+            .apply(&a, &readd, &renamed, now)
+            .unwrap();
+        assert_eq!(fresh.resolve(&a, &renamed, now).unwrap().2, "renamed");
         let gone = linked.apply(&a, &remove, &offline, now).unwrap();
         assert!(gone.bot_row(&a, &d, now).is_none());
         let restored: Link = serde_json::from_slice(&serde_json::to_vec(&gone).unwrap()).unwrap();
