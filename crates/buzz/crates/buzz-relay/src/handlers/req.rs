@@ -408,7 +408,10 @@ pub async fn handle_admitted_req(
             super::close::close_if_owner(
                 &sub_id,
                 owner,
-                Some("restricted: p-gated events require #p matching your pubkey"),
+                Some(identity_gate_refusal(
+                    anonymous_open_read,
+                    "restricted: p-gated events require #p matching your pubkey",
+                )),
                 &conn,
                 &state,
             )
@@ -420,7 +423,10 @@ pub async fn handle_admitted_req(
             super::close::close_if_owner(
                 &sub_id,
                 owner,
-                Some("restricted: agent-engram reads require authors=[self] or #p=[self]"),
+                Some(identity_gate_refusal(
+                    anonymous_open_read,
+                    "restricted: agent-engram reads require authors=[self] or #p=[self]",
+                )),
                 &conn,
                 &state,
             )
@@ -432,7 +438,10 @@ pub async fn handle_admitted_req(
             super::close::close_if_owner(
                 &sub_id,
                 owner,
-                Some("restricted: author-only kinds require authors=[self]"),
+                Some(identity_gate_refusal(
+                    anonymous_open_read,
+                    "restricted: author-only kinds require authors=[self]",
+                )),
                 &conn,
                 &state,
             )
@@ -1998,6 +2007,21 @@ fn extract_channel_id_from_filters(filters: &[Filter]) -> Option<uuid::Uuid> {
         }
     }
     found_id
+}
+
+/// MAXPLAYER (#189): the CLOSED reason when an identity gate (p-gated,
+/// agent-engram, author-only) refuses a REQ. An anonymous open-read connection
+/// has no pubkey, so these gates can never pass for it, whatever `#p` or
+/// `authors` it names. Answer it `auth-required:` (NIP-01: authenticate, then
+/// retry), not `restricted:`, which clients treat as final and drop the
+/// subscription for good. The usual sender is a client that re-sent its
+/// subscriptions the moment its socket reopened, before finishing NIP-42.
+fn identity_gate_refusal(anonymous_open_read: bool, restricted: &'static str) -> &'static str {
+    if anonymous_open_read {
+        "auth-required: authenticate to read these events"
+    } else {
+        restricted
+    }
 }
 
 pub(crate) fn p_gated_filters_authorized(filters: &[Filter], authed_pubkey_hex: &str) -> bool {

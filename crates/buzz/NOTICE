@@ -82,7 +82,10 @@ A. Open-relay fork (gudnuf/buzz)
   (it claims its ID like a one-shot search), an `#h`-scoped request gets an
   empty history, and the NIP-42 auth timeout does not close it. HTTP `/query`
   lifts only the relay-membership refusal; authentication, bans, NIP-FI
-  refusals and channel checks still apply. Writes still need auth.
+  refusals and channel checks still apply. Writes still need auth. When an
+  identity gate (p-gated, agent-engram, author-only) refuses such an
+  unauthenticated REQ, the CLOSED reason is `auth-required:`, not
+  `restricted:`, so clients retry after NIP-42 (maxplayerai #189).
 - `BUZZ_GIT_PUBLIC_READ` (off by default; `config.rs`, `api/bridge.rs`,
   `api/git/transport.rs`): git reads skip the relay-membership check, and HTTP
   `/query` serves repository events (kinds 30617/30618) to authenticated
