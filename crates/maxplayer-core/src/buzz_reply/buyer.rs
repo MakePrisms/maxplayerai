@@ -3,6 +3,7 @@
 //! question id and rate budget, and persists admission plus exact offer before
 //! dispatch. Never reconstruct the association or review from seller input.
 pub mod free;
+pub mod thread;
 use super::{delivery, ReplyBinding};
 use crate::{
     gateway::{OfferDraft, PaymentMode},
@@ -112,6 +113,22 @@ pub(super) fn addressed_prompt<'a>(
     handle: &str,
     now: Timestamp,
 ) -> Result<&'a str> {
+    message_prompt(q, member, seller, channel_id, handle, now, None)
+}
+
+/// Accept only direct replies to an authenticated root. A root marker by
+/// itself is a top-level post on mobile, not consent to continue a session.
+pub(super) fn message_prompt<'a>(
+    q: &'a Event,
+    member: PublicKey,
+    seller: PublicKey,
+    channel_id: Uuid,
+    handle: &str,
+    now: Timestamp,
+    root: Option<EventId>,
+) -> Result<&'a str> {
+    let mut root_marker = false;
+    let mut reply_marker = false;
     let t = now.as_secs();
     if member == seller
         || q.pubkey != member
@@ -136,6 +153,17 @@ pub(super) fn addressed_prompt<'a>(
         match tag.as_slice() {
             [k, v] if k == "h" && !channel && v == &channel_id.to_string() => channel = true,
             [k, v] if k == "p" && !addressed && v == &seller.to_hex() => addressed = true,
+            [k, id, relay, marker]
+                if k == "e"
+                    && relay.is_empty()
+                    && root.is_some_and(|r| r.to_hex() == *id && r != q.id) =>
+            {
+                match marker.as_str() {
+                    "root" if !root_marker => root_marker = true,
+                    "reply" if !reply_marker => reply_marker = true,
+                    _ => return Err(Error("ambiguous Buzz thread")),
+                }
+            }
             // Stock Buzz may attach display metadata. It can never replace a p tag.
             [k, v, _] if k == "mention" && !label && v == &seller.to_hex() => label = true,
             [k, v] if k == "ms" && !ms && v.parse::<u64>().is_ok() => ms = true,
@@ -154,7 +182,7 @@ pub(super) fn addressed_prompt<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.split_whitespace().any(|w| w.starts_with('@')))
         .ok_or(Error("expected one explicit Buzz mention"))?;
-    if !channel || !addressed {
+    if !channel || !addressed || reply_marker != root.is_some() {
         return Err(Error("missing Buzz recipient"));
     }
     Ok(prompt)
@@ -284,6 +312,7 @@ impl Question {
 mod tests {
     mod free_tests;
     mod seller_tests;
+    mod thread_tests;
     use super::*;
     use crate::{
         gateway::{self, EventDraft, TagSpec},
@@ -470,7 +499,7 @@ mod tests {
         let id = offer.id.to_hex();
         let buyer = s.buyer.to_hex();
         let seller = s.seller.to_hex();
-        let local = gateway::claim_draft(
+        let mut local = gateway::claim_draft(
             &id,
             &buyer,
             &seller,
@@ -478,6 +507,7 @@ mod tests {
             &["codex".into()],
             &crate::heartbeat::SeatCapability::default(),
         );
+        local.tags.push(TagSpec::new(["session", "1"]));
         let claim = builders::sign(
             &f.seller,
             carriers::project(&offer, &local, None, None, host).unwrap(),
@@ -540,6 +570,7 @@ mod tests {
         };
         let oid = trade.offer.id;
         let rid = trade.result.id;
+        thread_tests::exercise(&f, &q, &trade, &policy);
         assert_eq!(
             q.checked_reply(s, oid, rid, "42", &trade, &policy)
                 .unwrap()
