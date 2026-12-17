@@ -22,6 +22,20 @@ async function start(h: Harness, join: ReturnType<typeof takeJoinToken> = null):
   return app;
 }
 
+/**
+ * The page's cookies, read once Date.now() has moved past the millisecond this is called in.
+ * Clearing the chat hint writes it with Max-Age=0. happy-dom stores that as expiring at
+ * Date.now() and drops a cookie only once its expiry is strictly in the past
+ * (CookieExpireUtility.hasExpired: `expires < Date.now()`). So a hint cleared within the same
+ * millisecond still reads back as "__Secure-mp-chat=1"; a browser drops it at once. A hint
+ * written with any positive Max-Age still reads back here.
+ */
+async function cookiesAfterClockTick(h: Harness): Promise<string> {
+  const now = Date.now();
+  await h.until(() => Date.now() > now, "the clock to pass the cookie write");
+  return h.env.doc.cookie;
+}
+
 async function storedKey(h: Harness): Promise<Uint8Array> {
   const k = await new KeyStore(h.idb).load();
   assert.ok(k?.type === "local");
@@ -400,7 +414,7 @@ test("sign out is disabled until a save action in this session, then deletes the
   h.q<HTMLButtonElement>("#sign-out").click();
   await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
   assert.equal(await new KeyStore(idb).load(), null);
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
 });
 
 test("Sign in with a backed-up secret key: it never leaves the page, and a linked account goes straight to the chat", async () => {
@@ -621,7 +635,7 @@ test("homepage signup: show the destination under Send code, require consent and
   assert.match(h.text(), /Agree to the Terms/);
   assert.equal(await new KeyStore(h.idb).load(), null);
   assert.equal(h.service.calls.length, 0);
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
   h.q<HTMLInputElement>("#su-terms").checked = true;
   submit(h.q("form"));
   await h.until(() => h.screen() === "Check your email", "code screen");
@@ -658,7 +672,7 @@ test("homepage Sign up opens a blank signup and clears a stale chat hint", async
   h.env.doc.cookie = "__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Secure";
   await start(h);
   assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
 });
 
 test("homepage sign in skips the welcome screen without creating a key", async () => {
