@@ -678,12 +678,13 @@ fn post_job_inputs_check(inputs: &[crate::private_content::inputs::InputFile]) -
             .any(|suffix| path.ends_with(suffix) || source.ends_with(suffix))
         {
             return Err(format!(
-                "post_job inputs: {:?} is an archive; refused. Pass the files themselves as \
+                "post_job inputs: {:?} (from {:?}) is an archive; refused. Pass the files themselves as \
                  separate inputs (each one {{source, path}}). To give the seller a git repository, \
                  use contribution mode instead: base_local_path (your local checkout) with \
                  target_repo_owner, target_repo_url, base_branch and base_oid; the seller then \
                  works on that commit and its history in the job's own relay repository",
-                input.path
+                input.path,
+                input.source
             ));
         }
     }
@@ -8687,6 +8688,7 @@ mod tests {
             let error = post_job_inputs_check(&inputs(&[("/work/a.md", "a.md"), pair]))
                 .expect_err("an archive input is refused");
             assert!(error.contains("base_local_path") && error.contains("separate inputs"), "{error}");
+            assert!(error.contains(pair.0), "the refusal names the source too: {error}");
         }
         post_job_inputs_check(&inputs(&[
             ("/work/a.md", "a.md"),
