@@ -484,7 +484,7 @@ a DM opened while it runs is caught up and subscribed at once.
 its cursor. Metadata that could not be read leaves a known DM as it was.
 
 **Reading.** Only the other member's kind-9 posts in the channel are fetched and admitted (the
-relay filter names the author, and [`admit`] checks it again). The cursor, the clock-skew re-read
+relay filter names the author, and `admit` checks it again). The cursor, the clock-skew re-read
 and dedupe by event id are the team ones, so a DM missed while offline is caught up once. The first
 read takes the newest `FIRST_SYNC` (50). Each message is screened like a team message (§5) before its
 text is shown. A DM needs no mention to be delivered. Inbox rows add `"dm": true`; the label is
