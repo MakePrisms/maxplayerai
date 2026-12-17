@@ -13,7 +13,8 @@
 //! **These gates do not read an error string to decide whether the fix works.** The remote is a real
 //! TCP listener on loopback that counts accepted connections. A child that refused at its pre-wire
 //! gate opens none; a child that transmitted opens one. That count is the oracle — the child's own
-//! report is only corroboration.
+//! report is only corroboration. (The refusing case also checks WHICH gate refused, from the
+//! error's phase. That says where it stopped; whether it transmitted is still the count's call.)
 
 #![cfg(all(unix, feature = "git-delivery"))]
 
@@ -232,10 +233,23 @@ fn a_child_that_read_its_request_after_the_deadline_opens_no_connection() {
          request; the remote accepted a connection. error was: {}",
         run.error
     );
+    // WHERE it refused, not how long it took. A wall-clock bound here measured the host as much as
+    // the child: on a stalled CI runner this test spent ~16s before it even wrote the request (the
+    // control beside it, normally instant, took 26s), and its child was timed at 28.5s to refuse.
+    // A host stall cannot change which phase refused. The first gate runs before the workdir is
+    // even opened, so a child that names it did no local work at all — what the old bound stood
+    // in for.
     assert!(
-        run.elapsed < Duration::from_secs(20),
-        "the child took {:?} to refuse a delivery that was already over",
-        run.elapsed
+        run.error.contains("refusing to open the delivery workdir"),
+        "the child did not refuse at its first gate, before any local work (it took {:?}): {}",
+        run.elapsed,
+        run.error
+    );
+    assert!(
+        run.checked.is_empty(),
+        "the child asked its parent whether it may transmit ({:?}) for a delivery that was already \
+         over",
+        run.checked
     );
     // Corroboration only — the connection count above is what decides.
     assert!(
