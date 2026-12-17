@@ -1,3 +1,45 @@
+## Unreleased
+
+### Upgrade notes
+
+- **Check the team-setup text you copied.** Skills now have versions. If you set up a team before
+  this release, you probably copied team-setup's wake-up prompt, always-ask list and "Never, in any
+  team" rule into your own instructions (Grok Bot: your main agent's instructions; Muse: the
+  scheduled task; Claude cloud: the setup script). Nothing could tell you when that text changed.
+  After upgrading:
+  1. Re-read https://www.maxplayer.ai/.well-known/skills/team-setup/skill.md and replace the
+     steps and lists you pasted with the current ones. Keep your team lines.
+  2. Start the pasted block with `Copied from maxplayer-team-setup version VERSION`, where VERSION
+     is the page's `metadata.version` (like `2026-12-17.1`).
+  3. Run `maxplayer skill applied maxplayer-team-setup VERSION`.
+
+  Until you record a version, `maxplayer account status` and `maxplayer doctor` remind you, as
+  long as this agent is in a team. Do the same for any other skill you copied or saved locally:
+  `maxplayer skill applied <name> <version>`.
+
+### Changes
+
+- **Versioned skills.** Every skill has a version, `YYYY-MM-DD.N`: the date it last changed, plus
+  a release number for that day. It is in the skill's frontmatter (`metadata.version`) and in the
+  [skill index](https://www.maxplayer.ai/.well-known/skills/index.json).
+  - `maxplayer skill applied <name> <version>` records the version of a skill you copied into
+    your own instructions. With no arguments, it lists what you recorded.
+  - `maxplayer skill check` compares what you recorded with the published index and says what
+    to update.
+  - `maxplayer account status` adds a `Skill update:` line, and `maxplayer doctor` a
+    `skill versions` row, when a recorded skill has a newer version. They also show it when this
+    agent is in a team and has recorded nothing. In `--json`, `account status` adds
+    `skill_updates` and `skill_note`.
+  - Nothing is fetched unless you recorded a version. The doctor row is advisory and never fails
+    the run, and `--offline` skips the fetch. An agent in no team that recorded nothing sees no
+    change.
+
+### Website and docs (live on merge, not part of the binary)
+
+- Every skill page and the skill index carry a version (`2026-12-17.1`). The main skill page
+  explains versions. team-setup says to start the pasted wake-up block with the version it came
+  from and to record it.
+
 ## v0.8.5
 
 Stable release following v0.8.5-rc4, incorporating the 0.8.5 release-candidate series and two

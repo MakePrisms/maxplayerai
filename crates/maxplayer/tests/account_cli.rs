@@ -554,6 +554,49 @@ fn status_flags_a_newer_version_of_a_recorded_skill_and_nothing_else_changes() {
     assert_eq!(out, before);
 }
 
+// An agent that set up a team before skills had versions has a copy of team-setup and no record:
+// `account status` tells it once, without fetching, until it records any version.
+#[test]
+fn status_tells_a_team_member_with_no_recorded_version_to_recheck_team_setup() {
+    let fake = FakeRegistration::start();
+    let home = new_home();
+    let (_, before, _) = run(&home, &fake.base_url(), &["status"]);
+    assert!(!before.contains("Skill update"), "in no team: {before}");
+
+    std::fs::create_dir_all(home.root.join("team")).unwrap();
+    std::fs::write(
+        home.root.join("team/state.json"),
+        r#"{"teams":{"ab":{"name":"crew"}},"accepted":{}}"#,
+    )
+    .unwrap();
+    let (code, out, err) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with(before.trim_end()), "the old output comes first:\n{out}");
+    assert!(
+        out.contains("Skill update: skills now have versions, and this agent has not recorded any."),
+        "{out}"
+    );
+    assert!(out.contains("/.well-known/skills/team-setup/skill.md"), "{out}");
+    let (_, json, _) = run(&home, &fake.base_url(), &["status", "--json"]);
+    let value: Value = serde_json::from_str(json.trim()).unwrap();
+    assert!(value["skill_note"].as_str().unwrap().contains("team-setup"), "{json}");
+    assert_eq!(fake.skill_index_fetches(), 0, "the note needs no fetch");
+
+    fake.set_skill_index(serde_json::json!({ "skills": [{
+        "name": "maxplayer-team-setup",
+        "description": "d",
+        "path": "/.well-known/skills/team-setup/skill.md",
+        "version": "2026-12-17.1"
+    }]}));
+    let recorded = base_command(&home.root, &fake.base_url())
+        .args(["skill", "applied", "team-setup", "2026-12-17.1"])
+        .output()
+        .unwrap();
+    assert!(recorded.status.success());
+    let (_, out, _) = run(&home, &fake.base_url(), &["status"]);
+    assert_eq!(out, before, "recorded and current: nothing to say");
+}
+
 #[test]
 fn not_linked_status_and_marketing_point_at_link() {
     let fake = FakeRegistration::start();

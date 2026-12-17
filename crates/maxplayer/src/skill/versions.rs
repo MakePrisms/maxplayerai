@@ -460,6 +460,41 @@ pub fn updates_for_status(root: &Path) -> Option<Vec<Report>> {
     Some(compare(&applied, &published))
 }
 
+/// Whether the home at `root` has joined at least one team: `<root>/team/state.json` lists one.
+/// Read straight from the file, so no relay, lock or network is involved; anything unreadable is
+/// "no".
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+pub fn in_a_team(root: &Path) -> bool {
+    std::fs::read(root.join("team").join("state.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|state| {
+            state
+                .get("teams")?
+                .as_object()
+                .map(|teams| !teams.is_empty())
+        })
+        .unwrap_or(false)
+}
+
+/// For an agent that set up before skills had versions: it is in a team (so it may hold a copy of
+/// team-setup's wake-up prompt and always-ask list) but has never recorded a skill version, so
+/// nothing can tell it whether that copy is current. `None` once anything is recorded, or for a
+/// home in no team.
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+pub fn unrecorded_note(root: &Path, applied: &Applied) -> Option<String> {
+    if !applied.skills.is_empty() || !in_a_team(root) {
+        return None;
+    }
+    Some(format!(
+        "skills now have versions, and this agent has not recorded any. If you copied \
+         team-setup's wake-up prompt or always-ask list into your own instructions, re-read \
+         {site}/.well-known/skills/team-setup/skill.md, update your copy, then run `maxplayer \
+         skill applied maxplayer-team-setup <version>` with that page's metadata.version.",
+        site = super::SITE_BASE
+    ))
+}
+
 pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -530,6 +565,51 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<Version>(&json).unwrap(),
             v("2026-12-17.3")
+        );
+    }
+
+    #[test]
+    fn the_unrecorded_note_is_only_for_a_team_member_with_nothing_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let empty = Applied::default();
+        assert_eq!(unrecorded_note(root, &empty), None, "no team state at all");
+
+        std::fs::create_dir_all(root.join("team")).unwrap();
+        std::fs::write(
+            root.join("team/state.json"),
+            r#"{"teams":{},"accepted":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(unrecorded_note(root, &empty), None, "in no team");
+
+        std::fs::write(root.join("team/state.json"), "not json").unwrap();
+        assert_eq!(
+            unrecorded_note(root, &empty),
+            None,
+            "unreadable state is no team"
+        );
+
+        std::fs::write(
+            root.join("team/state.json"),
+            r#"{"teams":{"ab":{"name":"crew"}}}"#,
+        )
+        .unwrap();
+        let note = unrecorded_note(root, &empty).unwrap();
+        assert!(
+            note.contains("/.well-known/skills/team-setup/skill.md"),
+            "{note}"
+        );
+        assert!(
+            note.contains("maxplayer skill applied maxplayer-team-setup <version>"),
+            "{note}"
+        );
+
+        record(root, "maxplayer-buyer-operate", v("2026-12-17.1"), 0).unwrap();
+        assert_eq!(
+            unrecorded_note(root, &load(root).unwrap()),
+            None,
+            "anything recorded hands over to the normal check"
         );
     }
 

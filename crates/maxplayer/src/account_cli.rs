@@ -647,8 +647,13 @@ mod wallet {
             Err(error) => return report(ctx, err, &error),
         };
         // Versioned skills: only when this agent recorded a skill version (`maxplayer skill
-        // applied`), and only when the index could be read. Otherwise nothing is fetched and the
-        // output is exactly what it was before versioned skills.
+        // applied`), and only when the index could be read. An agent in a team that never recorded
+        // one gets a single note instead (it may hold a copy of team-setup from before versions);
+        // any other agent's output is exactly what it was before versioned skills.
+        let skill_note: Option<String> = ctx.home.as_ref().and_then(|home| {
+            let applied = crate::skill::versions::load(&home.root).ok()?;
+            crate::skill::versions::unrecorded_note(&home.root, &applied)
+        });
         let skill_updates: Option<Vec<crate::skill::versions::Report>> = ctx
             .home
             .as_ref()
@@ -669,10 +674,16 @@ mod wallet {
                     .map(crate::skill::versions::Report::to_json)
                     .collect();
             }
+            if let Some(note) = &skill_note {
+                value["skill_note"] = serde_json::json!(note);
+            }
             let _ = writeln!(out, "{value}");
             return SUCCESS;
         }
         let write_skill_updates = |out: &mut dyn Write| {
+            if let Some(note) = &skill_note {
+                let _ = writeln!(out, "Skill update: {note}");
+            }
             for report in skill_updates.iter().flatten() {
                 if let Some(line) = report.action_line() {
                     let _ = writeln!(out, "Skill update: {line}");

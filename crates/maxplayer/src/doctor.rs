@@ -721,6 +721,7 @@ mod checks {
         check_skill_versions_from(
             root,
             crate::skill::versions::load(root),
+            crate::skill::versions::in_a_team(root),
             || {
                 if offline {
                     return Err("--offline".to_owned());
@@ -739,6 +740,7 @@ mod checks {
     pub(super) fn check_skill_versions_from(
         root: &Path,
         applied: Result<crate::skill::versions::Applied, String>,
+        in_a_team: bool,
         fetch: impl FnOnce() -> Result<Vec<crate::skill::versions::Published>, String>,
     ) -> Check {
         use crate::skill::versions::{State, compare};
@@ -756,6 +758,22 @@ mod checks {
                 );
             }
         };
+        // In a team but nothing recorded: set up before skills had versions, so a copy of
+        // team-setup may be stale and nothing could tell. Advisory, like every row here.
+        if applied.skills.is_empty() && in_a_team {
+            return Check::warn(
+                SKILL_VERSIONS_CHECK,
+                "in a team, no skill versions recorded",
+                format!(
+                    "skills now have versions. If you copied team-setup's wake-up prompt or \
+                     always-ask list into your own instructions, re-read \
+                     {}/.well-known/skills/team-setup/skill.md, update your copy, then run \
+                     `maxplayer skill applied maxplayer-team-setup <version>` with that page's \
+                     metadata.version",
+                    crate::skill::SITE_BASE
+                ),
+            );
+        }
         if applied.skills.is_empty() {
             return Check::skip(
                 SKILL_VERSIONS_CHECK,
@@ -7831,23 +7849,41 @@ mod tests {
             },
         );
 
-        let nothing = checks::check_skill_versions_from(root, Ok(Applied::default()), || {
+        let nothing = checks::check_skill_versions_from(root, Ok(Applied::default()), false, || {
             panic!("nothing is recorded, so nothing may be fetched")
         });
         assert_eq!(nothing.status, Status::Skip, "{}", nothing.render());
 
-        let current = checks::check_skill_versions_from(root, Ok(applied.clone()), || {
+        // In a team with nothing recorded: set up before versions, so it is told once, without a
+        // fetch; anything recorded hands over to the normal comparison.
+        let unrecorded_member =
+            checks::check_skill_versions_from(root, Ok(Applied::default()), true, || {
+                panic!("nothing is recorded, so nothing may be fetched")
+            });
+        assert_eq!(unrecorded_member.status, Status::Warn, "{}", unrecorded_member.render());
+        let text = unrecorded_member.render();
+        assert!(text.contains("/.well-known/skills/team-setup/skill.md"), "{text}");
+        assert!(
+            text.contains("maxplayer skill applied maxplayer-team-setup <version>"),
+            "{text}"
+        );
+        let recorded_member = checks::check_skill_versions_from(root, Ok(applied.clone()), true, || {
+            Ok(vec![page("maxplayer-team-setup", Some("2026-12-17.1"))])
+        });
+        assert_eq!(recorded_member.status, Status::Pass, "{}", recorded_member.render());
+
+        let current = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
             Ok(vec![page("maxplayer-team-setup", Some("2026-12-17.1"))])
         });
         assert_eq!(current.status, Status::Pass, "{}", current.render());
 
         // An older site lists no versions: never called stale.
-        let unversioned = checks::check_skill_versions_from(root, Ok(applied.clone()), || {
+        let unversioned = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
             Ok(vec![page("maxplayer-team-setup", None)])
         });
         assert_eq!(unversioned.status, Status::Pass, "{}", unversioned.render());
 
-        let newer = checks::check_skill_versions_from(root, Ok(applied.clone()), || {
+        let newer = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
             Ok(vec![page("maxplayer-team-setup", Some("2026-12-18.1"))])
         });
         assert_eq!(newer.status, Status::Warn, "{}", newer.render());
@@ -7858,23 +7894,32 @@ mod tests {
         );
         assert!(text.contains("maxplayer skill check"), "{text}");
 
-        let gone = checks::check_skill_versions_from(root, Ok(applied.clone()), || Ok(vec![]));
+        let gone = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || Ok(vec![]));
         assert_eq!(gone.status, Status::Warn, "{}", gone.render());
         assert!(gone.render().contains("no longer published"));
 
         let unreadable =
-            checks::check_skill_versions_from(root, Ok(applied), || Err("timed out".into()));
+            checks::check_skill_versions_from(root, Ok(applied), false, || Err("timed out".into()));
         assert_eq!(unreadable.status, Status::Skip, "{}", unreadable.render());
         assert!(unreadable.render().contains("timed out"));
 
-        let corrupt = checks::check_skill_versions_from(root, Err("bad json".into()), || {
+        let corrupt = checks::check_skill_versions_from(root, Err("bad json".into()), false, || {
             panic!("an unreadable record is not fetched for")
         });
         assert_eq!(corrupt.status, Status::Warn, "{}", corrupt.render());
         assert!(corrupt.render().contains("/h/skills.json"));
 
         assert_eq!(
-            exit_code(&[nothing, current, newer, gone, unreadable, corrupt]),
+            exit_code(&[
+                nothing,
+                unrecorded_member,
+                recorded_member,
+                current,
+                newer,
+                gone,
+                unreadable,
+                corrupt
+            ]),
             SUCCESS,
             "advisory only"
         );
