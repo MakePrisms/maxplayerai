@@ -1,5 +1,5 @@
-//! Opt-in private delivery building blocks. No seller advertises this until
-//! the daemon supports request validation, review and publication end to end.
+//! Free private answers. Only an explicitly configured, named-only seat may
+//! advertise the paired mode. That mode never exposes buyer keys in a tag.
 use super::ReplyBinding;
 use crate::gateway::{EventDraft, TagSpec};
 use crate::home::TargetedAdmission;
@@ -37,6 +37,41 @@ pub fn advertise(beat: &mut EventDraft) -> Result<()> {
 pub fn advertised(beat: &EventDraft) -> bool {
     let mut tags = beat.tags.iter().filter(|t| t.first() == Some(TAG));
     eligible(beat) && tags.next() == Some(&TagSpec::new([TAG, "y"])) && tags.next().is_none()
+}
+
+pub(super) fn paired_seat(beat: &EventDraft) -> bool {
+    crate::heartbeat::parse_heartbeat(beat).is_ok_and(|s| {
+        s.accepting
+            && s.takes_no_payment
+            && s.rate_sats == 0
+            && s.admission
+                .is_some_and(|a| !a.pool && a.targeted == TargetedAdmission::Named)
+    })
+}
+
+pub(crate) fn advertise_pair(beat: &mut EventDraft, home: &crate::home::MaxplayerHome) {
+    let cfg = &home.config.privacy;
+    let (Some(buyer), Some(handle), Some(seat)) = (
+        &cfg.buzz_buyer_pubkey,
+        &cfg.buzz_handle,
+        &home.config.seller,
+    ) else {
+        return;
+    };
+    if seat.accept_offers_only_from.as_slice() != std::slice::from_ref(buyer)
+        || !crate::home::buyer_pubkey_is_reachable(buyer)
+        || handle.is_empty()
+        || handle.len() > 64
+        || !handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+        || crate::private_content::runtime::Policy::from_home(home).is_err()
+        || !paired_seat(beat)
+        || beat.tags.iter().any(|t| t.first() == Some(TAG))
+    {
+        return;
+    }
+    beat.tags.push(TagSpec::new([TAG, "paired"]));
 }
 
 impl ReplyBinding {

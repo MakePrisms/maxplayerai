@@ -13,6 +13,16 @@ pub const REMOVE: u16 = 9001;
 /// Additional discovery constraints, not a payment authorization. The caller
 /// selects the latest heartbeat per key (including retractions) before filtering.
 pub fn available(beat: &Event, now: Timestamp) -> bool {
+    matches_listing(beat, now, false) && beat.verify().is_ok()
+}
+
+/// The buyer supplies the expected key from its own pairing, never a name
+/// or a key copied from the received advertisement.
+pub fn paired_available(beat: &Event, now: Timestamp, expected: PublicKey) -> bool {
+    beat.pubkey == expected && matches_listing(beat, now, true) && beat.verify().is_ok()
+}
+
+fn matches_listing(beat: &Event, now: Timestamp, paired: bool) -> bool {
     if beat.kind.as_u16() != 30340
         || beat.created_at > now
         || now.as_secs() - beat.created_at.as_secs() > 600
@@ -28,8 +38,8 @@ pub fn available(beat: &Event, now: Timestamp) -> bool {
         ("accepting", "y"),
         ("rate", "0"),
         ("takes_payment", "none"),
-        ("admits_targeted", "open"),
-        ("buzz-reply-v1", "y"),
+        ("admits_targeted", if paired { "named" } else { "open" }),
+        ("buzz-reply-v1", if paired { "paired" } else { "y" }),
     ] {
         let mut rows = beat
             .tags
@@ -40,12 +50,21 @@ pub fn available(beat: &Event, now: Timestamp) -> bool {
             return false;
         }
     }
-    beat.verify().is_ok()
+    if paired {
+        let mut pool = beat
+            .tags
+            .iter()
+            .map(|t| t.as_slice())
+            .filter(|row| row.first().is_some_and(|k| k == "admits_pool"));
+        return matches!(pool.next(),Some([_,v]) if v=="closed") && pool.next().is_none();
+    }
+    true
 }
 
 /// Point-in-time view built from latest signed records, not from name-search
 /// results. Reserve ordinary member names too. Rebuild when listings change.
 pub struct Directory<'a> {
+    pairing: Option<(PublicKey, PublicKey)>,
     ambiguous: BTreeSet<String>,
     entries: BTreeMap<PublicKey, (String, &'a Event, Timestamp)>,
 }
@@ -54,6 +73,30 @@ impl<'a> Directory<'a> {
         records: impl IntoIterator<Item = (&'a Event, &'a Event)>,
         reserved: impl IntoIterator<Item = &'a str>,
         now: Timestamp,
+    ) -> Self {
+        Self::build(records, reserved, now, None)
+    }
+
+    /// Dedicated view for one locally authorized buyer/seller pair. It never
+    /// falls back to open discovery, even for the same key.
+    pub fn paired(
+        records: impl IntoIterator<Item = (&'a Event, &'a Event)>,
+        reserved: impl IntoIterator<Item = &'a str>,
+        now: Timestamp,
+        buyer: PublicKey,
+        seller: PublicKey,
+    ) -> Self {
+        Self::build(records, reserved, now, Some((buyer, seller)))
+    }
+    pub fn pairing(&self) -> Option<(PublicKey, PublicKey)> {
+        self.pairing
+    }
+
+    fn build(
+        records: impl IntoIterator<Item = (&'a Event, &'a Event)>,
+        reserved: impl IntoIterator<Item = &'a str>,
+        now: Timestamp,
+        pairing: Option<(PublicKey, PublicKey)>,
     ) -> Self {
         let mut entries: BTreeMap<PublicKey, (String, &Event, Timestamp)> = BTreeMap::new();
         let mut used: BTreeSet<String> =
@@ -64,7 +107,8 @@ impl<'a> Directory<'a> {
             let key = profile.pubkey;
             // Do not let iteration order choose between two signed versions,
             // even when one is an opt-out or both share a timestamp.
-            if beat.pubkey != key
+            if pairing.is_some_and(|(buyer, seller)| seller != key || buyer == seller)
+                || beat.pubkey != key
                 || beat.kind.as_u16() != 30340
                 || profile.kind.as_u16() != 0
                 || profile.content.len() > 16384
@@ -83,7 +127,7 @@ impl<'a> Directory<'a> {
                 continue;
             }
             if profile.created_at > now
-                || !available(beat, now)
+                || !matches_listing(beat, now, pairing.is_some())
                 || strict_json::validate(profile.content.as_bytes()).is_err()
             {
                 continue;
@@ -111,7 +155,11 @@ impl<'a> Directory<'a> {
                 ambiguous.insert(name);
             }
         }
-        Self { entries, ambiguous }
+        Self {
+            pairing,
+            entries,
+            ambiguous,
+        }
     }
 
     fn unique(&self, key: PublicKey, now: Timestamp) -> Option<(&str, &'a Event)> {
@@ -427,6 +475,58 @@ mod tests {
                 1000,
             ),
         )
+    }
+    #[test]
+    fn paired_discovery_never_falls_back_to_open() {
+        let k = Keys::generate();
+        let (p, open) = listing(&k, "calc-lab");
+        let now = Timestamp::from(1001);
+        let buyer = Keys::generate().public_key();
+        let seller = k.public_key();
+        let beat = |change: &str, v: &str| {
+            let tags = open.tags.iter().map(|t| {
+                let mut row = t.as_slice().to_vec();
+                match row[0].as_str() {
+                    key if key == change => row[1] = v.into(),
+                    "admits_targeted" => row[1] = "named".into(),
+                    "buzz-reply-v1" => row[1] = "paired".into(),
+                    _ => {}
+                }
+                Tag::parse(row).unwrap()
+            });
+            EventBuilder::new(Kind::from(30340), "")
+                .tags(tags)
+                .custom_created_at(open.created_at)
+                .sign_with_keys(&k)
+                .unwrap()
+        };
+        let b = beat("", "");
+        assert!(!available(&b, now));
+        assert!(
+            Directory::new([(&p, &b)], [], now)
+                .search("", 1, now)
+                .is_empty()
+        );
+        assert!(paired_available(&b, now, seller));
+        assert!(!paired_available(&b, now, buyer));
+        assert_eq!(
+            Directory::paired([(&p, &b)], [], now, buyer, seller).search("calc", 1, now),
+            vec![&p]
+        );
+        for bad in [
+            beat("admits_pool", "open"),
+            beat("admits_targeted", "open"),
+            beat("rate", "1"),
+            beat("accepting", "n"),
+            open.clone(),
+        ] {
+            assert!(!paired_available(&bad, now, seller));
+            assert!(
+                Directory::paired([(&p, &bad)], [], now, buyer, seller)
+                    .search("", 1, now)
+                    .is_empty()
+            );
+        }
     }
     #[test]
     fn signed_prefix_search_collision_and_expiry() {

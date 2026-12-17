@@ -27,6 +27,7 @@ pub struct Association {
     pub buyer: PublicKey,
     /// Unique, resolved handle without '@'. Never used in place of a key.
     pub handle: String,
+    paired: bool,
 }
 
 pub struct Question {
@@ -47,6 +48,12 @@ impl Association {
     ) -> Option<Self> {
         let (seller, generation, handle) = link.resolve(access, directory, now)?;
         let channel = Uuid::parse_str(access.channel).ok()?;
+        if directory
+            .pairing()
+            .is_some_and(|pair| pair != (buyer, seller))
+        {
+            return None;
+        }
         if channel.to_string() != access.channel {
             return None;
         }
@@ -58,6 +65,7 @@ impl Association {
             seller,
             buyer,
             handle: handle.to_owned(),
+            paired: directory.pairing().is_some(),
         })
     }
 
@@ -75,10 +83,15 @@ impl Association {
         }
         let prompt =
             addressed_prompt(q, self.member, self.seller, self.channel, &self.handle, now)?;
-        if beat.pubkey != self.seller
-            || !picker::available(beat, now)
-            || !delivery::advertised(&crate::job_lifecycle::event_to_draft(beat))
-        {
+        let available = if self.paired {
+            picker::paired_available(beat, now, self.seller)
+                && delivery::paired_seat(&crate::job_lifecycle::event_to_draft(beat))
+        } else {
+            beat.pubkey == self.seller
+                && picker::available(beat, now)
+                && delivery::advertised(&crate::job_lifecycle::event_to_draft(beat))
+        };
+        if !available {
             return Err(Error("unavailable Buzz seller"));
         }
         Ok(Question {
@@ -299,6 +312,7 @@ mod tests {
                 member: member.public_key(),
                 seller: seller.public_key(),
                 handle: "calc-lab".into(),
+                paired: false,
             };
             let mut d = HeartbeatDraft::new(true, 0, 0, vec!["https://mint.example".into()])
                 .with_takes_no_payment(true)
@@ -539,5 +553,73 @@ mod tests {
         assert!(q.checked_reply(s, oid, oid, "42", &trade, &policy).is_err());
         trade.result.content.push('!');
         assert!(q.checked_reply(s, oid, rid, "42", &trade, &policy).is_err());
+    }
+    #[test]
+    fn named_only_pair_hides_buyer_and_requires_the_local_pairing() {
+        let f = Fixture::new();
+        let root = tempfile::tempdir().unwrap();
+        let mut home = crate::home::bootstrap(root.path()).unwrap();
+        let buyer = f.scope.buyer;
+        home.config.seller = Some(
+            serde_json::from_value(serde_json::json!({
+                "rate_sats":0,"takes_no_payment":true,"git_remote":"relay-git","agents":["codex"],
+                "accept_offers_only_from":[buyer.to_hex()]
+            }))
+            .unwrap(),
+        );
+        let mut draft = HeartbeatDraft::new(true, 0, 0, vec!["https://mint.example".into()])
+            .with_takes_no_payment(true)
+            .with_admission(AdmissionPolicy::from_seller_config(
+                home.config.seller.as_ref().unwrap(),
+            ))
+            .to_event_draft();
+        let plain = draft.clone();
+        delivery::advertise_pair(&mut draft, &home);
+        assert_eq!(draft.tags, plain.tags);
+        home.config.privacy.buzz_buyer_pubkey = Some(buyer.to_hex());
+        home.config.privacy.buzz_handle = Some(f.scope.handle.clone());
+        delivery::advertise_pair(&mut draft, &home);
+        let beat = builders::sign(&f.seller, draft).unwrap();
+        assert!(!serde_json::to_string(&beat)
+            .unwrap()
+            .contains(&buyer.to_hex()));
+        let profile = builders::sign(
+            &f.seller,
+            EventDraft::new(0, vec![], r#"{"name":"calc-lab"}"#),
+        )
+        .unwrap();
+        let now = Timestamp::now();
+        let dir = picker::Directory::paired([(&profile, &beat)], [], now, buyer, f.scope.seller);
+        let room = f.scope.channel.to_string();
+        let members = std::collections::BTreeSet::from([f.scope.member]);
+        let access = picker::Access {
+            community: f.scope.community,
+            channel: &room,
+            actor: f.scope.member,
+            members: &members,
+            may_manage: true,
+        };
+        let cmd = f.sign(
+            EventDraft::new(picker::ADD, f.draft().tags, ""),
+            now.as_secs(),
+        );
+        let linked = picker::Link::new(access.community, &room, f.scope.seller)
+            .apply(&access, &cmd, &dir, now)
+            .unwrap();
+        assert!(Association::from_picker(&access, &linked, &dir, f.scope.member, now).is_none());
+        let scope = Association::from_picker(&access, &linked, &dir, buyer, now).unwrap();
+        let q = f.sign(f.draft(), now.as_secs());
+        assert!(scope.admit(access.community, &q, &beat, now).is_ok());
+        assert!(scope.admit(access.community, &q, &f.beat, now).is_err());
+        assert!(f.scope.admit(access.community, &q, &beat, now).is_err());
+        home.config
+            .seller
+            .as_mut()
+            .unwrap()
+            .accept_offers_only_from
+            .push(f.scope.member.to_hex());
+        let mut changed = plain.clone();
+        delivery::advertise_pair(&mut changed, &home);
+        assert_eq!(changed.tags, plain.tags);
     }
 }

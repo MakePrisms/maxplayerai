@@ -9519,7 +9519,7 @@ impl SellerNodeRunner {
         // `advertisement()` snapshot: a second call could observe a different roster, and then the
         // advertised names and the advertised models would describe two different moments. One
         // snapshot, both reads.
-        let draft = crate::heartbeat::heartbeat_for_state(
+        let mut draft = crate::heartbeat::heartbeat_for_state(
             in_flight,
             // #1299: a draining seat advertises `accepting=n` from the first beat after the request,
             // so buyers stop targeting it while it finishes. The serving count is unchanged (the
@@ -9543,6 +9543,7 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
+        crate::buzz_reply::delivery::advertise_pair(&mut draft, self.node.home());
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
