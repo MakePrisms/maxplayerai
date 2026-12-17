@@ -569,7 +569,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(plan_inputs(dir.path(), tip, None, &[]).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), tip, None, &[]).unwrap().unscreened_paths, ["repo.tar"]);
         let p = plan_inputs(dir.path(), tip, None, &[input("repo.tar", TAR)]).unwrap();
         let text = serde_json::to_string(&states(&p)).unwrap();
         assert!(text.contains("+SELLER_TEXT"), "the seller's own file is still reviewed: {text}");
@@ -583,13 +583,13 @@ mod tests {
         let inputs = [input("repo.tar", TAR), input("notes.txt", b"BUYER_NOTE\n")];
         // Changed bytes at the input path: the seller's file, not the buyer's.
         let changed = commit(&repo, &[("repo.tar", b"\0tampered", 0o100644)], None);
-        assert_eq!(plan_inputs(dir.path(), changed, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), changed, None, &inputs).unwrap().unscreened_paths, ["repo.tar"]);
         // The buyer's exact bytes under another name.
         let moved = commit(&repo, &[("other.tar", TAR, 0o100644)], None);
-        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap().unscreened_paths, ["other.tar"]);
         // The buyer's exact bytes, made executable.
         let exec = commit(&repo, &[("repo.tar", TAR, 0o100755)], None);
-        assert_eq!(plan_inputs(dir.path(), exec, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), exec, None, &inputs).unwrap().unscreened_paths, ["repo.tar"]);
         // A text input with one edited line shows up as the seller's addition.
         let edited = commit(&repo, &[("notes.txt", b"SELLER_EDIT\n", 0o100644)], None);
         let text =
@@ -632,14 +632,14 @@ mod tests {
         assert_eq!(plan_inputs(dir.path(), link, None, &inputs).unwrap_err(), "unsupported_input");
         // The input's bytes under a case variant of its path: exact path match only.
         let case = commit(&repo, &[("Repo.tar", TAR, 0o100644)], None);
-        assert_eq!(plan_inputs(dir.path(), case, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), case, None, &inputs).unwrap().unscreened_paths, ["Repo.tar"]);
         // Contribution base already holds a file at the input path and the seller replaces it with
         // the input's bytes: a Modified delta, never skipped.
         let base = commit(&repo, &[("repo.tar", b"BASE\n", 0o100644)], None);
         let replaced = commit(&repo, &[("repo.tar", TAR, 0o100644)], Some(base));
         assert_eq!(
-            plan_inputs(dir.path(), replaced, Some(base), &inputs).unwrap_err(),
-            "unsupported_input"
+            plan_inputs(dir.path(), replaced, Some(base), &inputs).unwrap().unscreened_paths,
+            ["repo.tar"]
         );
     }
     #[test]
@@ -655,7 +655,7 @@ mod tests {
         assert_eq!(states[0]["context"]["unchanged_buyer_inputs"], 2);
         // A nested input path matches exactly too: the same bytes one directory over are reviewed.
         let moved = commit_paths(&repo, &[("other/fixture.bin", TAR, 0o100644)]);
-        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), moved, None, &inputs).unwrap().unscreened_paths, ["other/fixture.bin"]);
     }
     #[test]
     fn an_unchanged_buyer_input_is_left_out_of_a_contribution_diff_too() {
