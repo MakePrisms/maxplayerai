@@ -4076,11 +4076,47 @@ fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
 /// research-mp out of the pool for 4.5 min (#1266). The prompt asks for it on "a line that
 /// begins" the marker, at the end of the reply, so it counts only at the start of a line: a
 /// mid-line mention (a vendor error quoting a prompt snippet) proves nothing.
-fn no_sentinel_strikes_harness(last_agent_message: Option<&str>) -> bool {
-    !last_agent_message.is_some_and(|m| {
+///
+/// And for a turn whose `usage` reports the model GENERATED tokens. A dead harness does not end its
+/// turn with an ACP error: the quota-exhausted or unreachable-provider turn completes normally and
+/// explains itself in assistant text (see [`crate::seller_exec::AgentRunReport`]), so neither the
+/// stop reason nor "there is text" tells the two apart. What does is whether a model ran: a
+/// provider that refused the request generated nothing, while a model that answered plainly (no
+/// marker, because the buyer's wording steered it off the format) reports output tokens. The count
+/// comes from the harness, not the buyer, so task wording cannot forge it. A harness that reports
+/// no usage, or zero tokens, is struck exactly as before. #1266 part 2.
+fn no_sentinel_strikes_harness(
+    last_agent_message: Option<&str>,
+    usage: Option<&crate::driver::UsageMetadata>,
+) -> bool {
+    let marked = last_agent_message.is_some_and(|m| {
         m.contains(crate::engine::INLINE_ANSWER_MARKER)
             || m.lines().any(|line| line.trim_start().starts_with(crate::session::NEEDS_INPUT_MARKER))
+    });
+    !(marked || model_generated(usage))
+}
+
+/// Claude Code's model name on the assistant message it fabricates for an API error (quota,
+/// auth, overload). No model ran, whatever token counts come with it.
+const SYNTHETIC_ERROR_MODEL: &str = "<synthetic>";
+
+/// The turn's usage reports at least one generated (output or reasoning) token from a real model.
+fn model_generated(usage: Option<&crate::driver::UsageMetadata>) -> bool {
+    usage.is_some_and(|u| {
+        u.model.as_deref() != Some(SYNTHETIC_ERROR_MODEL)
+            && (u.output_tokens.is_some_and(|n| n > 0) || u.reasoning_tokens.is_some_and(|n| n > 0))
     })
+}
+
+/// [`no_sentinel_strikes_harness`] for a container outcome. The usage in it is evidence only when
+/// the ORCHESTRATOR wrote the outcome file (`outcome_authentic`): otherwise the agent itself could
+/// have written the numbers. The marker needs no such gate, it was always read from the same file.
+fn container_no_sentinel_strikes_harness(
+    last_agent_message: Option<&str>,
+    usage: Option<&crate::driver::UsageMetadata>,
+    outcome_authentic: bool,
+) -> bool {
+    no_sentinel_strikes_harness(last_agent_message, usage.filter(|_| outcome_authentic))
 }
 
 /// The feedback for a turn-1 container `NoSentinel` outcome that is not delivered.
@@ -4112,19 +4148,28 @@ fn container_no_sentinel_feedback(
 
 #[cfg(test)]
 mod no_sentinel_strike_tests {
-    use super::no_sentinel_strikes_harness;
+    use super::{container_no_sentinel_strikes_harness, no_sentinel_strikes_harness};
+    use crate::driver::UsageMetadata;
     use crate::engine::INLINE_ANSWER_MARKER as M;
+
+    fn text_only(message: Option<&str>) -> bool {
+        no_sentinel_strikes_harness(message, None)
+    }
+
+    fn tokens(output: Option<u64>, reasoning: Option<u64>) -> UsageMetadata {
+        UsageMetadata {
+            input_tokens: Some(3162),
+            output_tokens: output,
+            reasoning_tokens: reasoning,
+            ..UsageMetadata::default()
+        }
+    }
 
     #[test]
     fn a_reply_containing_the_marker_never_strikes_the_harness() {
-        assert!(
-            no_sentinel_strikes_harness(None),
-            "a turn that said nothing strikes"
-        );
-        assert!(no_sentinel_strikes_harness(Some(
-            "Upgrade your plan to continue"
-        )));
-        assert!(no_sentinel_strikes_harness(Some("")));
+        assert!(text_only(None), "a turn that said nothing strikes");
+        assert!(text_only(Some("Upgrade your plan to continue")));
+        assert!(text_only(Some("")));
         // Refused by the marker gate, but the model read the prompt: no strike.
         for refused in [
             M.to_string(),
@@ -4132,7 +4177,7 @@ mod no_sentinel_strike_tests {
             format!("here it is:\n{M}\n47"),
             format!("{M}   \n"),
         ] {
-            assert!(!no_sentinel_strikes_harness(Some(&refused)), "{refused:?}");
+            assert!(!text_only(Some(&refused)), "{refused:?}");
         }
     }
 
@@ -4149,15 +4194,61 @@ mod no_sentinel_strike_tests {
             format!("{Q}\nwhich db?"),
             format!("I need one detail first.\n{Q}\nwhich branch?"),
         ] {
-            assert!(!no_sentinel_strikes_harness(Some(&asked)), "{asked:?}");
+            assert!(!text_only(Some(&asked)), "{asked:?}");
         }
         // Text with neither marker still strikes: a vendor error must keep dropping the harness.
-        assert!(no_sentinel_strikes_harness(Some("MAXPLAYER-NEEDS-INPUT")));
+        assert!(text_only(Some("MAXPLAYER-NEEDS-INPUT")));
         // Mid-line is not the shape the prompt asks for (a quoted prompt snippet): still strikes.
-        assert!(no_sentinel_strikes_harness(Some(&format!(
+        assert!(text_only(Some(&format!(
             "error: request rejected (prompt said: end with {Q} and a question)"
         ))));
-        assert!(no_sentinel_strikes_harness(Some("429 rate limited: upgrade your plan")));
+        assert!(text_only(Some("429 rate limited: upgrade your plan")));
+    }
+
+    /// #1266 part 2: a plain answer with no marker (the buyer asked for just "noted") from a
+    /// model that generated tokens is a live model. A quota or provider error generated none.
+    #[test]
+    fn a_model_that_generated_tokens_is_not_struck_for_a_plain_reply() {
+        let plain = Some("noted");
+        for live in [tokens(Some(12), None), tokens(Some(0), Some(40)), tokens(None, Some(3))] {
+            assert!(!no_sentinel_strikes_harness(plain, Some(&live)), "{live:?}");
+            // A model that ran but said nothing at all is still a model that ran.
+            assert!(!no_sentinel_strikes_harness(None, Some(&live)), "{live:?}");
+        }
+        // Zero, absent or unreported tokens prove nothing: struck as before, whatever the text.
+        let quota = Some("Credit balance is too low");
+        for dead in [
+            tokens(Some(0), None),
+            tokens(Some(0), Some(0)),
+            tokens(None, None),
+            UsageMetadata { model: Some("<synthetic>".into()), ..UsageMetadata::default() },
+        ] {
+            assert!(no_sentinel_strikes_harness(quota, Some(&dead)), "{dead:?}");
+            assert!(no_sentinel_strikes_harness(plain, Some(&dead)), "{dead:?}");
+        }
+        assert!(no_sentinel_strikes_harness(plain, None), "no usage reported");
+        // A synthetic API-error message is no model run, even if a harness attaches token counts.
+        let synthetic = UsageMetadata {
+            model: Some("<synthetic>".into()),
+            ..tokens(Some(12), Some(4))
+        };
+        assert!(no_sentinel_strikes_harness(quota, Some(&synthetic)));
+    }
+
+    /// In a container, usage is evidence only from an outcome file the orchestrator wrote: an agent
+    /// that planted its own outcome cannot talk its way out of a strike with made-up numbers.
+    #[test]
+    fn container_usage_counts_only_from_an_authentic_outcome() {
+        let live = tokens(Some(12), None);
+        assert!(!container_no_sentinel_strikes_harness(Some("noted"), Some(&live), true));
+        assert!(container_no_sentinel_strikes_harness(Some("noted"), Some(&live), false));
+        // Authentic but nothing generated, or no usage at all: struck as before.
+        assert!(container_no_sentinel_strikes_harness(Some("noted"), Some(&tokens(Some(0), None)), true));
+        assert!(container_no_sentinel_strikes_harness(Some("noted"), None, true));
+        // The markers are read from the same file either way and keep their exemption.
+        let asked = format!("{}\nwhich db?", crate::session::NEEDS_INPUT_MARKER);
+        assert!(!container_no_sentinel_strikes_harness(Some(&asked), None, false));
+        assert!(!container_no_sentinel_strikes_harness(Some(M), None, false));
     }
 }
 
@@ -12796,7 +12887,10 @@ impl SellerNodeRunner {
                     // one site. A reply that carries the marker is exempt (refused, not struck).
                     let strike =
                         !matches!(&error, seller_git::SellerGitError::NoExecutionObserved(_))
-                            || no_sentinel_strikes_harness(report.last_agent_message.as_deref());
+                            || no_sentinel_strikes_harness(
+                                report.last_agent_message.as_deref(),
+                                usage.as_ref(),
+                            );
                     if strike {
                         self.drop_harness(
                             harness,
@@ -12804,7 +12898,7 @@ impl SellerNodeRunner {
                         );
                     } else {
                         opline!(
-                            "seller node execute job_id={job_id}: reply carried the answer or needs-input marker but was refused; harness not struck"
+                            "seller node execute job_id={job_id}: the model replied (marker or generated tokens) but delivery was refused; harness not struck"
                         );
                     }
                     let (reason_code, feedback) = match error {
@@ -13958,6 +14052,7 @@ impl SellerNodeRunner {
                 message_truncated,
                 outcome_authentic,
                 from_scratch,
+                usage,
                 ..
             } => {
                 // A harness that produced a MARKED answer proved itself, whatever stopped that
@@ -13976,7 +14071,11 @@ impl SellerNodeRunner {
                     .as_deref()
                     .and_then(crate::engine::marked_inline_answer)
                     .is_some()
-                    || !no_sentinel_strikes_harness(last_agent_message.as_deref());
+                    || !container_no_sentinel_strikes_harness(
+                        last_agent_message.as_deref(),
+                        usage.as_ref(),
+                        outcome_authentic,
+                    );
                 let (reason_code, feedback) = container_no_sentinel_feedback(
                     last_agent_message.as_deref(),
                     message_truncated,
@@ -13991,7 +14090,7 @@ impl SellerNodeRunner {
                 } else if answered {
                     opline!(
                         "seller node execute fail job_id={job_id}: delivery refused no_sentinel — \
-                         {detail} (the reply carried the answer or needs-input marker, so the \
+                         {detail} (the model replied: a marker or generated tokens, so the \
                          harness is not struck)"
                     );
                 } else {
