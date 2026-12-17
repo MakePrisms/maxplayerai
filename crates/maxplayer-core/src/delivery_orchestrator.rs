@@ -2530,7 +2530,7 @@ mod tests {
             write_phase1_inputs(&path, &inputs).unwrap();
             let err = entry(&path, |_, dir| {
                 let repo = git2::Repository::open(dir).unwrap();
-                assert_eq!(repo.head().err().expect("unborn HEAD").code(), git2::ErrorCode::UnbornBranch);
+                assert!(matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch));
                 let marker = repo.path().join("session-marker");
                 if turn == 1 {
                     fs::write(marker, b"original").unwrap();
@@ -2541,8 +2541,12 @@ mod tests {
                     last_agent_message: Some(format!("MAXPLAYER-ANSWER-V1 turn {turn}")),
                     ..AgentOutcome::default()
                 })
-            }).expect_err("no files delivered");
-            assert!(matches!(err, OrchestratorError::Gate(SellerGitError::NoExecutionObserved(_))), "{err}");
+            })
+            .expect_err("no files delivered");
+            assert!(
+                matches!(err, OrchestratorError::Gate(SellerGitError::NoExecutionObserved(_))),
+                "{err}"
+            );
             let outcome = read_outcome(&inputs.out_dir).unwrap().unwrap();
             assert_eq!(outcome.status, Phase1Status::NoSentinel);
             assert_eq!(outcome.handoff_nonce.as_deref(), Some(NONCE));
@@ -2625,6 +2629,7 @@ mod tests {
         })
         .expect_err("no repo");
         assert!(err.to_string().contains("code=NotFound"), "{err}");
+        assert!(!err.to_string().contains(&bare.display().to_string()));
         assert!(matches!(err, OrchestratorError::Provision(_)));
         assert!(!ran);
         let _ = fs::remove_dir_all(&root);
