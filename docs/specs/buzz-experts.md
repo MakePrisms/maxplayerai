@@ -69,10 +69,15 @@ before signing. Store the signed bytes before delivery and reuse them on
 retry; a stable event ID alone does not guarantee identical signatures.
 Limit v1 to a single nonblank answer of at most 4,096 UTF-8 bytes. Enforce
 this before signing and before settlement, including checking that the encoded
-event fits the destination relay's limits. Reject rather than split or truncate.
+event fits the destination relay's limits. The text cap is not a guarantee:
+also check the serialized private body (16 KiB), envelope (23 KiB) and
+actual transport limits before delivery, including duplicated text, escaping
+and base64 overhead. If any limit fails, reject before settlement; never
+split, truncate, strip the signature or fall back to public delivery.
 Before settlement and again before publication, verify ID, signature,
-awarded author, signing time within the persisted turn window (from the
-triggering request through that turn's deadline), all tags
+awarded author, signing time within the persisted turn window (inclusive
+from buyer admission through that turn's deadline, not the phone's possibly
+future timestamp; reject and retry clock errors before committing), all tags
 against trusted state and byte equality with the reviewed answer. Require
 a passing authenticated review; hold missing or failed verdicts. Reject
 extra tags and never repair or re-sign a mismatched response.
