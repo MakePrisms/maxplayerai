@@ -104,7 +104,8 @@ async fn harness(relays: usize, rate_limit: u32) -> Harness {
 }
 
 impl Harness {
-    /// Kill the listener and the mint, then start both again from the same `mint.sqlite`.
+    /// Kill the listener and the mint, then start both again from the same `mint.sqlite`. Returns
+    /// once the new listener answers (see [`Harness::serving`]).
     async fn restart(&mut self) {
         self.task.abort();
         let _ = (&mut self.task).await;
@@ -119,6 +120,34 @@ impl Harness {
             self.rate_limit,
         )
         .await;
+        self.serving().await;
+    }
+
+    /// Wait until the listener answers an `info` request. Requests are ephemeral (kind 23410), so
+    /// the relay stores none of them: one sent before the relay has registered the listener's new
+    /// subscription reaches nobody, and a test's re-send right after `restart` was lost that way
+    /// (#1090). A reply to a probe sent after the restart proves the subscription is live. Each
+    /// probe takes one rate-limit token.
+    async fn serving(&self) {
+        let mut probe = self.raw().await;
+        let deadline = Instant::now() + Duration::from_secs(30);
+        for attempt in 0u32.. {
+            let (_, event) = probe.request(
+                &format!("serving-probe-{attempt}"),
+                op::INFO,
+                Value::Null,
+                exp(),
+            );
+            probe.send(&event).await;
+            let wait = Duration::from_millis(250 * u64::from(attempt.min(7) + 1));
+            if !probe.replies(&event, 1, wait).await.is_empty() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the restarted listener never answered an info request"
+            );
+        }
     }
 
     async fn wallet(&self) -> Wallet {
