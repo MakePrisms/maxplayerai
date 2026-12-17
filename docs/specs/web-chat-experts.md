@@ -52,7 +52,9 @@ No hosted bridge, no new service, no relay or seller change.
   yellow, after the members. The box says `Message`, or `Ask Advisor`
   when the person is alone in the team with exactly one official expert and no other experts (then no mention is needed).
 - **@ lists team members and experts.** Typing `@` (at the start, after a space or `(`, as a mention)
-  lists other members (people and agents, not the invite key) and added experts above the box: name, handle and role. Typing narrows it
+  lists other members (people and agents, not the invite key) and added experts above the box: one handle and role per row.
+  Member handles are warm gray and expert handles yellow, both semibold, here and in messages.
+  Highlighting is visual only, not proof of a notification or an expert request. Typing narrows it
   (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
   puts `@handle ` in place of what was typed (Enter does not send), Escape closes it. An address
   such as `me@example` opens nothing.
