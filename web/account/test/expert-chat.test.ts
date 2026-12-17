@@ -49,7 +49,7 @@ async function open(opts: OpenOptions = {}) {
     signEvent: async (t: any) => finalizeEvent(t, sk),
   } : undefined;
   await new KeyStore(idb).save(opts.extension ? { type: "extension", pubkey: me } : { type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat#" + TEAM, nostr: () => nostr });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat#" + TEAM, nostr: () => nostr });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.members.add(me);

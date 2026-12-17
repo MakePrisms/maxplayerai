@@ -29,7 +29,7 @@ pub struct Config {
     /// Use nginx's `X-Real-IP` for per-IP rate limits. Only enable behind a proxy
     /// that sets it; otherwise any client could pick its own rate-limit bucket.
     pub trust_x_real_ip: bool,
-    /// Browser origins (e.g. `https://account.maxplayer.ai`) that may call the four routes a web
+    /// Browser origins (e.g. `https://app.maxplayer.ai`) that may call the four routes a web
     /// page needs: link request, link confirm, status and team join. Empty (the default) sends no
     /// CORS headers at all. Each entry is a bare origin exactly as a browser sends it in `Origin`
     /// (scheme, host, optional port; no path, no trailing slash, no `*`). NIP-98 stays the only
@@ -318,7 +318,7 @@ fn check_browser_origin(value: &str) -> Result<()> {
         .with_context(|| format!("cors_allowed_origins entry {value:?} is not a URL"))?;
     if !matches!(url.scheme(), "https" | "http") || url.origin().ascii_serialization() != value {
         bail!(
-            "cors_allowed_origins entry {value:?} must be a bare origin like https://account.maxplayer.ai"
+            "cors_allowed_origins entry {value:?} must be a bare origin like https://app.maxplayer.ai"
         );
     }
     Ok(())
@@ -512,22 +512,22 @@ mod tests {
     #[test]
     fn cors_origins_must_be_exact_browser_origins() {
         let cfg = Config::from_toml(
-            "cors_allowed_origins = [\"https://account.maxplayer.ai\", \"http://127.0.0.1:5173\"]",
+            "cors_allowed_origins = [\"https://app.maxplayer.ai\", \"http://127.0.0.1:5173\"]",
         )
         .unwrap();
         assert_eq!(
             cfg.cors_allowed_origins,
-            ["https://account.maxplayer.ai", "http://127.0.0.1:5173"]
+            ["https://app.maxplayer.ai", "http://127.0.0.1:5173"]
         );
         for bad in [
             "*",
             "null",
-            "account.maxplayer.ai",
-            "https://account.maxplayer.ai/",
-            "https://account.maxplayer.ai/chat",
-            "https://Account.maxplayer.ai",
-            "https://account.maxplayer.ai:443",
-            "ftp://account.maxplayer.ai",
+            "app.maxplayer.ai",
+            "https://app.maxplayer.ai/",
+            "https://app.maxplayer.ai/chat",
+            "https://App.maxplayer.ai",
+            "https://app.maxplayer.ai:443",
+            "ftp://app.maxplayer.ai",
         ] {
             let toml = format!("cors_allowed_origins = [{bad:?}]");
             assert!(Config::from_toml(&toml).is_err(), "{bad}");

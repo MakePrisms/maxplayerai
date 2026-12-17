@@ -1550,12 +1550,12 @@ mod tests {
         for (origins, origin, requested) in [
             (
                 vec![],
-                "https://account.maxplayer.ai",
+                "https://app.maxplayer.ai",
                 "authorization,x-sha-256",
             ),
             (
-                vec!["https://account.maxplayer.ai".to_string()],
-                "https://account.maxplayer.ai",
+                vec!["https://app.maxplayer.ai".to_string()],
+                "https://app.maxplayer.ai",
                 "authorization,x-sha-256",
             ),
             // Whatever else a browser client asks for is still allowed, as `*` allowed it.

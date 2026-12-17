@@ -141,7 +141,7 @@ test("media URLs resolve against the relay's https origin, never the page's", ()
   assert.equal(mediaUrl("/media/" + x + ".png", relay), "https://relay.maxplayer.ai/media/" + x + ".png");
   assert.equal(mediaUrl("https://relay.maxplayer.ai/media/" + x + ".png", relay), "https://relay.maxplayer.ai/media/" + x + ".png");
   assert.equal(mediaUrl("//evil.example/media/" + x + ".png", relay), null);
-  assert.equal(mediaUrl("https://account.maxplayer.ai/media/" + x + ".png", relay), null);
+  assert.equal(mediaUrl("https://app.maxplayer.ai/media/" + x + ".png", relay), null);
   assert.equal(mediaUrl("/upload", relay), null);
 });
 

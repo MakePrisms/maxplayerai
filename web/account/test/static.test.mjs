@@ -166,7 +166,7 @@ test("only chat advertises the standalone app and its icons fit the declared siz
 
 test("built worker only precaches pinned shell files and bypasses private requests", async () => {
   execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root, stdio: "pipe" });
-  const origin = "https://account.maxplayer.ai";
+  const origin = "https://app.maxplayer.ai";
   const handlers = {};
   const removed = [];
   let files, active, task, activated = false;
