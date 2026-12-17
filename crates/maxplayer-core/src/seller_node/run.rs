@@ -4096,10 +4096,15 @@ fn no_sentinel_strikes_harness(
     !(marked || model_generated(usage))
 }
 
-/// The turn's usage reports at least one generated (output or reasoning) token.
+/// Claude Code's model name on the assistant message it fabricates for an API error (quota,
+/// auth, overload). No model ran, whatever token counts come with it.
+const SYNTHETIC_ERROR_MODEL: &str = "<synthetic>";
+
+/// The turn's usage reports at least one generated (output or reasoning) token from a real model.
 fn model_generated(usage: Option<&crate::driver::UsageMetadata>) -> bool {
     usage.is_some_and(|u| {
-        u.output_tokens.is_some_and(|n| n > 0) || u.reasoning_tokens.is_some_and(|n| n > 0)
+        u.model.as_deref() != Some(SYNTHETIC_ERROR_MODEL)
+            && (u.output_tokens.is_some_and(|n| n > 0) || u.reasoning_tokens.is_some_and(|n| n > 0))
     })
 }
 
@@ -4222,6 +4227,12 @@ mod no_sentinel_strike_tests {
             assert!(no_sentinel_strikes_harness(plain, Some(&dead)), "{dead:?}");
         }
         assert!(no_sentinel_strikes_harness(plain, None), "no usage reported");
+        // A synthetic API-error message is no model run, even if a harness attaches token counts.
+        let synthetic = UsageMetadata {
+            model: Some("<synthetic>".into()),
+            ..tokens(Some(12), Some(4))
+        };
+        assert!(no_sentinel_strikes_harness(quota, Some(&synthetic)));
     }
 
     /// In a container, usage is evidence only from an outcome file the orchestrator wrote: an agent
@@ -4231,6 +4242,9 @@ mod no_sentinel_strike_tests {
         let live = tokens(Some(12), None);
         assert!(!container_no_sentinel_strikes_harness(Some("noted"), Some(&live), true));
         assert!(container_no_sentinel_strikes_harness(Some("noted"), Some(&live), false));
+        // Authentic but nothing generated, or no usage at all: struck as before.
+        assert!(container_no_sentinel_strikes_harness(Some("noted"), Some(&tokens(Some(0), None)), true));
+        assert!(container_no_sentinel_strikes_harness(Some("noted"), None, true));
         // The markers are read from the same file either way and keep their exemption.
         let asked = format!("{}\nwhich db?", crate::session::NEEDS_INPUT_MARKER);
         assert!(!container_no_sentinel_strikes_harness(Some(&asked), None, false));
