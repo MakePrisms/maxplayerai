@@ -119,7 +119,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
     let policy = &ctx.policy;
     let id = offer.id.to_hex();
     let buyer = s.buyer.to_hex();
-    let local = gateway::claim_draft(
+    let mut local = gateway::claim_draft(
         &id,
         &buyer,
         &seller,
@@ -127,6 +127,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         &["codex".into()],
         &crate::heartbeat::SeatCapability::default(),
     );
+    local.tags.push(TagSpec::new(["session", "1"]));
     let claim = sign(carriers::project(&offer, &local, None, None, &policy.host).unwrap()).await;
     let local = gateway::award_draft(&id, &claim.id.to_hex(), &buyer, &seller);
     let award = builders::sign(
@@ -231,6 +232,119 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         .await
         .unwrap();
     assert!(opened.envelope() == signed.envelope());
+    let first = PrivateEvidence {
+        offer: offer.clone(),
+        claim: claim.clone(),
+        award: award.clone(),
+        result: event,
+        task_envelope: Some(task.envelope().into()),
+        answer_envelope: Some(opened.envelope().into()),
+    };
+    let mut thread = q
+        .thread(s, offer.id, first.result.id, "42", &first, &ctx.policy)
+        .unwrap();
+    let mut follow = f.draft();
+    follow.content = "@calc-lab explain".into();
+    follow
+        .tags
+        .push(TagSpec::new(["e", &q.id().to_hex(), "", "reply"]));
+    let pending = thread
+        .prepare(
+            s,
+            &f.sign(follow, Timestamp::now().as_secs()),
+            &f.buyer,
+            &ctx.policy,
+            Timestamp::from(start + 600),
+        )
+        .unwrap();
+    let fid = pending.carrier().id.to_hex();
+    let mut inbox = ContentContext::open(&home, &seller).unwrap();
+    inbox
+        .stage(pending.content(), Timestamp::now().as_secs())
+        .unwrap();
+    let received = inbox
+        .accept_content(
+            pending.carrier(),
+            &offer,
+            Some(&claim),
+            Some(&award),
+            None,
+            Timestamp::now().as_secs(),
+        )
+        .unwrap();
+    use crate::buzz_reply::turn;
+    let validate = |inbox: &mut ContentContext, c: &PreparedContent| {
+        turn::validate(
+            &home,
+            inbox,
+            &offer,
+            pending.carrier(),
+            c,
+            Timestamp::now().as_secs(),
+        )
+    };
+    assert_eq!(
+        validate(&mut inbox, &received).unwrap().unwrap().turn.get(),
+        2
+    );
+    let mut altered = received.body().clone();
+    altered.text = "different".into();
+    assert!(validate(&mut inbox, &PreparedContent::new(altered).unwrap()).is_err());
+    drop(inbox);
+    let answer = "six times seven";
+    assert!(turn::prepare(&home, &signer, &id, &fid, 3, answer)
+        .await
+        .is_err());
+    for _ in 0..2 {
+        turn::prepare(&home, &signer, &id, &fid, 2, answer)
+            .await
+            .unwrap();
+    }
+    assert!(turn::prepare(&home, &signer, &id, &fid, 2, "different")
+        .await
+        .is_err());
+    let saved = ctx
+        .store
+        .saved_intent(&format!("answer:{fid}"))
+        .unwrap()
+        .unwrap();
+    let mut second = receipt.clone();
+    privacy::bind_receipt_keyed(&home, &seller, &id, &mut second, Some(answer), Some(&fid))
+        .unwrap();
+    assert_eq!(second.delivery_integrity_hash, saved.commitment());
+    let sig = signer
+        .sign_receipt_hash(second.digest_hex())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut d = gateway::inline_result_draft(
+        &id,
+        &s.buyer.to_hex(),
+        "text/markdown",
+        0,
+        &second.job_hash,
+        &sig,
+        answer,
+        &[],
+    );
+    crate::session::append_result_tags(
+        &mut d,
+        Some(&fid),
+        crate::session::TurnStatus::Done,
+        false,
+        None,
+    );
+    let result =
+        sign(privacy::project_keyed(&home, &seller, &id, d, None, Some(&fid)).unwrap()).await;
+    let next = PrivateEvidence {
+        result,
+        answer_envelope: Some(saved.envelope().into()),
+        ..first
+    };
+    let verified = thread
+        .advance(s, &pending, next.result.id, answer, &next, &ctx.policy)
+        .unwrap();
+    assert_eq!(verified.content, answer);
     let mut changed = draft;
     changed.content = "43".into();
     assert!(privacy::project(&home, &seller, &id, changed, None).is_err());

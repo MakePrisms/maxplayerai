@@ -92,8 +92,26 @@ impl ReplyBinding {
         &self,
         signer: &SignerHandle,
         store: &mut ContentStore,
+        body: ContentBody,
+        at: Timestamp,
+    ) -> Result<PreparedContent> {
+        // First-turn receipts and the seller outbox MUST share one intent.
+        // A concurrent ordinary result wins or conflicts; it cannot be replaced.
+        let intent = if self.turn.get() == 1 {
+            format!("answer:{}", self.offer.to_hex())
+        } else {
+            format!("buzz-reply-v1:{}:{}", self.offer.to_hex(), self.turn)
+        };
+        self.prepare_keyed(signer, store, body, at, intent).await
+    }
+
+    pub(super) async fn prepare_keyed(
+        &self,
+        signer: &SignerHandle,
+        store: &mut ContentStore,
         mut body: ContentBody,
         at: Timestamp,
+        intent: String,
     ) -> Result<PreparedContent> {
         body.validate()?;
         if signer.public_key_hex() != self.seller.to_hex()
@@ -108,13 +126,6 @@ impl ReplyBinding {
         {
             return Err(Error("invalid private Buzz answer context"));
         }
-        // First-turn receipts and the seller outbox MUST share one intent.
-        // A concurrent ordinary result wins or conflicts; it cannot be replaced.
-        let intent = if self.turn.get() == 1 {
-            format!("answer:{}", self.offer.to_hex())
-        } else {
-            format!("buzz-reply-v1:{}:{}", self.offer.to_hex(), self.turn)
-        };
         let json = if let Some(old) = store.saved_intent(&intent)? {
             old.body()
                 .buzz_reply_v1

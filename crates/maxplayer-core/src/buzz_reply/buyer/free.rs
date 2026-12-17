@@ -18,7 +18,7 @@ const MAX_PENDING: u64 = 1024;
 
 fn seconds(now: Timestamp) -> Result<i64> {
     let t = i64::try_from(now.as_secs()).map_err(|_| Error("invalid Buzz time"))?;
-    t.checked_add(300).ok_or(Error("invalid Buzz time"))?;
+    t.checked_add(900).ok_or(Error("invalid Buzz time"))?;
     Ok(t)
 }
 
@@ -99,6 +99,35 @@ impl FreeBuyer {
         keys: &Keys,
         policy: &Policy,
     ) -> Result<Admission> {
+        self.admit_for(scope, origin, question, heartbeat, now, keys, policy, 300)
+    }
+
+    /// Opt in only for upgraded sellers. The default session startup budget
+    /// needs 720s remaining; leave three minutes for review and claim.
+    pub fn admit_session(
+        &mut self,
+        scope: &Association,
+        origin: PublicKey,
+        question: &Event,
+        heartbeat: &Event,
+        now: Timestamp,
+        keys: &Keys,
+        policy: &Policy,
+    ) -> Result<Admission> {
+        self.admit_for(scope, origin, question, heartbeat, now, keys, policy, 900)
+    }
+
+    fn admit_for(
+        &mut self,
+        scope: &Association,
+        origin: PublicKey,
+        question: &Event,
+        heartbeat: &Event,
+        now: Timestamp,
+        keys: &Keys,
+        policy: &Policy,
+        lifetime: u64,
+    ) -> Result<Admission> {
         let t = seconds(now)?;
         let q = scope.admit(origin, question, heartbeat, now)?;
         let tx = self
@@ -151,7 +180,7 @@ impl FreeBuyer {
             keys,
             policy,
             &pc::random_id()?,
-            Timestamp::from(now.as_secs() + 300),
+            Timestamp::from(now.as_secs() + lifetime),
         )?;
         let task = prepared.task.ok_or(Error("missing private Buzz task"))?;
         let carrier = serde_json::to_string(&prepared.event)
@@ -289,7 +318,7 @@ mod bounds_tests {
     use super::*;
     #[test]
     fn bound_times_include_deadline_headroom() {
-        let last = i64::MAX as u64 - 300;
+        let last = i64::MAX as u64 - 900;
         assert_eq!(seconds(Timestamp::from(last)).unwrap(), last as i64);
         for bad in [last + 1, u64::MAX] {
             assert!(seconds(Timestamp::from(bad)).is_err());

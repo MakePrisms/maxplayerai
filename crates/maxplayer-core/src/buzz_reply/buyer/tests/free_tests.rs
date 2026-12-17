@@ -226,3 +226,25 @@ fn concurrent_last_slot_has_one_winner() {
         5
     );
 }
+
+#[test]
+fn buzz_session_reserves_startup_margin_without_bypassing_dedup() {
+    let f = Fixture::new();
+    let p = policy();
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = FreeBuyer::open(&dir.path().join("session.db")).unwrap();
+    db.set_enabled(true).unwrap();
+    let s = &f.scope;
+    let q = request(&f, 10);
+    db.admit_session(s, s.community, &q, &f.beat, f.now, &f.buyer, &p).unwrap();
+    assert!(matches!(submit(&mut db, &f, &q, &p).unwrap(), Admission::Duplicate));
+    db.handoff(s, s.community, &q, &f.beat, f.now, &p, |_, job| {
+        let tags = wire::validate_private(&job.event, &p.host)?;
+        let end = wire::decimal(tags.required("param:deadline")?)?;
+        assert_eq!(end, f.now.as_secs()+900);
+        assert!(crate::session::turn_can_start(f.now.as_secs()+60, end, crate::home::DEFAULT_SESSION_WRAP_UP_SECS));
+        crate::buzz_reply::route::binding(&job.event,job.task.as_ref().unwrap(),&p,&s.seller.to_hex(),
+            Some(&(s.buyer.to_hex(),s.handle.clone())),f.now.as_secs())?;
+        Ok(())
+    }).unwrap();
+}
