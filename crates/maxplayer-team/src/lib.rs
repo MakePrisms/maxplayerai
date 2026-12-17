@@ -233,7 +233,7 @@ pub struct Stored {
 impl Stored {
     /// (root, parent), matching Buzz's nip10::parse_thread_markers: last valid
     /// marker wins, a direct reply omits root, and a root alone is not a reply.
-    pub fn thread(&self) -> Option<(&str, &str)> {
+    pub fn thread(&self) -> Option<(String, String)> {
         let (mut root, mut parent) = (None, None);
         for tag in self.event.tags.iter() {
             if let [kind, id, _, marker, ..] = tag.as_slice()
@@ -246,7 +246,7 @@ impl Stored {
                 }
             }
         }
-        parent.map(|id| (root.unwrap_or(id), id))
+        parent.map(|id| (root.unwrap_or(id).to_ascii_lowercase(), id.to_ascii_lowercase()))
     }
 }
 

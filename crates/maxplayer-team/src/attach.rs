@@ -441,7 +441,7 @@ impl Home {
                 return Err(format!("reply target is withheld ({state})").into());
             }
             if let Some((root, _)) = parent.thread() {
-                tags.push(Tag::parse(["e", root, "", "root"])?);
+                tags.push(Tag::parse(["e", &root, "", "root"])?);
             }
             tags.push(Tag::parse(["e", &parent.event.id.to_hex(), "", "reply"])?);
         }

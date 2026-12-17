@@ -2100,3 +2100,34 @@ fn label_is_free_refuses_another_teams_label_or_id_prefix() {
     assert!(state.label_is_free(mine, "11111111-0000"), "this team's own id");
     assert_eq!(state.resolve("12345678").unwrap().channel, other);
 }
+
+#[test]
+fn team_thread_markers_match_buzz_and_return_canonical_ids() {
+    let root = "Ab".repeat(32);
+    let parent = "Cd".repeat(32);
+    let thread = |tags| Stored {
+        channel: CH.into(), event: msg(&Keys::generate(), tags, "hi"), verdict: None, error: None,
+    }.thread();
+    assert_eq!(thread(vec![vec!["e", &root, "", "root"], vec!["e", "bad", "", "reply"]]), None);
+    assert_eq!(thread(vec![
+        vec!["e", &root, "", "root"],
+        vec!["e", &root, "", "reply"],
+        vec!["e", &parent, "", "reply"],
+        vec!["e", "bad", "", "reply"],
+    ]), Some((root.to_lowercase(), parent.to_lowercase())));
+}
+
+#[tokio::test]
+async fn team_thread_rejects_withheld_and_other_team_parents_before_connecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = home(dir.path(), "ws://127.0.0.1:9");
+    join_crew(&h);
+    reviewed(&mut h);
+    for (channel, reason) in [(OTHER, "no such message"), (CH, "withheld")] {
+        let event = msg(&Keys::generate(), vec![vec!["h", channel]], "pending");
+        let id = event.id.to_hex();
+        h.append(&Stored { channel: channel.into(), event, verdict: None, error: None }).unwrap();
+        let err = h.send_message("crew", "reply", &[], &[], Some(&id)).await.unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+    }
+}
