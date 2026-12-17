@@ -42,12 +42,14 @@ INSERT INTO archived_identities(community_id,pubkey,actor,consent_path,replaced_
 SELECT community,pubkey,pubkey,'self',actor,'fixture' FROM account_fixture_keys;
 INSERT INTO parameterized_event_watermarks(community_id,pubkey,kind,d_tag,created_at,event_id)
 SELECT community,decode(pubkey,'hex'),30078,'fixture',now(),decode(pubkey,'hex') FROM account_fixture_keys;
-INSERT INTO maxplayer_agent_webhooks(community_id,pubkey,url,events,secret_enc,created_at,updated_at)
-SELECT community,decode(pubkey,'hex'),'https://hooks.example/'||pubkey,ARRAY['team.message'],'sealed',
+-- Three named webhooks per key, so batches of two page across (pubkey, name).
+INSERT INTO maxplayer_agent_webhooks(community_id,pubkey,name,url,events,secret_enc,created_at,updated_at)
+SELECT community,decode(pubkey,'hex'),w.name,'https://hooks.example/'||pubkey||'/'||w.name,ARRAY['team.message'],'sealed',
        '2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'
-FROM account_fixture_keys;
-INSERT INTO maxplayer_webhook_outbox(community_id,id,pubkey,generation,event,payload,created_at,next_attempt_at)
-SELECT community,'evt_'||upper(substr(md5(pubkey||n),1,26)),decode(pubkey,'hex'),1,'team.member_joined','{}',
+FROM account_fixture_keys CROSS JOIN (VALUES ('default'),('austria'),('b')) w(name);
+INSERT INTO maxplayer_webhook_outbox(community_id,id,pubkey,name,generation,event,payload,created_at,next_attempt_at)
+SELECT community,'evt_'||upper(substr(md5(pubkey||n),1,26)),decode(pubkey,'hex'),
+       (ARRAY['default','austria','b'])[n],1,'team.member_joined','{}',
        '2000-01-01T00:00:00Z','2000-01-01T00:00:00Z'
 FROM account_fixture_keys CROSS JOIN generate_series(1,3) n;
 UPDATE relay_members SET updated_at='2000-01-01T00:00:00Z'

@@ -22,7 +22,9 @@ impl Operation {
             "operator_listener_pubkeys" => ("listener_pubkey,target_pubkey", "(listener_pubkey,target_pubkey)>(decode($3->>'listener_pubkey','hex'),decode($3->>'target_pubkey','hex'))"),
             "channel_members" => ("channel_id,pubkey", "(channel_id,pubkey)>(($3->>'channel_id')::uuid,decode($3->>'pubkey','hex'))"),
             "join_policy_acceptances" => ("pubkey,policy_version", "(pubkey,policy_version)>($3->>'pubkey',$3->>'policy_version')"),
-            "pubkey_allowlist" | "relay_operators" | "maxplayer_agent_webhooks" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
+            "pubkey_allowlist" | "relay_operators" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
+            // MAXPLAYER: one agent can have several named webhooks.
+            "maxplayer_agent_webhooks" => ("pubkey,name", "(pubkey,name)>(decode($3->>'pubkey','hex'),$3->>'name')"),
             "maxplayer_webhook_outbox" => ("id", "id>$3->>'id'"),
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
@@ -113,7 +115,9 @@ pub(super) const OPERATIONS: &[Operation] = &[
     // MAXPLAYER: an agent's outgoing webhook (URL, sealed secret) and its queued pings.
     delete("maxplayer_webhook_outbox", "pubkey=decode($2,'hex')",
         "jsonb_build_object('id',id)", "id=$3->>'id'"),
-    delete("maxplayer_agent_webhooks", "pubkey=decode($2,'hex')", BYTE_KEY, BYTE_MATCH),
+    delete("maxplayer_agent_webhooks", "pubkey=decode($2,'hex')",
+        "jsonb_build_object('pubkey',encode(pubkey,'hex'),'name',name)",
+        "pubkey=decode($3->>'pubkey','hex') AND name=$3->>'name'"),
     clear("api_tokens", "clear_revoked_by", "revoked_by=decode($2,'hex') AND owner_pubkey<>decode($2,'hex')", ID_KEY, ID_MATCH, "UPDATE api_tokens SET revoked_by=NULL"),
     clear("channel_members", "clear_invited_by", "invited_by=decode($2,'hex') AND pubkey<>decode($2,'hex')", MEMBER_KEY, MEMBER_MATCH,
         "UPDATE channel_members SET invited_by=NULL,sync_modified_at=clock_timestamp()"),

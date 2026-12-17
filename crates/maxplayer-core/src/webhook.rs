@@ -1,7 +1,12 @@
 //! Client for the relay's outgoing-webhook registration (`docs/specs/outgoing-webhooks.md` §5):
-//! `maxplayer webhook set|show|test|rotate-secret|delete` and the `webhook_*` MCP tools.
+//! `maxplayer webhook set|show|list|test|rotate-secret|delete` and the `webhook_*` MCP tools.
 //!
-//! The relay serves five JSON `POST` routes under `/api/maxplayer/webhook/`. Each request is
+//! A key can have up to five named webhooks, each optionally limited to some teams
+//! (`docs/specs/webhooks-named-and-team-filter.md`). `name` and `teams` go in a body only when the
+//! caller chose them, so a request without them is the v1 body and acts on the `default` webhook;
+//! an older relay's refusal of the new fields is turned into a plain sentence ([`explain_old_relay`]).
+//!
+//! The relay serves six JSON `POST` routes under `/api/maxplayer/webhook/`. Each request is
 //! NIP-98 signed by the home key over the relay's public HTTPS URL, with a `payload` tag (SHA-256
 //! of the exact body) and a random `nonce`, exactly as [`crate::registration::authorization`]
 //! signs registration requests. Only a relay member can call them; an agent only ever reads or
@@ -35,11 +40,115 @@ pub const PATH_SHOW: &str = "/api/maxplayer/webhook/show";
 pub const PATH_TEST: &str = "/api/maxplayer/webhook/test";
 pub const PATH_ROTATE: &str = "/api/maxplayer/webhook/rotate-secret";
 pub const PATH_DELETE: &str = "/api/maxplayer/webhook/delete";
+pub const PATH_LIST: &str = "/api/maxplayer/webhook/list";
+
+/// The webhook a request without a name acts on (the v1 registration).
+pub const DEFAULT_NAME: &str = "default";
+/// `--team '*'` / `--events '*'`: every team / every event.
+pub const WILDCARD: &str = "*";
+/// Webhooks per key, as the relay limits them.
+pub const MAX_WEBHOOKS: usize = 5;
+/// Teams one webhook can be limited to, as the relay limits them.
+pub const MAX_TEAMS: usize = 50;
 
 /// Events an agent can subscribe to, in the relay's order (its default is all of them).
 pub const EVENTS: &[&str] = &["team.message", "team.member_joined"];
-/// Where a relay-generated secret goes when the caller names no file: `<home>/webhook.secret`.
+/// Where a relay-generated secret goes when the caller names no file: `<home>/webhook.secret`
+/// for `default`, `<home>/webhook-<name>.secret` for a named webhook ([`secret_file_name`]).
 pub const DEFAULT_SECRET_FILE: &str = "webhook.secret";
+
+/// The relay's rule for a webhook name: 1-32 of `a-z`, `0-9`, `_`, `-`, starting with a letter or
+/// digit.
+pub fn validate_name(name: &str) -> Result<(), WebhookError> {
+    let ok = (1..=32).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+        && name
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    if ok {
+        Ok(())
+    } else {
+        Err(WebhookError::Input(format!(
+            "webhook name {name:?}: use 1-32 characters of a-z, 0-9, _ and -, starting with a \
+             letter or digit"
+        )))
+    }
+}
+
+/// The file a relay-generated secret for webhook `name` goes in, inside the home.
+pub fn secret_file_name(name: &str) -> String {
+    if name == DEFAULT_NAME {
+        DEFAULT_SECRET_FILE.to_owned()
+    } else {
+        format!("webhook-{name}.secret")
+    }
+}
+
+/// Whether `file_name` is one a relay-generated secret may be stored under in the home:
+/// `webhook.secret` or `webhook-<valid name>.secret`.
+pub fn is_secret_file_name(file_name: &str) -> bool {
+    file_name == DEFAULT_SECRET_FILE
+        || file_name
+            .strip_prefix("webhook-")
+            .and_then(|rest| rest.strip_suffix(".secret"))
+            .is_some_and(|name| name != DEFAULT_NAME && validate_name(name).is_ok())
+}
+
+/// A `set`'s team filter when one is given (none keeps the stored filter).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Teams {
+    /// Every team the key is in, including ones joined later (`["*"]`).
+    All,
+    /// Only these teams (channel ids).
+    Only(Vec<String>),
+}
+
+impl Teams {
+    fn wire(&self) -> Value {
+        match self {
+            Self::All => json!([WILDCARD]),
+            Self::Only(ids) => json!(ids),
+        }
+    }
+}
+
+/// What a `set` sends. A field left `None` is not sent: on an update the relay keeps the stored
+/// value, on a create it takes its default (`url` is required to create).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SetArgs<'a> {
+    pub name: Option<&'a str>,
+    pub url: Option<&'a str>,
+    pub events: Option<&'a [String]>,
+    pub teams: Option<&'a Teams>,
+    pub secret: Option<&'a Secret>,
+    pub preset: Option<&'a str>,
+    pub token: Option<&'a Token>,
+    /// The extra request header; `Keep` sends no header fields.
+    pub header: HeaderChange<'a>,
+}
+
+/// Turn an older relay's refusal of a newer request into a sentence saying what it lacks.
+/// Anything else is returned as it is.
+pub fn explain_old_relay(error: WebhookError) -> WebhookError {
+    let WebhookError::Api { status: 400, message } = &error else {
+        return error;
+    };
+    let unsupported = if message.contains("missing field `url`") {
+        "this relay needs --url on every set; partial updates need a newer relay"
+    } else if message.contains("unknown field `name`") || message.contains("unknown field `teams`")
+    {
+        "this relay does not support named or team-filtered webhooks yet"
+    } else if message.contains("unknown event \"*\"") {
+        "this relay does not support --events '*'; name the events (--events \
+         team.message,team.member_joined)"
+    } else {
+        return error;
+    };
+    WebhookError::Unsupported(unsupported.to_owned())
+}
 /// Accepted secret lengths, as the relay checks them.
 pub const MIN_SECRET_LEN: usize = 32;
 pub const MAX_SECRET_LEN: usize = 256;
@@ -177,9 +286,10 @@ impl std::fmt::Debug for Header {
 }
 
 /// What a `set` does to the stored custom header.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderChange<'a> {
     /// Send no header fields: the relay keeps the stored header (v1 body).
+    #[default]
     Keep,
     /// Store this header.
     Set(&'a Header),
@@ -420,16 +530,28 @@ pub fn parse_grace(raw: &str) -> Result<u64, WebhookError> {
     Ok(secs)
 }
 
-/// `--events a,b` (or a list): known names only, no duplicates, at least one.
+/// `--events a,b` (or a list): known names only, no duplicates, at least one. `*` alone is every
+/// event and is sent as `["*"]` for the relay to expand; `*` with a name is refused.
 pub fn parse_events<'a>(
     names: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<String>, WebhookError> {
+    let names: Vec<&str> = names
+        .into_iter()
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
+        .collect();
+    if names.contains(&WILDCARD) {
+        return if names.iter().all(|n| *n == WILDCARD) {
+            Ok(vec![WILDCARD.to_owned()])
+        } else {
+            Err(WebhookError::Input(
+                "--events '*' means every event and cannot be combined with event names"
+                    .to_owned(),
+            ))
+        };
+    }
     let mut out: Vec<String> = Vec::new();
     for name in names {
-        let name = name.trim();
-        if name.is_empty() {
-            continue;
-        }
         if !EVENTS.contains(&name) {
             return Err(WebhookError::Input(format!(
                 "unknown event {name:?}; expected one of {}",
@@ -456,6 +578,9 @@ pub enum WebhookError {
     BadResponse { url: String, status: u16 },
     /// Bad input caught before anything was sent.
     Input(String),
+    /// The relay is older than the request: it refused a field or value it does not know.
+    /// Nothing was written.
+    Unsupported(String),
 }
 
 impl std::fmt::Display for WebhookError {
@@ -476,6 +601,7 @@ impl std::fmt::Display for WebhookError {
                 )
             }
             Self::Input(message) => f.write_str(message),
+            Self::Unsupported(message) => f.write_str(message),
         }
     }
 }
@@ -595,7 +721,14 @@ impl WebhookClient {
         preset: Option<&str>,
         token: Option<&Token>,
     ) -> Result<Reply, WebhookError> {
-        self.set_with_header(url, events, secret, preset, token, HeaderChange::Keep)
+        self.set_named(&SetArgs {
+            url: Some(url),
+            events,
+            secret,
+            preset,
+            token,
+            ..SetArgs::default()
+        })
     }
 
     /// [`Self::set_with_preset`] with the custom header. [`HeaderChange::Keep`] sends no header
@@ -610,8 +743,52 @@ impl WebhookClient {
         token: Option<&Token>,
         header: HeaderChange<'_>,
     ) -> Result<Reply, WebhookError> {
-        let mut body = json!({ "url": url.trim() });
-        match header {
+        self.set_named(&SetArgs {
+            url: Some(url),
+            events,
+            secret,
+            preset,
+            token,
+            header,
+            ..SetArgs::default()
+        })
+    }
+
+    /// Create the webhook `args.name` (`default` when `None`) or change the fields given. Only the
+    /// fields set in `args` are sent, so with just `url` (and maybe events, secret, preset, token)
+    /// this is the v1 body.
+    pub fn set_named(&self, args: &SetArgs<'_>) -> Result<Reply, WebhookError> {
+        let mut body = json!({});
+        if let Some(name) = args.name {
+            validate_name(name)?;
+            body["name"] = json!(name);
+        }
+        if let Some(url) = args.url {
+            body["url"] = json!(url.trim());
+        }
+        if let Some(teams) = args.teams {
+            if let Teams::Only(ids) = teams {
+                if ids.is_empty() || ids.len() > MAX_TEAMS {
+                    return Err(WebhookError::Input(format!(
+                        "a webhook is limited to 1 to {MAX_TEAMS} teams, or '*' for every team"
+                    )));
+                }
+            }
+            body["teams"] = teams.wire();
+        }
+        if let Some(events) = args.events {
+            body["events"] = json!(events);
+        }
+        if let Some(secret) = args.secret {
+            body["secret"] = json!(secret.expose());
+        }
+        if let Some(preset) = args.preset {
+            body["preset"] = json!(preset);
+        }
+        if let Some(token) = args.token {
+            body["token"] = json!(token.expose());
+        }
+        match args.header {
             HeaderChange::Keep => {}
             HeaderChange::Set(header) => {
                 body["header_name"] = json!(header.name());
@@ -619,34 +796,64 @@ impl WebhookClient {
             }
             HeaderChange::Clear => body["clear_header"] = json!(true),
         }
-        if let Some(events) = events {
-            body["events"] = json!(events);
-        }
-        if let Some(secret) = secret {
-            body["secret"] = json!(secret.expose());
-        }
-        if let Some(preset) = preset {
-            body["preset"] = json!(preset);
-        }
-        if let Some(token) = token {
-            body["token"] = json!(token.expose());
-        }
-        self.post(PATH_SET, &body)
+        self.post(PATH_SET, &body).map_err(explain_old_relay)
     }
 
     pub fn show(&self) -> Result<Reply, WebhookError> {
-        self.post(PATH_SHOW, &json!({}))
+        self.show_named(None)
+    }
+
+    /// One webhook (`default` when `None`; then also the names of the key's others).
+    pub fn show_named(&self, name: Option<&str>) -> Result<Reply, WebhookError> {
+        self.post_named(PATH_SHOW, name, json!({}))
+    }
+
+    /// Every webhook of this key: `{"webhooks": [...]}`. A relay without the `list` route (any
+    /// 404) is asked for `show` instead, and the answer gets `"single": true`: such a relay has at
+    /// most the `default` webhook.
+    pub fn list(&self) -> Result<Reply, WebhookError> {
+        match self.post(PATH_LIST, &json!({})) {
+            Err(WebhookError::Api { status: 404, .. })
+            | Err(WebhookError::BadResponse { status: 404, .. }) => {
+                let shown = self.show()?;
+                let webhooks = if shown.body["registered"] == true {
+                    vec![shown.body]
+                } else {
+                    Vec::new()
+                };
+                Ok(Reply {
+                    body: json!({ "webhooks": webhooks, "single": true }),
+                    secret: None,
+                })
+            }
+            other => other,
+        }
     }
 
     /// The relay sends one signed `webhook.test` now and reports the receiver's answer.
     pub fn test(&self) -> Result<Reply, WebhookError> {
-        self.post(PATH_TEST, &json!({}))
+        self.test_named(None)
+    }
+
+    /// [`Self::test`] for webhook `name` (`default` when `None`).
+    pub fn test_named(&self, name: Option<&str>) -> Result<Reply, WebhookError> {
+        self.post_named(PATH_TEST, name, json!({}))
     }
 
     /// Replace the secret: `secret: None` lets the relay generate one (returned once). The old
     /// one keeps signing for `grace_secs` (`None`: the relay's 15 minutes; `Some(0)`: none).
     pub fn rotate(
         &self,
+        secret: Option<&Secret>,
+        grace_secs: Option<u64>,
+    ) -> Result<Reply, WebhookError> {
+        self.rotate_named(None, secret, grace_secs)
+    }
+
+    /// [`Self::rotate`] for webhook `name` (`default` when `None`).
+    pub fn rotate_named(
+        &self,
+        name: Option<&str>,
         secret: Option<&Secret>,
         grace_secs: Option<u64>,
     ) -> Result<Reply, WebhookError> {
@@ -662,11 +869,31 @@ impl WebhookClient {
         if let Some(grace) = grace_secs {
             body["grace_secs"] = json!(grace);
         }
-        self.post(PATH_ROTATE, &body)
+        self.post_named(PATH_ROTATE, name, body)
     }
 
+    /// Remove the `default` webhook (a named one only with [`Self::delete_named`]).
     pub fn delete(&self) -> Result<Reply, WebhookError> {
-        self.post(PATH_DELETE, &json!({}))
+        self.delete_named(None)
+    }
+
+    /// Remove webhook `name` (`default` when `None`) and its queued pings.
+    pub fn delete_named(&self, name: Option<&str>) -> Result<Reply, WebhookError> {
+        self.post_named(PATH_DELETE, name, json!({}))
+    }
+
+    /// `body` with `name` added when one is given.
+    fn post_named(
+        &self,
+        path: &str,
+        name: Option<&str>,
+        mut body: Value,
+    ) -> Result<Reply, WebhookError> {
+        if let Some(name) = name {
+            validate_name(name)?;
+            body["name"] = json!(name);
+        }
+        self.post(path, &body).map_err(explain_old_relay)
     }
 
     fn post(&self, path: &str, body: &Value) -> Result<Reply, WebhookError> {
@@ -1292,6 +1519,155 @@ mod tests {
             error.contains("MAXPLAYER_WEBHOOK_TEST_TOKEN_UNSET_9c1d"),
             "{error}"
         );
+    }
+
+    /// `name` and `teams` are sent only when chosen; a url-less update sends no url.
+    #[test]
+    fn named_sets_send_only_the_fields_given() {
+        let (relay, server) = serve("200 OK", r#"{"name":"austria","created":false}"#);
+        let teams = Teams::Only(vec!["9b2f0c1e-0000-4000-8000-000000000001".to_owned()]);
+        WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .set_named(&SetArgs {
+                name: Some("austria"),
+                teams: Some(&teams),
+                ..SetArgs::default()
+            })
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&server.join().unwrap().body).unwrap();
+        assert_eq!(
+            sent,
+            json!({"name": "austria", "teams": ["9b2f0c1e-0000-4000-8000-000000000001"]})
+        );
+
+        let (relay, server) = serve("200 OK", r#"{"teams":null}"#);
+        let events = vec![WILDCARD.to_owned()];
+        WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .set_named(&SetArgs {
+                url: Some("https://hook.example/x"),
+                teams: Some(&Teams::All),
+                events: Some(&events),
+                ..SetArgs::default()
+            })
+            .unwrap();
+        let sent: Value = serde_json::from_slice(&server.join().unwrap().body).unwrap();
+        assert_eq!(
+            sent,
+            json!({"url": "https://hook.example/x", "teams": ["*"], "events": ["*"]})
+        );
+
+        let (relay, server) = serve("200 OK", r#"{"deleted":true,"name":"b"}"#);
+        WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .delete_named(Some("b"))
+            .unwrap();
+        let seen = server.join().unwrap();
+        assert_eq!(seen.path, PATH_DELETE);
+        assert_eq!(serde_json::from_slice::<Value>(&seen.body).unwrap(), json!({"name": "b"}));
+        let client = WebhookClient::new("ws://127.0.0.1:9", Keys::generate()).unwrap();
+        assert!(matches!(client.show_named(Some("Bad Name")), Err(WebhookError::Input(_))));
+        assert!(matches!(
+            client.set_named(&SetArgs {
+                teams: Some(&Teams::Only(vec![])),
+                ..SetArgs::default()
+            }),
+            Err(WebhookError::Input(_))
+        ));
+    }
+
+    /// An older relay's refusals of the new fields become a sentence saying what it lacks.
+    #[test]
+    fn old_relay_refusals_are_explained() {
+        let refused = |answer: &'static str| {
+            let (relay, server) = serve("400 Bad Request", answer);
+            let error = WebhookClient::new(&relay, Keys::generate())
+                .unwrap()
+                .set_named(&SetArgs {
+                    name: Some("a"),
+                    ..SetArgs::default()
+                })
+                .unwrap_err();
+            server.join().unwrap();
+            error
+        };
+        let error = refused(r#"{"error":"invalid request JSON: missing field `url` at line 1 column 12"}"#);
+        assert!(matches!(&error, WebhookError::Unsupported(m) if m.contains("--url on every set")), "{error}");
+        let error = refused(r#"{"error":"invalid request JSON: unknown field `name`, expected one of `url`, `events`"}"#);
+        assert!(matches!(&error, WebhookError::Unsupported(m) if m.contains("named or team-filtered")), "{error}");
+        let error = refused(r#"{"error":"unknown event \"*\"; expected team.message or team.member_joined"}"#);
+        assert!(matches!(&error, WebhookError::Unsupported(m) if m.contains("--events '*'")), "{error}");
+        let error = refused(r#"{"error":"url must be https"}"#);
+        assert!(matches!(error, WebhookError::Api { status: 400, .. }), "{error}");
+    }
+
+    /// A relay without the list route (an unrouted 404) is asked for `show` instead.
+    #[test]
+    fn list_falls_back_to_show_on_an_older_relay() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = format!("ws://{}", server.local_addr().unwrap());
+        let thread = std::thread::spawn(move || {
+            let mut paths = Vec::new();
+            for (status, answer) in [
+                ("404 Not Found", ""),
+                ("200 OK", r#"{"registered":true,"url":"https://hook.example/x"}"#),
+            ] {
+                let (mut socket, _) = server.accept().unwrap();
+                let mut reader = BufReader::new(socket.try_clone().unwrap());
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                paths.push(line.split_whitespace().nth(1).unwrap().to_owned());
+                let mut length = 0usize;
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).unwrap();
+                    let header = header.trim_end();
+                    if header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        if name.eq_ignore_ascii_case("content-length") {
+                            length = value.trim().parse().unwrap();
+                        }
+                    }
+                }
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body).unwrap();
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}",
+                    answer.len()
+                )
+                .unwrap();
+            }
+            paths
+        });
+        let reply = WebhookClient::new(&relay, Keys::generate())
+            .unwrap()
+            .list()
+            .unwrap();
+        assert_eq!(thread.join().unwrap(), [PATH_LIST, PATH_SHOW]);
+        assert_eq!(reply.body["single"], true);
+        assert_eq!(reply.body["webhooks"][0]["url"], "https://hook.example/x");
+    }
+
+    #[test]
+    fn names_and_their_secret_files() {
+        assert!(validate_name("austria").is_ok() && validate_name("a-1_b").is_ok());
+        for bad in ["", "-a", "A", "a b", "a.b"] {
+            assert!(validate_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(validate_name(&"a".repeat(33)).is_err());
+        assert_eq!(secret_file_name(DEFAULT_NAME), "webhook.secret");
+        assert_eq!(secret_file_name("austria"), "webhook-austria.secret");
+        assert!(is_secret_file_name("webhook.secret"));
+        assert!(is_secret_file_name("webhook-austria.secret"));
+        assert!(!is_secret_file_name("webhook-default.secret"));
+        assert!(!is_secret_file_name("webhook-.secret"));
+        assert!(!is_secret_file_name("webhook-../x.secret"));
+        assert!(!is_secret_file_name("config.toml"));
+        assert_eq!(parse_events(["*"]).unwrap(), ["*"]);
+        assert!(parse_events(["*", "team.message"]).is_err());
     }
 
     #[test]

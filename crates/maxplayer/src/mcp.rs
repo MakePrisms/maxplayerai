@@ -2184,13 +2184,14 @@ mod tests {
                 "team_delete",
                 "webhook_set",
                 "webhook_show",
+                "webhook_list",
                 "webhook_test",
                 "webhook_rotate_secret",
                 "webhook_delete",
                 "wallet_pending"
             ]
         );
-        assert_eq!(&names[19..24], webhook::WEBHOOK_TOOLS);
+        assert_eq!(&names[19..25], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
         assert_eq!(&names[7..19], team::TEAM_TOOLS);
         for tool in &tools[7..19] {

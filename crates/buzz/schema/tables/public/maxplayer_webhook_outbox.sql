@@ -1,4 +1,5 @@
--- MAXPLAYER: outgoing agent webhook deliveries, created by migration 100029.
+-- MAXPLAYER: outgoing agent webhook deliveries, created by migration 100029; the webhook
+-- name added by 100034.
 -- Keep desired-state parity with the embedded SQLx migration path.
 CREATE TABLE maxplayer_webhook_outbox (
     community_id UUID NOT NULL,
@@ -19,6 +20,8 @@ CREATE TABLE maxplayer_webhook_outbox (
     claim_id UUID,
     lease_until TIMESTAMPTZ,
     created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    -- The agent's webhook this delivery is for.
+    name TEXT NOT NULL DEFAULT 'default',
     PRIMARY KEY (community_id, id)
 );
 
@@ -26,14 +29,14 @@ CREATE INDEX maxplayer_webhook_outbox_due_idx
     ON maxplayer_webhook_outbox (community_id, next_attempt_at)
     WHERE state IN ('pending', 'sending');
 
--- One never-claimed team.message ping per (agent, team): later messages fold into it.
+-- One never-claimed team.message ping per (agent, webhook, team): later messages fold into it.
 CREATE UNIQUE INDEX maxplayer_webhook_outbox_coalesce_idx
-    ON maxplayer_webhook_outbox (community_id, pubkey, team)
+    ON maxplayer_webhook_outbox (community_id, pubkey, name, team)
     WHERE state = 'pending' AND event = 'team.message' AND coalescing;
 
--- Per-agent queue depth, for the enqueue cap.
+-- Per-webhook queue depth, for the enqueue cap.
 CREATE INDEX maxplayer_webhook_outbox_agent_idx
-    ON maxplayer_webhook_outbox (community_id, pubkey)
+    ON maxplayer_webhook_outbox (community_id, pubkey, name)
     WHERE state IN ('pending', 'sending');
 
 -- Retention pruning of finished rows.

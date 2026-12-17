@@ -1,6 +1,7 @@
 # Several webhooks per agent, with a per-team filter
 
-**Status:** design spec. No code written. **Anchor commit: `dac6195c632f9b5b0ff12ff3c70e118970f33d29`
+**Status:** implemented (see "Implementation notes" below for where the code differs from the
+design). **Anchor commit: `dac6195c632f9b5b0ff12ff3c70e118970f33d29`
 (= `origin/main` at the time of writing).** Every line number below was derived by grep at that
 commit and is written `file:line @dac6195c`. It extends [outgoing-webhooks.md](outgoing-webhooks.md)
 (v1, "one webhook per agent"). A v1 caller or receiver can observe one change, in the safe
@@ -23,6 +24,27 @@ of resetting them to both (§3).
 The case that prompted it: one identity (a team bot) is in several teams, and a second routine
 should wake only for one of them. Today that needs a second identity, or a hop through the first
 routine (10-20 s per hop).
+
+**Implementation notes** (where the code differs from the design below, which is kept as written):
+
+- The migration is **100034** (`100034_maxplayer_webhooks_named.sql`), not 100030: 100030-100033
+  were taken by migrations merged after the anchor commit. Every "100030" below means it.
+- Presets (`docs/specs/webhook-presets.md`, merged after the anchor) are per webhook: each named
+  webhook has its own `preset`, token, fire budget and deferral. A `claude-routine` fire's `text`
+  is unchanged for a named webhook (it renders known fields only); the `"webhook"` key is in the
+  generic pings and the `webhook.test` payloads.
+- Store: the v1 `WebhookSet` and the v1 functions stay, as wrappers acting on `default`; the named
+  path is `set_named_webhook(WebhookChange, PresetSet)` returning `SetOutcome`
+  (`Written` | `TokenRequired` | `UrlRequired` | `LimitReached` | `Stale` | `HeaderRequired`). Absent events are a
+  `keep_events` flag next to the create default rather than `normalize_events` returning `None`.
+- When `url` is omitted on an update, the stored URL is checked again against the effective preset
+  (a switch to `claude-routine` without `url` needs a Fire URL already stored).
+- `teams: null` is the same as absent (keep), as `events: null` is.
+- The custom header (`docs/specs/webhook-custom-header.md`, merged after the anchor) is per
+  webhook too: `header_name`/`header_value`/`clear_header` act on the named webhook, and its rule
+  (a new URL or preset needs the header again or cleared) is checked per name under the set lock.
+- `list` from a relay without the route falls back to `show` and marks the answer
+  `"single": true`; the CLI notes that the relay has only the default webhook.
 
 ---
 

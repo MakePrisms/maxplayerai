@@ -4,9 +4,13 @@
 //! this module is argument parsing, the secret file, and output. The `webhook_*` MCP tools call
 //! [`perform`] with the same home. `wallet` builds only, like `maxplayer team`.
 //!
+//! A key can have up to five named webhooks (`--name`, default `default`), each optionally limited
+//! to some teams (`--team`, resolved against the local team list); `set` changes only the fields it
+//! is given (docs/specs/webhooks-named-and-team-filter.md).
+//!
 //! A secret is never read from a command-line value and never printed: `--secret-file` or
 //! `--secret-env` supply one, and a relay-generated one is written to `--secret-out` (default
-//! `<home>/webhook.secret`, mode 0600).
+//! `<home>/webhook.secret`, or `<home>/webhook-<name>.secret` for a named webhook, mode 0600).
 //!
 //! `--preset claude-routine` registers a Claude Code cloud scheduled task's API trigger instead
 //! (docs/specs/webhook-presets.md): `--url` is its Fire URL and the task's token comes from
@@ -22,7 +26,9 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use maxplayer_core::webhook::{self, Header, HeaderChange, Secret, Token, WebhookClient};
+use maxplayer_core::webhook::{
+    self, Header, HeaderChange, Secret, SetArgs, Teams, Token, WebhookClient,
+};
 use maxplayer_team::{display_json, display_text};
 use nostr_sdk::prelude::Keys;
 use serde_json::{Value, json};
@@ -33,14 +39,22 @@ const RUNTIME_ERROR: i32 = 2;
 
 const USAGE: &str = "\
 Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
-  set --url <https url> [--events team.message,team.member_joined]
+  set [--name <name>] [--url <https url>] [--team <team>]... [--team '*']
+      [--events team.message,team.member_joined | --events '*']
       [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--json]
-                             register this key's webhook, or update its URL or events.
-                             A new registration gets both events unless --events is given;
-                             an update without --events keeps the stored ones.
+                             create a webhook, or change the given fields of an existing one.
+                             A key has up to 5, by --name (default: default). A flag left out
+                             keeps the stored value on an update and takes its default on a
+                             create: --url is needed only to create, no --events means both,
+                             no --team means every team. --team (repeat it) limits the webhook
+                             to those teams (label, channel id or 8+ character id prefix);
+                             --team '*' widens it to every team, including ones joined later;
+                             --events '*' to every event (quote the *). An update with no flags
+                             re-enables a webhook the relay disabled.
                              Without a secret the relay generates one when this creates the
-                             registration and it is written to --secret-out (default
-                             <home>/webhook.secret, mode 0600); an update keeps the secret
+                             webhook and it is written to --secret-out (default
+                             <home>/webhook.secret, or <home>/webhook-<name>.secret, mode
+                             0600); an update keeps the secret
   set --preset claude-routine --url <Fire URL> [--token-file <path> | --token-env <VAR>]
       [--events …] [--json]
                              wake a Claude Code cloud scheduled task through its API trigger
@@ -60,23 +74,29 @@ Usage: maxplayer webhook [--home <dir>] [--relay <url>] <command>
                              `Name: value`; the value is stored sealed and never shown. An update
                              without these keeps the stored header, except that a new --url or
                              --preset needs the header again (or --no-header)
-  show [--json]              the registration and its delivery health (never the secret)
-  test [--json]              the relay sends one signed webhook.test now and reports the answer
+  show [--name <name>] [--json]
+                             one webhook and its delivery health (never the secret)
+  list [--json]              every webhook of this key: name, URL, events, teams, health
+  test [--name <name>] [--json]
+                             the relay sends one signed webhook.test now and reports the answer
                              (exit 2 when the receiver did not answer 2xx). For claude-routine
                              it fires the task: a real session, whose URL is printed
-  rotate-secret [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--grace <0|90s|15m|2h>] [--json]
+  rotate-secret [--name <name>] [--secret-file <path> | --secret-env <VAR> | --secret-out <path>] [--grace <0|90s|15m|2h>] [--json]
                              replace the secret; the old one keeps signing for --grace
                              (default 15m, at most 24h). A generated one goes to --secret-out
-  delete [--json]            remove the registration and its pending deliveries
+  delete [--name <name>] [--json]
+                             remove that webhook (default: default) and its pending deliveries
 
 The relay POSTs JSON with X-Maxplayer-Signature: t=<unix>,v1=<hex HMAC-SHA256 of \"<t>.<body>\">;
-the ping carries metadata only, never message text: run `maxplayer team inbox` to read.
+the ping carries metadata only, never message text: run `maxplayer team inbox` to read. A named
+webhook's pings add \"webhook\": \"<name>\", so one receiver can serve several.
 --url is whatever wakes your agent: a hosted routine's webhook trigger (give it the secret as its
 sender secret, signature header X-Maxplayer-Signature) or your own HTTPS receiver.
 A secret is 32-256 printable characters without spaces, never given on the command line.
 --secret-file reads the whole file (one trailing newline ignored); --secret-env names a variable
 (MAXPLAYER_WEBHOOK_SECRET, or any name outside MAXPLAYER_*). Secret paths inside the home may
-only be <home>/webhook.secret, and an existing file is replaced only if it holds a secret.
+only be <home>/webhook.secret or <home>/webhook-<name>.secret, and an existing file is replaced
+only if it holds a secret.
 A token is never given on the command line either: --token-file reads a file (same path rules),
 --token-env names a variable (MAXPLAYER_WEBHOOK_TOKEN, or any name outside MAXPLAYER_*).
 rotate-secret refuses a claude-routine webhook: it has no secret (set a new token instead).
@@ -86,7 +106,8 @@ The relay refuses header names it sets itself (Host, Content-*, X-Maxplayer-*, �
 claude-routine also Authorization and anthropic-*).
 Relay: --relay, else this home's relay_url (config.toml or MAXPLAYER_RELAY_URL). The key must be
 linked (`maxplayer account link`) and a member of the relay. `maxplayer mcp` offers webhook_set,
-webhook_show, webhook_test, webhook_rotate_secret and webhook_delete on the same home.
+webhook_show, webhook_list, webhook_test, webhook_rotate_secret and webhook_delete on the same
+home.
 Exit codes: 0 done, 1 usage error, 2 refused or failed.
 ";
 
@@ -142,12 +163,24 @@ impl SecretSource {
     }
 }
 
-/// One webhook operation.
+/// A `set`'s team filter as the caller gave it: `*`, or team labels / channel ids / id prefixes
+/// that [`perform`] resolves against the local team list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TeamSel {
+    All,
+    Only(Vec<String>),
+}
+
+/// One webhook operation. `name: None` is the `default` webhook, and sends no name (the v1 body).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Op {
     Set {
-        url: String,
+        name: Option<String>,
+        /// Required to create; `None` keeps the stored URL.
+        url: Option<String>,
         events: Option<Vec<String>>,
+        /// `None` keeps the stored filter (every team on a create).
+        teams: Option<TeamSel>,
         secret: Option<SecretSource>,
         secret_out: Option<PathBuf>,
         /// `None`: not sent (the relay keeps the stored preset; v1 body).
@@ -157,14 +190,22 @@ pub(crate) enum Op {
         /// The extra request header (either preset).
         header: HeaderInput,
     },
-    Show,
-    Test,
+    Show {
+        name: Option<String>,
+    },
+    List,
+    Test {
+        name: Option<String>,
+    },
     Rotate {
+        name: Option<String>,
         secret: Option<SecretSource>,
         secret_out: Option<PathBuf>,
         grace_secs: Option<u64>,
     },
-    Delete,
+    Delete {
+        name: Option<String>,
+    },
 }
 
 /// What a `set` does to the custom header.
@@ -226,6 +267,13 @@ impl Surface {
         match self {
             Self::Cli => "--header-file",
             Self::Mcp => "header_file",
+        }
+    }
+    /// How to widen a filter to every team, after a team that did not resolve.
+    fn every_team_hint(self) -> &'static str {
+        match self {
+            Self::Cli => "to cover every team, pass --team '*' (quoted)",
+            Self::Mcp => "to cover every team, pass teams [\"*\"]",
         }
     }
     fn rotate_hint(self) -> &'static str {
@@ -291,29 +339,99 @@ impl Ctx {
         .map_err(|e| e.to_string())
     }
 
-    /// Where a relay-generated secret goes: the caller's path, else `<home>/webhook.secret`.
-    fn secret_out(&self, chosen: &Option<PathBuf>) -> PathBuf {
-        chosen
-            .clone()
-            .unwrap_or_else(|| self.root.join(webhook::DEFAULT_SECRET_FILE))
+    /// Where a relay-generated secret goes: the caller's path, else `<home>/webhook.secret`
+    /// (`<home>/webhook-<name>.secret` for a named webhook).
+    fn secret_out(&self, chosen: &Option<PathBuf>, name: &Option<String>) -> PathBuf {
+        chosen.clone().unwrap_or_else(|| {
+            self.root.join(webhook::secret_file_name(
+                name.as_deref().unwrap_or(webhook::DEFAULT_NAME),
+            ))
+        })
     }
 
     /// A secret path may not read or replace the home's own files (its key, config, wallet): the
     /// home key would pass as a secret and be sent to the relay, or be overwritten by one. Inside
-    /// the home only `<home>/webhook.secret` is allowed. Symlinks are resolved first.
+    /// the home only `<home>/webhook.secret` and `<home>/webhook-<name>.secret` are allowed.
+    /// Symlinks are resolved first.
     fn check_outside_home(&self, path: &Path, label: &str) -> Result<(), String> {
         let home = std::fs::canonicalize(&self.root).unwrap_or_else(|_| self.root.clone());
         let resolved = resolve(path);
-        if resolved.starts_with(&home) && resolved != home.join(webhook::DEFAULT_SECRET_FILE) {
+        let allowed = resolved.parent() == Some(home.as_path())
+            && resolved
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(webhook::is_secret_file_name);
+        if resolved.starts_with(&home) && !allowed {
             return Err(format!(
                 "{label} {} is inside the maxplayer home {}, which holds its key and wallet; \
-                 only {} may be used there",
+                 only {} or {} may be used there",
                 path.display(),
                 self.root.display(),
-                self.root.join(webhook::DEFAULT_SECRET_FILE).display()
+                self.root.join(webhook::DEFAULT_SECRET_FILE).display(),
+                self.root.join("webhook-<name>.secret").display()
             ));
         }
         Ok(())
+    }
+
+    /// The local team list (`<home>/team/state.json`); empty when this home has joined none.
+    fn team_state(&self) -> Result<maxplayer_team::State, String> {
+        let path = self.root.join("team").join("state.json");
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => serde_json::from_str(&raw)
+                .map_err(|e| format!("cannot read the team list {}: {e}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Ok(maxplayer_team::State::default())
+            }
+            Err(e) => Err(format!("cannot read the team list {}: {e}", path.display())),
+        }
+    }
+
+    /// A `--team` selection as the relay takes it: `*`, or each entry resolved to its channel id
+    /// (a team not in the local list is refused before the relay is asked).
+    fn resolve_teams(&self, sel: &TeamSel) -> Result<Teams, String> {
+        let TeamSel::Only(queries) = sel else {
+            return Ok(Teams::All);
+        };
+        let state = self.team_state()?;
+        let mut ids: Vec<String> = Vec::new();
+        for query in queries {
+            let team = state.resolve(query).map_err(|e| {
+                let e = e.to_string();
+                if e.starts_with("no joined team") {
+                    format!("{e}; {}", self.surface.every_team_hint())
+                } else {
+                    e
+                }
+            })?;
+            if !ids.contains(&team.channel) {
+                ids.push(team.channel.clone());
+            }
+        }
+        Ok(Teams::Only(ids))
+    }
+
+    /// Add `team_labels` next to each `teams` list in `body` (a webhook, or `list`'s entries):
+    /// the local label of each team, or its id when the local list does not know it.
+    fn label_teams(&self, body: &mut Value) {
+        let Ok(state) = self.team_state() else {
+            return;
+        };
+        let label = |webhook: &mut Value| {
+            let labels: Option<Vec<String>> = webhook["teams"].as_array().map(|ids| {
+                ids.iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| state.teams.get(id).map_or_else(|| id.to_owned(), |t| t.name.clone()))
+                    .collect()
+            });
+            if let Some(labels) = labels {
+                webhook["team_labels"] = json!(labels);
+            }
+        };
+        match body.get_mut("webhooks").and_then(Value::as_array_mut) {
+            Some(all) => all.iter_mut().for_each(label),
+            None => label(body),
+        }
     }
 
     /// Refuse a secret output path that could not be written, before the relay is asked: a
@@ -356,12 +474,19 @@ fn resolve(path: &Path) -> PathBuf {
 
 /// The relay's JSON with the keys this client adds removed, so a relay cannot make one appear.
 fn local_fields_removed(mut body: Value) -> Value {
-    if let Some(map) = body.as_object_mut() {
-        map.remove("secret_file");
-        map.remove("secret_source");
-        map.remove("token_source");
-        map.remove("header_source");
-        map.remove("notice");
+    let strip = |v: &mut Value| {
+        if let Some(map) = v.as_object_mut() {
+            map.remove("secret_file");
+            map.remove("secret_source");
+            map.remove("token_source");
+            map.remove("header_source");
+            map.remove("notice");
+            map.remove("team_labels");
+        }
+    };
+    strip(&mut body);
+    if let Some(all) = body.get_mut("webhooks").and_then(Value::as_array_mut) {
+        all.iter_mut().for_each(strip);
     }
     body
 }
@@ -372,95 +497,107 @@ test fires your Claude Code scheduled task and starts a real session (it counts 
 hourly fire limit and your Claude usage)";
 
 /// Run one operation: the relay's JSON (never a secret), plus `secret_file` when a generated secret
-/// was written and `secret_source` when one was supplied.
+/// was written, `secret_source` when one was supplied, and `team_labels` next to a team filter.
 pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
     let client = ctx.client()?;
-    match op {
+    let mut body = match op {
         Op::Set {
+            name,
             url,
             events,
+            teams,
             secret,
             secret_out,
             preset,
             token,
             header,
-        } if preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE) => {
-            // Not signed: no secret is read, checked or written.
-            let _ = (secret, secret_out);
-            let supplied = token.as_ref().map(|t| t.read_token(ctx)).transpose()?;
-            let extra = header.read(ctx)?;
-            let reply = client
-                .set_with_header(
-                    url,
-                    events.as_deref(),
-                    None,
-                    Some(webhook::PRESET_CLAUDE_ROUTINE),
-                    supplied.as_ref(),
-                    header.change(extra.as_ref()),
-                )
-                .map_err(|e| e.to_string())?;
-            // A relay answer for this preset carries no secret; one that did is not kept.
-            let mut body = local_fields_removed(reply.body);
-            if let Some(source) = token {
-                body["token_source"] = json!(source.describe());
-            }
-            if let HeaderInput::Set(source) = header {
-                body["header_source"] = json!(source.describe());
-            }
-            Ok(body)
-        }
-        Op::Set {
-            url,
-            events,
-            secret,
-            secret_out,
-            preset,
-            token: _,
-            header,
         } => {
-            let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
+            let teams = teams.as_ref().map(|t| ctx.resolve_teams(t)).transpose()?;
+            let routine = preset.as_deref() == Some(webhook::PRESET_CLAUDE_ROUTINE);
             let extra = header.read(ctx)?;
-            let out = ctx.secret_out(secret_out);
-            if supplied.is_none() {
-                ctx.check_secret_out(&out)?;
+            let args = SetArgs {
+                name: name.as_deref(),
+                url: url.as_deref(),
+                events: events.as_deref(),
+                teams: teams.as_ref(),
+                preset: preset.as_deref(),
+                header: header.change(extra.as_ref()),
+                ..SetArgs::default()
+            };
+            if routine {
+                // Not signed: no secret is read, checked or written.
+                let _ = (secret, secret_out);
+                let supplied = token.as_ref().map(|t| t.read_token(ctx)).transpose()?;
+                let reply = client
+                    .set_named(&SetArgs {
+                        token: supplied.as_ref(),
+                        ..args
+                    })
+                    .map_err(|e| e.to_string())?;
+                // A relay answer for this preset carries no secret; one that did is not kept.
+                let mut body = local_fields_removed(reply.body);
+                if let Some(source) = token {
+                    body["token_source"] = json!(source.describe());
+                }
+                if let HeaderInput::Set(source) = header {
+                    body["header_source"] = json!(source.describe());
+                }
+                body
+            } else {
+                let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
+                // Checked before every request without a supplied secret: whether the relay will
+                // create (and return a secret) or update is only known from its answer.
+                let out = ctx.secret_out(secret_out, name);
+                if supplied.is_none() {
+                    ctx.check_secret_out(&out)?;
+                }
+                let reply = client
+                    .set_named(&SetArgs {
+                        secret: supplied.as_ref(),
+                        ..args
+                    })
+                    .map_err(|e| e.to_string())?;
+                let mut body = local_fields_removed(reply.body);
+                if let Some(generated) = reply.secret {
+                    ctx.save_generated(&out, &generated, "the webhook was registered")?;
+                    body["secret_file"] = json!(out.display().to_string());
+                }
+                if let Some(source) = secret {
+                    body["secret_source"] = json!(source.describe());
+                }
+                if let HeaderInput::Set(source) = header {
+                    body["header_source"] = json!(source.describe());
+                }
+                body
             }
-            let reply = client
-                .set_with_header(
-                    url,
-                    events.as_deref(),
-                    supplied.as_ref(),
-                    preset.as_deref(),
-                    None,
-                    header.change(extra.as_ref()),
-                )
-                .map_err(|e| e.to_string())?;
-            let mut body = local_fields_removed(reply.body);
-            if let Some(generated) = reply.secret {
-                ctx.save_generated(&out, &generated, "the webhook was registered")?;
-                body["secret_file"] = json!(out.display().to_string());
-            }
-            if let Some(source) = secret {
-                body["secret_source"] = json!(source.describe());
-            }
-            if let HeaderInput::Set(source) = header {
-                body["header_source"] = json!(source.describe());
-            }
-            Ok(body)
         }
-        Op::Show => client.show().map(|r| r.body).map_err(|e| e.to_string()),
-        Op::Test => client.test().map(|r| r.body).map_err(|e| e.to_string()),
+        Op::Show { name } => client
+            .show_named(name.as_deref())
+            .map(|r| local_fields_removed(r.body))
+            .map_err(|e| e.to_string())?,
+        Op::List => client
+            .list()
+            .map(|r| local_fields_removed(r.body))
+            .map_err(|e| e.to_string())?,
+        Op::Test { name } => {
+            return client
+                .test_named(name.as_deref())
+                .map(|r| local_fields_removed(r.body))
+                .map_err(|e| e.to_string());
+        }
         Op::Rotate {
+            name,
             secret,
             secret_out,
             grace_secs,
         } => {
             let supplied = secret.as_ref().map(|s| s.read(ctx)).transpose()?;
-            let out = ctx.secret_out(secret_out);
+            let out = ctx.secret_out(secret_out, name);
             if supplied.is_none() {
                 ctx.check_secret_out(&out)?;
             }
             let reply = client
-                .rotate(supplied.as_ref(), *grace_secs)
+                .rotate_named(name.as_deref(), supplied.as_ref(), *grace_secs)
                 .map_err(|e| e.to_string())?;
             let mut body = local_fields_removed(reply.body);
             if let Some(generated) = reply.secret {
@@ -470,10 +607,17 @@ pub(crate) fn perform(ctx: &Ctx, op: &Op) -> Result<Value, String> {
             if let Some(source) = secret {
                 body["secret_source"] = json!(source.describe());
             }
-            Ok(body)
+            return Ok(body);
         }
-        Op::Delete => client.delete().map(|r| r.body).map_err(|e| e.to_string()),
-    }
+        Op::Delete { name } => {
+            return client
+                .delete_named(name.as_deref())
+                .map(|r| local_fields_removed(r.body))
+                .map_err(|e| e.to_string());
+        }
+    };
+    ctx.label_teams(&mut body);
+    Ok(body)
 }
 
 /// Entry point for `maxplayer webhook …`.
@@ -499,10 +643,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     // A claude-routine test starts a real session: say so first (on stderr, so --json output
     // stays one object). A relay without presets answers show without `preset`: no notice.
-    if parsed.op == Op::Test {
+    if let Op::Test { name } = &parsed.op {
         let routine = ctx
             .client()
-            .and_then(|c| c.show().map_err(|e| e.to_string()))
+            .and_then(|c| c.show_named(name.as_deref()).map_err(|e| e.to_string()))
             .is_ok_and(|r| r.body["preset"] == webhook::PRESET_CLAUDE_ROUTINE);
         if routine {
             let _ = writeln!(err, "maxplayer webhook: {ROUTINE_TEST_NOTICE}");
@@ -530,7 +674,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 /// answer succeeds.
 fn exit_for(op: &Op, body: &Value) -> i32 {
     match op {
-        Op::Test if body["delivered"] != true => RUNTIME_ERROR,
+        Op::Test { .. } if body["delivered"] != true => RUNTIME_ERROR,
         _ => SUCCESS,
     }
 }
@@ -555,6 +699,8 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     let mut grace = None;
     let mut preset: Option<String> = None;
     let mut token: Option<SecretSource> = None;
+    let mut name: Option<String> = None;
+    let mut teams: Vec<String> = Vec::new();
     let mut header: Option<SecretSource> = None;
     let mut no_header = false;
     let mut seen: Vec<String> = Vec::new();
@@ -564,8 +710,9 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             Some((flag, value)) if flag.starts_with("--") => (flag, Some(value.to_owned())),
             _ => (arg, None),
         };
+        // --team repeats (one team each); every other flag is given at most once.
         if flag.starts_with("--") && flag != "--json" {
-            if seen.iter().any(|f| f == flag) {
+            if flag != "--team" && seen.iter().any(|f| f == flag) {
                 return Err(format!("{} given twice", display_text(flag)));
             }
             seen.push(flag.to_owned());
@@ -585,6 +732,12 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             "--json" if inline.is_none() => json = true,
             "--json" => return Err("--json takes no value".to_owned()),
             "--url" => url = Some(value()?),
+            "--name" => {
+                let raw = value()?;
+                webhook::validate_name(&raw).map_err(|e| e.to_string())?;
+                name = Some(raw);
+            }
+            "--team" => teams.push(value()?.trim().to_owned()),
             "--events" => {
                 let raw = value()?;
                 events = Some(webhook::parse_events(raw.split(',')).map_err(|e| e.to_string())?);
@@ -710,10 +863,31 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
                 .to_owned(),
         );
     }
+    let teams = match teams.as_slice() {
+        [] => None,
+        all if all.iter().all(|t| t == webhook::WILDCARD) => Some(TeamSel::All),
+        many if many.iter().any(|t| t == webhook::WILDCARD) => {
+            return Err("--team '*' means every team and cannot be combined with other teams".to_owned());
+        }
+        many => {
+            let mut unique: Vec<String> = Vec::new();
+            for team in many {
+                if !unique.contains(team) {
+                    unique.push(team.clone());
+                }
+            }
+            if unique.len() > webhook::MAX_TEAMS {
+                return Err(format!("a webhook can be limited to at most {} teams", webhook::MAX_TEAMS));
+            }
+            Some(TeamSel::Only(unique))
+        }
+    };
     let allowed: &[&str] = match command {
         "set" => &[
             "--home",
             "--relay",
+            "--name",
+            "--team",
             "--url",
             "--events",
             "--secret-file",
@@ -729,12 +903,14 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
         "rotate-secret" => &[
             "--home",
             "--relay",
+            "--name",
             "--secret-file",
             "--secret-env",
             "--secret-out",
             "--grace",
         ],
-        "show" | "test" | "delete" => &["--home", "--relay"],
+        "show" | "test" | "delete" => &["--home", "--relay", "--name"],
+        "list" => &["--home", "--relay"],
         other => return Err(format!("unknown command {}", display_text(other))),
     };
     if let Some(flag) = seen.iter().find(|f| !allowed.contains(&f.as_str())) {
@@ -742,8 +918,10 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
     }
     let op = match command {
         "set" => Op::Set {
-            url: url.ok_or("set needs --url <https url>")?,
+            name,
+            url,
             events,
+            teams,
             secret,
             secret_out,
             preset,
@@ -755,13 +933,15 @@ fn parse(args: &[String]) -> Result<Parsed, String> {
             },
         },
         "rotate-secret" => Op::Rotate {
+            name,
             secret,
             secret_out,
             grace_secs: grace,
         },
-        "show" => Op::Show,
-        "test" => Op::Test,
-        _ => Op::Delete,
+        "show" => Op::Show { name },
+        "list" => Op::List,
+        "test" => Op::Test { name },
+        _ => Op::Delete { name },
     };
     Ok(Parsed {
         home,
@@ -784,6 +964,30 @@ fn events_line(body: &Value) -> String {
     format!("events: {}", events.join(", "))
 }
 
+/// `name: <name>` for a named webhook; nothing for `default` (or a relay without names).
+fn name_line(body: &Value) -> Option<String> {
+    body["name"]
+        .as_str()
+        .filter(|n| *n != webhook::DEFAULT_NAME)
+        .map(|n| format!("name: {n}"))
+}
+
+/// `teams: all` or `teams: <labels>`; nothing from a relay without team filters.
+fn teams_line(body: &Value) -> Option<String> {
+    let map = body.as_object()?;
+    match map.get("teams")? {
+        Value::Null => Some("teams: all (including teams joined later)".to_owned()),
+        Value::Array(ids) => {
+            let shown: Vec<&str> = match body["team_labels"].as_array() {
+                Some(labels) => labels.iter().filter_map(Value::as_str).collect(),
+                None => ids.iter().filter_map(Value::as_str).collect(),
+            };
+            Some(format!("teams: {}", shown.join(", ")))
+        }
+        _ => None,
+    }
+}
+
 /// The `set` line about the custom header: what changed, or the stored one. Nothing when the
 /// registration has none and none was asked for (and so nothing from a relay without headers).
 fn header_line(op: &Op, body: &Value) -> Option<String> {
@@ -803,8 +1007,36 @@ fn header_line(op: &Op, body: &Value) -> Option<String> {
     }
 }
 
+/// How to re-enable a webhook the relay disabled.
+fn reenable_hint(body: &Value) -> String {
+    match body["name"].as_str().filter(|n| *n != webhook::DEFAULT_NAME) {
+        Some(name) => format!("`maxplayer webhook set --name {name}` re-enables it"),
+        None => "`maxplayer webhook set` re-enables it".to_owned(),
+    }
+}
+
 /// The readable lines for one result. Secrets never appear: only where one was written.
 fn readable(op: &Op, body: &Value) -> Vec<String> {
+    let mut lines = readable_lines(op, body);
+    // name and teams go right after the first line of a set or show.
+    if matches!(op, Op::Set { .. } | Op::Show { .. }) && body["registered"] != false {
+        let extra: Vec<String> = [name_line(body), teams_line(body)].into_iter().flatten().collect();
+        let at = lines.len().min(1);
+        lines.splice(at..at, extra);
+    }
+    if let (Op::Show { name: None }, Some(others)) = (op, body["other_webhooks"].as_array()) {
+        let names: Vec<&str> = others.iter().filter_map(Value::as_str).collect();
+        if !names.is_empty() {
+            lines.push(format!(
+                "other webhooks on this key: {} (`maxplayer webhook list`)",
+                names.join(", ")
+            ));
+        }
+    }
+    lines
+}
+
+fn readable_lines(op: &Op, body: &Value) -> Vec<String> {
     let text = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
     let secret_line = |unchanged: &str| -> String {
         if let Some(path) = body["secret_file"].as_str() {
@@ -858,13 +1090,46 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             }
             lines
         }
-        Op::Show if body["registered"] != true => {
+        Op::Show { name: Some(name) } if body["registered"] != true => {
+            vec![format!(
+                "this key has no webhook named {name} (`maxplayer webhook set --name {name} --url <https url>`)"
+            )]
+        }
+        Op::Show { .. } if body["registered"] != true => {
             vec![
                 "no webhook is registered for this key (`maxplayer webhook set --url <https url>`)"
                     .to_owned(),
             ]
         }
-        Op::Show => {
+        Op::List => {
+            let all = body["webhooks"].as_array().cloned().unwrap_or_default();
+            if all.is_empty() {
+                return vec![
+                    "no webhook is registered for this key (`maxplayer webhook set --url <https url>`)"
+                        .to_owned(),
+                ];
+            }
+            let mut lines = Vec::new();
+            for (i, webhook) in all.iter().enumerate() {
+                if i > 0 {
+                    lines.push(String::new());
+                }
+                let name = webhook["name"].as_str().unwrap_or(webhook::DEFAULT_NAME);
+                lines.push(format!("{name}:"));
+                let mut shown = readable_lines(&Op::Show { name: None }, webhook);
+                if let Some(teams) = teams_line(webhook) {
+                    shown.insert(shown.len().min(1), teams);
+                }
+                lines.extend(shown.into_iter().map(|l| format!("  {l}")));
+            }
+            if body["single"] == true {
+                lines.push(
+                    "(this relay predates named webhooks: it has only the default one)".to_owned(),
+                );
+            }
+            lines
+        }
+        Op::Show { .. } => {
             let mut lines = vec![format!("url: {}", text("url")), events_line(body)];
             if let Some(name) = body["header_name"].as_str() {
                 lines.push(format!("header: {name} (value stored sealed; never shown)"));
@@ -896,7 +1161,8 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             }
             lines.push(match when(&body["disabled_at"]) {
                 Some(at) if body["enabled"] != true => format!(
-                    "enabled: no, disabled at {at} after repeated failures; `maxplayer webhook set --url <https url>` re-enables it"
+                    "enabled: no, disabled at {at} after repeated failures; {}",
+                    reenable_hint(body)
                 ),
                 _ if body["enabled"] != true => "enabled: no".to_owned(),
                 _ => "enabled: yes".to_owned(),
@@ -923,7 +1189,7 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             }
             lines
         }
-        Op::Test => {
+        Op::Test { .. } => {
             let latency = body["latency_ms"].as_i64().unwrap_or(0);
             let answer = match (body["status"].as_i64(), body["error"].as_str()) {
                 (Some(status), _) => format!("HTTP {status} in {latency} ms"),
@@ -935,7 +1201,14 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             } else {
                 "not delivered"
             };
-            let mut lines = vec![format!("{verdict}: {answer} (event {})", text("id"))];
+            let webhook = body["name"]
+                .as_str()
+                .map(|n| format!(", webhook {n}"))
+                .unwrap_or_default();
+            let mut lines = vec![format!(
+                "{verdict}: {answer} (event {}{webhook})",
+                text("id")
+            )];
             if let Some(url) = body["claude_code_session_url"].as_str() {
                 lines.push(format!("claude code session: {url}"));
             } else if body["preset"] == webhook::PRESET_CLAUDE_ROUTINE && body["delivered"] == true
@@ -954,8 +1227,12 @@ fn readable(op: &Op, body: &Value) -> Vec<String> {
             };
             vec![first, secret_line("secret: set")]
         }
-        Op::Delete if body["deleted"] == true => vec!["webhook deleted".to_owned()],
-        Op::Delete => vec!["no webhook was registered for this key".to_owned()],
+        Op::Delete { name: Some(name) } if body["deleted"] == true => {
+            vec![format!("webhook {name} deleted")]
+        }
+        Op::Delete { .. } if body["deleted"] == true => vec!["webhook deleted".to_owned()],
+        Op::Delete { name: Some(name) } => vec![format!("this key has no webhook named {name}")],
+        Op::Delete { .. } => vec!["no webhook was registered for this key".to_owned()],
     }
 }
 
@@ -1029,7 +1306,9 @@ mod tests {
         assert_eq!(
             parsed.op,
             Op::Set {
-                url: "https://a.example/x".to_owned(),
+                name: None,
+                url: Some("https://a.example/x".to_owned()),
+                teams: None,
                 events: Some(vec!["team.message".to_owned()]),
                 secret: Some(SecretSource::File(PathBuf::from("/s"))),
                 secret_out: None,
@@ -1042,14 +1321,210 @@ mod tests {
         assert_eq!(
             parsed.op,
             Op::Rotate {
+                name: None,
                 secret: None,
                 secret_out: Some(PathBuf::from("/o")),
                 grace_secs: Some(0)
             }
         );
-        assert_eq!(parse(&args("show")).unwrap().op, Op::Show);
+        assert_eq!(parse(&args("show")).unwrap().op, Op::Show { name: None });
         let parsed = parse(&args("delete --relay wss://r.example")).unwrap();
         assert_eq!(parsed.relay.as_deref(), Some("wss://r.example"));
+    }
+
+    /// --name goes on every command but list, --team repeats on set, and a set needs no --url.
+    #[test]
+    fn names_and_teams_parse() {
+        let parsed = parse(&args(
+            "set --name austria --team austria-team --team 0123abcd --events *",
+        ))
+        .unwrap();
+        assert_eq!(
+            parsed.op,
+            Op::Set {
+                name: Some("austria".to_owned()),
+                url: None,
+                events: Some(vec!["*".to_owned()]),
+                teams: Some(TeamSel::Only(vec![
+                    "austria-team".to_owned(),
+                    "0123abcd".to_owned()
+                ])),
+                secret: None,
+                secret_out: None,
+                preset: None,
+                token: None,
+                header: HeaderInput::Keep,
+            }
+        );
+        let parsed = parse(&args("set --name=b --team=*")).unwrap();
+        assert!(matches!(
+            parsed.op,
+            Op::Set { teams: Some(TeamSel::All), url: None, .. }
+        ));
+        assert_eq!(parse(&args("list")).unwrap().op, Op::List);
+        assert_eq!(
+            parse(&args("delete --name b")).unwrap().op,
+            Op::Delete { name: Some("b".to_owned()) }
+        );
+        assert_eq!(
+            parse(&args("test --name b")).unwrap().op,
+            Op::Test { name: Some("b".to_owned()) }
+        );
+        assert!(matches!(
+            parse(&args("rotate-secret --name b")).unwrap().op,
+            Op::Rotate { name: Some(ref n), .. } if n == "b"
+        ));
+    }
+
+    /// Named webhooks: --team resolves against the local team list (an unknown one is refused
+    /// before the relay is asked, with the quoting hint), a named webhook's generated secret goes
+    /// to <home>/webhook-<name>.secret, and show/list print names, team labels and the others.
+    #[test]
+    fn named_webhooks_resolve_teams_and_keep_their_own_secret_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        maxplayer_core::home::bootstrap(&root).unwrap();
+        let channel = "a1b2c3d4-0000-4000-8000-000000000001";
+        std::fs::create_dir_all(root.join("team")).unwrap();
+        std::fs::write(
+            root.join("team").join("state.json"),
+            json!({"teams": {channel: {"name": "austria", "channel": channel, "creator": "00"}}})
+                .to_string(),
+        )
+        .unwrap();
+        let generated = format!("mpwh_{}", "ef".repeat(32));
+        let (relay, server) = fake_relay(vec![
+            (
+                "200 OK",
+                json!({"name": "austria", "url": "https://a.example/at", "events": ["team.message"],
+                    "teams": [channel], "enabled": true, "created": true, "secret_changed": true,
+                    "secret": generated})
+                .to_string(),
+            ),
+            (
+                "200 OK",
+                json!({"webhooks": [
+                    {"registered": true, "name": "austria", "url": "https://a.example/at",
+                        "events": ["team.message"], "teams": [channel], "enabled": true,
+                        "consecutive_failures": 0},
+                    {"registered": true, "name": "default", "url": "https://a.example/all",
+                        "events": ["team.message"], "teams": null, "enabled": true,
+                        "consecutive_failures": 0}]})
+                .to_string(),
+            ),
+        ]);
+        let mut ctx = Ctx::open(Some(root.clone()), Some(relay)).unwrap();
+        ctx.surface = Surface::Cli;
+        let refused = perform(
+            &ctx,
+            &Op::Set {
+                name: Some("austria".to_owned()),
+                url: Some("https://a.example/at".to_owned()),
+                events: None,
+                teams: Some(TeamSel::Only(vec!["README.md".to_owned()])),
+                secret: None,
+                secret_out: None,
+                preset: None,
+                token: None,
+                header: HeaderInput::Keep,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            refused.contains("no joined team named") && refused.contains("--team '*' (quoted)"),
+            "{refused}"
+        );
+        let set = Op::Set {
+            name: Some("austria".to_owned()),
+            url: Some("https://a.example/at".to_owned()),
+            events: None,
+            teams: Some(TeamSel::Only(vec!["austria".to_owned(), "a1b2c3d4".to_owned()])),
+            secret: None,
+            secret_out: None,
+            preset: None,
+            token: None,
+            header: HeaderInput::Keep,
+        };
+        let body = perform(&ctx, &set).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("webhook-austria.secret")).unwrap(),
+            generated
+        );
+        assert!(!root.join("webhook.secret").exists());
+        assert_eq!(body["team_labels"], json!(["austria"]));
+        let lines = readable(&set, &body);
+        assert_eq!(lines[1], "name: austria");
+        assert_eq!(lines[2], "teams: austria");
+        let listed = perform(&ctx, &Op::List).unwrap();
+        let printed = readable(&Op::List, &listed).join("\n");
+        assert!(printed.starts_with("austria:\n  url: https://a.example/at\n  teams: austria"), "{printed}");
+        assert!(printed.contains("default:\n  url: https://a.example/all\n  teams: all"), "{printed}");
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2, "the unresolved team sent nothing");
+        assert_eq!(
+            seen[0].1,
+            json!({"name": "austria", "url": "https://a.example/at", "teams": [channel]})
+        );
+        assert_eq!(seen[1].0, webhook::PATH_LIST);
+
+        let shown = json!({"registered": true, "name": "default", "url": "https://a.example/all",
+            "events": ["team.message"], "teams": null, "enabled": true,
+            "other_webhooks": ["austria"]});
+        let lines = readable(&Op::Show { name: None }, &shown);
+        assert_eq!(lines[1], "teams: all (including teams joined later)");
+        assert_eq!(
+            lines.last().unwrap(),
+            "other webhooks on this key: austria (`maxplayer webhook list`)"
+        );
+        // A named secret file inside the home is allowed; any other home file is not.
+        assert!(ctx.check_outside_home(&root.join("webhook-b.secret"), "--secret-out").is_ok());
+        assert!(ctx.check_outside_home(&root.join("webhook-B.secret"), "--secret-out").is_err());
+        assert!(ctx.check_outside_home(&root.join("config.toml"), "--secret-out").is_err());
+    }
+
+    /// Against a relay from before named webhooks, the new options fail with a sentence saying
+    /// what the relay lacks, and no secret file is written.
+    #[test]
+    fn an_old_relay_refuses_the_new_options_and_no_secret_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("home");
+        maxplayer_core::home::bootstrap(&root).unwrap();
+        let refusal = |message: &str| ("400 Bad Request", json!({ "error": message }).to_string());
+        let (relay, server) = fake_relay(vec![
+            refusal("invalid request JSON: unknown field `name`, expected one of `url`, `events`, `secret`"),
+            refusal("invalid request JSON: unknown field `teams`, expected one of `url`, `events`, `secret`"),
+            refusal("unknown event \"*\"; expected one of team.message, team.member_joined"),
+            refusal("invalid request JSON: missing field `url` at line 1 column 2"),
+        ]);
+        let ctx = Ctx::open(Some(root.clone()), Some(relay)).unwrap();
+        let set = |name: Option<&str>, url: Option<&str>, events: Option<Vec<String>>, teams| Op::Set {
+            name: name.map(str::to_owned),
+            url: url.map(str::to_owned),
+            events,
+            teams,
+            secret: None,
+            secret_out: None,
+            preset: None,
+            token: None,
+            header: HeaderInput::Keep,
+        };
+        let cases = [
+            (set(Some("austria"), Some("https://a.example/x"), None, None), "named or team-filtered"),
+            (set(None, Some("https://a.example/x"), None, Some(TeamSel::All)), "named or team-filtered"),
+            (set(None, Some("https://a.example/x"), Some(vec!["*".to_owned()]), None), "--events '*'"),
+            (set(None, None, None, None), "--url on every set"),
+        ];
+        for (op, expected) in &cases {
+            let error = perform(&ctx, op).unwrap_err();
+            assert!(error.contains(expected), "{op:?}: {error}");
+        }
+        assert_eq!(server.join().unwrap().len(), 4);
+        let secrets: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("webhook"))
+            .collect();
+        assert!(secrets.is_empty(), "{secrets:?}");
     }
 
     /// A secret never comes from argv; wrong combinations are refused before anything is opened.
@@ -1064,7 +1539,11 @@ mod tests {
                 "set --url=https://a.example --secret=abc",
                 "never given on the command line",
             ),
-            ("set", "set needs --url"),
+            ("set --team * --team a", "cannot be combined"),
+            ("set --name Bad", "webhook name"),
+            ("set --name a --name b", "--name given twice"),
+            ("show --team a", "show does not take --team"),
+            ("list --name a", "list does not take --name"),
             (
                 "set --url https://a --secret-file /a --secret-env B",
                 "one of --secret-file and --secret-env",
@@ -1106,7 +1585,9 @@ mod tests {
     #[test]
     fn readable_output_names_where_a_secret_went_and_never_the_secret() {
         let set = Op::Set {
-            url: String::new(),
+            name: None,
+            url: None,
+            teams: None,
             events: None,
             secret: None,
             secret_out: None,
@@ -1135,7 +1616,7 @@ mod tests {
         let shown = json!({"registered": true, "url": "https://a.example/x", "events": ["team.message"],
             "enabled": false, "disabled_at": 1_796_300_000, "last_delivery_at": 1_796_299_000, "last_status": 500,
             "last_error": "HTTP 500", "consecutive_failures": 20, "previous_secret_valid_until": null});
-        let lines = readable(&Op::Show, &shown);
+        let lines = readable(&Op::Show { name: None }, &shown);
         assert!(
             lines[2].starts_with("enabled: no, disabled at 2026-"),
             "{lines:?}"
@@ -1145,20 +1626,21 @@ mod tests {
         assert_eq!(lines[5], "last error: HTTP 500");
         assert_eq!(lines.len(), 6);
         assert!(
-            readable(&Op::Show, &json!({"registered": false}))[0]
+            readable(&Op::Show { name: None }, &json!({"registered": false}))[0]
                 .starts_with("no webhook is registered for this key")
         );
 
         let tested = json!({"id": "evt_X", "delivered": false, "status": 503, "latency_ms": 41, "error": null});
         assert_eq!(
-            readable(&Op::Test, &tested),
+            readable(&Op::Test { name: None }, &tested),
             ["not delivered: HTTP 503 in 41 ms (event evt_X)"]
         );
-        assert_eq!(exit_for(&Op::Test, &tested), RUNTIME_ERROR);
+        assert_eq!(exit_for(&Op::Test { name: None }, &tested), RUNTIME_ERROR);
         let tested = json!({"id": "evt_X", "delivered": true, "status": 204, "latency_ms": 9});
-        assert_eq!(exit_for(&Op::Test, &tested), SUCCESS);
+        assert_eq!(exit_for(&Op::Test { name: None }, &tested), SUCCESS);
         let rotated = json!({"rotated": true, "previous_secret_valid_until": null, "secret_source": "from $S"});
         let rotate = Op::Rotate {
+            name: None,
             secret: None,
             secret_out: None,
             grace_secs: None,
@@ -1171,7 +1653,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            readable(&Op::Delete, &json!({"deleted": false})),
+            readable(&Op::Delete { name: None }, &json!({"deleted": false})),
             ["no webhook was registered for this key"]
         );
     }
@@ -1278,7 +1760,9 @@ mod tests {
         assert_eq!(body, json!({"url": "u", "created": false}));
         let lines = readable(
             &Op::Set {
-                url: String::new(),
+                name: None,
+                url: None,
+                teams: None,
                 events: None,
                 secret: None,
                 secret_out: None,
@@ -1404,7 +1888,9 @@ mod tests {
         assert_eq!(
             parsed.op,
             Op::Set {
-                url: FIRE.to_owned(),
+                name: None,
+                url: Some(FIRE.to_owned()),
+                teams: None,
                 events: None,
                 secret: None,
                 secret_out: None,
@@ -1731,7 +2217,9 @@ mod tests {
     #[test]
     fn readable_lines_for_presets_never_show_a_token() {
         let set = Op::Set {
-            url: String::new(),
+            name: None,
+            url: None,
+            teams: None,
             events: None,
             secret: None,
             secret_out: None,
@@ -1752,7 +2240,7 @@ mod tests {
         );
         let shown = json!({"registered": true, "url": FIRE, "events": ["team.message"],
             "enabled": true, "consecutive_failures": 0, "preset": "claude-routine", "token_set": true});
-        let lines = readable(&Op::Show, &shown);
+        let lines = readable(&Op::Show { name: None }, &shown);
         assert_eq!(
             lines[2],
             "preset: claude-routine (token stored; never shown)"
@@ -1765,7 +2253,7 @@ mod tests {
         capped["deferred_until"] = json!(1_797_260_000);
         capped["last_error"] =
             json!("deferred: rate cap (30 fires per hour) until 2026-12-14T14:53:20Z");
-        let lines = readable(&Op::Show, &capped);
+        let lines = readable(&Op::Show { name: None }, &capped);
         assert_eq!(lines[3], "fires in the last hour: 30 of 30");
         assert_eq!(
             lines[4],
@@ -1781,7 +2269,7 @@ mod tests {
         let generic = json!({"registered": true, "url": "https://a", "events": [], "enabled": true,
             "preset": "generic", "token_set": false});
         assert!(
-            !readable(&Op::Show, &generic)
+            !readable(&Op::Show { name: None }, &generic)
                 .iter()
                 .any(|l| l.starts_with("preset"))
         );
@@ -1796,8 +2284,12 @@ mod tests {
         assert_eq!(run(&args("--help"), &mut out, &mut Vec::new()), SUCCESS);
         let out = String::from_utf8(out).unwrap();
         for word in [
-            "set --url",
+            "set [--name <name>] [--url <https url>] [--team <team>]",
+            "--team '*'",
+            "--events '*'",
             "show",
+            "list",
+            "webhook_list",
             "test",
             "rotate-secret",
             "delete",

@@ -9831,6 +9831,7 @@ DROP FUNCTION protect_community_deletion_manifest_keys();
                 &[NewDelivery {
                     id: "evt_01J9X8K2M4N6P8Q0R2S4T6V8W0".to_owned(),
                     pubkey: agent.to_vec(),
+                    name: "default".to_owned(),
                     generation: record.generation,
                     event: "team.message".to_owned(),
                     team: Some(Uuid::new_v4()),

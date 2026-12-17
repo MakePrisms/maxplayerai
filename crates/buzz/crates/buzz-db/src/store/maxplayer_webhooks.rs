@@ -1,7 +1,9 @@
 //! MAXPLAYER: outgoing agent webhooks (maxplayerai `docs/specs/outgoing-webhooks.md`).
 //!
-//! One registration per (community, agent pubkey) in `maxplayer_agent_webhooks`, and a
-//! durable delivery outbox in `maxplayer_webhook_outbox`. Every write goes through
+//! Up to [`MAX_WEBHOOKS_PER_AGENT`] named registrations per (community, agent pubkey) in
+//! `maxplayer_agent_webhooks` (`docs/specs/webhooks-named-and-team-filter.md`; the v1
+//! registration is named [`DEFAULT_WEBHOOK_NAME`]), and a durable delivery outbox in
+//! `maxplayer_webhook_outbox`. Every write goes through
 //! community admission. Secrets (and a `claude-routine` registration's bearer token) are
 //! stored only as the relay's NIP-44 ciphertext; this module never sees plaintext.
 
@@ -24,9 +26,27 @@ pub const BREAKER_SPAN_SECS: i64 = 24 * 3600;
 pub const OUTBOX_RETENTION_SECS: i64 = 24 * 3600;
 /// Most rows one pruning statement deletes.
 pub const PRUNE_BATCH: i64 = 1000;
-/// Most queued (pending or sending) deliveries per agent; further pings are dropped
-/// until the queue drains. A `team.message` that folds into a queued ping is still taken.
-pub const MAX_QUEUED_PER_AGENT: i64 = 200;
+/// Most queued (pending or sending) deliveries per webhook; further pings for it are dropped
+/// until its queue drains. A `team.message` that folds into a queued ping is still taken.
+pub const MAX_QUEUED_PER_WEBHOOK: i64 = 200;
+/// The name of a registration made without one: the v1 registration.
+pub const DEFAULT_WEBHOOK_NAME: &str = "default";
+/// Most webhooks one agent may register in a community.
+pub const MAX_WEBHOOKS_PER_AGENT: i64 = 5;
+/// Most teams one webhook may be limited to.
+pub const MAX_WEBHOOK_TEAMS: usize = 50;
+
+/// Whether `name` is a valid webhook name: 1-32 of `[a-z0-9_-]`, starting with a letter or
+/// digit (the migration's CHECK).
+pub fn valid_webhook_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 32
+        && (bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit())
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+}
 /// The v1 preset: a signed JSON ping to any https URL.
 pub const PRESET_GENERIC: &str = "generic";
 /// A Claude Code cloud scheduled task's API trigger, fired with a bearer token.
@@ -37,6 +57,10 @@ pub const PRESET_CLAUDE_ROUTINE: &str = "claude-routine";
 pub struct WebhookRecord {
     /// Agent pubkey (32 bytes).
     pub pubkey: Vec<u8>,
+    /// The webhook's name; [`DEFAULT_WEBHOOK_NAME`] for the v1 registration.
+    pub name: String,
+    /// The teams (channel ids) it is limited to; `None` means every team the agent is in.
+    pub teams: Option<Vec<Uuid>>,
     /// Delivery URL.
     pub url: String,
     /// Subscribed event names.
@@ -99,20 +123,6 @@ pub enum HeaderSet<'a> {
     Clear,
 }
 
-/// What [`set_webhook_with_header`] did.
-#[derive(Debug, Clone)]
-pub enum SetOutcome {
-    /// The registration was written.
-    Written(WebhookWritten),
-    /// Nothing written: a token-keeping set to a preset other than `generic` found no
-    /// registration of that preset (a token is needed to create one or switch to it).
-    TokenRequired,
-    /// Nothing written: the URL or preset changes on a registration that sends a header, and
-    /// the set neither gave a header nor cleared it. The value is a credential for the old
-    /// URL, and the name may be reserved under the new preset.
-    HeaderRequired,
-}
-
 /// The preset half of a `set`. `generic` clears any stored token. `claude-routine` with
 /// `token_enc: None` keeps the stored token and only updates an existing
 /// `claude-routine` registration (see [`set_webhook_with_preset`]).
@@ -145,8 +155,85 @@ pub struct WebhookWritten {
     pub fallback_secret_used: bool,
 }
 
-/// What `set` changes. `secret_enc: None` keeps the stored secret; a new
-/// registration then takes `fallback_secret_enc`.
+/// The team-filter half of a named `set`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TeamsChange {
+    /// Keep the stored filter (every team on a create).
+    Keep,
+    /// Every team the agent is in, including ones joined later (stored `NULL`).
+    All,
+    /// Only these teams (1 to [`MAX_WEBHOOK_TEAMS`], deduplicated by the caller).
+    Only(Vec<Uuid>),
+}
+
+/// What a named `set` changes. A field left out keeps its stored value on an update and
+/// takes its default on a create; `url` is required only to create.
+#[derive(Debug, Clone)]
+pub struct WebhookChange<'a> {
+    /// The webhook's name ([`DEFAULT_WEBHOOK_NAME`] for the v1 one).
+    pub name: &'a str,
+    /// Delivery URL, or `None` to keep the stored one.
+    pub url: Option<&'a str>,
+    /// Subscribed event names: stored on a create, and on an update unless `keep_events`.
+    pub events: &'a [String],
+    /// On an update, keep the stored events and ignore `events`.
+    pub keep_events: bool,
+    /// The team filter.
+    pub teams: TeamsChange,
+    /// New sealed secret, or None to keep the stored one.
+    pub secret_enc: Option<&'a str>,
+    /// Sealed secret for a registration this call creates (or switches back to
+    /// `generic`) when `secret_enc` is None.
+    pub fallback_secret_enc: Option<&'a str>,
+    /// What the caller validated against; checked under the lock.
+    pub expect: Expect<'a>,
+    /// The webhook's extra request header (maxplayerai `docs/specs/webhook-custom-header.md`).
+    pub header: HeaderSet<'a>,
+}
+
+/// The stored state a named `set` was validated against. The relay checks a URL against
+/// the effective preset (a `claude-routine` token may only go to the Anthropic fire URL)
+/// using a read made before the lock; the store refuses the write with
+/// [`SetOutcome::Stale`] when the row changed since, so the caller reads and checks again.
+#[derive(Debug, Clone, Copy)]
+pub enum Expect<'a> {
+    /// No check (the v1 wrappers: every field given, validated as given).
+    Any,
+    /// The name had no webhook.
+    Absent,
+    /// The name's webhook had this preset and URL.
+    Stored {
+        /// Stored preset.
+        preset: &'a str,
+        /// Stored URL.
+        url: &'a str,
+    },
+}
+
+/// How a named `set` ended.
+#[derive(Debug, Clone)]
+pub enum SetOutcome {
+    /// The registration was created or updated.
+    Written(WebhookWritten),
+    /// A preset other than `generic` was asked for without a token, and there is no
+    /// registration of that preset under this name to keep one from. Nothing written.
+    TokenRequired,
+    /// The name has no registration and no URL was given. Nothing written.
+    UrlRequired,
+    /// The name has no registration and the agent already has
+    /// [`MAX_WEBHOOKS_PER_AGENT`]. Nothing written.
+    LimitReached,
+    /// The row no longer matches [`WebhookChange::expect`]. Nothing written.
+    Stale,
+    /// The URL or preset changes on a webhook that sends a header, and the set neither gave
+    /// a header nor cleared it. The value is a credential for the old URL, and the name may
+    /// be reserved under the new preset. Nothing written.
+    HeaderRequired,
+}
+
+/// What a v1 `set` changes (the [`DEFAULT_WEBHOOK_NAME`] registration, every field given
+/// but the events). `secret_enc: None` keeps the stored secret; a new registration then
+/// takes `fallback_secret_enc`.
 #[derive(Debug, Clone)]
 pub struct WebhookSet<'a> {
     /// Delivery URL.
@@ -174,6 +261,8 @@ pub use crate::operator_listener::DeliveryAdmission;
 pub struct Recipient {
     /// Agent pubkey.
     pub pubkey: Vec<u8>,
+    /// The agent's webhook.
+    pub name: String,
     /// Registration generation the delivery belongs to.
     pub generation: i64,
 }
@@ -185,6 +274,8 @@ pub struct NewDelivery {
     pub id: String,
     /// Recipient pubkey.
     pub pubkey: Vec<u8>,
+    /// The recipient's webhook.
+    pub name: String,
     /// Recipient registration generation.
     pub generation: i64,
     /// Event name.
@@ -208,6 +299,8 @@ pub struct ClaimedDelivery {
     pub claim_id: Uuid,
     /// Recipient pubkey.
     pub pubkey: Vec<u8>,
+    /// The recipient's webhook.
+    pub name: String,
     /// Registration generation the row was queued for.
     pub generation: i64,
     /// Event name.
@@ -241,6 +334,8 @@ pub struct ClaimedDelivery {
 fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
     Ok(WebhookRecord {
         pubkey: row.try_get("pubkey")?,
+        name: row.try_get("name")?,
+        teams: row.try_get("teams")?,
         url: row.try_get("url")?,
         events: row.try_get("events")?,
         secret_enc: row.try_get("secret_enc")?,
@@ -264,34 +359,46 @@ fn row_to_record(row: sqlx::postgres::PgRow) -> Result<WebhookRecord> {
     })
 }
 
-const SELECT_RECORD: &str = "SELECT pubkey, url, events, secret_enc, prev_secret_enc, \
-     prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, last_error, \
-     consecutive_failures, generation, created_at, updated_at, preset, token_enc, \
-     routine_fires, deferred_until, header_name, header_value_enc \
-     FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2";
+const SELECT_COLUMNS: &str = "SELECT pubkey, name, teams, url, events, secret_enc, \
+     prev_secret_enc, prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, \
+     last_error, consecutive_failures, generation, created_at, updated_at, preset, token_enc, \
+     routine_fires, deferred_until, header_name, header_value_enc FROM maxplayer_agent_webhooks";
 
-// One statement, so a concurrent create or delete cannot split the decision:
-// `$5` is an explicit new secret, `$6` the secret for a row this creates, `$7` the
-// preset, `$8` a new sealed token and `$9` keeps the stored events on an update. A row
+const SELECT_RECORD: &str = "SELECT pubkey, name, teams, url, events, secret_enc, \
+     prev_secret_enc, prev_secret_until, enabled, disabled_at, last_delivery_at, last_status, \
+     last_error, consecutive_failures, generation, created_at, updated_at, preset, token_enc, \
+     routine_fires, deferred_until, header_name, header_value_enc \
+     FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2 AND name = $3";
+
+// Serializes every `set` and `delete` of one agent's webhooks (create-or-update, the
+// per-agent limit), domain-prefixed like the deletion locks so it cannot collide with
+// another advisory lock.
+const SET_LOCK: &str = "SELECT pg_advisory_xact_lock(hashtextextended(\
+     'maxplayer-webhook-set:' || $1::text || ':' || encode($2, 'hex'), 0))";
+
+// Runs under SET_LOCK after the row was read, so `$3` (the URL) and `$11` (the teams) are
+// already resolved (a field left out keeps the stored value): `$5` is an explicit new
+// secret, `$6` the secret for a row this creates, `$7` the preset, `$8` a new sealed
+// token, `$9` keeps the stored events on an update and `$10` is the webhook's name. A row
 // whose URL changes or that becomes 'generic' starts a fresh fire budget. A row switched from another preset back to
 // 'generic' without `$5` takes `$6` (the old one was never handed out) and drops any
 // grace secret. 'generic' stores no token; another preset keeps the stored one when
 // `$8` is NULL. `created` is true when the row was inserted (xmax = 0);
 // `fallback_used` when the row now holds `$6` (a fresh NIP-44 ciphertext, so equality
 // means it was taken here).
-// The extra header (either preset): `$10`/`$11` a new name and sealed value, `$12` clears
-// it; neither keeps the stored one. The `WHERE` refuses an update (no row comes back,
-// nothing is written) that moves a header-holding row to another URL or preset without
-// giving or clearing the header. [`set_webhook_with_header`] checks the same under a row
-// lock first; this covers a row created between that check and the upsert.
+// The extra header (either preset): `$12`/`$13` a new name and sealed value, `$14` clears
+// it; neither keeps the stored one. [`set_named_webhook`] refuses, under SET_LOCK, a set
+// that moves a header-holding row to another URL or preset without giving or clearing the
+// header; the `WHERE` repeats that check (no row comes back, nothing is written).
 const UPSERT_RECORD: &str = r#"
     INSERT INTO maxplayer_agent_webhooks
-        (community_id, pubkey, url, events, secret_enc, preset, token_enc,
+        (community_id, pubkey, name, teams, url, events, secret_enc, preset, token_enc,
          header_name, header_value_enc)
-    VALUES ($1, $2, $3, $4, COALESCE($5::text, $6::text), $7::text,
+    VALUES ($1, $2, $10::text, $11::uuid[], $3, $4, COALESCE($5::text, $6::text), $7::text,
         CASE WHEN $7::text = 'generic' THEN NULL ELSE $8::text END,
-        $10::text, $11::text)
-    ON CONFLICT (community_id, pubkey) DO UPDATE SET
+        $12::text, $13::text)
+    ON CONFLICT (community_id, pubkey, name) DO UPDATE SET
+        teams = EXCLUDED.teams,
         url = EXCLUDED.url,
         events = CASE WHEN $9::bool THEN maxplayer_agent_webhooks.events
             ELSE EXCLUDED.events END,
@@ -315,12 +422,12 @@ const UPSERT_RECORD: &str = r#"
         token_enc = CASE WHEN $7::text = 'generic' THEN NULL
             ELSE COALESCE($8::text, maxplayer_agent_webhooks.token_enc) END,
         header_name = CASE
-            WHEN $12::bool THEN NULL
-            WHEN $10::text IS NOT NULL THEN $10::text
+            WHEN $14::bool THEN NULL
+            WHEN $12::text IS NOT NULL THEN $12::text
             ELSE maxplayer_agent_webhooks.header_name END,
         header_value_enc = CASE
-            WHEN $12::bool THEN NULL
-            WHEN $11::text IS NOT NULL THEN $11::text
+            WHEN $14::bool THEN NULL
+            WHEN $13::text IS NOT NULL THEN $13::text
             ELSE maxplayer_agent_webhooks.header_value_enc END,
         enabled = TRUE,
         disabled_at = NULL,
@@ -332,30 +439,31 @@ const UPSERT_RECORD: &str = r#"
     WHERE NOT (maxplayer_agent_webhooks.header_name IS NOT NULL
         AND (maxplayer_agent_webhooks.url <> EXCLUDED.url
             OR maxplayer_agent_webhooks.preset <> EXCLUDED.preset)
-        AND $10::text IS NULL AND NOT $12::bool)
-    RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
-        disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+        AND $12::text IS NULL AND NOT $14::bool)
+    RETURNING pubkey, name, teams, url, events, secret_enc, prev_secret_enc, prev_secret_until,
+        enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures,
+        generation, created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
         header_name, header_value_enc,
         (xmax = 0) AS created,
         COALESCE(secret_enc = $6::text, FALSE) AS fallback_used
 "#;
 
-// A `claude-routine` set without a new token: only an existing `claude-routine` row is
-// updated (its token kept); anything else matches no row. Same re-enable, breaker reset
-// and generation bump as the upsert; `$6` keeps the stored events, and a URL change starts
-// a fresh fire budget. `$7`/`$8` a new header name and sealed value, `$9` clears it
-// (the URL guard ran under the row lock before this).
+// A `claude-routine` set without a new token: only an existing `claude-routine` row of the
+// name `$7` is updated (its token kept); anything else matches no row. Same re-enable,
+// breaker reset and generation bump as the upsert; `$6` keeps the stored events, `$8` is
+// the resolved team filter, and a URL change starts a fresh fire budget. `$9`/`$10` a new
+// header name and sealed value, `$11` clears it (the header guard ran under SET_LOCK).
 const UPDATE_KEEPING_TOKEN: &str = r#"
     UPDATE maxplayer_agent_webhooks SET
         routine_fires = CASE WHEN url <> $3 THEN '{}' ELSE routine_fires END,
         deferred_until = CASE WHEN url <> $3 THEN NULL ELSE deferred_until END,
         url = $3,
+        teams = $8::uuid[],
         events = CASE WHEN $6::bool THEN events ELSE $4 END,
-        header_name = CASE WHEN $9::bool THEN NULL
-            WHEN $7::text IS NOT NULL THEN $7::text ELSE header_name END,
-        header_value_enc = CASE WHEN $9::bool THEN NULL
-            WHEN $8::text IS NOT NULL THEN $8::text ELSE header_value_enc END,
+        header_name = CASE WHEN $11::bool THEN NULL
+            WHEN $9::text IS NOT NULL THEN $9::text ELSE header_name END,
+        header_value_enc = CASE WHEN $11::bool THEN NULL
+            WHEN $10::text IS NOT NULL THEN $10::text ELSE header_value_enc END,
         enabled = TRUE,
         disabled_at = NULL,
         last_error = NULL,
@@ -363,10 +471,11 @@ const UPDATE_KEEPING_TOKEN: &str = r#"
         first_failure_at = NULL,
         generation = generation + 1,
         updated_at = now()
-    WHERE community_id = $1 AND pubkey = $2 AND preset = $5 AND token_enc IS NOT NULL
-    RETURNING pubkey, url, events, secret_enc, prev_secret_enc, prev_secret_until, enabled,
-        disabled_at, last_delivery_at, last_status, last_error, consecutive_failures, generation,
-        created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
+    WHERE community_id = $1 AND pubkey = $2 AND name = $7 AND preset = $5
+        AND token_enc IS NOT NULL
+    RETURNING pubkey, name, teams, url, events, secret_enc, prev_secret_enc, prev_secret_until,
+        enabled, disabled_at, last_delivery_at, last_status, last_error, consecutive_failures,
+        generation, created_at, updated_at, preset, token_enc, routine_fires, deferred_until,
         header_name, header_value_enc,
         FALSE AS created, FALSE AS fallback_used
 "#;
@@ -378,24 +487,52 @@ async fn read_conn(
     Ok(crate::observability::acquire_writer(pool, operation).await?)
 }
 
-/// Read one agent's registration.
+/// Read one agent's v1 ([`DEFAULT_WEBHOOK_NAME`]) registration.
 pub async fn get_webhook(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &[u8],
 ) -> Result<Option<WebhookRecord>> {
+    get_named_webhook(pool, community, pubkey, DEFAULT_WEBHOOK_NAME).await
+}
+
+/// Read one of an agent's webhooks by name.
+pub async fn get_named_webhook(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    name: &str,
+) -> Result<Option<WebhookRecord>> {
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Authorization).await?;
     let row = sqlx::query(SELECT_RECORD)
         .bind(community.as_uuid())
         .bind(pubkey)
+        .bind(name)
         .fetch_optional(&mut *conn)
         .await?;
     row.map(row_to_record).transpose()
 }
 
-/// Create or update a registration. Any change re-enables a disabled webhook,
-/// clears its failure state and bumps the generation, which cancels deliveries
-/// queued for the old one. A new secret drops any rotation grace secret.
+/// Every webhook of one agent, sorted by name.
+pub async fn list_webhooks(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+) -> Result<Vec<WebhookRecord>> {
+    let mut conn = read_conn(pool, crate::observability::WriterOperation::Authorization).await?;
+    let sql = format!("{SELECT_COLUMNS} WHERE community_id = $1 AND pubkey = $2 ORDER BY name");
+    // SELECT_COLUMNS is a fixed SQL fragment; caller data is bound.
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .fetch_all(&mut *conn)
+        .await?;
+    rows.into_iter().map(row_to_record).collect()
+}
+
+/// Create or update the v1 ([`DEFAULT_WEBHOOK_NAME`]) registration. Any change
+/// re-enables a disabled webhook, clears its failure state and bumps the generation, which
+/// cancels deliveries queued for the old one. A new secret drops any rotation grace secret.
 /// A registration this creates takes `secret_enc`, else `fallback_secret_enc`
 /// (one of them is required then). Returns the record and whether it was created.
 pub async fn set_webhook(
@@ -410,11 +547,10 @@ pub async fn set_webhook(
     Ok((written.record, written.created))
 }
 
-/// [`set_webhook`] with a preset. `generic` behaves as v1 and clears a stored token.
-/// Another preset with a new `token_enc` creates or updates in one statement. Another
-/// preset without one keeps the stored token and only updates an existing registration
-/// of that preset; it returns `None` when there is none (nothing is written), because a
-/// token is required to create one or to switch to it.
+/// [`set_webhook`] with a preset, on the v1 registration. `generic` behaves as v1 and
+/// clears a stored token. Another preset without a new token keeps the stored token and only
+/// updates an existing registration of that preset; it returns `None` when there is none
+/// (nothing is written), because a token is required to create one or to switch to it.
 pub async fn set_webhook_with_preset(
     pool: &PgPool,
     community: CommunityId,
@@ -429,14 +565,17 @@ pub async fn set_webhook_with_preset(
             "the webhook sends a header to its URL; give it again for the new URL or clear it"
                 .to_owned(),
         )),
+        other => Err(crate::DbError::InvalidData(format!(
+            "a v1 set cannot end as {other:?}"
+        ))),
     }
 }
 
-/// [`set_webhook_with_preset`] with the registration's extra request header (either
+/// [`set_webhook_with_preset`] with the v1 registration's extra request header (either
 /// preset). A set that changes the URL or the preset of a registration holding a header
 /// writes nothing and returns [`SetOutcome::HeaderRequired`] unless `header` is `Replace`
-/// or `Clear`. The stored row is locked before that check, and the upsert repeats it for a
-/// row created meanwhile, so it holds under concurrent sets.
+/// or `Clear`; [`set_named_webhook`] checks it under the per-agent lock. Returns only
+/// `Written`, `TokenRequired` or `HeaderRequired`.
 pub async fn set_webhook_with_header(
     pool: &PgPool,
     community: CommunityId,
@@ -445,42 +584,137 @@ pub async fn set_webhook_with_header(
     preset: PresetSet<'_>,
     header: HeaderSet<'_>,
 ) -> Result<SetOutcome> {
-    let (header_name, header_value_enc, clear_header) = match header {
-        HeaderSet::Keep => (None, None, false),
-        HeaderSet::Replace { name, value_enc } => (Some(name), Some(value_enc), false),
-        HeaderSet::Clear => (None, None, true),
+    let change = WebhookChange {
+        name: DEFAULT_WEBHOOK_NAME,
+        url: Some(set.url),
+        events: set.events,
+        keep_events: set.keep_events,
+        teams: TeamsChange::Keep,
+        secret_enc: set.secret_enc,
+        fallback_secret_enc: set.fallback_secret_enc,
+        expect: Expect::Any,
+        header,
     };
+    match set_named_webhook(pool, community, pubkey, change, preset).await? {
+        SetOutcome::UrlRequired => Err(crate::DbError::InvalidData(
+            "a v1 set always has a url".to_owned(),
+        )),
+        SetOutcome::LimitReached => Err(crate::DbError::InvalidData(format!(
+            "at most {MAX_WEBHOOKS_PER_AGENT} webhooks per key"
+        ))),
+        SetOutcome::Stale => Err(crate::DbError::InvalidData(
+            "a v1 set expects nothing".to_owned(),
+        )),
+        outcome => Ok(outcome),
+    }
+}
+
+/// Create the webhook `change.name` or change the fields it is given. Under a per-agent
+/// advisory lock: read the row; without one, a create needs `url` (else
+/// [`SetOutcome::UrlRequired`]) and room under [`MAX_WEBHOOKS_PER_AGENT`] (else
+/// [`SetOutcome::LimitReached`]); with one, a URL or team filter left out keeps the stored
+/// value. Every update re-enables the webhook, resets its breaker and bumps its generation.
+/// Presets and the extra header behave as in [`set_webhook_with_header`], per name: a set
+/// that moves a header-holding webhook to another URL or preset must give the header again
+/// or clear it (else [`SetOutcome::HeaderRequired`]).
+pub async fn set_named_webhook(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    change: WebhookChange<'_>,
+    preset: PresetSet<'_>,
+) -> Result<SetOutcome> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    if header == HeaderSet::Keep {
-        let stored = sqlx::query(
-            "SELECT url, preset FROM maxplayer_agent_webhooks \
-             WHERE community_id = $1 AND pubkey = $2 AND header_name IS NOT NULL FOR UPDATE",
-        )
+    sqlx::query(SET_LOCK)
         .bind(community.as_uuid())
         .bind(pubkey)
-        .fetch_optional(tx.conn())
+        .execute(tx.conn())
         .await?;
-        if let Some(stored) = stored {
-            let url: String = stored.try_get("url")?;
-            let stored_preset: String = stored.try_get("preset")?;
-            if url != set.url || stored_preset != preset.preset {
-                return Ok(SetOutcome::HeaderRequired);
-            }
+    let existing = sqlx::query(SELECT_RECORD)
+        .bind(community.as_uuid())
+        .bind(pubkey)
+        .bind(change.name)
+        .fetch_optional(tx.conn())
+        .await?
+        .map(row_to_record)
+        .transpose()?;
+    let fresh = match (change.expect, &existing) {
+        (Expect::Any, _) | (Expect::Absent, None) => true,
+        (Expect::Stored { preset, url }, Some(record)) => {
+            record.preset == preset && record.url == url
+        }
+        _ => false,
+    };
+    if !fresh {
+        tx.commit().await?;
+        return Ok(SetOutcome::Stale);
+    }
+    let (header_name, header_value_enc, clear_header) = match change.header {
+        HeaderSet::Keep => (None, None, false),
+        HeaderSet::Replace { name, value_enc } => (Some(name), Some(value_enc), false),
+        HeaderSet::Clear => (None, None, true),
+    };
+    if let (HeaderSet::Keep, Some(record)) = (change.header, &existing) {
+        let moves = change.url.is_some_and(|url| url != record.url) || preset.preset != record.preset;
+        if record.header_name.is_some() && moves {
+            tx.commit().await?;
+            return Ok(SetOutcome::HeaderRequired);
         }
     }
+    let (url, teams) = match &existing {
+        Some(record) => (
+            change.url.unwrap_or(record.url.as_str()).to_owned(),
+            match change.teams {
+                TeamsChange::Keep => record.teams.clone(),
+                TeamsChange::All => None,
+                TeamsChange::Only(teams) => Some(teams),
+            },
+        ),
+        None => {
+            let Some(url) = change.url else {
+                tx.commit().await?;
+                return Ok(SetOutcome::UrlRequired);
+            };
+            if preset.preset != PRESET_GENERIC && preset.token_enc.is_none() {
+                tx.commit().await?;
+                return Ok(SetOutcome::TokenRequired);
+            }
+            let count: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM maxplayer_agent_webhooks \
+                 WHERE community_id = $1 AND pubkey = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(pubkey)
+            .fetch_one(tx.conn())
+            .await?;
+            if count >= MAX_WEBHOOKS_PER_AGENT {
+                tx.commit().await?;
+                return Ok(SetOutcome::LimitReached);
+            }
+            (
+                url.to_owned(),
+                match change.teams {
+                    TeamsChange::Keep | TeamsChange::All => None,
+                    TeamsChange::Only(teams) => Some(teams),
+                },
+            )
+        }
+    };
     let row = if preset.preset != PRESET_GENERIC && preset.token_enc.is_none() {
         sqlx::query(UPDATE_KEEPING_TOKEN)
             .bind(community.as_uuid())
             .bind(pubkey)
-            .bind(set.url)
-            .bind(set.events)
+            .bind(&url)
+            .bind(change.events)
             .bind(preset.preset)
-            .bind(set.keep_events)
+            .bind(change.keep_events)
+            .bind(change.name)
+            .bind(&teams)
             .bind(header_name)
             .bind(header_value_enc)
             .bind(clear_header)
@@ -495,13 +729,15 @@ pub async fn set_webhook_with_header(
             sqlx::query(UPSERT_RECORD)
                 .bind(community.as_uuid())
                 .bind(pubkey)
-                .bind(set.url)
-                .bind(set.events)
-                .bind(set.secret_enc)
-                .bind(set.fallback_secret_enc)
+                .bind(&url)
+                .bind(change.events)
+                .bind(change.secret_enc)
+                .bind(change.fallback_secret_enc)
                 .bind(preset.preset)
                 .bind(preset.token_enc)
-                .bind(set.keep_events)
+                .bind(change.keep_events)
+                .bind(change.name)
+                .bind(&teams)
                 .bind(header_name)
                 .bind(header_value_enc)
                 .bind(clear_header)
@@ -526,13 +762,33 @@ pub async fn set_webhook_with_header(
     }))
 }
 
-/// Replace the secret, keeping the old one valid until `prev_until` (or not at
-/// all when `None`). Returns `false` when the agent has no `generic` registration (a
-/// `claude-routine` one is not signed, so it has no secret to rotate).
+/// Replace the v1 registration's secret; see [`rotate_named_webhook_secret`].
 pub async fn rotate_webhook_secret(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &[u8],
+    secret_enc: &str,
+    prev_until: Option<DateTime<Utc>>,
+) -> Result<bool> {
+    rotate_named_webhook_secret(
+        pool,
+        community,
+        pubkey,
+        DEFAULT_WEBHOOK_NAME,
+        secret_enc,
+        prev_until,
+    )
+    .await
+}
+
+/// Replace a webhook's secret, keeping the old one valid until `prev_until` (or not at
+/// all when `None`). Returns `false` when the agent has no `generic` webhook of that
+/// name (a `claude-routine` one is not signed, so it has no secret to rotate).
+pub async fn rotate_named_webhook_secret(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    name: &str,
     secret_enc: &str,
     prev_until: Option<DateTime<Utc>>,
 ) -> Result<bool> {
@@ -549,13 +805,14 @@ pub async fn rotate_webhook_secret(
             prev_secret_until = $4,
             secret_enc = $3,
             updated_at = now()
-        WHERE community_id = $1 AND pubkey = $2 AND preset = 'generic'
+        WHERE community_id = $1 AND pubkey = $2 AND name = $5 AND preset = 'generic'
         "#,
     )
     .bind(community.as_uuid())
     .bind(pubkey)
     .bind(secret_enc)
     .bind(prev_until)
+    .bind(name)
     .execute(tx.conn())
     .await?
     .rows_affected();
@@ -563,26 +820,47 @@ pub async fn rotate_webhook_secret(
     Ok(updated == 1)
 }
 
-/// Remove a registration and every queued delivery for it.
+/// Remove the v1 registration and its queued deliveries; named webhooks are kept.
 pub async fn delete_webhook(pool: &PgPool, community: CommunityId, pubkey: &[u8]) -> Result<bool> {
+    delete_named_webhook(pool, community, pubkey, DEFAULT_WEBHOOK_NAME).await
+}
+
+/// Remove one webhook and every queued delivery for it. The agent's other webhooks and
+/// their deliveries are untouched.
+pub async fn delete_named_webhook(
+    pool: &PgPool,
+    community: CommunityId,
+    pubkey: &[u8],
+    name: &str,
+) -> Result<bool> {
     let mut tx = crate::begin_community_write_transaction(
         pool,
         community,
         crate::observability::WriterOperation::EventWrite,
     )
     .await?;
-    sqlx::query("DELETE FROM maxplayer_webhook_outbox WHERE community_id = $1 AND pubkey = $2")
+    sqlx::query(SET_LOCK)
         .bind(community.as_uuid())
         .bind(pubkey)
         .execute(tx.conn())
         .await?;
-    let deleted =
-        sqlx::query("DELETE FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2")
-            .bind(community.as_uuid())
-            .bind(pubkey)
-            .execute(tx.conn())
-            .await?
-            .rows_affected();
+    sqlx::query(
+        "DELETE FROM maxplayer_webhook_outbox WHERE community_id = $1 AND pubkey = $2 AND name = $3",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .bind(name)
+    .execute(tx.conn())
+    .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM maxplayer_agent_webhooks WHERE community_id = $1 AND pubkey = $2 AND name = $3",
+    )
+    .bind(community.as_uuid())
+    .bind(pubkey)
+    .bind(name)
+    .execute(tx.conn())
+    .await?
+    .rows_affected();
     tx.commit().await?;
     Ok(deleted == 1)
 }
@@ -616,13 +894,15 @@ fn admitted_sql(m: &str, o: &str, a: &str) -> String {
     )
 }
 
-/// Enabled registrations among `candidates` subscribed to `event` whose agent still
-/// passes `admission`.
+/// Enabled webhooks among `candidates`' subscribed to `event` in `team` whose agent still
+/// passes `admission`. A webhook limited to some teams matches only an event in one of
+/// them (with `team: None`, only webhooks of every team match). One agent can have several.
 pub async fn subscribed_recipients(
     pool: &PgPool,
     community: CommunityId,
     candidates: &[Vec<u8>],
     event: &str,
+    team: Option<Uuid>,
     admission: DeliveryAdmission,
 ) -> Result<Vec<Recipient>> {
     if candidates.is_empty() {
@@ -630,10 +910,11 @@ pub async fn subscribed_recipients(
     }
     let mut conn = read_conn(pool, crate::observability::WriterOperation::Maintenance).await?;
     let sql = format!(
-        "SELECT w.pubkey, w.generation FROM maxplayer_agent_webhooks w \
+        "SELECT w.pubkey, w.name, w.generation FROM maxplayer_agent_webhooks w \
          WHERE w.community_id = $1 AND w.enabled AND w.pubkey = ANY($2) AND $3 = ANY(w.events) \
+           AND (w.teams IS NULL OR $7::uuid = ANY(w.teams)) \
            AND {} \
-         ORDER BY w.pubkey",
+         ORDER BY w.pubkey, w.name",
         admitted_sql("$4", "$5", "$6")
     );
     // The format! inputs are fixed SQL fragments; caller data is bound.
@@ -644,12 +925,14 @@ pub async fn subscribed_recipients(
         .bind(admission.require_membership)
         .bind(admission.allow_owner_membership)
         .bind(admission.require_allowlist)
+        .bind(team)
         .fetch_all(&mut *conn)
         .await?;
     rows.into_iter()
         .map(|row| {
             Ok(Recipient {
                 pubkey: row.try_get("pubkey")?,
+                name: row.try_get("name")?,
                 generation: row.try_get("generation")?,
             })
         })
@@ -658,18 +941,19 @@ pub async fn subscribed_recipients(
 
 // A fold takes the newest message's id, actor and time, keeps the queued ping's own
 // `id` and due time, and counts itself in `coalesced`. A new row is inserted only while
-// the agent has fewer than `$9` queued deliveries; a fold is always taken.
+// the webhook (`$10`) has fewer than `$9` queued deliveries; a fold is always taken.
 const ENQUEUE_MESSAGE: &str = r#"
     INSERT INTO maxplayer_webhook_outbox
-        (community_id, id, pubkey, generation, event, team, payload, next_attempt_at)
-    SELECT $1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, $8::timestamptz
+        (community_id, id, pubkey, name, generation, event, team, payload, next_attempt_at)
+    SELECT $1::uuid, $2::text, $3::bytea, $10::text, $4::bigint, $5::text, $6::uuid, $7::jsonb,
+        $8::timestamptz
     WHERE (SELECT count(*) FROM maxplayer_webhook_outbox q
-           WHERE q.community_id = $1 AND q.pubkey = $3
+           WHERE q.community_id = $1 AND q.pubkey = $3 AND q.name = $10
              AND q.state IN ('pending', 'sending')) < $9
        OR EXISTS (SELECT 1 FROM maxplayer_webhook_outbox q
-           WHERE q.community_id = $1 AND q.pubkey = $3 AND q.team = $6
+           WHERE q.community_id = $1 AND q.pubkey = $3 AND q.name = $10 AND q.team = $6
              AND q.state = 'pending' AND q.event = 'team.message' AND q.coalescing)
-    ON CONFLICT (community_id, pubkey, team)
+    ON CONFLICT (community_id, pubkey, name, team)
         WHERE state = 'pending' AND event = 'team.message' AND coalescing
     DO UPDATE SET
         payload = maxplayer_webhook_outbox.payload
@@ -684,19 +968,21 @@ const ENQUEUE_MESSAGE: &str = r#"
 
 const ENQUEUE_OTHER: &str = r#"
     INSERT INTO maxplayer_webhook_outbox
-        (community_id, id, pubkey, generation, event, team, payload, next_attempt_at)
-    SELECT $1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, $8::timestamptz
+        (community_id, id, pubkey, name, generation, event, team, payload, next_attempt_at)
+    SELECT $1::uuid, $2::text, $3::bytea, $10::text, $4::bigint, $5::text, $6::uuid, $7::jsonb,
+        $8::timestamptz
     WHERE (SELECT count(*) FROM maxplayer_webhook_outbox q
-           WHERE q.community_id = $1 AND q.pubkey = $3
+           WHERE q.community_id = $1 AND q.pubkey = $3 AND q.name = $10
              AND q.state IN ('pending', 'sending')) < $9
     ON CONFLICT DO NOTHING
 "#;
 
-/// Queue deliveries. A `team.message` for an (agent, team) that already has a
+/// Queue deliveries. A `team.message` for an (agent, webhook, team) that already has a
 /// never-claimed pending delivery is folded into it: the queued ping takes the
 /// newest `message_id`, `actor` and `created_at`, counts the fold in `coalesced`
-/// and keeps its due time, so a burst wakes the agent once. An agent with
-/// [`MAX_QUEUED_PER_AGENT`] queued deliveries gets no new rows until they drain.
+/// and keeps its due time, so a burst wakes the webhook once. A webhook with
+/// [`MAX_QUEUED_PER_WEBHOOK`] queued deliveries gets no new rows until they drain; the
+/// agent's other webhooks are not held up.
 pub async fn enqueue_deliveries(
     pool: &PgPool,
     community: CommunityId,
@@ -726,7 +1012,8 @@ pub async fn enqueue_deliveries(
             .bind(d.team)
             .bind(&d.payload)
             .bind(d.due_at)
-            .bind(MAX_QUEUED_PER_AGENT)
+            .bind(MAX_QUEUED_PER_WEBHOOK)
+            .bind(&d.name)
             .execute(tx.conn())
             .await?;
     }
@@ -783,7 +1070,7 @@ pub async fn claim_due_deliveries(
            AND NOT EXISTS ( \
                SELECT 1 FROM maxplayer_agent_webhooks w \
                WHERE w.community_id = o.community_id AND w.pubkey = o.pubkey \
-                 AND w.enabled AND w.generation = o.generation AND {})",
+                 AND w.name = o.name AND w.enabled AND w.generation = o.generation AND {})",
         admitted_sql("$2", "$3", "$4")
     );
     sqlx::query(sqlx::AssertSqlSafe(fail_stale))
@@ -810,9 +1097,9 @@ pub async fn claim_due_deliveries(
              coalescing = FALSE \
          FROM candidates c, maxplayer_agent_webhooks w \
          WHERE o.community_id = $1 AND o.id = c.id \
-           AND w.community_id = o.community_id AND w.pubkey = o.pubkey \
+           AND w.community_id = o.community_id AND w.pubkey = o.pubkey AND w.name = o.name \
            AND w.enabled AND w.generation = o.generation AND {} \
-         RETURNING o.id, o.pubkey, o.generation, o.event, o.payload, o.attempts, o.created_at, \
+         RETURNING o.id, o.pubkey, o.name, o.generation, o.event, o.payload, o.attempts, o.created_at, \
                    w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until, \
                    w.preset, w.token_enc, w.header_name, w.header_value_enc",
         admitted_sql("$5", "$6", "$7")
@@ -835,6 +1122,7 @@ pub async fn claim_due_deliveries(
                 id: row.try_get("id")?,
                 claim_id,
                 pubkey: row.try_get("pubkey")?,
+                name: row.try_get("name")?,
                 generation: row.try_get("generation")?,
                 event: row.try_get("event")?,
                 payload: row.try_get("payload")?,
@@ -917,7 +1205,7 @@ const FAILURE_HEALTH: &str = r#"
             WHEN consecutive_failures + 1 >= $5
              AND COALESCE(first_failure_at, now()) <= now() - make_interval(secs => $6)
             THEN FALSE ELSE enabled END
-    WHERE community_id = $1 AND pubkey = $2 AND generation = $7
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $7 AND name = $8
     RETURNING enabled
 "#;
 
@@ -934,12 +1222,12 @@ const POSTPONE_TAKE: &str = r#"
 // time. One statement, so a concurrent enqueue folds into whichever row is there.
 const POSTPONE_REQUEUE: &str = r#"
     INSERT INTO maxplayer_webhook_outbox
-        (community_id, id, pubkey, generation, event, team, payload, state, attempts,
+        (community_id, id, pubkey, name, generation, event, team, payload, state, attempts,
          coalescing, next_attempt_at, created_at)
-    VALUES ($1::uuid, $2::text, $3::bytea, $4::bigint, $5::text, $6::uuid, $7::jsonb, 'pending',
-        GREATEST($8::int - 1, 0), $5::text = 'team.message' AND $6::uuid IS NOT NULL,
+    VALUES ($1::uuid, $2::text, $3::bytea, $11::text, $4::bigint, $5::text, $6::uuid, $7::jsonb,
+        'pending', GREATEST($8::int - 1, 0), $5::text = 'team.message' AND $6::uuid IS NOT NULL,
         $9::timestamptz, $10::timestamptz)
-    ON CONFLICT (community_id, pubkey, team)
+    ON CONFLICT (community_id, pubkey, name, team)
         WHERE state = 'pending' AND event = 'team.message' AND coalescing
     DO UPDATE SET
         payload = maxplayer_webhook_outbox.payload || jsonb_build_object('coalesced',
@@ -959,14 +1247,15 @@ const POSTPONED_HEALTH: &str = r#"
         last_status = COALESCE($3::int, last_status),
         last_error = $4,
         deferred_until = GREATEST(deferred_until, $5::timestamptz)
-    WHERE community_id = $1 AND pubkey = $2 AND generation = $6 AND $4::text IS NOT NULL
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $6 AND name = $7
+        AND $4::text IS NOT NULL
 "#;
 
 // A failed attempt that will be retried shows in the health but does not count yet.
 const RETRY_HEALTH: &str = r#"
     UPDATE maxplayer_agent_webhooks SET
         last_delivery_at = now(), last_status = $3, last_error = $4
-    WHERE community_id = $1 AND pubkey = $2 AND generation = $5
+    WHERE community_id = $1 AND pubkey = $2 AND generation = $5 AND name = $6
 "#;
 
 /// Record a delivery's outcome on its outbox row (only while this claim still
@@ -1020,6 +1309,7 @@ pub async fn finish_delivery(
                     .bind(attempts)
                     .bind(next_at)
                     .bind(created_at)
+                    .bind(&delivery.name)
                     .execute(tx.conn())
                     .await?;
                 1
@@ -1059,6 +1349,7 @@ pub async fn finish_delivery(
                     .bind(note)
                     .bind(*at)
                     .bind(delivery.generation)
+                    .bind(&delivery.name)
                     .execute(tx.conn())
                     .await?;
             }
@@ -1068,13 +1359,14 @@ pub async fn finish_delivery(
                     UPDATE maxplayer_agent_webhooks SET
                         last_delivery_at = now(), last_status = $3, last_error = NULL,
                         consecutive_failures = 0, first_failure_at = NULL, deferred_until = NULL
-                    WHERE community_id = $1 AND pubkey = $2 AND generation = $4
+                    WHERE community_id = $1 AND pubkey = $2 AND generation = $4 AND name = $5
                     "#,
                 )
                 .bind(delivery.community.as_uuid())
                 .bind(&delivery.pubkey)
                 .bind(*status)
                 .bind(delivery.generation)
+                .bind(&delivery.name)
                 .execute(tx.conn())
                 .await?;
             }
@@ -1085,6 +1377,7 @@ pub async fn finish_delivery(
                     .bind(*status)
                     .bind(error)
                     .bind(delivery.generation)
+                    .bind(&delivery.name)
                     .execute(tx.conn())
                     .await?;
             }
@@ -1097,6 +1390,7 @@ pub async fn finish_delivery(
                     .bind(BREAKER_FAILURES)
                     .bind(BREAKER_SPAN_SECS as f64)
                     .bind(delivery.generation)
+                    .bind(&delivery.name)
                     .fetch_optional(tx.conn())
                     .await?;
                 disabled = enabled == Some(false);
@@ -1206,14 +1500,16 @@ pub fn next_fire_slot(
     Ok(recent)
 }
 
-/// `claude-routine`: count one fire for the agent's registration if its rolling window
+/// `claude-routine`: count one fire for the agent's webhook `name` if its rolling window
 /// (`cap` fires per `window`) has room and no deferral holds; see [`next_fire_slot`]. The
 /// row is locked for the decision, so concurrent sends cannot overrun the cap. A registration
 /// that is gone answers `Reserved` and stores nothing (the send's outcome is then dropped).
+#[allow(clippy::too_many_arguments)]
 pub async fn reserve_routine_fire(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &[u8],
+    name: &str,
     now: DateTime<Utc>,
     cap: usize,
     window: TimeDelta,
@@ -1231,10 +1527,11 @@ pub async fn reserve_routine_fire(
     .await?;
     let row = sqlx::query(
         "SELECT routine_fires, deferred_until FROM maxplayer_agent_webhooks \
-         WHERE community_id = $1 AND pubkey = $2 FOR UPDATE",
+         WHERE community_id = $1 AND pubkey = $2 AND name = $3 FOR UPDATE",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
+    .bind(name)
     .fetch_optional(tx.conn())
     .await?;
     let Some(row) = row else {
@@ -1248,11 +1545,12 @@ pub async fn reserve_routine_fire(
         Ok(fires) => {
             sqlx::query(
                 "UPDATE maxplayer_agent_webhooks SET routine_fires = $3 \
-                 WHERE community_id = $1 AND pubkey = $2",
+                 WHERE community_id = $1 AND pubkey = $2 AND name = $4",
             )
             .bind(community.as_uuid())
             .bind(pubkey)
             .bind(&fires)
+            .bind(name)
             .execute(tx.conn())
             .await?;
             FireSlot::Reserved(now)
@@ -1268,6 +1566,7 @@ pub async fn release_routine_fire(
     pool: &PgPool,
     community: CommunityId,
     pubkey: &[u8],
+    name: &str,
     at: DateTime<Utc>,
 ) -> Result<()> {
     let mut tx = crate::begin_community_write_transaction(
@@ -1278,11 +1577,12 @@ pub async fn release_routine_fire(
     .await?;
     sqlx::query(
         "UPDATE maxplayer_agent_webhooks SET routine_fires = array_remove(routine_fires, $3) \
-         WHERE community_id = $1 AND pubkey = $2",
+         WHERE community_id = $1 AND pubkey = $2 AND name = $4",
     )
     .bind(community.as_uuid())
     .bind(pubkey)
     .bind(at)
+    .bind(name)
     .execute(tx.conn())
     .await?;
     tx.commit().await?;
@@ -1290,7 +1590,7 @@ pub async fn release_routine_fire(
 }
 
 impl Db {
-    /// MAXPLAYER: read an agent's webhook registration.
+    /// MAXPLAYER: read an agent's v1 webhook registration.
     #[datastore_span(name = "maxplayer_get_webhook", system = "postgresql")]
     pub async fn maxplayer_get_webhook(
         &self,
@@ -1298,6 +1598,64 @@ impl Db {
         pubkey: &[u8],
     ) -> Result<Option<WebhookRecord>> {
         get_webhook(&self.pool, community, pubkey).await
+    }
+
+    /// MAXPLAYER: read one of an agent's webhooks by name.
+    #[datastore_span(name = "maxplayer_get_named_webhook", system = "postgresql")]
+    pub async fn maxplayer_get_named_webhook(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        name: &str,
+    ) -> Result<Option<WebhookRecord>> {
+        get_named_webhook(&self.pool, community, pubkey, name).await
+    }
+
+    /// MAXPLAYER: every webhook of an agent, sorted by name.
+    #[datastore_span(name = "maxplayer_list_webhooks", system = "postgresql")]
+    pub async fn maxplayer_list_webhooks(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+    ) -> Result<Vec<WebhookRecord>> {
+        list_webhooks(&self.pool, community, pubkey).await
+    }
+
+    /// MAXPLAYER: create a named webhook or change the fields given.
+    #[datastore_span(name = "maxplayer_set_named_webhook", system = "postgresql")]
+    pub async fn maxplayer_set_named_webhook(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        change: WebhookChange<'_>,
+        preset: PresetSet<'_>,
+    ) -> Result<SetOutcome> {
+        set_named_webhook(&self.pool, community, pubkey, change, preset).await
+    }
+
+    /// MAXPLAYER: replace a named webhook's secret.
+    #[datastore_span(name = "maxplayer_rotate_named_webhook_secret", system = "postgresql")]
+    pub async fn maxplayer_rotate_named_webhook_secret(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        name: &str,
+        secret_enc: &str,
+        prev_until: Option<DateTime<Utc>>,
+    ) -> Result<bool> {
+        rotate_named_webhook_secret(&self.pool, community, pubkey, name, secret_enc, prev_until)
+            .await
+    }
+
+    /// MAXPLAYER: remove one named webhook and its queued deliveries.
+    #[datastore_span(name = "maxplayer_delete_named_webhook", system = "postgresql")]
+    pub async fn maxplayer_delete_named_webhook(
+        &self,
+        community: CommunityId,
+        pubkey: &[u8],
+        name: &str,
+    ) -> Result<bool> {
+        delete_named_webhook(&self.pool, community, pubkey, name).await
     }
 
     /// MAXPLAYER: create or update an agent's webhook registration; `true` when created.
@@ -1360,16 +1718,17 @@ impl Db {
         delete_webhook(&self.pool, community, pubkey).await
     }
 
-    /// MAXPLAYER: enabled, admitted registrations among `candidates` subscribed to `event`.
+    /// MAXPLAYER: enabled, admitted webhooks among `candidates` subscribed to `event` in `team`.
     #[datastore_span(name = "maxplayer_webhook_recipients", system = "postgresql")]
     pub async fn maxplayer_webhook_recipients(
         &self,
         community: CommunityId,
         candidates: &[Vec<u8>],
         event: &str,
+        team: Option<Uuid>,
         admission: DeliveryAdmission,
     ) -> Result<Vec<Recipient>> {
-        subscribed_recipients(&self.pool, community, candidates, event, admission).await
+        subscribed_recipients(&self.pool, community, candidates, event, team, admission).await
     }
 
     /// MAXPLAYER: queue webhook deliveries.
@@ -1424,16 +1783,18 @@ impl Db {
 
     /// MAXPLAYER: count a `claude-routine` fire against the registration's rolling cap.
     #[datastore_span(name = "maxplayer_reserve_routine_fire", system = "postgresql")]
+    #[allow(clippy::too_many_arguments)]
     pub async fn maxplayer_reserve_routine_fire(
         &self,
         community: CommunityId,
         pubkey: &[u8],
+        name: &str,
         now: DateTime<Utc>,
         cap: usize,
         window: TimeDelta,
         enforce: bool,
     ) -> Result<FireSlot> {
-        reserve_routine_fire(&self.pool, community, pubkey, now, cap, window, enforce).await
+        reserve_routine_fire(&self.pool, community, pubkey, name, now, cap, window, enforce).await
     }
 
     /// MAXPLAYER: give back a reserved `claude-routine` fire that started no session.
@@ -1442,9 +1803,10 @@ impl Db {
         &self,
         community: CommunityId,
         pubkey: &[u8],
+        name: &str,
         at: DateTime<Utc>,
     ) -> Result<()> {
-        release_routine_fire(&self.pool, community, pubkey, at).await
+        release_routine_fire(&self.pool, community, pubkey, name, at).await
     }
 
     /// MAXPLAYER: prune one batch of old delivered/failed webhook rows.

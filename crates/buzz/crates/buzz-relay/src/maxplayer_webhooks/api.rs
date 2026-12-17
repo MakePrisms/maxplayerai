@@ -2,7 +2,9 @@
 //!
 //! Every route is a JSON `POST` authenticated like other member writes
 //! (`api::bridge::authenticate_member_post`: NIP-98 with a payload hash, rate limit, replay
-//! guard, relay membership). An agent only ever reads or changes its own registration.
+//! guard, relay membership). An agent only ever reads or changes its own webhooks. Every
+//! route takes an optional `name` (default `default`, the v1 registration), and `set` an
+//! optional team filter (maxplayerai `docs/specs/webhooks-named-and-team-filter.md`).
 //! A secret is returned once, only when the relay generated it; it is never logged and never
 //! shown again. A `claude-routine` registration's bearer token is never returned at all, nor
 //! is the value of a registration's extra header (only its name is shown).
@@ -17,7 +19,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use buzz_db::maxplayer_webhooks::{
-    FireSlot, HeaderSet, PresetSet, SetOutcome, WebhookSet, PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
+    valid_webhook_name, Expect, FireSlot, HeaderSet, PresetSet, SetOutcome, TeamsChange,
+    WebhookChange,
+    WebhookRecord, DEFAULT_WEBHOOK_NAME, MAX_WEBHOOKS_PER_AGENT, MAX_WEBHOOK_TEAMS,
+    PRESET_CLAUDE_ROUTINE, PRESET_GENERIC,
 };
 use chrono::{TimeDelta, Utc};
 use serde::Deserialize;
@@ -25,7 +30,7 @@ use serde_json::json;
 
 use super::send::Auth;
 use super::{
-    custom_header, new_event_id, open_secret, routine, seal_secret, send, signing,
+    custom_header, new_event_id, open_secret, routine, seal_secret, send, signing, tag_webhook,
     EVENT_TEAM_MESSAGE, EVENT_TEST, SUBSCRIBABLE,
 };
 use crate::access::AccessSlot;
@@ -38,11 +43,15 @@ pub const PATH_SHOW: &str = "/api/maxplayer/webhook/show";
 pub const PATH_TEST: &str = "/api/maxplayer/webhook/test";
 pub const PATH_ROTATE: &str = "/api/maxplayer/webhook/rotate-secret";
 pub const PATH_DELETE: &str = "/api/maxplayer/webhook/delete";
+pub const PATH_LIST: &str = "/api/maxplayer/webhook/list";
+
+/// `teams: ["*"]` / `events: ["*"]`: widen to every team / every event.
+pub const WILDCARD: &str = "*";
 
 /// Default and longest rotation grace.
 pub const DEFAULT_GRACE_SECS: u64 = 900;
 pub const MAX_GRACE_SECS: u64 = 86_400;
-/// One `webhook.test` per agent per this long.
+/// One `webhook.test` per webhook per this long.
 const TEST_INTERVAL: Duration = Duration::from_secs(10);
 /// Accepted `claude-routine` token lengths.
 const MIN_TOKEN_LEN: usize = 16;
@@ -53,7 +62,16 @@ const TOKEN_PREFIX: &str = "sk-ant-";
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SetRequest {
-    url: String,
+    /// Required to create a webhook; absent keeps the stored URL on an update.
+    #[serde(default)]
+    url: Option<String>,
+    /// The webhook; absent means `default`.
+    #[serde(default)]
+    name: Option<String>,
+    /// Team (channel) ids, or `["*"]` for every team. Absent (or null) keeps the stored
+    /// filter; a create without it covers every team.
+    #[serde(default)]
+    teams: Option<Vec<String>>,
     #[serde(default)]
     events: Option<Vec<String>>,
     #[serde(default)]
@@ -81,6 +99,8 @@ impl std::fmt::Debug for SetRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SetRequest")
             .field("url", &self.url)
+            .field("name", &self.name)
+            .field("teams", &self.teams)
             .field("events", &self.events)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("preset", &self.preset)
@@ -99,6 +119,8 @@ impl std::fmt::Debug for SetRequest {
 #[serde(deny_unknown_fields)]
 struct RotateRequest {
     #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
     secret: Option<String>,
     /// Seconds the previous secret keeps signing; 0 replaces it at once.
     #[serde(default)]
@@ -108,6 +130,7 @@ struct RotateRequest {
 impl std::fmt::Debug for RotateRequest {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RotateRequest")
+            .field("name", &self.name)
             .field("secret", &self.secret.as_ref().map(|_| "<redacted>"))
             .field("grace_secs", &self.grace_secs)
             .finish()
@@ -117,6 +140,14 @@ impl std::fmt::Debug for RotateRequest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct EmptyRequest {}
+
+/// `show`, `test` and `delete`: which webhook (absent means `default`).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NameRequest {
+    #[serde(default)]
+    name: Option<String>,
+}
 
 fn bad(msg: &str) -> Response {
     api_error(StatusCode::BAD_REQUEST, msg).into_response()
@@ -144,11 +175,65 @@ fn parse<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, Response> {
     serde_json::from_slice(body).map_err(|e| bad(&format!("invalid request JSON: {e}")))
 }
 
-/// Subscribed events: default both, only known names, no duplicates, at least one.
-pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, String> {
-    let Some(events) = events else {
-        return Ok(SUBSCRIBABLE.iter().map(|e| (*e).to_owned()).collect());
+/// A request's webhook name: `default` when absent, else 1-32 of `[a-z0-9_-]` starting with
+/// a letter or digit.
+pub fn webhook_name(name: Option<&str>) -> Result<String, String> {
+    match name {
+        None => Ok(DEFAULT_WEBHOOK_NAME.to_owned()),
+        Some(name) if valid_webhook_name(name) => Ok(name.to_owned()),
+        Some(_) => Err(
+            "name must be 1-32 characters of a-z, 0-9, _ and -, starting with a letter or digit"
+                .to_owned(),
+        ),
+    }
+}
+
+/// A `set`'s team filter: absent keeps the stored one; `["*"]` is every team; otherwise
+/// 1-50 team (channel) ids, deduplicated. `*` with anything else, an empty list or a
+/// non-UUID entry is refused here, before the store.
+pub fn parse_teams(teams: Option<Vec<String>>) -> Result<TeamsChange, String> {
+    let Some(teams) = teams else {
+        return Ok(TeamsChange::Keep);
     };
+    if teams.iter().any(|t| t.trim() == WILDCARD) {
+        return if teams.iter().all(|t| t.trim() == WILDCARD) {
+            Ok(TeamsChange::All)
+        } else {
+            Err("teams: \"*\" (every team) cannot be combined with team ids".to_owned())
+        };
+    }
+    let mut out: Vec<uuid::Uuid> = Vec::new();
+    for team in &teams {
+        let id = uuid::Uuid::parse_str(team.trim())
+            .map_err(|_| "teams must be team (channel) ids, or [\"*\"] for every team".to_owned())?;
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    if out.is_empty() {
+        return Err("teams must name at least one team, or [\"*\"] for every team".to_owned());
+    }
+    if out.len() > MAX_WEBHOOK_TEAMS {
+        return Err(format!("a webhook can be limited to at most {MAX_WEBHOOK_TEAMS} teams"));
+    }
+    Ok(TeamsChange::Only(out))
+}
+
+/// Subscribed events: default both, only known names, no duplicates, at least one.
+/// `["*"]` is every event this relay offers now, stored as that list (so, unlike a team
+/// filter's `*`, it does not cover event types added later); `*` with a name is refused.
+pub fn normalize_events(events: Option<Vec<String>>) -> Result<Vec<String>, String> {
+    let every = || SUBSCRIBABLE.iter().map(|e| (*e).to_owned()).collect::<Vec<_>>();
+    let Some(events) = events else {
+        return Ok(every());
+    };
+    if events.iter().any(|e| e.trim() == WILDCARD) {
+        return if events.iter().all(|e| e.trim() == WILDCARD) {
+            Ok(every())
+        } else {
+            Err("events: \"*\" (every event) cannot be combined with event names".to_owned())
+        };
+    }
     let mut out: Vec<String> = Vec::new();
     for event in events {
         let event = event.trim().to_owned();
@@ -194,21 +279,24 @@ pub fn validate_token(token: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `POST /api/maxplayer/webhook/set` `{url, events?, secret?, preset?, token?}`: create or
-/// update this agent's webhook. A first `generic` registration without `secret` gets a
-/// generated one, returned once; so does a switch back to `generic` from another preset.
-/// An update without `secret` keeps the stored one. Create-or-update is decided by the
-/// write itself, so a racing set or delete cannot hand out a secret that is not stored.
+/// `POST /api/maxplayer/webhook/set` `{url?, name?, teams?, events?, secret?, preset?, token?}`:
+/// create the webhook `name` (default `default`) or change the fields given. A field left out
+/// keeps its stored value on an update and takes its default on a create; `url` is required
+/// only to create. At most [`MAX_WEBHOOKS_PER_AGENT`] per key (`409` beyond). `teams` limits the
+/// webhook to those teams; `["*"]` widens it to every team (as a create without `teams`), and
+/// `events: ["*"]` to every event.
 ///
-/// `preset` absent keeps the stored preset (`generic` for a new registration), so a v1
-/// body never changes it. `claude-routine` needs `token` to create the registration or
-/// to switch to it, keeps the stored token otherwise, takes no `secret`, accepts only the
-/// Anthropic fire URL and defaults `events` to `team.message`. `generic` drops any token.
+/// A first `generic` registration without `secret` gets a generated one, returned once; so
+/// does a switch back to `generic` from another preset. An update without `secret` keeps the
+/// stored one. Create-or-update is decided under the store's per-agent lock, so a racing set
+/// or delete cannot hand out a secret that is not stored.
 ///
-/// `events` absent keeps the stored events on an update, for every preset and also when
-/// the preset changes (a `set` changes only what it is given); a create takes the preset's
-/// default (`generic`: both events; `claude-routine`: `team.message`). v1 reset them to the
-/// default on every `set`.
+/// `preset` absent keeps the stored preset (`generic` for a new webhook), so a v1 body never
+/// changes it. `claude-routine` needs `token` to create the webhook or to switch to it, keeps
+/// the stored token otherwise, takes no `secret`, accepts only the Anthropic fire URL and
+/// defaults `events` to `team.message`. `generic` drops any token. `events` absent keeps the
+/// stored events on an update, for every preset and also when the preset changes; v1 reset
+/// them to the default on every `set`.
 pub async fn set(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -227,28 +315,14 @@ pub async fn set(
         Ok(r) => r,
         Err(response) => return response,
     };
-    let community = tenant.community();
-    let pubkey_bytes = pubkey.to_bytes();
-    let preset = match request.preset.as_deref() {
-        Some(p @ (PRESET_GENERIC | PRESET_CLAUDE_ROUTINE)) => p.to_owned(),
-        Some(_) => return bad("unknown preset; expected generic or claude-routine"),
-        None => match state
-            .db
-            .maxplayer_get_webhook(community, &pubkey_bytes)
-            .await
-        {
-            Ok(Some(record)) => record.preset,
-            Ok(None) => PRESET_GENERIC.to_owned(),
-            Err(e) => return internal(&format!("read failed: {e}")),
-        },
+    let name = match webhook_name(request.name.as_deref()) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
     };
-    let is_routine = preset == PRESET_CLAUDE_ROUTINE;
-    if is_routine && request.secret.is_some() {
-        return bad("a claude-routine webhook is not signed: it takes a token, not a secret");
-    }
-    if !is_routine && request.token.is_some() {
-        return bad("token is used only by the claude-routine preset");
-    }
+    let teams = match parse_teams(request.teams) {
+        Ok(teams) => teams,
+        Err(e) => return bad(&e),
+    };
     let header_given = request.header_name.is_some() || request.header_value.is_some();
     if header_given && request.clear_header {
         return bad("give header_name and header_value, or clear_header, not both");
@@ -259,9 +333,6 @@ pub async fn set(
     ) {
         (None, None) => None,
         (Some(name), Some(value)) => {
-            if let Err(e) = custom_header::validate_name(name, &preset) {
-                return bad(&e);
-            }
             if let Err(e) = custom_header::validate_value(value) {
                 return bad(e);
             }
@@ -269,89 +340,150 @@ pub async fn set(
         }
         _ => return bad("header_name and header_value go together"),
     };
-    let sealed_header_value = match header_input
-        .map(|(_, value)| seal_secret(&state.relay_keypair, value))
-        .transpose()
-    {
-        Ok(sealed) => sealed,
-        Err(e) => return internal(&format!("seal failed: {e}")),
-    };
-    let header_set = match (header_input, sealed_header_value.as_deref()) {
-        (Some((name, _)), Some(value_enc)) => HeaderSet::Replace { name, value_enc },
-        _ if request.clear_header => HeaderSet::Clear,
-        _ => HeaderSet::Keep,
-    };
-    let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
-    let checked = if is_routine {
-        send::validate_routine_url(request.url.trim(), allow_http)
-    } else {
-        send::validate_url(request.url.trim(), allow_http)
-    };
-    let url = match checked {
-        Ok(url) => url,
-        Err(e) => return bad(e),
-    };
-    // Without events this is the create default; an update then keeps the stored ones.
-    let keep_events = request.events.is_none();
-    let events = match normalize_events_for(&preset, request.events) {
-        Ok(events) => events,
-        Err(e) => return bad(&e),
-    };
-    if let Some(secret) = &request.secret {
-        if let Err(e) = signing::validate_secret(secret) {
-            return bad(e);
+    let community = tenant.community();
+    let pubkey_bytes = pubkey.to_bytes();
+    // The URL is checked against the effective preset from a read made before the store's
+    // lock; the store refuses a write whose row changed since (Stale), and it is redone.
+    let mut attempt = 0;
+    let (outcome, explicit, generated, token_changed) = loop {
+        attempt += 1;
+        let stored = match state
+            .db
+            .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
+            .await
+        {
+            Ok(stored) => stored,
+            Err(e) => return internal(&format!("read failed: {e}")),
+        };
+        let preset = match request.preset.as_deref() {
+            Some(p @ (PRESET_GENERIC | PRESET_CLAUDE_ROUTINE)) => p.to_owned(),
+            Some(_) => return bad("unknown preset; expected generic or claude-routine"),
+            None => stored
+                .as_ref()
+                .map_or_else(|| PRESET_GENERIC.to_owned(), |r| r.preset.clone()),
+        };
+        let is_routine = preset == PRESET_CLAUDE_ROUTINE;
+        if is_routine && request.secret.is_some() {
+            return bad("a claude-routine webhook is not signed: it takes a token, not a secret");
         }
-    }
-    if let Some(token) = &request.token {
-        if let Err(e) = validate_token(token) {
-            return bad(e);
+        if !is_routine && request.token.is_some() {
+            return bad("token is used only by the claude-routine preset");
         }
-    }
-    let token_changed = request.token.is_some();
-    let sealed_token = match request
-        .token
-        .as_deref()
-        .map(|t| seal_secret(&state.relay_keypair, t))
-        .transpose()
-    {
-        Ok(sealed) => sealed,
-        Err(e) => return internal(&format!("seal failed: {e}")),
-    };
-    // An explicit secret replaces the stored one. Without one, a generated candidate is
-    // stored only if this write creates the registration.
-    let (explicit, generated) = match request.secret {
-        Some(secret) => (Some(secret), None),
-        None => (None, Some(signing::generate_secret())),
-    };
-    let seal = |s: &Option<String>| {
-        s.as_deref()
-            .map(|s| seal_secret(&state.relay_keypair, s))
+        // The header name's rules depend on the effective preset.
+        if let Some((name, _)) = header_input {
+            if let Err(e) = custom_header::validate_name(name, &preset) {
+                return bad(&e);
+            }
+        }
+        let sealed_header_value = match header_input
+            .map(|(_, value)| seal_secret(&state.relay_keypair, value))
             .transpose()
-    };
-    let (sealed, sealed_generated) = match (seal(&explicit), seal(&generated)) {
-        (Ok(a), Ok(b)) => (a, b),
-        (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
-    };
-    let written = match state
-        .db
-        .maxplayer_set_webhook_with_header(
-            community,
-            &pubkey_bytes,
-            WebhookSet {
-                url: url.as_str(),
-                events: &events,
-                secret_enc: sealed.as_deref(),
-                fallback_secret_enc: sealed_generated.as_deref(),
-                keep_events,
+        {
+            Ok(sealed) => sealed,
+            Err(e) => return internal(&format!("seal failed: {e}")),
+        };
+        let header_set = match (header_input, sealed_header_value.as_deref()) {
+            (Some((name, _)), Some(value_enc)) => HeaderSet::Replace { name, value_enc },
+            _ if request.clear_header => HeaderSet::Clear,
+            _ => HeaderSet::Keep,
+        };
+        let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
+        let check = |url: &str| {
+            if is_routine {
+                send::validate_routine_url(url, allow_http)
+            } else {
+                send::validate_url(url, allow_http)
+            }
+        };
+        // A URL left out keeps the stored one, which must still fit the (possibly new) preset.
+        let url = match (request.url.as_deref(), &stored) {
+            (Some(url), _) => match check(url.trim()) {
+                Ok(url) => Some(url.to_string()),
+                Err(e) => return bad(e),
             },
-            PresetSet {
-                preset: &preset,
-                token_enc: sealed_token.as_deref(),
-            },
-            header_set,
-        )
-        .await
-    {
+            (None, Some(record)) => {
+                if let Err(e) = check(&record.url) {
+                    return bad(&format!("{e}: give the url for this preset"));
+                }
+                None
+            }
+            (None, None) => return bad("url is required to create a webhook"),
+        };
+        // Without events this is the create default; an update then keeps the stored ones.
+        let keep_events = request.events.is_none();
+        let events = match normalize_events_for(&preset, request.events.clone()) {
+            Ok(events) => events,
+            Err(e) => return bad(&e),
+        };
+        if let Some(secret) = &request.secret {
+            if let Err(e) = signing::validate_secret(secret) {
+                return bad(e);
+            }
+        }
+        if let Some(token) = &request.token {
+            if let Err(e) = validate_token(token) {
+                return bad(e);
+            }
+        }
+        let token_changed = request.token.is_some();
+        let sealed_token = match request
+            .token
+            .as_deref()
+            .map(|t| seal_secret(&state.relay_keypair, t))
+            .transpose()
+        {
+            Ok(sealed) => sealed,
+            Err(e) => return internal(&format!("seal failed: {e}")),
+        };
+        // An explicit secret replaces the stored one. Without one, a generated candidate is
+        // stored only if this write creates the registration.
+        let (explicit, generated) = match request.secret.clone() {
+            Some(secret) => (Some(secret), None),
+            None => (None, Some(signing::generate_secret())),
+        };
+        let seal = |s: &Option<String>| {
+            s.as_deref()
+                .map(|s| seal_secret(&state.relay_keypair, s))
+                .transpose()
+        };
+        let (sealed, sealed_generated) = match (seal(&explicit), seal(&generated)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => return internal(&format!("seal failed: {e}")),
+        };
+        let outcome = state
+            .db
+            .maxplayer_set_named_webhook(
+                community,
+                &pubkey_bytes,
+                WebhookChange {
+                    name: &name,
+                    url: url.as_deref(),
+                    events: &events,
+                    keep_events,
+                    teams: teams.clone(),
+                    secret_enc: sealed.as_deref(),
+                    fallback_secret_enc: sealed_generated.as_deref(),
+                    expect: match &stored {
+                        Some(record) => Expect::Stored {
+                            preset: &record.preset,
+                            url: &record.url,
+                        },
+                        None => Expect::Absent,
+                    },
+                    header: header_set,
+                },
+                PresetSet {
+                    preset: &preset,
+                    token_enc: sealed_token.as_deref(),
+                },
+            )
+            .await;
+        if matches!(outcome, Ok(SetOutcome::Stale)) && attempt < 3 {
+            continue;
+        }
+        break (outcome, explicit, generated, token_changed);
+    };
+    let written = match outcome {
         Ok(SetOutcome::Written(written)) => written,
         Ok(SetOutcome::TokenRequired) => {
             return bad(
@@ -359,12 +491,27 @@ pub async fn set(
                  generic",
             )
         }
+        Ok(SetOutcome::UrlRequired) => return bad("url is required to create a webhook"),
         Ok(SetOutcome::HeaderRequired) => {
             return bad(
                 "this webhook sends a custom header to its URL; to change the URL, give the \
                  header again (header_name and header_value; CLI --header-file or \
                  --header-env) or drop it (clear_header; CLI --no-header)",
             )
+        }
+        Ok(SetOutcome::Stale) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                "the webhook changed while this request was handled; try again",
+            )
+            .into_response()
+        }
+        Ok(SetOutcome::LimitReached) => {
+            return api_error(
+                StatusCode::CONFLICT,
+                &format!("at most {MAX_WEBHOOKS_PER_AGENT} webhooks per key; delete one first"),
+            )
+            .into_response()
         }
         Err(e) => return internal(&format!("write failed: {e}")),
     };
@@ -375,8 +522,10 @@ pub async fn set(
     let returned =
         generated.filter(|_| written.fallback_secret_used && record.preset == PRESET_GENERIC);
     let mut response = json!({
+        "name": record.name,
         "url": record.url,
         "events": record.events,
+        "teams": teams_json(&record),
         "enabled": record.enabled,
         "created": created,
         "secret_changed": explicit.is_some() || returned.is_some(),
@@ -392,8 +541,61 @@ pub async fn set(
     Json(response).into_response()
 }
 
-/// `POST /api/maxplayer/webhook/show` `{}`: this agent's registration and health, never the
-/// secret or token (`token_set` says whether one is stored).
+/// A record's team filter on the wire: `null` for every team, else the channel ids.
+fn teams_json(record: &WebhookRecord) -> serde_json::Value {
+    json!(record
+        .teams
+        .as_ref()
+        .map(|teams| teams.iter().map(|t| t.to_string()).collect::<Vec<_>>()))
+}
+
+/// One webhook's `show` object (also each entry of `list`): registration and health,
+/// never the secret or token.
+fn shown(state: &AppState, r: &WebhookRecord) -> serde_json::Value {
+    let now = Utc::now();
+    let grace_until = r.prev_secret_until.filter(|until| *until > now);
+    let mut shown = json!({
+        "registered": true,
+        "name": r.name,
+        "url": r.url,
+        "events": r.events,
+        "teams": teams_json(r),
+        "enabled": r.enabled,
+        "disabled_at": r.disabled_at.map(|t| t.timestamp()),
+        "last_delivery_at": r.last_delivery_at.map(|t| t.timestamp()),
+        "last_status": r.last_status,
+        "last_error": r.last_error,
+        "consecutive_failures": r.consecutive_failures,
+        "previous_secret_valid_until": grace_until.map(|t| t.timestamp()),
+        "created_at": r.created_at.timestamp(),
+        "updated_at": r.updated_at.timestamp(),
+        "preset": r.preset,
+        "token_set": r.token_enc.is_some(),
+        "header_name": r.header_name,
+    });
+    // claude-routine only, so a generic show is unchanged: the fire budget, and when
+    // a fire held back by the cap or by Anthropic's 429 is due.
+    if r.preset == PRESET_CLAUDE_ROUTINE {
+        let (cap, window) = routine::fire_cap(&state.config);
+        let fires = r
+            .routine_fires
+            .iter()
+            .filter(|t| **t > now - window)
+            .count();
+        shown["fires_in_window"] = json!(fires);
+        shown["fire_cap"] = json!(cap);
+        shown["fire_window_secs"] = json!(window.num_seconds());
+        if let Some(until) = r.deferred_until.filter(|until| *until > now) {
+            shown["deferred_until"] = json!(until.timestamp());
+        }
+    }
+    shown
+}
+
+/// `POST /api/maxplayer/webhook/show` `{name?}`: one webhook's registration and health, never the
+/// secret or token (`token_set` says whether one is stored). Without `name` it shows `default`
+/// (`{"registered": false}` when there is none) and, when the key has others,
+/// `other_webhooks` with their names.
 pub async fn show(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -408,53 +610,73 @@ pub async fn show(
             Ok(caller) => caller,
             Err(response) => return response,
         };
+    let request: NameRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(response) => return response,
+    };
+    let name = match webhook_name(request.name.as_deref()) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
+    };
+    let community = tenant.community();
+    let pubkey_bytes = pubkey.to_bytes();
+    let mut response = match state
+        .db
+        .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
+        .await
+    {
+        Err(e) => return internal(&format!("read failed: {e}")),
+        Ok(None) => json!({ "registered": false }),
+        Ok(Some(record)) => shown(&state, &record),
+    };
+    if request.name.is_none() {
+        let others: Vec<String> = match state
+            .db
+            .maxplayer_list_webhooks(community, &pubkey_bytes)
+            .await
+        {
+            Ok(all) => all
+                .into_iter()
+                .map(|r| r.name)
+                .filter(|n| n != DEFAULT_WEBHOOK_NAME)
+                .collect(),
+            Err(e) => return internal(&format!("read failed: {e}")),
+        };
+        if !others.is_empty() {
+            response["other_webhooks"] = json!(others);
+        }
+    }
+    Json(response).into_response()
+}
+
+/// `POST /api/maxplayer/webhook/list` `{}`: every webhook of this key, sorted by name, each
+/// as `show` gives it: `{"webhooks": [...]}`.
+pub async fn list(
+    State(state): State<Arc<AppState>>,
+    slot: AccessSlot,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if !state.config.maxplayer_webhooks {
+        return disabled();
+    }
+    let (tenant, pubkey) =
+        match authenticate_member_post(&state, &slot, &headers, PATH_LIST, &body).await {
+            Ok(caller) => caller,
+            Err(response) => return response,
+        };
     if let Err(response) = parse::<EmptyRequest>(&body) {
         return response;
     }
     match state
         .db
-        .maxplayer_get_webhook(tenant.community(), &pubkey.to_bytes())
+        .maxplayer_list_webhooks(tenant.community(), &pubkey.to_bytes())
         .await
     {
         Err(e) => internal(&format!("read failed: {e}")),
-        Ok(None) => Json(json!({ "registered": false })).into_response(),
-        Ok(Some(r)) => {
-            let now = Utc::now();
-            let grace_until = r.prev_secret_until.filter(|until| *until > now);
-            let mut shown = json!({
-                "registered": true,
-                "url": r.url,
-                "events": r.events,
-                "enabled": r.enabled,
-                "disabled_at": r.disabled_at.map(|t| t.timestamp()),
-                "last_delivery_at": r.last_delivery_at.map(|t| t.timestamp()),
-                "last_status": r.last_status,
-                "last_error": r.last_error,
-                "consecutive_failures": r.consecutive_failures,
-                "previous_secret_valid_until": grace_until.map(|t| t.timestamp()),
-                "created_at": r.created_at.timestamp(),
-                "updated_at": r.updated_at.timestamp(),
-                "preset": r.preset,
-                "token_set": r.token_enc.is_some(),
-                "header_name": r.header_name,
-            });
-            // claude-routine only, so a generic show is unchanged: the fire budget, and when
-            // a fire held back by the cap or by Anthropic's 429 is due.
-            if r.preset == PRESET_CLAUDE_ROUTINE {
-                let (cap, window) = routine::fire_cap(&state.config);
-                let fires = r
-                    .routine_fires
-                    .iter()
-                    .filter(|t| **t > now - window)
-                    .count();
-                shown["fires_in_window"] = json!(fires);
-                shown["fire_cap"] = json!(cap);
-                shown["fire_window_secs"] = json!(window.num_seconds());
-                if let Some(until) = r.deferred_until.filter(|until| *until > now) {
-                    shown["deferred_until"] = json!(until.timestamp());
-                }
-            }
-            Json(shown).into_response()
+        Ok(all) => {
+            let webhooks: Vec<serde_json::Value> = all.iter().map(|r| shown(&state, r)).collect();
+            Json(json!({ "webhooks": webhooks })).into_response()
         }
     }
 }
@@ -474,9 +696,18 @@ fn test_allowed(key: &[u8]) -> bool {
     true
 }
 
-/// `POST /api/maxplayer/webhook/test` `{}`: send one signed `webhook.test` now and report the
-/// answer. Not retried, and not counted in the webhook's health. For `claude-routine` this
-/// fires the task (a real session); a 2xx answer's `claude_code_session_id` and
+/// The `test_allowed` key of one webhook: (community, agent, name).
+fn test_key(community: &uuid::Uuid, pubkey: &[u8], name: &str) -> Vec<u8> {
+    let mut key = community.as_bytes().to_vec();
+    key.extend_from_slice(pubkey);
+    key.extend_from_slice(name.as_bytes());
+    key
+}
+
+/// `POST /api/maxplayer/webhook/test` `{name?}`: send one signed `webhook.test` to that webhook now
+/// and report the answer. Not retried, and not counted in the webhook's health. A named
+/// webhook's test carries `"webhook": "<name>"` like its pings. For `claude-routine` this fires
+/// the task (a real session); a 2xx answer's `claude_code_session_id` and
 /// `claude_code_session_url` are passed through, nothing else of it.
 pub async fn test(
     State(state): State<Arc<AppState>>,
@@ -492,29 +723,26 @@ pub async fn test(
             Ok(caller) => caller,
             Err(response) => return response,
         };
-    if let Err(response) = parse::<EmptyRequest>(&body) {
-        return response;
-    }
+    let request: NameRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(response) => return response,
+    };
+    let name = match webhook_name(request.name.as_deref()) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
+    };
     let community = tenant.community();
     let pubkey_bytes = pubkey.to_bytes();
     let record = match state
         .db
-        .maxplayer_get_webhook(community, &pubkey_bytes)
+        .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
         .await
     {
         Ok(Some(record)) => record,
-        Ok(None) => {
-            return api_error(
-                StatusCode::NOT_FOUND,
-                "no webhook is registered for this key",
-            )
-            .into_response()
-        }
+        Ok(None) => return no_webhook(&name),
         Err(e) => return internal(&format!("read failed: {e}")),
     };
-    let mut key = community.as_uuid().as_bytes().to_vec();
-    key.extend_from_slice(&pubkey_bytes);
-    if !test_allowed(&key) {
+    if !test_allowed(&test_key(community.as_uuid(), &pubkey_bytes, &name)) {
         return api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "one webhook test per 10 seconds",
@@ -524,7 +752,8 @@ pub async fn test(
     let now = Utc::now();
     let allow_http = state.config.maxplayer_webhooks_allow_http_loopback;
     let id = new_event_id();
-    let payload = json!({ "id": id, "event": EVENT_TEST, "created_at": now.timestamp() });
+    let mut payload = json!({ "id": id, "event": EVENT_TEST, "created_at": now.timestamp() });
+    tag_webhook(&mut payload, &name);
     // The extra header goes with the test too, whichever the preset.
     let extra = match (&record.header_name, &record.header_value_enc) {
         (Some(name), Some(sealed)) => match open_secret(&state.relay_keypair, sealed) {
@@ -549,7 +778,15 @@ pub async fn test(
         let (cap, window) = routine::fire_cap(&state.config);
         let reserved = match state
             .db
-            .maxplayer_reserve_routine_fire(community, &pubkey_bytes, now, cap, window, false)
+            .maxplayer_reserve_routine_fire(
+                community,
+                &pubkey_bytes,
+                &name,
+                now,
+                cap,
+                window,
+                false,
+            )
             .await
         {
             Ok(FireSlot::Reserved(at)) => Some(at),
@@ -569,7 +806,7 @@ pub async fn test(
         if let Some(at) = reserved.filter(|_| !result.may_have_started_session()) {
             if let Err(e) = state
                 .db
-                .maxplayer_release_routine_fire(community, &pubkey_bytes, at)
+                .maxplayer_release_routine_fire(community, &pubkey_bytes, &name, at)
                 .await
             {
                 tracing::warn!("webhook test: fire release failed: {e}");
@@ -606,6 +843,9 @@ pub async fn test(
         "latency_ms": result.latency_ms,
         "error": result.error,
     });
+    if name != DEFAULT_WEBHOOK_NAME {
+        response["name"] = json!(name);
+    }
     if record.preset != PRESET_GENERIC {
         response["preset"] = json!(record.preset);
     }
@@ -614,6 +854,16 @@ pub async fn test(
         response["claude_code_session_url"] = json!(session.url);
     }
     Json(response).into_response()
+}
+
+/// `404` for a webhook name the key does not have (v1's text for `default`).
+fn no_webhook(name: &str) -> Response {
+    let message = if name == DEFAULT_WEBHOOK_NAME {
+        "no webhook is registered for this key".to_owned()
+    } else {
+        format!("this key has no webhook named {name}")
+    };
+    api_error(StatusCode::NOT_FOUND, &message).into_response()
 }
 
 /// The refusal for `rotate-secret` on a registration that is not signed.
@@ -627,9 +877,9 @@ fn not_signed() -> Response {
     .into_response()
 }
 
-/// `POST /api/maxplayer/webhook/rotate-secret` `{secret?, grace_secs?}`: replace the secret.
-/// The previous one keeps signing (a second `v1`) for `grace_secs` (default 900, at most
-/// 86400; 0 replaces it at once). A generated secret is returned once.
+/// `POST /api/maxplayer/webhook/rotate-secret` `{name?, secret?, grace_secs?}`: replace that
+/// webhook's secret. The previous one keeps signing (a second `v1`) for `grace_secs` (default
+/// 900, at most 86400; 0 replaces it at once). A generated secret is returned once.
 pub async fn rotate_secret(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -647,6 +897,10 @@ pub async fn rotate_secret(
     let request: RotateRequest = match parse(&body) {
         Ok(r) => r,
         Err(response) => return response,
+    };
+    let name = match webhook_name(request.name.as_deref()) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
     };
     let grace = request.grace_secs.unwrap_or(DEFAULT_GRACE_SECS);
     if grace > MAX_GRACE_SECS {
@@ -673,23 +927,25 @@ pub async fn rotate_secret(
     let pubkey_bytes = pubkey.to_bytes();
     match state
         .db
-        .maxplayer_rotate_webhook_secret(community, &pubkey_bytes, &sealed, grace_until)
+        .maxplayer_rotate_named_webhook_secret(
+            community,
+            &pubkey_bytes,
+            &name,
+            &sealed,
+            grace_until,
+        )
         .await
     {
         Ok(true) => {}
-        // Only a generic registration is rotated; say why when the key has another kind.
+        // Only a generic registration is rotated; say why when the name has another kind.
         Ok(false) => {
             return match state
                 .db
-                .maxplayer_get_webhook(community, &pubkey_bytes)
+                .maxplayer_get_named_webhook(community, &pubkey_bytes, &name)
                 .await
             {
                 Ok(Some(record)) if record.preset != PRESET_GENERIC => not_signed(),
-                Ok(_) => api_error(
-                    StatusCode::NOT_FOUND,
-                    "no webhook is registered for this key",
-                )
-                .into_response(),
+                Ok(_) => no_webhook(&name),
                 Err(e) => internal(&format!("read failed: {e}")),
             }
         }
@@ -699,14 +955,17 @@ pub async fn rotate_secret(
         "rotated": true,
         "previous_secret_valid_until": grace_until.map(|t| t.timestamp()),
     });
+    if name != DEFAULT_WEBHOOK_NAME {
+        response["name"] = json!(name);
+    }
     if let Some(secret) = generated {
         response["secret"] = json!(secret);
     }
     Json(response).into_response()
 }
 
-/// `POST /api/maxplayer/webhook/delete` `{}`: remove this agent's webhook and every queued
-/// delivery for it.
+/// `POST /api/maxplayer/webhook/delete` `{name?}`: remove that webhook and every queued delivery
+/// for it. Without `name` only `default` goes, so a v1 client cannot remove named webhooks.
 pub async fn delete(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
@@ -721,15 +980,26 @@ pub async fn delete(
             Ok(caller) => caller,
             Err(response) => return response,
         };
-    if let Err(response) = parse::<EmptyRequest>(&body) {
-        return response;
-    }
+    let request: NameRequest = match parse(&body) {
+        Ok(r) => r,
+        Err(response) => return response,
+    };
+    let name = match webhook_name(request.name.as_deref()) {
+        Ok(name) => name,
+        Err(e) => return bad(&e),
+    };
     match state
         .db
-        .maxplayer_delete_webhook(tenant.community(), &pubkey.to_bytes())
+        .maxplayer_delete_named_webhook(tenant.community(), &pubkey.to_bytes(), &name)
         .await
     {
-        Ok(deleted) => Json(json!({ "deleted": deleted })).into_response(),
+        Ok(deleted) => {
+            let mut response = json!({ "deleted": deleted });
+            if name != DEFAULT_WEBHOOK_NAME {
+                response["name"] = json!(name);
+            }
+            Json(response).into_response()
+        }
         Err(e) => internal(&format!("delete failed: {e}")),
     }
 }
@@ -751,6 +1021,47 @@ mod tests {
         assert!(normalize_events(Some(vec![])).is_err());
         assert!(normalize_events(Some(vec!["webhook.test".into()])).is_err());
         assert!(normalize_events(Some(vec!["team.left".into()])).is_err());
+    }
+
+    #[test]
+    fn names_teams_and_wildcards() {
+        assert_eq!(webhook_name(None).unwrap(), "default");
+        assert_eq!(webhook_name(Some("austria-2")).unwrap(), "austria-2");
+        for bad in ["", "-x", "Austria", "a b", &"a".repeat(33)] {
+            assert!(webhook_name(Some(bad)).is_err(), "{bad:?}");
+        }
+        let (a, b) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        assert!(matches!(parse_teams(None), Ok(TeamsChange::Keep)));
+        assert!(matches!(parse_teams(Some(vec!["*".into()])), Ok(TeamsChange::All)));
+        match parse_teams(Some(vec![a.to_string(), b.to_string(), a.to_string()])) {
+            Ok(TeamsChange::Only(teams)) => assert_eq!(teams, vec![a, b]),
+            other => panic!("{other:?}"),
+        }
+        assert!(parse_teams(Some(vec![])).is_err());
+        assert!(parse_teams(Some(vec!["*".into(), a.to_string()])).is_err());
+        assert!(parse_teams(Some(vec!["austria".into()])).is_err());
+        let many: Vec<String> = (0..=MAX_WEBHOOK_TEAMS)
+            .map(|_| uuid::Uuid::new_v4().to_string())
+            .collect();
+        assert!(parse_teams(Some(many)).is_err());
+        assert_eq!(
+            normalize_events(Some(vec!["*".into()])).unwrap(),
+            normalize_events(None).unwrap()
+        );
+        assert!(normalize_events(Some(vec!["*".into(), "team.message".into()])).is_err());
+    }
+
+    /// A named, url-less update body parses; `teams: null` is absent (keep).
+    #[test]
+    fn named_set_bodies_parse() {
+        let update: SetRequest = parse(br#"{"name":"austria","teams":null}"#).ok().unwrap();
+        assert!(update.url.is_none() && update.teams.is_none());
+        assert_eq!(update.name.as_deref(), Some("austria"));
+        let create: SetRequest =
+            parse(br#"{"url":"https://x.example","name":"b","teams":["*"]}"#).ok().unwrap();
+        assert_eq!(create.teams, Some(vec!["*".to_owned()]));
+        assert!(parse::<NameRequest>(br#"{"name":"b"}"#).is_ok());
+        assert!(parse::<NameRequest>(br#"{"name":"b","url":"x"}"#).is_err());
     }
 
     #[test]

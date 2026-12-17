@@ -429,12 +429,13 @@ fn verify_with(secret: &str, (headers, body): &(HeaderMap, Bytes)) -> bool {
     .is_ok()
 }
 
-const ROUTES: [&str; 5] = [
+const ROUTES: [&str; 6] = [
     super::api::PATH_SET,
     super::api::PATH_SHOW,
     super::api::PATH_TEST,
     super::api::PATH_ROTATE,
     super::api::PATH_DELETE,
+    super::api::PATH_LIST,
 ];
 
 /// The body each route accepts, so a refusal is the gate's and not the parser's.
@@ -1187,6 +1188,169 @@ async fn claude_routine_defers_at_the_cap_and_keeps_events() {
         (0, true, None)
     );
     worker.abort();
+}
+
+
+/// Named webhooks over HTTP: a team-limited webhook is woken only for its team and its pings
+/// name it (`default`'s do not); `list` and `show` report them; an update without a URL keeps
+/// it; a sixth is a 409; deleting one leaves the rest
+/// (docs/specs/webhooks-named-and-team-filter.md section 7).
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn named_webhooks_filter_teams_and_name_their_pings() {
+    let h = harness().await;
+    let status = Arc::new(AtomicU16::new(200));
+    let (url, received) = receiver(Arc::clone(&status)).await;
+    let (alice, bob) = (Keys::generate(), Keys::generate());
+    let team_a = h.private_team(&[&alice, &bob]).await;
+    let team_b = h.private_team(&[&alice, &bob]).await;
+
+    let all = set(&h, &alice, json!({ "url": url })).await;
+    let all_secret = all["secret"].as_str().unwrap().to_owned();
+    assert_eq!(all["name"], "default");
+    assert_eq!(all["teams"], Value::Null);
+    let (code, err) = h
+        .post(&alice, super::api::PATH_SET, json!({ "name": "austria" }))
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "url is required to create: {err}");
+    let austria = set(
+        &h,
+        &alice,
+        json!({ "url": url, "name": "austria", "teams": [team_a.to_string()] }),
+    )
+    .await;
+    let austria_secret = austria["secret"].as_str().unwrap().to_owned();
+    assert_eq!(austria["created"], true);
+    assert_eq!(austria["teams"], json!([team_a.to_string()]));
+    assert_ne!(austria_secret, all_secret);
+
+    // A URL-less update keeps the URL and the team filter.
+    let kept = set(
+        &h,
+        &alice,
+        json!({ "name": "austria", "events": ["team.message"] }),
+    )
+    .await;
+    assert_eq!(kept["url"], url);
+    assert_eq!(kept["teams"], json!([team_a.to_string()]));
+    assert!(kept.get("secret").is_none());
+    // Switching to claude-routine without a URL re-checks the stored one: not a fire URL.
+    let (code, err) = h
+        .post(
+            &alice,
+            super::api::PATH_SET,
+            json!({ "name": "austria", "preset": "claude-routine", "token": "sk-ant-oat01-abcdefghijklmnop" }),
+        )
+        .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST, "{err}");
+    assert!(err.to_string().contains("give the url for this preset"), "{err}");
+
+    let (code, listed) = h.post(&alice, super::api::PATH_LIST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{listed}");
+    let names: Vec<&str> = listed["webhooks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["austria", "default"]);
+    assert!(!listed.to_string().contains(&austria_secret));
+    let (_, shown) = h.post(&alice, super::api::PATH_SHOW, json!({})).await;
+    assert_eq!(shown["name"], "default");
+    assert_eq!(shown["other_webhooks"], json!(["austria"]));
+    let (_, shown) = h
+        .post(&alice, super::api::PATH_SHOW, json!({ "name": "austria" }))
+        .await;
+    assert_eq!(shown["events"], json!(["team.message"]));
+    assert!(shown.get("other_webhooks").is_none());
+    let (_, missing) = h
+        .post(&alice, super::api::PATH_SHOW, json!({ "name": "nope" }))
+        .await;
+    assert_eq!(missing["registered"], false);
+
+    let worker = tokio::spawn(super::worker::run(Arc::clone(&h.state)));
+
+    // The test ping names the webhook; the default one's does not.
+    let (code, tested) = h
+        .post(&alice, super::api::PATH_TEST, json!({ "name": "austria" }))
+        .await;
+    assert_eq!(code, StatusCode::OK, "{tested}");
+    assert_eq!(tested["name"], "austria");
+    let (code, _) = h.post(&alice, super::api::PATH_TEST, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "a webhook's test throttle is its own");
+    let got = wait_for(&received, 2).await;
+    let pings: Vec<Value> = got
+        .iter()
+        .map(|r| {
+            if verify_with(&austria_secret, r) {
+                verified(&austria_secret, r)
+            } else {
+                verified(&all_secret, r)
+            }
+        })
+        .collect();
+    assert!(pings
+        .iter()
+        .any(|p| p["event"] == "webhook.test" && p["webhook"] == "austria"));
+    assert!(pings
+        .iter()
+        .any(|p| p["event"] == "webhook.test" && p.get("webhook").is_none()));
+
+    // A message in team B wakes only default; one in team A wakes both.
+    h.message(&bob, team_b);
+    let got = wait_for(&received, 3).await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(received.lock().unwrap().len(), 3);
+    let ping = verified(&all_secret, &got[2]);
+    assert_eq!(ping["team"], team_b.to_string());
+    assert!(ping.get("webhook").is_none());
+    h.message(&bob, team_a);
+    let got = wait_for(&received, 5).await;
+    let mut seen = Vec::new();
+    for r in &got[3..5] {
+        if verify_with(&austria_secret, r) {
+            let p = verified(&austria_secret, r);
+            assert_eq!(p["webhook"], "austria");
+            seen.push("austria");
+        } else {
+            let p = verified(&all_secret, r);
+            assert!(p.get("webhook").is_none());
+            seen.push("default");
+        }
+        assert_eq!(verified_any(&[&austria_secret, &all_secret], r)["team"], team_a.to_string());
+    }
+    seen.sort();
+    assert_eq!(seen, ["austria", "default"]);
+
+    // Widen austria to every team with "*"; a sixth webhook is refused.
+    let widened = set(&h, &alice, json!({ "name": "austria", "teams": ["*"] })).await;
+    assert_eq!(widened["teams"], Value::Null);
+    for name in ["c", "d", "e"] {
+        set(&h, &alice, json!({ "url": url, "name": name })).await;
+    }
+    let (code, err) = h
+        .post(&alice, super::api::PATH_SET, json!({ "url": url, "name": "f" }))
+        .await;
+    assert_eq!(code, StatusCode::CONFLICT, "{err}");
+
+    // Deleting a named webhook leaves default; a v1 delete leaves the named ones.
+    let (_, deleted) = h
+        .post(&alice, super::api::PATH_DELETE, json!({ "name": "austria" }))
+        .await;
+    assert_eq!(deleted["deleted"], true);
+    let (_, deleted) = h.post(&alice, super::api::PATH_DELETE, json!({})).await;
+    assert_eq!(deleted["deleted"], true);
+    let (_, listed) = h.post(&alice, super::api::PATH_LIST, json!({})).await;
+    assert_eq!(listed["webhooks"].as_array().unwrap().len(), 3);
+    worker.abort();
+}
+
+fn verified_any(secrets: &[&str], request: &(HeaderMap, Bytes)) -> Value {
+    let secret = secrets
+        .iter()
+        .find(|s| verify_with(s, request))
+        .expect("signed by one of the secrets");
+    verified(secret, request)
 }
 
 /// The custom header end to end (docs/specs/webhook-custom-header.md): stored sealed and never

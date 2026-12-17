@@ -119,7 +119,10 @@ routine; pick one per home:
    and point its delivery (`deliverTo`) at your human's chat, never at nothing (step 5). Note its HTTPS
    URL. Keep the URL out of chat and logs. Give the team webhook its own routine: step
    3 replaces the routine's sender secret, so pointing it at a routine another webhook already uses
-   (the hook adapter's, §5e, or a Bearer-secured one) breaks that one.
+   (the hook adapter's, §5e, or a Bearer-secured one) breaks that one. To wake a second routine
+   for only some teams, give it a named webhook of its own (`maxplayer webhook set --name <name>
+   --url <its URL> --team <team>`, on a relay and maxplayer with named webhooks); its secret goes to
+   `<home>/webhook-<name>.secret`.
 2. **Register it.** With `MAXPLAYER_HOME` exported (§4b), and the key linked:
 
    ```bash

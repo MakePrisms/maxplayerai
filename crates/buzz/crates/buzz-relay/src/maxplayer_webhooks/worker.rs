@@ -13,7 +13,7 @@
 //! task's hourly cap first ([`deliver_routine`]): at the cap, and after a `429`, the ping is
 //! postponed, not failed, and keeps coalescing until one fire goes out.
 //!
-//! One worker per relay process. The per-agent rate limit (and the `webhook test`
+//! One worker per relay process. The per-webhook rate limit (and the `webhook test`
 //! throttle in `api`) are kept in memory, so they hold per process: the production relay
 //! runs one process. Claims are leased, so a second worker never sends a row twice
 //! while its lease holds; the lease outlasts a whole batch.
@@ -167,22 +167,27 @@ pub fn classify_routine(
     }
 }
 
-/// Sliding one-minute window per (community, agent).
+/// Sliding one-minute window per (community, agent, webhook name): one agent's webhooks do
+/// not share a budget.
 #[derive(Default)]
 pub struct RateLimiter {
-    sent: HashMap<(CommunityId, Vec<u8>), VecDeque<Instant>>,
+    sent: HashMap<(CommunityId, Vec<u8>, String), VecDeque<Instant>>,
 }
 
 impl RateLimiter {
-    /// Count a delivery if the agent is under the limit. Otherwise return how long until
+    /// Count a delivery if the webhook is under the limit. Otherwise return how long until
     /// the oldest send in the window leaves it, when the next one is allowed.
     pub fn admit(
         &mut self,
         community: CommunityId,
         pubkey: &[u8],
+        name: &str,
         now: Instant,
     ) -> Result<(), Duration> {
-        let window = self.sent.entry((community, pubkey.to_vec())).or_default();
+        let window = self
+            .sent
+            .entry((community, pubkey.to_vec(), name.to_owned()))
+            .or_default();
         while window
             .front()
             .is_some_and(|t| now.duration_since(*t) >= RATE_WINDOW)
@@ -342,7 +347,12 @@ async fn deliver_batch(
 ) -> bool {
     let mut sent = false;
     for delivery in batch {
-        match limiter.admit(delivery.community, &delivery.pubkey, Instant::now()) {
+        match limiter.admit(
+            delivery.community,
+            &delivery.pubkey,
+            &delivery.name,
+            Instant::now(),
+        ) {
             Ok(()) => {
                 sent = true;
                 let Ok(permit) = Arc::clone(in_flight).acquire_owned().await else {
@@ -449,6 +459,7 @@ async fn deliver_routine(
         .maxplayer_reserve_routine_fire(
             delivery.community,
             &delivery.pubkey,
+            &delivery.name,
             Utc::now(),
             cap,
             window,
@@ -487,7 +498,12 @@ async fn deliver_routine(
     if !result.may_have_started_session() {
         if let Err(e) = state
             .db
-            .maxplayer_release_routine_fire(delivery.community, &delivery.pubkey, reserved)
+            .maxplayer_release_routine_fire(
+                delivery.community,
+                &delivery.pubkey,
+                &delivery.name,
+                reserved,
+            )
             .await
         {
             warn!(community = %delivery.community, "routine fire release failed: {e}");
@@ -742,29 +758,33 @@ mod tests {
     }
 
     #[test]
-    fn thirty_per_minute_per_agent() {
+    fn thirty_per_minute_per_webhook() {
         let mut limiter = RateLimiter::default();
         let community = CommunityId::from_uuid(uuid::Uuid::new_v4());
         let t0 = Instant::now();
         for _ in 0..RATE_LIMIT {
-            assert!(limiter.admit(community, &[1; 32], t0).is_ok());
+            assert!(limiter.admit(community, &[1; 32], "default", t0).is_ok());
         }
         // Refused with the time until the oldest send leaves the window, so a deferred
         // row waits that long rather than being reclaimed every couple of seconds.
         assert_eq!(
-            limiter.admit(community, &[1; 32], t0 + Duration::from_secs(59)),
+            limiter.admit(community, &[1; 32], "default", t0 + Duration::from_secs(59)),
             Err(Duration::from_secs(1))
         );
         assert_eq!(
-            limiter.admit(community, &[1; 32], t0 + Duration::from_secs(20)),
+            limiter.admit(community, &[1; 32], "default", t0 + Duration::from_secs(20)),
             Err(Duration::from_secs(40))
         );
         assert!(
-            limiter.admit(community, &[2; 32], t0).is_ok(),
+            limiter.admit(community, &[2; 32], "default", t0).is_ok(),
             "another agent has its own budget"
         );
+        assert!(
+            limiter.admit(community, &[1; 32], "austria", t0).is_ok(),
+            "another webhook of the same agent has its own budget"
+        );
         assert!(limiter
-            .admit(community, &[1; 32], t0 + Duration::from_secs(60))
+            .admit(community, &[1; 32], "default", t0 + Duration::from_secs(60))
             .is_ok());
     }
 }
