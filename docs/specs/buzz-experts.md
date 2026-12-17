@@ -67,7 +67,7 @@ positive decimal turns starting at 1 without padding. Channel readers can
 correlate replies with offer IDs. Persist a fixed `created_at` per turn
 before signing. Store the signed bytes before delivery and reuse them on
 retry; a stable event ID alone does not guarantee identical signatures.
-Limit v1 to a single nonblank answer of at most 8,000 UTF-8 bytes. Enforce
+Limit v1 to a single nonblank answer of at most 4,096 UTF-8 bytes. Enforce
 this before signing and before settlement, including checking that the encoded
 event fits the destination relay's limits. Reject rather than split or truncate.
 Before settlement and again before publication, verify ID, signature,
