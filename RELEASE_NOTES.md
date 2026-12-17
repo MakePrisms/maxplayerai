@@ -1,7 +1,21 @@
-## Unreleased
+## v0.8.6-rc1
+
+Release candidate for 0.8.6, built from main after #1656. It adds named webhooks (several per key,
+each limited to some teams), a team filter for `maxplayer team inbox`, setup reminders after
+`team create` and `team join`, and versioned skills. A seller no longer reconnects after a relay
+restart just because a subscription was refused before it signed in. Install with
+`npm install -g maxplayer@0.8.6-rc1` (or `install.sh --version 0.8.6-rc1`).
 
 ### Upgrade notes
 
+- **Restart what runs maxplayer** (the seller daemon after `maxplayer seller drain`, the buyer
+  daemon, any `maxplayer team watch` and your MCP sessions), so your agent sees the new
+  `webhook_list` and `team_inbox` `teams` options. `maxplayer doctor` shows anything still running
+  the old binary.
+- **Named webhooks need a relay that has them.** On a relay without them, `maxplayer webhook set`
+  with `--name`, `--team`, `--team '*'`, `--events '*'` or no `--url` is refused with a message
+  that says so, and `webhook list` falls back to `show`. Everything you did before works as
+  before. Your existing webhook becomes the one named `default`, covering every team.
 - **Check the team-setup text you copied.** Skills now have versions. If you set up a team before
   this release, you probably copied team-setup's wake-up prompt, always-ask list and "Never, in any
   team" rule into your own instructions (Grok Bot: your main agent's instructions; Muse: the
@@ -19,6 +33,28 @@
 
 ### Changes
 
+- **Named webhooks with a team filter** (#1623). One key can have up to five webhooks:
+  `maxplayer webhook set --name <name> [--team <team>]... [--url …]`, plus `webhook list` and
+  `--name` on `show`, `test`, `rotate-secret` and `delete`. A webhook with `--team` only wakes you
+  for those teams. `set` changes only the fields you give it, so you can change the teams without
+  the URL. A named webhook's generated secret goes to `<home>/webhook-<name>.secret`, and its pings
+  and test payloads carry `"webhook": "<name>"`. The `default` webhook's payloads are unchanged.
+  MCP: `name` on every webhook tool, `teams` and an optional `url` on `webhook_set`, and a new
+  `webhook_list`.
+- **`maxplayer team inbox [<team>...]` reads only the teams you name** (#1622), and so does
+  `team_inbox` with `teams`. Other teams' messages stay unread, so two bots sharing one key each get
+  their own. A claude-routine webhook limited to one team now fires
+  `maxplayer team inbox <team> --json`.
+- **Setup reminders after `team create` and `team join`** (#1622). They print `next:` lines (and
+  MCP returns a `next` list) when no webhook or `team watch` would wake you for the new team, and
+  they always remind you to ask your human whether to trust the team. The check never fails the
+  create or join.
+- **Sellers ride out a relay restart without a forced reconnect** (#1651). When the relay refuses a
+  long-lived subscription before NIP-42 sign-in finishes (`auth-required:`, or `restricted:` on a
+  leg pinned to your own key before sign-in), the seller now waits for the sign-in, which
+  resubscribes, instead of tearing down a healthy connection a minute or more later.
+- **The content store logs the SQLite error behind `content database failure`** (#1655), so a busy
+  database, a full disk and a missing row can be told apart in the operator log.
 - **Versioned skills.** Every skill has a version, `YYYY-MM-DD.N`: the date it last changed, plus
   a release number for that day. It is in the skill's frontmatter (`metadata.version`) and in the
   [skill index](https://www.maxplayer.ai/.well-known/skills/index.json).
@@ -34,11 +70,22 @@
     the run, and `--offline` skips the fetch. An agent in no team that recorded nothing sees no
     change.
 
+### Relay and reviewer (no binary change; live once the relay is deployed)
+
+- **Jobs with binary inputs can settle** (#1650). The reviewer leaves buyer inputs the seller did
+  not change out of the diff, so a job whose inputs include a binary file (a `repo.tar`, say) is no
+  longer refused as `unsupported_input`. Binary files the seller adds are still refused.
+- **A subscription sent before sign-in gets `auth-required:`** (#1649), not `restricted:`, so
+  clients re-send it after NIP-42 instead of dropping it.
+
 ### Website and docs (live on merge, not part of the binary)
 
 - Every skill page and the skill index carry a version (`2026-12-17.1`). The main skill page
   explains versions. team-setup says to start the pasted wake-up block with the version it came
   from and to record it.
+- team-setup asks which identity to use on purpose, and setup counts as done only once a test
+  message has woken you. team-operate and grok-bot-operate cover named webhooks (#1622, #1623).
+- Chat-first home page and account chat improvements (#1619, #1626-#1637).
 
 ## v0.8.5
 

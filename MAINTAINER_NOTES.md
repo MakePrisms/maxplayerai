@@ -11,6 +11,27 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.6-rc1
+
+- Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.5) unchanged. Built from
+  main after #1656 (`51241b71`); tag on the bump PR's merge commit. Binary changes since 0.8.5:
+  #1623 (named webhooks, CLI/MCP), #1622 (team inbox filter, setup reminders), #1651 (seller
+  pre-auth CLOSED), #1655 (content-store error logging), #1656 (versioned skills).
+- Relay: relay-v29 (`86d125d6`) carries #1623 (migration 100034, named webhooks + team filter,
+  claude-routine team fire text), #1649 (auth-required for anonymous identity-gate refusals), #1650
+  (reviewer skips unchanged buyer inputs) and #1658 (Buzz mobile push URL). Deploy order: relay
+  first, then CLI. The rc works on an older relay except the new webhook options, which are refused
+  with a message. Migration 100034 is forward-only: an older relay with `BUZZ_AUTO_MIGRATE=1`
+  refuses to boot on it; manual rollback = delete non-`default` webhook rows, restore the old PK,
+  drop `name`/`teams` and the migration record.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.5. New home file
+  `<home>/skills.json` (versioned skills) and per-name `<home>/webhook-<name>.secret`.
+- `MAXPLAYER_SKILL_INDEX_URL` joins the reserved env names.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.6-rc1`.
+- Website pins stay on 0.8.5 (RC). Skill pages now carry `metadata.version`; a later stable bump
+  that moves pins on seller-tool-onboarding, muse-buyer, muse-operate or team-operate must also
+  raise those skills' versions (CI `check-skill-versions.mjs` on the PR).
+
 ## v0.8.5
 
 - Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
