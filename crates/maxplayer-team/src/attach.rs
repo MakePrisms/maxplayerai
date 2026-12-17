@@ -432,7 +432,23 @@ impl Home {
             validate_text(text)?;
         }
         let state = self.load()?;
-        let t = state.resolve(team)?.clone();
+        let t = match state.resolve(team) {
+            Ok(t) => t.clone(),
+            Err(e) => match state.resolve_dm(team) {
+                None => return Err(e),
+                Some(dm) => {
+                    let dm = dm?;
+                    if !paths.is_empty() {
+                        return Err("files cannot be sent in a DM yet; send text only".into());
+                    }
+                    if !mentions.is_empty() {
+                        return Err("a DM has no one else to mention; send it without mentions".into());
+                    }
+                    // A reply in the DM's own channel: text only, no repo, no member list (`open`).
+                    Team { name: dm.label(), channel: dm.channel.clone(), creator: dm.peer.clone(), open: true, team_name: None }
+                }
+            },
+        };
         let label = display_text(&t.name);
         let mut tags = vec![Tag::parse(["h", t.channel.as_str()])?];
         if let Some(id) = reply_to {

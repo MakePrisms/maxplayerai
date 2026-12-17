@@ -109,8 +109,7 @@ pub(crate) fn merge_roster_reads(state: &mut State, read: BTreeMap<String, Optio
 /// `v`.
 pub(crate) fn annotate(state: &State, me: &str, s: &Stored, v: &mut serde_json::Value) {
     let author = s.event.pubkey.to_hex();
-    let known = state.rosters.get(&s.channel).and_then(|r| r.members.get(&author));
-    v["from_name"] = serde_json::json!(known.and_then(|m| m.name.clone()));
+    v["from_name"] = serde_json::json!(state.member_name(&s.channel, &author));
     v["from_is_me"] = (author == me).into();
 }
 

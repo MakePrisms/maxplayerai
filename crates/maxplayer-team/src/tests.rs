@@ -2131,3 +2131,6 @@ async fn team_thread_rejects_withheld_and_other_team_parents_before_connecting()
         assert!(err.to_string().contains(reason), "{err}");
     }
 }
+
+#[path = "dm_tests.rs"]
+mod dm_tests;

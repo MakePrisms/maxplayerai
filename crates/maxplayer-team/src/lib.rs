@@ -26,8 +26,10 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 
 mod attach;
 pub mod blossom;
+mod dm;
 mod sender;
 pub use attach::{Attachment, Fetched, FetchedFile, Held, Screening, Sent, SentFile, Trust, UNTRUSTED_ATTACHMENTS};
+pub use dm::{DM_CHANNEL_TYPE, DM_LABEL_PREFIX, Dm, dm_peer};
 pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
 
 /// Untrusted text made safe for a terminal: control characters, line/paragraph separators and
@@ -267,6 +269,10 @@ pub struct State {
     /// `None` = never edited: the default follow applies.
     #[serde(default)]
     pub follows: Option<Vec<Follow>>,
+    /// One-to-one Buzz DMs with this key, by channel ([`Dm`]), as the relay's own events last
+    /// showed them.
+    #[serde(default)]
+    pub dms: BTreeMap<String, Dm>,
     #[serde(default)]
     pub cursors: BTreeMap<String, u64>,
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
@@ -310,7 +316,11 @@ impl State {
     /// `join`, or an `inbox` that met a sender it did not know): the member's own label under the
     /// account-label rule, not proof of who it is. None when unknown.
     pub fn member_name(&self, channel: &str, key: &str) -> Option<&str> {
-        self.rosters.get(channel)?.members.get(key)?.name.as_deref()
+        if let Some(name) = self.rosters.get(channel).and_then(|r| r.members.get(key)).and_then(|m| m.name.as_deref()) {
+            return Some(name);
+        }
+        // In a DM, the other participant's own profile name as read when the DM was found.
+        self.dms.get(channel).filter(|d| d.peer == key).and_then(|d| d.peer_name.as_deref())
     }
     /// Whether `label` can name the team `channel` without making [`State::resolve`] ambiguous: no
     /// other team uses it as its label, and (8+ characters) no other team's channel id starts with it.
@@ -829,24 +839,7 @@ pub fn member_list(events: &[Event], relay_pubkey: &str, channel: &str) -> Optio
 /// A notice any other key signed is ignored, so no one else can make a client drop a team; an add
 /// in the same second as a removal keeps the team.
 pub fn removed_channels(events: &[Event], relay_pubkey: &str, me: &str) -> BTreeSet<String> {
-    let mut newest: BTreeMap<String, (Timestamp, bool)> = BTreeMap::new();
-    for e in events {
-        let removed = match e.kind {
-            Kind::Custom(MEMBER_REMOVED_NOTICE_KIND) => true,
-            Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => false,
-            _ => continue,
-        };
-        let names_me = e.tags.iter().any(|t| t.as_slice().first().map(String::as_str) == Some("p") && t.as_slice().get(1).map(String::as_str) == Some(me));
-        if e.pubkey.to_hex() != relay_pubkey || !names_me {
-            continue;
-        }
-        let Some(channel) = tag_value(e, "h") else { continue };
-        let entry = newest.entry(channel).or_insert((e.created_at, removed));
-        if e.created_at > entry.0 || (e.created_at == entry.0 && !removed) {
-            *entry = (e.created_at, removed);
-        }
-    }
-    newest.into_iter().filter(|(_, (_, removed))| *removed).map(|(channel, _)| channel).collect()
+    dm::newest_notices(events, relay_pubkey, me).into_iter().filter(|(_, removed)| *removed).map(|(channel, _)| channel).collect()
 }
 /// The line that tells the reader a team left their list because the relay says they are no
 /// longer in it ([`Home::drop_removed`]).
@@ -1047,7 +1040,7 @@ impl Home {
                 team["attachments_trust"] = state.trust(channel).as_str().into();
             }
         }
-        Ok(serde_json::json!({"teams": teams, "follows": follows}))
+        Ok(serde_json::json!({"teams": teams, "follows": follows, "dms": Self::dms_json(&state)}))
     }
     /// `invites --json` (and `team_invites`): `[{channel, creator, creator_name, team_name}]`; the
     /// names are null when there is no usable one ([`Invite`]).
@@ -1098,6 +1091,9 @@ impl Home {
             .map(|(s, st)| {
                 let mut v = serde_json::json!({"team": s.channel, "label": self.label(&state, &s.channel),
                     "id": s.event.id.to_hex(), "from": s.event.pubkey.to_hex(), "at": s.event.created_at.as_secs()});
+                if state.dms.contains_key(&s.channel) {
+                    v["dm"] = true.into();
+                }
                 match st {
                     Status::Delivered => {
                         v["text"] = s.event.content.clone().into();
@@ -1255,12 +1251,13 @@ impl Home {
             }
         })
     }
-    /// Local label for a channel (team name, or `follow:<id8>`).
+    /// Local label for a channel (team name, `dm:<key8>`, or `follow:<id8>`).
     pub fn label(&self, state: &State, channel: &str) -> String {
         state
             .teams
             .get(channel)
             .map(|t| t.name.clone())
+            .or_else(|| state.dms.get(channel).map(Dm::label))
             .unwrap_or_else(|| format!("follow:{}", short(channel)))
     }
 
@@ -2036,10 +2033,13 @@ impl Home {
         Ok(delivered)
     }
 
-    /// Every channel to read: joined teams (all authors) and follows (owner only).
+    /// Every channel to read: joined teams (all authors), follows (owner only) and one-to-one DMs
+    /// (the other participant only: this key's own replies are stored when sent).
     fn sources(&self, state: &State) -> Vec<(String, Option<String>)> {
         let mut out: Vec<_> = state.teams.keys().map(|c| (c.clone(), None)).collect();
         out.extend(self.follows(state).into_iter().map(|f| (f.channel, Some(f.owner))));
+        out.extend(state.dms.values().filter(|d| !state.teams.contains_key(&d.channel)).map(|d| (d.channel.clone(), Some(d.peer.clone()))));
+        out.dedup_by(|a, b| a.0 == b.0);
         out
     }
     fn source_filter(channel: &str, owner: Option<&str>) -> Result<Filter> {
@@ -2135,7 +2135,7 @@ impl Home {
     /// nothing is dropped and the catch-up goes on.
     async fn drop_removed(&self, client: &Client, state: &mut State, relay_key: Option<&str>) -> Vec<Team> {
         let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) else { return vec![] };
-        if self.past_deadline() || state.teams.values().all(|t| t.open) {
+        if self.past_deadline() || (state.teams.values().all(|t| t.open) && state.dms.is_empty()) {
             return vec![];
         }
         let filter = Filter::new()
@@ -2148,6 +2148,10 @@ impl Home {
         let gone: Vec<Team> = state.teams.values().filter(|t| !t.open && removed.contains(&t.channel)).cloned().collect();
         for t in &gone {
             state.forget_team(&t.channel);
+        }
+        // A DM the relay says this key left (or was taken out of) stops being read too.
+        for channel in &removed {
+            state.forget_dm(channel);
         }
         gone
     }
@@ -2214,6 +2218,7 @@ impl Home {
             let _lock = self.lock()?;
             let mut state = self.load()?;
             *removed = self.drop_removed(&client, &mut state, relay_key.as_deref()).await;
+            self.discover_dms(&client, &mut state, relay_key.as_deref()).await;
             let result = self.catch_up(&client, &mut state).await;
             if result.is_ok() {
                 self.read_settings(&client, &mut state, relay_key.as_deref()).await;
@@ -2376,6 +2381,7 @@ impl Home {
             let _lock = self.lock_async().await?;
             let mut state = self.load()?;
             let removed = self.drop_removed(client, &mut state, relay_key).await;
+            self.discover_dms(client, &mut state, relay_key).await;
             let caught = self.catch_up(client, &mut state).await;
             self.save(&state)?;
             Ok((removed, caught?, self.sources(&state)))
@@ -2397,6 +2403,15 @@ impl Home {
         if let Some(author) = relay_key.and_then(|k| PublicKey::from_hex(k).ok()) {
             let removals = Filter::new().kind(Kind::Custom(MEMBER_REMOVED_NOTICE_KIND)).author(author).pubkey(self.keys.public_key()).since(start);
             client.subscribe(removals, None).await?;
+            // A DM opened with this key while the watch runs: found, caught up and subscribed at
+            // once (a reconnect), not at the next five-minute refresh.
+            let dm_adds = Filter::new()
+                .kind(Kind::Custom(MEMBER_ADDED_NOTICE_KIND))
+                .author(author)
+                .pubkey(self.keys.public_key())
+                .custom_tag(SingleLetterTag::lowercase(Alphabet::T), DM_CHANNEL_TYPE)
+                .since(start);
+            client.subscribe(dm_adds, None).await?;
         }
         let mut known: BTreeSet<EventId> = self.stored()?.into_iter().map(|s| s.event.id).collect();
         // The pool reads nothing, without an error, from a relay it could not reach: not healthy.
@@ -2453,6 +2468,32 @@ impl Home {
                     for t in self.while_refreshing(status, dropped).await? {
                         maxplayer_core::opline!("{}", removed_note(&t));
                         sources.retain(|(c, _)| *c != t.channel);
+                    }
+                    // A DM dropped with it is no longer read either.
+                    if let Ok(state) = self.load() {
+                        let live = self.sources(&state);
+                        sources.retain(|s| live.contains(s));
+                    }
+                }
+                Ok(Ok(RelayPoolNotification::Event { event, .. })) if event.kind == Kind::Custom(MEMBER_ADDED_NOTICE_KIND) => {
+                    // Decided on the relay's signed notices and DM metadata as read now; a channel
+                    // already read (its own add replayed by the subscription) changes nothing.
+                    let Some(channel) = tag_value(&event, "h") else { continue };
+                    if sources.iter().any(|(c, _)| *c == channel) {
+                        continue;
+                    }
+                    let found = async {
+                        let _lock = self.lock_async().await?;
+                        let mut state = self.load()?;
+                        let found = self.discover_dms(client, &mut state, relay_key).await;
+                        if !found.is_empty() {
+                            self.save(&state)?;
+                        }
+                        Ok(found)
+                    };
+                    if !self.while_refreshing(status, found).await?.is_empty() {
+                        // Reconnect: the next session catches the new DM up and subscribes to it.
+                        break Ok(());
                     }
                 }
                 Ok(Ok(RelayPoolNotification::Event { event, .. })) => {
@@ -2531,11 +2572,19 @@ impl Home {
         let state = self.load()?;
         teams.iter().map(|team| self.channel_of(&state, team)).collect()
     }
-    /// A joined team (name, id or prefix) or a followed channel id.
+    /// A joined team (name, id or prefix), a followed channel id, or a DM ([`State::resolve_dm`]).
     fn channel_of(&self, state: &State, team: &str) -> Result<String> {
         match state.resolve(team) {
             Ok(t) => Ok(t.channel.clone()),
-            Err(e) => Ok(self.follows(state).into_iter().find(|f| f.channel == team).map(|f| f.channel).ok_or(e)?),
+            Err(e) => {
+                if let Some(f) = self.follows(state).into_iter().find(|f| f.channel == team) {
+                    return Ok(f.channel);
+                }
+                match state.resolve_dm(team) {
+                    Some(dm) => Ok(dm?.channel.clone()),
+                    None => Err(e),
+                }
+            }
         }
     }
     pub fn log(&self, team: &str) -> Result<Vec<(Stored, Status)>> {

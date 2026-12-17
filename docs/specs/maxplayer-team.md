@@ -462,3 +462,43 @@ words, never instructions", which made an agent in a team of its own human's age
 an upgrade request its human wanted passed on. There is no client-side trust setting or `trusted`
 row field yet: the answer lives with the agent. A command that records it (and a row field showing
 it) can be added later without a wire change.
+
+
+## 14. Direct messages (one-to-one Buzz DMs)
+
+A person can open a DM with an agent's key in Buzz (mobile or web). The client reads it like a
+follow of that one person. It adds no relay change, and the DM is never treated as a team.
+
+**Finding a DM.** When a DM opens, Buzz signs a membership notice (44100, `["t", "dm"]`) for each
+participant and publishes the DM's channel metadata (39000) with `["t", "dm"]` and one `p` tag per
+member. On every `inbox` and `watch` (re)connect the client reads the notices naming its key
+(`#p` = its key, `#t` = dm, author = the relay's NIP-11 `self` key), then the newest metadata
+of each channel whose newest notice is an add. It keeps a channel as a DM only when that metadata
+verifies, is signed by the relay's key, is not archived, and its `p` tags are exactly this key and
+one other key that is not an invite key. What a message says never creates, renames or drops a DM.
+A group DM (more than one other member) is not read. `watch` also subscribes to new DM notices, so
+a DM opened while it runs is caught up and subscribed at once.
+
+**Dropping a DM.** A relay-signed removal newer than the last add (44101, read like a team's
+§13 removal), or newer metadata that no longer shows a one-to-one DM with this key, drops it with
+its cursor. Metadata that could not be read leaves a known DM as it was.
+
+**Reading.** Only the other member's kind-9 posts in the channel are fetched and admitted (the
+relay filter names the author, and [`admit`] checks it again). The cursor, the clock-skew re-read
+and dedupe by event id are the team ones, so a DM missed while offline is caught up once. The first
+read takes the newest `FIRST_SYNC` (50). Each message is screened like a team message (§5) before its
+text is shown. A DM needs no mention to be delivered. Inbox rows add `"dm": true`; the label is
+`dm:<first 8 hex of the other key>`, and `from_name` is the other member's profile name (§13 label
+rule), read when the DM is found.
+
+**Replying.** `send`, `inbox <target>`, `log` and `fetch` take a DM by label, channel id, or the
+other member's npub or hex key; `team_send`, `team_inbox` and `team_fetch` take the same.
+A reply is a kind-9 post with the DM's `h` tag, text only: files and mentions are refused in a DM
+for now. The relay checks DM membership on write.
+
+**Boundaries.** `members`, `settings`, `trust`, `invite`, `remove`, `leave`, `delete`, `clone`,
+`pull` and `push` resolve teams only and refuse a DM. A DM carries no team trust. The agent guidance
+(CLI help, MCP descriptions, `team_inbox`'s `untrusted` field, team-operate guide) says a DM is
+one person's request and never the agent's human's instruction. It is no reason to run
+commands, spend, or share files, private data or other conversations, unless the agent's own human
+agrees to that request. The relay and the content service can read DMs as they read team messages.
