@@ -1552,6 +1552,39 @@ fn unknown_close_diagnostic(
     )
 }
 
+/// How long a long-lived leg's auth-class `CLOSED` may wait for the NIP-42 auth that re-issues it
+/// before the heartbeat forces the paced recovery anyway. Generous next to the deployed relay's
+/// immediate challenge (the field auth came 0-1s after the close) and short next to the heartbeat
+/// interval, so a missing auth costs at most the one tick it always did.
+const AUTH_AFTER_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether a relay `CLOSED` of one of our subscriptions is repaired by the next completed NIP-42 auth
+/// (its RELAY-AUTH RESUBSCRIBE re-issues offers + awards + kind-1059) rather than by a forced
+/// reconnect.
+///
+/// - `auth-required:` on a long-lived leg: the relay said so itself — authenticate, then retry. That
+///   is the relay's answer to a REQ that raced NIP-42 (#189, relay half) and to a live-socket
+///   re-challenge (#429).
+/// - `restricted:` on a leg that pins `#p` only to our own key, while this socket has NOT signed in:
+///   the pre-auth race on a relay that still answers it `restricted:`. After sign-in the same close
+///   belongs to the one-shot #189 belt instead, and a genuine wrong-`#p` refusal cannot reach either
+///   (we author these filters from our own key).
+///
+/// Anything else (the liveness probe, receipts, other prefixes) keeps the paced recovery.
+fn close_awaits_auth(reason: &str, nip42_authed: bool, id: &str, claim_open_pool: bool) -> bool {
+    use nostr_sdk::prelude::MachineReadablePrefix;
+    if !matches!(id, OFFER_SUB_ID | AWARD_SUB_ID | WRAP_SUB_ID) {
+        return false;
+    }
+    match MachineReadablePrefix::parse(reason) {
+        Some(MachineReadablePrefix::AuthRequired) => true,
+        Some(MachineReadablePrefix::Restricted) => {
+            !nip42_authed && subscription_pins_only_our_pubkey(id, claim_open_pool)
+        }
+        _ => false,
+    }
+}
+
 /// Whether EVERY filter on this subscription pins `#p` to our own pubkey.
 ///
 /// This is the precondition for reading a `restricted:` CLOSED as the #189 pre-auth race instead of a
@@ -6152,6 +6185,10 @@ pub struct SellerNodeRunner {
     /// shorten them per runner).
     loop_gap_report: Duration,
     loop_gap_reconnect: Duration,
+    /// How long a long-lived leg's auth-class `CLOSED` waits for the NIP-42 auth that re-issues it
+    /// before the paced recovery is forced after all ([`AUTH_AFTER_CLOSE_GRACE`]; tests shorten it
+    /// per runner).
+    auth_after_close_grace: Duration,
     /// The next wrap backfill re-reads all history instead of the cursor window: set at boot,
     /// cleared by the first pass that completes (see [`Self::run_wrap_backfill`]).
     wrap_boot_rescan_pending: std::sync::atomic::AtomicBool,
@@ -6669,6 +6706,7 @@ impl SellerNodeRunner {
             wrap_backfill_interval_secs: resolve_wrap_backfill_interval_secs(),
             loop_gap_report: schedule::LOOP_GAP_REPORT,
             loop_gap_reconnect: schedule::LOOP_GAP_RECONNECT,
+            auth_after_close_grace: AUTH_AFTER_CLOSE_GRACE,
             wrap_boot_rescan_pending: std::sync::atomic::AtomicBool::new(true),
             redeems_in_flight: std::sync::atomic::AtomicUsize::new(0),
             remit_flight: crate::fee_remit::RemitFlight::new(),
@@ -7733,6 +7771,11 @@ impl SellerNodeRunner {
         // A repair the CLOSED arm has asked for, run on the next heartbeat tick through the ONE
         // paced recovery path rather than an off-cadence ad-hoc resubscribe.
         let mut forced_recovery: Option<String> = None;
+        // A long-lived leg's auth-class CLOSED (see [`close_awaits_auth`]) and when it landed. The
+        // next completed NIP-42 auth re-issues the leg (RELAY-AUTH RESUBSCRIBE) and clears this; a
+        // heartbeat tick that finds it older than `auth_after_close_grace` forces the paced
+        // recovery instead, so an auth that never comes still ends in a repair.
+        let mut close_awaiting_auth: Option<(String, tokio::time::Instant)> = None;
         // NIP-42 state of the CURRENT socket, and when it was last established.
         //
         // Tracked here because `Authenticated` is a RELAY notification that never becomes a pool
@@ -8168,6 +8211,20 @@ impl SellerNodeRunner {
                 _ = heartbeat_tick.tick(), if heartbeat_enabled && supervision.is_none() => {
                     // A heartbeat that wakes first after a gap must BE the forced recovery.
                     notice_loop_gap!(true);
+                    if let Some((reason, since)) = close_awaiting_auth.take() {
+                        if forced_recovery.is_some() {
+                            // The forced recovery re-issues every leg anyway.
+                        } else if since.elapsed() >= self.auth_after_close_grace {
+                            opline!(
+                                "seller node RELAY-CLOSED AUTH WAIT expired: no NIP-42 auth \
+                                 followed the close {}s ago; forcing the paced recovery",
+                                since.elapsed().as_secs()
+                            );
+                            forced_recovery = Some(format!("{reason} (no NIP-42 auth followed)"));
+                        } else {
+                            close_awaiting_auth = Some((reason, since));
+                        }
+                    }
                     let forced = forced_recovery.take();
                     recovery_debt.supervision_started(forced.as_deref());
                     let input = SupervisionInput {
@@ -8482,6 +8539,31 @@ impl SellerNodeRunner {
                                 continue;
                             }
 
+                            // An auth-class CLOSED of a long-lived leg is repaired by the NEXT
+                            // completed NIP-42 auth, whose RELAY-AUTH RESUBSCRIBE re-issues offers +
+                            // awards + 1059. Forcing a reconnect on top of that tears down a socket
+                            // that is about to be (or already is) fine: field 2026-12-16, both
+                            // pre-auth closes after a relay restart were followed by auth 0-1s later
+                            // and still cost a full reconnect 68s and 4m13s later. So wait for the
+                            // auth instead; the heartbeat forces the recovery if none comes.
+                            if close_awaits_auth(&reason, nip42_authed, &id, offer_req_carries_unpinned) {
+                                opline!(
+                                    "seller node RELAY-CLOSED AWAITING AUTH: the {label} subscription \
+                                     was closed ({reason}) on a session that is {}; the next \
+                                     completed NIP-42 auth re-issues it, so no reconnect is forced \
+                                     unless no auth follows within {}s",
+                                    if nip42_authed { "being re-challenged" } else { "not signed in yet" },
+                                    self.auth_after_close_grace.as_secs()
+                                );
+                                close_awaiting_auth.get_or_insert_with(|| {
+                                    (
+                                        format!("relay CLOSED the {label} subscription: {reason}"),
+                                        tokio::time::Instant::now(),
+                                    )
+                                });
+                                continue;
+                            }
+
                             // #189 BELT. A `restricted:` CLOSED of a subscription whose filters all
                             // pin `#p` to our OWN pubkey, on a session that has authenticated, is the
                             // pre-auth REQ race — not a gate violation. It arrives mostly from the
@@ -8589,6 +8671,10 @@ impl SellerNodeRunner {
                             // A newly authenticated session earns a fresh retry budget: the budget
                             // exists to bound retries WITHIN a session, not to spend one forever.
                             restricted_retry_used.clear();
+                            // The auth a deferred CLOSED was waiting for: the resubscribe below (or
+                            // the recovery's own, if one is in flight) re-issues the leg. Put back
+                            // only if that resubscribe fails, so the heartbeat still repairs it.
+                            let awaited_close = close_awaiting_auth.take();
                             // Reviews whose request failed while the relay was away get one more try
                             // now that it is back (also during a recovery: it ends in this auth).
                             // The generation moves first, so a review still in flight across this
@@ -8641,6 +8727,7 @@ impl SellerNodeRunner {
                                 ),
                                 Err(error) => {
                                     queue_full.end_boot_replay();
+                                    close_awaiting_auth = awaited_close;
                                     opline!(
                                         "seller node RELAY-AUTH RESUBSCRIBE failed ({error}); the \
                                          next completed auth or the wrap backfill retries"
@@ -30955,6 +31042,173 @@ esac"#,
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Boot a seat whose heartbeat ticks every second, so a forced recovery has a tick to run on —
+    /// with the heartbeat off, "no reconnect happened" would be true even with the escalation back.
+    async fn boot_ticking(root: &std::path::Path, fixture: &PGateRelay) -> SellerNodeRunner {
+        let mut home = crate::home::bootstrap(root).expect("bootstrap home");
+        home.config.relay_url = fixture.url();
+        home.config.seller = Some(seller_cfg(1, false));
+        home.config.seller_heartbeat.enabled = true;
+        home.config.seller_heartbeat.interval_secs = 1;
+        SellerNodeRunner::boot(home).await.expect("boot runner")
+    }
+
+    /// Wait until the seat is up and its watchdog is demonstrably ticking.
+    async fn wait_ticking_and_served(fixture: &PGateRelay) {
+        for id in LONG_LIVED_SUBS {
+            assert!(
+                fixture
+                    .wait_until(FIXTURE_WAIT, |reqs| served_authed(reqs, id) >= 1)
+                    .await,
+                "harness check: {id} must boot SERVED on an AUTHENTICATED session"
+            );
+        }
+        assert!(
+            fixture
+                .wait_until(FIXTURE_WAIT, |reqs| reqs
+                    .iter()
+                    .any(|r| r.subscription_id == LIVENESS_PROBE_SUB_ID))
+                .await,
+            "harness check: the heartbeat watchdog must be ticking, otherwise a forced recovery \
+             could not have fired even if one had been requested"
+        );
+    }
+
+    /// Whether the relay accepts another socket within `window` — a reconnect.
+    async fn reconnects_within(fixture: &PGateRelay, before: usize, window: Duration) -> bool {
+        tokio::time::timeout(window, async {
+            loop {
+                if fixture.connections() != before {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// TOOTH — an `auth-required:` CLOSED of the long-lived legs, followed by the auth it asks for,
+    /// costs NO reconnect: the completed auth's RELAY-AUTH RESUBSCRIBE re-issues the legs, and the
+    /// socket stays. Field 2026-12-16: after each relay restart the pre-auth close was followed by
+    /// auth 0-1s later, and the seller still tore the healthy socket down on the next heartbeat.
+    ///
+    /// RED ON REVERT: drop the `close_awaits_auth` early `continue` in the CLOSED arm, so the close
+    /// falls through to `forced_recovery`, and the next 1s tick reconnects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_auth_required_close_followed_by_auth_costs_no_reconnect() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("authclosenoreconnect");
+        let runner = boot_ticking(&root, &fixture)
+            .await
+            .with_fast_backfill_tick();
+        let local = tokio::task::LocalSet::new();
+        let loop_handle = local.spawn_local(async move { runner.run().await });
+        local
+            .run_until(async {
+                wait_ticking_and_served(&fixture).await;
+                let snapshot = fixture.reqs().await;
+                let before: Vec<usize> = LONG_LIVED_SUBS
+                    .iter()
+                    .map(|id| served_authed(&snapshot, id))
+                    .collect();
+                let connections_before = fixture.connections();
+
+                fixture.roll_challenge(&LONG_LIVED_SUBS).await;
+
+                for (idx, id) in LONG_LIVED_SUBS.iter().enumerate() {
+                    let target = before[idx];
+                    assert!(
+                        fixture
+                            .wait_until(RECHALLENGE_WAIT, |reqs| served_authed(reqs, id) > target)
+                            .await,
+                        "{id} was not re-issued SERVED+AUTHED on the re-auth"
+                    );
+                }
+                // Several 1s ticks, and long enough for a reconnect to complete against this
+                // fixture, so a recovery still in progress is not read as one that never happened.
+                assert!(
+                    !reconnects_within(&fixture, connections_before, Duration::from_secs(10)).await,
+                    "an auth-required close that the re-auth already repaired forced a reconnect"
+                );
+            })
+            .await;
+        loop_handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TOOTH — the wait is bounded: an `auth-required:` CLOSED of the money leg that no auth ever
+    /// follows still ends in the paced recovery once the grace runs out, so a leg cannot stay deaf
+    /// waiting for an auth that is not coming.
+    ///
+    /// RED ON REVERT: drop the heartbeat's promotion of `close_awaiting_auth` into
+    /// `forced_recovery`, and no reconnect follows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_auth_required_close_without_auth_still_forces_recovery() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("authclosenoauth");
+        let runner = boot_ticking(&root, &fixture)
+            .await
+            .with_fast_backfill_tick()
+            .with_auth_after_close_grace(Duration::from_secs(2));
+        let local = tokio::task::LocalSet::new();
+        let loop_handle = local.spawn_local(async move { runner.run().await });
+        local
+            .run_until(async {
+                wait_ticking_and_served(&fixture).await;
+                let connections_before = fixture.connections();
+
+                fixture
+                    .close_now(WRAP_SUB_ID, "auth-required: not authenticated")
+                    .await;
+
+                assert!(
+                    reconnects_within(&fixture, connections_before, Duration::from_secs(30)).await,
+                    "an auth-required close with no auth after it must still force the paced \
+                     recovery once the grace runs out"
+                );
+            })
+            .await;
+        loop_handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn which_closes_wait_for_auth() {
+        const AUTH: &str = "auth-required: not authenticated";
+        const GATE: &str = "restricted: p-gated events require #p matching your pubkey";
+        for id in [OFFER_SUB_ID, AWARD_SUB_ID, WRAP_SUB_ID] {
+            for authed in [false, true] {
+                assert!(
+                    close_awaits_auth(AUTH, authed, id, false),
+                    "auth-required on {id} (authed={authed}) waits for the auth"
+                );
+            }
+            assert!(
+                close_awaits_auth(GATE, false, id, false),
+                "a pre-auth restricted on own-#p {id} is the #189 race: wait for the auth"
+            );
+            assert!(
+                !close_awaits_auth(GATE, true, id, false),
+                "after sign-in a restricted on {id} belongs to the #189 belt, not the wait"
+            );
+            assert!(!close_awaits_auth("error: shutting down", false, id, false));
+            assert!(!close_awaits_auth("", false, id, false));
+        }
+        // The offer REQ that carries the un-pinned open-pool half may be refused for that half: its
+        // repair is the targeted-only degrade, never the auth wait.
+        assert!(!close_awaits_auth(GATE, false, OFFER_SUB_ID, true));
+        // Only the legs the post-auth resubscribe re-issues can wait for it.
+        for id in [
+            LIVENESS_PROBE_SUB_ID,
+            RECEIPT_SUB_ID,
+            "someone-elses-gift-wraps",
+        ] {
+            assert!(!close_awaits_auth(AUTH, false, id, false), "{id}");
+            assert!(!close_awaits_auth(GATE, false, id, false), "{id}");
+        }
+    }
+
     /// The unknown-id line is field-facing: the relay owner reads it to separate our own transient
     /// `fetch_events` REQ from a relay-side auth-TTL sweep, so both ages have to actually be in it.
     #[test]
@@ -30985,6 +31239,12 @@ esac"#,
         /// process env, so parallel tests cannot see each other's cadence.
         fn with_fast_backfill_tick(mut self) -> Self {
             self.wrap_backfill_interval_secs = TEST_BACKFILL_SECS;
+            self
+        }
+
+        /// Shorten THIS runner's wait for the auth that repairs an auth-class CLOSED.
+        fn with_auth_after_close_grace(mut self, grace: Duration) -> Self {
+            self.auth_after_close_grace = grace;
             self
         }
 
