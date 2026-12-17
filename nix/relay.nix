@@ -70,6 +70,10 @@ let
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
   }
+  // lib.optionalAttrs (cfg.pushGatewayDeliveryUrl != null) {
+    BUZZ_PUSH_ENABLED = "true";
+    BUZZ_PUSH_GATEWAY_DELIVERY_URL = cfg.pushGatewayDeliveryUrl;
+  }
   // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; }
   // lib.optionalAttrs (cfg.maintenanceFlag != null) { MAXPLAYER_MAINTENANCE_FLAG = cfg.maintenanceFlag; };
 in
@@ -269,6 +273,12 @@ in
         before. The relay only reads it; the file must stay world-readable. Wires
         MAXPLAYER_MAINTENANCE_FLAG. null sends no notice.
       '';
+    };
+
+    pushGatewayDeliveryUrl = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "https://[^/@?#[:space:]]+/v1/deliveries(/apns)?");
+      default = null;
+      description = "Exact HTTPS delivery URL for NIP-PL mobile push. Leave null to keep relay push disabled.";
     };
 
     webhooks = lib.mkOption {
