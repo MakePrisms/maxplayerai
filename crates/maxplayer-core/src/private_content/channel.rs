@@ -52,7 +52,7 @@ impl ContentContext {
         };
         if let Some(task) = content.as_ref() {
             if task.body().buzz_question_v1.is_some()
-                && super::wire::validate_private(offer, &self.policy.host)?.participants.contains(&self.recipient) {
+                && tags.participants.contains(&self.recipient) {
                 crate::buzz_reply::route::binding(
                     offer, task, &self.policy, &self.recipient, self.buzz_pin.as_ref(), now,
                 )?;

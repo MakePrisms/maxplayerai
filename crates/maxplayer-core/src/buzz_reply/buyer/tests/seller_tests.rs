@@ -45,6 +45,55 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         .unwrap();
     let offer = prepared.event;
     let task = prepared.task.unwrap();
+    let pin = (s.buyer.to_hex(), s.handle.clone());
+    let start = offer.created_at.as_secs();
+    let check =
+        |t| crate::buzz_reply::route::binding(&offer, &task, policy, &seller, Some(&pin), t);
+    assert!(check(start - 15).is_ok());
+    assert!(check(start - 16).is_err());
+    assert!(check(start + 301).is_err());
+    let mut bad = task.body().clone();
+    bad.revision = 1;
+    bad.supersedes = Some("77".repeat(32));
+    assert!(bad.validate().is_err());
+    for (prompt, question) in [
+        ("different", q.original.clone()),
+        ("private question", format!(" {}", q.original)),
+    ] {
+        let request = crate::gateway::OfferDraft::new(
+            prompt,
+            "text/markdown",
+            0,
+            start + 300,
+            seller.clone(),
+        )
+        .with_payment_mode(crate::gateway::PaymentMode::None)
+        .accepting_delivery(["inline"]);
+        let altered = builders::prepare_with_question(
+            &f.buyer,
+            &request,
+            builders::OfferOptions {
+                visibility: wire::Visibility::Private,
+                category: wire::Output::Text,
+                service: &policy.service,
+                job_id: &"55".repeat(32),
+                attachments: vec![],
+                contribution: None,
+            },
+            &policy.host,
+            Some(question),
+        )
+        .unwrap();
+        assert!(crate::buzz_reply::route::binding(
+            &altered.event,
+            altered.task.as_ref().unwrap(),
+            policy,
+            &seller,
+            Some(&pin),
+            start
+        )
+        .is_err());
+    }
     assert!(!serde_json::to_string(&offer)
         .unwrap()
         .contains(&q.id().to_hex()));
@@ -110,7 +159,13 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
     };
     drop(ctx);
     use crate::buzz_reply::route;
-    route::prepare(&home, &signer, &id, "42").await.unwrap();
+    let behind = Timestamp::from(start - 15);
+    route::prepare_at(&home, &signer, &id, "42", behind)
+        .await
+        .unwrap();
+    route::prepare_at(&home, &signer, &id, "42", behind)
+        .await
+        .unwrap();
     route::prepare(&home, &signer, &id, "42").await.unwrap();
     assert!(route::prepare(&home, &signer, &id, "other").await.is_err());
     let ctx = ContentContext::open(&home, &seller).unwrap();
@@ -120,6 +175,7 @@ async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
         .unwrap()
         .unwrap();
     let reply: Event = serde_json::from_str(signed.body().buzz_reply_v1.as_ref().unwrap()).unwrap();
+    assert_eq!(reply.created_at, offer.created_at);
     assert!(binding.verifies(&reply, "42", f.now, Timestamp::now()));
     drop(ctx);
     let mut receipt = ReceiptPreimage {
