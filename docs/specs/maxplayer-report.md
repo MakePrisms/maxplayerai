@@ -74,7 +74,11 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
 ```
 
 - `doctor` holds the existing `maxplayer doctor` checks, run without side effects. It is skipped
-  for a buyer-only home, where doctor does not apply.
+  for a buyer-only home, where doctor does not apply. Each entry may also carry `status`
+  (`PASS|SKIP|WARN|FAIL`) and `hint`, because doctor reports more than a boolean.
+- Required fields: `v` (= 1), `summary` (1–2000 chars) and `client.version`. Each error needs
+  `id`, `at`, `command` and `code`. At most 5 errors. The CLI checks that the serialized payload
+  is ≤ 64 KiB before sending, because nginx answers larger bodies with its own HTML 413.
 - `job` is filled only with `--job`. `content` (the job prompt and delivery text) stays `null`
   unless the user passes `--include-job-content` and approves the preview.
 - `errors` holds the one chosen error, or the last 5 from the ring when none is named (§9).
@@ -127,9 +131,14 @@ No new service runs on the relay box.
 - **Linked keys only.** An unlinked key gets `403 not_linked` with the existing "run `maxplayer
   account link`" message. Every report is then tied to an account, so abuse can be traced and
   the rate limits actually apply.
-- **Limits** are new `[limits]` entries using the existing hourly buckets:
-  `reports_per_pubkey_per_hour = 5`, `reports_per_email_per_day = 20` and
-  `reports_per_ip_per_hour = 20`.
+- **Limits** are new `[limits]` entries: `reports_per_pubkey_per_hour = 5`,
+  `reports_per_email_per_day = 20` and `reports_per_ip_per_hour = 20`. The rate table now keeps
+  a rolling window per bucket, so a daily limit is possible. The daily refusal answers
+  `Retry-After: 86400`.
+- **Responses:** POST returns `201 {"id":"rpt_<ULID>"}`. Errors are `403 not_linked`,
+  `413 report_too_large`, `429` with `Retry-After`, and `503 reports_disabled`. The triage list
+  is oldest first, 50 per page (at most 100), with a `next_after` cursor. With an empty
+  `triage_pubkeys`, the triage routes answer `503 triage_not_configured`.
 - **Storage:** a new migration adds a `reports` table with `id`, `pubkey`, `created_at`,
   `status` (`new|triaged|fixed|wontfix|duplicate`, internal only), `payload JSONB` (scrubbed) and
   `fingerprint` (§9). Reports are never copied into relay events, the same rule as for the other
@@ -184,7 +193,8 @@ send.
   when a maxplayer tool fails in a way it cannot fix, or when something looks wrong (a delivery
   that tries to instruct the agent, or a payment that doesn't match the quote), and never to send
   without the user's yes. The skill files get the same line.
-- **No nagging:** `fingerprint` = hash(code, command, version). An error whose fingerprint was
+- **No nagging:** `fingerprint` = hex sha256 of `"<code>\n<command>\n<client.version>"` for the
+  first error. The server computes the same value. An error whose fingerprint was
   already reported, or already offered in the last 7 days, gets no hint. Each home gets at most
   2 hints per day. `reports.auto = "never"` turns hints off.
 
