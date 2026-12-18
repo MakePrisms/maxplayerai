@@ -494,6 +494,24 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
   .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
 }
 
-.push-guide[open] { display: grid; gap: 12px; }
-.push-guide select { font: inherit; padding: 6px; max-width: 100%; }
+#push-toggle::before, .push-button::before, #push-title::before {
+  content: ""; flex: none; width: 20px; height: 20px; background: currentColor;
+  mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9a6 6 0 0 0-12 0c0 5-2.5 5-2.5 8h17C20.5 14 18 14 18 9ZM10 20a2.5 2.5 0 0 0 4 0M12 2v1'/%3E%3C/svg%3E") center / contain no-repeat;
+}
+.push-guide[open] { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+.push-head, .push-device { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+#push-title { margin: 0; outline: none; gap: 10px; }
+#push-title::before { width: 23px; height: 23px; color: var(--giallo); }
+.push-close { width: 44px; height: 44px; margin: -6px -8px -6px 0; border-radius: 50%; border: 0; background: none; color: var(--ink2); font-size: 25px; line-height: 1; cursor: pointer; }
+.push-close:hover { background: var(--edge); }
+.push-device { border-top: 1px solid var(--edge); padding-top: 16px; font-weight: 500; }
+.push-device strong { display: inline-flex; align-items: center; gap: 6px; border-radius: 16px; padding: 4px 11px; background: var(--edge); font-size: 14px; font-weight: 500; }
+.push-device strong::before { content: ""; border-radius: 50%; width: 7px; height: 7px; background: var(--mut); }
+.push-device .push-on::before { background: var(--green); }
+.push-device + p { margin-top: -8px; font-size: 14px; }
+.push-guide [role=status]:empty { display: none; }
+.push-team { position: relative; display: grid; gap: 8px; font-weight: 500; }
+.push-team select { appearance: none; width: 100%; min-width: 0; height: 46px; padding: 0 40px 0 16px; background: var(--bg); color: var(--ink); border: 1px solid var(--edge2); border-radius: 23px; font: inherit; font-size: 16px; cursor: pointer; }
+.push-team::after { content: ""; position: absolute; right: 19px; bottom: 21px; width: 7px; height: 7px; border: solid var(--ink2); border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); pointer-events: none; }
+.push-guide .push-disable { color: var(--err); box-shadow: none; margin-bottom: -6px; }
 .msg.push-target { outline: 2px solid var(--giallo); outline-offset: -2px; border-radius: 12px; }

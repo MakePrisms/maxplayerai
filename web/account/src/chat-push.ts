@@ -213,7 +213,7 @@ export class ChatPush {
   private interval?: ReturnType<typeof setInterval>;
   private stopped = false;
   private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title" });
-  readonly button = h(document, "button", { type: "button", class: "btn sm", hidden: true, onclick: () => this.show() }, "Notifications");
+  readonly button = h(document, "button", { type: "button", class: "btn sm push-button", hidden: true, onclick: () => this.show() }, "Notifications");
 
   constructor(private ctx: PushContext) {
     document.body.appendChild(this.dialog);
@@ -420,16 +420,20 @@ export class ChatPush {
   }
 
   private render(): void {
-    const action = (label: string, task: () => Promise<void>) =>
-      h(document, "button", { class: "btn", type: "button", disabled: this.busy, onclick: () => this.run(task) }, label);
+    const action = (label: string, task: () => Promise<void>, style = "primary") =>
+      h(document, "button", { class: "btn " + style, type: "button", disabled: this.busy, onclick: () => this.run(task) }, label);
     const denied = typeof Notification !== "undefined" && Notification.permission === "denied";
     const team = this.ctx.current();
     this.dialog.replaceChildren(
-      h(document, "h2", { id: "push-title" }, "Notifications on this device"),
+      // Start on static text rather than opening with a focused native picker.
+      h(document, "div", { class: "push-head" },
+        h(document, "h2", { id: "push-title", tabindex: "-1", autofocus: true }, "Notifications"),
+        h(document, "button", { class: "push-close", type: "button", "aria-label": "Close", onclick: () => this.dialog.close() }, "×")),
+      h(document, "div", { class: "push-device" }, "This device",
+        h(document, "strong", { class: this.settings ? "push-on" : "" }, this.settings ? "On" : this.binding ? "Not verified" : "Off")),
       h(document, "p", {}, this.binding
-        ? "Choose which messages notify you for each team. Message text stays off the lock screen."
+        ? "Message text stays off the lock screen."
         : "Get notified about all messages. You can change this per team. Message text stays off the lock screen."),
-      h(document, "strong", {}, this.settings ? "On" : this.binding ? "Not verified" : "Off"),
       h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
         "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
     if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));
@@ -443,14 +447,13 @@ export class ChatPush {
           h(document, "option", { value: "muted" }, "Muted"));
         select.value = saved ?? "";
         select.onchange = () => this.change(team, select.value as Mode);
-        this.dialog.append(h(document, "label", {}, "This team on this device ", select));
+        this.dialog.append(h(document, "label", { class: "push-team" }, "This team", select));
       }
-      this.dialog.append(action("Disable notifications", this.disable));
+      this.dialog.append(action("Disable notifications", this.disable, "push-disable"));
     } else if (this.key && !this.retry && !denied) {
       if (this.teamsReady) this.dialog.append(action("Enable notifications", this.enable));
       else this.dialog.append(h(document, "p", {}, this.teamsReady === false ?
         "Could not load all your teams. Reload chat before enabling notifications." : "Loading your teams…"));
     }
-    this.dialog.append(h(document, "button", { class: "btn ghost", type: "button", onclick: () => this.dialog.close() }, "Close"));
   }
 }

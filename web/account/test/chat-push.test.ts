@@ -249,6 +249,11 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     await wait("Disable notifications");
     assert.equal(button("Send test notification"), undefined);
     assert.match(document.body.textContent!, /Notifications now enabled!/);
+    assert.equal(document.querySelector("[autofocus]")?.id, "push-title");
+    assert.equal(document.querySelector(".push-team select")?.parentElement?.tagName, "LABEL");
+    document.querySelector<HTMLButtonElement>(".push-close")!.click();
+    assert.equal(document.querySelector("dialog")?.open, false);
+    ui.show();
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
     current = second;
