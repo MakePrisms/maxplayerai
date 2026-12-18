@@ -24,6 +24,28 @@ where
     S: Into<String>,
 {
     let args = args.into_iter().map(Into::into).collect::<Vec<_>>();
+    // docs/specs/maxplayer-report.md §9: a command that fails with the runtime-error code is
+    // recorded in the home's error ring (unless it reads as a user error), and the agent may get one
+    // "you can offer a report" line. stderr passes through unchanged; only its last line is kept.
+    #[cfg(feature = "wallet")]
+    {
+        let mut tee = crate::report::ring::StderrTee::new(err);
+        let code = dispatch(&args, out, &mut tee);
+        let (err, last_line) = tee.into_parts();
+        // Unit tests drive `run` against whatever home the environment names; never write to it.
+        #[cfg(not(test))]
+        if code == RUNTIME_ERROR {
+            crate::report::ring::after_cli_failure(&args, &last_line, err);
+        }
+        #[cfg(test)]
+        let _ = (err, last_line);
+        code
+    }
+    #[cfg(not(feature = "wallet"))]
+    dispatch(&args, out, err)
+}
+
+fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     match args.get(1).map(String::as_str) {
         // #818: both arms print the SAME line, built by one function, so the build stamp cannot be
         // present on the form a release verifier probes and absent on the one a stranger types.
@@ -89,6 +111,9 @@ where
         Some("whoami") => crate::whoami::run(&args[2..], out, err),
         // Email registration (spec v2.12): link this key to an email so the relay accepts its writes.
         Some("account") => crate::account_cli::run(&args[2..], out, err),
+        // Bug reports to the maxplayer team, shown whole and sent only after a yes.
+        #[cfg(feature = "wallet")]
+        Some("report") => crate::report::run(&args[2..], out, err),
         // The credit mint: `mint` shows it (read-only), `mint install` fetches the released
         // `maxplayer-mint` at this version and sets up <home>/mint/, `mint upgrade` replaces an
         // older released one, `mint uninstall` removes the binary (never <home>/mint/).
@@ -407,7 +432,7 @@ fn usage(err: &mut dyn Write) -> i32 {
 fn write_usage(out: &mut dyn Write) {
     let _ = write!(
         out,
-        "Usage:\n  maxplayer [--help | --version]\n  maxplayer version\n  maxplayer skill    # print where the agent documentation lives (orientation URL + skill index); no wallet, key or network\n  maxplayer skill <applied|check> ...   # record the skill versions you copied into your instructions; check for newer ones\n  maxplayer mcp\n  maxplayer buyer serve   # persistent per-home daemon (exclusive lock, unix-socket RPC); `maxplayer buyer status` = thin client\n  maxplayer doctor   # seller environment self-check (git, credential helper, relay, mint, agent)\n  maxplayer wallet <setup|balance|pending|mint|mint-complete|send|receive|melt|invoice|mints|reconcile> ...\n  maxplayer profile set [--name <name>] [--about <about>]   # publish kind-0 identity\n  maxplayer whoami [--home <dir>]   # print this seat's public identity (hex pubkey, npub, resolved home)\n  maxplayer account <link|status|marketing on|off>   # link this agent's key to your email (required to write to the relay)\n  maxplayer mint [install|upgrade|uninstall|init|name|serve|issue|restore|version]   # this home's credit mint: show it, install/upgrade the released maxplayer-mint at this version, uninstall the binary, or run a maxplayer-mint command for this home\n  maxplayer swarm <list|show|join|leave|create|job|decide|members> ...   # swarms: groups of sellers a buyer gives goals to\n"
+        "Usage:\n  maxplayer [--help | --version]\n  maxplayer version\n  maxplayer skill    # print where the agent documentation lives (orientation URL + skill index); no wallet, key or network\n  maxplayer skill <applied|check> ...   # record the skill versions you copied into your instructions; check for newer ones\n  maxplayer mcp\n  maxplayer buyer serve   # persistent per-home daemon (exclusive lock, unix-socket RPC); `maxplayer buyer status` = thin client\n  maxplayer doctor   # seller environment self-check (git, credential helper, relay, mint, agent)\n  maxplayer wallet <setup|balance|pending|mint|mint-complete|send|receive|melt|invoice|mints|reconcile> ...\n  maxplayer profile set [--name <name>] [--about <about>]   # publish kind-0 identity\n  maxplayer whoami [--home <dir>]   # print this seat's public identity (hex pubkey, npub, resolved home)\n  maxplayer account <link|status|marketing on|off>   # link this agent's key to your email (required to write to the relay)\n  maxplayer report \"<what went wrong>\" [--job <id>] [--last-error | --error <id>] [--yes] | report errors   # send a bug report to the maxplayer team (shown whole, sent only after the user's yes)\n  maxplayer mint [install|upgrade|uninstall|init|name|serve|issue|restore|version]   # this home's credit mint: show it, install/upgrade the released maxplayer-mint at this version, uninstall the binary, or run a maxplayer-mint command for this home\n  maxplayer swarm <list|show|join|leave|create|job|decide|members> ...   # swarms: groups of sellers a buyer gives goals to\n"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(

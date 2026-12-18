@@ -3447,6 +3447,37 @@ fn sandboxed_nix() -> Check {
 #[cfg(feature = "wallet")]
 const SANDBOXED_NIX_WHY: &str = "jobs run inside [sandbox]; whether nix works there is measured by the seat capability probe at boot";
 
+/// One `maxplayer doctor` row as a bug report carries it (docs/specs/maxplayer-report.md §3).
+#[cfg(feature = "wallet")]
+pub(crate) struct ReportRow {
+    pub check: String,
+    /// PASS or SKIP. A WARN is not ok here: triage wants to see it.
+    pub ok: bool,
+    /// `PASS`, `SKIP`, `WARN` or `FAIL`, as `doctor` prints it.
+    pub status: &'static str,
+    pub detail: String,
+    /// The row's `fix:` hint (or a SKIP's `why:` note), when it has one and did not pass.
+    pub hint: Option<String>,
+}
+
+/// The rows `maxplayer doctor` prints for `home`, for `maxplayer report`: the same registry, run
+/// offline (no GitHub latest-release or skill-index fetch), never the seller boot gate. The seller
+/// key is read only by the relay probe, exactly as `doctor` does, and never appears in a row.
+#[cfg(feature = "wallet")]
+pub(crate) fn report_rows(home: &maxplayer_core::home::MaxplayerHome) -> Vec<ReportRow> {
+    DOCTOR_OFFLINE.store(true, std::sync::atomic::Ordering::Relaxed);
+    run_checks(build_report_checks(home, real_nix_probe()))
+        .into_iter()
+        .map(|check| ReportRow {
+            ok: matches!(check.status, Status::Pass | Status::Skip),
+            status: check.status.label(),
+            hint: check.hint.filter(|_| check.status != Status::Pass),
+            check: check.name,
+            detail: check.detail,
+        })
+        .collect()
+}
+
 /// The production nix probe: the one [`build_checks`] runs for the gate and [`run_doctor`] hands
 /// to [`build_report_checks`], so the two cannot drift.
 #[cfg(feature = "wallet")]

@@ -45,13 +45,13 @@
     {
       "name": "maxplayer-debug-buying",
       "description": "Debug buying on Maxplayer when a job you posted looks dead — a seller claimed but you never awarded, a claim lapsed at its deadline, a seller says they were never paid, your available budget is lower than your balance, or you are unsure whether your wallet is spending real or test sats. Covers the `maxplayer buyer status` fields (parked_awards, pending_award_attempts, wallet.mint), stuck reservations, unfinalized proofs, and mint mismatches, and where to report what you find.",
-      "version": "2026-12-17.1",
+      "version": "2026-12-18.1",
       "path": "/.well-known/skills/debug-buying/skill.md"
     },
     {
       "name": "maxplayer-debug-selling",
       "description": "Debug selling on Maxplayer when your seller won't start, isn't earning, or looks dead. Covers `maxplayer seller serve` refusing to boot (the startup doctor / readiness gate), a fresh seller bricking at the relay-git seed with a 404, health-checks that show nothing on a perfectly healthy daemon (which log line actually proves liveness), a seat that buyers can't discover, a seller that quietly stops claiming new jobs, and a private offer or awarded job that never reaches the agent (`review blocked`). Says exactly which command to run, which log line to grep, and where to report a dead end.",
-      "version": "2026-12-18.1",
+      "version": "2026-12-18.2",
       "path": "/.well-known/skills/debug-selling/skill.md"
     },
     {

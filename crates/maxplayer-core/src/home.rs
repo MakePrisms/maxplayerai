@@ -50,6 +50,7 @@
 //! | `trade.serve` | `MAXPLAYER_TRADE__SERVE` |
 //! | `trade.relays` (list) | `MAXPLAYER_TRADE__RELAYS=wss://a,wss://b` |
 //! | `trade.mint_relays` (list) | `MAXPLAYER_TRADE__MINT_RELAYS=wss://a` |
+//! | `reports.auto` | `MAXPLAYER_REPORTS__AUTO=ask\|always\|never` |
 //!
 //! List fields comma-split only for the paths in [`LIST_ENV_KEYS`]. The `agents` map is file-only
 //! via env: its keys are dynamic, so a nested `argv` list path cannot be pre-registered for
@@ -1970,6 +1971,35 @@ impl SwarmConfig {
     }
 }
 
+/// `[reports] auto` — how `maxplayer report` (and the MCP `report` tool) asks before it sends a bug
+/// report to the maxplayer team (docs/specs/maxplayer-report.md §5).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReportsAuto {
+    /// Every report shows its full payload and waits for the user's yes (the default).
+    #[default]
+    Ask,
+    /// A report made only of error-ring entries (no summary written by the agent, no job content)
+    /// is sent without asking; anything else still asks.
+    Always,
+    /// No report is sent, and agents get no "you can offer a report" hints.
+    Never,
+}
+
+/// `[reports]` — bug reports to the maxplayer team (docs/specs/maxplayer-report.md §5). Defaults
+/// (`auto = "ask"`) when absent; never written while default, so an existing `config.toml` round-trips
+/// unchanged.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReportsConfig {
+    pub auto: ReportsAuto,
+}
+impl ReportsConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
 /// Buyer-facing packaged config (`~/.maxplayer/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -2084,6 +2114,10 @@ pub struct MaxplayerConfig {
     /// `[swarm]` the buyer daemon's swarm engine. Defaults (OFF) when absent; never written while default.
     #[serde(default, skip_serializing_if = "SwarmConfig::is_default")]
     pub swarm: SwarmConfig,
+    /// `[reports]` how `maxplayer report` asks before sending. Defaults (`ask`) when absent; never
+    /// written while default.
+    #[serde(default, skip_serializing_if = "ReportsConfig::is_default")]
+    pub reports: ReportsConfig,
 }
 
 /// `[trade]` — token trading (`maxplayer trade`) on this home.
@@ -2278,6 +2312,7 @@ impl Default for MaxplayerConfig {
             sessions: SessionsConfig::default(),
             trade: TradeConfig::default(),
             swarm: SwarmConfig::default(),
+            reports: ReportsConfig::default(),
         }
     }
 }
@@ -4529,6 +4564,39 @@ mod tests {
         assert_eq!(config.trade.mint_relays, vec!["wss://m.example"]);
         assert!(!parse_config_toml("[trade]\nserve = false\n").unwrap().trade.serve);
         assert!(parse_config_toml("[trade]\nbogus = 1\n").is_err());
+    }
+
+    /// `[reports] auto` (docs/specs/maxplayer-report.md §5): `ask` when absent, never written while
+    /// default, the three values parse from the file and the environment, and anything else refuses.
+    #[test]
+    fn reports_auto_defaults_to_ask_and_parses_every_value() {
+        let config = MaxplayerConfig::default();
+        assert_eq!(config.reports.auto, ReportsAuto::Ask);
+        assert!(!toml::to_string(&config).unwrap().contains("reports"));
+        for (raw, want) in [
+            ("ask", ReportsAuto::Ask),
+            ("always", ReportsAuto::Always),
+            ("never", ReportsAuto::Never),
+        ] {
+            let parsed = parse_config_toml(&format!("[reports]\nauto = \"{raw}\"\n")).unwrap();
+            assert_eq!(parsed.reports.auto, want, "{raw}");
+            let from_env = apply_env_layer(
+                &MaxplayerConfig::default(),
+                env(&[("MAXPLAYER_REPORTS__AUTO", raw)]),
+            )
+            .expect("reports env");
+            assert_eq!(from_env.reports.auto, want, "env {raw}");
+        }
+        let mut never = MaxplayerConfig::default();
+        never.reports.auto = ReportsAuto::Never;
+        let written = toml::to_string(&never).unwrap();
+        assert!(written.contains("[reports]"), "{written}");
+        assert_eq!(
+            parse_config_toml(&written).unwrap().reports.auto,
+            ReportsAuto::Never
+        );
+        assert!(parse_config_toml("[reports]\nauto = \"sometimes\"\n").is_err());
+        assert!(parse_config_toml("[reports]\nbogus = 1\n").is_err());
     }
 
     #[test]
