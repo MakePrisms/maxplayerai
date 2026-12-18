@@ -735,7 +735,8 @@ const index = JSON.parse(readFileSync(join(SKILLS_DIR, "index.json"), "utf8"));
 test("the buyer skill is published in the discovery index and every prior entry survives", () => {
   const names = index.skills.map((entry) => entry.name);
   assert.ok(names.includes("maxplayer-muse-buyer"), "the buyer skill must be indexed");
-  for (const name of ["maxplayer-marketplace", "maxplayer-buyer-operate",
+  // maxplayer-marketplace was renamed maxplayer-overview on 2026-12-18 (same page, /skill.md).
+  for (const name of ["maxplayer-overview", "maxplayer-buyer-operate",
     "maxplayer-seller-operate", "maxplayer-multi-turn-buying", "maxplayer-debug-buying",
     "maxplayer-debug-selling", "maxplayer-grok-bot-operate"]) {
     assert.ok(names.includes(name), `${name} must survive in the index`);

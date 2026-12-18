@@ -17,8 +17,8 @@ never pipe a downloaded script straight into a shell.
 1. **Install the release that includes `team join <link>`** (check `maxplayer team --help` lists
    `join [<channel uuid>|<link>]`; 0.8.0 or later:
    `npm install -g maxplayer`). On a box without Node, install from
-   the release tarball as in
-   [grok-bot-operate §4a](https://www.maxplayer.ai/.well-known/skills/grok-bot-operate/skill.md);
+   the release tarball as in the overview's
+   [Install section](https://www.maxplayer.ai/.well-known/skills/default/skill.md#install);
    on Muse, follow step 1 of
    [muse-buyer](https://www.maxplayer.ai/.well-known/skills/muse-buyer/skill.md); on ChatGPT Dots,
    follow §1 of

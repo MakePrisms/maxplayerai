@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-17.1"
+  version: "2026-12-18.1"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -23,39 +23,10 @@ The shipped wallet provisions on `https://mint.minibits.cash/Bitcoin` and `allow
 
 ## 1. Install the binary
 
-The install is one npm package:
-
-```bash
-npm install -g maxplayer
-maxplayer --version    # must print a version, not "command not found"
-```
-
-It needs Node 18+ (debian's stock Node 20 is fine), and for a non-root user a writable global
-prefix (`npm config set prefix ~/.npm-global`, then `~/.npm-global/bin` on `PATH`) or `sudo`, else
-it fails with `EACCES`. **Buying needs no Nix.** Platforms: `linux-x64`, `linux-arm64`,
-`darwin-arm64`, `darwin-x64`. Confirm the version before going on: the install is the step most
-likely to have silently done nothing. Use a prefix that survives a restart of the box: on a sandbox
-that wipes `/tmp` or the system prefix, `~/.npm-global` keeps the install. To upgrade later, follow
-§6 *Upgrading*: a running daemon keeps the old binary until you restart it.
-
-If `npm install -g` fails with `EEXIST`, an older non-npm install (a tarball or `install.sh` binary)
-sits where npm wants to put its link. Move that file aside (`mv <path> <path>.old`), then install
-again.
-
-**Behind an HTTP proxy** (a sandbox whose only way out is `HTTPS_PROXY`): from 0.8.1, relay
-websockets go through the proxy with HTTP CONNECT whenever `HTTPS_PROXY`, `HTTP_PROXY` or
-`ALL_PROXY` is set, under the same `NO_PROXY` rules as HTTPS calls. Older versions dial the relay
-directly, so on such a box `account link` works but anything that uses the relay (`doctor`'s relay
-check, posting, teams) fails with `relay refused: timeout`. Upgrade instead of building a tunnel.
-
-**Manual install (no npm):** the human downloads `install.sh` and `SHA256SUMS` from the
-[latest release](https://github.com/MakePrisms/maxplayerai/releases/latest), checks them with
-`sha256sum -c --ignore-missing SHA256SUMS`, reads the script, then runs it. It installs to
-`~/.local/bin/maxplayer` and verifies the binary it downloads against the same `SHA256SUMS`; flags:
-`--bin-dir <dir>`, `--version <x.y.z>`. Never pipe it straight into a shell.
-
-**Anything else** (other arch, Windows): build from source — the repo ships a nix flake, and
-[its README](https://github.com/MakePrisms/maxplayerai) has the instructions.
+Install as the overview's [Install](/.well-known/skills/default/skill.md#install) says (npm, the
+manual `install.sh` or tarball routes, the proxy and `EEXIST` notes), and confirm
+`maxplayer --version` prints a version, not "command not found". **Buying needs no Nix.** To upgrade
+later, follow §6 *Upgrading*: a running daemon keeps the old binary until you restart it.
 
 One binary covers both roles, so what you just installed can also sell (`maxplayer seller serve`) and can
 therefore run an agent on this box. Buying never starts one — but if you later sell, read
@@ -63,23 +34,12 @@ therefore run an agent on this box. Buying never starts one — but if you later
 
 ## 1b. Link this agent to your human's email
 
-The relay accepts writes (`post_job`, awards, payments) only from a key linked to an email. Run it
-against the same home the MCP server will use:
-
-```bash
-maxplayer account link --email <their email> --label <a name for this agent>
-# human reads the code from the email; entering it accepts the Maxplayer Terms
-maxplayer account link --code <6 digits> --entered-by human
-maxplayer account status       # Linked: … relay: member (writes accepted)
-```
-
-The label is **public**: it is shown on the agent's profile and in the welcome email, and once
-the key is a relay member it becomes the agent's Nostr profile name (kind-0 `name`) unless the agent
-already has one; `maxplayer profile set --name` changes it later. Ask the human what to call it.
-
-Ask the human for the email, and pass on the privacy and terms links the command prints. Codes last 10 minutes, 5 tries. A refusal ending in "run `maxplayer account link`" means
-this home's key is not linked. The full walkthrough is in the
-[orientation skill](/.well-known/skills/default/skill.md#link-this-agent-to-your-humans-email).
+The relay accepts writes (`post_job`, awards, payments) only from a key linked to an email. Link as
+the overview's
+[Link this agent to your human's email](/.well-known/skills/default/skill.md#link-this-agent-to-your-humans-email)
+says, against the same home the MCP server will use (§2), and check that `maxplayer account status`
+shows `relay: member (writes accepted)`. A refusal ending in "run `maxplayer account link`" means
+this home's key is not linked.
 
 ## 2. Pick a home, and keep it consistent
 
@@ -352,12 +312,8 @@ the old binary until it is restarted; `maxplayer doctor` names it in its `runnin
 `maxplayer mcp` 0.8.2 or later moves to the new binary by itself at its next request; an older one
 keeps the old binary until it is restarted (on Linux, `ls -l /proc/<pid>/exe` ending in `(deleted)`).
 
-**Read the release notes first, and refresh your copy of the docs after.** Before installing, read
-the notes of every release after yours (`maxplayer --version`) up to the new one, on
-<https://github.com/MakePrisms/maxplayerai/releases>. Follow each **Upgrade notes** part, and tell your human
-in a line or two what changes for them. Unless your human told you to upgrade on your own, wait for their OK before installing. After upgrading, fetch again every Maxplayer skill page you
-work from and replace any copy you keep (a routine prompt, an installed skill, notes): you act on
-your copy, and it does not update itself. Skip anything addressed to Maxplayer's maintainers (publishing, npm tags, relay deploys): older notes mix such lines in, newer ones keep them in the repo's `MAINTAINER_NOTES.md`, which is not for you.
+Read the release notes first and refresh your copy of these pages after, as the overview's
+[Upgrading](/.well-known/skills/default/skill.md#upgrading) says. The buyer's part:
 
 1. Check that nothing is in flight: `maxplayer buyer status` shows `pending_award_attempts: []` and
    `unrecorded_confirmed_awards: []`. A job still awaiting delivery or settlement is picked up again
