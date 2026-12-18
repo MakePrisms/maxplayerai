@@ -45,6 +45,8 @@ pub fn prepare_content(
     }
     let recipients: BTreeSet<_> = [buyer, seller, service.into()].into_iter().collect();
     PreparedContent::new(ContentBody {
+        buzz_reply_v1: None,
+        buzz_question_v1: None,
         schema: BODY_SCHEMA.into(),
         job_id: o.required("job")?.into(),
         offer_id: Some(offer.id.to_hex()),

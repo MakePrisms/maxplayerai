@@ -1850,6 +1850,11 @@ pub const DEFAULT_PRIVACY_SERVICE_PUBKEY: &str =
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct PrivacyConfig {
+    /// Optional first-turn Buzz signing authority, not a general buyer ACL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buzz_buyer_pubkey: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buzz_handle: Option<String>,
     pub private_content_v2: bool,
     pub private_job_repos: bool,
     pub private_jobs: bool,
@@ -1860,6 +1865,8 @@ pub struct PrivacyConfig {
 impl Default for PrivacyConfig {
     fn default() -> Self {
         Self {
+            buzz_buyer_pubkey: None,
+            buzz_handle: None,
             private_content_v2: true,
             private_job_repos: true,
             private_jobs: true,

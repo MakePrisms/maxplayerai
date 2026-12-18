@@ -13785,6 +13785,13 @@ impl SellerNodeRunner {
             crate::receipt::DeliveryKind::Inline.as_str(),
             creq_terms(stored_creq),
         );
+        if let Err(e) = crate::buzz_reply::route::prepare(
+            self.node.home(), self.node.signer(), job_id, answer,
+        ).await {
+            opline!("seller private reply refused job_id={job_id}: {e}");
+            self.fail_job_with_feedback(job_id, &offer.buyer_pubkey, ReasonCode::DeliveryFailed, DELIVERY_FAILURE_FEEDBACK, None).await;
+            return false;
+        }
         if let Err(e) = super::privacy::bind_receipt(self.node.home(), &self.seller_pubkey.to_hex(), job_id, &mut preimage, Some(answer)) {
             opline!("seller private receipt preparation refused job_id={job_id}: {e}");
             self.fail_job_with_feedback(job_id, &offer.buyer_pubkey, ReasonCode::DeliveryFailed, DELIVERY_FAILURE_FEEDBACK, None).await;
@@ -28855,6 +28862,8 @@ esac"#,
         recipients.sort();
         let (job, offer, message) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
         let content = PreparedContent::new(ContentBody {
+            buzz_reply_v1: None,
+            buzz_question_v1: None,
             schema: BODY_SCHEMA.into(),
             job_id: job.clone(),
             offer_id: Some(offer.clone()),
