@@ -165,7 +165,7 @@ test("the link-preview cards and PNG icons ship in dist/ (contents: og.test.mjs)
   const html = readFileSync(join(root, "dist", "index.html"), "utf8");
   assert.ok(html.includes('<meta property="og:image" content="https://www.maxplayer.ai/og/teams-card.png">'), "built homepage keeps og:image");
   assert.ok(existsSync(join(root, "dist", "skill-preview.html")), "the /skill.md bot preview page builds");
-  assert.ok(readFileSync(join(root, "dist", "skill.md"), "utf8").startsWith("---\nname: maxplayer-marketplace"), "/skill.md itself stays the markdown");
+  assert.ok(readFileSync(join(root, "dist", "skill.md"), "utf8").startsWith("---\nname: maxplayer-overview"), "/skill.md itself stays the markdown");
 });
 
 test("the Node floor the bake actually needs is declared", () => {

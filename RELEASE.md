@@ -172,15 +172,13 @@ and on GitHub Releases, and testers install them from there.
 
 - **An RC bump (`X.Y.Z-rcN`) leaves `web/app` alone.** The version pins on
   `.well-known/skills/seller-tool-onboarding/skill.md` (version sentence, `git checkout` tag,
-  default sandbox image tag) and every file under `.well-known/skills/muse-buyer/` stay on the
-  latest stable release.
+  default sandbox image tag) stay on the latest stable release.
 - **A stable bump (`X.Y.Z`) moves them** to the new version, together with any install line or
   "from X.Y.Z" claim that should now point at it.
 
 `web/app/test/site-version.mjs` decides the expected pin: `Cargo.toml`'s version when it is stable,
 otherwise the newest stable `## vX.Y.Z` section in `RELEASE_NOTES.md` (which must be older than the
-version the RC builds toward). `seller-tool-onboarding-skill.test.mjs` and `muse-buyer-skill.test.mjs`
-assert the pages against it, and `stable-only-site.test.mjs` fails on any release-candidate mention
+version the RC builds toward). `seller-tool-onboarding-skill.test.mjs` asserts the page against it, and `stable-only-site.test.mjs` fails on any release-candidate mention
 under `public/`, `.well-known/` or `src/`. `scripts/verify-release-version.sh` and
 `scripts/verify-release-surface.sh` do not read `web/app`.
 
