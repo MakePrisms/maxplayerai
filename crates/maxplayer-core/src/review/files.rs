@@ -107,7 +107,16 @@ pub(crate) fn issues(state: &str, detail: &str, turn: u32) -> Option<serde_json:
         && detail.contains(PARTIAL_GUIDANCE)
     {
         let (_, data) = detail.split_once(" Unscreened paths (untrusted): ")?;
+        if data.len() > MAX_REVIEW_BYTES / 2 {
+            return None;
+        }
         let paths: Vec<String> = serde_json::from_str(data).ok()?;
+        if paths.is_empty()
+            || paths.iter().any(|p| maxplayer_private_protocol::validate_path(p).is_err())
+            || serde_json::to_string(&paths).ok()? != data
+        {
+            return None;
+        }
         let action = if turn == 1 {
             "Binary not fully screened. Ask the human before accepting this exact verdict, or request a replacement."
         } else {

@@ -91,6 +91,28 @@ fn review_failure(turn: u32, state: &str, detail: &str, note: String) -> Value {
     value
 }
 
+// The in-memory settle failure can outlive the status file. Only unwrap
+// known local error prefixes, never search arbitrary seller text for paths.
+fn recorded_review(turn: u32, error: &str) -> Option<Value> {
+    let detail = error.strip_prefix("collect: ").unwrap_or(error);
+    let detail = detail.strip_prefix("job lifecycle input: ").unwrap_or(detail);
+    let state = if detail.starts_with(crate::review::VERDICT_REFUSED_PREFIX) {
+        "policy_refused"
+    } else if crate::review::permanent_error(detail) {
+        "input_refused"
+    } else {
+        return None;
+    };
+    let note = if turn == 1 {
+        review_note(state, detail)
+    } else {
+        format!("Turn {turn} was refused. Later turns have no verdict override; leave this delivery unsettled.")
+    };
+    let mut value = review_failure(turn, state, detail, note);
+    value["error"] = json!(error);
+    Some(value)
+}
+
 const NOT_A_HUMAN_DECISION: &str =
     "Do not ask the human whether to collect: paying was decided when the claim was awarded.";
 
@@ -179,15 +201,8 @@ pub(super) fn hint(f: &Facts) -> Value {
             }
             if let Some(error) = f.failure.as_deref() {
                 // #1122: a signed verdict refusal is deterministic; "retry now" would mislead.
-                if error.contains(crate::review::VERDICT_REFUSED_PREFIX) {
-                    return body(
-                        MODE_AUTO,
-                        "failed",
-                        1,
-                        None,
-                        Some(error),
-                        review_note("policy_refused", error),
-                    );
+                if let Some(review) = recorded_review(1, error) {
+                    return review;
                 }
                 return body(
                     MODE_AUTO,
@@ -616,6 +631,9 @@ fn turn_hint(turn: &Turn) -> Value {
                 );
             }
             if let Some(error) = turn.failure.as_deref() {
+                if let Some(review) = recorded_review(n, error) {
+                    return review;
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -1001,6 +1019,28 @@ mod tests {
         assert!(note(&hint).contains("Call collect to retry now"), "{hint}");
         assert!(note(&hint).contains("maxplayer-debug-buying"), "{hint}");
         assert!(note(&hint).contains("never pays twice"), "{hint}");
+    }
+
+    #[test]
+    fn file_issues_survive_recorded_refusal_without_status_file() {
+        use crate::review::{VERDICT_REFUSED_PREFIX, PARTIAL_GUIDANCE};
+        let error = |paths: &str| format!(
+            "collect: job lifecycle input: {VERDICT_REFUSED_PREFIX} partial Git review: {PARTIAL_GUIDANCE} Unscreened paths (untrusted): {paths}"
+        );
+        let refusal = error(r#"["media.zip"]"#);
+        let held = hint(&Facts {
+            delivered: true,
+            failure: Some(refusal.clone()),
+            ..reserved_award()
+        });
+        assert_eq!(held["error"], refusal);
+        assert_eq!(held["file_issues"][0]["path"], "media.zip");
+        assert_eq!(held["file_issues"][0]["override_available"], true);
+        assert_eq!(recorded_review(2, &refusal).unwrap()["file_issues"][0]["override_available"], false);
+        for invalid in ["[]", r#"["../file"]"#, r#"[ "x" ]"#] {
+            assert!(recorded_review(1, &error(invalid)).unwrap().get("file_issues").is_none());
+        }
+        assert!(recorded_review(1, &format!("seller: {refusal}")).is_none());
     }
 
     #[test]

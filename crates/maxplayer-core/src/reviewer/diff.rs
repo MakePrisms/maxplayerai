@@ -281,7 +281,7 @@ impl GitAssets {
         if serde_json::to_vec(&(&self.coverage, &self.paths)).map_err(|_| "invalid_input")?.len()
             > crate::review::MAX_REVIEW_BYTES / 2
         {
-            return Err("input_too_large".into());
+            return Err(FileIssue::snapshot(path, side, FileReason::ReviewLimit));
         }
         Ok(info)
     }
@@ -922,6 +922,22 @@ mod tests {
             let error = run(commit(&repo, &[("bad", bad, 0o100644)], None)).unwrap_err();
             assert_eq!(error, FileIssue::snapshot("bad", FileSide::New, reason));
         }
+    }
+
+    #[test]
+    fn file_issue_names_path_crossing_manifest_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init_bare(dir.path()).unwrap();
+        let names: Vec<_> = (0..90).map(|i| format!("{i:02}{}", "a".repeat(100))).collect();
+        let files: Vec<_> = names.iter().map(|s| (s.as_str(), &b"\0x"[..], 0o100644)).collect();
+        let tip = commit(&repo, &files, None);
+        let error = plan(dir.path(), &tip.to_string(), None, "task", &super::super::tests::subject(),
+            "model", std::time::Instant::now() + WINDOW).unwrap_err();
+        let (code, issue) = FileIssue::from_snapshot(&error).unwrap();
+        assert_eq!(code, "input_too_large");
+        assert_eq!(issue.reason, FileReason::ReviewLimit);
+        assert_eq!(issue.side, FileSide::New);
+        assert!(names.contains(&issue.path));
     }
 
     #[test]
