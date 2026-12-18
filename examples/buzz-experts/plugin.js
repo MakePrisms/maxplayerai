@@ -111,10 +111,12 @@ async function receipt(w, id, check) {
     "Delivery uncertain. Check Buzz Workflows before retrying.",
   );
 }
+const roleLabel = (c) =>
+  c.visibility === "public" ? "Public · Participate" : "Private · Post only";
 function eligible(list, c) {
   return (
     list.status === "ready" &&
-    c?.visibility === "private" &&
+    ["private", "public"].includes(c?.visibility) &&
     c.channelType === "stream" &&
     !c.archived &&
     !c.pending &&
@@ -139,7 +141,16 @@ export function choices(list, e) {
     .filter((c) => eligible(list, c) && (!e.enabled || approved(e, c.id)))
     .sort((a, b) => safeName(a).localeCompare(safeName(b)));
 }
-export async function configure(relay, captured, e, remove = false) {
+export async function configure(
+  relay,
+  captured,
+  e,
+  remove = false,
+  access = "private",
+) {
+  const isPublic = access === "public";
+  const grant = isPublic ? "member" : "writer";
+  const label = isPublic ? "Participate" : "Post only";
   const { channel: id, key } = e;
   const s = captured.session;
   const check = () => {
@@ -156,8 +167,8 @@ export async function configure(relay, captured, e, remove = false) {
     const list = s.channels.list(),
       c = list.channels.find((x) => x.id === id);
     requireState(
-      eligible(list, c),
-      "Select the approved private channel as owner or admin.",
+      eligible(list, c) && c.visibility === access,
+      "Channel or visibility changed. Select it again as owner or admin.",
     );
   };
   check();
@@ -197,7 +208,7 @@ export async function configure(relay, captured, e, remove = false) {
       );
       check();
       await receipt(w, w.delete(exact[0]), check);
-      return "Rule removed. Post only membership remains; remove separately in Manage members.";
+      return "Rule removed. Channel membership remains; remove separately in Manage members.";
     }
     const unique = (rows) =>
       requireState(
@@ -219,9 +230,9 @@ export async function configure(relay, captured, e, remove = false) {
       requireState(
         a.status === "ready" &&
           a.authority.canManage &&
-          a.authority.canGrantWriter &&
+          a.authority.canGrantWriter === !isPublic &&
           !["pending", "uncertain"].includes(a.operation?.status),
-        "Cannot verify Post only permission.",
+        "Cannot verify " + label + " permission.",
       );
       return a.authority.roles[key];
     }
@@ -229,7 +240,7 @@ export async function configure(relay, captured, e, remove = false) {
       check();
       await m.run(
         id,
-        { pubkey: key, expectedRole: "absent", role: "writer" },
+        { pubkey: key, expectedRole: "absent", role: grant },
         undefined,
         () => {
           try {
@@ -244,14 +255,14 @@ export async function configure(relay, captured, e, remove = false) {
       requireState(
         op?.status === "confirmed" &&
           op.change.pubkey === key &&
-          op.change.role === "writer",
-        "Post only not confirmed. Check Manage members.",
+          op.change.role === grant,
+        label + " not confirmed. Check Manage members.",
       );
     }
     unique(await definitions());
     requireState(
-      (await role()) === "writer",
-      "Expert must be Post only. No roles were overwritten.",
+      (await role()) === grant,
+      "Expert must have " + label + ". No roles were overwritten.",
     );
     check();
     await receipt(w, w.save({ channelId: id, yaml }), check);
@@ -324,7 +335,7 @@ export function apply(ctx) {
       const origin = activeOrigin(s);
       const listings = catalog.filter((e) =>
         e.scope === "active"
-          ? !!origin && s.viewer !== e.key
+          ? !!origin && validSeller(e) && s.viewer !== e.key
           : valid(e) && matches(s, e),
       );
       const service = listings.length ? s.session.channels : null;
@@ -400,12 +411,20 @@ export function apply(ctx) {
         ? options.filter((c) => selection.ids.includes(c.id))
         : [];
       const complete =
-        chosen.length > 0 && chosen.length === selection.ids.length;
+        chosen.length > 0 &&
+        chosen.length === selection.ids.length &&
+        chosen.every((c) => selection.visibility[c.id] === c.visibility);
+      const publicTargets = chosen.filter((c) => c.visibility === "public");
+      const needsConsent =
+        publicTargets.length > 0 &&
+        !selection?.remove &&
+        !selection?.participate;
       async function commit() {
         if (
           !selected ||
           busy ||
           !selection.review ||
+          needsConsent ||
           !complete ||
           !selected.enabled ||
           (!selection.remove && !live(selected))
@@ -425,12 +444,19 @@ export function apply(ctx) {
               requireState(
                 approved(selected, c.id) &&
                   eligible(fresh, current) &&
-                  current.name === c.name,
+                  current.name === c.name &&
+                  current.visibility === c.visibility,
                 "Channel changed. Review permissions.",
               );
               const route = bindRoute(s, selected, c.id);
               requireState(route, "Invalid community or channel.");
-              const result = await configure(relay, s, route, selection.remove);
+              const result = await configure(
+                relay,
+                s,
+                route,
+                selection.remove,
+                c.visibility,
+              );
               results.push(name + ": " + result);
             } catch (err) {
               results.push(
@@ -473,7 +499,7 @@ export function apply(ctx) {
           h(
             "p",
             { style: fine },
-            "Private channels you manage on " +
+            "Channels you manage on " +
               origin +
               ". Nothing is selected by default.",
           ),
@@ -509,6 +535,11 @@ export function apply(ctx) {
                       },
                       onChange: (ev) =>
                         update({
+                          visibility: {
+                            ...selection.visibility,
+                            [c.id]: c.visibility,
+                          },
+                          participate: false,
                           ids: ev.target.checked
                             ? [...selection.ids, c.id]
                             : selection.ids.filter((id) => id !== c.id),
@@ -519,6 +550,18 @@ export function apply(ctx) {
                       { style: { overflowWrap: "anywhere" } },
                       "#" + safeName(c),
                     ),
+                    h(
+                      "span",
+                      {
+                        style: {
+                          ...fine,
+                          marginLeft: "auto",
+                          textAlign: "right",
+                          fontSize: 13,
+                        },
+                      },
+                      roleLabel(c),
+                    ),
                     options.filter((x) => safeName(x) === safeName(c)).length >
                       1 && h("code", { style: fine }, c.id),
                   ),
@@ -528,14 +571,15 @@ export function apply(ctx) {
                 "p",
                 { role: "status", style: fine },
                 list?.status === "ready"
-                  ? "No eligible private channels."
+                  ? "No eligible channels."
                   : "Waiting for Buzz to sync channels…",
               ),
-          chosen.length !== selection.ids.length &&
+          selection.ids.length > 0 &&
+            !complete &&
             h(
               "p",
               { role: "alert", style: fine },
-              "A channel is no longer available. Cancel and select again.",
+              "Channel permissions changed. Cancel and select again.",
             ),
           h(
             "div",
@@ -578,23 +622,58 @@ export function apply(ctx) {
             { style: { fontSize: 16, overflowWrap: "anywhere" } },
             remove
               ? "Stop forwarding in " +
-                  chosen.map((c) => "#" + safeName(c)).join(", ") +
+                  chosen
+                    .map((c) => "#" + safeName(c) + " (" + roleLabel(c) + ")")
+                    .join(", ") +
                   "?"
               : "Add @" +
                   e.handle +
                   " to " +
-                  chosen.map((c) => "#" + safeName(c)).join(", ") +
+                  chosen
+                    .map((c) => "#" + safeName(c) + " (" + roleLabel(c) + ")")
+                    .join(", ") +
                   "?",
           ),
           h(
             "p",
             { style: fine },
             remove
-              ? "Only your matching rules will be removed. Remove Post only separately in Manage members."
+              ? "Only your matching rules will be removed. Revoke channel access separately in Manage members."
               : "Only the selected channels on " +
                   origin +
-                  ". Confirm the seller is enrolled here before enabling. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
+                  ". Confirm the seller is enrolled here. Experts can post without being tagged." +
+                  (chosen.some((c) => c.visibility === "private")
+                    ? " Private channels grant Post only, without history access."
+                    : ""),
           ),
+          !remove &&
+            publicTargets.length > 0 &&
+            h(
+              "label",
+              {
+                style: {
+                  ...fine,
+                  display: "flex",
+                  gap: 10,
+                  alignItems: "start",
+                  cursor: "pointer",
+                },
+              },
+              h("input", {
+                type: "checkbox",
+                checked: selection.participate,
+                disabled: busy,
+                style: {
+                  accentColor: "#ffdf00",
+                  flexShrink: 0,
+                  width: 18,
+                  height: 18,
+                },
+                onChange: (ev) =>
+                  select({ ...selection, participate: ev.target.checked }),
+              }),
+              "I agree to grant Participate in the selected public channels. The expert can read history and untagged messages. Membership can persist if a channel becomes private.",
+            ),
           !remove &&
             h(
               "p",
@@ -640,10 +719,15 @@ export function apply(ctx) {
               remove ? "Remove rule" : "Enable for me",
               commit,
               true,
-              !e.enabled || (!remove && !live(e)),
+              needsConsent || !e.enabled || (!remove && !live(e)),
             ),
             button("Back", () =>
-              select({ ...selection, review: false, remove: false }),
+              select({
+                ...selection,
+                review: false,
+                remove: false,
+                participate: false,
+              }),
             ),
             button("Cancel", () => select(null)),
           ),
@@ -690,7 +774,7 @@ export function apply(ctx) {
           h(
             "p",
             { style: fine },
-            live(e) ? "Free expert · Post only" : "Free expert · Preview",
+            live(e) ? "Free expert" : "Free expert · Preview",
           ),
           button(
             "Add",
@@ -701,6 +785,8 @@ export function apply(ctx) {
                 origin,
                 viewer: s.viewer,
                 ids: [],
+                visibility: {},
+                participate: false,
                 review: false,
                 remove: false,
               });
@@ -796,7 +882,7 @@ export function apply(ctx) {
           h(
             "p",
             { style: fine },
-            "Choose where to add each expert. Only your questions are forwarded.",
+            "Choose where to add each expert. Access depends on channel visibility.",
           ),
         h(
           "ul",

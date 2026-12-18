@@ -66,9 +66,9 @@ test("a failed workflow receipt is not a confirmation",async()=>{
  const m=mock();m.now.session.workflows.save=()=>{m.ops.push({eventId:"x",outcome:"failed"});return "x"};
  await assert.rejects(m.go(),/Not confirmed/);
 });
-test("only locally eligible private streams, live targets require explicit approval",()=>{
- const m=mock(),a=m.channel,b={...a,id:a.id.slice(0,-1)+"2",name:"team-b"};
- const list={status:"ready",channels:[a,b,...[{channelType:"dm"},{channelType:"solo"},{visibility:"public"},{viewerRole:"member"},{cached:true},{metadataPending:true},{archived:true},{readOnly:true},{huddle:true}].map(d=>({...a,...d}))]};
+test("only locally eligible streams, live targets require explicit approval",()=>{
+ const m=mock(),a=m.channel,b={...a,id:a.id.slice(0,-1)+"2",name:"team-b",visibility:"public"};
+ const list={status:"ready",channels:[a,b,...[{channelType:"dm"},{channelType:"solo"},{visibility:undefined},{viewerRole:"member"},{cached:true},{metadataPending:true},{archived:true},{readOnly:true},{huddle:true}].map(d=>({...a,...d}))]};
  assert.deepEqual(choices(list,{...first,enabled:false}),[a,b]);
  assert.deepEqual(choices(list,first),[a]);
  assert.deepEqual(choices(list,{...first,additionalChannels:[b.id]}),[a,b]);
@@ -101,4 +101,24 @@ test("portable seller binds to current community and account only when a channel
    assert.equal(bindRoute({...m.now,...d},portable,b),undefined);
  m.admin.refresh=async()=>{m.now.origin=other.origin};
  await assert.rejects(m.go(route),/changed/);assert.deepEqual(m.writes,[]);
+});
+test("public Participate requires explicit opt-in and fresh authority, never changes existing roles",async()=>{
+ const m=mock(); m.channel.visibility="public"; m.authority.canGrantWriter=false;
+ const participate=()=>configure({snapshot:()=>m.now},{...m.now},first,false,"public");
+ await assert.rejects(m.go());assert.deepEqual(m.writes,[]);
+ m.roles[first.key]="guest";await assert.rejects(participate());assert.deepEqual(m.writes,[]);
+ delete m.roles[first.key];
+ m.admin.run=async(id,change,unused,guard)=>{
+  assert.equal(guard(),true); assert.equal(change.expectedRole,"absent");assert.equal(change.role,"member");
+  m.writes.push("member");m.roles[first.key]=change.role;m.admin.op={status:"confirmed",change};
+ };
+ await participate();assert.deepEqual(m.writes,["member","save"]);
+});
+test("changed public channel fails closed at grant and before save",async()=>{
+ const m=mock();m.channel.visibility="public";m.authority.canGrantWriter=false;
+ m.admin.run=async(id,change,unused,guard)=>{
+  m.channel.visibility="private";assert.equal(guard(),false);
+ };
+ await assert.rejects(configure({snapshot:()=>m.now},{...m.now},first,false,"public"));
+ assert.deepEqual(m.writes,[]);
 });
