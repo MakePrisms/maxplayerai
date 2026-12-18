@@ -37,6 +37,9 @@ struct Registration {
     sub: Subscription,
     key_id: String,
     teams: Vec<Uuid>,
+    // Older clients offered mentions & replies, not all messages.
+    #[serde(default)]
+    all_messages: bool,
 }
 #[derive(Deserialize)]
 struct Device {
@@ -226,14 +229,29 @@ async fn register(pool: &PgPool, c: Uuid, owner: [u8; 32], body: &[u8]) -> ApiRe
     if inserted.rows_affected() != 1 {
         return Err(STALE);
     }
-    sqlx::query("INSERT INTO web_push_teams(community_id,generation,owner,team)
-        SELECT $1,$2,$3,m.channel_id FROM channel_members m JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
-        WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=ANY($4) AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL")
-        .bind(c).bind(g).bind(owner.as_slice()).bind(r.teams).execute(tx.conn()).await.map_err(internal)?;
+    seed_teams(tx.conn(), c, g, &owner, &r.teams, r.all_messages)
+        .await
+        .map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     let msg = json!({"v":1,"reason":"confirm","generation":g,"installation":r.installation,"challenge":challenge});
     let sent = svc.current.send(&binding.sub, &msg, 300).await;
     confirmation_result(pool, c, g, sent).await
+}
+
+async fn seed_teams(
+    conn: &mut sqlx::PgConnection,
+    c: Uuid,
+    g: Uuid,
+    owner: &[u8; 32],
+    teams: &[Uuid],
+    all_messages: bool,
+) -> sqlx::Result<()> {
+    sqlx::query("INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
+        SELECT $1,$2,$3,m.channel_id,$5 FROM channel_members m JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
+        WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=ANY($4) AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL")
+        .bind(c).bind(g).bind(owner.as_slice()).bind(teams).bind(if all_messages { "all" } else { "mentions" })
+        .execute(conn).await?;
+    Ok(())
 }
 
 async fn confirmation_result(
@@ -333,6 +351,19 @@ mod postgres_tests {
     use super::*;
     use crate::handlers::group_state_postgres_tests::{community, create_channel, state};
     #[test]
+    fn legacy_registration_keeps_mentions() {
+        let mut body = json!({
+            "installation": Uuid::new_v4(), "teams": [], "key_id": "key",
+            "auth": "test", "p256dh": "test", "endpoint": "test"
+        });
+        let legacy: Registration = serde_json::from_value(body.clone()).unwrap();
+        assert!(!legacy.all_messages);
+        body["all_messages"] = json!(true);
+        let current: Registration = serde_json::from_value(body).unwrap();
+        assert!(current.all_messages);
+    }
+
+    #[test]
     fn limits_are_independent() {
         let k = Uuid::new_v4().to_string();
         assert!(permit(k.clone(), 1));
@@ -390,6 +421,7 @@ mod postgres_tests {
         let mut tx = buzz_db::begin_web_push(pool, c).await?;
         sqlx::query("INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed,challenge_hash) VALUES($1,$2,gen_random_uuid(),$3,'test','test',$4)")
             .bind(c).bind(g).bind(owner.as_slice()).bind(digest("proof")).execute(tx.conn()).await?;
+        seed_teams(tx.conn(), c, g, &owner, &[team], true).await?;
         tx.commit().await?;
         let confirm = json!({"generation":g,"challenge":"proof"}).to_string();
         assert_eq!(
@@ -414,6 +446,7 @@ mod postgres_tests {
             signed(pool, c, owner, "confirm", confirm.as_bytes()).await,
             Err(GONE)
         );
+        assert_eq!(device["modes"][team.to_string()], "all");
         let settings = json!({"generation":g,"team":team,"revision":0,"mode":"muted"}).to_string();
         let saved = signed(pool, c, owner, "settings", settings.as_bytes())
             .await

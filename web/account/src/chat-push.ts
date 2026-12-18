@@ -80,9 +80,7 @@ async function clientId(worker: ServiceWorker): Promise<string> {
 function failureNote(error: unknown): string {
   if (error instanceof SetupError) return error.message;
   if (error instanceof HttpError) {
-    if (error.status === 429) return error.path === "test"
-      ? "Test notifications are limited. Wait 30 seconds before trying again."
-      : "Too many attempts. Wait a minute before trying again.";
+    if (error.status === 429) return "Too many attempts. Wait a minute before trying again.";
     if (error.status === 401 || error.status === 403) return "Authorization failed. Check your chat sign-in and retry.";
     if (error.path === "register" && error.status === 502) return "Could not send the setup notification. Try again in a minute.";
     if (error.path === "confirm") return "The relay could not verify the setup notification. Retry to start again.";
@@ -124,7 +122,7 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     const { endpoint, keys } = sub.toJSON();
     if (!endpoint || !keys?.p256dh || !keys.auth) throw new Error();
     const { generation } = await request<{ generation: string }>("register", ctx.signer, ctx.relay, {
-      installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, teams: ctx.teams().slice(0, 256),
+      installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, all_messages: true, teams: ctx.teams().slice(0, 256),
     });
     // A push can arrive before /register returns or while the app is
     // suspended. Only poll during this attempt; never poll the network.
@@ -353,21 +351,17 @@ export class ChatPush {
     // during confirmation. Never overwrite an existing mode.
     for (const team of this.ctx.teams()) {
       if (this.settings.modes[team]) continue;
-      this.unsaved = { team, mode: "mentions", initial: true };
+      this.unsaved = { team, mode: "all", initial: true };
       await this.save();
     }
-  };
-
-  private test = async () => {
-    await this.post("test");
-    this.note = "Sent. Delivery depends on your device.";
+    this.note = "Notifications now enabled!";
   };
 
   opened(): void {
     this.updateFocus();
     const team = this.ctx.current();
     if (team && this.settings && !this.settings.modes[team] && !this.busy && !this.unsaved && !this.retry) {
-      this.change(team, "mentions", true);
+      this.change(team, "all", true);
     }
   }
 
@@ -432,7 +426,9 @@ export class ChatPush {
     const team = this.ctx.current();
     this.dialog.replaceChildren(
       h(document, "h2", { id: "push-title" }, "Notifications on this device"),
-      h(document, "p", {}, "Get notified when someone mentions you or replies to your messages. Message text stays off the lock screen."),
+      h(document, "p", {}, this.binding
+        ? "Choose which messages notify you for each team. Message text stays off the lock screen."
+        : "Get notified about all messages. You can change this per team. Message text stays off the lock screen."),
       h(document, "strong", {}, this.settings ? "On" : this.binding ? "Not verified" : "Off"),
       h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
         "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
@@ -442,14 +438,13 @@ export class ChatPush {
         const saved = this.settings.modes[team];
         const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
           !saved && h(document, "option", { value: "", disabled: true }, "Not enabled for this team"),
-          h(document, "option", { value: "mentions" }, "Mentions & replies"),
           h(document, "option", { value: "all" }, "All messages"),
+          h(document, "option", { value: "mentions" }, "Mentions & replies"),
           h(document, "option", { value: "muted" }, "Muted"));
         select.value = saved ?? "";
         select.onchange = () => this.change(team, select.value as Mode);
         this.dialog.append(h(document, "label", {}, "This team on this device ", select));
       }
-      if (this.settings && !this.unsaved) this.dialog.append(action("Send test notification", this.test));
       this.dialog.append(action("Disable notifications", this.disable));
     } else if (this.key && !this.retry && !denied) {
       if (this.teamsReady) this.dialog.append(action("Enable notifications", this.enable));

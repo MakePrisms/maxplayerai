@@ -70,6 +70,7 @@ function browser(deliver?: (installation: string) => Promise<void>) {
     ]);
     if (path === "register") {
       assert.deepEqual(body.teams, [team]);
+      assert.equal(body.all_messages, true);
       if (deliver) await deliver(String(body.installation));
       else sw.dispatchEvent(Object.assign(new Event("message"), { source: reg.active, data: {
         type: "chat-confirm", installation: body.installation, generation, challenge: "proof",
@@ -122,25 +123,30 @@ test("installed app confirms from the worker without a window or message, before
   for (const late of [false, true]) {
     let push!: (event: object) => void;
     const shown: string[] = [];
+    let done!: Promise<void>;
     const b = browser(async installation => {
       const notify = () => new Promise<void>(resolve => push({
         waitUntil: resolve,
         data: { json: () => ({ v: 1, reason: "confirm", installation, generation, challenge: "proof" }) },
       }));
-      if (late) setTimeout(notify, 50);
-      else await notify();
+      if (late) done = new Promise<void>(resolve => setTimeout(() => resolve(notify()), 50));
+      else {
+        done = notify();
+        for (let i = 0; i < 100 && !await pushState(b.db, s => s.pending?.proof); i++) await new Promise(r => setTimeout(r, 5));
+      }
     });
     runInNewContext(outputFiles[0]!.text, {
-      indexedDB: b.db, URL, TextEncoder, crypto,
+      indexedDB: b.db, URL, TextEncoder, crypto, setTimeout, clearTimeout,
       self: {
         addEventListener(name: string, handler: typeof push) { if (name === "push") push = handler; },
-        registration: { showNotification: async (title: string) => { shown.push(title); } },
+        registration: { showNotification: async (title: string, opts: NotificationOptions) => { shown.push(title, opts.body!); } },
         clients: { get: async () => undefined },
       },
     });
     const result = await registerPush({ ...ctx, standalone: true }, b.reg, key, "client");
     assert.equal(result.generation, generation);
-    assert.deepEqual(shown, ["Maxplayer Chat"]);
+    await done;
+    assert.deepEqual(shown, ["Maxplayer", "Notifications now enabled!"]);
     assert.deepEqual(b.calls.map(c => c.path), ["register", "confirm"]);
     assert.equal(await pushState(b.db, s => s.pending), undefined);
   }
@@ -199,13 +205,12 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
       fail = false;
       return new Response(null, { status: 502 });
     }
-    if (String(path).endsWith("/test")) return new Response(null, { status: 429 });
     if (String(path).endsWith("/settings")) {
       const data = JSON.parse(String(options!.body));
       if (data.team === second) {
         defaults.push(data);
         if (defaults.length === 1) return new Response(null, { status: 503 });
-        return Response.json({ revision: 2, modes: { [team]: "muted", [second]: "mentions" } });
+        return Response.json({ revision: 2, modes: { [team]: "muted", [second]: "all" } });
       }
       if (data.team) {
         writes++;
@@ -231,6 +236,7 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.equal(button("Enable notifications"), undefined);
     ui.teamsDiscovered(true);
     const enable = await wait("Enable notifications");
+    assert.match(document.body.textContent!, /all messages/);
     assert.equal(prompts, 0);
     enable.click();
     assert.equal(prompts, 1);
@@ -240,28 +246,28 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     await wait("Retry");
     assert.match(document.body.textContent!, /Could not send the setup notification/);
     button("Retry")!.click();
-    await wait("Send test notification");
+    await wait("Disable notifications");
+    assert.equal(button("Send test notification"), undefined);
+    assert.match(document.body.textContent!, /Notifications now enabled!/);
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
     current = second;
     ui.opened();
     await wait("Retry");
-    assert.deepEqual(defaults, [{ generation, team: second, mode: "mentions", revision: 1 }]);
+    assert.deepEqual(defaults, [{ generation, team: second, mode: "all", revision: 1 }]);
     assert.equal(document.querySelector("select")!.value, "");
     assert.match(document.body.textContent!, /Not enabled for this team/);
     assert.match(ui.button.textContent!, /Not saved/);
     ui.opened();
     assert.equal(defaults.length, 1);
     button("Retry")!.click();
-    await wait("Send test notification");
-    assert.equal(document.querySelector("select")!.value, "mentions");
+    await wait("Disable notifications");
+    assert.equal(button("Send test notification"), undefined);
+    assert.equal(document.querySelector("select")!.value, "all");
     assert.equal(defaults.length, 2);
     current = team;
     ui.opened();
     ui.show();
-    button("Send test notification")!.click();
-    await wait("Retry");
-    assert.match(document.body.textContent!, /Wait 30 seconds/);
     assert.equal(document.querySelector("strong")?.textContent, "On");
     const select = document.querySelector("select")!;
     assert.equal(select.value, "muted");
