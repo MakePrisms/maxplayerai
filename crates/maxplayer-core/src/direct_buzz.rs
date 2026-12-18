@@ -53,7 +53,6 @@ impl Stream {
         if event.kind != Kind::from(9u16)
             || event.pubkey == self.agent
             || event.content.len() > 8192
-            || event.verify().is_err()
         {
             return None;
         }
@@ -101,9 +100,12 @@ impl Stream {
         if prompt.is_empty() || prompt.chars().count() > 2000 {
             return None;
         }
+        let channel = channel?;
+        // Untrusted fields can only reject traffic. Verify before returning any prompt.
+        event.verify().ok()?;
         Some(Question {
             agent: self.agent,
-            channel: channel?,
+            channel,
             source: event.id,
             root: root.or(parent).unwrap_or(event.id),
             prompt: prompt.to_owned(),
@@ -156,6 +158,32 @@ mod tests {
         let agent = Keys::generate();
         let stream = Stream::new(agent.public_key(), ROOM.parse().unwrap(), "maxie").unwrap();
         (agent, Keys::generate(), stream)
+    }
+
+    #[test]
+    fn direct_limits_and_duplicate_parents() {
+        let (agent, user, stream) = setup();
+        let key = agent.public_key().to_hex();
+        let h = ["h", ROOM];
+        let p = ["p", &key];
+        let ask = |n| message(&user, &format!("@maxie {}", "é".repeat(n)), &[&h, &p]);
+        let q = stream.question(&ask(2000)).unwrap();
+        assert!(stream.question(&ask(2001)).is_none());
+        assert!(q.reply(&agent, &"é".repeat(2038)).is_some());
+        assert!(q.reply(&agent, &"é".repeat(2039)).is_none());
+        let ambiguous = message(
+            &user,
+            "@maxie question",
+            &[
+                &h,
+                &p,
+                &["e", &"12".repeat(32), "", "reply"],
+                &["e", &"34".repeat(32), "", "reply"],
+            ],
+        );
+        assert!(stream.question(&ambiguous).is_none());
+        assert!(Stream::new(agent.public_key(), Uuid::nil(), "maxie").is_none());
+        assert!(Stream::new(agent.public_key(), ROOM.parse().unwrap(), "bad handle").is_none());
     }
 
     #[test]
