@@ -1,0 +1,248 @@
+use super::*;
+use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use tokio::io::DuplexStream;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+const ROOM: &str = "ecba5f2b-0300-4399-8f84-12143aade419";
+type Socket = WebSocketStream<DuplexStream>;
+
+async fn pair() -> (Socket, Socket) {
+    let (a, b) = tokio::io::duplex(128 * 1024);
+    (
+        WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+    )
+}
+fn signed(k: &Keys, kind: u16, text: &str, tags: &[&[&str]]) -> Event {
+    EventBuilder::new(Kind::from(kind), text)
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .sign_with_keys(k)
+        .unwrap()
+}
+#[tokio::test]
+async fn challenge_auth_is_bound_to_agent_and_exact_relay() {
+    let (mut a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let relay = "wss://example.communities.buzz.xyz";
+    let server = async {
+        send(&mut b, json!(["AUTH", "challenge-1"])).await.unwrap();
+        let m = receive(&mut b).await.unwrap();
+        assert_eq!(m[0], "AUTH");
+        let e: Event = serde_json::from_value(m[1].clone()).unwrap();
+        e.verify().unwrap();
+        assert_eq!(e.pubkey, keys.public_key());
+        assert_eq!(e.kind.as_u16(), 22242);
+        assert!(has(&e, "relay", relay) && has(&e, "challenge", "challenge-1"));
+        send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
+    };
+    let (r, ()) = tokio::join!(identity::authenticate(&mut a, &keys, relay), server);
+    r.unwrap();
+}
+
+#[test]
+fn replay_survives_reopen_and_budgets_are_rolling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claim = |i: usize, t| {
+        reserve(
+            &mut Connection::open(tmp.path().join("db")).unwrap(),
+            &i.to_string(),
+            &(i / 10).to_string(),
+            t,
+        )
+        .unwrap()
+    };
+    assert!(claim(0, 5000));
+    assert!(!claim(0, 5001));
+    for i in 1..50 {
+        assert!(claim(i, 5010))
+    }
+    assert!(!claim(50, 5020));
+    assert!(claim(50, 8601));
+    let mut db = Connection::open_in_memory().unwrap();
+    for i in 0..10 {
+        assert!(reserve(&mut db, &i.to_string(), "a", 5000).unwrap())
+    }
+    assert!(!reserve(&mut db, "last", "a", 5001).unwrap());
+    assert!(reserve(&mut db, "last", "b", 5001).unwrap());
+}
+async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
+    let r = receive(ws).await.unwrap();
+    let c = receive(ws).await.unwrap();
+    assert_eq!(r[2]["kinds"], json!([13534]));
+    assert_eq!(c[2]["#d"], json!([ROOM]));
+    let member = signed(signer, 13534, "", &[&["member", agent]]);
+    let stream = signed(
+        signer,
+        39002,
+        "",
+        &[
+            &["d", ROOM],
+            &["t", "stream"],
+            &["p", if allowed { agent } else { "other" }],
+        ],
+    );
+    for (req, e) in [(r, member), (c, stream)] {
+        send(ws, json!(["EVENT", req[1], e])).await.unwrap();
+        send(ws, json!(["EOSE", req[1]])).await.unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(receive(ws).await.unwrap()[0], "CLOSE")
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_stream_through_hook_and_revocation_before_send() {
+    exercise_relay(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a trusted locally installed text hook"]
+async fn local_hook_smoke() {
+    let hook = std::env::var("BUZZ_TEST_HOOK").expect("absolute path to local hook executable");
+    assert!(std::path::Path::new(&hook).is_absolute());
+    exercise_relay(Some(hook)).await;
+}
+
+#[cfg(unix)]
+async fn exercise_relay(hook: Option<String>) {
+    let (a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let relay = Keys::generate();
+    let user = Keys::generate();
+    let agent = keys.public_key().to_hex();
+    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let mut session = Session {
+        ws: a,
+        keys,
+        authority: relay.public_key(),
+        stream: Some(stream),
+        pending: VecDeque::new(),
+        serial: 0,
+        since: now(),
+    };
+    let home = tempfile::tempdir().unwrap();
+    let capture = home.path().join("input");
+    let script = r#"cat >> "$1"; echo '{"status":"done","answer":"Berlin."}'"#;
+    let real = hook.is_some();
+    let argv = if let Some(cmd) = hook {
+        vec![cmd]
+    } else {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            script.into(),
+            "hook".into(),
+            capture.to_str().unwrap().into(),
+        ]
+    };
+    let seller = Seller {
+        home: home.path().into(),
+        channel: ROOM.into(),
+        handle: "expert".into(),
+        hook: argv,
+    };
+    let server = async {
+        roster(&mut b, &relay, &agent, true).await;
+        let req = receive(&mut b).await.unwrap();
+        assert_eq!(req[2]["#p"], json!([agent]));
+        assert_eq!(req[2]["#h"], json!([ROOM]));
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+        let ask = |text| signed(&user, 9, text, &[&["h", ROOM], &["p", &agent]]);
+        let q = ask("@expert What is the capital of Germany?");
+        for event in [
+            ask("no mention"),
+            signed(
+                &user,
+                9,
+                "@expert not here",
+                &[
+                    &["p", &agent],
+                    &["h", "a037c2a1-ff60-4e75-8fa8-3343b8508037"],
+                ],
+            ),
+            q.clone(),
+            q.clone(),
+        ] {
+            send(&mut b, json!(["EVENT", "mentions", event]))
+                .await
+                .unwrap();
+        }
+        roster(&mut b, &relay, &agent, true).await;
+        roster(&mut b, &relay, &agent, true).await;
+        let reply = receive(&mut b).await.unwrap();
+        assert_eq!(reply[0], "EVENT");
+        let e: Event = serde_json::from_value(reply[1].clone()).unwrap();
+        e.verify().unwrap();
+        assert_eq!(e.pubkey.to_hex(), agent);
+        if real {
+            assert!(e.content.contains("Berlin"));
+        } else {
+            assert_eq!(e.content, "Berlin.");
+        }
+        assert!(has(&e, "h", ROOM) && has(&e, "e", &q.id.to_hex()));
+        send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
+        // The replay must not run a hook or produce another event.
+        roster(&mut b, &relay, &agent, true).await;
+        send(&mut b, json!(["EVENT", "mentions", ask("@expert Second?")]))
+            .await
+            .unwrap();
+        roster(&mut b, &relay, &agent, true).await;
+        roster(&mut b, &relay, &agent, false).await;
+    };
+    let mut log = Vec::new();
+    let (result, ()) = timeout(Duration::from_secs(if real { 150 } else { 10 }), async {
+        tokio::join!(session.listen(seller, &mut log), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(DENIED));
+    assert_eq!(
+        String::from_utf8(log)
+            .unwrap()
+            .matches("Thread reply accepted")
+            .count(),
+        1
+    );
+    if real {
+        return;
+    }
+    let raw = std::fs::read(capture).unwrap();
+    let inputs = serde_json::Deserializer::from_slice(&raw)
+        .into_iter::<Value>()
+        .map(|x| x.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0]["prompt"], "What is the capital of Germany?");
+    assert_eq!(inputs[1]["prompt"], "Second?");
+    assert!(
+        inputs
+            .iter()
+            .all(|v| v["history"].is_null() && v["inputs_dir"].is_null() && v["session"] == false)
+    );
+}
+
+#[tokio::test]
+async fn roster_requires_pinned_authority() {
+    let (a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let agent = keys.public_key().to_hex();
+    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let mut session = Session {
+        ws: a,
+        keys,
+        authority: Keys::generate().public_key(),
+        stream: Some(stream),
+        pending: VecDeque::new(),
+        serial: 0,
+        since: now(),
+    };
+    let server = async {
+        let req = receive(&mut b).await.unwrap();
+        let e = signed(&Keys::generate(), 13534, "", &[&["member", &agent]]);
+        send(&mut b, json!(["EVENT", req[1], e])).await.unwrap();
+    };
+    let (access, ()) = tokio::join!(session.access(), server);
+    assert_eq!(access, Err(DENIED));
+}

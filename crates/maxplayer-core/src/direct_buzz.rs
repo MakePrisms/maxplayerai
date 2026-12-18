@@ -9,6 +9,11 @@
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, ToBech32};
 use uuid::Uuid;
 
+#[cfg(feature = "acp")]
+mod identity;
+#[cfg(feature = "acp")]
+pub mod runtime;
+
 /// A single, explicitly enabled chat stream. Never construct from incoming message tags.
 pub struct Stream {
     agent: PublicKey,
