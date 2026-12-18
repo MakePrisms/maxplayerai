@@ -6,6 +6,8 @@ differ only in what you do after it. Then read your role's page.
 
 ## Teams
 
+Proposed native chat integration (not shipped): [Buzz experts](specs/buzz-experts.md).
+
 1. [`team-operate`](../web/app/.well-known/skills/team-operate/skill.md) — start or join a team: create,
    invite by link or npub, screened chat, the MCP team tools and the shared repo. No wallet needed.
    Spec: [`specs/maxplayer-team.md`](specs/maxplayer-team.md).
