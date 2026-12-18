@@ -166,6 +166,7 @@ export class ChatPush {
   private binding?: Binding;
   private settings?: Settings;
   private unsaved?: { team: string; mode: Mode; initial: boolean };
+  private teamsReady?: boolean;
   private busy = false;
   private reload = false;
   private note = "";
@@ -298,15 +299,21 @@ export class ChatPush {
     await drainPush(indexedDB);
   };
 
+  teamsDiscovered(complete: boolean): void {
+    this.teamsReady = complete;
+    this.render();
+  }
+
   private enable = async () => {
+    if (!this.teamsReady) return;
     // Synchronous path from the click to requestPermission (Safari user activation).
     if (Notification.permission === "default" && await Notification.requestPermission() !== "granted") return;
     if (Notification.permission !== "granted") return;
     const result = await registerPush(this.ctx, this.reg!, this.key!, this.client);
     this.binding = this.settings = result;
-    // Register accepts at most 256 teams. Seed any overflow with revision
-    // checks so a concurrent settings change can never be overwritten.
-    for (const team of this.ctx.teams().slice(256)) {
+    // Include overflow beyond the relay's 256-team limit and teams opened
+    // during confirmation. Never overwrite an existing mode.
+    for (const team of this.ctx.teams()) {
       if (this.settings.modes[team]) continue;
       this.unsaved = { team, mode: "mentions", initial: true };
       await this.save();
@@ -339,7 +346,9 @@ export class ChatPush {
       return;
     }
     try {
-      this.settings = await this.post("settings", { team, mode, revision: this.settings!.revision });
+      const revision = this.settings!.revision;
+      if (!Number.isSafeInteger(revision)) throw new Error();
+      this.settings = await this.post("settings", { team, mode, revision });
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 409) throw error;
       this.settings = await this.post<Settings>("settings");
@@ -392,17 +401,23 @@ export class ChatPush {
     if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));
     if (this.binding) {
       if (this.settings && team) {
+        const saved = this.settings.modes[team];
         const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
+          !saved && h(document, "option", { value: "", disabled: true }, "Not enabled for this team"),
           h(document, "option", { value: "mentions" }, "Mentions & replies"),
           h(document, "option", { value: "all" }, "All messages"),
           h(document, "option", { value: "muted" }, "Muted"));
-        select.value = this.settings.modes[team] ?? "mentions";
+        select.value = saved ?? "";
         select.onchange = () => this.change(team, select.value as Mode);
         this.dialog.append(h(document, "label", {}, "This team on this device ", select));
       }
       if (this.settings && !this.unsaved) this.dialog.append(action("Send test notification", this.test));
       this.dialog.append(action("Disable notifications", this.disable));
-    } else if (this.key && !this.retry && !denied) this.dialog.append(action("Enable notifications", this.enable));
+    } else if (this.key && !this.retry && !denied) {
+      if (this.teamsReady) this.dialog.append(action("Enable notifications", this.enable));
+      else this.dialog.append(h(document, "p", {}, this.teamsReady === false ?
+        "Could not load all your teams. Reload chat before enabling notifications." : "Loading your teams…"));
+    }
     this.dialog.append(h(document, "button", { class: "btn ghost", type: "button", onclick: () => this.dialog.close() }, "Close"));
   }
 }

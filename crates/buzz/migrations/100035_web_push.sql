@@ -46,3 +46,6 @@ CREATE TABLE web_push_teams (
     PRIMARY KEY (community_id,generation,team)
 );
 CREATE INDEX web_push_candidates ON web_push_teams (community_id,team,generation) WHERE mode <> 'muted';
+
+-- Membership sync timestamps also change on attribution cleanup.
+ALTER TABLE channel_members ADD COLUMN last_rejoined_at TIMESTAMPTZ;

@@ -63,10 +63,30 @@ fn secret() -> String {
     B64.encode(rand::random::<[u8; 32]>())
 }
 
+// Bound DB work even for unauthenticated capability calls. A trusted reverse
+// proxy must overwrite the configured client IP header. Do not log keys.
+fn permit(key: String, limit: u32) -> bool {
+    use std::sync::{
+        atomic::{AtomicU32, Ordering},
+        LazyLock,
+    };
+    static LIMITS: LazyLock<moka::sync::Cache<String, Arc<AtomicU32>>> = LazyLock::new(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(32768)
+            .time_to_live(std::time::Duration::from_secs(60))
+            .build()
+    });
+    LIMITS
+        .get_with(key, || Arc::new(AtomicU32::new(0)))
+        .fetch_add(1, Ordering::Relaxed)
+        < limit
+}
+
 async fn handle(
     State(state): State<Arc<AppState>>,
     slot: AccessSlot,
     OriginalUri(uri): OriginalUri,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
@@ -76,6 +96,18 @@ async fn handle(
     };
     if !enabled() && op != "revoke" {
         return OFF.into_response();
+    }
+    let ip = crate::access::client_ip(&headers, state.config.client_ip_header.as_ref())
+        .or_else(|| peer.map(|axum::Extension(axum::extract::ConnectInfo(addr))| addr.ip()));
+    if !permit(
+        format!("{op}:{ip:?}"),
+        match op {
+            "focus" => 1200,
+            "register" | "test" => 60,
+            _ => 240,
+        },
+    ) {
+        return BUSY.into_response();
     }
     let pool = state.db.pool();
     let result = if matches!(op, "revoke" | "focus") {
@@ -107,6 +139,9 @@ async fn capability(pool: &PgPool, c: Uuid, op: &str, body: &[u8]) -> ApiResult<
     let g = d.generation;
     let token = digest(&d.token.ok_or(BAD)?);
     let revoke = op == "revoke";
+    if !revoke && !permit(format!("focus:{g}"), 60) {
+        return Err(BUSY);
+    }
     let found=sqlx::query("SELECT 1 FROM web_push_devices WHERE community_id=$1 AND generation=$2 AND (CASE WHEN $3 THEN revoke_hash ELSE focus_hash END)=$4 AND active")
         .bind(c).bind(g).bind(revoke).bind(&token).fetch_optional(pool).await.map_err(internal)?.is_some();
     if found {
@@ -136,6 +171,11 @@ async fn register(pool: &PgPool, c: Uuid, owner: [u8; 32], body: &[u8]) -> ApiRe
     mac.update(b"Maxplayer web push endpoint v1:");
     mac.update(r.sub.endpoint.as_bytes());
     let hash = mac.finalize().into_bytes().to_vec();
+    if !permit(format!("endpoint:{}", hex::encode(&hash)), 5)
+        || !permit(format!("register:{}", hex::encode(owner)), 10)
+    {
+        return Err(BUSY);
+    }
     let g = Uuid::new_v4();
     let challenge = secret();
     let binding = Binding {
@@ -159,10 +199,7 @@ async fn register(pool: &PgPool, c: Uuid, owner: [u8; 32], body: &[u8]) -> ApiRe
     let existing=sqlx::query("SELECT generation,owner,installation,active,created_at>now()-interval '30 seconds' AS recent FROM web_push_devices WHERE community_id=$1 AND (endpoint_digest=$2 OR (owner=$3 AND installation=$4)) FOR UPDATE")
         .bind(c).bind(&hash).bind(owner.as_slice()).bind(r.installation).fetch_all(tx.conn()).await.map_err(internal)?;
     for row in existing {
-        if row.get::<Vec<u8>, _>("owner") != owner
-            || row.get::<Uuid, _>("installation") != r.installation
-            || row.get::<bool, _>("active")
-        {
+        if row.get::<Vec<u8>, _>("owner") != owner || row.get::<bool, _>("active") {
             return Err(STALE);
         }
         if row.get::<bool, _>("recent") {
@@ -195,10 +232,18 @@ async fn register(pool: &PgPool, c: Uuid, owner: [u8; 32], body: &[u8]) -> ApiRe
         .bind(c).bind(g).bind(owner.as_slice()).bind(r.teams).execute(tx.conn()).await.map_err(internal)?;
     tx.commit().await.map_err(internal)?;
     let msg = json!({"v":1,"reason":"confirm","generation":g,"installation":r.installation,"challenge":challenge});
-    if !matches!(
-        svc.current.send(&binding.sub, &msg, 300).await,
-        Ok(Outcome::Accepted)
-    ) {
+    let sent = svc.current.send(&binding.sub, &msg, 300).await;
+    confirmation_result(pool, c, g, sent).await
+}
+
+async fn confirmation_result(
+    pool: &PgPool,
+    c: Uuid,
+    g: Uuid,
+    sent: anyhow::Result<Outcome>,
+) -> ApiResult<Value> {
+    if !matches!(sent, Ok(Outcome::Accepted)) {
+        remove(pool, c, g).await.map_err(internal)?;
         return Err(StatusCode::BAD_GATEWAY);
     }
     Ok(json!({"generation":g}))
@@ -275,7 +320,7 @@ async fn signed(
             .bind(c).bind(g).fetch_one(tx.conn()).await.map_err(internal)?;
     }
     let modes:BTreeMap<Uuid,String>=sqlx::query_as::<_,(Uuid,String)>("SELECT t.team,t.mode FROM web_push_teams t JOIN channel_members m ON m.community_id=t.community_id AND m.channel_id=t.team AND m.pubkey=t.owner
-        WHERE t.community_id=$1 AND t.generation=$2 AND m.removed_at IS NULL AND m.sync_modified_at<=t.updated_at AND m.joined_at<=t.updated_at")
+        WHERE t.community_id=$1 AND t.generation=$2 AND m.removed_at IS NULL AND (m.last_rejoined_at IS NULL OR m.last_rejoined_at<=t.updated_at) AND m.joined_at<=t.updated_at")
         .bind(c).bind(g).fetch_all(tx.conn()).await.map_err(internal)?.into_iter().collect();
     tx.commit().await.map_err(internal)?;
     response["modes"] = json!(modes);
@@ -287,6 +332,50 @@ async fn signed(
 mod postgres_tests {
     use super::*;
     use crate::handlers::group_state_postgres_tests::{community, create_channel, state};
+    #[test]
+    fn limits_are_independent() {
+        let k = Uuid::new_v4().to_string();
+        assert!(permit(k.clone(), 1));
+        assert!(!permit(k.clone(), 1));
+        assert!(permit(format!("other:{k}"), 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn failed_confirmation_releases_endpoint_and_teams_for_retry() -> anyhow::Result<()> {
+        let state = state().await;
+        let tenant = community(&state, "failed-push").await;
+        let pool = state.db.pool();
+        let c = *tenant.community().as_uuid();
+        for result in [
+            Ok(Outcome::Retry(10)),
+            Ok(Outcome::Gone),
+            Err(anyhow::anyhow!("network")),
+        ] {
+            let g = Uuid::new_v4();
+            let mut tx = buzz_db::begin_web_push(pool, c).await?;
+            sqlx::query("INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed) VALUES ($1,$2,gen_random_uuid(),$3,'same endpoint','sealed')")
+                .bind(c).bind(g).bind([7u8;32].as_slice()).execute(tx.conn()).await?;
+            sqlx::query("INSERT INTO web_push_teams(community_id,generation,owner,team) VALUES($1,$2,$3,gen_random_uuid())")
+                .bind(c).bind(g).bind([7u8;32].as_slice()).execute(tx.conn()).await?;
+            tx.commit().await?;
+            assert_eq!(
+                confirmation_result(pool, c, g, result).await,
+                Err(StatusCode::BAD_GATEWAY)
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT count(*) FROM web_push_teams WHERE community_id=$1"
+                )
+                .bind(c)
+                .fetch_one(pool)
+                .await?,
+                0
+            );
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     #[ignore = "requires Postgres"]
     async fn confirmation_settings_and_capability_isolation() -> anyhow::Result<()> {
@@ -333,6 +422,14 @@ mod postgres_tests {
         assert_eq!(
             signed(pool, c, owner, "settings", settings.as_bytes()).await,
             Err(STALE)
+        );
+        sqlx::query("UPDATE channel_members SET sync_modified_at=clock_timestamp() WHERE community_id=$1 AND channel_id=$2 AND pubkey=$3").bind(c).bind(team).bind(owner.as_slice()).execute(pool).await?;
+        let read = json!({"generation":g}).to_string();
+        assert_eq!(
+            signed(pool, c, owner, "settings", read.as_bytes())
+                .await
+                .unwrap()["modes"][team.to_string()],
+            "muted"
         );
         let focus = json!({"generation":g,"team":team,"token":device["focus_token"]}).to_string();
         capability(pool, c, "focus", focus.as_bytes())

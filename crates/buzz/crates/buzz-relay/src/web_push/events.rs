@@ -191,7 +191,7 @@ struct Candidate {
 }
 
 // Same checks at match, dispatch and every retry. A re-add preserves
-// joined_at but advances sync_modified_at. The old binding is invalid even
+// joined_at but advances last_rejoined_at. The old binding is invalid even
 // if removal and rejoin both happen between janitor passes.
 async fn candidates(
     state: &AppState,
@@ -215,7 +215,7 @@ async fn candidates(
            AND d.active AND t.mode IN ('mentions','all')
            AND c.visibility='private' AND c.channel_type='stream' AND c.ttl_seconds IS NULL
            AND c.archived_at IS NULL AND c.deleted_at IS NULL
-           AND m.removed_at IS NULL AND m.joined_at<=t.updated_at AND m.sync_modified_at<=t.updated_at
+           AND m.removed_at IS NULL AND m.joined_at<=t.updated_at AND (m.last_rejoined_at IS NULL OR m.last_rejoined_at<=t.updated_at)
            AND r.archived_at IS NULL AND r.deletion_state='active' AND NOT r.requires_nip_fi
            AND NOT EXISTS (SELECT 1 FROM community_bans b WHERE b.community_id=t.community_id
                AND b.pubkey=t.owner AND b.banned AND (b.ban_expires_at IS NULL OR b.ban_expires_at>now()))
@@ -397,10 +397,10 @@ async fn authorize(state: &AppState, pool: &PgPool, job: &Job) -> Result<Option<
     {
         return Ok(None);
     }
-    let mut conn = pool.acquire().await?;
+    let mut tx = buzz_db::begin_web_push(pool, job.community_id).await?;
     let Some(device) = candidates(
         state,
-        &mut conn,
+        tx.conn(),
         job.community_id,
         &message,
         None,
@@ -410,6 +410,7 @@ async fn authorize(state: &AppState, pool: &PgPool, job: &Job) -> Result<Option<
     .pop() else {
         return Ok(None);
     };
+    tx.commit().await?;
     if device.owner != job.owner
         || message.reason(&device.owner, &device.mode) != Some(job.reason.as_str())
     {
@@ -512,7 +513,7 @@ async fn cleanup(pool: &PgPool, disabled: bool) -> Result<()> {
                SELECT 1 FROM channel_members m
                JOIN channels c ON c.community_id=m.community_id AND c.id=m.channel_id
                WHERE m.community_id=t.community_id AND m.channel_id=t.team AND m.pubkey=t.owner
-                 AND m.removed_at IS NULL AND m.joined_at<=t.updated_at AND m.sync_modified_at<=t.updated_at
+                 AND m.removed_at IS NULL AND m.joined_at<=t.updated_at AND (m.last_rejoined_at IS NULL OR m.last_rejoined_at<=t.updated_at)
                  AND c.deleted_at IS NULL AND c.archived_at IS NULL
                  AND c.visibility='private' AND c.channel_type='stream' AND c.ttl_seconds IS NULL)")
             .bind(community).execute(tx.conn()).await?;

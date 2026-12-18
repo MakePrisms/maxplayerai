@@ -233,35 +233,43 @@ fn public_destination(addr: &SocketAddr) -> bool {
     addr.port() == 443 && !buzz_core::network::is_not_global_unicast(&addr.ip())
 }
 
+// Only validated addresses reach the connector. New connections repeat
+// validation; keep-alive reuses the original verified TLS connection.
+struct PublicDns;
+impl reqwest::dns::Resolve for PublicDns {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addrs: Vec<_> = tokio::net::lookup_host((name.as_str(), 443))
+                .await?
+                .collect();
+            if addrs.is_empty() || !addrs.iter().all(public_destination) {
+                return Err(std::io::Error::other("unsafe push destination").into());
+            }
+            Ok(Box::new(addrs.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
 async fn post(
     url: Url,
     authorization: header::HeaderValue,
     body: Vec<u8>,
     ttl: u32,
 ) -> Result<Outcome> {
-    let host = url.host_str().ok_or_else(|| anyhow!("missing push host"))?;
-    let Ok(resolved) = tokio::net::lookup_host((host, 443)).await else {
-        return Ok(Outcome::Retry(0));
-    };
-    let addrs: Vec<_> = resolved.collect();
-    if addrs.is_empty() {
-        return Ok(Outcome::Retry(0));
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if CLIENT.get().is_none() {
+        let client = reqwest::Client::builder()
+            .https_only(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .dns_resolver(std::sync::Arc::new(PublicDns))
+            .timeout(TIMEOUT)
+            .build()
+            .map_err(|_| anyhow!("push client initialization failed"))?;
+        let _ = CLIENT.set(client);
     }
-    // Reject mixed DNS answers as a unit. Pin this attempt to exactly these
-    // addresses while retaining the original host for SNI and cert validation.
-    ensure!(
-        addrs.iter().all(public_destination),
-        "unsafe push destination"
-    );
-    let client = reqwest::Client::builder()
-        .https_only(true)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .resolve_to_addrs(host, &addrs)
-        .timeout(TIMEOUT)
-        .build()
-        .map_err(|_| anyhow!("push client initialization failed"))?;
+    let client = CLIENT.get().expect("initialized above");
     let response = client
         .post(url)
         .header(header::AUTHORIZATION, authorization)

@@ -42,7 +42,7 @@ const DISCONNECTED = "Disconnected. Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
-  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "updateFocus">;
+  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
   install?: HTMLButtonElement;
   doc: Document;
   root: HTMLElement;
@@ -212,6 +212,7 @@ export class ChatPage {
   private conn: Connection | null = null;
   private readonly store: KeyStore;
   private push?: ReturnType<NonNullable<ChatEnv["push"]>>;
+  private pendingPush?: { team: string; generation: string };
   private pushPreview?: { event: string; scrolled: boolean };
   private readonly inviteKey: string;
   /** Membership (9000/9001/9007/9022), team metadata (39000/39002) and notices, by id. */
@@ -393,6 +394,10 @@ export class ChatPage {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
+    if (s === "online" && this.discovered && this.pendingPush) {
+      const { team, generation } = this.pendingPush;
+      void this.openPush(team, generation).catch(() => {});
+    }
     this.push?.updateFocus();
     if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
     if (s === "online" && !this.wasOnline) {
@@ -489,7 +494,9 @@ export class ChatPage {
     if (!wanted && complete && !this.stopped) await this.onboard(null);
     if (this.stopped) return;
     this.discovered = true;
+    this.push?.teamsDiscovered(complete);
     this.renderSidebar();
+    if (this.pendingPush && await this.openPush(this.pendingPush.team, this.pendingPush.generation)) return;
     const target = this.hashTeam();
     if (target && await this.openPush(target)) return;
     if (this.stopped) return;
@@ -1055,32 +1062,50 @@ export class ChatPage {
   /** Consume a click once. Never treat it as an invitation or start onboarding.
    * A warm tab's membership snapshot may be stale after suspension. */
   private async openPush(team: string, generation?: string): Promise<boolean> {
-    const target = await pushState(this.env.idb, state => {
-      if (!state.target || state.target.team !== team || (generation && generation !== state.target.generation)) return;
-      const click = state.target;
-      delete state.target;
-      return click;
-    });
-    if (!target) return false;
+    const { target, active } = await pushState(this.env.idb, state => state);
+    if (!target || target.team !== team || (generation && generation !== target.generation)) {
+      if (this.pendingPush?.team === team && this.pendingPush.generation === generation) this.pendingPush = undefined;
+      return false;
+    }
     if (this.stopped) return true;
-    const reject = () => {
-      if (this.stopped) return true;
-      this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
-      this.closeRoom(this.connState === "online" ? "Choose a team." : "Reconnect to open this message.");
-      return true;
-    };
-    if (!this.discovered || target.expires < this.env.now() || !this.opened().has(team) ||
-        !this.teams.some(t => t.channel === team) || this.connState !== "online") return reject();
-    if (generation) {
+
+    // A warm click has no hash. Remember which tab should resume it, but
+    // leave the worker's marker intact until we can actually consume it.
+    const ready = () => this.discovered && this.connState === "online";
+    const joined = () => this.opened().has(team) && this.teams.some(t => t.channel === team);
+    const startedReady = ready();
+    let allowed = startedReady && joined() && active?.owner === this.me &&
+      active.generation === target.generation && target.expires > this.env.now();
+    if (generation && allowed) {
       let complete = true;
       const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [team], authors: [this.relayKey] }],
         () => { complete = false; }).catch(() => []);
-      if (!complete || !memberList(events, this.relayKey, team)?.some(([pk]) => pk === this.me)) return reject();
+      allowed = complete && !!memberList(events, this.relayKey, team)?.some(([pk]) => pk === this.me);
     }
-    const active = await pushState(this.env.idb, state => state.active);
-    if (this.stopped) return true;
-    if (active?.owner !== this.me || active.generation !== target.generation || this.connState !== "online" ||
-        !this.teams.some(t => t.channel === team)) return reject();
+    const result = await pushState(this.env.idb, state => {
+      const click = state.target;
+      // A newer click or another tab may have won while membership loaded.
+      if (this.stopped || !click || click.team !== team || click.generation !== target.generation ||
+          click.event !== target.event || click.expires !== target.expires) return;
+      const valid = state.active?.owner === this.me && state.active.generation === click.generation &&
+        click.expires > this.env.now();
+      if (valid && (!startedReady || !ready())) return "wait";
+      delete state.target;
+      return valid && allowed && joined() ? "open" : "reject";
+    });
+    if (!result || this.stopped) return true;
+    if (result === "wait") {
+      if (ready()) return this.openPush(team, target.generation);
+      this.pendingPush = { team, generation: target.generation };
+      this.closeRoom("Reconnect to open this message.");
+      return true;
+    }
+    this.pendingPush = undefined;
+    if (result === "reject" || !ready()) {
+      this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
+      this.closeRoom("Choose a team.");
+      return true;
+    }
     this.open(team, target.event);
     return true;
   }

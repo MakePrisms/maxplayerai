@@ -1,5 +1,5 @@
 import { Window as TestWindow } from "happy-dom";
-import { test } from "node:test";
+import { afterEach, beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey } from "nostr-tools/pure";
@@ -16,6 +16,18 @@ const ctx = {
   epoch: 0, signer, relay: "https://relay.maxplayer.ai", standalone: false,
   current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {},
 };
+
+const globals = ["navigator", "indexedDB", "Notification", "fetch", "window", "document", "PushManager", "ServiceWorkerRegistration"];
+const original = new Map<string, PropertyDescriptor | undefined>();
+beforeEach(() => {
+  for (const name of globals) original.set(name, Object.getOwnPropertyDescriptor(globalThis, name));
+});
+afterEach(() => {
+  for (const [name, descriptor] of original) {
+    if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+    else Reflect.deleteProperty(globalThis, name);
+  }
+});
 
 function browser() {
   const db = new IDBFactory();
@@ -129,6 +141,9 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
   const send = globalThis.fetch;
   let fail = true;
   let writes = 0;
+  const second = crypto.randomUUID();
+  let current = team;
+  const defaults: unknown[] = [];
   globalThis.fetch = async (path, options) => {
     if (String(path).endsWith("/key")) return Response.json(key);
     if (String(path).endsWith("/register") && fail) {
@@ -136,7 +151,13 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
       return new Response(null, { status: 502 });
     }
     if (String(path).endsWith("/settings")) {
-      if (JSON.parse(String(options!.body)).team) {
+      const data = JSON.parse(String(options!.body));
+      if (data.team === second) {
+        defaults.push(data);
+        if (defaults.length === 1) return new Response(null, { status: 503 });
+        return Response.json({ revision: 2, modes: { [team]: "muted", [second]: "mentions" } });
+      }
+      if (data.team) {
         writes++;
         return new Response(null, { status: 409 });
       }
@@ -144,7 +165,7 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     }
     return send(path, options);
   };
-  const ui = new ChatPush(ctx);
+  const ui = new ChatPush({ ...ctx, current: () => current, teams: () => current === team ? [team] : [team, second] });
   const button = (text: string) => [...document.querySelectorAll("button")].find(el => el.textContent === text);
   const wait = async (text: string) => {
     for (let i = 0; i < 200 && (!button(text) || button(text)!.disabled); i++) await new Promise(r => setTimeout(r, 5));
@@ -153,6 +174,12 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
   };
   try {
     ui.show();
+    for (let i = 0; i < 200 && !document.body.textContent!.includes("Loading your teams"); i++) await new Promise(r => setTimeout(r, 5));
+    assert.match(document.body.textContent!, /Loading your teams/);
+    assert.equal(button("Enable notifications"), undefined);
+    ui.teamsDiscovered(false);
+    assert.equal(button("Enable notifications"), undefined);
+    ui.teamsDiscovered(true);
     const enable = await wait("Enable notifications");
     assert.equal(prompts, 0);
     enable.click();
@@ -164,6 +191,22 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     await wait("Send test notification");
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
+    current = second;
+    ui.opened();
+    await wait("Retry");
+    assert.deepEqual(defaults, [{ generation, team: second, mode: "mentions", revision: 1 }]);
+    assert.equal(document.querySelector("select")!.value, "");
+    assert.match(document.body.textContent!, /Not enabled for this team/);
+    assert.match(ui.button.textContent!, /Not saved/);
+    ui.opened();
+    assert.equal(defaults.length, 1);
+    button("Retry")!.click();
+    await wait("Send test notification");
+    assert.equal(document.querySelector("select")!.value, "mentions");
+    assert.equal(defaults.length, 2);
+    current = team;
+    ui.opened();
+    ui.show();
     const select = document.querySelector("select")!;
     assert.equal(select.value, "muted");
     select.value = "all";

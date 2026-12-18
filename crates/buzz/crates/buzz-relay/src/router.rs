@@ -604,7 +604,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // Merge — each sub-router carries its own body limit.
     // Metrics → Trace → CORS applied once over the combined router.
     let mut merged = api_router
-        .merge(crate::web_push::routes())
+        .merge(crate::web_push::routes().with_state(state.clone()))
         .merge(media_router)
         .merge(git_router)
         .merge(git_policy_router);
