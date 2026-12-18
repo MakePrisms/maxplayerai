@@ -71,16 +71,20 @@ async function fixture(t, restricted = false) {
   const buyerKey = "b".repeat(64),
     id = "a".repeat(64);
   let turn = 0;
+  const sellerKey = getPublicKey(generateSecretKey());
+  const payloads = [];
   const market = {
+    sellerKey,
     buyerKey,
     results: root,
     screen: async () => true,
     call: async (method, args) => {
       calls.push(method);
+      payloads.push(args);
       if (method === "post_job") {
         assert.equal(args.max_sats, 0);
         assert.equal(args.visibility, "private");
-        assert.equal(args.seller_pubkey, seller);
+        assert.equal(args.seller_pubkey, sellerKey);
         turn = 1;
         return { job_id: id };
       }
@@ -94,19 +98,19 @@ async function fixture(t, restricted = false) {
         job_id: id,
         offer: {
           author_pubkey: buyerKey,
-          seller_pubkey: seller,
+          seller_pubkey: sellerKey,
           targeted: true,
           amount_sats: 0,
           payment_mode: "none",
         },
         accepted: {
           job_id: id,
-          seller_pubkey: seller,
+          seller_pubkey: sellerKey,
           amount_sats: 0,
           payment_mode: "none",
         },
         session: { turn, turn_status: "done" },
-        results: Array(turn).fill({ seller_pubkey: seller, amount_sats: 0 }),
+        results: Array(turn).fill({ seller_pubkey: sellerKey, amount_sats: 0 }),
         settlement: {
           turn,
           state: "settled",
@@ -142,6 +146,7 @@ async function fixture(t, restricted = false) {
     ];
     const reader = await open();
     config.privateFeed = privateMentions({
+      sellerKey,
       origin: config.origin,
       authority,
       channel,
@@ -177,6 +182,7 @@ async function fixture(t, restricted = false) {
     ask,
     posts,
     calls,
+    payloads,
     data,
     market,
     reports,
@@ -314,4 +320,84 @@ test("private reader cannot continue after visibility change", async (t) => {
   f.data[9] = [f.ask("@alpha hello")];
   await assert.rejects(f.tick());
   assert.equal(f.calls.length, 0);
+});
+
+for (const restricted of [false, true]) {
+  const mode = restricted ? "private" : "public";
+  test(mode + ": only addressed text reaches a separate seller; no DM or thread history", async (t) => {
+    const f = await fixture(t, restricted);
+    const connector = getPublicKey(f.secret);
+    if (!restricted) {
+      f.data[39002] = [f.sign(39002, [...f.stream,
+        ["p", f.config.viewer, "", "owner"], ["p", connector, "", "bot"]])];
+    }
+    const first = f.ask("@alpha first");
+    const link = [["e", first.id, "", "reply"]];
+    f.data[9] = [
+      f.ask("hidden channel text", [], undefined, undefined, []),
+      f.ask("@alpha hidden plain text", [], undefined, undefined, []),
+      f.ask("@alpha hidden wrong", [], undefined, undefined, [["p", f.market.sellerKey]]),
+      f.ask("@alpha hidden multiple", [], undefined, undefined, [["p", connector], ["p", "1".repeat(64)]]),
+      first,
+    ];
+    await f.tick();
+    f.data[9] = [
+      f.ask("hidden follow-up", link),
+      f.ask("@alpha second", link),
+    ];
+    await f.tick();
+    assert.deepEqual(f.payloads.map(x => x.task ?? x.text).filter(Boolean), ["first", "second"]);
+    for (const value of ["hidden", connector, first.id, f.config.viewer, f.config.channel, f.config.origin])
+      assert(!JSON.stringify(f.payloads).includes(value));
+    assert.equal(f.posts.length, 2);
+    for (const e of f.posts) {
+      assert.equal(e.kind, 9);
+      assert.equal(e.pubkey, connector);
+      assert.deepEqual(e.tags[1], ["e", first.id, "", "reply"]);
+    }
+  });
+
+  test(mode + ": reject shared keys and a seller in the Buzz roster", async (t) => {
+    const f = await fixture(t, restricted);
+    for (const sellerKey of [undefined, getPublicKey(f.secret), f.market.buyerKey, f.config.viewer])
+      await assert.rejects(standing({...f.config, market: {...f.market, sellerKey}}), /Distinct/);
+    f.data[39002] = [f.sign(39002, [...f.data[39002][0].tags, ["p", f.market.sellerKey, "", "bot"]])];
+    f.data[9] = [f.ask("@alpha blocked")];
+    await assert.rejects(f.tick(), /Remove the marketplace seller/);
+    assert.deepEqual(f.calls, []);
+  });
+}
+
+test("Desktop reads only the pinned private mention, not local intent, and fences session changes", async (t) => {
+  const { desktopMentions } = await import("./mention-feed.mjs");
+  const f = await fixture(t, true);
+  const scope = f.config.privateFeed.scope;
+  const message = f.ask("@alpha hello");
+  f.data[9] = [message, {...f.ask("@alpha local"), delivery: "pending"},
+    {...f.ask("@alpha unsigned"), sig: undefined}, f.ask("unrelated")];
+  let swap = false;
+  const session = {
+    relayAuthor: scope.authority,
+    channels: { list: () => ({status: "ready", channels: [
+      { id: scope.channel, visibility: "private", viewerRole: "owner", channelType: "stream" },
+    ]}) },
+    async readPage([filter], options) {
+      assert(options.fresh && filter.consistency === "strong");
+      assert([39000, 39002, 9].includes(filter.kinds[0]));
+      if (filter.kinds[0] === 9) {
+        assert.deepEqual(filter["#p"], [scope.seller]);
+        assert.deepEqual(filter["#h"], [scope.channel]);
+        assert.deepEqual(filter.authors, [scope.viewer]);
+        if (swap) state.session = {...session};
+      }
+      const events = f.data[filter.kinds[0]];
+      return {events, relayCount: events.length};
+    },
+  };
+  const state = {session, status: "ready", viewer: scope.viewer, origin: scope.origin};
+  const feed = desktopMentions({snapshot: () => state}, scope);
+  assert.deepEqual((await feed.mentions()).map(e => e.id), [message.id]);
+  swap = true;
+  await assert.rejects(feed.mentions());
+  await assert.rejects(feed.check());
 });

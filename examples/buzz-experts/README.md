@@ -123,7 +123,24 @@ top-level questions, wait for each answer, then tag the expert in the first
 thread. Verify the first job advances and the signed reply has the first
 root as its only reply marker. Remove the rule and membership afterward.
 
-### Standing public listener (operator-only, not the Desktop build)
+### DM-free buyer connector (operator-only, not the Desktop build)
+
+Use a **new buyer-controlled Buzz identity** per expert. The seller must
+never hold its key, access its filesystem, or run code inside the connector.
+The operator pins the mapping to a different marketplace seller public key
+(`market.sellerKey`). Do not admit that seller to Buzz. Reject a channel
+roster containing the seller, but also check community membership separately:
+a public channel may be readable without appearing on its roster. This
+isolation limits what this integration shares, not independent public access.
+Never reuse a shared-key pilot account. Stop old workers, remove old grants
+and forwarding workflows, and provision a new journal before switching.
+
+Both modes send only the signed, explicitly addressed question text after
+the handle to a private targeted job, not the raw event or surrounding
+history. The buyer posts the answer as the connector, directly under the
+original tagged question. Untagged replies never advance the session.
+No fallback to DMs. A connector with public Participate permission can
+itself read public history; the remote marketplace seller gets no such key.
 
 For one dedicated **public** test stream, with explicit admin consent, use
 Node 24 and a single supervised process calling
@@ -135,14 +152,14 @@ Never run both listeners or leave a forwarding workflow on this channel.
 
 Pin the hosted HTTPS origin and relay signing key, channel UUID, admin
 viewer key and exact signed kind 44100 event ID for the admin adding this
-seller as a member. Set start to the Unix second of opt-in after the grant;
-keep it unchanged on restart. Use seller key bytes from private storage.
+connector as a member (including a bot). Set start to the Unix second of opt-in after the grant;
+keep it unchanged on restart. Use connector key bytes from private storage.
 Use a dedicated empty 0700 directory on encrypted local storage, umask 077,
 one process per grant, and an operator retention policy for the signed
 answers and SQLite index. Stop the service and remove membership to revoke.
 Do not wipe or repurpose the index to clear failures or quotas.
 
-Supply market = { buyerKey, call, screen, results } using the isolated
+Supply market = { buyerKey, sellerKey, call, screen, results } using the isolated
 reviewed free buyer described above. The caller must supervise its MCP,
 storage, inference, relay and reviewer dependencies independently and
 enforce timeouts. Supply a metadata-only report callback. Start without
@@ -169,7 +186,7 @@ a reader key, a generic query API, or a copy of the roster. Do not add a
 new reader or change a writer to Participate as a workaround.
 
 Inside that trusted reader, use `privateMentions({origin, authority, channel,
-viewer, seller, handle, start, query})` from standing.mjs. The reader owner
+viewer, seller, sellerKey, handle, start, query})` from standing.mjs. The reader owner
 pins the scope, not the caller. Bind query to an authenticated client for
 that exact origin and authority with no redirects. It must enforce strong
 reads and fresh authorization. The adapter checks the relay-signed private
@@ -177,11 +194,18 @@ marker, owner/admin and writer role, and returns only verified, recent,
 prefix-addressed, singly p-tagged posts by the selected user. The reader
 still has its underlying permissions; a query filter is not an ACL.
 
+Here `seller` is the Buzz connector address; `sellerKey` is the different
+Maxplayer destination. Only the connector receives Post only. For a Desktop
+reader, bundle `desktopMentions(relay, route)` from mention-feed.mjs with
+the same fixed fields except query. It uses the existing admin session,
+not an exported credential. It requires Desktop to stay connected, fresh
+signed events and an unchanged account. It is not wired to the pilot ZIP.
+
 The standalone worker accepts an optional `privateFeed` exposing only the
 fixed scope, zero-argument check() and mentions() methods. Use an authenticated
 private transport controlled by the reader operator; no network endpoint is
 provided or enabled here. A JS object alone is not process isolation. The
-seller separately verifies its own signed grant. The journal pins the mode.
+connector separately verifies its own signed grant. The journal pins the mode.
 A private reader requires explicit opt-in; disable the old forwarding workflow
 before switching. This path has simulated tests, not a hosted deployment.
 
@@ -189,7 +213,7 @@ before switching. This path has simulated tests, not a hosted deployment.
 
 For one public channel use `serveMulti({origin, authority, channel, viewer,
 experts, report}, signal)` from multi.mjs instead of standalone listeners.
-Each entry supplies a pinned seller public key as seller, secret bytes,
+Each entry supplies the Buzz connector public key as seller, connector secret bytes,
 handle, grant, start, root and market. Use separate 0700 journals, separate
 existing absolute buyer results directories, distinct buyer identities and
 dedicated bounded MCP adapters. No overlapping paths. One supervisor owns

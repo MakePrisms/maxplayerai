@@ -74,16 +74,17 @@ async function fixture(t) {
       };
     };
     const buyerKey = getPublicKey(generateSecretKey());
+    const sellerKey = getPublicKey(generateSecretKey());
     let turn = 0;
     const free = {
-      seller_pubkey: seller,
+      seller_pubkey: sellerKey,
       amount_sats: 0,
       payment_mode: "none",
     };
     async function call(method, args) {
       if (method === "post_job") {
         calls.push([handle, method, args.task]);
-        assert.equal(args.seller_pubkey, seller);
+        assert.equal(args.seller_pubkey, sellerKey);
         assert.equal(args.max_sats, 0);
         turn = 1;
         return { job_id: id };
@@ -120,7 +121,7 @@ async function fixture(t) {
       start,
       open,
       root,
-      market: { buyerKey, results, call, screen: async () => true },
+      market: { sellerKey, buyerKey, results, call, screen: async () => true },
     };
   }
   const a = await expert("alpha", "1".repeat(64));
@@ -251,6 +252,7 @@ test("reject conflicting configuration before connecting either expert", async (
       { market: { ...b.market, buyerKey: a.market.buyerKey } },
       /Duplicate identity/,
     ],
+    [{ market: { ...b.market, sellerKey: a.seller } }, /Duplicate identity/],
     [{ market: { ...b.market, buyerKey: a.seller } }, /Duplicate identity/],
     [
       { market: { ...b.market, call: a.market.call } },

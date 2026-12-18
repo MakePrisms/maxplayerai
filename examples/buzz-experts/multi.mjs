@@ -52,6 +52,8 @@ function roster({ origin, authority, channel, viewer, experts, report }) {
       reserve(handles, handle, "handle");
       reserve(grants, grant, "grant");
       reserve(identities, seller, "identity");
+      assert(hex(market.sellerKey));
+      reserve(identities, market.sellerKey, "identity");
       reserve(identities, market.buyerKey, "identity");
       assert(
         typeof market.call === "function" &&
