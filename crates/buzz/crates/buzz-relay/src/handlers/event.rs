@@ -482,6 +482,17 @@ pub(crate) async fn dispatch_persistent_event(
     let event_id_hex = stored_event.event.id.to_hex();
     // MAXPLAYER: queue outgoing webhook pings (post-commit, best effort).
     crate::maxplayer_webhooks::on_event_persisted(tenant, state, stored_event, kind_u32);
+    if kind_u32 == 9 && crate::web_push::enabled() {
+        if let Some(at) =
+            chrono::DateTime::from_timestamp(stored_event.event.created_at.as_secs() as i64, 0)
+        {
+            crate::web_push::events::post_commit(
+                tenant.community(),
+                stored_event.event.id.as_bytes(),
+                at,
+            );
+        }
+    }
     enqueue_event_created_audit(
         tenant,
         state,

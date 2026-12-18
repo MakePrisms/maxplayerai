@@ -1133,6 +1133,7 @@ async fn run_relay_main(boot: BootTracker) -> anyhow::Result<()> {
         None
     };
 
+    buzz_relay::web_push::start(Arc::clone(&state))?;
     // MAXPLAYER: outgoing agent webhooks; the worker returns at once unless enabled.
     if state.config.maxplayer_webhooks {
         let webhook_state = Arc::clone(&state);
