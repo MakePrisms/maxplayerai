@@ -1,4 +1,4 @@
-// Operator-approved public stream only. No HTTP listener, plugin workflow or DM.
+// Public by default; a private stream needs a trusted, fixed-scope reader. No HTTP listener, plugin workflow or DM.
 // One supervised process and one private journal per grant. Node >=22.13.
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -23,6 +23,120 @@ function authentic(row, signer, kind) {
   return e;
 }
 
+function streamCheck(
+  { query, authority, channel, viewer, seller },
+  restricted,
+) {
+  async function latest(kind, filter) {
+    const rows = await query({
+      authors: [authority],
+      kinds: [kind],
+      ...filter,
+      limit: 1,
+      consistency: "strong",
+    });
+    assert(Array.isArray(rows) && rows.length === 1);
+    return authentic(rows[0], authority, kind);
+  }
+  return async function check() {
+    const meta = await latest(39000, { "#d": [channel] });
+    assert(
+      single(meta, "d", channel) &&
+        tags(meta, "t")[0]?.[1] === "stream" &&
+        tags(meta, restricted ? "private" : "public").some(
+          (t) => t.length === 1,
+        ) &&
+        !tags(meta, restricted ? "public" : "private").length,
+    );
+    const roster = await latest(39002, { "#d": [channel] });
+    assert(
+      single(roster, "d", channel) && tags(roster, "t")[0]?.[1] === "stream",
+    );
+    const role = (key) => {
+      const rows = tags(roster, "p").filter((t) => t[1] === key);
+      assert(rows.length === 1 && rows[0].length === 4 && rows[0][2] === "");
+      return rows[0][3];
+    };
+    assert(
+      ["owner", "admin"].includes(role(viewer)) &&
+        role(seller) === (restricted ? "writer" : "member"),
+    );
+
+    return true;
+  };
+}
+
+// Run inside the already-authorized reader's trust boundary. Never give
+// the seller a reader key, generic query function, channel roster or admin API.
+// Both calls are zero-argument: the consumer cannot widen the filter.
+export function privateMentions({
+  origin,
+  authority,
+  channel,
+  viewer,
+  seller,
+  handle,
+  start,
+  query,
+}) {
+  const scope = Object.freeze({
+    origin,
+    authority,
+    channel,
+    viewer,
+    seller,
+    handle,
+    start,
+  });
+  assert(
+    hex.test(viewer) &&
+      hex.test(seller) &&
+      viewer !== seller &&
+      /^[a-z][a-z0-9-]{1,30}$/.test(handle),
+  );
+  const check = streamCheck(
+    { query, authority, channel, viewer, seller },
+    true,
+  );
+  return Object.freeze({
+    scope,
+    check,
+    async mentions() {
+      await check();
+      const rows = await query(mentionFilter(scope));
+      assert(Array.isArray(rows) && rows.length < 50);
+      return rows
+        .map((e) => authentic(e, viewer, 9))
+        .filter((post) => addressed(post, scope));
+    },
+  });
+}
+function mentionFilter({ viewer, channel, seller, start }) {
+  return {
+    kinds: [9],
+    authors: [viewer],
+    "#h": [channel],
+    "#p": [seller],
+    since: Math.max(start + 1, now() - 300),
+    limit: 50,
+  };
+}
+function addressed(post, { viewer, channel, seller, handle, start }) {
+  const prefix = "@" + handle + " ";
+  return (
+    post.pubkey === viewer &&
+    single(post, "h", channel) &&
+    single(post, "p", seller) &&
+    post.content.startsWith(prefix) &&
+    !!post.content.slice(prefix.length).trim() &&
+    Buffer.byteLength(post.content) <= 400 &&
+    Number.isSafeInteger(post.created_at) &&
+    post.created_at > start &&
+    post.created_at >= now() - 300 &&
+    post.created_at <= now()
+  );
+}
+
 export async function standing({
   origin,
   authority,
@@ -35,6 +149,7 @@ export async function standing({
   root,
   market,
   report,
+  privateFeed,
   open = connect,
 }) {
   const seller = getPublicKey(secret);
@@ -47,6 +162,22 @@ export async function standing({
   );
   assert(viewer !== seller && /^[a-z][a-z0-9-]{1,30}$/.test(handle));
   assert(Number.isSafeInteger(start) && start > 0 && start <= now());
+  const restricted = privateFeed !== undefined;
+  if (restricted) {
+    assert.deepEqual(privateFeed.scope, {
+      origin,
+      authority,
+      channel,
+      viewer,
+      seller,
+      handle,
+      start,
+    });
+    assert(
+      typeof privateFeed.check === "function" &&
+        typeof privateFeed.mentions === "function",
+    );
+  }
   const dir = statSync(root);
   assert(
     dir.isDirectory() &&
@@ -78,6 +209,7 @@ export async function standing({
     start,
     market.buyerKey,
   ];
+  if (restricted) scope.push("private-writer-v1");
   if (!get("scope")) set("scope", scope);
   assert.deepEqual(get("scope"), scope);
   const execute = buyer({
@@ -86,37 +218,12 @@ export async function standing({
     until: Infinity,
     continuity: { get, set },
   });
-  async function latest(kind, filter) {
-    const rows = await client.query({
-      authors: [authority],
-      kinds: [kind],
-      ...filter,
-      limit: 1,
-      consistency: "strong",
-    });
-    assert(Array.isArray(rows) && rows.length === 1);
-    return authentic(rows[0], authority, kind);
-  }
+  const route = { origin, authority, channel, viewer, seller, handle, start };
+  const check = restricted
+    ? () => privateFeed.check()
+    : streamCheck({ ...route, query: (f) => client.query(f) }, false);
   async function access() {
-    const meta = await latest(39000, { "#d": [channel] });
-    assert(
-      single(meta, "d", channel) &&
-        tags(meta, "t")[0]?.[1] === "stream" &&
-        tags(meta, "public").some((t) => t.length === 1) &&
-        !tags(meta, "private").length,
-    );
-    const roster = await latest(39002, { "#d": [channel] });
-    assert(
-      single(roster, "d", channel) && tags(roster, "t")[0]?.[1] === "stream",
-    );
-    const role = (key) => {
-      const rows = tags(roster, "p").filter((t) => t[1] === key);
-      assert(rows.length === 1 && rows[0].length === 4 && rows[0][2] === "");
-      return rows[0][3];
-    };
-    assert(
-      ["owner", "admin"].includes(role(viewer)) && role(seller) === "member",
-    );
+    assert((await check()) === true);
     // Notices are addressed to a key, not stored as channel posts.
     // Hosted Buzz returns no notices for a #h query. Match signed tags locally.
     const rows = await client.query({
@@ -149,17 +256,7 @@ export async function standing({
   async function handlePost(post) {
     const event = post.id;
     const prefix = "@" + handle + " ";
-    if (
-      !single(post, "h", channel) ||
-      !single(post, "p", seller) ||
-      !post.content.startsWith(prefix) ||
-      Buffer.byteLength(post.content) > 400 ||
-      !Number.isSafeInteger(post.created_at) ||
-      post.created_at <= start ||
-      post.created_at < now() - 300 ||
-      post.created_at > now()
-    )
-      return;
+    if (!addressed(post, route)) return;
     const prompt = post.content.slice(prefix.length).trim();
     if (!prompt || db.prepare("SELECT 1 FROM requests WHERE id=?").get(event))
       return;
@@ -242,14 +339,9 @@ export async function standing({
       db.prepare("DELETE FROM requests WHERE status='limited' AND at<?").run(
         now() - 600,
       );
-      const rows = await client.query({
-        kinds: [9],
-        authors: [viewer],
-        "#h": [channel],
-        "#p": [seller],
-        since: Math.max(start + 1, now() - 300),
-        limit: 50,
-      });
+      const rows = restricted
+        ? await privateFeed.mentions()
+        : await client.query(mentionFilter(route));
       assert(Array.isArray(rows) && rows.length < 50);
       for (const post of rows
         .map((row) => authentic(row, viewer, 9))

@@ -9,9 +9,9 @@ import {
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { standing } from "./standing.mjs";
+import { standing, privateMentions } from "./standing.mjs";
 
-async function fixture(t) {
+async function fixture(t, restricted = false) {
   const start = 1900000000;
   t.mock.method(Date, "now", () => 1000 * (start + 10));
   const secret = generateSecretKey(),
@@ -131,6 +131,38 @@ async function fixture(t) {
     open,
     report: (x) => reports.push(x),
   };
+  if (restricted) {
+    data[39000] = [sign(39000, [...stream, ["private"]])];
+    data[39002] = [
+      sign(39002, [
+        ...stream,
+        ["p", viewer, "", "owner"],
+        ["p", seller, "", "writer"],
+      ]),
+    ];
+    const reader = await open();
+    config.privateFeed = privateMentions({
+      origin: config.origin,
+      authority,
+      channel,
+      viewer,
+      seller,
+      handle: config.handle,
+      start,
+      query: reader.query,
+    });
+    config.open = async () => ({
+      ...reader,
+      query: async (f) => {
+        assert.deepEqual(
+          f.kinds,
+          [44100, 44101],
+          "seller may only read its own notices",
+        );
+        return reader.query(f);
+      },
+    });
+  }
   let worker = await standing(config);
   t.after(() => worker.close());
   const ask = (
@@ -141,6 +173,7 @@ async function fixture(t) {
     recipients = [["p", seller]],
   ) => sign(9, [["h", channel], ...recipients, ...links], text, key, at);
   return {
+    config,
     ask,
     posts,
     calls,
@@ -241,4 +274,44 @@ test("other channel notices do not mask a later removal; full page fails closed"
   f.data[44100] = notices;
   await f.tick();
   assert.equal(f.posts.length, 1);
+});
+
+test("private writer: reader forwards only signed explicit mentions, not roster or unrelated messages", async (t) => {
+  const f = await fixture(t, true);
+  const mention = f.ask("@alpha hello");
+  f.data[9] = [
+    f.ask("unrelated"),
+    f.ask("@alphabet nope"),
+    f.ask("@alpha no tag", [], undefined, undefined, []),
+    mention,
+  ];
+  const feed = f.config.privateFeed;
+  assert.deepEqual(
+    (await feed.mentions({ authors: [] })).map((e) => e.id),
+    [mention.id],
+  );
+  await f.tick();
+  assert.equal(f.posts.length, 1);
+  assert.deepEqual(f.calls, ["post_job", "get_job"]);
+  f.data[39002] = [
+    f.sign(
+      39002,
+      f.data[39002][0].tags.map((row) =>
+        row[3] === "writer" ? [...row.slice(0, 3), "member"] : row,
+      ),
+    ),
+  ];
+  f.data[9] = [f.ask("@alpha changed")];
+  await assert.rejects(f.tick());
+  assert.equal(f.posts.length, 1);
+  await assert.rejects(
+    standing({ ...f.config, channel: "10000000-0000-4000-8000-000000000001" }),
+  );
+});
+test("private reader cannot continue after visibility change", async (t) => {
+  const f = await fixture(t, true);
+  f.data[39000] = [f.sign(39000, [...f.stream, ["public"]])];
+  f.data[9] = [f.ask("@alpha hello")];
+  await assert.rejects(f.tick());
+  assert.equal(f.calls.length, 0);
 });

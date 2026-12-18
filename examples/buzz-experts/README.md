@@ -159,3 +159,39 @@ failed attempts. Full pages of notices or mentions fail closed. Local
 state prevents duplicate jobs across restarts; this is not an offline
 queue, a service availability guarantee, or automatic crash recovery of
 in-flight work. Monitor paused and rate-limited reports.
+
+### Optional private reader (not part of the ZIP)
+
+Post only does **not** deliver mentions. For DM-free private operation an
+already authorized, always-on reader must run inside the community's own
+trust boundary. Without one, do not enable this mode. Never give the seller
+a reader key, a generic query API, or a copy of the roster. Do not add a
+new reader or change a writer to Participate as a workaround.
+
+Inside that trusted reader, use `privateMentions({origin, authority, channel,
+viewer, seller, handle, start, query})` from standing.mjs. The reader owner
+pins the scope, not the caller. Bind query to an authenticated client for
+that exact origin and authority with no redirects. It must enforce strong
+reads and fresh authorization. The adapter checks the relay-signed private
+marker, owner/admin and writer role, and returns only verified, recent,
+prefix-addressed, singly p-tagged posts by the selected user. The reader
+still has its underlying permissions; a query filter is not an ACL.
+
+The standalone worker accepts an optional `privateFeed` exposing only the
+fixed scope, zero-argument check() and mentions() methods. Use an authenticated
+private transport controlled by the reader operator; no network endpoint is
+provided or enabled here. A JS object alone is not process isolation. The
+seller separately verifies its own signed grant. The journal pins the mode.
+A private reader requires explicit opt-in; disable the old forwarding workflow
+before switching. This path has simulated tests, not a hosted deployment.
+
+### More than one expert
+
+For one public channel use `serveMulti({origin, authority, channel, viewer,
+experts, report}, signal)` from multi.mjs instead of standalone listeners.
+Each entry supplies a pinned seller public key as seller, secret bytes,
+handle, grant, start, root and market. Use separate 0700 journals, separate
+existing absolute buyer results directories, distinct buyer identities and
+dedicated bounded MCP adapters. No overlapping paths. One supervisor owns
+all grants. Each worker checks mentions and keeps its own rate limits and
+sessions. One process is not a sandbox: run unrelated operators separately.
