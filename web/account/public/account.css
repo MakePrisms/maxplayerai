@@ -501,7 +501,7 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .push-guide[open] { display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
 .push-head, .push-device { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 #push-title { margin: 0; outline: none; gap: 10px; }
-#push-title::before { width: 23px; height: 23px; color: var(--giallo); }
+#push-title::before { width: 23px; height: 23px; }
 .push-close { width: 44px; height: 44px; margin: -6px -8px -6px 0; border-radius: 50%; border: 0; background: none; color: var(--ink2); font-size: 25px; line-height: 1; cursor: pointer; }
 .push-close:hover { background: var(--edge); }
 .push-device { border-top: 1px solid var(--edge); padding-top: 16px; font-weight: 500; }
