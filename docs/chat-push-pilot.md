@@ -4,7 +4,12 @@ Both switches default off. This is independent of Buzz mobile push and agent web
 Never put subscription endpoints, authorization headers, request bodies or tokens in access logs.
 Use a dedicated HTTPS test origin, test accounts and a non-production relay for the first run.
 
-1. **Compatibility release first.** Deploy the catalog-only commit adding the three
+1. **Compatibility release first.** Deploy the compatibility build at
+   `a2611921b032403ba223ff99aff305e3162cb7ec` (relay-v30 plus the catalog
+   change). Do not use the original feature branch's first commit: it predates
+   relay-v30's triage configuration. Verify the release tag is an ancestor of
+   main before switching, as described in [Deployment](DEPLOYMENT.md).
+   This build adds the three
    web_push tables to the pending and approval-forward lists everywhere (relay, deletion
    executors and operator tools). Do not apply migration 100035 until this is complete.
    After migration, older binaries must not auto-migrate. Roll back by disabling the
