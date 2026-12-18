@@ -1478,6 +1478,9 @@ export class ChatPage {
    */
   private renderHeaderQuietly(): void {
     if (!this.header) return;
+    // During notification lookup discovery has finished but the room still
+    // shows its skeleton. Only renderRoom may switch that whole view at once.
+    if (!this.room && this.composer?.querySelector(".sk-compose")) return;
     const a = this.env.doc.activeElement as HTMLElement | null;
     const inside = !!a && a !== this.header && this.header.contains(a);
     const inFiles = inside && a!.closest("#files-panel");
