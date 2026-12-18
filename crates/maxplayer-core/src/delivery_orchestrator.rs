@@ -304,11 +304,15 @@ pub fn run_session_followup(
     job_hash: &str,
     spawn_agent: impl FnOnce(&Path) -> Result<(), OrchestratorError>,
 ) -> Result<Phase1Output, OrchestratorError> {
-    if git2::Repository::open(agent_workdir).is_err() {
-        return Err(OrchestratorError::Provision(SellerGitError::Io(
-            "session follow-up: the session workdir is not a repository".into(),
-        )));
-    }
+    // An open failure need not mean a missing repository. Keep the cause, but never
+    // include libgit2's free-form error (it may contain agent-controlled paths).
+    git2::Repository::open(agent_workdir).map_err(|error| {
+        OrchestratorError::Provision(SellerGitError::Io(format!(
+            "session follow-up: cannot open session repository (class={:?}, code={:?})",
+            error.class(),
+            error.code(),
+        )))
+    })?;
     spawn_agent(agent_workdir)?;
     if let Some(base) = base_oid
         && seller_git::session_tree_unchanged(agent_workdir, base)
@@ -2511,6 +2515,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn session_followup_after_inline_reuses_the_unborn_checkout() {
+        let root = fresh_root("session-inline");
+        let mut inputs = inputs_for(&root, PushTokenSource::None);
+        let path = inputs.out_dir.join(PHASE1_INPUTS_FILE);
+        for turn in 1..=2 {
+            inputs.session = Some(SessionInputs {
+                session_protocol: crate::session::SESSION_PROTOCOL,
+                turn,
+                ..SessionInputs::default()
+            });
+            create_exchange_dir(&inputs.out_dir).unwrap();
+            write_phase1_inputs(&path, &inputs).unwrap();
+            let err = entry(&path, |_, dir| {
+                let repo = git2::Repository::open(dir).unwrap();
+                assert!(matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch));
+                let marker = repo.path().join("session-marker");
+                if turn == 1 {
+                    fs::write(marker, b"original").unwrap();
+                } else {
+                    assert_eq!(fs::read(marker).unwrap(), b"original");
+                }
+                Ok(AgentOutcome {
+                    last_agent_message: Some(format!("MAXPLAYER-ANSWER-V1 turn {turn}")),
+                    ..AgentOutcome::default()
+                })
+            })
+            .expect_err("no files delivered");
+            assert!(
+                matches!(err, OrchestratorError::Gate(SellerGitError::NoExecutionObserved(_))),
+                "{err}"
+            );
+            let outcome = read_outcome(&inputs.out_dir).unwrap().unwrap();
+            assert_eq!(outcome.status, Phase1Status::NoSentinel);
+            assert_eq!(outcome.handoff_nonce.as_deref(), Some(NONCE));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// §7.1 / failure test 10 (seller half): a follow-up runs in the session's workdir, its commit
     /// has exactly one parent (the previous turn's), and an unchanged tree is refused.
     #[test]
@@ -2585,6 +2628,8 @@ mod tests {
             Ok(())
         })
         .expect_err("no repo");
+        assert!(err.to_string().contains("code=NotFound"), "{err}");
+        assert!(!err.to_string().contains(&bare.display().to_string()));
         assert!(matches!(err, OrchestratorError::Provision(_)));
         assert!(!ran);
         let _ = fs::remove_dir_all(&root);
