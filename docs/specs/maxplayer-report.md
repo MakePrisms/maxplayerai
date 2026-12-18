@@ -192,7 +192,9 @@ send.
 
 Many failures are already public job events on the relay, so we don't need anyone to report
 them. A cron automation on the maxie VPS reads them with its own read-only, NIP-42-authenticated
-key and posts to the same triage channel. This needs no relay change and no deploy.
+key and posts to the same triage channel. This needs no relay change and no deploy. **Live since
+18 Dec 2026** in #maxplayer-reports. It runs every 10 min, looks back 36 h, and has no LLM
+turn per run (OpenClaw script payload).
 
 **Signals** (kinds from `maxplayer-core/src/kinds.rs`):
 
@@ -208,16 +210,18 @@ What these looked like over 48 h (16–18 Dec, 225 offers, 9 buyers, 13 sellers)
 
 - 14 seller-reported failures: `no_sentinel` ×8, `delivery_failed` ×3, `execution_failed` ×2,
   `session_expired` ×1;
-- 13 awards with no result after an hour;
-- about 8 results that had no accept yet;
+- 0 awards with no delivery. The 13 awards without a result all had a 3404 failure, so they
+  are the same jobs;
+- 9 results never accepted or rejected;
 - 0 rejects;
 - 4/4 review requests answered.
 
 **Output, kept quiet:**
 
-- One thread per new **signature** (signal + `reason_code` + seller), with the job ids. Repeats
-  add to that thread instead of opening a new one. A thread is reopened when the count jumps (for
-  example ≥ 5 in an hour).
+- One channel line and one thread per new **signature** (signal + `reason_code`). Each
+  incident lists seller, buyer and job, so one bug that hits five sellers is one thread. Repeats
+  are posted into that thread instead of opening a new one, and are flagged as a burst at ≥ 5 in
+  an hour.
 - One daily summary line with counts per signal, posted only when something is non-zero.
 - Keys on a `team_keys` list (our own test sellers and swarm workers) are counted separately, so
   our test traffic doesn't page us.
