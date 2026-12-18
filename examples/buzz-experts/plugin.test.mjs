@@ -11,7 +11,7 @@ function mock(){
     assert.equal(id,first.channel); assert.equal(change.expectedRole,"absent");assert.equal(change.role,"writer");
     writes.push("grant"); roles[change.pubkey]=change.role;admin.op={status:"confirmed",change};
    }};
- const session={channels:{list:()=>({status:"ready",channels:[channel]})},memberAdministration:admin,
+ const session={relayAuthor:"d".repeat(64),read:async()=>[{kind:13534,pubkey:"d".repeat(64),tags:[["member",first.viewer,"admin"],["member",first.key,"member"]]}],channels:{list:()=>({status:"ready",channels:[channel]})},memberAdministration:admin,
  workflows:{availability:{definitions:true,save:true,delete:true},permissions:{canDelete:()=>true},
  definitions:()=>({snapshot:()=>({status:"ready",data:{items,partial:false}}),refresh:async()=>{},dispose(){}}),
  operations:{snapshot:()=>ops},save:input=>{
@@ -128,10 +128,11 @@ test("paired activation verifies admission before grant and seller receipt befor
  const m=mock(),route={...first,scope:"active"},url="https://service.example.org";
  const pair=pairing({request:async req=>{
    assert.equal(req.url,url+"/pair");
+   assert.deepEqual(req.headers,{"Content-Type":"application/json"});
    assert.deepEqual(Object.keys(JSON.parse(req.body)),["phase","origin","viewer","channel","key","handle","until"]);
    m.writes.push(JSON.parse(req.body).phase);
    return {status:200,body:req.body};
- }},url,"a".repeat(32));
+ }},url);
  await configure({snapshot:()=>m.now},{...m.now},route,false,"private",pair);
  assert.deepEqual(m.writes,["check","grant","listen","save"]);
 });
@@ -146,8 +147,25 @@ for(const mode of ["missing","stale","unconfirmed","switch","removed"]){
       if(mode==="unconfirmed")return {status:503};
     }
     return {status:200,body};
-  }},"https://service.example.org","a".repeat(32));
+  }},"https://service.example.org");
   await assert.rejects(configure({snapshot:()=>m.now},{...m.now},{...first,scope:"active"},false,"private",pair));
   assert.deepEqual(m.writes,["missing","stale"].includes(mode)?[]:["grant"]);
  });
 }
+
+import {membershipTarget} from "./plugin.js";
+test("missing expert stays local until admission; retry rechecks roster", async()=>{
+ const m=mock(),s=m.now.session,read=s.read,route={...first,scope:"active"};
+ const go=()=>configure({snapshot:()=>m.now},{...m.now},route,false,"private",async phase=>m.writes.push(phase));
+ s.read=async (filter,opts)=>{
+   assert.deepEqual(filter,[{kinds:[13534],authors:[s.relayAuthor],limit:1}]);
+   assert.equal(opts.fresh,true);
+   return [{kind:13534,pubkey:s.relayAuthor,tags:[["member",first.viewer,"admin"]]}];
+ };
+ await assert.rejects(go(),/Community approval required/);
+ assert.deepEqual(m.writes,[]);
+ assert.deepEqual(membershipTarget(first.origin,first.viewer),{version:1,kind:"settings",section:"buzz.moderation/membership",scope:{communityOrigin:first.origin,viewer:first.viewer},route:{version:1,params:"direct"}});
+ s.read=read;
+ await go();
+ assert.deepEqual(m.writes,["check","grant","listen","save"]);
+});

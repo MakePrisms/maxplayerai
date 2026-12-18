@@ -143,13 +143,20 @@ export function choices(list, e) {
     .sort((a, b) => safeName(a).localeCompare(safeName(b)));
 }
 // No question text, channel names, signing keys or Buzz credentials.
-export function pairing(host, url, code) {
+class AdmissionNeeded extends PilotError {}
+export function membershipTarget(origin, viewer) {
+  return {
+    version: 1,
+    kind: "settings",
+    section: "buzz.moderation/membership",
+    scope: { communityOrigin: origin, viewer },
+    route: { version: 1, params: "direct" },
+  };
+}
+export function pairing(host, url) {
   return async (phase, e, check) => {
     check();
-    requireState(
-      host?.request && /^[a-f0-9]{32}$/.test(code),
-      "Enter your pilot pairing code in Desktop.",
-    );
+    requireState(host?.request, "Use Buzz Desktop for setup.");
     const { origin, viewer, channel, key, handle, until } = e;
     const body = JSON.stringify({
       phase,
@@ -167,7 +174,6 @@ export function pairing(host, url, code) {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Authorization: "Bearer " + code,
         },
         body,
         timeoutMs: 25000,
@@ -179,10 +185,10 @@ export function pairing(host, url, code) {
     }
     check();
     if (result?.status === 403)
-      throw new PilotError("Pairing refused. Check the code and community.");
+      throw new PilotError("This Buzz account is not enabled for the pilot.");
     if (result?.status === 409)
       throw new PilotError(
-        "Check Membership → Add directly (Member) with the expert key under Verify identity. Community access may include default channels. Then retry.",
+        "Could not verify community access. Check Membership and retry.",
       );
     requireState(
       result?.status === 200 && result.body === body,
@@ -297,6 +303,22 @@ export async function configure(
         before === undefined || before === grant,
         "Check existing seller role.",
       );
+      // Keep roster data inside Buzz. Only offer admission for a verified
+      // missing member, not for a timeout or seller connection failure.
+      const author = s.relayAuthor;
+      requireState(hex.test(author) && s.read, "Cannot check community membership.");
+      const [roster] = await s.read(
+        [{ kinds: [13534], authors: [author], limit: 1 }],
+        { fresh: true },
+      );
+      check();
+      requireState(
+        roster?.kind === 13534 && roster.pubkey === author &&
+          roster.tags.some(([t, p]) => t === "member" && p === e.viewer),
+        "Cannot verify community membership.",
+      );
+      if (!roster.tags.some(([t, p]) => t === "member" && p === key))
+        throw new AdmissionNeeded("Community approval required.");
       await pair("check", e, check);
       check();
     }
@@ -505,6 +527,7 @@ export function apply(ctx) {
         )
           return;
         const results = [];
+        let admission = false;
         const report = (text) =>
           set({ session: s.session, origin, viewer: s.viewer, text });
         wait(true);
@@ -531,11 +554,17 @@ export function apply(ctx) {
                 selection.remove,
                 c.visibility,
                 endpoint
-                  ? pairing(ctx.host, endpoint, selection.code)
+                  ? pairing(ctx.host, endpoint)
                   : undefined,
               );
               results.push(name + ": " + result);
             } catch (err) {
+              if (err instanceof AdmissionNeeded && !results.length) {
+                admission = true;
+                select({ ...selection, admission: true });
+                set(null);
+                return;
+              }
               results.push(
                 name +
                   ": " +
@@ -554,7 +583,7 @@ export function apply(ctx) {
           report(results.join("\n"));
         } finally {
           wait(false);
-          select(null);
+          if (!admission) select(null);
         }
       }
       function picker(e) {
@@ -728,20 +757,19 @@ export function apply(ctx) {
                     ? " Private channels grant Post only, without history access."
                     : ""),
           ),
-          endpoint &&
-            !remove &&
-            h(
-              "label",
-              { style: fine },
-              "Pilot pairing code ",
+          !remove && selection.admission &&
+            h("div", { style: fine },
+              "A community admin must add this expert once as a Member. Check default channel access first. Copy the public key, then open Membership → Add directly.",
               h("input", {
-                type: "password",
-                autoComplete: "off",
-                maxLength: 32,
-                disabled: busy,
-                value: selection.code ?? "",
-                onChange: (ev) =>
-                  select({ ...selection, code: ev.target.value.trim() }),
+                readOnly: true, value: e.key, "aria-label": "Expert public key",
+                onFocus: (ev) => ev.target.select(),
+                style: { width: "100%", margin: "8px 0" },
+              }),
+              button("Open Membership", () => {
+                const current = relay.snapshot();
+                if (current.session === s.session && current.viewer === s.viewer &&
+                    activeOrigin(current) === origin)
+                  void ctx.navigation.open(membershipTarget(origin, s.viewer));
               }),
             ),
           !remove &&
@@ -814,13 +842,10 @@ export function apply(ctx) {
             "div",
             { style: bar },
             button(
-              remove ? "Remove rule" : "Enable for me",
+              remove ? "Remove rule" : selection.admission ? "Retry setup" : "Enable for me",
               commit,
               true,
-              (endpoint &&
-                !remove &&
-                (publicTargets.length > 0 ||
-                  !/^[0-9a-f]{32}$/.test(selection.code))) ||
+              (endpoint && !remove && publicTargets.length > 0) ||
                 needsConsent ||
                 !e.enabled ||
                 (!remove && !live(e)),

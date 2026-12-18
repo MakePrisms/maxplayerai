@@ -1,5 +1,5 @@
 // Dedicated, bounded, private-channel pilot; a pair request is not a question.
-import { randomUUID, createHash, timingSafeEqual } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { createServer } from "node:http";
 import { setTimeout as sleep } from "node:timers/promises";
 import { finalizeEvent, getPublicKey, verifyEvent } from "nostr-tools/pure";
@@ -90,6 +90,7 @@ export async function connect(origin, secret) {
 
 export function pilot({
   secret,
+  allowedViewer,
   handle,
   until,
   root,
@@ -104,6 +105,7 @@ export function pilot({
   requireOK(
     Number.isSafeInteger(until) && until > started && until <= started + 3600,
   );
+  requireOK(typeof allowedViewer === "string" && hex.test(allowedViewer) && allowedViewer !== key);
   let budget = 2;
   function active() {
     requireOK(now() < until, 410);
@@ -198,6 +200,9 @@ export function pilot({
         input.until === until &&
         valid({ ...input, sats: 0 }),
     );
+    // The HTTP caller is untrusted. Only Buzz can attest to a channel
+    // grant and workflow for the tester selected by the operator.
+    requireOK(input.viewer === allowedViewer, 403);
     const { origin, viewer, channel, phase } = input,
       id = [origin, viewer, channel].join("/");
     requireOK(!pending.has(id) && pending.size < 2, 429);
@@ -205,7 +210,7 @@ export function pilot({
     try {
       let r = routes.get(id);
       if (!r) {
-        requireOK(phase === "check" && routes.size + pending.size <= 4, 429);
+        requireOK(routes.size + pending.size <= 4, 429);
         r = {
           origin,
           viewer,
@@ -219,8 +224,8 @@ export function pilot({
         const n = await member(r);
         r.notice = n.id;
         r.since ??= now();
+        routes.set(id, r);
       }
-      routes.set(id, r);
     } finally {
       pending.delete(id);
     }
@@ -334,23 +339,18 @@ export function pilot({
   return { pair, tick };
 }
 
-// Operator supplies a private random 128-bit code out of band. Terminate
-// HTTPS upstream; expose only POST /pair, without access/body/header logs.
-export function pairingServer(service, code) {
-  requireOK(typeof code === "string" && /^[a-f0-9]{32}$/.test(code));
-  const expected = Buffer.from("Bearer " + code);
+// Unauthenticated hints only. Never reserve a route on a preflight.
+export function pairingServer(service) {
   let next = 0,
     count = 0;
   const server = createServer(
     { requestTimeout: 10000, headersTimeout: 5000 },
     async (req, res) => {
       try {
-        const auth = Buffer.from(req.headers.authorization ?? "");
         requireOK(
-          req.method === "POST" &&
-            req.url === "/pair" &&
-            auth.length === expected.length &&
-            timingSafeEqual(auth, expected),
+          req.method === "POST" && req.url === "/pair" &&
+          !req.headers.authorization &&
+          req.headers["content-type"] === "application/json",
           403,
         );
         if (Date.now() >= next) {
@@ -384,9 +384,9 @@ export function pairingServer(service, code) {
   server.maxConnections = 8;
   return server;
 }
-export async function serve(options, code, port) {
+export async function serve(options, port) {
   const service = pilot(options),
-    server = pairingServer(service, code);
+    server = pairingServer(service);
   await new Promise((resolve, reject) =>
     server.once("error", reject).listen(port, "127.0.0.1", resolve),
   );

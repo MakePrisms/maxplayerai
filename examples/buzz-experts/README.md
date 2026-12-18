@@ -35,12 +35,12 @@ The plugin discovers the connected HTTPS origin, signed-in account and fresh pub
 
 Run `npm ci --ignore-scripts` and `node --test *.test.mjs` with Node 22.12+. Tests use a simulated host and injected delivery functions, not a live Desktop. Before rollout: instrument the original first-post failure, exercise reconnects and mobile with Desktop closed, and verify multi-seller isolation. Production requires an alternative to visible DM transport, signed mention targeting, managed enrollment and revocation, access audits and rate limits.
 
-## Optional paired staging pilot (private streams only)
+## Optional code-free staging pilot (private streams only)
 
 Use a dedicated test account and seller, never production keys. This mode targets
 hosted `*.communities.buzz.xyz` communities with a signed membership roster and
-no federated identity requirement. A community admin must admit the seller
-first (Membership → Add directly → Member, not Admin). Check automatic/default
+no federated identity requirement. The plugin checks the roster first. If missing,
+a community admin must add the expert (Membership → Add directly → Member, not Admin). Check automatic/default
 channels and policy first. This plugin cannot admit someone to the community
 or accept terms. Do **not** add the seller to the private stream by hand.
 
@@ -55,25 +55,26 @@ or accept terms. Do **not** add the seller to the private stream by hand.
    import { buyer } from "./buyer.mjs";
    import { serve } from "./enrollment.mjs";
    const execute = buyer({ call, buyerKey, sellerKey, results, screen, until });
-   await serve({ secret, handle, until, root, execute, report }, code, port);
+   await serve({ secret, handle, until, root, execute, report, allowedViewer }, port);
    ```
 
    Here secret is the seller's 32-byte signing key loaded privately, sellerKey
    its hex public key, results the absolute buyer results directory, root the
    journal, report a metadata-only logger, until the listing's Unix deadline
-   (within one hour), and code a random 128-bit lowercase hex bearer capability.
-   Pin your own HTTPS endpoint to the loopback server and expose only POST /pair
-   with rate and size limits, no logging of request data. The HTTPS terminator
-   sees the code and routing metadata; use a trusted one. Pass the code to
-   **one trusted tester** privately. It authorizes up to four routes and two
-   total attempts in this process; it is reusable until shutdown, not proof
-   of the caller's Buzz identity. Stop the service to revoke. Do not restart
-   within a pilot; budget, enrollment and session tracking are in memory.
+   (within one hour), and allowedViewer the trusted tester’s Buzz hex public key
+   configured on the server only. Expose only POST /pair behind trusted HTTPS,
+   rate and size limits, without request logs. This endpoint accepts untrusted
+   hints, not authenticated requests. Anyone knowing the public parameters can
+   probe membership or exhaust the rate limit. Use only with disposable staging
+   identities. A check stores no route; a fresh relay-signed add by the pinned
+   viewer is required to listen. Only verified workflow DMs can trigger jobs.
+   Stop to revoke. Do not restart during a run: the four-route cap, two attempts
+   and session tracking are in memory.
 2. Pass the endpoint HTTPS origin as the third argument to package.mjs after
    the catalog and output directory, with a single enabled portable listing.
-   Only this variant injects host and declares that network origin. No pairing
-   code is packaged. Choose a fresh private channel, Review, enter the code,
-   and Enable. The plugin sends origin, viewer, channel, seller, handle,
+   Only this variant injects host and declares that network origin. Choose a fresh
+   private channel, Review and Enable. If prompted, copy the public key, open
+   Membership, add as Member and retry setup. No pairing code is needed. The plugin sends origin, viewer, channel, seller, handle,
    deadline and phase to the seller before grant and again before saving.
    A check is not a job. A fresh relay-signed stream addition by this viewer
    and a matching DM roster and signed workflow message are required. The

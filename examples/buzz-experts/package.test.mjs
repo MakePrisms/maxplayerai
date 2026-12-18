@@ -143,6 +143,8 @@ test("only paired portable builds request a single HTTPS host", async (t) => {
   );
   const js = await readFile(join(folder, "plugin.js"), "utf8");
   assert(js.includes(JSON.stringify(origin)));
+  assert.doesNotMatch(js,/pairing code|Bearer |selection\.code|type: "password"/i);
+  assert(js.includes('"navigation"'));
   assert(
     (
       await import(

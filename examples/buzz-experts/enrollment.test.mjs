@@ -84,6 +84,7 @@ async function fixture(t) {
   };
   const config = {
     root,
+    allowedViewer: viewer,
     secret,
     handle,
     until,
@@ -120,10 +121,9 @@ async function fixture(t) {
     sign,
   };
 }
-test("authenticated handshake, verified inbox, reconnect, no duplicate job", async (t) => {
+test("code-free setup, verified inbox, reconnect, no duplicate job", async (t) => {
   const f = await fixture(t),
-    code = "a".repeat(32),
-    server = pairingServer(f.p, code);
+    server = pairingServer(f.p);
   await new Promise((r) => server.listen(0, "127.0.0.1", r));
   t.after(() => server.close());
   const url = "http://127.0.0.1:" + server.address().port;
@@ -133,11 +133,11 @@ test("authenticated handshake, verified inbox, reconnect, no duplicate job", asy
       return { status: r.status, body: await r.text() };
     },
   };
+  const pair = pairing(host, url);
   await assert.rejects(
-    pairing(host, url, "b".repeat(32))("check", f.input, () => {}),
+    pair("check", {...f.input, viewer: "b".repeat(64)}, () => {}),
+    /not enabled/,
   );
-  await assert.rejects(f.listen());
-  const pair = pairing(host, url, code);
   await pair("check", f.input, () => {});
   await f.p.tick();
   assert.equal(f.jobs.length, 0);
@@ -262,4 +262,19 @@ test("two identical calls in one second have distinct valid NIP-98 IDs", async (
   await client.query({ kinds: [13534] });
   await client.query({ kinds: [13534] });
   assert.equal(ids.size, 2);
+});
+
+test("preflights cannot reserve routes; only a signed addition can",async t=>{
+ const f=await fixture(t);
+ assert.throws(()=>pilot({...f.config,allowedViewer:undefined}));
+ for(let i=2;i<9;i++){
+   const input={...f.input,channel:f.input.channel.slice(0,-1)+i};
+   await f.p.pair({...input,phase:"check"});
+   await assert.rejects(f.p.pair({...input,phase:"listen"}));
+ }
+ await f.p.tick();
+ assert.equal(f.jobs.length,0);
+ await f.listen();
+ await f.p.tick();
+ assert.equal(f.jobs.length,1);
 });

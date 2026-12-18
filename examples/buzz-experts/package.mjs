@@ -65,7 +65,7 @@ if (endpoint)
     .replace("/* PAIR */ null", () => JSON.stringify(endpoint))
     .replace(
       '["react", "pages", "relay"]',
-      '["react", "pages", "relay", "host"]',
+      '["react", "pages", "relay", "host", "navigation"]',
     );
 fs.mkdirSync(dir, { mode: 0o700 });
 fs.writeFileSync(
