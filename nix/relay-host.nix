@@ -91,9 +91,18 @@
     # `owner` in relay_members (demoting any other owner row to admin). The owner's job here is the
     # one-time grant of `admin` to the registration service's key (kind 9030, role=admin; only an owner
     # may grant admin). Side effects: the kind-9033 workspace icon becomes owner/admin-only (a steward
-    # now exists), and, while RELAY_OPERATOR_PUBKEYS is empty, this key is the break-glass operator for
-    # the deployment-admin API, which stays off here because BUZZ_ADMIN_HOST is unset.
+    # now exists), and, while operatorPubkeys is empty, this key is the break-glass operator for the
+    # deployment-admin API below.
     ownerPubkey = "5b7e1904788349f3a9280a9714c6904e6069b6d92194b95eb62d6fd33f20758f";
+
+    # Deployment-admin API (ban, timeout, delete), loopback only. An operator opens
+    # `ssh -L 3000:127.0.0.1:3000` to this box and runs scripts/relay-admin on their own machine, which
+    # signs each request there (NIP-98) and sends it through the tunnel; no operator secret lives on the
+    # box. Runbook: docs/DEPLOYMENT.md "Banning a key". The public vhost refuses /api/admin and the
+    # catch-all vhost below drops other Host headers, so only the tunnel or a local process reaches it.
+    adminHost = "admin.localhost:3000";
+    # Dedicated operator keys (public halves only). Empty: ownerPubkey above is the only operator.
+    operatorPubkeys = [ ];
 
     # Git-CAS + media object store: REAL AWS S3, reached via the box's instance IAM role — no static
     # creds (the module sets BUZZ_S3_ACCESS_KEY/SECRET_KEY empty to select the AWS credential chain →
@@ -183,6 +192,14 @@
         proxyWebsockets = true;
       };
 
+      # The deployment-admin API is loopback only (services.maxplayer.relay.adminHost). buzz already
+      # refuses it here (Host is $host, which never matches "admin.localhost:3000"); this keeps it from
+      # depending on that one check. Matched on the normalized URI, so //api/admin and %-encoded forms
+      # land here too. ^~ stops the regex locations below from taking a match.
+      locations."^~ /api/admin" = {
+        return = "404";
+      };
+
       # Large-body paths. Git's shared relay upload default is 1 GiB; keep
       # nginx slightly above it (1056m) so authenticated relay quota rejection
       # is authoritative and observable. Media retains its existing 512m cap.
@@ -215,6 +232,16 @@
         '';
       };
     };
+  };
+
+  # Catch-all: a request whose Host is not relay.maxplayer.ai (a bare IP, a forged name, no Host at all)
+  # is closed without a response (444), and a TLS handshake for another SNI name is refused, so the only
+  # names nginx proxies to the relay are the ones above. Without this, relay.maxplayer.ai would be the
+  # implicit default server for every Host.
+  services.nginx.virtualHosts."_" = {
+    default = true;
+    rejectSSL = true;
+    locations."/".return = "444";
   };
 
   # Planned-maintenance signal (nix/maintenance.nix): `maxplayer-maintenance on <minutes> "<reason>"` before
