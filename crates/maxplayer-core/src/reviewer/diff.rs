@@ -239,20 +239,32 @@ struct GitAssets {
 impl GitAssets {
     fn add(&mut self, file: &git2::DiffFile<'_>, bytes: &[u8], side: &str, requests: &Requests) -> Result<Value, String> {
         let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
+        let side = if side == "old" { FileSide::Old } else { FileSide::New };
+        let failure = |code: String, reason| match code.as_str() {
+            "unsupported_input" => FileIssue::snapshot(path, side, reason),
+            "pdf_encryption" => FileIssue::snapshot(path, side, FileReason::PdfEncryption),
+            "input_too_large" => FileIssue::snapshot(path, side, FileReason::ReviewLimit),
+            _ => code, // Never turn infrastructure failures into permanent input errors.
+        };
         let mut info = json!({"oid":file.id().to_string()});
         let executable = file.mode() == git2::FileMode::BlobExecutable;
         let paths = if let Some(mime) = assets::git_mime(bytes) {
             let context = json!({"git":requests.context, "path":path, "side":side, "mime":mime});
-            let media = assets::Media::git(bytes, &mime, context, requests.deadline)?;
+            let media = assets::Media::git(bytes, &mime, context, requests.deadline)
+                .map_err(|code| failure(code, if mime == "application/pdf" {
+                    FileReason::PdfUnreadable
+                } else {
+                    FileReason::ImageUnreadable
+                }))?;
             self.retained += media.size();
             if self.retained > 32 * 1024 * 1024 {
-                return Err("input_too_large".into());
+                return Err(FileIssue::snapshot(path, side, FileReason::ReviewLimit));
             }
             info["screened"] = media.manifest();
             self.media.push(media);
             &mut self.coverage.screened
         } else if fonts::recognized(bytes) {
-            fonts::validate(bytes, requests.deadline)?;
+            fonts::validate(bytes, requests.deadline).map_err(|code| failure(code, FileReason::FontInvalid))?;
             info["validated"] = json!("ots");
             &mut self.coverage.validated
         } else {
@@ -299,12 +311,6 @@ fn add_changes(
             if file.id().is_zero() {
                 continue;
             }
-            if !matches!(
-                file.mode(),
-                git2::FileMode::Blob | git2::FileMode::BlobExecutable
-            ) {
-                return Err("unsupported_input".into());
-            }
             let path = file
                 .path()
                 .and_then(Path::to_str)
@@ -313,12 +319,19 @@ fn add_changes(
             if path.len() > 4096 {
                 return Err("unsupported_input".into());
             }
+            let issue = |reason| FileIssue::snapshot(path, if side == 0 { FileSide::Old } else { FileSide::New }, reason);
+            match file.mode() {
+                git2::FileMode::Blob | git2::FileMode::BlobExecutable => {}
+                git2::FileMode::Link if assets.is_some() => return Err(issue(FileReason::Symlink)),
+                git2::FileMode::Commit if assets.is_some() => return Err(issue(FileReason::Submodule)),
+                _ => return Err("unsupported_input".into()),
+            }
             let (len, _) = repo
                 .odb()
                 .and_then(|o| o.read_header(file.id()))
                 .map_err(|_| "input_unavailable")?;
             if len > crate::private_content::MAX_FILE_BYTES as usize {
-                return Err("input_too_large".into());
+                return Err(if assets.is_some() { issue(FileReason::ReviewLimit) } else { "input_too_large".into() });
             }
             verify_object(repo, file.id(), git2::ObjectType::Blob)?;
             let blob = repo.find_blob(file.id()).map_err(|_| "input_unavailable")?;
@@ -629,7 +642,7 @@ mod tests {
         let inputs = [input("repo.tar", TAR)];
         // A symlink whose target bytes equal the input: not a plain file, fails closed.
         let link = commit(&repo, &[("repo.tar", TAR, 0o120000)], None);
-        assert_eq!(plan_inputs(dir.path(), link, None, &inputs).unwrap_err(), "unsupported_input");
+        assert_eq!(plan_inputs(dir.path(), link, None, &inputs).unwrap_err(), FileIssue::snapshot("repo.tar", FileSide::New, FileReason::Symlink));
         // The input's bytes under a case variant of its path: exact path match only.
         let case = commit(&repo, &[("Repo.tar", TAR, 0o100644)], None);
         assert_eq!(plan_inputs(dir.path(), case, None, &inputs).unwrap().unscreened_paths, ["Repo.tar"]);
@@ -900,8 +913,14 @@ mod tests {
         let (provider, _, server) = http_provider(vec![(200, None, response(0.01)), (400, None, vec![])]).await;
         assert!(p.classify(&provider, &subject, tokio::time::Instant::now() + WINDOW).await.is_err());
         server.await.unwrap();
-        for bad in [&png[..12], b"%PDF-1.4 invalid", b"wOF2"] {
-            assert!(run(commit(&repo, &[("bad", bad, 0o100644)], None)).is_err());
+        for (bad, reason) in [
+            (&png[..12], FileReason::ImageUnreadable),
+            (b"%PDF-1.4 invalid", FileReason::PdfUnreadable),
+            (b"%PDF-1.4 /Encrypt ", FileReason::PdfEncryption),
+            (b"wOF2", FileReason::FontInvalid),
+        ] {
+            let error = run(commit(&repo, &[("bad", bad, 0o100644)], None)).unwrap_err();
+            assert_eq!(error, FileIssue::snapshot("bad", FileSide::New, reason));
         }
     }
 
@@ -913,7 +932,8 @@ mod tests {
             let tip = commit(&repo, &[("link", b"target", mode)], None);
             assert_eq!(plan(dir.path(), &tip.to_string(), None, "task",
                 &super::super::tests::subject(), "model", std::time::Instant::now() + WINDOW)
-                .unwrap_err(), "unsupported_input");
+                .unwrap_err(), FileIssue::snapshot("link", FileSide::New,
+                    if mode == 0o120000 { FileReason::Symlink } else { FileReason::Submodule }));
         }
     }
     #[test]

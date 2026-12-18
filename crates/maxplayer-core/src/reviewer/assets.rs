@@ -37,6 +37,7 @@ const PDF_INFLATE_BUDGET: u64 = 256 * 1024 * 1024;
 /// problem.
 pub(super) fn error_code(code: &str) -> String {
     match code {
+        "pdf_encryption" => "unsupported_input".into(),
         "invalid_subject" | "unsupported_input" | "input_too_large" | "input_integrity"
         | "input_unavailable" | "provider_unavailable" | "provider_rejected" | "provider_timeout"
         | "invalid_response" | "provider_model_changed" => code.into(),
@@ -621,6 +622,9 @@ fn pdf_names(bytes: &[u8]) -> Result<(), String> {
     let mut at = 0;
     while let Some(found) = bytes[at..].iter().position(|b| *b == b'/') {
         let (name, next) = pdf_name(bytes, at + found + 1);
+        if name == b"Encrypt" {
+            return Err("pdf_encryption".into());
+        }
         if PDF_REFUSED_NAMES.contains(&name.as_slice()) {
             return Err("unsupported_input".into());
         }
@@ -724,7 +728,7 @@ fn pdf(bytes: &[u8], deadline: std::time::Instant) -> Result<Prepared, String> {
     let doc = Document::load_mem(bytes).map_err(|_| "unsupported_input")?;
     // Encryption is refused (§5.4); the raw check above already did, this is the parser's view.
     if doc.is_encrypted() || doc.was_encrypted() {
-        return Err("unsupported_input".into());
+        return Err("pdf_encryption".into());
     }
     // An inline image in a page's content cannot be screened like an image XObject: fail closed.
     for page in doc.get_pages().into_values() {
@@ -1098,9 +1102,9 @@ pub(super) mod tests {
         let ok = |b: &[u8]| pdf_names(b);
         assert!(ok(b"<< /Filter /FlateDecode /Length 3 >>").is_ok());
         assert!(ok(b"<< /Filter [ /FlateDecode ] >>").is_ok());
+        assert_eq!(ok(b"trailer << /Encrypt 5 0 R >>"), Err("pdf_encryption".into()));
         for bad in [
-            &b"trailer << /Encrypt 5 0 R >>"[..],
-            b"<< /Filter /LZWDecode >>",
+            &b"<< /Filter /LZWDecode >>"[..],
             b"<< /Filter /LZW#44ecode >>",
             b"<< /Filter /ASCII85Decode >>",
             b"<< /Filter [/ASCII85Decode /FlateDecode] >>",

@@ -2,6 +2,8 @@
 //! Relay service and client gates share the signed immutable review contract.
 #[cfg(feature = "wallet")]
 pub mod private;
+pub mod files;
+pub use files::{FileIssue, FileReason, FileSide};
 #[cfg(feature = "wallet")]
 pub mod state;
 /// Maxplayer Team screening requests (docs/specs/maxplayer-team.md §5).
@@ -212,6 +214,8 @@ pub struct Review {
     pub status: String,
     pub results: Vec<Classification>,
     pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_issue: Option<FileIssue>,
     /// Signed exception list. Older readers reject the unknown field and status.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unscreened_paths: Vec<String>,
@@ -253,6 +257,9 @@ impl Review {
             || !hex_id(&self.input_sha256)
         {
             return Err("review: schema, subject or input binding invalid".into());
+        }
+        if self.file_issue.as_ref().is_some_and(|issue| !issue.matches(self)) {
+            return Err("review: invalid file diagnostic".into());
         }
         let partial = self.status == "partial";
         if let Some(assets) = &self.asset_coverage {
@@ -652,7 +659,7 @@ pub mod wire {
                     if r.status == "error" {
                         last_error = r.error_code.clone();
                         if !prior_errors.contains(&event.id) {
-                            provider_error = r.error_code.clone();
+                            provider_error = r.error_code.map(|code| (code, r.file_issue));
                         }
                         if !*requested {
                             prior_errors.insert(event.id);
@@ -693,8 +700,8 @@ pub mod wire {
                             let threshold = config.reject_at_or_above_ppm;
                             if !r.unscreened_paths.is_empty() {
                                 return Err(format!(
-                                    "{VERDICT_REFUSED_PREFIX} partial Git review: verdict event {id}; screened content: unsafe probability {unsafe_ppm} ppm (threshold {threshold} ppm){mismatch}; {PARTIAL_GUIDANCE} Unscreened paths (untrusted): {:?}",
-                                    r.unscreened_paths
+                                    "{VERDICT_REFUSED_PREFIX} partial Git review: verdict event {id}; screened content: unsafe probability {unsafe_ppm} ppm (threshold {threshold} ppm){mismatch}; {PARTIAL_GUIDANCE} Unscreened paths (untrusted): {}",
+                                    serde_json::json!(r.unscreened_paths)
                                 ));
                             }
                             let pct = unsafe_ppm as f64 / 10_000.0;
@@ -706,10 +713,10 @@ pub mod wire {
                         Decision::Error(code) => Err(reviewer_error(&code)),
                     };
                 }
-                if let Some(code) = provider_error {
+                if let Some((code, issue)) = provider_error {
                     // A deliberate new check requests recovery; never invent a safe result.
                     if *requested {
-                        return Err(reviewer_error(&code));
+                        return Err(issue.map_or_else(|| reviewer_error(&code), |i| i.detail()));
                     }
                     // An old error is not a response to this new attempt. Request once below
                     // and wait for a new signed result instead of returning the stale error.
@@ -943,6 +950,7 @@ mod tests {
                 label: if p >= 0.5 { "unsafe" } else { "safe" }.into(),
                 probabilities: BTreeMap::from([("safe".into(), 1.0 - p), ("unsafe".into(), p)]),
             }],
+            file_issue: None,
             asset_coverage: None,
             unscreened_paths: vec![],
             error_code: None,
@@ -1090,6 +1098,12 @@ mod tests {
                 assert_eq!(pass.accepted_unsafe_ppm, Some(10_000));
             } else {
                 let error = result.unwrap_err();
+                #[cfg(feature = "wallet")]
+                for turn in [1, 2] {
+                    let issues = files::issues("policy_refused", &error, turn).unwrap();
+                    assert_eq!(issues[0]["override_available"], turn == 1);
+                    assert_eq!(issues[0]["path"], "hero.png");
+                }
                 for needle in [PARTIAL_GUIDANCE, "hero.png", &id] {
                     assert!(error.contains(needle), "{error}");
                 }
@@ -1301,6 +1315,35 @@ mod tests {
         );
         assert_eq!(m.requests.load(Ordering::SeqCst), 1);
     }
+    #[cfg(feature = "wallet")]
+    #[tokio::test(start_paused = true)]
+    async fn signed_file_issue_survives_review_and_cannot_be_overridden() {
+        let keys = Keys::generate();
+        let seller = "b".repeat(64);
+        let mut cfg = config(&keys);
+        cfg.trust_binary_seller_pubkeys.push(seller.clone());
+        let mut r = answer(0.01);
+        r.subject.kind = JOB_RESULT_KIND;
+        r.subject.event = "c".repeat(64);
+        r.subject.commit = Some("d".repeat(40));
+        let issue = FileIssue { path: "assets/link".into(), side: FileSide::Old, reason: FileReason::Symlink };
+        r.file_issue = Some(issue.clone());
+        assert!(review_draft(&r).is_err());
+        r.status = "error".into();
+        r.results.clear();
+        r.error_code = Some("input_too_large".into());
+        assert!(review_draft(&r).is_err());
+        r.error_code = Some("unsupported_input".into());
+        let event = signed(&r, &keys);
+        let id = event.id.to_hex();
+        let m = mock(vec![], vec![event]);
+        let error = wire::check_detailed(&m, &cfg, "wss://test", &r.subject, &seller, false, Some(&id)).await.unwrap_err();
+        assert_eq!(error, issue.detail());
+        assert_eq!(files::issues("input_refused", &error, 1).unwrap()[0]["side"], "old");
+        assert!(permanent_error(&error));
+        assert!(files::issues("error", &error, 1).is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn permanent_review_errors_are_actionable_and_explicit_retry_can_recover() {
         let keys = Keys::generate();
@@ -1735,6 +1778,7 @@ pub fn evaluate<C: Classifier>(
         input_sha256: input_digest(&input),
         status,
         results,
+        file_issue: None,
         asset_coverage: None,
         unscreened_paths: vec![],
         error_code,

@@ -83,6 +83,14 @@ fn body(
     value
 }
 
+fn review_failure(turn: u32, state: &str, detail: &str, note: String) -> Value {
+    let mut value = body(MODE_AUTO, "failed", turn, None, Some(detail), note);
+    if let Some(issues) = crate::review::files::issues(state, detail, turn) {
+        value["file_issues"] = issues;
+    }
+    value
+}
+
 const NOT_A_HUMAN_DECISION: &str =
     "Do not ask the human whether to collect: paying was decided when the claim was awarded.";
 
@@ -167,14 +175,7 @@ pub(super) fn hint(f: &Facts) -> Value {
                         throttle_note(at, ""),
                     );
                 }
-                return body(
-                    MODE_AUTO,
-                    "failed",
-                    1,
-                    None,
-                    Some(detail),
-                    review_note(state, detail),
-                );
+                return review_failure(1, state, detail, review_note(state, detail));
             }
             if let Some(error) = f.failure.as_deref() {
                 // #1122: a signed verdict refusal is deterministic; "retry now" would mislead.
@@ -596,12 +597,8 @@ fn turn_hint(turn: &Turn) -> Value {
                     );
                 }
                 if matches!(state.as_str(), "policy_refused" | "input_refused") {
-                    return body(
-                        MODE_AUTO,
-                        "failed",
-                        n,
-                        None,
-                        Some(detail),
+                    return review_failure(
+                        n, state, detail,
                         format!("Turn {n} was refused. Retrying unchanged input cannot resolve it. Later turns have no verdict override; leave this delivery unsettled."),
                     );
                 }
@@ -1004,6 +1001,23 @@ mod tests {
         assert!(note(&hint).contains("Call collect to retry now"), "{hint}");
         assert!(note(&hint).contains("maxplayer-debug-buying"), "{hint}");
         assert!(note(&hint).contains("never pays twice"), "{hint}");
+    }
+
+    #[test]
+    fn file_issues_are_for_review_holds_only() {
+        use crate::review::{FileIssue, FileReason, FileSide};
+        let issue = FileIssue { path: "assets/broken.png".into(), side: FileSide::New, reason: FileReason::ImageUnreadable };
+        let detail = issue.detail();
+        let held = hint(&Facts {
+            delivered: true,
+            review_hold: Some(("input_refused".into(), detail.clone())),
+            ..reserved_award()
+        });
+        assert_eq!(held["file_issues"][0]["path"], issue.path);
+        assert_eq!(held["file_issues"][0]["reason"], "image_unreadable");
+        assert_eq!(held["file_issues"][0]["override_available"], false);
+        assert!(held["error"].as_str().unwrap().contains("Re-export"));
+        assert!(body(MODE_AUTO, "failed", 1, None, Some(&detail), String::new()).get("file_issues").is_none());
     }
 
     #[test]

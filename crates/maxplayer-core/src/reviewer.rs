@@ -261,6 +261,7 @@ fn parse_response(
             label: answer["choice"].as_str().ok_or("invalid_response")?.into(),
             probabilities,
         }],
+        file_issue: None,
         asset_coverage: None,
         unscreened_paths: vec![],
         error_code: None,
@@ -987,6 +988,7 @@ fn error_review(subject: &Subject, digest: String, code: &str) -> Review {
         input_sha256: digest,
         status: "error".into(),
         results: vec![],
+        file_issue: None,
         asset_coverage: None,
         unscreened_paths: vec![],
         error_code: Some(code.into()),
@@ -1464,6 +1466,10 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
         {
             Ok(Ok(body)) => body,
             outcome => {
+                let diagnostic = match &outcome {
+                    Ok(Err(e)) => FileIssue::from_snapshot(e),
+                    _ => None,
+                };
                 let code = match outcome {
                     Ok(Err(e))
                         if matches!(
@@ -1484,7 +1490,12 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
                     log_drop(&request, &code);
                     continue;
                 }
-                let error = error_review(&subject, input_digest(request.content.as_bytes()), &code);
+                let (code, issue) = match diagnostic {
+                    Some((code, issue)) => (code, Some(issue)),
+                    None => (code.as_str(), None),
+                };
+                let mut error = error_review(&subject, input_digest(request.content.as_bytes()), code);
+                error.file_issue = issue;
                 match signed(&keys, &error, &request, None).await {
                     Ok(event) => {
                         let recipients = private_request.as_ref().map(|(_, _, r)| r.as_slice());
