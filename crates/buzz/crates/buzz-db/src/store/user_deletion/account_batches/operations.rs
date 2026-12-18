@@ -25,6 +25,9 @@ impl Operation {
             "pubkey_allowlist" | "relay_operators" => ("pubkey", "pubkey>decode($3->>'pubkey','hex')"),
             // MAXPLAYER: one agent can have several named webhooks.
             "maxplayer_agent_webhooks" => ("pubkey,name", "(pubkey,name)>(decode($3->>'pubkey','hex'),$3->>'name')"),
+            "web_push_outbox" => ("generation,event_id", "(generation,event_id)>(($3->>'generation')::uuid,decode($3->>'event_id','hex'))"),
+            "web_push_teams" => ("generation,team", "(generation,team)>(($3->>'generation')::uuid,($3->>'team')::uuid)"),
+            "web_push_devices" => ("generation", "(generation)>(($3->>'generation')::uuid)"),
             "maxplayer_webhook_outbox" => ("id", "id>$3->>'id'"),
             "personal_read_frontiers" => ("actor,channel_id,root_id", "(actor,channel_id,root_id)>(decode($3->>'actor','hex'),($3->>'channel_id')::uuid,decode($3->>'root_id','hex'))"),
             "personal_read_accounts" => ("actor", "actor>decode($3->>'actor','hex')"),
@@ -113,6 +116,12 @@ pub(super) const OPERATIONS: &[Operation] = &[
     delete("personal_read_accounts", "actor=decode($2,'hex')",
         "jsonb_build_object('actor',encode(actor,'hex'))", "actor=decode($3->>'actor','hex')"),
     // MAXPLAYER: an agent's outgoing webhook (URL, sealed secret) and its queued pings.
+    delete("web_push_outbox", "owner=decode($2,'hex')",
+        "jsonb_build_object('generation',generation,'event_id',encode(event_id,'hex'))", "(generation,event_id)=(($3->>'generation')::uuid,decode($3->>'event_id','hex'))"),
+    delete("web_push_teams", "owner=decode($2,'hex')",
+        "jsonb_build_object('generation',generation,'team',team)", "(generation,team)=(($3->>'generation')::uuid,($3->>'team')::uuid)"),
+    delete("web_push_devices", "owner=decode($2,'hex')",
+        "jsonb_build_object('generation',generation)", "(generation)=(($3->>'generation')::uuid)"),
     delete("maxplayer_webhook_outbox", "pubkey=decode($2,'hex')",
         "jsonb_build_object('id',id)", "id=$3->>'id'"),
     delete("maxplayer_agent_webhooks", "pubkey=decode($2,'hex')",

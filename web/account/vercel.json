@@ -5,11 +5,16 @@
   "framework": null,
   "cleanUrls": true,
   "rewrites": [
+    { "source": "/v1/chat/push/:action(key|register|confirm|settings|test|revoke|focus)", "destination": "https://relay.maxplayer.ai/v1/chat/push/:action" },
     { "source": "/account", "destination": "/" },
     { "source": "/account/team/invite", "destination": "https://relay.maxplayer.ai/account/team/invite" },
     { "source": "/api/jobs/private/:job([0-9a-f]{64})", "destination": "https://relay.maxplayer.ai/api/jobs/private/:job" }
   ],
   "headers": [
+    {
+      "source": "/v1/chat/push/(key|register|confirm|settings|test|revoke|focus)",
+      "headers": [{ "key": "Cache-Control", "value": "private, no-store" }]
+    },
     {
       "source": "/(chat|chat-worker\\.js|manifest\\.webmanifest)",
       "headers": [{ "key": "Cache-Control", "value": "no-cache" }]

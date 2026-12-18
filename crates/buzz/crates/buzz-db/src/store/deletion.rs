@@ -117,6 +117,9 @@ pub const EXPECTED_SCOPED_TABLES: &[&str] = &[
     // MAXPLAYER: outgoing agent webhooks (migration 100029).
     "maxplayer_agent_webhooks",
     "maxplayer_webhook_outbox",
+    "web_push_devices",
+    "web_push_outbox",
+    "web_push_teams",
     "pubkey_allowlist",
     "push_leases",
     "push_match_queue",
@@ -192,6 +195,9 @@ pub const APPROVAL_FORWARD_TABLES: &[&str] = &[
     "search_backfill",
     "search_outbox",
     "thread_heads",
+    "web_push_devices",
+    "web_push_outbox",
+    "web_push_teams",
 ];
 
 /// Control-plane tables with community provenance that the tenant purge does
@@ -240,6 +246,9 @@ pub const PURGE_SCOPED_TABLES: &[&str] = &[
     // MAXPLAYER: private job repositories.
     "private_job_repositories",
     // MAXPLAYER: outgoing agent webhooks, outbox before registrations.
+    "web_push_outbox",
+    "web_push_teams",
+    "web_push_devices",
     "maxplayer_webhook_outbox",
     "maxplayer_agent_webhooks",
     "archived_identities",

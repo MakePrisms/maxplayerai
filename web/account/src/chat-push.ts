@@ -1,0 +1,423 @@
+import { h } from "./dom.ts";
+import { authorizationHeader, payloadHash } from "./nip98.ts";
+import type { Signer } from "./signer.ts";
+import { announceChange, capability, drainPush, PUSH_CHANNEL, PUSH_PATH, pushLock, pushState, retire, type Binding } from "./store.ts";
+
+type Mode = "mentions" | "all" | "muted";
+interface Settings {
+  revision: number;
+  modes: Record<string, Mode>;
+}
+interface PublicKey {
+  enabled: boolean;
+  key: string;
+  key_id: string;
+}
+export interface PushContext {
+  signer: Signer;
+  relay: string;
+  epoch: number;
+  standalone: boolean;
+  teams(): string[];
+  current(): string | undefined;
+  atLatest(): boolean;
+  navigate(team: string, generation: string): void;
+  signedOut(): void;
+}
+
+class HttpError extends Error {
+  constructor(readonly status: number) { super(); }
+}
+
+async function request<T>(path: string, signer?: Signer, relay?: string, data?: object): Promise<T> {
+  const url = PUSH_PATH + path;
+  const body = data && JSON.stringify(data);
+  const headers = new Headers();
+  if (signer) {
+    headers.set("Content-Type", "application/json");
+    headers.set("Authorization", await authorizationHeader(signer, relay + url, "POST", new TextEncoder().encode(body)));
+  }
+  const res = await fetch(url, {
+    method: signer ? "POST" : "GET", headers, body, credentials: "omit", cache: "no-store",
+    redirect: "error", signal: AbortSignal.timeout(15000),
+  });
+  if (!res.ok) throw new HttpError(res.status);
+  return res.json();
+}
+
+function applicationKey(key: string): Uint8Array<ArrayBuffer> {
+  const bytes = Uint8Array.from(atob(key.replace(/-/g, "+").replace(/_/g, "/")), c => c.charCodeAt(0));
+  if (bytes.length !== 65 || bytes[0] !== 4) throw new Error();
+  return bytes;
+}
+
+// A changed endpoint, encryption key or VAPID key needs a fresh challenge.
+// Never copy a subscription URL or encryption secret into our database.
+function fingerprint(sub: PushSubscription, key: PublicKey): string {
+  const { endpoint, keys } = sub.toJSON();
+  return payloadHash(new TextEncoder().encode(JSON.stringify([endpoint, keys?.auth, keys?.p256dh, key.key])));
+}
+
+// A waiting worker may understand push while the active one does not. Ask
+// the active worker for this tab's Client.id before enabling the button.
+async function clientId(worker: ServiceWorker): Promise<string> {
+  const { port1, port2 } = new MessageChannel();
+  try {
+    return await new Promise((resolve, reject) => {
+      const timer = setTimeout(reject, 4000);
+      port1.onmessage = e => {
+        clearTimeout(timer);
+        if (typeof e.data === "string" && e.data) resolve(e.data);
+        else reject();
+      };
+      worker.postMessage("chat-push-client", [port2]);
+    });
+  } finally { port1.close(); }
+}
+
+export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistration, key: PublicKey, client: string): Promise<Binding & Settings> {
+  const installation = crypto.randomUUID();
+  const pending = { installation, client, expires: Date.now() + 300000 };
+  const owns = () => pushState(indexedDB, s => s.pending?.installation === installation && s.epoch === ctx.epoch);
+  let challenge!: (data: { generation: string; challenge: string }) => void;
+  const received = new Promise<{ generation: string; challenge: string }>(resolve => { challenge = resolve; });
+  const listen = (e: MessageEvent) => {
+    if (e.source === reg.active && e.data?.type === "chat-confirm" && e.data.installation === installation) challenge(e.data);
+  };
+  navigator.serviceWorker.addEventListener("message", listen);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await drainPush(indexedDB);
+    const sub = await pushLock("subscription", async () => {
+      const claimed = await pushState(indexedDB, s => {
+        if (s.epoch !== ctx.epoch || s.active || s.cleanup || (s.pending && s.pending.expires > Date.now())) return false;
+        s.pending = pending;
+        return true;
+      });
+      if (!claimed) throw new Error();
+      const old = await reg.pushManager.getSubscription();
+      if (old) {
+        await old.unsubscribe();
+        if (await reg.pushManager.getSubscription()) throw new Error();
+      }
+      return reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: applicationKey(key.key) });
+    });
+    if (!await owns()) throw new Error();
+    const { endpoint, keys } = sub.toJSON();
+    if (!endpoint || !keys?.p256dh || !keys.auth) throw new Error();
+    const { generation } = await request<{ generation: string }>("register", ctx.signer, ctx.relay, {
+      installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, teams: ctx.teams().slice(0, 256),
+    });
+    const proof = await Promise.race([received, new Promise<never>((_, reject) => { timer = setTimeout(reject, 60000); })]);
+    if (!generation || proof.generation !== generation || !proof.challenge || !await owns()) throw new Error();
+    const result = await request<Settings & Pick<Binding, "generation" | "token" | "focus_token">>("confirm", ctx.signer, ctx.relay, { generation, challenge: proof.challenge });
+    if (result.generation !== generation || !result.token || !result.focus_token) throw new Error();
+    const binding: Binding = {
+      generation, owner: ctx.signer.pubkey, token: result.token, focus_token: result.focus_token,
+      fingerprint: fingerprint(sub, key), key_id: key.key_id,
+    };
+    const accepted = await pushState(indexedDB, s => {
+      if (s.pending?.installation !== installation || s.epoch !== ctx.epoch || Notification.permission !== "granted") {
+        s.revoke.push({ generation, token: binding.token });
+        return false;
+      }
+      delete s.pending;
+      s.active = binding;
+      return true;
+    });
+    if (!accepted) throw new Error();
+    announceChange();
+    return { ...binding, revision: result.revision, modes: result.modes };
+  } catch (error) {
+    await pushState(indexedDB, s => { if (s.pending?.installation === installation) retire(s); });
+    void drainPush(indexedDB).catch(() => {});
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    navigator.serviceWorker.removeEventListener("message", listen);
+  }
+}
+
+// A slow blur from tab A must not erase tab B's newer lease.
+export async function reportFocus(tab: string, generation: string, team: string | null): Promise<void> {
+  await pushLock("focus", async () => {
+    const token = await pushState(indexedDB, s => {
+      if (s.active?.generation !== generation || (!team && s.focus !== tab)) return;
+      s.focus = team ? tab : undefined;
+      return s.active.focus_token;
+    });
+    if (token) await capability("focus", { generation, token, team });
+  });
+}
+
+export function supportHint(nav: Navigator, standalone: boolean): string {
+  const ios = /iPhone|iPad|iPod/.test(nav.userAgent) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
+  if (ios && !standalone) return "Share → Add to Home Screen → open Maxplayer from the Home Screen (iOS or iPadOS 16.4+).";
+  if (!nav.serviceWorker || typeof Notification === "undefined" || !Notification.requestPermission ||
+      typeof PushManager === "undefined" || typeof ServiceWorkerRegistration === "undefined" ||
+      !ServiceWorkerRegistration.prototype.showNotification) return "This browser does not support notifications. You can still use chat.";
+  return "";
+}
+
+export class ChatPush {
+  private reg?: ServiceWorkerRegistration;
+  private key?: PublicKey;
+  private client = "";
+  private binding?: Binding;
+  private settings?: Settings;
+  private unsaved?: { team: string; mode: Mode; initial: boolean };
+  private teamsReady?: boolean;
+  private busy = false;
+  private reload = false;
+  private note = "";
+  private retry?: () => Promise<void>;
+  private channel?: BroadcastChannel;
+  private tab = crypto.randomUUID();
+  private last: string | null = null;
+  private interval?: ReturnType<typeof setInterval>;
+  private stopped = false;
+  private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title" });
+  readonly button = h(document, "button", { type: "button", class: "btn sm", hidden: true, onclick: () => this.show() }, "Notifications");
+
+  constructor(private ctx: PushContext) {
+    document.body.appendChild(this.dialog);
+    navigator.serviceWorker?.addEventListener("message", this.message);
+    window.addEventListener("pageshow", this.changed);
+    window.addEventListener("focus", this.focus);
+    window.addEventListener("blur", this.blur);
+    window.addEventListener("pagehide", this.blur);
+    document.addEventListener("visibilitychange", this.focus);
+    if (typeof BroadcastChannel !== "undefined") {
+      this.channel = new BroadcastChannel(PUSH_CHANNEL);
+      this.channel.onmessage = this.changed;
+    }
+    this.interval = setInterval(() => this.updateFocus(true), 15000);
+    this.run(this.prepare);
+  }
+
+  stop(): void {
+    this.stopped = true;
+    this.blur();
+    clearInterval(this.interval);
+    this.channel?.close();
+    navigator.serviceWorker?.removeEventListener("message", this.message);
+    window.removeEventListener("pageshow", this.changed);
+    window.removeEventListener("focus", this.focus);
+    window.removeEventListener("blur", this.blur);
+    window.removeEventListener("pagehide", this.blur);
+    document.removeEventListener("visibilitychange", this.focus);
+    this.dialog.remove();
+  }
+
+  private message = (e: MessageEvent) => {
+    if (e.data?.type === "chat-navigate") this.ctx.navigate(e.data.team, e.data.generation);
+  };
+
+  private changed = () => {
+    void this.checkAccount().catch(() => {});
+  };
+
+  private async checkAccount(): Promise<void> {
+    const state = await pushState(indexedDB, s => s);
+    if (state.epoch !== this.ctx.epoch) return this.ctx.signedOut();
+    if (this.binding?.generation !== state.active?.generation) {
+      if (this.busy) this.reload = true;
+      else this.run(this.prepare);
+    }
+  }
+
+  private blur = () => this.updateFocus(false, true);
+  private focus = () => this.updateFocus();
+  updateFocus(renew = false, clear = false): void {
+    if (!this.binding) return;
+    const team = !clear && !this.stopped && document.visibilityState === "visible" && document.hasFocus() &&
+      this.ctx.atLatest() ? this.ctx.current() ?? null : null;
+    if (this.last === team && (!renew || !team)) return;
+    this.last = team;
+    void reportFocus(this.tab, this.binding.generation, team).catch(() => {});
+  }
+
+  private prepare = async () => {
+    const state = await pushState(indexedDB, s => s);
+    if (state.epoch !== this.ctx.epoch) return this.ctx.signedOut();
+    this.binding = state.active;
+    this.key = undefined;
+    this.unsaved = undefined;
+    this.settings = undefined;
+    if (this.binding) this.button.hidden = false;
+    if (state.pending && state.pending.expires <= Date.now()) {
+      await pushState(indexedDB, s => { if (s.pending && s.pending.expires <= Date.now()) retire(s); });
+      await drainPush(indexedDB);
+    }
+    if (this.binding && (this.binding.owner !== this.ctx.signer.pubkey ||
+        typeof Notification === "undefined" || Notification.permission !== "granted")) await this.disable();
+    const key = await request<PublicKey>("key");
+    this.button.hidden = !key.enabled && !this.binding;
+    if (!key.enabled) {
+      this.note = "Notifications are unavailable right now.";
+      return;
+    }
+    const hint = supportHint(navigator, this.ctx.standalone);
+    if (hint) { this.note = hint; return; }
+    applicationKey(key.key);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const reg = await Promise.race([
+      navigator.serviceWorker.ready,
+      new Promise<never>((_, reject) => { timer = setTimeout(reject, 10000); }),
+    ]).finally(() => clearTimeout(timer));
+    if (!reg.active || !reg.pushManager) throw new Error();
+    this.client = await clientId(reg.active);
+    this.reg = reg;
+    this.key = key;
+    if (!this.binding) return;
+    const sub = await reg.pushManager.getSubscription();
+    if (!sub || this.binding.key_id !== key.key_id || this.binding.fingerprint !== fingerprint(sub, key)) {
+      await this.disable();
+      this.note = "Subscription changed. Enable notifications again.";
+      return;
+    }
+    try {
+      this.settings = await this.post("settings");
+    } catch (error) {
+      if (!(error instanceof HttpError) || ![404, 410].includes(error.status)) throw error;
+      await this.disable();
+      this.note = "Subscription expired. Enable notifications again.";
+    }
+  };
+
+  private post<T>(path: string, data: object = {}): Promise<T> {
+    return request<T>(path, this.ctx.signer, this.ctx.relay, { generation: this.binding!.generation, ...data });
+  }
+
+  private disable = async () => {
+    await pushState(indexedDB, s => {
+      if (this.binding && s.active?.generation === this.binding.generation) retire(s);
+    });
+    this.settings = this.binding = this.unsaved = undefined;
+    this.last = null;
+    announceChange();
+    await drainPush(indexedDB);
+  };
+
+  teamsDiscovered(complete: boolean): void {
+    this.teamsReady = complete;
+    this.render();
+  }
+
+  private enable = async () => {
+    if (!this.teamsReady) return;
+    // Synchronous path from the click to requestPermission (Safari user activation).
+    if (Notification.permission === "default" && await Notification.requestPermission() !== "granted") return;
+    if (Notification.permission !== "granted") return;
+    const result = await registerPush(this.ctx, this.reg!, this.key!, this.client);
+    this.binding = this.settings = result;
+    // Include overflow beyond the relay's 256-team limit and teams opened
+    // during confirmation. Never overwrite an existing mode.
+    for (const team of this.ctx.teams()) {
+      if (this.settings.modes[team]) continue;
+      this.unsaved = { team, mode: "mentions", initial: true };
+      await this.save();
+    }
+  };
+
+  private test = async () => {
+    await this.post("test");
+    this.note = "Sent. Delivery depends on your device.";
+  };
+
+  opened(): void {
+    this.updateFocus();
+    const team = this.ctx.current();
+    if (team && this.settings && !this.settings.modes[team] && !this.busy && !this.unsaved && !this.retry) {
+      this.change(team, "mentions", true);
+    }
+  }
+
+  private change(team: string, mode: Mode, initial = false): void {
+    this.unsaved = { team, mode, initial };
+    this.run(this.save);
+  }
+
+  private save = async () => {
+    const { team, mode, initial } = this.unsaved!;
+    if (!this.ctx.teams().includes(team)) {
+      this.unsaved = undefined;
+      this.note = "This team is no longer available.";
+      return;
+    }
+    try {
+      const revision = this.settings!.revision;
+      if (!Number.isSafeInteger(revision)) throw new Error();
+      this.settings = await this.post("settings", { team, mode, revision });
+    } catch (error) {
+      if (!(error instanceof HttpError) || error.status !== 409) throw error;
+      this.settings = await this.post<Settings>("settings");
+      // Never overwrite another tab's mute with an automatic default.
+      if (!this.settings.modes[team] || (!initial && this.settings.modes[team] !== mode)) throw error;
+    }
+    if (!this.settings.modes[team]) throw new Error();
+    this.unsaved = undefined;
+  };
+
+  private run(task: () => Promise<void>): void {
+    if (this.busy || this.stopped) return;
+    this.busy = true;
+    this.retry = undefined;
+    this.note = "";
+    this.render();
+    void task().catch(() => {
+      this.note = this.unsaved ? "Change not saved. Retry to apply it." :
+        "Could not complete the request. Check your connection and signer, then retry.";
+      this.retry = this.unsaved ? this.save : task;
+    }).finally(() => {
+      this.busy = false;
+      if (this.stopped) return;
+      if (this.reload) {
+        this.reload = false;
+        return this.run(this.prepare);
+      }
+      this.button.textContent = this.unsaved ? "Notifications · Not saved" : "Notifications";
+      this.render();
+      this.opened();
+    });
+  }
+
+  show(): void {
+    this.render();
+    this.dialog.showModal();
+  }
+
+  private render(): void {
+    const action = (label: string, task: () => Promise<void>) =>
+      h(document, "button", { class: "btn", type: "button", disabled: this.busy, onclick: () => this.run(task) }, label);
+    const denied = typeof Notification !== "undefined" && Notification.permission === "denied";
+    const team = this.ctx.current();
+    this.dialog.replaceChildren(
+      h(document, "h2", { id: "push-title" }, "Notifications on this device"),
+      h(document, "p", {}, "Get notified when someone mentions you or replies to your messages. Message text stays off the lock screen."),
+      h(document, "strong", {}, this.settings ? "On" : this.binding ? "Not verified" : "Off"),
+      h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
+        "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
+    if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));
+    if (this.binding) {
+      if (this.settings && team) {
+        const saved = this.settings.modes[team];
+        const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
+          !saved && h(document, "option", { value: "", disabled: true }, "Not enabled for this team"),
+          h(document, "option", { value: "mentions" }, "Mentions & replies"),
+          h(document, "option", { value: "all" }, "All messages"),
+          h(document, "option", { value: "muted" }, "Muted"));
+        select.value = saved ?? "";
+        select.onchange = () => this.change(team, select.value as Mode);
+        this.dialog.append(h(document, "label", {}, "This team on this device ", select));
+      }
+      if (this.settings && !this.unsaved) this.dialog.append(action("Send test notification", this.test));
+      this.dialog.append(action("Disable notifications", this.disable));
+    } else if (this.key && !this.retry && !denied) {
+      if (this.teamsReady) this.dialog.append(action("Enable notifications", this.enable));
+      else this.dialog.append(h(document, "p", {}, this.teamsReady === false ?
+        "Could not load all your teams. Reload chat before enabling notifications." : "Loading your teams…"));
+    }
+    this.dialog.append(h(document, "button", { class: "btn ghost", type: "button", onclick: () => this.dialog.close() }, "Close"));
+  }
+}

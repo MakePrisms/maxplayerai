@@ -33,3 +33,7 @@ export const CHAT_PATH = "/chat";
  * Account link) stays here. vercel.json serves index.html for it.
  */
 export const ACCOUNT_PATH = "/account";
+
+// Build with WEB_CHAT_PUSH=1 only on deployments with the push rewrite.
+declare const CONFIG_WEB_CHAT_PUSH: boolean;
+export const WEB_CHAT_PUSH = typeof CONFIG_WEB_CHAT_PUSH !== "undefined" && CONFIG_WEB_CHAT_PUSH;

@@ -56,5 +56,11 @@ UPDATE relay_members SET updated_at='2000-01-01T00:00:00Z'
 WHERE community_id IN ('__COMMUNITY__','__OTHER__');
 UPDATE channel_members SET sync_modified_at='2000-01-01T00:00:00Z'
 WHERE community_id IN ('__COMMUNITY__','__OTHER__');
+INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed)
+SELECT community,md5(pubkey)::uuid,md5(pubkey)::uuid,decode(pubkey,'hex'),decode(pubkey,'hex'),'sealed' FROM account_fixture_keys;
+INSERT INTO web_push_teams(community_id,generation,owner,team)
+SELECT community,md5(pubkey)::uuid,decode(pubkey,'hex'),community FROM account_fixture_keys;
+INSERT INTO web_push_outbox(community_id,generation,owner,team,event_id,reason,received_at)
+SELECT community,md5(pubkey)::uuid,decode(pubkey,'hex'),community,decode(pubkey,'hex'),'mention',now() FROM account_fixture_keys;
 DROP TABLE account_fixture_keys;
 COMMIT;

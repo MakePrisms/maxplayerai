@@ -493,3 +493,7 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 @media (max-width: 420px) {
   .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
 }
+
+.push-guide[open] { display: grid; gap: 12px; }
+.push-guide select { font: inherit; padding: 6px; max-width: 100%; }
+.msg.push-target { outline: 2px solid var(--giallo); outline-offset: -2px; border-radius: 12px; }

@@ -1228,7 +1228,8 @@ mod postgres_tests {
         // outgoing-webhook one, the channel attachment types, the webhook presets,
         // the attachment-types-set flag, the webhook custom header and named webhooks,
         // which sort after every upstream version.
-        assert_eq!(migrations.len(), 116);
+        assert_eq!(migrations.len(), 117);
+        assert_eq!(migrations[116].version, 100035);
         assert_eq!(migrations[111].version, PRIVATE_JOB_REPOSITORIES_VERSION + 5);
         assert!(strip_sql_comments(migrations[111].sql.as_str())
             .contains("ADD COLUMN attachment_types TEXT[] NOT NULL DEFAULT '{}'"));
@@ -1968,6 +1969,9 @@ mod postgres_tests {
             // Maxplayer outgoing webhooks: created after 0090, never universally fenced.
             "maxplayer_agent_webhooks",
             "maxplayer_webhook_outbox",
+            "web_push_devices",
+            "web_push_outbox",
+            "web_push_teams",
         ];
         for table in crate::deletion::EXPECTED_SCOPED_TABLES
             .iter()
@@ -3804,6 +3808,9 @@ mod postgres_tests {
             // the custom header in 100033, names and team filters in 100034).
             "maxplayer_agent_webhooks",
             "maxplayer_webhook_outbox",
+            "web_push_devices",
+            "web_push_outbox",
+            "web_push_teams",
         ] {
             assert_eq!(
                 columns(&desired, table).await,
@@ -4781,7 +4788,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox, unknown=)"
+                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox,web_push_devices,web_push_outbox,web_push_teams, unknown=)"
             ), // MAXPLAYER: run_to(0089) also stops before our 100025 and 100029 tables
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -4870,7 +4877,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox, unknown=)"
+                "(missing=maxplayer_agent_webhooks,maxplayer_webhook_outbox,private_job_repositories,search_outbox,web_push_devices,web_push_outbox,web_push_teams, unknown=)"
             ), // MAXPLAYER: run_to(0089) also stops before our 100025 and 100029 tables
             "deletion must accept the catalog before the drop: {drift}"
         );

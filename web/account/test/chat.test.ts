@@ -10,11 +10,11 @@ import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nost
 import * as nip19 from "nostr-tools/nip19";
 import { INVITE_PUBKEY } from "../src/teams.ts";
 import { starterId, starterTemplate } from "../src/starter.ts";
-import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
+import { ChatPage, OPENED_KEY, READ_KEY, renderText, shortNpub } from "../src/chat.ts";
 import { EXPERTS } from "../src/expert.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
-import { KeyStore } from "../src/store.ts";
+import { KeyStore, pushState } from "../src/store.ts";
 import { chatEnv, harness, submit, TOKEN, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
@@ -1556,4 +1556,100 @@ test("installed chat: background time does not trigger a banner; foreground retr
     assert.ok(line.hidden);
     assert.equal(h.relay.sockets.filter(s => s.authed).length, 2);
   } finally { page.stop(); }
+});
+
+test("a push opens only an already-opened member team, highlights once, preserves drafts and unread state", async () => {
+  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      ...team(relaySk, OTHER, "Unopened", [me]), msg(alice, TEAM2, "Pushed", T + 1));
+  } });
+  await h.until(() => h.qa("#compose").length > 0, "composer");
+  const box = h.q<HTMLTextAreaElement>("#compose");
+  box.value = "unfinished";
+  box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+  const generation = crypto.randomUUID();
+  const click = async (channel: string) => {
+    await pushState(h.idb, s => {
+      s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+      s.target = { generation, team: channel, event: h.relay.events.find(e => e.content === "Pushed")!.id, expires: Number.MAX_SAFE_INTEGER };
+    });
+    await (page as any).openPush(channel, generation);
+  };
+  await click(OTHER);
+  assert.ok(!h.env.local.getItem(OPENED_KEY)?.includes(OTHER));
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+  await click(TEAM2);
+  await h.until(() => h.qa(".push-target").length > 0, "push target");
+  assert.match(h.q(".push-target").textContent!, /Pushed/);
+  assert.ok(!h.env.local.getItem(READ_KEY)?.includes(TEAM2));
+  page.open(TEAM);
+  assert.equal(h.q<HTMLTextAreaElement>("#compose").value, "unfinished");
+  page.stop();
+});
+
+test("offline push waits for reconnect, then rechecks membership and consumes the click once", async () => {
+  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      msg(alice, TEAM2, "Delayed", T + 1));
+  } });
+  try {
+    await h.until(() => h.qa("#compose").length > 0, "composer");
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+    const generation = crypto.randomUUID();
+    const event = h.relay.events.find(e => e.content === "Delayed")!.id;
+    await pushState(h.idb, s => {
+      s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+      s.target = { generation, team: TEAM2, event, expires: Number.MAX_SAFE_INTEGER };
+    });
+    h.relay.dropAll();
+    await h.until(() => (page as any).connState !== "online", "offline");
+    await (page as any).openPush(TEAM2, generation);
+    assert.match(h.text(), /Reconnect to open this message/);
+    assert.equal(await pushState(h.idb, s => s.target?.event), event);
+    await h.until(() => h.qa(".push-target").length > 0, "resumed click");
+    assert.match(h.q(".push-target").textContent!, /Delayed/);
+    assert.equal(await pushState(h.idb, s => s.target), undefined);
+    assert.equal(await (page as any).openPush(TEAM2, generation), false);
+  } finally { page.stop(); }
+});
+
+test("a push during discovery waits for opened member teams before resuming without a hash", async () => {
+  const sk = generateSecretKey(), relaySk = generateSecretKey(), alice = generateSecretKey();
+  const me = getPublicKey(sk), generation = crypto.randomUUID();
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
+  await new KeyStore(h.idb).save({ type: "local", secretKey: sk, savedAt: 1 });
+  h.service.relaySelf = getPublicKey(relaySk);
+  h.relay.members.add(me);
+  const event = msg(alice, TEAM2, "Early click", T + 1);
+  h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+    ...team(relaySk, OTHER, "Invite", [me]), event);
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2, crypto.randomUUID()]));
+  await pushState(h.idb, s => {
+    s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+    s.target = { generation, team: TEAM2, event: event.id, expires: Number.MAX_SAFE_INTEGER };
+  });
+  const seeded: string[][] = [];
+  const page = new ChatPage({ ...chatEnv(h), push(ctx) {
+    ctx.navigate(TEAM2, generation);
+    return {
+      button: h.env.doc.createElement("button"), show() {}, stop() {}, updateFocus() {}, opened() {},
+      teamsDiscovered(complete) { if (complete) seeded.push(ctx.teams().sort()); },
+    };
+  } });
+  const read = (page as any).readMembership.bind(page);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  (page as any).readMembership = async (all: boolean) => { await gate; return read(all); };
+  try {
+    const started = page.start();
+    await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.deepEqual(seeded, []);
+    assert.equal(await pushState(h.idb, s => s.target?.event), event.id);
+    release();
+    await started;
+    assert.deepEqual(seeded, [[TEAM, TEAM2]]);
+    await h.until(() => h.qa(".push-target").length > 0, "early push target");
+    assert.match(h.q(".push-target").textContent!, /Early click/);
+    assert.equal(await pushState(h.idb, s => s.target), undefined);
+  } finally { release(); page.stop(); }
 });

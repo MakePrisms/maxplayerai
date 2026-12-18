@@ -14,6 +14,7 @@ mod invite_preview;
 pub mod maxplayer_shutdown_notice;
 /// MAXPLAYER: outgoing agent webhooks.
 pub mod maxplayer_webhooks;
+pub mod web_push;
 /// MAXPLAYER: per-team message limit.
 pub(crate) mod maxplayer_team_limit;
 mod rejection;

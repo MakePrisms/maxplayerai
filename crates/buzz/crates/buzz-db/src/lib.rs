@@ -141,3 +141,29 @@ use buzz_core::CommunityId;
 
 /// Durable NIP-FI verified-profile projection state.
 pub use store::verified_profiles;
+
+/// Tenant-admitted transaction for the relay's Web Push store.
+pub struct WebPushTx(AdmittedTx);
+
+/// Acquire the community deletion fence before locking any Web Push rows.
+pub async fn begin_web_push(pool: &sqlx::PgPool, community: uuid::Uuid) -> Result<WebPushTx> {
+    begin_community_write_transaction(
+        pool,
+        buzz_core::CommunityId::from_uuid(community),
+        observability::WriterOperation::EventWrite,
+    )
+    .await
+    .map(WebPushTx)
+}
+
+impl WebPushTx {
+    /// Execute a Web Push query within the admitted transaction.
+    pub fn conn(&mut self) -> &mut sqlx::PgConnection {
+        self.0.conn()
+    }
+
+    /// Commit the batch and release admission.
+    pub async fn commit(self) -> Result<()> {
+        self.0.commit().await
+    }
+}

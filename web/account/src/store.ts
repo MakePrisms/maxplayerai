@@ -65,15 +65,130 @@ export class KeyStore {
   }
 
   async save(key: StoredKey): Promise<void> {
-    await run(this.idb, "readwrite", (s) => s.put(key, CURRENT));
+    await this.replace(key);
   }
 
   async markSaved(at = Date.now()): Promise<void> {
-    const cur = await this.load();
-    if (cur?.type === "local") await this.save({ ...cur, savedAt: at });
+    await run(this.idb, "readwrite", s => {
+      const req = s.get(CURRENT);
+      req.onsuccess = () => {
+        if (req.result?.type === "local") s.put({ ...req.result, savedAt: at }, CURRENT);
+      };
+    });
   }
 
   async clear(): Promise<void> {
-    await run(this.idb, "readwrite", (s) => s.delete(CURRENT));
+    await this.replace(null);
   }
+
+  // Invalidate push in the same transaction as sign-out/account replacement.
+  // A confirmation in another tab can never resurrect the old generation.
+  private async replace(key: StoredKey | null): Promise<void> {
+    await pushState(this.idb, state => {
+      retire(state);
+      state.epoch++;
+    }, key);
+    if (typeof navigator !== "undefined" && navigator.serviceWorker) {
+      announceChange();
+      void drainPush(this.idb).catch(() => {});
+    }
+  }
+}
+
+export interface Binding {
+  owner: string;
+  generation: string;
+  token: string;
+  focus_token: string;
+  key_id: string;
+  fingerprint: string;
+}
+
+export interface PushState {
+  epoch: number;
+  pending?: { installation: string; client: string; expires: number };
+  active?: Binding;
+  focus?: string;
+  target?: { generation: string; team: string; event: string; expires: number };
+  cleanup?: boolean;
+  revoke: { generation: string; token: string }[];
+}
+
+export function retire(state: PushState): void {
+  if (state.active) {
+    const { generation, token } = state.active;
+    state.revoke.push({ generation, token });
+  }
+  if (state.active || state.pending) state.cleanup = true;
+  delete state.active;
+  delete state.pending;
+  delete state.focus;
+  // Keep the short-lived click marker so a cold launch can reject a stale hash.
+}
+
+export async function pushState<T>(idb: IDBFactory, update: (state: PushState) => T, key?: StoredKey | null): Promise<T> {
+  let result!: T;
+  await run(idb, "readwrite", s => {
+    const req = s.get("push");
+    req.onsuccess = () => {
+      const state: PushState = req.result ?? { epoch: 0, revoke: [] };
+      result = update(state);
+      s.put(state, "push");
+      if (key === null) s.delete(CURRENT);
+      else if (key) s.put(key, CURRENT);
+    };
+  });
+  return result;
+}
+
+export const PUSH_PATH = "/v1/chat/push/";
+export const PUSH_CHANNEL = "maxplayer-chat-push";
+
+export function announceChange(): void {
+  if (typeof BroadcastChannel === "undefined") return;
+  const channel = new BroadcastChannel(PUSH_CHANNEL);
+  channel.postMessage("changed");
+  channel.close();
+}
+
+// Serialize browser subscription changes across tabs, never across the
+// confirmation round trip (an extension prompt can stay open indefinitely).
+export async function pushLock<T>(name: string, task: () => Promise<T>): Promise<T> {
+  return navigator.locks ? await navigator.locks.request(PUSH_CHANNEL + name, task) : await task();
+}
+
+export async function capability(action: "focus" | "revoke", data: object): Promise<boolean> {
+  const res = await fetch(PUSH_PATH + action, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data),
+    cache: "no-store", credentials: "omit", redirect: "error", keepalive: true, signal: AbortSignal.timeout(8000),
+  });
+  return res.ok;
+}
+
+export async function drainPush(idb: IDBFactory): Promise<void> {
+  const { revoke, cleanup } = await pushState(idb, state => state);
+  // Never wait for network revocation to unsubscribe or complete sign-out.
+  for (const entry of revoke) {
+    void capability("revoke", entry).then(ok => {
+      if (ok) return pushState(idb, s => { s.revoke = s.revoke.filter(r => r.generation !== entry.generation); });
+    }).catch(() => {});
+  }
+  if (!cleanup) return;
+  await pushLock("subscription", async () => {
+    if (!await pushState(idb, s => s.cleanup)) return;
+    const reg = await navigator.serviceWorker.getRegistration("/chat");
+    if (reg) {
+      for (const n of await reg.getNotifications?.().catch(() => []) ?? []) n.close();
+      const sub = await reg.pushManager.getSubscription();
+      if (sub) await sub.unsubscribe();
+    }
+    await pushState(idb, s => { delete s.cleanup; });
+  });
+}
+
+export function retryPushCleanup(): void {
+  if (!navigator.serviceWorker) return;
+  const retry = () => void drainPush(indexedDB).catch(() => {});
+  window.addEventListener("online", retry);
+  retry();
 }
