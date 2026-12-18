@@ -14,6 +14,7 @@ pub struct ContentContext {
     pub policy: Policy,
     pub store: ContentStore,
     recipient: String,
+    buzz_pin: Option<(String, String)>,
 }
 impl ContentContext {
     pub fn open(home: &MaxplayerHome, recipient: &str) -> Result<Self> {
@@ -24,6 +25,8 @@ impl ContentContext {
             policy,
             store,
             recipient: recipient.into(),
+            buzz_pin: home.config.privacy.buzz_buyer_pubkey.clone()
+                .zip(home.config.privacy.buzz_handle.clone()),
         })
     }
     pub fn recipient(&self) -> &str {
@@ -47,6 +50,14 @@ impl ContentContext {
         } else {
             None
         };
+        if let Some(task) = content.as_ref() {
+            if task.body().buzz_question_v1.is_some()
+                && tags.participants.contains(&self.recipient) {
+                crate::buzz_reply::route::binding(
+                    offer, task, &self.policy, &self.recipient, self.buzz_pin.as_ref(), now,
+                )?;
+            }
+        }
         super::lifecycle::resolve_offer(
             offer,
             content.as_ref(),
@@ -140,7 +151,16 @@ impl ContentContext {
             dispatch,
             &self.policy.host,
         )?;
-        self.store.prepare_once(intent, proposed.body().clone())
+        let mut body = proposed.body().clone();
+        // Only a locally pre-signed first answer may supply a nested event.
+        // Never copy the rest of the stored body: prepare_once compares the
+        // newly derived selection, recipients, text and dispatch atomically.
+        if kind == ContentType::Answer && intent == format!("answer:{}", offer.id.to_hex()) {
+            if let Some(saved) = self.store.saved_intent(intent)? {
+                body.buzz_reply_v1 = saved.body().buzz_reply_v1.clone();
+            }
+        }
+        self.store.prepare_once(intent, body)
     }
     pub fn enqueue(
         &mut self,

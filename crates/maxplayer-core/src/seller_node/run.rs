@@ -9606,7 +9606,7 @@ impl SellerNodeRunner {
         // `advertisement()` snapshot: a second call could observe a different roster, and then the
         // advertised names and the advertised models would describe two different moments. One
         // snapshot, both reads.
-        let draft = crate::heartbeat::heartbeat_for_state(
+        let mut draft = crate::heartbeat::heartbeat_for_state(
             in_flight,
             // #1299: a draining seat advertises `accepting=n` from the first beat after the request,
             // so buyers stop targeting it while it finishes. The serving count is unchanged (the
@@ -9630,6 +9630,7 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
+        crate::buzz_reply::delivery::advertise_pair(&mut draft, self.node.home(), &self.seller_pubkey.to_hex());
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
@@ -13785,6 +13786,13 @@ impl SellerNodeRunner {
             crate::receipt::DeliveryKind::Inline.as_str(),
             creq_terms(stored_creq),
         );
+        if let Err(e) = crate::buzz_reply::route::prepare(
+            self.node.home(), self.node.signer(), job_id, answer,
+        ).await {
+            opline!("seller private reply refused job_id={job_id}: {e}");
+            self.fail_job_with_feedback(job_id, &offer.buyer_pubkey, ReasonCode::DeliveryFailed, DELIVERY_FAILURE_FEEDBACK, None).await;
+            return false;
+        }
         if let Err(e) = super::privacy::bind_receipt(self.node.home(), &self.seller_pubkey.to_hex(), job_id, &mut preimage, Some(answer)) {
             opline!("seller private receipt preparation refused job_id={job_id}: {e}");
             self.fail_job_with_feedback(job_id, &offer.buyer_pubkey, ReasonCode::DeliveryFailed, DELIVERY_FAILURE_FEEDBACK, None).await;
@@ -28855,6 +28863,8 @@ esac"#,
         recipients.sort();
         let (job, offer, message) = ("1".repeat(64), "2".repeat(64), "3".repeat(64));
         let content = PreparedContent::new(ContentBody {
+            buzz_reply_v1: None,
+            buzz_question_v1: None,
             schema: BODY_SCHEMA.into(),
             job_id: job.clone(),
             offer_id: Some(offer.clone()),
