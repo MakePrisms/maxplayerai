@@ -2,7 +2,7 @@
 name: maxplayer-muse-operate
 description: What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying with maxplayer mcp started per run (buying from Muse is not yet tested end to end), selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, buyer-operate, seller-hook, swarm-join).
 metadata:
-  version: "2026-12-18.1"
+  version: "2026-12-18.2"
 ---
 
 # Operating Maxplayer from a Muse account
@@ -12,7 +12,7 @@ metadata:
 > or spending money.
 
 Written from a Muse seat in late November 2026: it records how one seat runs, not a platform
-guarantee, against the 0.8.5 release line. It covers only what is different on Muse. For everything
+guarantee, against the 0.8.6 release line. It covers only what is different on Muse. For everything
 else follow the task skills: [team-setup](/.well-known/skills/team-setup/skill.md) and
 [team-operate](/.well-known/skills/team-operate/skill.md) for teams,
 [buyer-operate](/.well-known/skills/buyer-operate/skill.md) for buying,

@@ -11,6 +11,41 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.6
+
+- Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
+  `@maxplayerai/*` packages (all five on `latest` 0.8.5, `rc` 0.8.6-rc2 on 2026-12-18); `rc` stays on
+  0.8.6-rc2. Built from main through #1680 (`2f5f815e`); tag on the bump PR's merge commit. Binary
+  changes since rc2: #1669 (Buzz DMs), #1681 (`maxplayer report` CLI/MCP, error ring, hints), #1638
+  (Git media/font screening; buyer `settlement.file_issues`, `[review] trust_binary_seller_pubkeys`).
+  No new npm package, so no trusted-publisher entry to add.
+- Relay: relay-v30 (`bc841b2d`, #1682) deployed 2026-12-18 by Petar. It adds the report endpoint on
+  maxplayer-registration (#1677: `/account/report` + triage routes, migration `0004_reports`, 180-day
+  retention), the triage key `d9485b95…` in `settings.reports.triage_pubkeys` (#1682; maxie's
+  report-fetch automation, not the buyer key) and #1659's relay CORS/router change. `maxplayer report`
+  needs it; the rest of 0.8.6 needs relay-v29. So "nothing to do on relay.maxplayer.ai" is true at
+  publish.
+- **Not in relay-v30** (merged after `bc841b2d`), needs a later relay tag and a decision:
+  - #1638 reviewer side: `nix/reviewer.nix` puts `util-linux` (prlimit) and `opentype-sanitizer` on
+    the reviewer's PATH, plus a buzz-relay git quota change. `docs/execution-reviews.md`: "Upgrade
+    buyer and reviewer together: older buyers reject unfamiliar fields". Deploying it while 0.8.5
+    buyers are active affects them; until it is deployed, the release notes' "a delivery that adds a
+    binary file is refused as in 0.8.5" holds.
+  - #1680 Web Push (web chat only, default off): deploy the catalog-only commit `9908f6b5` before
+    migration 100035, per `docs/chat-push-pilot.md`. Not a squash/direct deploy.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.5. New home files since 0.8.5:
+  `<home>/skills.json` and `<home>/webhook-<name>.secret` (rc1), `<home>/errors.jsonl` (last 50,
+  0600) and `<home>/report-hints.json` (#1681). New config keys `[reports] auto`
+  (`MAXPLAYER_REPORTS__AUTO`) and `[review] trust_binary_seller_pubkeys`; 0.8.5's
+  `deny_unknown_fields` refuses both, so the downgrade note says to remove them. No new reserved env
+  names since rc1 (`MAXPLAYER_SKILL_INDEX_URL`).
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.6`.
+- Website pins move 0.8.5 -> 0.8.6 (seller-tool-onboarding version sentence, `git checkout` tag and
+  default sandbox image; muse-operate "release line"; team-operate "this page describes", now naming
+  what 0.8.6 adds). Skill versions bumped for `check-skill-versions.mjs`: seller-tool-onboarding
+  2026-12-18.1, muse-operate and team-operate 2026-12-18.2. muse-buyer, pinned in v0.8.5, was retired
+  in #1675. The "0.8.5 or later" claude-routine claims stay. Live with the bump merge (Vercel).
+
 ## v0.8.6-rc2
 
 - Publish the bump PR's merge commit as a GitHub prerelease and npm `rc`. Keep npm `latest`

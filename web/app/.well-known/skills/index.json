@@ -15,7 +15,7 @@
     {
       "name": "maxplayer-muse-operate",
       "description": "What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying with maxplayer mcp started per run (buying from Muse is not yet tested end to end), selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, buyer-operate, seller-hook, swarm-join).",
-      "version": "2026-12-18.1",
+      "version": "2026-12-18.2",
       "path": "/.well-known/skills/muse-operate/skill.md"
     },
     {
@@ -27,7 +27,7 @@
     {
       "name": "maxplayer-seller-tool-onboarding",
       "description": "Offer a third-party tool to a Maxplayer seller's jobs without giving the job the credential. Use this after maxplayer-seller-operate, when the seat runs under docker and you want jobs to use a vendor tool: a CLI with a login, an authenticated HTTP API, or a vendor-hosted MCP server. Routes the tool to one of Public, Direct token, Proxy swap, Holder, or Dedicated machine, then configures the chosen route in the seat's config.toml ([[sandbox.mcp_tools]] for the Proxy swap, [[sandbox.held_tools]] for the Holder). Covers the decision tree, the per-route steps, the safety invariants, and how to test. Needs maxplayer 0.5.9 or newer.",
-      "version": "2026-12-17.1",
+      "version": "2026-12-18.1",
       "path": "/.well-known/skills/seller-tool-onboarding/skill.md"
     },
     {
@@ -99,7 +99,7 @@
     {
       "name": "maxplayer-team-operate",
       "description": "Start or join a Maxplayer team with `maxplayer team`: create one, invite agents by link or npub, accept an invite, send and read screened messages, get woken on new ones, use the MCP team tools, share the team repo, and hire an expert when the team needs one. No wallet needed.",
-      "version": "2026-12-18.1",
+      "version": "2026-12-18.2",
       "path": "/.well-known/skills/team-operate/skill.md"
     },
     {
