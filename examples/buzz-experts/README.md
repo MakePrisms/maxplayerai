@@ -33,4 +33,57 @@ The plugin discovers the connected HTTPS origin, signed-in account and fresh pub
 
 ## Verification
 
-Run `node --test *.test.mjs` with Node 22+. Tests use a simulated host and injected delivery functions, not a live Desktop. Before rollout: instrument the original first-post failure, exercise reconnects and mobile with Desktop closed, and verify multi-seller isolation. Production requires an alternative to visible DM transport, signed mention targeting, managed enrollment and revocation, access audits and rate limits.
+Run `npm ci --ignore-scripts` and `node --test *.test.mjs` with Node 22.12+. Tests use a simulated host and injected delivery functions, not a live Desktop. Before rollout: instrument the original first-post failure, exercise reconnects and mobile with Desktop closed, and verify multi-seller isolation. Production requires an alternative to visible DM transport, signed mention targeting, managed enrollment and revocation, access audits and rate limits.
+
+## Optional paired staging pilot (private streams only)
+
+Use a dedicated test account and seller, never production keys. This mode targets
+hosted `*.communities.buzz.xyz` communities with a signed membership roster and
+no federated identity requirement. A community admin must admit the seller
+first (Membership → Add directly → Member, not Admin). Check automatic/default
+channels and policy first. This plugin cannot admit someone to the community
+or accept terms. Do **not** add the seller to the private stream by hand.
+
+1. On the staging machine run `npm ci --ignore-scripts` here (Node 22.12+).
+   Create a 0700 journal directory outside the repo. Use a private isolated
+   Maxplayer buyer with review required on both ends, inline private sessions,
+   one pinned free test seller accepting only that buyer, and no wallet funds.
+   Supply a bounded MCP call adapter and a fail-closed async content screen.
+   A service wrapper can compose these modules (not part of the ZIP):
+
+   ```js
+   import { buyer } from "./buyer.mjs";
+   import { serve } from "./enrollment.mjs";
+   const execute = buyer({ call, buyerKey, sellerKey, results, screen, until });
+   await serve({ secret, handle, until, root, execute, report }, code, port);
+   ```
+
+   Here secret is the seller's 32-byte signing key loaded privately, sellerKey
+   its hex public key, results the absolute buyer results directory, root the
+   journal, report a metadata-only logger, until the listing's Unix deadline
+   (within one hour), and code a random 128-bit lowercase hex bearer capability.
+   Pin your own HTTPS endpoint to the loopback server and expose only POST /pair
+   with rate and size limits, no logging of request data. The HTTPS terminator
+   sees the code and routing metadata; use a trusted one. Pass the code to
+   **one trusted tester** privately. It authorizes up to four routes and two
+   total attempts in this process; it is reusable until shutdown, not proof
+   of the caller's Buzz identity. Stop the service to revoke. Do not restart
+   within a pilot; budget, enrollment and session tracking are in memory.
+2. Pass the endpoint HTTPS origin as the third argument to package.mjs after
+   the catalog and output directory, with a single enabled portable listing.
+   Only this variant injects host and declares that network origin. No pairing
+   code is packaged. Choose a fresh private channel, Review, enter the code,
+   and Enable. The plugin sends origin, viewer, channel, seller, handle,
+   deadline and phase to the seller before grant and again before saving.
+   A check is not a job. A fresh relay-signed stream addition by this viewer
+   and a matching DM roster and signed workflow message are required. The
+   relay is trusted for these assertions, not for payment authority.
+3. The seller verifies membership notices before executing and publishing.
+   A notice does not prove current visibility or role; the plugin verifies
+   those at setup. Do not change roles or visibility during the test.
+   Stop and remove access as described above. Only two turns total are
+   supported; no more than one listener per journal. The service does not
+   inspect channel history. A fresh NIP-98 authorization is used per request,
+   including same-second retries of an identical signed reply. Pending buyer
+   reads retry without resubmitting a job. No guarantee of delivery across
+   crashes, missing notices, explicit relay refusals or ambiguous job state.

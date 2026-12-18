@@ -103,3 +103,51 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
   assert.equal(page.primary, true);
   assert.equal(page.icon, "data:image/png;base64," + icon.toString("base64"));
 });
+
+test("only paired portable builds request a single HTTPS host", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "pair-build-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "catalog.json"),
+    folder = join(root, "plugin");
+  const row = {
+    scope: "active",
+    key: "a".repeat(64),
+    sats: 0,
+    handle: "alpha",
+    enabled: true,
+    until: Math.floor(Date.now() / 1000) + 600,
+  };
+  await writeFile(config, JSON.stringify([row]));
+  const build = (url) =>
+    execFileSync(
+      process.execPath,
+      [
+        fileURLToPath(new URL("./package.mjs", import.meta.url)),
+        config,
+        folder,
+        url,
+      ],
+      { stdio: "pipe" },
+    );
+  for (const url of [
+    "http://localhost",
+    "https://host/path",
+    "https://user@host",
+  ])
+    assert.throws(() => build(url));
+  const origin = "https://seller.example.org";
+  build(origin);
+  assert.deepEqual(
+    JSON.parse(await readFile(join(folder, "manifest.json"), "utf8")).host,
+    { networkOrigins: [origin] },
+  );
+  const js = await readFile(join(folder, "plugin.js"), "utf8");
+  assert(js.includes(JSON.stringify(origin)));
+  assert(
+    (
+      await import(
+        "data:text/javascript;base64," + Buffer.from(js).toString("base64")
+      )
+    ).inject.includes("host"),
+  );
+});
