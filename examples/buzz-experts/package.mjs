@@ -18,8 +18,11 @@ for (const row of rows) {
     ![key, handle, origin, channel, viewer].every(
       (x) => typeof x === "string",
     ) ||
-    Object.keys(row).sort().join() !==
-      "channel,enabled,handle,key,origin,sats,until,viewer" ||
+    row.additionalChannels?.includes(channel) ||
+    Object.keys(row)
+      .filter((k) => k !== "additionalChannels")
+      .sort()
+      .join() !== "channel,enabled,handle,key,origin,sats,until,viewer" ||
     (enabled &&
       (until * 1000 <= Date.now() || until * 1000 > Date.now() + 3600000)) ||
     rows.some(

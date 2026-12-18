@@ -10,6 +10,13 @@ export function valid(e) {
   return (
     /^https:\/\/[a-z0-9.-]+$/.test(e.origin) &&
     uuid.test(e.channel) &&
+    (e.additionalChannels === undefined ||
+      (Array.isArray(e.additionalChannels) &&
+        e.additionalChannels.length <= 49 &&
+        e.additionalChannels.every(
+          (id) => typeof id === "string" && uuid.test(id),
+        ) &&
+        new Set(e.additionalChannels).size === e.additionalChannels.length)) &&
     hex.test(e.viewer) &&
     hex.test(e.key) &&
     e.viewer !== e.key &&
@@ -75,6 +82,32 @@ async function receipt(w, id, check) {
     "Delivery uncertain. Check Buzz Workflows before retrying.",
   );
 }
+function eligible(list, c) {
+  return (
+    list.status === "ready" &&
+    c?.visibility === "private" &&
+    c.channelType === "stream" &&
+    !c.archived &&
+    !c.pending &&
+    !c.metadataPending &&
+    !c.metadataCached &&
+    !c.readOnly &&
+    !c.cached &&
+    !c.huddle &&
+    ["owner", "admin"].includes(c.viewerRole) &&
+    uuid.test(c.id)
+  );
+}
+const approved = (e, id) =>
+  id === e.channel || e.additionalChannels?.includes(id) === true;
+const emptyList = () => null;
+const noSubscription = () => () => {};
+export function choices(list, e) {
+  if (list?.status !== "ready") return [];
+  return list.channels
+    .filter((c) => eligible(list, c) && (!e.enabled || approved(e, c.id)))
+    .sort((a, b) => safeName(a).localeCompare(safeName(b)));
+}
 export async function configure(relay, captured, e, remove = false) {
   const { channel: id, key } = e;
   const s = captured.session;
@@ -92,17 +125,7 @@ export async function configure(relay, captured, e, remove = false) {
     const list = s.channels.list(),
       c = list.channels.find((x) => x.id === id);
     requireState(
-      list.status === "ready" &&
-        c?.visibility === "private" &&
-        c.channelType === "stream" &&
-        !c.archived &&
-        !c.pending &&
-        !c.metadataPending &&
-        !c.metadataCached &&
-        !c.readOnly &&
-        !c.cached &&
-        !c.huddle &&
-        ["owner", "admin"].includes(c.viewerRole),
+      eligible(list, c),
       "Select the approved private channel as owner or admin.",
     );
   };
@@ -268,11 +291,12 @@ export function apply(ctx) {
       const [status, set] = R.useState(null),
         [busy, wait] = R.useState(false);
       const listings = catalog.filter((e) => valid(e) && matches(s, e));
-      const channels = listings.length
-        ? s.session.channels.list().channels
-        : [];
-      const target = listings[0]?.channel;
-      const channel = channels.find((c) => c.id === target);
+      const service = listings.length ? s.session.channels : null;
+      const list = R.useSyncExternalStore(
+        service?.subscribeList ?? noSubscription,
+        service?.list ?? emptyList,
+        emptyList,
+      );
       const preview = !listings.some(live);
       const term = query?.trim().toLowerCase() ?? "";
       const rows =
@@ -332,25 +356,170 @@ export function apply(ctx) {
         select(null);
         set(null);
       }
+      const options = selected ? choices(list, selected) : [];
+      const chosen = selected
+        ? options.filter((c) => selection.ids.includes(c.id))
+        : [];
+      const complete =
+        chosen.length > 0 && chosen.length === selection.ids.length;
       async function commit() {
-        if (!selected || busy || (!selection.remove && !live(selected))) return;
+        if (
+          !selected ||
+          busy ||
+          !selection.review ||
+          !complete ||
+          !selected.enabled ||
+          (!selection.remove && !live(selected))
+        )
+          return;
+        const results = [];
+        const report = (text) =>
+          set({ session: s.session, viewer: s.viewer, text });
         wait(true);
-        const report = (text) => set({ session: s.session, text });
-        report("Checking Buzz…");
         try {
-          report(await configure(relay, s, selected, selection.remove));
-        } catch (err) {
-          report(
-            err instanceof PilotError
-              ? err.message
-              : "Not confirmed. Check Buzz Workflows and Manage members.",
-          );
+          for (const c of chosen) {
+            const name = "#" + safeName(c);
+            report([...results, name + ": Checking Buzz…"].join("\n"));
+            try {
+              const fresh = s.session.channels.list();
+              const current = fresh.channels.find((x) => x.id === c.id);
+              requireState(
+                approved(selected, c.id) &&
+                  eligible(fresh, current) &&
+                  current.name === c.name,
+                "Channel changed. Review permissions.",
+              );
+              const result = await configure(
+                relay,
+                s,
+                { ...selected, channel: c.id },
+                selection.remove,
+              );
+              results.push(name + ": " + result);
+            } catch (err) {
+              results.push(
+                name +
+                  ": " +
+                  (err instanceof PilotError
+                    ? err.message
+                    : "Not confirmed. Check Buzz Workflows and Manage members."),
+              );
+              if (
+                !matches(relay.snapshot(), selected) ||
+                relay.snapshot().session !== s.session
+              )
+                break;
+            }
+          }
+          report(results.join("\n"));
         } finally {
           wait(false);
           select(null);
         }
       }
+      function picker(e) {
+        const update = (patch) => select({ ...selection, ...patch });
+        return h(
+          "div",
+          {
+            style: {
+              gridColumn: "1 / -1",
+              borderTop: edge,
+              marginTop: 10,
+              paddingTop: 14,
+              display: "grid",
+              gap: 10,
+              minWidth: 0,
+            },
+          },
+          h("strong", null, "Choose channels"),
+          h(
+            "p",
+            { style: fine },
+            "Private channels you manage. Nothing is selected by default.",
+          ),
+          options.length
+            ? h(
+                "div",
+                {
+                  role: "group",
+                  "aria-label": "Channels",
+                  style: { maxHeight: 230, overflowY: "auto" },
+                },
+                ...options.map((c) =>
+                  h(
+                    "label",
+                    {
+                      key: c.id,
+                      style: {
+                        ...bar,
+                        minHeight: 44,
+                        cursor: "pointer",
+                        borderBottom: edge,
+                        flexWrap: "nowrap",
+                      },
+                    },
+                    h("input", {
+                      type: "checkbox",
+                      checked: selection.ids.includes(c.id),
+                      style: {
+                        accentColor: "#ffdf00",
+                        width: 18,
+                        height: 18,
+                        flexShrink: 0,
+                      },
+                      onChange: (ev) =>
+                        update({
+                          ids: ev.target.checked
+                            ? [...selection.ids, c.id]
+                            : selection.ids.filter((id) => id !== c.id),
+                        }),
+                    }),
+                    h(
+                      "bdi",
+                      { style: { overflowWrap: "anywhere" } },
+                      "#" + safeName(c),
+                    ),
+                    options.filter((x) => safeName(x) === safeName(c)).length >
+                      1 && h("code", { style: fine }, c.id),
+                  ),
+                ),
+              )
+            : h(
+                "p",
+                { role: "status", style: fine },
+                list?.status === "ready"
+                  ? "No eligible private channels."
+                  : "Waiting for Buzz to sync channels…",
+              ),
+          chosen.length !== selection.ids.length &&
+            h(
+              "p",
+              { role: "alert", style: fine },
+              "A channel is no longer available. Cancel and select again.",
+            ),
+          h(
+            "div",
+            { style: bar },
+            button(
+              "Review" + (chosen.length ? " (" + chosen.length + ")" : ""),
+              () => update({ review: true, remove: false }),
+              true,
+              !complete || (e.enabled && !live(e)),
+            ),
+            button("Cancel", () => select(null)),
+            e.enabled &&
+              button(
+                "Stop forwarding",
+                () => update({ review: true, remove: true }),
+                false,
+                !complete,
+              ),
+          ),
+        );
+      }
       function review(e) {
+        if (!selection.review || !complete) return picker(e);
         const remove = selection.remove;
         return h(
           "div",
@@ -369,15 +538,21 @@ export function apply(ctx) {
             "strong",
             { style: { fontSize: 16, overflowWrap: "anywhere" } },
             remove
-              ? "Stop forwarding in #" + safeName(channel) + "?"
-              : "Add @" + e.handle + " to #" + safeName(channel) + "?",
+              ? "Stop forwarding in " +
+                  chosen.map((c) => "#" + safeName(c)).join(", ") +
+                  "?"
+              : "Add @" +
+                  e.handle +
+                  " to " +
+                  chosen.map((c) => "#" + safeName(c)).join(", ") +
+                  "?",
           ),
           h(
             "p",
             { style: fine },
             remove
-              ? "Only your matching rule will be removed. Remove Post only separately in Manage members."
-              : "Only this channel. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
+              ? "Only your matching rules will be removed. Remove Post only separately in Manage members."
+              : "Only the selected channels. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
           ),
           !remove &&
             h(
@@ -385,7 +560,7 @@ export function apply(ctx) {
               { style: fine },
               "Only your new top-level messages starting with @" +
                 e.handle +
-                " and a space (up to 400 bytes) are forwarded. Typed text counts. Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. Questions share a pilot session. No payment.",
+                " and a space (up to 400 bytes) are forwarded. Typed text counts. Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. Questions in each channel share a pilot session. No payment.",
             ),
           h(
             "details",
@@ -400,8 +575,8 @@ export function apply(ctx) {
               { style: { ...handle, marginTop: 6 } },
               e.origin,
               h("br"),
-              "Channel: ",
-              e.channel,
+              "Channel IDs: ",
+              chosen.map((c) => c.id).join(", "),
               h("br"),
               "Expert: ",
               e.key,
@@ -424,14 +599,12 @@ export function apply(ctx) {
               remove ? "Remove rule" : "Enable for me",
               commit,
               true,
-              !remove && (!live(e) || !channel),
+              !e.enabled || (!remove && !live(e)),
+            ),
+            button("Back", () =>
+              select({ ...selection, review: false, remove: false }),
             ),
             button("Cancel", () => select(null)),
-            !remove &&
-              e.enabled &&
-              button("Stop forwarding", () =>
-                select({ ...selection, remove: true }),
-              ),
           ),
         );
       }
@@ -481,7 +654,13 @@ export function apply(ctx) {
           button(
             "Add",
             () => {
-              select({ entry: e, session: s.session, remove: false });
+              select({
+                entry: e,
+                session: s.session,
+                ids: [],
+                review: false,
+                remove: false,
+              });
               set(null);
             },
             true,
@@ -574,9 +753,7 @@ export function apply(ctx) {
           h(
             "p",
             { style: fine },
-            "Free experts for ",
-            h("strong", { style: { color: "#fff" } }, "#" + safeName(channel)),
-            ". Forwarding is personal, not team-wide.",
+            "Choose where to add each expert. Only your questions are forwarded.",
           ),
         h(
           "ul",
@@ -604,14 +781,20 @@ export function apply(ctx) {
               ),
         ),
         status?.session === s.session &&
+          status?.viewer === s.viewer &&
           status &&
-          h("p", { role: "status", style: fine }, status.text),
+          listings.length > 0 &&
+          h(
+            "p",
+            { role: "status", style: { ...fine, whiteSpace: "pre-line" } },
+            status.text,
+          ),
         listings.length > 0 &&
           preview &&
           h(
             "p",
             { style: { ...fine, color: "#aaa", fontSize: 13 } },
-            "Preview only. Add shows the permissions without changing your channel.",
+            "Preview only. No channel permissions or workflows will change.",
           ),
       );
     },

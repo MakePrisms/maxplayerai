@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {configure,rule,valid} from './plugin.js';
+import {choices,configure,rule,valid} from './plugin.js';
 const first={origin:"https://example.org",channel:"00000000-0000-4000-8000-000000000001",viewer:"a".repeat(64),handle:"math-lab",key:"b".repeat(64),sats:0,enabled:true,until:Math.floor(Date.now()/1000)+1200};
 const second={...first,handle:"field-notes",key:"c".repeat(64)};
 function mock(){
@@ -65,4 +65,22 @@ test("scope guard refuses a mid-grant account change",async()=>{
 test("a failed workflow receipt is not a confirmation",async()=>{
  const m=mock();m.now.session.workflows.save=()=>{m.ops.push({eventId:"x",outcome:"failed"});return "x"};
  await assert.rejects(m.go(),/Not confirmed/);
+});
+test("only locally eligible private streams, live targets require explicit approval",()=>{
+ const m=mock(),a=m.channel,b={...a,id:a.id.slice(0,-1)+"2",name:"team-b"};
+ const list={status:"ready",channels:[a,b,...[{channelType:"dm"},{channelType:"solo"},{visibility:"public"},{viewerRole:"member"},{cached:true},{metadataPending:true},{archived:true},{readOnly:true},{huddle:true}].map(d=>({...a,...d}))]};
+ assert.deepEqual(choices(list,{...first,enabled:false}),[a,b]);
+ assert.deepEqual(choices(list,first),[a]);
+ assert.deepEqual(choices(list,{...first,additionalChannels:[b.id]}),[a,b]);
+ assert.deepEqual(choices({...list,status:"loading"},first),[]);
+ assert.equal(valid({...first,additionalChannels:["*"]}),false);
+ assert.equal(valid({...first,additionalChannels:[b.id,b.id]}),false);
+});
+test("two selected channels get separate rules; stopping one leaves its sibling",async()=>{
+ const m=mock(),a=m.channel,b={...a,id:a.id.slice(0,-1)+"2",name:"team-b"},c={...a,id:a.id.slice(0,-1)+"3",name:"untouched"};
+ m.now.session.channels.list=()=>({status:"ready",channels:[a,b,c]});
+ m.roles[first.key]="writer";
+ await m.go();await m.go({...first,channel:b.id});
+ assert.deepEqual(m.items.map(x=>x.channelId),[a.id,b.id]);
+ await m.go(first,true);assert.deepEqual(m.items.map(x=>x.channelId),[b.id]);
 });

@@ -2,5 +2,5 @@
   "id": "maxplayer.experts",
   "name": "Maxplayer Experts",
   "apiVersion": 1,
-  "description": "Browse pinned free experts and configure personal mention routing in a private Buzz channel."
+  "description": "Browse pinned free experts and configure personal mention routing in selected private Buzz channels."
 }

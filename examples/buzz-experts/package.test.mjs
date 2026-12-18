@@ -42,11 +42,22 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
     origin: row.origin,
     session: {
       channels: {
-        list: () => ({ channels: [{ id: row.channel, name: "test" }] }),
+        list: () => ({
+          status: "ready",
+          channels: [
+            {
+              id: row.channel,
+              name: "test",
+              channelType: "stream",
+              visibility: "private",
+              viewerRole: "owner",
+            },
+          ],
+        }),
       },
     },
   };
-  let page, index;
+  let page, index, checkbox;
   const state = [];
   const buttons = new Map();
   function render() {
@@ -57,16 +68,17 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
   apply({
     react: {
       createElement: (tag, props, ...children) => {
+        if (tag === "input" && props.type === "checkbox") checkbox = props;
         if (tag === "button") buttons.set(children[0], props);
       },
-      useSyncExternalStore: () => snapshot,
+      useSyncExternalStore: (_, read) => read(),
       useState: (initial) => {
         const i = index++;
         if (!(i in state)) state[i] = initial;
         return [state[i], (value) => (state[i] = value)];
       },
     },
-    relay: {},
+    relay: { snapshot: () => snapshot },
     pages: {
       register: (p) => {
         page = p;
@@ -75,6 +87,12 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
   });
   render();
   buttons.get("Add").onClick();
+  render();
+  assert.equal(checkbox.checked, false);
+  assert.equal(buttons.get("Review").disabled, true);
+  checkbox.onChange({ target: { checked: true } });
+  render();
+  buttons.get("Review (1)").onClick();
   render();
   assert.equal(buttons.get("Enable for me").disabled, true);
   assert.equal(buttons.has("Stop forwarding"), false);
