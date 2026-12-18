@@ -20,6 +20,9 @@ fn db_error(error: rusqlite::Error) -> Error {
 }
 impl ContentStore {
     pub fn open(path: &Path) -> Result<Self> {
+        Self::initialize(Self::private_connection(path)?)
+    }
+    pub(crate) fn private_connection(path: &Path) -> Result<Connection> {
         // Establish restrictive mode BEFORE sqlite writes plaintext (including rollback journals).
         use std::fs::OpenOptions;
         #[cfg(unix)]
@@ -46,7 +49,7 @@ impl ContentStore {
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         ).map_err(db_error)?;
-        Self::initialize(db)
+        Ok(db)
     }
     #[cfg(test)]
     pub fn in_memory() -> Result<Self> {
@@ -461,6 +464,14 @@ impl ContentStore {
             ))),
         }
     }
+    /// Read an already committed intent before asking for a randomized signature.
+    pub(crate) fn saved_intent(&self, key: &str) -> Result<Option<PreparedContent>> {
+        let old: Option<String> = self.db.query_row(
+            "SELECT envelope FROM content_intents WHERE key=?1", [key], |r| r.get(0)
+        ).optional().map_err(db_error)?;
+        old.as_deref().map(PreparedContent::decode).transpose()
+    }
+
     /// Allocate the immutable nonce/body once, before computing a result cosignature.
     /// A restart with changed answer/context is a conflict, not a new message under
     /// the existing delivery intent. It must become a separately authorized revision.
@@ -880,6 +891,10 @@ impl PendingCopy {
     pub async fn wrap(&self, keys: &Keys) -> Result<Event> {
         if keys.public_key().to_hex() != self.content.body().author {
             return Err(Error("wrong content signer"));
+        }
+        let body = self.content.body();
+        if body.buzz_reply_v1.is_some() && !body.recipients.contains(&self.recipient) {
+            return Err(Error("unbound Buzz delivery recipient"));
         }
         super::transport::wrap(
             keys,
