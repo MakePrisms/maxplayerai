@@ -1,7 +1,7 @@
 import { h } from "./dom.ts";
 import { authorizationHeader, payloadHash } from "./nip98.ts";
 import type { Signer } from "./signer.ts";
-import { announceChange, capability, drainPush, PUSH_CHANNEL, PUSH_PATH, pushLock, pushState, retire, type Binding } from "./store.ts";
+import { announceChange, capability, drainPush, PUSH_CHANNEL, PUSH_PATH, pushLock, pendingProof, pushState, retire, type Binding } from "./store.ts";
 
 type Mode = "mentions" | "all" | "muted";
 interface Settings {
@@ -25,8 +25,10 @@ export interface PushContext {
   signedOut(): void;
 }
 
+class SetupError extends Error {}
+
 class HttpError extends Error {
-  constructor(readonly status: number) { super(); }
+  constructor(readonly status: number, readonly path: string) { super(); }
 }
 
 async function request<T>(path: string, signer?: Signer, relay?: string, data?: object): Promise<T> {
@@ -41,7 +43,7 @@ async function request<T>(path: string, signer?: Signer, relay?: string, data?: 
     method: signer ? "POST" : "GET", headers, body, credentials: "omit", cache: "no-store",
     redirect: "error", signal: AbortSignal.timeout(15000),
   });
-  if (!res.ok) throw new HttpError(res.status);
+  if (!res.ok) throw new HttpError(res.status, path);
   return res.json();
 }
 
@@ -75,6 +77,20 @@ async function clientId(worker: ServiceWorker): Promise<string> {
   } finally { port1.close(); }
 }
 
+function failureNote(error: unknown): string {
+  if (error instanceof SetupError) return error.message;
+  if (error instanceof HttpError) {
+    if (error.status === 429) return error.path === "test"
+      ? "Test notifications are limited. Wait 30 seconds before trying again."
+      : "Too many attempts. Wait a minute before trying again.";
+    if (error.status === 401 || error.status === 403) return "Authorization failed. Check your chat sign-in and retry.";
+    if (error.path === "register" && error.status === 502) return "Could not send the setup notification. Try again in a minute.";
+    if (error.path === "confirm") return "The relay could not verify the setup notification. Retry to start again.";
+    return `Notification request failed (${error.path}, HTTP ${error.status}). Try again.`;
+  }
+  return "Could not complete notification setup. Check your connection and retry.";
+}
+
 export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistration, key: PublicKey, client: string): Promise<Binding & Settings> {
   const installation = crypto.randomUUID();
   const pending = { installation, client, expires: Date.now() + 300000 };
@@ -86,6 +102,8 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
   };
   navigator.serviceWorker.addEventListener("message", listen);
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
   try {
     await drainPush(indexedDB);
     const sub = await pushLock("subscription", async () => {
@@ -108,8 +126,26 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     const { generation } = await request<{ generation: string }>("register", ctx.signer, ctx.relay, {
       installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, teams: ctx.teams().slice(0, 256),
     });
-    const proof = await Promise.race([received, new Promise<never>((_, reject) => { timer = setTimeout(reject, 60000); })]);
-    if (!generation || proof.generation !== generation || !proof.challenge || !await owns()) throw new Error();
+    // A push can arrive before /register returns or while the app is
+    // suspended. Only poll during this attempt; never poll the network.
+    const fallback = new Promise<{ generation: string; challenge: string }>((resolve, reject) => {
+      const check = async () => {
+        try {
+          const saved = await pendingProof(indexedDB, installation, client, ctx.epoch);
+          if (saved) resolve(saved);
+          else if (!stopped) poll = setTimeout(check, 1000);
+        } catch { reject(new SetupError("Notification setup expired. Retry to start again.")); }
+      };
+      void check();
+    });
+    const proof = await Promise.race([received, fallback, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new SetupError("Setup notification timed out. Keep chat open and retry.")), 60000);
+    })]);
+    stopped = true;
+    clearTimeout(poll);
+    clearTimeout(timer);
+    if (!generation || proof.generation !== generation || !proof.challenge || !await owns() ||
+        pending.expires <= Date.now()) throw new SetupError("Setup notification did not match. Retry to start again.");
     const result = await request<Settings & Pick<Binding, "generation" | "token" | "focus_token">>("confirm", ctx.signer, ctx.relay, { generation, challenge: proof.challenge });
     if (result.generation !== generation || !result.token || !result.focus_token) throw new Error();
     const binding: Binding = {
@@ -133,6 +169,8 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     void drainPush(indexedDB).catch(() => {});
     throw error;
   } finally {
+    stopped = true;
+    clearTimeout(poll);
     clearTimeout(timer);
     navigator.serviceWorker.removeEventListener("message", listen);
   }
@@ -365,9 +403,9 @@ export class ChatPush {
     this.retry = undefined;
     this.note = "";
     this.render();
-    void task().catch(() => {
+    void task().catch(error => {
       this.note = this.unsaved ? "Change not saved. Retry to apply it." :
-        "Could not complete the request. Check your connection and signer, then retry.";
+        failureNote(error);
       this.retry = this.unsaved ? this.save : task;
     }).finally(() => {
       this.busy = false;

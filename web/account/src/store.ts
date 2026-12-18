@@ -106,7 +106,12 @@ export interface Binding {
 
 export interface PushState {
   epoch: number;
-  pending?: { installation: string; client: string; expires: number };
+  pending?: {
+    installation: string;
+    client: string;
+    expires: number;
+    proof?: { generation: string; challenge: string };
+  };
   active?: Binding;
   focus?: string;
   target?: { generation: string; team: string; event: string; expires: number };
@@ -124,6 +129,17 @@ export function retire(state: PushState): void {
   delete state.pending;
   delete state.focus;
   // Keep the short-lived click marker so a cold launch can reject a stale hash.
+}
+
+// The worker and page share this record even if WebKit drops the Client
+// message. The enabling page holds the installation ID in memory. Never
+// resume another page's attempt or carry a proof across account changes.
+export async function pendingProof(idb: IDBFactory, installation: string, client: string, epoch: number) {
+  const state = await run<PushState>(idb, "readonly", store => store.get("push"));
+  const p = state?.pending;
+  if (state?.epoch !== epoch || !p || p.installation !== installation ||
+      p.client !== client || p.expires <= Date.now()) throw new Error("Registration expired");
+  return p.proof;
 }
 
 export async function pushState<T>(idb: IDBFactory, update: (state: PushState) => T, key?: StoredKey | null): Promise<T> {

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { IDBFactory } from "fake-indexeddb";
 import { generateSecretKey } from "nostr-tools/pure";
 import { localSigner } from "../src/signer.ts";
-import { KeyStore, pushState, drainPush } from "../src/store.ts";
+import { KeyStore, pushState, pendingProof, drainPush } from "../src/store.ts";
 import { ChatPush, registerPush, reportFocus, supportHint } from "../src/chat-push.ts";
 import { payloadHash } from "../src/nip98.ts";
 
@@ -29,7 +29,7 @@ afterEach(() => {
   }
 });
 
-function browser() {
+function browser(deliver?: (installation: string) => Promise<void>) {
   const db = new IDBFactory();
   const sw = new EventTarget();
   let sub: object | undefined;
@@ -70,7 +70,8 @@ function browser() {
     ]);
     if (path === "register") {
       assert.deepEqual(body.teams, [team]);
-      sw.dispatchEvent(Object.assign(new Event("message"), { source: reg.active, data: {
+      if (deliver) await deliver(String(body.installation));
+      else sw.dispatchEvent(Object.assign(new Event("message"), { source: reg.active, data: {
         type: "chat-confirm", installation: body.installation, generation, challenge: "proof",
       } }));
       return Response.json({ generation: mismatch ? crypto.randomUUID() : generation });
@@ -109,6 +110,54 @@ test("worker proof before register returns, NIP-98 exact bytes, focus ownership,
   for (let i = 0; i < 20 && await pushState(b.db, s => s.revoke.length); i++) await new Promise(r => setTimeout(r, 5));
   assert.deepEqual(await pushState(b.db, s => s.revoke), []);
   await assert.rejects(registerPush(ctx, b.reg, key, "old tab"));
+});
+
+test("installed app confirms from the worker without a window or message, before or after register returns", async () => {
+  const { build } = await import("esbuild");
+  const { runInNewContext } = await import("node:vm");
+  const { outputFiles } = await build({
+    entryPoints: ["scripts/chat-worker.js"], bundle: true, write: false,
+    define: { __CHAT_SHELL__: '{"version":"test","files":{}}' },
+  });
+  for (const late of [false, true]) {
+    let push!: (event: object) => void;
+    const shown: string[] = [];
+    const b = browser(async installation => {
+      const notify = () => new Promise<void>(resolve => push({
+        waitUntil: resolve,
+        data: { json: () => ({ v: 1, reason: "confirm", installation, generation, challenge: "proof" }) },
+      }));
+      if (late) setTimeout(notify, 50);
+      else await notify();
+    });
+    runInNewContext(outputFiles[0]!.text, {
+      indexedDB: b.db, URL, TextEncoder, crypto,
+      self: {
+        addEventListener(name: string, handler: typeof push) { if (name === "push") push = handler; },
+        registration: { showNotification: async (title: string) => { shown.push(title); } },
+        clients: { get: async () => undefined },
+      },
+    });
+    const result = await registerPush({ ...ctx, standalone: true }, b.reg, key, "client");
+    assert.equal(result.generation, generation);
+    assert.deepEqual(shown, ["Maxplayer Chat"]);
+    assert.deepEqual(b.calls.map(c => c.path), ["register", "confirm"]);
+    assert.equal(await pushState(b.db, s => s.pending), undefined);
+  }
+});
+
+test("pending proof cannot cross tabs, attempts, account changes or expiry", async () => {
+  const db = new IDBFactory();
+  const proof = { generation, challenge: "proof" };
+  await pushState(db, s => { s.pending = { installation: "first", client: "tab", expires: Date.now() + 60000, proof }; });
+  assert.deepEqual(await pendingProof(db, "first", "tab", 0), proof);
+  await assert.rejects(pendingProof(db, "first", "other", 0));
+  await assert.rejects(pendingProof(db, "next", "tab", 0));
+  await assert.rejects(pendingProof(db, "first", "tab", 1));
+  await pushState(db, s => { s.pending!.expires = Date.now() - 1; });
+  await assert.rejects(pendingProof(db, "first", "tab", 0));
+  await new KeyStore(db).clear();
+  assert.equal(await pushState(db, s => s.pending), undefined);
 });
 
 test("a mismatched challenge and a refusing extension both leave the installation off", async () => {
@@ -150,6 +199,7 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
       fail = false;
       return new Response(null, { status: 502 });
     }
+    if (String(path).endsWith("/test")) return new Response(null, { status: 429 });
     if (String(path).endsWith("/settings")) {
       const data = JSON.parse(String(options!.body));
       if (data.team === second) {
@@ -187,7 +237,9 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.equal(document.querySelector("strong")?.textContent, "Off");
     outcome = "granted";
     (await wait("Enable notifications")).click();
-    (await wait("Retry")).click();
+    await wait("Retry");
+    assert.match(document.body.textContent!, /Could not send the setup notification/);
+    button("Retry")!.click();
     await wait("Send test notification");
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
@@ -207,6 +259,10 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     current = team;
     ui.opened();
     ui.show();
+    button("Send test notification")!.click();
+    await wait("Retry");
+    assert.match(document.body.textContent!, /Wait 30 seconds/);
+    assert.equal(document.querySelector("strong")?.textContent, "On");
     const select = document.querySelector("select")!;
     assert.equal(select.value, "muted");
     select.value = "all";
