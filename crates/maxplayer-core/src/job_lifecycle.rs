@@ -1957,6 +1957,7 @@ pub async fn accept_claim_async(
             .map(|unsafe_ppm| crate::review::AcceptedVerdict {
                 unsafe_ppm,
                 configured_threshold_ppm: cfg,
+                unscreened_paths: pass.unscreened_paths.clone(),
             });
         crate::review::record_pass(home, &review_subject, id, accepted)
             .map_err(JobLifecycleError::Input)?;

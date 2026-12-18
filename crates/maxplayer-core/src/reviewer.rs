@@ -2,9 +2,10 @@
 //! Git objects are fetched from the configured relay into disposable bare repositories.
 //! No checkout, hooks, builds or arbitrary-URL fetches. Private review inputs and
 //! results travel only through authenticated recipient-encrypted messages.
-mod attachments;
+mod assets;
 mod batches;
 mod diff;
+mod fonts;
 use batches::Plan;
 use std::sync::Arc;
 use crate::gateway::{MAXPLAYER_TAG, TagSpec};
@@ -260,6 +261,9 @@ fn parse_response(
             label: answer["choice"].as_str().ok_or("invalid_response")?.into(),
             probabilities,
         }],
+        file_issue: None,
+        asset_coverage: None,
+        unscreened_paths: vec![],
         error_code: None,
     };
     review.decision(subject, 500_000)?;
@@ -923,7 +927,7 @@ impl Store {
             let event = Event::from_json(event).map_err(|_| "review_store")?;
             let review: Review =
                 serde_json::from_str(&event.content).map_err(|_| "review_store")?;
-            if review.status == "ok" || old == request {
+            if matches!(review.status.as_str(), "ok" | "partial") || old == request {
                 return Ok(Some(event));
             }
         }
@@ -984,6 +988,9 @@ fn error_review(subject: &Subject, digest: String, code: &str) -> Review {
         input_sha256: digest,
         status: "error".into(),
         results: vec![],
+        file_issue: None,
+        asset_coverage: None,
+        unscreened_paths: vec![],
         error_code: Some(code.into()),
     }
 }
@@ -1459,6 +1466,10 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
         {
             Ok(Ok(body)) => body,
             outcome => {
+                let diagnostic = match &outcome {
+                    Ok(Err(e)) => FileIssue::from_snapshot(e),
+                    _ => None,
+                };
                 let code = match outcome {
                     Ok(Err(e))
                         if matches!(
@@ -1479,7 +1490,12 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
                     log_drop(&request, &code);
                     continue;
                 }
-                let error = error_review(&subject, input_digest(request.content.as_bytes()), &code);
+                let (code, issue) = match diagnostic {
+                    Some((code, issue)) => (code, Some(issue)),
+                    None => (code.as_str(), None),
+                };
+                let mut error = error_review(&subject, input_digest(request.content.as_bytes()), code);
+                error.file_issue = issue;
                 match signed(&keys, &error, &request, None).await {
                     Ok(event) => {
                         let recipients = private_request.as_ref().map(|(_, _, r)| r.as_slice());
@@ -1624,13 +1640,13 @@ async fn team_review(
         // Every verdict of this branch, ok or error, carries the blob's own hash
         // (team-attachment-send-fetch.md §5.4 step 4).
         let x = subject.commit.clone().unwrap_or_default();
-        let deadline = deadline.min(tokio::time::Instant::now() + attachments::BUDGET);
-        let (review, model) = match attachments::screen(config, keys, provider, &bundle, deadline).await {
+        let deadline = deadline.min(tokio::time::Instant::now() + assets::BUDGET);
+        let (review, model) = match assets::screen(config, keys, provider, &bundle, deadline).await {
             Ok((mut review, model)) => {
                 review.input_sha256 = x;
                 (review, Some(model))
             }
-            Err(code) => (error_review(subject, x, &attachments::error_code(&code)), None),
+            Err(code) => (error_review(subject, x, &assets::error_code(&code)), None),
         };
         let event = match signed(keys, &review, request, model.as_deref()).await {
             Ok(event) => event,
