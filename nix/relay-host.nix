@@ -149,6 +149,11 @@
     # Team invite links (#1360). Secret generated on this box by Josip, 2026-11-21; its pubkey
     # 632471e9… is maxplayer_team::INVITE_PUBKEY and was made a relay member (owner kind 9030).
     inviteKeyFile = "/var/lib/secrets/maxplayer-team-invite-key";
+    # `maxplayer report` triage (docs/specs/maxplayer-report.md §6-§7): the keys allowed to list filed
+    # reports and set their status. d9485b95… is maxie's dedicated triage key (generated on the maxie
+    # VPS 2026-12-18, used only by the report-fetch automation; not the buyer key). Empty = the triage
+    # routes answer 503 while filing still works.
+    settings.reports.triage_pubkeys = [ "d9485b9539b1b78c2fb9fabe11452b38d77d4465344e5397c828c992733f64f0" ];
   };
 
   # The relay binds 127.0.0.1:3000 (loopback, no public bind), so something must terminate TLS and proxy
