@@ -1,4 +1,5 @@
 // Operator-pinned, expiring pilot catalog. Network pairing only in an explicitly packaged live build.
+const directoryOrigin = /* DIRECTORY */ null;
 const endpoint = /* PAIR */ null;
 const catalog = /* PINNED */ [];
 export const inject = ["react", "pages", "relay"];
@@ -215,6 +216,7 @@ export async function configure(
   remove = false,
   access = "private",
   pair,
+  available = () => true,
 ) {
   const isPublic = access === "public";
   const grant = isPublic ? "member" : "writer";
@@ -228,6 +230,7 @@ export async function configure(
       "Community or account changed.",
     );
     if (remove) return;
+    requireState(available(), "Refresh the directory and check availability.");
     requireState(
       e.enabled === true && Date.now() < e.until * 1000,
       "Route is not active.",
@@ -402,7 +405,40 @@ const label = (e) =>
     .join(" ");
 const safeName = (c) =>
   String(c?.name ?? "unavailable").replace(/[\p{Cc}\p{Cf}]/gu, "");
-const live = (e) => e.enabled === true && Date.now() < e.until * 1000;
+// Discovery never supplies a route, handle, price cap, or permission. Join by
+// exact public key only; keep seller-supplied text separate from operator pins.
+export async function fetchDirectory(host, url) {
+  const result = await host.request({
+    url: url + "/directory", method: "GET", timeoutMs: 15000,
+  });
+  if (result.status !== 200 || typeof result.body !== "string" || result.body.length > 262144)
+    throw Error("Directory unavailable");
+  const { asOf, sellers } = JSON.parse(result.body);
+  const now = Math.floor(Date.now() / 1000);
+  if (!Number.isSafeInteger(asOf) || Math.abs(asOf - now) > 60 ||
+      !Array.isArray(sellers) || sellers.length > 100)
+    throw Error("Invalid directory");
+  const byKey = new Map();
+  for (const { key, name, about, skills, rate, free, availability, at } of sellers) {
+    if (typeof key !== "string" || !hex.test(key) || byKey.has(key) ||
+        ![name, about, skills].every((t) => typeof t === "string" &&
+          t.length <= 400 && !/[\p{Cc}\p{Cf}]/u.test(t)) ||
+        !Number.isSafeInteger(at) || at > asOf + 60 || at > now + 60 ||
+        (rate !== null && (!Number.isSafeInteger(rate) || rate < 0)) ||
+        typeof free !== "boolean" || (free && rate !== 0) ||
+        !["Available", "Busy", "Restricted", "Unavailable", "Unknown"].includes(availability))
+      throw Error("Invalid listing");
+    byKey.set(key, { key, name, about, skills, rate, free, availability, at });
+  }
+  return { asOf, byKey };
+}
+
+const freshBeat = (seller) => seller && Math.floor(Date.now() / 1000) <= seller.at + 750;
+const terms = (seller) => {
+  const price = seller.free ? "Free" : seller.rate === null ? "Rate unknown" :
+    seller.rate === 0 ? "0 sats · Payment terms unconfirmed" : seller.rate + " sats minimum";
+  return price + " · " + (freshBeat(seller) ? seller.availability : "Offline");
+};
 
 export function apply(ctx) {
   const { react: R, relay } = ctx,
@@ -441,6 +477,27 @@ export function apply(ctx) {
         [selection, select] = R.useState(null);
       const [status, set] = R.useState(null),
         [busy, wait] = R.useState(false);
+      const [directory, showDirectory] = R.useState(null);
+      const market = directory?.byKey;
+      const available = (e) => {
+        if (!directoryOrigin) return true;
+        const seller = market?.get(e.key);
+        return seller?.free && freshBeat(seller) && seller.availability === "Available";
+      };
+      const live = (e) => e.enabled === true && Date.now() < e.until * 1000 && available(e);
+      async function refresh() {
+        if (busy) return;
+        wait(true);
+        select(null);
+        showDirectory({ loading: true });
+        try {
+          showDirectory(await fetchDirectory(ctx.host, directoryOrigin));
+        } catch {
+          showDirectory({ error: true });
+        } finally {
+          wait(false);
+        }
+      }
       const origin = activeOrigin(s);
       const listings = catalog.filter((e) =>
         e.scope === "active"
@@ -455,16 +512,21 @@ export function apply(ctx) {
       );
       const preview = !listings.some(live);
       const term = query?.trim().toLowerCase() ?? "";
-      const rows =
-        query === null
-          ? listings
-          : listings
-              .filter((e) =>
-                [label(e), "@" + e.handle, "Free expert"].some((t) =>
-                  t.toLowerCase().includes(term),
-                ),
-              )
-              .sort((a, b) => a.handle.localeCompare(b.handle));
+      const pins = new Map(listings.map((e) => [e.key, e]));
+      const rows = [...new Set([...pins.keys(), ...(market?.keys() ?? [])])]
+        .map((key) => {
+          const pin = pins.get(key);
+          const seller = market?.get(key);
+          const name = pin ? label(pin) : seller.name || "Unnamed seller";
+          const info = seller ? terms(seller) : directoryOrigin
+            ? market ? "No recent listing" : "Availability not checked"
+            : live(pin) ? "Free expert" : "Free expert · Preview";
+          return { key, pin, seller, name, info };
+        })
+        .filter(({ key, pin, seller, name, info }) =>
+          [key, pin && "@" + pin.handle, seller?.name, seller?.about, seller?.skills, name, info]
+            .some((t) => t?.toLowerCase().includes(term)));
+      if (query !== null) rows.sort((a, b) => a.name.localeCompare(b.name));
       const selected =
         selection?.session === s.session &&
         selection?.origin === origin &&
@@ -569,6 +631,7 @@ export function apply(ctx) {
                 endpoint
                   ? pairing(ctx.host, endpoint)
                   : undefined,
+                () => available(selected),
               );
               results.push(name + ": " + result);
             } catch (err) {
@@ -880,11 +943,11 @@ export function apply(ctx) {
           ),
         );
       }
-      function row(e, i) {
+      function row({ key, pin: e, seller, name, info }, i) {
         return h(
           "li",
           {
-            key: e.key,
+            key,
             style: {
               display: "grid",
               gridTemplateColumns: "minmax(0,1fr) auto",
@@ -914,17 +977,20 @@ export function apply(ctx) {
                   fontWeight: 600,
                 },
               },
-              label(e),
+              name,
             ),
-            h("span", { style: handle }, "@" + e.handle),
+            h("span", { style: handle, title: key },
+              e ? "@" + e.handle : key.slice(0, 10) + "…" + key.slice(-6)),
           ),
-          h(
-            "p",
-            { style: fine },
-            live(e) ? "Free expert" : "Free expert · Preview",
+          h("div", { style: { ...fine, minWidth: 0 } },
+            h("p", { style: { margin: 0, color: "#fff" } }, info),
+            seller?.about && h("p", { style: { margin: "4px 0" } }, seller.about),
+            seller?.skills && h("span", { style: { color: "#aaa" } }, seller.skills),
           ),
-          button(
-            "Add",
+          !e ? h("span", {
+            style: { ...fine, gridColumn: 2, gridRow: "1 / 3", fontSize: 13 },
+          }, "Browse only") : button(
+            directoryOrigin && !live(e) ? "Manage" : "Add",
             () => {
               select({
                 entry: e,
@@ -942,7 +1008,7 @@ export function apply(ctx) {
             true,
             false,
             { gridColumn: 2, gridRow: "1 / 3", minWidth: 78 },
-            "Add @" + e.handle,
+            (directoryOrigin && !live(e) ? "Manage @" : "Add @") + e.handle,
           ),
           selected === e && review(e),
         );
@@ -1001,6 +1067,15 @@ export function apply(ctx) {
               padding: "0 13px",
             }),
         ),
+        directoryOrigin && h("div", { style: bar },
+          button(directory?.loading ? "Refreshing…" : "Refresh directory", refresh),
+          h("p", { role: "status", style: { ...fine, flex: "1 1 220px", fontSize: 13 } },
+            directory?.error ? "Directory unavailable. Try refreshing again." :
+            market ? market.size + " sellers · Checked " +
+              new Date(directory.asOf * 1000).toLocaleTimeString() +
+              ". Seller-reported details. Only pinned free experts can be added." :
+            "Read public listings via " + directoryOrigin + ". No channel or account details are sent."),
+        ),
         query !== null &&
           h("input", {
             type: "search",
@@ -1011,8 +1086,8 @@ export function apply(ctx) {
               search(ev.target.value);
               select(null);
             },
-            placeholder: "Search by name or handle",
-            "aria-label": "Search by name or handle",
+            placeholder: "Search by name, handle or specialty",
+            "aria-label": "Search by name, handle or specialty",
             style: {
               boxSizing: "border-box",
               width: "100%",
@@ -1051,9 +1126,11 @@ export function apply(ctx) {
                   role: "status",
                   style: { ...fine, padding: 18, textAlign: "center" },
                 },
-                !listings.length
-                  ? "Connect to a Buzz community to see available experts."
-                  : "No matching experts.",
+                directoryOrigin && !market && !listings.length
+                  ? directory?.loading ? "Reading seller profiles…" : "Refresh to browse Maxplayer experts."
+                  : !directoryOrigin && !listings.length
+                    ? "Connect to a Buzz community to see available experts."
+                    : "No matching experts.",
               ),
         ),
         status?.session === s.session &&
@@ -1067,7 +1144,7 @@ export function apply(ctx) {
             status.text,
           ),
         listings.length > 0 &&
-          preview &&
+          !directoryOrigin && preview &&
           h(
             "p",
             { style: { ...fine, color: "#aaa", fontSize: 13 } },

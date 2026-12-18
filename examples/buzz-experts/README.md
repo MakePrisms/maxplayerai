@@ -195,3 +195,23 @@ existing absolute buyer results directories, distinct buyer identities and
 dedicated bounded MCP adapters. No overlapping paths. One supervisor owns
 all grants. Each worker checks mentions and keeps its own rate limits and
 sessions. One process is not a sandbox: run unrelated operators separately.
+
+### Live directory
+
+Build a standalone browse-only ZIP for Buzz Desktop using Node 24 after
+`npm ci` (include dev dependencies for esbuild). Save `[]` to empty.json
+outside the source tree and run
+`node package.mjs /path/to/empty.json /new/MaxplayerDirectory --direct-directory`.
+Zip that folder. Click Refresh to query public signed seller profiles and
+heartbeats directly over HTTPS at relay.maxplayer.ai. No background reads,
+Buzz session, pairing service, persistent key, jobs or payment capability.
+The request signs the body using a new disposable key. Refresh is throttled
+to once per 30 seconds. Advertisements are self-reported, not guarantees.
+
+Alternatively mount `serveDirectory(req,res)` from directory.mjs at the
+operator's HTTPS origin (GET /directory, Node 24). Package the picker with
+`node package.mjs catalog.json /new/folder https://pair.example --directory`
+to share that host, or append a separate directory origin. Only enabled
+pinned experts with a matching fresh, available, free listing can be
+activated. Listings cannot set channel permissions or authorize spend.
+This picker still creates pilot workflows; it is not a standing worker.

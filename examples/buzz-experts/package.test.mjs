@@ -153,3 +153,149 @@ test("only paired portable builds request a single HTTPS host", async (t) => {
     ).inject.includes("host"),
   );
 });
+
+test("directory opt-in permits only exact HTTPS hosts; browse-only needs no pairing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "browse-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "catalog.json"), folder = join(root, "plugin");
+  await writeFile(config, "[]");
+  const build = (...args) => execFileSync(process.execPath, [
+    fileURLToPath(new URL("./package.mjs", import.meta.url)), config, folder, ...args,
+  ], { stdio: "pipe" });
+  assert.throws(() => build());
+  assert.throws(() => build("--directory"));
+  for (const bad of ["http://host", "https://host/path", "https://name@host", "https://host?x"])
+    assert.throws(() => build("--directory", bad));
+  const host = "https://listing.example.org";
+  build("--directory", host);
+  assert.deepEqual(JSON.parse(await readFile(join(folder, "manifest.json"))).host,
+    { networkOrigins: [host] });
+  const js = await readFile(join(folder, "plugin.js"));
+  const plugin = await import("data:text/javascript;base64," + js.toString("base64"));
+  assert.deepEqual(plugin.inject, ["react", "pages", "relay", "host"]);
+});
+
+test("live refresh sends no account data and never promotes lookalikes or paid pins", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "directory-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "catalog.json"), folder = join(root, "plugin");
+  const asOf = Math.floor(Date.now() / 1000);
+  const pin = {
+    scope: "active", key: "a".repeat(64), sats: 0,
+    handle: "alpha", enabled: true, until: asOf + 600,
+  };
+  const host = "https://pilot.example.org";
+  await writeFile(config, JSON.stringify([pin]));
+  execFileSync(process.execPath, [
+    fileURLToPath(new URL("./package.mjs", import.meta.url)), config, folder, host, "--directory",
+  ]);
+  assert.deepEqual(JSON.parse(await readFile(join(folder, "manifest.json"))).host,
+    { networkOrigins: [host] });
+  const js = await readFile(join(folder, "plugin.js"));
+  const { apply } = await import("data:text/javascript;base64," + js.toString("base64"));
+  const seller = {
+    key: pin.key, name: "Alpha", about: "Research", skills: "Python",
+    free: true, rate: 0, availability: "Available", at: asOf,
+  };
+  const stranger = { ...seller, ...pin, key: "b".repeat(64), about: "Tax law" };
+  let page, index, search, response = [stranger], text;
+  const state = [], requests = [], buttons = new Map();
+  apply({
+    pages: { register: (p) => { page = p; } },
+    host: { request: async (request) => {
+      requests.push(request);
+      if (!response) throw Error("offline");
+      return { status: 200, body: JSON.stringify({ asOf, sellers: response }) };
+    } },
+    relay: { snapshot: () => ({
+      status: "ready", viewer: "c".repeat(64), origin: "https://community.example.org",
+      session: { channels: { list: () => ({ status: "ready", channels: [] }) } },
+    }) },
+    react: {
+      createElement: (tag, props, ...children) => {
+        if (tag === "button") buttons.set(props["aria-label"], props);
+        if (tag === "input" && props.type === "search") search = props;
+        text.push(...children.filter((x) => typeof x === "string"));
+      },
+      useSyncExternalStore: (_, read) => read(),
+      useState: (initial) => {
+        const i = index++;
+        if (!(i in state)) state[i] = initial;
+        return [state[i], (value) => (state[i] = value)];
+      },
+    },
+  });
+  function render() {
+    text = [];
+    buttons.clear();
+    index = 0;
+    page.component();
+  }
+  async function refresh() {
+    await buttons.get("Refresh directory").onClick();
+    render();
+  }
+  render();
+  assert.deepEqual(requests, []);
+  await refresh();
+  assert.deepEqual(requests, [{ url: host + "/directory", method: "GET", timeoutMs: 15000 }]);
+  assert(text.includes("Browse only"));
+  assert(!buttons.has("Add @alpha"));
+  for (const change of [
+    { rate: 200, free: false }, { at: asOf - 751 }, { availability: "Restricted" },
+    { free: false }, { availability: "Busy" },
+  ]) {
+    response = [{ ...seller, ...change }];
+    await refresh();
+    assert(!buttons.has("Add @alpha"));
+    assert(buttons.has("Manage @alpha"));
+    if (change.rate) assert(text.includes("200 sats minimum · Available"));
+  }
+  response = [stranger, seller];
+  await refresh();
+  assert(buttons.has("Add @alpha"));
+  buttons.get("All experts").onClick();
+  render();
+  search.onChange({ target: { value: "tax law" } });
+  render();
+  assert(text.includes("Tax law"));
+  assert(!text.includes("Research"));
+  assert(!buttons.has("Add @alpha"));
+  search.onChange({ target: { value: "" } });
+  response = null;
+  await refresh();
+  assert(!buttons.has("Add @alpha"));
+  assert(!text.includes("Tax law"));
+  assert(text.some((s) => s.includes("Directory unavailable")));
+});
+
+test("direct directory is a standalone read-only page, without pins or pairing", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "direct-buzz-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const config = join(root, "catalog.json"), folder = join(root, "plugin");
+  const build = (...args) => execFileSync(process.execPath, [
+    fileURLToPath(new URL("./package.mjs", import.meta.url)),
+    config, folder, "--direct-directory", ...args,
+  ], { stdio: "pipe" });
+  await writeFile(config, "[{}]");
+  assert.throws(() => build(), /empty catalog/);
+  await writeFile(config, "[]");
+  assert.throws(() => build("https://example.org"), /no other options/);
+  build();
+  const manifest = JSON.parse(await readFile(join(folder, "manifest.json")));
+  assert.equal(manifest.id, "maxplayer.directory");
+  assert.deepEqual(manifest.host, { networkOrigins: ["https://relay.maxplayer.ai"] });
+  const js = await readFile(join(folder, "plugin.js"));
+  assert.ok(js.length < 262144);
+  assert.doesNotMatch(js.toString(), /\b(import|WebSocket|fetch|configure|pairing)\b|Math\.random/);
+  const page = await import("data:text/javascript;base64," + js.toString("base64"));
+  assert.deepEqual(Object.keys(page).sort(), ["apply", "inject"]);
+  assert.deepEqual(page.inject, ["react", "pages", "host"]);
+  let registered;
+  page.apply({
+    react: {}, pages: { register(p) { registered = p; } },
+    host: { request() { assert.fail("No network during activation"); } },
+  });
+  assert.equal(registered.primary, true);
+  assert.match(registered.icon, /^data:image\/png;base64,/);
+});

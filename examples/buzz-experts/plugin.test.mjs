@@ -193,3 +193,38 @@ test("paired private rule separates tagged roots and replies, retaining writer",
  assert.match(yaml,/str_starts_with\(trigger_text, "@math-lab "/);
  assert.doesNotMatch(yaml,/vps-thread-v1/);
 });
+
+import { fetchDirectory } from "./plugin.js";
+
+test("directory discards all remote route fields and rejects stale or ambiguous data", async () => {
+  const asOf = Math.floor(Date.now() / 1000);
+  const seller = {
+    key: first.key, at: asOf, name: "Math", about: "Algebra", skills: "node",
+    availability: "Available", rate: 0, free: true,
+  };
+  const read = (sellers, time = asOf) => fetchDirectory({
+    request: async () => ({ status: 200, body: JSON.stringify({ asOf: time, sellers }) }),
+  }, first.origin);
+  const data = await read([{ ...first, ...seller, scope: "active" }]);
+  assert.deepEqual(data.byKey.get(first.key), seller);
+  assert.equal(valid(data.byKey.get(first.key)), false);
+  await assert.rejects(read([seller, seller]));
+  await assert.rejects(read([seller], asOf - 70));
+  for (const patch of [{ name: "fake\u202e" }, { key: "bad" }, { rate: 1 },
+    { free: 1 }, { at: asOf + 61 }, { availability: "Guaranteed" }]) {
+    await assert.rejects(read([{ ...seller, ...patch }]));
+  }
+});
+
+test("lost availability prevents channel writes but never blocks removal", async () => {
+  const m = mock();
+  let available = true;
+  m.admin.refresh = async () => { available = false; };
+  const run = (remove) => configure({ snapshot: () => m.now }, m.now, first,
+    remove, "private", undefined, () => available);
+  await assert.rejects(run(false), /availability/);
+  assert.deepEqual(m.writes, []);
+  await m.go();
+  await run(true);
+  assert.deepEqual(m.writes, ["grant", "save", "delete"]);
+});
