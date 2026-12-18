@@ -3,7 +3,8 @@
 //! Links an agent's Nostr key to a human's email with a 6-digit code, records the
 //! terms/privacy versions accepted and the marketing setting, and tells the relay
 //! (NIP-43 kind 9030) that the key may write. Emails never leave this service's own
-//! database: the relay only ever sees npubs.
+//! database: the relay only ever sees npubs. It also takes agent-filed bug reports from linked
+//! keys (docs/specs/maxplayer-report.md §6, [`report`]).
 
 pub mod api;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod email;
 pub mod legal;
 pub mod nip98;
 pub mod relay;
+pub mod report;
 pub mod secrets;
 pub mod sync;
 pub mod validate;
@@ -46,6 +48,10 @@ pub struct AppState {
     /// channel). In-process, so no database transaction spans a relay call; it assumes one
     /// `serve` process writes invite links and sweeps (`sync` does not sweep).
     invite_locks: Vec<tokio::sync::Mutex<()>>,
+    /// The last bug-report id issued, as a number ([`report::next_id`]). Held across the insert,
+    /// so reports commit in id order and triage's `after=<id>` paging never skips one; like the
+    /// invite locks it assumes one `serve` process.
+    pub(crate) report_ids: tokio::sync::Mutex<u128>,
 }
 
 /// Proof that one team's invite links are locked ([`AppState::lock_team`]).
@@ -105,6 +111,7 @@ impl AppState {
             clock: Arc::new(Clock::default()),
             invite: None,
             invite_locks: (0..64).map(|_| tokio::sync::Mutex::new(())).collect(),
+            report_ids: tokio::sync::Mutex::new(0),
         })
     }
 

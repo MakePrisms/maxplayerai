@@ -11,8 +11,12 @@
 //! | POST   | /account/team/invite          | NIP-98  | a member makes a team invite link         |
 //! | POST   | /account/team/join            | NIP-98  | a linked key redeems a link (kind 9000)   |
 //! | POST   | /account/team/revoke          | NIP-98  | a member revokes the team's live links    |
+//! | POST   | /account/report               | NIP-98  | a linked key files a bug report           |
+//! | GET    | /account/report/triage        | NIP-98  | triage key: reports after `?after=<id>`   |
+//! | POST   | /account/report/triage/<id>   | NIP-98  | triage key: set a report's status         |
 //!
-//! NIP-98 `u` tags must be `<public_base_url><path>` exactly. Every error body is
+//! NIP-98 `u` tags must be `<public_base_url><path>` exactly, query string included (only the
+//! triage list takes one). Every error body is
 //! `{"error": <stable code>, "message": <text>}` and never contains an email address.
 
 use std::net::SocketAddr;
@@ -20,8 +24,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::body::Bytes;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, State};
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use axum::extract::rejection::{BytesRejection, QueryRejection};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Query, State};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -38,6 +43,7 @@ use crate::email::{CodeEmail, WelcomeEmail};
 use crate::legal::{self, Check, Doc};
 use crate::nip98;
 use crate::relay::KIND_PUT_USER;
+use crate::report;
 use crate::sync;
 use crate::validate;
 use crate::webhook;
@@ -51,9 +57,15 @@ pub const PATH_HEALTH: &str = "/account/health";
 pub const PATH_TEAM_INVITE: &str = "/account/team/invite";
 pub const PATH_TEAM_JOIN: &str = "/account/team/join";
 pub const PATH_TEAM_REVOKE: &str = "/account/team/revoke";
+pub const PATH_REPORT: &str = "/account/report";
+/// The triage list; `POST <this>/<report id>` sets a status.
+pub const PATH_REPORT_TRIAGE: &str = "/account/report/triage";
+const ROUTE_REPORT_STATUS: &str = "/account/report/triage/{id}";
 
-/// Request bodies are a few hundred bytes; Resend webhooks a few KiB.
-const MAX_BODY: usize = 64 * 1024;
+/// Request bodies are a few hundred bytes; Resend webhooks a few KiB. A bug report may use all
+/// of it: 64 KiB is also the report cap of docs/specs/maxplayer-report.md §3, and nginx's
+/// `client_max_body_size 64k` in front of the service.
+pub const MAX_BODY: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub struct ApiError {
@@ -172,6 +184,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(PATH_HEALTH, get(health))
         .route(PATH_TEAM_INVITE, post(team_invite))
         .route(PATH_TEAM_REVOKE, post(team_revoke))
+        .route(PATH_REPORT, post(file_report))
+        .route(PATH_REPORT_TRIAGE, get(triage_reports))
+        .route(ROUTE_REPORT_STATUS, post(triage_set_status))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .with_state(state)
 }
@@ -246,19 +261,33 @@ async fn rate_limit(
     buckets: &[(String, i32)],
     code: &'static str,
 ) -> Result<(), ApiError> {
+    let hourly: Vec<(String, i32, TimeDelta)> = buckets
+        .iter()
+        .map(|(b, l)| (b.clone(), *l, TimeDelta::hours(1)))
+        .collect();
+    rate_limit_windows(state, action, &hourly, code).await
+}
+
+/// [`rate_limit`] with a rolling window per bucket (the same `rate_events` rows; cleanup keeps
+/// them a day, so no window may be longer). `Retry-After` is the refusing bucket's window.
+async fn rate_limit_windows(
+    state: &AppState,
+    action: &'static str,
+    buckets: &[(String, i32, TimeDelta)],
+    code: &'static str,
+) -> Result<(), ApiError> {
     let now = state.now();
-    let since = now - TimeDelta::hours(1);
-    for (bucket, limit) in buckets {
-        if db::count_rate(&state.db, bucket, action, since).await? >= i64::from(*limit) {
+    for (bucket, limit, window) in buckets {
+        if db::count_rate(&state.db, bucket, action, now - *window).await? >= i64::from(*limit) {
             info!(
                 action,
                 kind = bucket.split(':').next().unwrap_or(""),
                 "rate limited"
             );
-            return Err(ApiError::rate_limited(code, 3600));
+            return Err(ApiError::rate_limited(code, window.num_seconds()));
         }
     }
-    let names: Vec<String> = buckets.iter().map(|(b, _)| b.clone()).collect();
+    let names: Vec<String> = buckets.iter().map(|(b, _, _)| b.clone()).collect();
     db::record_rate(&state.db, &names, action, now).await?;
     Ok(())
 }
@@ -935,6 +964,252 @@ async fn team_revoke(
         StatusCode::OK,
         json!({ "revoked": revoked, "channel": channel }),
     )
+}
+
+// ------------------------------------------------------------------ bug reports
+//
+// docs/specs/maxplayer-report.md §6. A linked key files; the keys in `[reports] triage_pubkeys`
+// read and set statuses. Report text is untrusted input: it is stored and returned, never acted on.
+
+fn reports_enabled(state: &AppState) -> Result<(), ApiError> {
+    if state.cfg.reports.enabled {
+        return Ok(());
+    }
+    Err(ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "reports_disabled",
+        "bug reports are not enabled on this service",
+    ))
+}
+
+/// The signer must be one of `[reports] triage_pubkeys`.
+fn require_triage(state: &AppState, pubkey: &PublicKey) -> Result<(), ApiError> {
+    let keys = state.cfg.reports.triage_keys();
+    if keys.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "triage_not_configured",
+            "no triage key is configured on this service",
+        ));
+    }
+    if !keys.contains(pubkey) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_triage",
+            "this key may not read or triage reports",
+        ));
+    }
+    Ok(())
+}
+
+/// `POST /account/report`: validate (§3), rate limit, scrub (§4), store, answer `{id}`.
+async fn file_report(
+    State(state): State<Arc<AppState>>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    body: Result<Bytes, BytesRejection>,
+) -> ApiResult {
+    reports_enabled(&state)?;
+    // Over the body limit: a JSON answer the CLI can show, not axum's plain-text 413.
+    let body = body.map_err(|e| {
+        if e.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "report_too_large",
+                format!("a report is at most {} KiB", MAX_BODY / 1024),
+            )
+        } else {
+            ApiError::bad("invalid_body", "could not read the request body")
+        }
+    })?;
+    let pubkey = authenticate(&state, &headers, PATH_REPORT, "POST", &body).await?;
+    let pk_hex = pubkey.to_hex();
+    // Only linked keys (§6): every report is tied to an account, so the limits bite.
+    let Some(reg) = db::get_registration(&state.db, &pk_hex).await? else {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "not_linked",
+            "this key is not linked; run `maxplayer account link` first",
+        ));
+    };
+    // Validated before the limits, so a malformed body does not use up the reporter's quota.
+    let mut payload = report::parse(&body).map_err(|e| match e {
+        report::Invalid::Body => ApiError::bad(
+            "invalid_body",
+            "request body is not a v1 report (unknown or missing field?)",
+        ),
+        report::Invalid::Version => ApiError::bad(
+            "unsupported_report_version",
+            format!(
+                "only report version {} is accepted",
+                report::PAYLOAD_VERSION
+            ),
+        ),
+        report::Invalid::Summary => ApiError::bad(
+            "invalid_summary",
+            format!("summary must be 1-{} characters", report::MAX_SUMMARY_CHARS),
+        ),
+        report::Invalid::TooManyErrors => ApiError::bad(
+            "too_many_errors",
+            format!("a report carries at most {} errors", report::MAX_ERRORS),
+        ),
+    })?;
+    let ip = client_ip(&state, &headers, peer);
+    let limits = &state.cfg.limits;
+    rate_limit_windows(
+        &state,
+        "report",
+        &[
+            (
+                format!("ip:{ip}"),
+                limits.reports_per_ip_per_hour,
+                TimeDelta::hours(1),
+            ),
+            (
+                format!("pk:{pk_hex}"),
+                limits.reports_per_pubkey_per_hour,
+                TimeDelta::hours(1),
+            ),
+            (
+                format!("email:{}", validate::email_bucket(&reg.email)),
+                limits.reports_per_email_per_day,
+                TimeDelta::days(1),
+            ),
+        ],
+        "rate_limited",
+    )
+    .await?;
+
+    let hits = report::scrub(&mut payload);
+    let fingerprint = report::fingerprint(&payload);
+    let id = {
+        let mut last = state.report_ids.lock().await;
+        let now = state.now();
+        let id = report::next_id(&mut last, now.timestamp_millis());
+        db::insert_report(
+            &state.db,
+            &id,
+            &pk_hex,
+            &payload,
+            fingerprint.as_deref(),
+            now,
+        )
+        .await?;
+        id
+    };
+    if !hits.is_empty() {
+        // Kinds and counts only: the values are gone, and were secrets.
+        warn!(report = %id, pubkey = %pk_hex, kinds = ?hits, "client_redaction_miss");
+    }
+    info!(report = %id, pubkey = %pk_hex, fingerprint = fingerprint.as_deref().unwrap_or("-"), "report filed");
+    ok(StatusCode::CREATED, json!({ "id": id }))
+}
+
+/// Default and largest page of the triage list.
+const TRIAGE_PAGE: i64 = 50;
+const TRIAGE_PAGE_MAX: i64 = 100;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TriageQuery {
+    #[serde(default)]
+    after: Option<String>,
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+/// `GET /account/report/triage?after=<id>&limit=<n>`: reports filed after `after`, oldest first.
+/// `next_after` is what to pass next time (the last id returned, or `after` when none was).
+async fn triage_reports(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    query: Result<Query<TriageQuery>, QueryRejection>,
+) -> ApiResult {
+    reports_enabled(&state)?;
+    // NIP-98: the `u` tag is the full request URL, query included.
+    let signed = match uri.query() {
+        Some(q) => format!("{PATH_REPORT_TRIAGE}?{q}"),
+        None => PATH_REPORT_TRIAGE.to_string(),
+    };
+    let pubkey = authenticate(&state, &headers, &signed, "GET", b"").await?;
+    require_triage(&state, &pubkey)?;
+    let bad_query = || {
+        ApiError::bad(
+            "invalid_query",
+            format!("expected after=<report id> and limit=1-{TRIAGE_PAGE_MAX}"),
+        )
+    };
+    let Query(q) = query.map_err(|_| bad_query())?;
+    let after = q.after.filter(|a| !a.is_empty());
+    if after.as_deref().is_some_and(|a| !report::is_report_id(a)) {
+        return Err(bad_query());
+    }
+    let limit = q.limit.unwrap_or(TRIAGE_PAGE);
+    if !(1..=TRIAGE_PAGE_MAX).contains(&limit) {
+        return Err(bad_query());
+    }
+    let rows = db::reports_after(&state.db, after.as_deref(), limit).await?;
+    let next_after = rows.last().map(|r| r.id.clone()).or(after);
+    let reports: Vec<serde_json::Value> = rows
+        .into_iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "created_at": r.created_at.to_rfc3339(),
+                "status": r.status,
+                "pubkey": r.pubkey,
+                "fingerprint": r.fingerprint,
+                "payload": r.payload,
+            })
+        })
+        .collect();
+    ok(
+        StatusCode::OK,
+        json!({ "reports": reports, "next_after": next_after }),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StatusReq {
+    status: String,
+}
+
+/// `POST /account/report/triage/<id>` `{status}`: one of [`report::STATUSES`].
+async fn triage_set_status(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: Bytes,
+) -> ApiResult {
+    reports_enabled(&state)?;
+    // The signed URL is the raw path; the id is its last segment.
+    let pubkey = authenticate(&state, &headers, uri.path(), "POST", &body).await?;
+    require_triage(&state, &pubkey)?;
+    let id = uri.path().rsplit('/').next().unwrap_or_default();
+    if !report::is_report_id(id) {
+        return Err(ApiError::bad(
+            "invalid_report_id",
+            "a report id is rpt_ followed by 26 characters",
+        ));
+    }
+    let req: StatusReq = parse_json(&body)?;
+    if !report::STATUSES.contains(&req.status.as_str()) {
+        return Err(ApiError::bad(
+            "invalid_status",
+            format!("status must be one of {}", report::STATUSES.join(", ")),
+        ));
+    }
+    if !db::set_report_status(&state.db, id, &req.status).await? {
+        return Err(ApiError::new(
+            StatusCode::NOT_FOUND,
+            "report_not_found",
+            "no report with this id (reports are kept 180 days)",
+        ));
+    }
+    info!(report = %id, status = %req.status, by = %pubkey.to_hex(), "report status set");
+    ok(StatusCode::OK, json!({ "id": id, "status": req.status }))
 }
 
 // ------------------------------------------------------------------ webhook + health
