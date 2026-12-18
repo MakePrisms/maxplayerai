@@ -22,6 +22,11 @@ mod mcp;
 // `maxplayer mint` (info) and `maxplayer mint install` (the released `maxplayer-mint` + <home>/mint/).
 mod mint_cli;
 mod profile_cli;
+// `maxplayer report` (docs/specs/maxplayer-report.md): bug reports to the team, the local error ring
+// and the "offer a report" hint. `wallet`, like `account`: sending signs NIP-98 with the home key,
+// and a build without it has no `maxplayer report` for a hint to point at.
+#[cfg(feature = "wallet")]
+mod report;
 // The `sell` surface is the seller advertise path: it publishes the kind-0 identity and boots the
 // heartbeat loop that announces capability. `acp` compiles in the agent-execution that lets a seat
 // actually deliver;
