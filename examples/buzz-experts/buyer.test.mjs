@@ -45,6 +45,10 @@ async function setup(t, change = () => {}, pending = false, continuity) {
       const id = args.job_id;
       assert(turns.has(id));
       let n = turns.get(id);
+      if (method === "collect") {
+        assert.deepEqual(args, { job_id: id, turn: n });
+        return { ok: true };
+      }
       if (method === "reply") {
         ids.push(id);
         turns.set(id, ++n);
@@ -142,4 +146,28 @@ test("standing buyer validates turn three; ambiguous state never reopens a job",
   sessions.set([...sessions.keys()][0], null);
   await assert.rejects(execute(req));
   assert.deepEqual(calls, ["post_job","get_job","reply","get_job","reply","get_job"]);
+});
+
+const race = "collect: job lifecycle relay: private result content is pending; retry the read";
+test("failed auto-collection retries just the pinned free turn", async t => {
+  let retry = true;
+  const f = await setup(t, j => {
+    if (retry) j.settlement = {state:"failed",error:race,turn:1};
+    retry = false;
+  });
+  assert.equal(await f.execute(req),"answer 1");
+  assert.deepEqual(f.calls,["post_job","get_job","collect","get_job"]);
+});
+test("never collect review refusals, wrong turns, paid or misdirected results", async t => {
+  for(const change of [
+    j=>j.settlement.error="review refused",
+    j=>j.settlement.turn=2,
+    j=>j.offer.payment_mode="sat",
+    j=>j.results[0].seller_pubkey=buyerKey,
+    j=>j.results[0].amount_sats=1,
+  ]){
+    const f=await setup(t,j=>{ j.settlement={state:"failed",error:race,turn:1};change(j) });
+    await assert.rejects(f.execute(req));
+    assert.deepEqual(f.calls,["post_job","get_job"]);
+  }
 });

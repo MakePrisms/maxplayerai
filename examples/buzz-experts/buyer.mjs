@@ -103,6 +103,7 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until, conti
       });
       assert(r.ok && r.turn === n);
     }
+    let recollected = false;
     while (now() < deadline) {
       assert(
         typeof id === "string" && /^(preparation:)?[0-9a-f]{64}$/.test(id),
@@ -124,6 +125,25 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until, conti
         if (j.status === "posted" && hex.test(j.job_id)) id = j.job_id;
         else assert.equal(j.status, "preparing");
       } else {
+        // Auto-collection can race the private wrapper. Retry collection
+        // once, only for this exact free result; never override review.
+        if (!recollected && j.settlement?.state === "failed" &&
+            j.settlement.error === "collect: job lifecycle relay: private result content is pending; retry the read") {
+          assert(j.job_id === id && !j.seller_failure &&
+            j.session?.turn === n && j.session.turn_status === "done" &&
+            !j.session.context_reset && j.session.status !== "failed" &&
+            (j.settlement.turn === undefined || j.settlement.turn === n) &&
+            j.offer.author_pubkey === buyerKey && j.offer.targeted === true &&
+            j.offer.seller_pubkey === sellerKey && j.offer.amount_sats === 0 &&
+            j.offer.payment_mode === "none" && j.results.length === n &&
+            j.results.every(x => x.seller_pubkey === sellerKey && x.amount_sats === 0));
+          recollected = true;
+          await sleep(2500);
+          assert(now() < deadline);
+          const result = await call("collect", { job_id: id, turn: n });
+          assert(result.ok === true);
+          continue;
+        }
         assert(
           !j.seller_failure &&
             j.session?.status !== "failed" &&
