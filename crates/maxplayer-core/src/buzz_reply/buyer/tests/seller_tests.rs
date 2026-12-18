@@ -1,0 +1,144 @@
+use super::*;
+use crate::{
+    home::bootstrap,
+    private_content::channel::ContentContext,
+    receipt::{ReceiptPreimage, ReceiptProtocol, EXEC_METADATA_COMMITMENT_EMPTY},
+    seller_node::{privacy, signer},
+};
+
+#[tokio::test]
+async fn daemon_receipt_and_result_preserve_only_the_committed_buzz_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut home = bootstrap(tmp.path()).unwrap();
+    let cfg = &mut home.config.privacy;
+    cfg.private_jobs = true;
+    cfg.private_job_repos = true;
+    cfg.private_content_v2 = true;
+    cfg.git_base = Some("https://git.example/jobs/".into());
+    cfg.service_pubkey = Some(Keys::generate().public_key().to_hex());
+    let signer = signer::spawn(&home).unwrap();
+    let seller = signer.public_key_hex().to_owned();
+    let mut f = Fixture::new();
+    let sign = async |draft: EventDraft| {
+        let signed = signer
+            .sign(draft, Timestamp::now().as_secs() as i64)
+            .await
+            .unwrap()
+            .unwrap();
+        serde_json::from_str::<Event>(&signed.json).unwrap()
+    };
+    f.scope.seller = PublicKey::from_hex(&seller).unwrap();
+    f.beat = sign(crate::job_lifecycle::event_to_draft(&f.beat)).await;
+    f.now = f.beat.created_at;
+    let q = f.admit(&f.sign(f.draft(), f.now.as_secs())).unwrap();
+    let s = &f.scope;
+    let mut ctx = ContentContext::open(&home, &seller).unwrap();
+    let policy = &ctx.policy;
+    let offer = q
+        .prepare(
+            s,
+            &f.buyer,
+            policy,
+            &"31".repeat(32),
+            Timestamp::from(f.now.as_secs() + 300),
+        )
+        .unwrap()
+        .event;
+    let id = offer.id.to_hex();
+    let buyer = s.buyer.to_hex();
+    let local = gateway::claim_draft(
+        &id,
+        &buyer,
+        &seller,
+        gateway::ClaimPayment::None,
+        &["codex".into()],
+        &crate::heartbeat::SeatCapability::default(),
+    );
+    let claim = sign(carriers::project(&offer, &local, None, None, &policy.host).unwrap()).await;
+    let local = gateway::award_draft(&id, &claim.id.to_hex(), &buyer, &seller);
+    let award = builders::sign(
+        &f.buyer,
+        carriers::project(&offer, &local, None, None, &policy.host).unwrap(),
+    )
+    .unwrap();
+    let body = carriers::prepare_content(
+        &offer,
+        Some(&claim),
+        Some(&award),
+        &seller,
+        &policy.service,
+        ContentType::Answer,
+        "42".into(),
+        None,
+        &policy.host,
+    )
+    .unwrap()
+    .body()
+    .clone();
+    ctx.select(&offer, &claim, &award).unwrap();
+    let binding = ReplyBinding {
+        channel: s.channel,
+        parent: q.id(),
+        recipient: s.member,
+        seller: s.seller,
+        offer: offer.id,
+        turn: std::num::NonZeroU32::MIN,
+    };
+    let signed = binding
+        .prepare_private_answer(&signer, &mut ctx.store, body.clone(), f.now)
+        .await
+        .unwrap();
+    drop(ctx);
+    let mut receipt = ReceiptPreimage {
+        protocol: ReceiptProtocol::V1,
+        job_hash: String::new(),
+        offer_id: id.clone(),
+        amount: 0,
+        unit: "sat".into(),
+        buyer_pubkey: buyer.clone(),
+        seller_pubkey: seller.clone(),
+        delivery_integrity_hash: String::new(),
+        delivery_kind: "inline".into(),
+        exec_metadata_commitment: EXEC_METADATA_COMMITMENT_EMPTY.into(),
+        creq_hash: None,
+    };
+    privacy::bind_receipt(&home, &seller, &id, &mut receipt, Some("42")).unwrap();
+    assert_eq!(receipt.delivery_integrity_hash, signed.commitment());
+    let sig = signer
+        .sign_receipt_hash(receipt.digest_hex())
+        .await
+        .unwrap()
+        .unwrap();
+    let draft = gateway::inline_result_draft(
+        &id,
+        &buyer,
+        "text/markdown",
+        0,
+        &receipt.job_hash,
+        &sig,
+        "42",
+        &[],
+    );
+    let result = privacy::project(&home, &seller, &id, draft.clone(), None).unwrap();
+    assert!(result.content.is_empty());
+    let event = sign(result).await;
+    assert_eq!(
+        wire::validate_private(&event, &Policy::from_home(&home).unwrap().host)
+            .unwrap()
+            .get("content-commitment"),
+        Some(signed.commitment())
+    );
+    let mut changed = draft;
+    changed.content = "43".into();
+    assert!(privacy::project(&home, &seller, &id, changed, None).is_err());
+    assert!(privacy::bind_receipt(&home, &seller, &id, &mut receipt, Some("43")).is_err());
+    let mut ordinary =
+        crate::private_content::store::ContentStore::open(&tmp.path().join("plain.db")).unwrap();
+    ordinary
+        .prepare_once(&format!("answer:{id}"), body.clone())
+        .unwrap();
+    assert!(binding
+        .prepare_private_answer(&signer, &mut ordinary, body, f.now)
+        .await
+        .is_err());
+}

@@ -140,7 +140,16 @@ impl ContentContext {
             dispatch,
             &self.policy.host,
         )?;
-        self.store.prepare_once(intent, proposed.body().clone())
+        let mut body = proposed.body().clone();
+        // Only a locally pre-signed first answer may supply a nested event.
+        // Never copy the rest of the stored body: prepare_once compares the
+        // newly derived selection, recipients, text and dispatch atomically.
+        if kind == ContentType::Answer && intent == format!("answer:{}", offer.id.to_hex()) {
+            if let Some(saved) = self.store.saved_intent(intent)? {
+                body.buzz_reply_v1 = saved.body().buzz_reply_v1.clone();
+            }
+        }
+        self.store.prepare_once(intent, body)
     }
     pub fn enqueue(
         &mut self,
