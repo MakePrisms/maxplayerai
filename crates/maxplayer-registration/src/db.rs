@@ -649,6 +649,11 @@ pub async fn cleanup(db: &PgPool, now: DateTime<Utc>) -> Result<u64> {
             "DELETE FROM team_invite_links WHERE expires_at < $1",
             TimeDelta::days(30),
         ),
+        // docs/specs/maxplayer-report.md §6, whatever their triage status.
+        (
+            "DELETE FROM reports WHERE created_at < $1",
+            TimeDelta::days(crate::report::RETENTION_DAYS),
+        ),
     ] {
         n += sqlx::query(sql)
             .bind(now - age)
@@ -657,6 +662,77 @@ pub async fn cleanup(db: &PgPool, now: DateTime<Utc>) -> Result<u64> {
             .rows_affected();
     }
     Ok(n)
+}
+
+// ---------------------------------------------------------------- bug reports
+
+/// Store a report. The payload goes in as text and is cast to JSONB in SQL, so sqlx needs no
+/// `json` feature.
+pub async fn insert_report(
+    db: &PgPool,
+    id: &str,
+    pubkey: &str,
+    payload: &serde_json::Value,
+    fingerprint: Option<&str>,
+    now: DateTime<Utc>,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO reports (id, pubkey, created_at, status, payload, fingerprint) \
+         VALUES ($1, $2, $3, 'new', $4::text::jsonb, $5)",
+    )
+    .bind(id)
+    .bind(pubkey)
+    .bind(now)
+    .bind(payload.to_string())
+    .bind(fingerprint)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct ReportRow {
+    pub id: String,
+    pub pubkey: String,
+    pub created_at: DateTime<Utc>,
+    pub status: String,
+    pub fingerprint: Option<String>,
+    pub payload: serde_json::Value,
+}
+
+/// Up to `limit` reports with an id after `after` (all of them when `None`), oldest first.
+pub async fn reports_after(db: &PgPool, after: Option<&str>, limit: i64) -> Result<Vec<ReportRow>> {
+    let rows = sqlx::query(
+        "SELECT id, pubkey, created_at, status, fingerprint, payload::text AS payload FROM reports \
+         WHERE ($1::text IS NULL OR id > $1) ORDER BY id LIMIT $2",
+    )
+    .bind(after)
+    .bind(limit)
+    .fetch_all(db)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let payload: String = r.try_get("payload")?;
+            Ok(ReportRow {
+                id: r.try_get("id")?,
+                pubkey: r.try_get("pubkey")?,
+                created_at: r.try_get("created_at")?,
+                status: r.try_get("status")?,
+                fingerprint: r.try_get("fingerprint")?,
+                payload: serde_json::from_str(&payload)?,
+            })
+        })
+        .collect()
+}
+
+/// Set a report's triage status. `false` = no such report.
+pub async fn set_report_status(db: &PgPool, id: &str, status: &str) -> Result<bool> {
+    let r = sqlx::query("UPDATE reports SET status = $2 WHERE id = $1")
+        .bind(id)
+        .bind(status)
+        .execute(db)
+        .await?;
+    Ok(r.rows_affected() == 1)
 }
 
 // ---------------------------------------------------------------- team invite links

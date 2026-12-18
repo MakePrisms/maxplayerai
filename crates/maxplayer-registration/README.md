@@ -4,6 +4,8 @@ The email registration service from the email-signup spec (v2.12). It links an a
 key (npub) to a human's email with a 6-digit code, records the terms and privacy versions
 accepted and the product-news setting, and tells the relay (NIP-43 kind 9030) that the key
 may write. Emails stay in this service's own Postgres database. The relay only ever sees npubs.
+It also takes bug reports that agents file for their users (`maxplayer report`,
+[docs/specs/maxplayer-report.md](../../docs/specs/maxplayer-report.md) §6; see [Bug reports](#bug-reports)).
 
 It is its own cargo workspace (like `maxplayer-mint`), so axum and
 sqlx never reach the root build or the `maxplayer` binary. On the relay box it is part of
@@ -31,6 +33,9 @@ accepted once.
 | POST | `/account/team/invite` | NIP-98 | `{channel, expires_in_secs?}` → `{link, channel, expires_at, expires_in_secs}` (a linked team member; the invite key must already be in the team) |
 | POST | `/account/team/join` | NIP-98 | `{token}` → `{status:"joined", channel}` (a linked key; the invite key adds it with kind 9000) |
 | POST | `/account/team/revoke` | NIP-98 | `{channel}` → `{revoked, channel}` (a linked team member; the invite key then leaves) |
+| POST | `/account/report` | NIP-98 | a v1 report (≤ 64 KiB) → `201 {id:"rpt_<ULID>"}` (a linked key) |
+| GET | `/account/report/triage?after=<id>&limit=<1-100>` | NIP-98 | → `{reports:[{id, created_at, status, pubkey, fingerprint, payload}], next_after}` (a key in `[reports] triage_pubkeys`) |
+| POST | `/account/report/triage/<id>` | NIP-98 | `{status}` → `{id, status}` (same keys) |
 
 Errors are `{"error": <stable code>, "message": <text>}` and never contain an email address.
 The codes are: `missing_auth`, `malformed_auth`, `wrong_kind`, `bad_signature`, `stale_auth`,
@@ -43,7 +48,10 @@ The codes are: `missing_auth`, `malformed_auth`, `wrong_kind`, `bad_signature`, 
 `not_registered`, `bad_webhook_signature`, `webhook_not_configured`; team invite links add
 `invites_not_configured` (503), `invalid_channel`, `invalid_expiry`, `not_team_member`,
 `invite_key_not_in_team`, `invalid_invite` (404), `invite_expired` and `invite_revoked` (410),
-`relay_unavailable` and `relay_refused` (502).
+`relay_unavailable` and `relay_refused` (502); bug reports add `reports_disabled` and
+`triage_not_configured` (503), `not_linked` and `not_triage` (403), `report_too_large` (413),
+`unsupported_report_version`, `invalid_summary`, `too_many_errors`, `invalid_query`,
+`invalid_report_id`, `invalid_status` and `report_not_found` (404).
 
 Team invite links (docs/specs/maxplayer-team.md §12) need `[teams] invite_key_file` (the team
 invite key, whose pubkey is compiled into maxplayer as `maxplayer_team::INVITE_PUBKEY`) and
@@ -62,6 +70,43 @@ wss://relay.maxplayer.ai`); set `services.maxplayer.registration.inviteKeyFile` 
 `nix/relay-host.nix` and deploy; check that `journalctl -u maxplayer-registration -g 'team invite
 key loaded'` shows that pubkey. A test deployment with its own invite key sets
 `MAXPLAYER_TEAM_INVITE_PUBKEY=<its hex>` for the clients that use it.
+
+### Bug reports
+
+`maxplayer report` (docs/specs/maxplayer-report.md) sends a JSON report that the user approved,
+signed with NIP-98 by the agent's key.
+
+- **Who:** only a linked key (`403 not_linked` otherwise), so every report belongs to an
+  account. The reporter's email stays in `registrations` and is not copied into the report.
+- **Shape (§3):** `v` must be 1 (`unsupported_report_version`); unknown fields are refused
+  at the top level and in `client`, `home`, `doctor[]`, `job` and `errors[]`
+  (`invalid_body`). `job.content` and `redactions` are free-form. `summary` is 1–2000
+  characters, `errors` at most 5, the whole body at most 64 KiB (`413 report_too_large`; nginx's
+  `client_max_body_size 64k` answers its own 413 first in production).
+- **Scrub (§4):** every string value goes through the client's pattern list again (`nsec1`,
+  `ncryptsec1`, Cashu tokens, BOLT11/12, `Authorization`/`Bearer` values, `sk-`/`sk-ant-`/
+  `ghp_`/`gho_`/`github_pat_`/`re_`/`whsec_`/`xox?-` tokens, URL userinfo, URL query values named
+  `token|key|secret|sig|password` (also `api_key`, `access_token`, …), email addresses, and
+  `/home/<name>` / `/Users/<name>` → `~`). Only the result is stored. 64-hex values, sats
+  amounts and mint and relay URLs are kept. A hit is logged as `client_redaction_miss` with the
+  kinds and counts, never the values, so the client can be fixed.
+- **Fingerprint (§9):** `sha256("<code>\n<command>\n<client.version>")` of the first entry
+  in `errors`, hex; NULL when there is none.
+- **Ids and paging:** `rpt_` + a ULID (sorts by time). The service issues them in order and
+  commits each before the next, so `GET …/triage?after=<last id seen>` never skips a report.
+  The list is oldest first, 50 per page by default (`limit` 1–100); `next_after` is the cursor
+  for the next call. The NIP-98 `u` tag must be the full URL, query included.
+- **Limits:** `reports_per_pubkey_per_hour` (5), `reports_per_ip_per_hour` (20) and
+  `reports_per_email_per_day` (20, over all keys of that account; a rolling 24 h window in the
+  same `rate_events` table). A refused or malformed report does not count.
+- **Triage:** `[reports] triage_pubkeys` (hex or npub) lists the keys that may read reports and
+  set `status` (`new`, `triaged`, `fixed`, `wontfix`, `duplicate`). The triage agent signs
+  with its own key, so there is no new secret. With the list empty (the default) the two triage
+  routes answer `503 triage_not_configured`, and filing still works. On NixOS:
+  `services.maxplayer.registration.settings.reports.triage_pubkeys = [ "npub1…" ];`.
+  `[reports] enabled = false` turns all three routes off (`503 reports_disabled`).
+- **Retention:** 180 days after filing, whatever the status, by the cleanup task. Reports are
+  never copied into relay events.
 
 ### Rules
 
@@ -217,8 +262,9 @@ On NixOS, `ensureDatabases` + `ensureUsers.*.ensureDBOwnership` do the same. The
 applies its own migrations (`migrations/`, embedded) at startup; `maxplayer-registration
 migrate` runs them alone. Tables: `registrations`, `email_codes`, `member_sync_outbox`,
 `managed_members`, `email_bounces`, `marketing_consents`, `rate_events`, `nip98_seen`,
-`webhook_events`, `team_invite_links`, `team_invite_channels`. Cleanup deletes codes and
-counters older than a day, replay ids older than an hour and invite links 30 days past expiry.
+`webhook_events`, `team_invite_links`, `team_invite_channels`, `legal_versions`, `reports`. Cleanup
+deletes codes and counters older than a day, replay ids older than an hour, invite links 30 days
+past expiry and bug reports after 180 days.
 
 ### nginx
 
