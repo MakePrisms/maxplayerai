@@ -1,4 +1,5 @@
-// Operator-pinned, expiring pilot catalog. No private keys or network clients.
+// Operator-pinned, expiring pilot catalog. Network pairing only in an explicitly packaged live build.
+const endpoint = /* PAIR */ null;
 const catalog = /* PINNED */ [];
 export const inject = ["react", "pages", "relay"];
 const hex = /^[0-9a-f]{64}$/;
@@ -141,12 +142,62 @@ export function choices(list, e) {
     .filter((c) => eligible(list, c) && (!e.enabled || approved(e, c.id)))
     .sort((a, b) => safeName(a).localeCompare(safeName(b)));
 }
+// No question text, channel names, signing keys or Buzz credentials.
+export function pairing(host, url, code) {
+  return async (phase, e, check) => {
+    check();
+    requireState(
+      host?.request && /^[a-f0-9]{32}$/.test(code),
+      "Enter your pilot pairing code in Desktop.",
+    );
+    const { origin, viewer, channel, key, handle, until } = e;
+    const body = JSON.stringify({
+      phase,
+      origin,
+      viewer,
+      channel,
+      key,
+      handle,
+      until,
+    });
+    let result;
+    try {
+      result = await host.request({
+        url: url + "/pair",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer " + code,
+        },
+        body,
+        timeoutMs: 25000,
+      });
+    } catch {
+      throw new PilotError(
+        "Seller unavailable. Check channel membership before retrying.",
+      );
+    }
+    check();
+    if (result?.status === 403)
+      throw new PilotError("Pairing refused. Check the code and community.");
+    if (result?.status === 409)
+      throw new PilotError(
+        "Check Membership → Add directly (Member) with the expert key under Verify identity. Community access may include default channels. Then retry.",
+      );
+    requireState(
+      result?.status === 200 && result.body === body,
+      "Seller did not confirm. Check channel membership and retry.",
+    );
+  };
+}
+
 export async function configure(
   relay,
   captured,
   e,
   remove = false,
   access = "private",
+  pair,
 ) {
   const isPublic = access === "public";
   const grant = isPublic ? "member" : "writer";
@@ -236,6 +287,19 @@ export async function configure(
       );
       return a.authority.roles[key];
     }
+    if (pair) {
+      requireState(
+        access === "private" && e.scope === "active",
+        "Automatic setup currently supports private channels only.",
+      );
+      const before = await role();
+      requireState(
+        before === undefined || before === grant,
+        "Check existing seller role.",
+      );
+      await pair("check", e, check);
+      check();
+    }
     if ((await role()) === undefined) {
       check();
       await m.run(
@@ -265,6 +329,16 @@ export async function configure(
       "Expert must have " + label + ". No roles were overwritten.",
     );
     check();
+    if (pair) {
+      await pair("listen", e, check);
+      check();
+      unique(await definitions());
+      requireState(
+        (await role()) === grant,
+        "Expert access changed before save.",
+      );
+      check();
+    }
     await receipt(w, w.save({ channelId: id, yaml }), check);
     requireState(
       (await definitions()).some((x) => x.yaml === yaml),
@@ -456,6 +530,9 @@ export function apply(ctx) {
                 route,
                 selection.remove,
                 c.visibility,
+                endpoint
+                  ? pairing(ctx.host, endpoint, selection.code)
+                  : undefined,
               );
               results.push(name + ": " + result);
             } catch (err) {
@@ -641,11 +718,32 @@ export function apply(ctx) {
               ? "Only your matching rules will be removed. Revoke channel access separately in Manage members."
               : "Only the selected channels on " +
                   origin +
-                  ". Confirm the seller is enrolled here. Experts can post without being tagged." +
+                  (endpoint
+                    ? ". Setup sends this community address, your public key, selected channel IDs, expert identity and deadline to " +
+                      endpoint +
+                      ". Community admission may also grant access to default channels. Private channels only in this pilot."
+                    : ". Confirm the seller is enrolled here.") +
+                  " Experts can post without being tagged." +
                   (chosen.some((c) => c.visibility === "private")
                     ? " Private channels grant Post only, without history access."
                     : ""),
           ),
+          endpoint &&
+            !remove &&
+            h(
+              "label",
+              { style: fine },
+              "Pilot pairing code ",
+              h("input", {
+                type: "password",
+                autoComplete: "off",
+                maxLength: 32,
+                disabled: busy,
+                value: selection.code ?? "",
+                onChange: (ev) =>
+                  select({ ...selection, code: ev.target.value.trim() }),
+              }),
+            ),
           !remove &&
             publicTargets.length > 0 &&
             h(
@@ -719,7 +817,13 @@ export function apply(ctx) {
               remove ? "Remove rule" : "Enable for me",
               commit,
               true,
-              needsConsent || !e.enabled || (!remove && !live(e)),
+              (endpoint &&
+                !remove &&
+                (publicTargets.length > 0 ||
+                  !/^[0-9a-f]{32}$/.test(selection.code))) ||
+                needsConsent ||
+                !e.enabled ||
+                (!remove && !live(e)),
             ),
             button("Back", () =>
               select({

@@ -4,7 +4,7 @@ import { valid, validSeller } from "./plugin.js";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 const src = fileURLToPath(new URL(".", import.meta.url));
-const [input, dir] = process.argv.slice(2);
+const [input, dir, endpoint] = process.argv.slice(2);
 const rows = JSON.parse(fs.readFileSync(input, "utf8"));
 const keys = new Set(),
   names = new Set();
@@ -40,11 +40,38 @@ for (const row of rows) {
   names.add(handle);
 }
 const icon = fs.readFileSync(join(src, "../../web/app/public/favicon-192.png"));
-const js = fs
+const manifest = JSON.parse(
+  fs.readFileSync(join(src, "manifest.json"), "utf8"),
+);
+if (endpoint) {
+  if (
+    !/^https:\/\/[a-z0-9.-]+$/.test(endpoint) ||
+    new URL(endpoint).origin !== endpoint ||
+    rows.length !== 1 ||
+    rows[0].scope !== "active" ||
+    !rows[0].enabled
+  )
+    throw Error(
+      "Pairing requires one live portable seller and an exact HTTPS origin",
+    );
+  manifest.host = { networkOrigins: [endpoint] };
+}
+let js = fs
   .readFileSync(join(src, "plugin.js"), "utf8")
   .replace("PINNED_LOGO", "data:image/png;base64," + icon.toString("base64"))
   .replace("/* PINNED */ []", () => JSON.stringify(rows));
+if (endpoint)
+  js = js
+    .replace("/* PAIR */ null", () => JSON.stringify(endpoint))
+    .replace(
+      '["react", "pages", "relay"]',
+      '["react", "pages", "relay", "host"]',
+    );
 fs.mkdirSync(dir, { mode: 0o700 });
-fs.copyFileSync(join(src, "manifest.json"), join(dir, "manifest.json"));
+fs.writeFileSync(
+  join(dir, "manifest.json"),
+  JSON.stringify(manifest, null, 2),
+  { mode: 0o600 },
+);
 fs.writeFileSync(join(dir, "plugin.js"), js, { mode: 0o600 });
 fs.writeFileSync(join(dir, "icon.png"), icon, { mode: 0o600 });

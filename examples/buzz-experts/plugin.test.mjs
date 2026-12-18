@@ -122,3 +122,32 @@ test("changed public channel fails closed at grant and before save",async()=>{
  await assert.rejects(configure({snapshot:()=>m.now},{...m.now},first,false,"public"));
  assert.deepEqual(m.writes,[]);
 });
+
+import {pairing} from './plugin.js';
+test("paired activation verifies admission before grant and seller receipt before save",async()=>{
+ const m=mock(),route={...first,scope:"active"},url="https://service.example.org";
+ const pair=pairing({request:async req=>{
+   assert.equal(req.url,url+"/pair");
+   assert.deepEqual(Object.keys(JSON.parse(req.body)),["phase","origin","viewer","channel","key","handle","until"]);
+   m.writes.push(JSON.parse(req.body).phase);
+   return {status:200,body:req.body};
+ }},url,"a".repeat(32));
+ await configure({snapshot:()=>m.now},{...m.now},route,false,"private",pair);
+ assert.deepEqual(m.writes,["check","grant","listen","save"]);
+});
+for(const mode of ["missing","stale","unconfirmed","switch","removed"]){
+ test("pairing blocks forwarding: "+mode,async()=>{
+  const m=mock(),pair=pairing({request:async({body})=>{
+    if(mode==="missing")return {status:409};
+    if(mode==="stale")return {status:200,body:"stale"};
+    if(JSON.parse(body).phase==="listen"){
+      if(mode==="switch")m.now.session={};
+      if(mode==="removed")delete m.roles[first.key];
+      if(mode==="unconfirmed")return {status:503};
+    }
+    return {status:200,body};
+  }},"https://service.example.org","a".repeat(32));
+  await assert.rejects(configure({snapshot:()=>m.now},{...m.now},{...first,scope:"active"},false,"private",pair));
+  assert.deepEqual(m.writes,["missing","stale"].includes(mode)?[]:["grant"]);
+ });
+}
