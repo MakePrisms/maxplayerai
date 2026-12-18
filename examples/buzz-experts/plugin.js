@@ -6,9 +6,20 @@ const uuid = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const title = (e) => "Maxplayer Experts · @" + e.handle;
 const pending = new Set();
 
+export function validSeller(e) {
+  return (
+    typeof e.key === "string" &&
+    typeof e.handle === "string" &&
+    hex.test(e.key) &&
+    /^[a-z][a-z0-9-]{1,30}$/.test(e.handle) &&
+    e.sats === 0 &&
+    Number.isSafeInteger(e.until) &&
+    /^\d{10}$/.test(String(e.until))
+  );
+}
 export function valid(e) {
   return (
-    /^https:\/\/[a-z0-9.-]+$/.test(e.origin) &&
+    /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/.test(e.origin) &&
     uuid.test(e.channel) &&
     (e.additionalChannels === undefined ||
       (Array.isArray(e.additionalChannels) &&
@@ -18,12 +29,8 @@ export function valid(e) {
         ) &&
         new Set(e.additionalChannels).size === e.additionalChannels.length)) &&
     hex.test(e.viewer) &&
-    hex.test(e.key) &&
     e.viewer !== e.key &&
-    /^[a-z][a-z0-9-]{1,30}$/.test(e.handle) &&
-    e.sats === 0 &&
-    Number.isSafeInteger(e.until) &&
-    /^\d{10}$/.test(String(e.until))
+    validSeller(e)
   );
 }
 export function rule(e) {
@@ -52,15 +59,37 @@ export function rule(e) {
     "",
   ].join("\n");
 }
+function activeOrigin(s) {
+  if (
+    s.status !== "ready" ||
+    s.cached ||
+    s.denied ||
+    !s.session ||
+    !hex.test(s.viewer)
+  )
+    return;
+  const suffix = ":" + s.viewer;
+  const raw =
+    s.origin ??
+    (s.scope?.endsWith(suffix) ? s.scope.slice(0, -suffix.length) : undefined);
+  if (!raw || (s.scope !== undefined && s.scope !== raw + suffix)) return;
+  const origin = raw.replace(/\/$/, "");
+  return /^https:\/\/[a-z0-9.-]+(?::[0-9]{1,5})?$/.test(origin)
+    ? origin
+    : undefined;
+}
 function matches(s, e) {
-  const origin = s.origin ?? s.scope?.split(":" + e.viewer)[0];
-  return (
-    s.status === "ready" &&
-    !s.cached &&
-    s.viewer === e.viewer &&
-    origin?.replace(/\/$/, "") === e.origin &&
-    !!s.session
-  );
+  return s.viewer === e.viewer && !!e.origin && activeOrigin(s) === e.origin;
+}
+export function bindRoute(s, e, channel) {
+  const origin = activeOrigin(s);
+  if (
+    !origin ||
+    (e.scope !== "active" && (!matches(s, e) || !approved(e, channel)))
+  )
+    return;
+  const route = { ...e, origin, viewer: s.viewer, channel };
+  if (valid(route)) return route;
 }
 class PilotError extends Error {}
 function requireState(ok, reason) {
@@ -99,7 +128,9 @@ function eligible(list, c) {
   );
 }
 const approved = (e, id) =>
-  id === e.channel || e.additionalChannels?.includes(id) === true;
+  e.scope === "active" ||
+  id === e.channel ||
+  e.additionalChannels?.includes(id) === true;
 const emptyList = () => null;
 const noSubscription = () => () => {};
 export function choices(list, e) {
@@ -290,7 +321,12 @@ export function apply(ctx) {
         [selection, select] = R.useState(null);
       const [status, set] = R.useState(null),
         [busy, wait] = R.useState(false);
-      const listings = catalog.filter((e) => valid(e) && matches(s, e));
+      const origin = activeOrigin(s);
+      const listings = catalog.filter((e) =>
+        e.scope === "active"
+          ? !!origin && s.viewer !== e.key
+          : valid(e) && matches(s, e),
+      );
       const service = listings.length ? s.session.channels : null;
       const list = R.useSyncExternalStore(
         service?.subscribeList ?? noSubscription,
@@ -310,7 +346,10 @@ export function apply(ctx) {
               )
               .sort((a, b) => a.handle.localeCompare(b.handle));
       const selected =
-        selection?.session === s.session && listings.includes(selection?.entry)
+        selection?.session === s.session &&
+        selection?.origin === origin &&
+        selection?.viewer === s.viewer &&
+        listings.includes(selection?.entry)
           ? selection.entry
           : null;
       function button(
@@ -374,7 +413,7 @@ export function apply(ctx) {
           return;
         const results = [];
         const report = (text) =>
-          set({ session: s.session, viewer: s.viewer, text });
+          set({ session: s.session, origin, viewer: s.viewer, text });
         wait(true);
         try {
           for (const c of chosen) {
@@ -389,12 +428,9 @@ export function apply(ctx) {
                   current.name === c.name,
                 "Channel changed. Review permissions.",
               );
-              const result = await configure(
-                relay,
-                s,
-                { ...selected, channel: c.id },
-                selection.remove,
-              );
+              const route = bindRoute(s, selected, c.id);
+              requireState(route, "Invalid community or channel.");
+              const result = await configure(relay, s, route, selection.remove);
               results.push(name + ": " + result);
             } catch (err) {
               results.push(
@@ -405,7 +441,8 @@ export function apply(ctx) {
                     : "Not confirmed. Check Buzz Workflows and Manage members."),
               );
               if (
-                !matches(relay.snapshot(), selected) ||
+                activeOrigin(relay.snapshot()) !== origin ||
+                relay.snapshot().viewer !== s.viewer ||
                 relay.snapshot().session !== s.session
               )
                 break;
@@ -436,7 +473,9 @@ export function apply(ctx) {
           h(
             "p",
             { style: fine },
-            "Private channels you manage. Nothing is selected by default.",
+            "Private channels you manage on " +
+              origin +
+              ". Nothing is selected by default.",
           ),
           options.length
             ? h(
@@ -552,7 +591,9 @@ export function apply(ctx) {
             { style: fine },
             remove
               ? "Only your matching rules will be removed. Remove Post only separately in Manage members."
-              : "Only the selected channels. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
+              : "Only the selected channels on " +
+                  origin +
+                  ". Confirm the seller is enrolled here before enabling. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
           ),
           !remove &&
             h(
@@ -573,7 +614,7 @@ export function apply(ctx) {
             h(
               "div",
               { style: { ...handle, marginTop: 6 } },
-              e.origin,
+              origin,
               h("br"),
               "Channel IDs: ",
               chosen.map((c) => c.id).join(", "),
@@ -657,6 +698,8 @@ export function apply(ctx) {
               select({
                 entry: e,
                 session: s.session,
+                origin,
+                viewer: s.viewer,
                 ids: [],
                 review: false,
                 remove: false,
@@ -776,12 +819,13 @@ export function apply(ctx) {
                   style: { ...fine, padding: 18, textAlign: "center" },
                 },
                 !listings.length
-                  ? "Open the approved Buzz community and account to see experts."
+                  ? "Connect to a Buzz community to see available experts."
                   : "No matching experts.",
               ),
         ),
         status?.session === s.session &&
           status?.viewer === s.viewer &&
+          status?.origin === origin &&
           status &&
           listings.length > 0 &&
           h(

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {choices,configure,rule,valid} from './plugin.js';
+import {bindRoute,choices,configure,rule,valid} from './plugin.js';
 const first={origin:"https://example.org",channel:"00000000-0000-4000-8000-000000000001",viewer:"a".repeat(64),handle:"math-lab",key:"b".repeat(64),sats:0,enabled:true,until:Math.floor(Date.now()/1000)+1200};
 const second={...first,handle:"field-notes",key:"c".repeat(64)};
 function mock(){
@@ -83,4 +83,22 @@ test("two selected channels get separate rules; stopping one leaves its sibling"
  await m.go();await m.go({...first,channel:b.id});
  assert.deepEqual(m.items.map(x=>x.channelId),[a.id,b.id]);
  await m.go(first,true);assert.deepEqual(m.items.map(x=>x.channelId),[b.id]);
+});
+test("portable seller binds to current community and account only when a channel is chosen",async()=>{
+ const {viewer,origin,channel,...seller}=first;
+ const portable={...seller,scope:"active"};
+ const m=mock();
+ const other={...m.now,origin:"https://other.example.org",viewer:"d".repeat(64)};
+ const b="00000000-0000-4000-8000-000000000099";
+ assert.deepEqual(choices({status:"ready",channels:[m.channel]},portable),[m.channel]);
+ const route=bindRoute(m.now,portable,channel);
+ assert.equal(route.origin,origin);assert.equal(route.viewer,viewer);
+ const next=bindRoute(other,portable,b);
+ assert.equal(next.origin,other.origin);assert.equal(next.channel,b);
+ assert.ok(rule(next).includes(other.viewer));assert.ok(!rule(next).includes(viewer));
+ assert.equal(bindRoute(other,first,b),undefined);
+ for(const d of [{cached:true},{denied:true},{status:"connecting"},{scope:origin+":"+other.viewer},{viewer:portable.key}])
+   assert.equal(bindRoute({...m.now,...d},portable,b),undefined);
+ m.admin.refresh=async()=>{m.now.origin=other.origin};
+ await assert.rejects(m.go(route),/changed/);assert.deepEqual(m.writes,[]);
 });

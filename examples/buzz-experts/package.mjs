@@ -1,6 +1,6 @@
 // node package.mjs /private/path/catalog.json /new/folder
 import fs from "node:fs";
-import { valid } from "./plugin.js";
+import { valid, validSeller } from "./plugin.js";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 const src = fileURLToPath(new URL(".", import.meta.url));
@@ -13,16 +13,19 @@ if (!Array.isArray(rows) || !rows.length || rows.length > 50)
 for (const row of rows) {
   const { key, handle, origin, channel, viewer, enabled, until } = row;
   if (
-    !valid(row) ||
+    (row.scope === "active"
+      ? Object.keys(row).sort().join() !==
+          "enabled,handle,key,sats,scope,until" || !validSeller(row)
+      : !valid(row) ||
+        ![key, handle, origin, channel, viewer].every(
+          (x) => typeof x === "string",
+        ) ||
+        row.additionalChannels?.includes(channel) ||
+        Object.keys(row)
+          .filter((k) => k !== "additionalChannels")
+          .sort()
+          .join() !== "channel,enabled,handle,key,origin,sats,until,viewer") ||
     typeof enabled !== "boolean" ||
-    ![key, handle, origin, channel, viewer].every(
-      (x) => typeof x === "string",
-    ) ||
-    row.additionalChannels?.includes(channel) ||
-    Object.keys(row)
-      .filter((k) => k !== "additionalChannels")
-      .sort()
-      .join() !== "channel,enabled,handle,key,origin,sats,until,viewer" ||
     (enabled &&
       (until * 1000 <= Date.now() || until * 1000 > Date.now() + 3600000)) ||
     rows.some(
