@@ -112,11 +112,20 @@ pub fn line(message: std::fmt::Arguments<'_>) -> String {
     format!("{} {message}", stamp())
 }
 
+/// Best-effort console only: an I/O error (e.g. a full log disk) must not panic the
+/// calling task and silently stop a background worker such as the delivery watcher.
+#[doc(hidden)]
+pub fn emit(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let rendered = line(message);
+    let _ = writeln!(std::io::stderr(), "{rendered}");
+}
+
 /// One operator-facing line, timestamped, to stderr. Same argument shape as `eprintln!`.
 #[macro_export]
 macro_rules! opline {
     ($($arg:tt)*) => {
-        eprintln!("{}", $crate::oplog::line(format_args!($($arg)*)))
+        $crate::oplog::emit(format_args!($($arg)*))
     };
 }
 
@@ -126,7 +135,7 @@ macro_rules! opline {
 macro_rules! opline_verbose {
     ($($arg:tt)*) => {
         if $crate::oplog::verbose_enabled() {
-            eprintln!("{}", $crate::oplog::line(format_args!($($arg)*)));
+            $crate::opline!($($arg)*);
         }
     };
 }
@@ -134,6 +143,37 @@ macro_rules! opline_verbose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run the actual macros outside libtest capture without redirecting the parent test's stderr.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn operator_logging_survives_full_stderr() {
+        const CHILD: &str = "MAXPLAYER_TEST_FULL_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            crate::opline!("watcher pass {}", 1);
+            crate::opline_verbose!("verbose pass {}", 2);
+            println!("continued after logging");
+            return;
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+        child
+            .args(["operator_logging_survives_full_stderr", "--nocapture"])
+            .env(CHILD, "1")
+            .env(VERBOSE_ENV, "1");
+
+        // A no-op logger would also survive /dev/full. Check both messages on a healthy pipe.
+        let healthy = child.output().unwrap();
+        assert!(healthy.status.success());
+        let stderr = String::from_utf8(healthy.stderr).unwrap();
+        let messages: Vec<_> = stderr.lines().filter_map(split_stamp).map(|(_, msg)| msg).collect();
+        assert_eq!(messages, ["watcher pass 1", "verbose pass 2"]);
+
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let output = child.stderr(full).output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && stdout.contains("continued after logging"), "{stdout}");
+    }
 
     #[test]
     fn stamp_is_a_utc_date_time() {
