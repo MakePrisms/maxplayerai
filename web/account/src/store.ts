@@ -131,11 +131,15 @@ export function retire(state: PushState): void {
   // Keep the short-lived click marker so a cold launch can reject a stale hash.
 }
 
+export async function readPushState(idb: IDBFactory) {
+  return run<PushState>(idb, "readonly", store => store.get("push"));
+}
+
 // The worker and page share this record even if WebKit drops the Client
 // message. The enabling page holds the installation ID in memory. Never
 // resume another page's attempt or carry a proof across account changes.
 export async function pendingProof(idb: IDBFactory, installation: string, client: string, epoch: number) {
-  const state = await run<PushState>(idb, "readonly", store => store.get("push"));
+  const state = await readPushState(idb);
   const p = state?.pending;
   if (state?.epoch !== epoch || !p || p.installation !== installation ||
       p.client !== client || p.expires <= Date.now()) throw new Error("Registration expired");

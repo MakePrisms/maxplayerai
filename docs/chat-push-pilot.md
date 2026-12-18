@@ -32,8 +32,11 @@ Use a dedicated HTTPS test origin, test accounts and a non-production relay for 
    forwarded IP headers. Verify GET /v1/chat/push/key returns enabled and the public
    key, never the private key. Build web/account with WEB_CHAT_PUSH=1.
 4. Open /chat, allow the new worker to activate, enable notifications and expect
-   a visible confirmation. Send a test. From a second member, send plain text
-   (quiet), a picker mention (notify) and a direct reply (notify). Test with chat
+   one setup banner and an enabled state. The updated relay defaults new subscriptions
+   from the updated PWA to All messages. Older clients or relays keep the legacy
+   mentions default for initial teams. Existing preferences are not migrated.
+   From a second member send plain text (notify); switch to Mentions & replies,
+   then send plain text (quiet), a picker mention (notify) and a direct reply (notify). Test with chat
    closed, focused at latest, scrolled up, muted and in All messages mode.
    Check tap destination and draft preservation. Test logout, account switch,
    revoked OS permission, membership removal and a second device. Repeat on

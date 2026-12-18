@@ -1,4 +1,4 @@
-import { pushState } from "../src/store.ts";
+import { pushState, readPushState } from "../src/store.ts";
 
 // The build injects only static files and their digests. No runtime cache writes.
 const shell = __CHAT_SHELL__;
@@ -47,8 +47,29 @@ function chatClient(client) {
   return url.origin === self.location.origin && url.pathname === "/chat";
 }
 
+const title = "Maxplayer";
+
 function neutral() {
-  return self.registration.showNotification("Open Maxplayer", { tag: "chat", renotify: false });
+  return self.registration.showNotification(title, { body: "Open Maxplayer", tag: "chat", renotify: false });
+}
+
+async function setupConfirmed(installation, generation) {
+  // Show one banner only. The page installs active only after signed /confirm.
+  let timer;
+  const check = async () => {
+    for (let attempt = 0; attempt < 8; attempt++) {
+      await new Promise(resolve => setTimeout(resolve, 200));
+      const state = await readPushState(indexedDB);
+      if (state?.active?.generation === generation) return true;
+      if (state?.pending?.installation !== installation) return false;
+    }
+    return false;
+  };
+  try {
+    return await Promise.race([check(), new Promise(resolve => {
+      timer = setTimeout(() => resolve(false), 2000);
+    })]);
+  } finally { clearTimeout(timer); }
 }
 
 async function display(data) {
@@ -64,25 +85,29 @@ async function display(data) {
       return p.client;
     });
     if (!id) return neutral();
-    await self.registration.showNotification("Maxplayer Chat", {
-      body: "Setting up notifications. No need to tap.", tag: "chat-confirm", renotify: false,
-    });
-    // Fast path, also needed by older pages still waiting for a message.
-    try {
+    // Deliver the proof first. Never hold the required visible notification
+    // open for a slow signer, a suspended page or a stalled client lookup.
+    const notifyClient = async () => {
       const client = await self.clients.get(id);
       if (client && chatClient(client)) client.postMessage({ type: "chat-confirm", installation, generation, challenge });
-    } catch { /* The page can still read the pending proof. */ }
+    };
+    void notifyClient().catch(() => {}); // pending proof remains available
+    const enabled = await setupConfirmed(installation, generation);
+    await self.registration.showNotification(title, {
+      body: enabled ? "Notifications now enabled!" : "Finish setup in the app.",
+      tag: "chat-confirm", renotify: false,
+    });
     return;
   }
   const state = await pushState(indexedDB, s => s);
   if (state.active?.generation !== generation) return neutral();
-  if (reason === "test") return self.registration.showNotification("Maxplayer Chat", {
+  if (reason === "test") return self.registration.showNotification(title, {
     body: "Test notification", tag: "chat-test", renotify: false,
   });
   if (!messages.has(reason) || !uuid(team) || !hex(event)) return neutral();
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(generation + ":" + team));
   const tag = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
-  return self.registration.showNotification("Maxplayer Chat", {
+  return self.registration.showNotification(title, {
     body: messages.get(reason), tag, renotify: false, data: { generation, team, event },
   });
 }

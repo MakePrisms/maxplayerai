@@ -17,7 +17,7 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
     define: { __CHAT_SHELL__: '{"version":"a","files":{}}' },
   });
   runInNewContext(outputFiles[0].text, {
-    indexedDB, URL, TextEncoder, crypto,
+    indexedDB, URL, TextEncoder, crypto, setTimeout, clearTimeout,
     self: {
       addEventListener: (name, fn) => { handlers[name] = fn; },
       location: { origin }, registration: { showNotification: async (title, options) => { shown.push({ title, ...options }); } },
@@ -34,7 +34,8 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   assert.equal(posted.length, 0);
   await push(confirm);
   assert.equal(posted[0].challenge, "challenge");
-  assert.match(shown.at(-1).body, /No need to tap/);
+  assert.equal(shown.at(-1).title, "Maxplayer");
+  assert.equal(shown.at(-1).body, "Finish setup in the app.");
   await click(undefined, shown.at(-1).tag);
   assert.equal(focused, 1);
   assert.deepEqual(opened, []);
@@ -43,6 +44,7 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   const message = { v: 1, reason: "mention", generation, team, event: "a".repeat(64), body: "private", url: "https://untrusted.test" };
   await push(message);
   const first = shown.at(-1);
+  assert.equal(first.title, "Maxplayer");
   assert.equal(first.body, "You were mentioned");
   assert.equal(first.renotify, false);
   assert.ok(!first.tag.includes(team));
@@ -57,7 +59,8 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   assert.deepEqual(opened, [origin + "/chat#" + team]);
   await new KeyStore(indexedDB).clear();
   await push(message);
-  assert.equal(shown.at(-1).title, "Open Maxplayer");
+  assert.equal(shown.at(-1).body, "Open Maxplayer");
+  assert.ok(shown.every(n => n.title === "Maxplayer"));
   assert.equal(shown.at(-1).data, undefined);
   await click(first.data);
   assert.equal(opened.at(-1), origin + "/chat");
