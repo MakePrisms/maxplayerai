@@ -189,7 +189,7 @@ test("paired private rule separates tagged roots and replies, retaining writer",
  assert.equal(m.roles[e.key],"writer");
  const yaml=m.items[0].yaml;
  assert.match(yaml,/if: "trigger_is_reply == false"[^]*vps-ai-v1/);
- assert.match(yaml,/if: "trigger_is_reply == true"[^]*vps-channel-v1/);
+ assert.match(yaml,/if: "trigger_is_reply == true"[^]*vps-channel-v2/);
  assert.match(yaml,/str_starts_with\(trigger_text, "@math-lab "/);
  assert.doesNotMatch(yaml,/vps-thread-v1/);
 });

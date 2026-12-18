@@ -32,8 +32,7 @@ async function json(url, options) {
     redirect: "error",
     signal: AbortSignal.timeout(7000),
   });
-  const rejected = r.status === 400 && url.endsWith("/events");
-  requireOK(r.ok || rejected, r.status === 403 || r.status === 401 ? 409 : 502);
+  requireOK(r.ok, r.status === 403 || r.status === 401 ? 409 : 502);
   let data = "",
     size = 0;
   const decoder = new TextDecoder();
@@ -42,13 +41,7 @@ async function json(url, options) {
     requireOK(size <= 2 ** 20);
     data += decoder.decode(chunk, { stream: true });
   }
-  const result = JSON.parse(data + decoder.decode());
-  if (rejected) {
-    requireOK(result?.error === "invalid: root tag does not match thread ancestry", 502);
-    return { accepted: false, ancestryMismatch: true };
-  }
-  requireOK(!result?.ancestryMismatch);
-  return result;
+  return JSON.parse(data + decoder.decode());
 }
 export async function connect(origin, secret) {
   requireOK(typeof origin === "string" && hosted.test(origin));
@@ -309,7 +302,7 @@ export function pilot({
       const [version, channel, event, ...rest] = e.content.split(" ");
       const question = rest.join(" "),
         prefix = "@" + handle + " ";
-      const sharedReply = !r.threaded && version === "vps-channel-v1";
+      const sharedReply = !r.threaded && ["vps-channel-v1", "vps-channel-v2"].includes(version);
       if (
         (!sharedReply && version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1")) ||
         channel !== r.channel ||
@@ -327,17 +320,17 @@ export function pilot({
         source.thread = await resolveThread(r, event, question);
         if (!source.thread) continue;
       }
-      const nested = r.threaded && source.thread !== event;
-      // A private workflow lacks ancestry. Try the single confirmed root
-      // with the real parent; Buzz checks the pair before storing anything.
-      const candidate = sharedReply && r.answers.size === 1
+      const publicFollowup = r.threaded && source.thread !== event;
+      // Buzz renders the reply marker as the immediate parent. Always
+      // target the conversation root, never the follow-up itself.
+      // Post only DMs omit ancestry. Only v2 opts into a shared destination;
+      // older workflows retain channel-level delivery without a verified match.
+      const anchor = sharedReply && version === "vps-channel-v2" && r.answers.size === 1
         ? r.answers.keys().next().value : undefined;
-      const thread = nested ? source.thread : candidate;
-      const channelTags = [["h", channel], ["p", r.viewer]];
-      const tags = sharedReply && !candidate ? channelTags : [
+      const parent = sharedReply ? anchor : (source.thread ?? event);
+      const tags = [
         ["h", channel],
-        ...(thread ? [["e", thread, "", "root"]] : []),
-        ["e", event, "", "reply"],
+        ...(parent ? [["e", parent, "", "reply"]] : []),
         ["p", r.viewer],
       ];
       r.seen.add(event);
@@ -352,7 +345,7 @@ export function pilot({
           const answer = await execute({ source, viewer: r.viewer, prompt });
           // A settled second turn consumes this two-turn session, even
           // if the subsequent Buzz publish needs reconciliation.
-          if (nested) r.answers.delete(source.thread);
+          if (publicFollowup) r.answers.delete(source.thread);
           requireOK(
             typeof answer === "string" &&
               answer.trim() &&
@@ -371,15 +364,12 @@ export function pilot({
           requireOK(
             reply.kind === 9 &&
               reply.pubkey === key &&
-              (exact(reply, tags) || (candidate && exact(reply, channelTags))) &&
+              exact(reply, tags) &&
               verifyEvent(reply),
           );
           signed = reply;
           return reply.id;
         },
-        fallback: candidate ? () => JSON.stringify(finalizeEvent({
-          created_at: now(), kind: 9, tags: channelTags, content: signed.content,
-        }, secret)) : undefined,
         publish: async (body) => {
           await admitted(r);
           await member(r);
@@ -387,7 +377,7 @@ export function pilot({
           return r.client.publish(body);
         },
       });
-      if (!sharedReply && !nested && result === "confirmed")
+      if (!sharedReply && !publicFollowup && result === "confirmed")
         r.answers.set(event, { id: signed.id, at: signed.created_at });
       report({ result });
     }

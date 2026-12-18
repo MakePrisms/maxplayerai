@@ -107,11 +107,13 @@ reply to the root or directly to the expert answer. Unknown threads,
 unsupported marker layouts and missing events do not start jobs. No fallback
 to the most recent conversation. Private Post only cannot fetch the original event. The paired private
 workflow uses Buzz's reply flag to select one of two DM templates. Tagged
-top-level questions receive threaded answers. For a tagged reply the
-listener tries its sole confirmed root with the actual reply as parent.
-Buzz checks ancestry before storage. Without a candidate, or on an explicit
-first-attempt ancestry mismatch, the answer goes to the channel top level,
-visible to everyone in the channel. Never switch on timeout or replay. Both share the same two-turn session per relay, channel,
+top-level questions receive threaded answers. All replies target the original
+question directly, never a child message. In private channels the v2 workflow
+uses the sole confirmed question in the shared session as the destination,
+even for tags from another thread. This is not proof of incoming ancestry.
+With zero or multiple confirmed questions, or a legacy v1 follow-up, the
+answer goes to the channel top level. Never redirect on rejection, timeout
+or replay. Private turns share the same two-turn session per relay, channel,
 viewer and expert, even across different threads. No untagged conversation
 is included. Replace old workflows to enable this behavior.
 
@@ -119,4 +121,4 @@ To test isolation set `attempts: 3` alongside `publicThreads: true` (three
 attempts shared across the entire listener, default two). Ask two separate
 top-level questions, wait for each answer, then tag the expert in the first
 thread. Verify the first job advances and the signed reply has the first
-root and the new message as parent. Remove the rule and membership afterward.
+root as its only reply marker. Remove the rule and membership afterward.

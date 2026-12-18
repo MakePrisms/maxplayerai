@@ -65,7 +65,7 @@ export function rule(e, threaded = false, shared = false) {
       '    if: "trigger_is_reply == true"',
       "    action: send_dm",
       '    to: "' + e.key + '"',
-      '    text: "vps-channel-v1 {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
+      '    text: "vps-channel-v2 {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
     ] : []),
     "",
   ].join("\n");
@@ -822,7 +822,7 @@ export function apply(ctx) {
                   ? "Tagged posts and thread replies are forwarded. " +
                     (publicTargets.length ? "Public: repeat the tag in a thread to continue its session. " : "") +
                     (chosen.some(c => c.visibility === "private")
-                      ? "Private: your questions share one session per expert and channel. Replies stay in the thread when Buzz confirms the match. Otherwise answers may appear at the top level, visible to the whole channel. "
+                      ? "Private: your questions share one session per expert and channel. Tagged follow-ups go under your one answered question, even if you tag from another thread. Otherwise answers appear at the channel top level. "
                       : "")
                   : "Only top-level messages are forwarded. Questions in each channel share a pilot session. ") +
                 "Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. No payment.",

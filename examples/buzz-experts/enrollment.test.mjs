@@ -323,7 +323,8 @@ for (const nested of [false, true]) {
     assert.deepEqual(f.jobs.map(j=>j.source.thread), [a,b,a]);
     const reply = JSON.parse(f.sent.at(-1));
     assert(verifyEvent(reply));
-    assert.deepEqual(reply.tags.slice(1,3), [["e",a,"","root"],["e",event,"","reply"]]);
+    assert.equal(f.jobs[2].source.event, event);
+    assert.deepEqual(reply.tags.filter(t=>t[0]==="e"), [["e",a,"","reply"]]);
   });
 }
 test("unknown, mismatched, stale, tampered, self and private replies cannot run", async t => {
@@ -346,14 +347,14 @@ test("unknown, mismatched, stale, tampered, self and private replies cannot run"
   assert.equal(f.reports.at(-1).status,412);
 });
 
-test("private tagged follow-up shares session and tries the confirmed root", async t => {
+test("private tagged follow-up shares session and stays flat under the original question", async t => {
   const f = await fixture(t);
   await f.listen();
   await f.p.tick();
   const first = JSON.parse(f.sent.at(-1));
   assert.equal(first.tags[1][3], "reply");
   const follow = text => f.sign(9, f.data[9][0].tags,
-    "vps-channel-v1 " + f.input.channel + " " + "e".repeat(64) + " " + text);
+    "vps-channel-v2 " + f.input.channel + " " + "e".repeat(64) + " " + text);
   f.data[9] = [follow("untagged"), follow("@other hi")];
   await f.p.tick();
   assert.equal(f.jobs.length, 1);
@@ -368,41 +369,49 @@ test("private tagged follow-up shares session and tries the confirmed root", asy
   assert.equal(f.sent.length, 3); // first answer retried once
   const reply = JSON.parse(f.sent.at(-1));
   assert(verifyEvent(reply));
-  assert.deepEqual(reply.tags, [["h",f.input.channel],["e",first.tags[1][1],"","root"],
-    ["e","e".repeat(64),"","reply"],["p",f.input.viewer]]);
+  assert.equal(f.jobs[1].source.event, "e".repeat(64));
+  assert.deepEqual(reply.tags, [["h",f.input.channel],["e","f".repeat(64),"","reply"],["p",f.input.viewer]]);
+  assert.deepEqual(reply.tags, first.tags);
 });
 
-for (const lost of [false,true]) test("private ancestry rejection after timeout="+lost,async t=>{
+for (const roots of [0,1,2]) test("private channel fallback with "+roots+" roots (one uses legacy workflow)", async t => {
+  const f = await fixture(t);
+  const p = pilot({...f.config, publicThreads:true, attempts:3});
+  await p.pair({...f.input,phase:"listen"});
+  const {tags,content} = f.data[9][0];
+  if (roots) await p.tick();
+  if (roots===2) {
+    f.data[9]=[f.sign(9,tags,content.replace("f".repeat(64),"b".repeat(64)))];
+    await p.tick();
+  }
+  const version = roots===1 ? "vps-channel-v1" : "vps-channel-v2";
+  f.data[9]=[f.sign(9,tags,version+" "+f.input.channel+" "+"e".repeat(64)+" @alpha river?")];
+  await p.tick();
+  assert.equal(f.jobs.length, roots+1);
+  assert.deepEqual(JSON.parse(f.sent.at(-1)).tags,[["h",f.input.channel],["p",f.input.viewer]]);
+});
+
+for (const lost of [false,true]) test("flat follow-up never redirects after "+(lost?"timeout":"rejection"),async t=>{
   const f=await fixture(t), client=await f.config.open(), sent=[];
   const p=pilot({...f.config,open:async()=>({...client,publish:async body=>{
     const e=JSON.parse(body);
-    sent.push(e);
+    sent.push(body);
     assert(verifyEvent(e));
-    if(lost && sent.length===2) throw new DOMException("lost","TimeoutError");
-    if(e.tags.some(t=>t[3]==="root")) return {accepted:false,ancestryMismatch:true};
+    if(sent.length===2) {
+      if(lost) throw new DOMException("lost","TimeoutError");
+      return {accepted:false};
+    }
     return {accepted:true,event_id:e.id};
   }})});
   await p.pair({...f.input,phase:"listen"});
   await p.tick();
-  f.data[9]=[f.sign(9,f.data[9][0].tags,"vps-channel-v1 "+f.input.channel+" "+"e".repeat(64)+" @alpha river?")];
+  f.data[9]=[f.sign(9,f.data[9][0].tags,"vps-channel-v2 "+f.input.channel+" "+"e".repeat(64)+" @alpha river?")];
+  await p.tick();
   await p.tick();
   assert.equal(f.jobs.length,2);
-  assert.equal(sent.length,3);
-  assert.equal(sent[2].content,sent[1].content);
-  if(lost) assert.equal(sent[2].id,sent[1].id);
-  else assert.deepEqual(sent[2].tags,[["h",f.input.channel],["p",f.input.viewer]]);
-});
-
-test("only the exact pre-storage HTTP rejection permits fallback", async t=>{
- const c=await (async()=>{
-   t.mock.method(globalThis,"fetch",async()=>Response.json({self:"a".repeat(64),requires_nip_fi:false}));
-   return connect("https://example.communities.buzz.xyz",generateSecretKey());
- })();
- for(const [status,error,ok] of [[400,"invalid: root tag does not match thread ancestry",true],[400,"invalid: reply parent not found",false],[500,"invalid: root tag does not match thread ancestry",false]]){
-   globalThis.fetch.mock.mockImplementation(async()=>Response.json({error},{status}));
-   if(ok) assert.equal((await c.publish("{}")).ancestryMismatch,true);
-   else await assert.rejects(c.publish("{}"));
- }
+  assert.equal(sent.length,lost?3:2);
+  assert.deepEqual(JSON.parse(sent[1]).tags,JSON.parse(sent[0]).tags);
+  if(lost) assert.equal(sent[2],sent[1]);
 });
 
 test("public thread survives failure before a follow-up settles", async t=>{
