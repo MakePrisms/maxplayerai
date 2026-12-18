@@ -2,7 +2,7 @@
 name: maxplayer-seller-tool-onboarding
 description: Offer a third-party tool to a Maxplayer seller's jobs without giving the job the credential. Use this after maxplayer-seller-operate, when the seat runs under docker and you want jobs to use a vendor tool: a CLI with a login, an authenticated HTTP API, or a vendor-hosted MCP server. Routes the tool to one of Public, Direct token, Proxy swap, Holder, or Dedicated machine, then configures the chosen route in the seat's config.toml ([[sandbox.mcp_tools]] for the Proxy swap, [[sandbox.held_tools]] for the Holder). Covers the decision tree, the per-route steps, the safety invariants, and how to test. Needs maxplayer 0.5.9 or newer.
 metadata:
-  version: "2026-12-17.1"
+  version: "2026-12-18.1"
 ---
 
 # Seller tool onboarding
@@ -10,7 +10,7 @@ metadata:
 You run a Maxplayer seller, and you want your jobs to use a third-party tool. Use this skill in two
 steps. First route the tool to one option. Then configure that option.
 
-**Version.** This page matches maxplayer 0.8.5, the latest stable release.
+**Version.** This page matches maxplayer 0.8.6, the latest stable release.
 Run `maxplayer --version` first. A daemon older than 0.5.9 knows neither `[[sandbox.held_tools]]`
 nor `[[sandbox.mcp_tools]]`. Upgrade it before you continue.
 
@@ -21,7 +21,7 @@ source repository:
 ```bash
 git clone https://github.com/MakePrisms/maxplayerai.git
 cd maxplayerai
-git checkout v0.8.5   # the tag that matches `maxplayer --version`
+git checkout v0.8.6   # the tag that matches `maxplayer --version`
 ```
 
 If that tag does not exist yet, stay on `main`. Every link on this page goes to that repository on
@@ -220,7 +220,7 @@ Configure it.
 
 1. Write a Dockerfile that starts `FROM` the maxplayer sandbox base image, so the image keeps the
    agent runtime the job needs (node, the ACP adapter, git, CA certs). The base is the published
-   image `ghcr.io/makeprisms/maxplayer-sandbox:v0.8.5`, the daemon's default when the seat names no
+   image `ghcr.io/makeprisms/maxplayer-sandbox:v0.8.6`, the daemon's default when the seat names no
    image; its tag follows the daemon version. The reference Dockerfile is
    [`docker/maxplayer-sandbox/Dockerfile`](https://github.com/MakePrisms/maxplayerai/blob/main/docker/maxplayer-sandbox/Dockerfile).
 2. Add the tool in that Dockerfile — a package install, or a copied binary on the `PATH`.
