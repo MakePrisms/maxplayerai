@@ -41,6 +41,7 @@ await build({
   entryPoints: { account: join(root, "src/main.ts"), chat: join(root, "src/chat-main.ts") },
   bundle: true,
   define: {
+    CONFIG_WEB_CHAT_PUSH: JSON.stringify(process.env.WEB_CHAT_PUSH === "1"),
     CONFIG_RELAY_URL: JSON.stringify(relay),
     CONFIG_REGISTRATION_URL: JSON.stringify(registration),
     CONFIG_LEGAL_VERSIONS_URL: JSON.stringify(versions),
@@ -78,5 +79,9 @@ for (const path of [
   files[path] = "sha256-" + createHash("sha256").update(readFileSync(join(dist, file))).digest("base64");
 }
 const version = createHash("sha256").update(JSON.stringify(files)).digest("hex").slice(0, 20);
-const worker = readFileSync(join(root, "scripts/chat-worker.js"), "utf8");
-writeFileSync(join(dist, "chat-worker.js"), worker.replace("__CHAT_SHELL__", JSON.stringify({ version, files })));
+await build({
+  entryPoints: [join(root, "scripts/chat-worker.js")],
+  bundle: true,
+  outfile: join(dist, "chat-worker.js"),
+  define: { __CHAT_SHELL__: JSON.stringify({ version, files }) },
+});

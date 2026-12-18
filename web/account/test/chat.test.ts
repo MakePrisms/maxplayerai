@@ -10,11 +10,11 @@ import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nost
 import * as nip19 from "nostr-tools/nip19";
 import { INVITE_PUBKEY } from "../src/teams.ts";
 import { starterId, starterTemplate } from "../src/starter.ts";
-import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
+import { ChatPage, OPENED_KEY, READ_KEY, renderText, shortNpub } from "../src/chat.ts";
 import { EXPERTS } from "../src/expert.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
-import { KeyStore } from "../src/store.ts";
+import { KeyStore, pushState } from "../src/store.ts";
 import { chatEnv, harness, submit, TOKEN, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
@@ -1556,4 +1556,33 @@ test("installed chat: background time does not trigger a banner; foreground retr
     assert.ok(line.hidden);
     assert.equal(h.relay.sockets.filter(s => s.authed).length, 2);
   } finally { page.stop(); }
+});
+
+test("a push opens only an already-opened member team, highlights once, preserves drafts and unread state", async () => {
+  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      ...team(relaySk, OTHER, "Unopened", [me]), msg(alice, TEAM2, "Pushed", T + 1));
+  } });
+  await h.until(() => h.qa("#compose").length > 0, "composer");
+  const box = h.q<HTMLTextAreaElement>("#compose");
+  box.value = "unfinished";
+  box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+  const generation = crypto.randomUUID();
+  const click = async (channel: string) => {
+    await pushState(h.idb, s => {
+      s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+      s.target = { generation, team: channel, event: h.relay.events.find(e => e.content === "Pushed")!.id, expires: Number.MAX_SAFE_INTEGER };
+    });
+    await (page as any).openPush(channel, generation);
+  };
+  await click(OTHER);
+  assert.ok(!h.env.local.getItem(OPENED_KEY)?.includes(OTHER));
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+  await click(TEAM2);
+  await h.until(() => h.qa(".push-target").length > 0, "push target");
+  assert.match(h.q(".push-target").textContent!, /Pushed/);
+  assert.ok(!h.env.local.getItem(READ_KEY)?.includes(TEAM2));
+  page.open(TEAM);
+  assert.equal(h.q<HTMLTextAreaElement>("#compose").value, "unfinished");
+  page.stop();
 });

@@ -816,6 +816,8 @@ export class App {
       const key = this.env.local.key(i);
       if (key?.startsWith("chat.last.") || key?.startsWith("maxplayer-expert:") || key?.startsWith("maxplayer-chat.experts:")) this.env.local.removeItem(key);
     }
+    // Never seed the next account’s notification preferences from this one.
+    this.env.local.removeItem("maxplayer-chat.opened");
     await this.store.clear();
     hintChat(this.env.doc, false);
     this.reset();

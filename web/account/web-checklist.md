@@ -50,3 +50,19 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
    help, skill copy and docs, and add the old-site notice. Keep old links and recovery
    working. For rollback switch public links back; keep both origins and registration
    active so users with keys only on the new host can still sign in and export them.
+
+## Chat Web Push pilot (opt-in only)
+
+- [ ] The default build and a build with a disabled relay have no enable
+  control. Build with `WEB_CHAT_PUSH=1` and an enabled fixed-origin relay.
+  Update from an older worker with a draft open; keep the draft, reload
+  when ready and confirm permission is requested only from Enable.
+- [ ] On iPhone Home Screen, Android Chrome, Chromium desktop, Firefox and
+  Safari, close all windows and lock the device. From a second account send
+  a mention, reply, all-messages post and muted control. Record provider
+  acceptance separately from device receipt, inspect generic copy, tap into
+  the correct team, and check unread indicators and existing drafts.
+- [ ] Check focus suppression with two tabs and two devices. Scroll away and
+  verify alerts resume. Sign out offline, switch accounts and reconnect;
+  old alerts must not open the previous account’s messages. Disable rollout
+  and verify existing devices can still revoke.

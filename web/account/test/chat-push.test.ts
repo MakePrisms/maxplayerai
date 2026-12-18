@@ -1,0 +1,209 @@
+import { Window as TestWindow } from "happy-dom";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { IDBFactory } from "fake-indexeddb";
+import { generateSecretKey } from "nostr-tools/pure";
+import { localSigner } from "../src/signer.ts";
+import { KeyStore, pushState, drainPush } from "../src/store.ts";
+import { ChatPush, registerPush, reportFocus, supportHint } from "../src/chat-push.ts";
+import { payloadHash } from "../src/nip98.ts";
+
+const key = { enabled: true, key_id: "v1", key: Buffer.from([4, ...new Uint8Array(64)]).toString("base64url") };
+const generation = crypto.randomUUID();
+const team = crypto.randomUUID();
+const signer = localSigner(generateSecretKey());
+const ctx = {
+  epoch: 0, signer, relay: "https://relay.maxplayer.ai", standalone: false,
+  current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {},
+};
+
+function browser() {
+  const db = new IDBFactory();
+  const sw = new EventTarget();
+  let sub: object | undefined;
+  let closed = false;
+  const reg = {
+    active: new EventTarget(),
+    getNotifications: async () => [{ close() { closed = true; } }],
+    pushManager: {
+      getSubscription: async () => sub,
+      subscribe: async (opts: PushSubscriptionOptions) => {
+        assert.equal(opts.userVisibleOnly, true);
+        return sub = {
+          unsubscribe: async () => { sub = undefined; return true; },
+          toJSON: () => ({ endpoint: "https://push.invalid/test", keys: { auth: "secret", p256dh: "public" } }),
+        };
+      },
+    },
+  } as unknown as ServiceWorkerRegistration;
+  Object.assign(sw, { getRegistration: async () => reg });
+  Object.defineProperty(globalThis, "navigator", { configurable: true, value: { serviceWorker: sw } });
+  Object.assign(globalThis, { indexedDB: db, Notification: { permission: "granted" } });
+  const calls: { path: string; body: Record<string, unknown> }[] = [];
+  let offline = false;
+  let mismatch = false;
+  globalThis.fetch = async (input, init) => {
+    const path = String(input).split("/").at(-1)!;
+    const body = JSON.parse(String(init?.body));
+    calls.push({ path, body });
+    if (offline) throw Error();
+    const auth = new Headers(init?.headers).get("Authorization");
+    if (path === "focus" || path === "revoke") {
+      assert.equal(auth, null);
+      return Response.json({ ok: true });
+    }
+    const tags = JSON.parse(Buffer.from(auth!.slice(6), "base64").toString()).tags;
+    assert.deepEqual(tags.slice(0, 3), [
+      ["u", ctx.relay + input], ["method", "POST"], ["payload", payloadHash(new TextEncoder().encode(String(init?.body)))],
+    ]);
+    if (path === "register") {
+      assert.deepEqual(body.teams, [team]);
+      sw.dispatchEvent(Object.assign(new Event("message"), { source: reg.active, data: {
+        type: "chat-confirm", installation: body.installation, generation, challenge: "proof",
+      } }));
+      return Response.json({ generation: mismatch ? crypto.randomUUID() : generation });
+    }
+    assert.deepEqual(body, { generation, challenge: "proof" });
+    return Response.json({ generation, token: "revoke", focus_token: "focus", revision: 1, modes: { [team]: "muted" } });
+  };
+  return { db, reg, calls, closed: () => closed, offline: (v: boolean) => { offline = v; }, mismatch: () => { mismatch = true; } };
+}
+
+test("iOS outside standalone has install instructions, other unsupported clients can still chat", () => {
+  assert.match(supportHint({ userAgent: "iPhone" } as Navigator, false), /Add to Home Screen/);
+  assert.match(supportHint({ userAgent: "iPhone" } as Navigator, true), /still use chat/);
+});
+
+test("worker proof before register returns, NIP-98 exact bytes, focus ownership, offline sign-out and retry", async () => {
+  const b = browser();
+  const confirmed = await registerPush(ctx, b.reg, key, "client");
+  assert.equal(confirmed.modes[team], "muted");
+  assert.equal(JSON.stringify(await pushState(b.db, s => s)).includes("secret"), false);
+  await reportFocus("a", generation, team);
+  await reportFocus("b", generation, team);
+  await reportFocus("a", generation, null);
+  await reportFocus("b", generation, null);
+  assert.deepEqual(b.calls.filter(c => c.path === "focus").map(c => c.body.team), [team, team, null]);
+  b.offline(true);
+  await new KeyStore(b.db).clear();
+  await drainPush(b.db);
+  const state = await pushState(b.db, s => s);
+  assert.equal(state.active, undefined);
+  assert.deepEqual(state.revoke, [{ generation, token: "revoke" }]);
+  assert.equal(b.closed(), true);
+  assert.equal(await b.reg.pushManager.getSubscription(), undefined);
+  b.offline(false);
+  await drainPush(b.db);
+  for (let i = 0; i < 20 && await pushState(b.db, s => s.revoke.length); i++) await new Promise(r => setTimeout(r, 5));
+  assert.deepEqual(await pushState(b.db, s => s.revoke), []);
+  await assert.rejects(registerPush(ctx, b.reg, key, "old tab"));
+});
+
+test("a mismatched challenge and a refusing extension both leave the installation off", async () => {
+  const b = browser();
+  b.mismatch();
+  await assert.rejects(registerPush(ctx, b.reg, key, "client"));
+  assert.deepEqual(b.calls.map(c => c.path), ["register"]);
+  await drainPush(b.db);
+  await assert.rejects(registerPush({ ...ctx, signer: { ...signer, kind: "extension", sign: async () => { throw Error("refused"); } } }, b.reg, key, "client"));
+  await drainPush(b.db);
+  assert.equal(await pushState(b.db, s => s.active ?? s.pending), undefined);
+  assert.equal(await b.reg.pushManager.getSubscription(), undefined);
+});
+
+test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {
+  const b = browser();
+  const win = new TestWindow();
+  let prompts = 0;
+  let outcome: NotificationPermission = "default";
+  const permission = {
+    permission: "default" as NotificationPermission,
+    requestPermission: async () => { prompts++; return permission.permission = outcome; },
+  };
+  Object.assign(globalThis, {
+    window: win, document: win.document, Notification: permission, PushManager: class {},
+    ServiceWorkerRegistration: class { showNotification() {} },
+  });
+  Object.assign(navigator.serviceWorker, { ready: Promise.resolve(b.reg) });
+  Object.assign(b.reg.active!, { postMessage: (_: string, ports: MessagePort[]) => ports[0]!.postMessage("client") });
+  const send = globalThis.fetch;
+  let fail = true;
+  let writes = 0;
+  globalThis.fetch = async (path, options) => {
+    if (String(path).endsWith("/key")) return Response.json(key);
+    if (String(path).endsWith("/register") && fail) {
+      fail = false;
+      return new Response(null, { status: 502 });
+    }
+    if (String(path).endsWith("/settings")) {
+      if (JSON.parse(String(options!.body)).team) {
+        writes++;
+        return new Response(null, { status: 409 });
+      }
+      return Response.json({ revision: 2, modes: { [team]: "muted" } });
+    }
+    return send(path, options);
+  };
+  const ui = new ChatPush(ctx);
+  const button = (text: string) => [...document.querySelectorAll("button")].find(el => el.textContent === text);
+  const wait = async (text: string) => {
+    for (let i = 0; i < 200 && (!button(text) || button(text)!.disabled); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(button(text), document.body.textContent!);
+    return button(text)!;
+  };
+  try {
+    ui.show();
+    const enable = await wait("Enable notifications");
+    assert.equal(prompts, 0);
+    enable.click();
+    assert.equal(prompts, 1);
+    assert.equal(document.querySelector("strong")?.textContent, "Off");
+    outcome = "granted";
+    (await wait("Enable notifications")).click();
+    (await wait("Retry")).click();
+    await wait("Send test notification");
+    assert.equal(prompts, 2);
+    assert.equal(document.querySelector("strong")?.textContent, "On");
+    const select = document.querySelector("select")!;
+    assert.equal(select.value, "muted");
+    select.value = "all";
+    select.dispatchEvent(new win.Event("change") as unknown as Event);
+    await wait("Retry");
+    assert.equal(writes, 1);
+    assert.equal(document.querySelector("select")?.value, "muted");
+    assert.match(document.body.textContent!, /not saved/i);
+    (await wait("Disable notifications")).click();
+    await wait("Enable notifications");
+    outcome = "denied";
+    permission.permission = "default";
+    button("Enable notifications")!.click();
+    for (let i = 0; i < 100 && !document.body.textContent!.includes("Blocked"); i++) await new Promise(r => setTimeout(r, 5));
+    assert.match(document.body.textContent!, /site settings/);
+    assert.equal(button("Enable notifications"), undefined);
+  } finally {
+    ui.stop();
+    await win.happyDOM.close();
+  }
+});
+
+test("account replacement during confirm cannot resurrect the binding or affect a second device", async () => {
+  const b = browser();
+  const other = new IDBFactory();
+  await pushState(other, s => {
+    s.active = { generation: "other", owner: signer.pubkey, token: "other", focus_token: "", key_id: "", fingerprint: "" };
+  });
+  const post = globalThis.fetch;
+  globalThis.fetch = async (input, init) => {
+    const response = await post(input, init);
+    if (String(input).endsWith("/confirm")) {
+      await new KeyStore(b.db).save({ type: "local", secretKey: generateSecretKey(), savedAt: null });
+    }
+    return response;
+  };
+  await assert.rejects(registerPush(ctx, b.reg, key, "client"));
+  await drainPush(b.db);
+  assert.equal(await pushState(b.db, s => s.active ?? s.pending), undefined);
+  assert.equal(await b.reg.pushManager.getSubscription(), undefined);
+  assert.ok(b.calls.some(c => c.path === "revoke" && c.body.token === "revoke"));
+  assert.equal(await pushState(other, s => s.active?.generation), "other");
+});

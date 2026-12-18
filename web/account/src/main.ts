@@ -1,3 +1,4 @@
+import { retryPushCleanup } from "./store.ts";
 /**
  * Entry for app.maxplayer.ai/. The invite fragment is taken (and removed from the address bar)
  * before anything else, so no request ever starts while the token is still in the URL.
@@ -11,6 +12,7 @@ import { wireMenu } from "./menu.ts";
 // First statement: imported modules only define functions, so nothing has run before this.
 const join = takeJoinToken(location, history);
 wireMenu();
+retryPushCleanup();
 
 const root = document.getElementById("app");
 if (root) {

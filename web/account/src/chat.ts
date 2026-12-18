@@ -22,7 +22,8 @@ import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton, composerSkeleton, EXPERT_OFFER_COPY, starterSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { hintChat } from "./menu.ts";
-import { KeyStore } from "./store.ts";
+import type { ChatPush, PushContext } from "./chat-push.ts";
+import { KeyStore, pushState } from "./store.ts";
 import { allowedTypes, settingTemplate, type Class } from "./attachments.ts";
 import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
@@ -32,7 +33,7 @@ import {
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
-  CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
+  memberList, CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
   MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, teamMetadata, validText, candidateChannels, removedChannels,
   type TeamEntry,
 } from "./teams.ts";
@@ -41,6 +42,7 @@ const DISCONNECTED = "Disconnected. Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
+  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "updateFocus">;
   install?: HTMLButtonElement;
   doc: Document;
   root: HTMLElement;
@@ -209,6 +211,8 @@ export class ChatPage {
   private relayKey = "";
   private conn: Connection | null = null;
   private readonly store: KeyStore;
+  private push?: ReturnType<NonNullable<ChatEnv["push"]>>;
+  private pushPreview?: { event: string; scrolled: boolean };
   private readonly inviteKey: string;
   /** Membership (9000/9001/9007/9022), team metadata (39000/39002) and notices, by id. */
   private memberEvents = new Map<string, Event>();
@@ -298,7 +302,9 @@ export class ChatPage {
     this.skeleton();
     let key;
     try {
+      const epoch = this.env.push ? await pushState(this.env.idb, state => state.epoch) : 0;
       key = await this.store.load();
+      this.pushEpoch = epoch;
     } catch (e) {
       return this.card("This browser cannot store a key", this.el("p", {}, "The chat page uses the key kept in this browser's site storage, and the browser refused it (" + String(e) + "). Try a normal window."));
     }
@@ -340,6 +346,18 @@ export class ChatPage {
         this.el("button", { type: "button", class: "btn", onclick: () => void this.start() }, "Try again"));
     }
     this.relayKey = self;
+    this.push = this.env.push?.({
+      signer: this.signer, relay: this.env.relayUrl.replace(/^ws/, "http").replace(/\/$/, ""),
+      epoch: this.pushEpoch, standalone: !!this.env.standalone,
+      current: () => this.room?.channel,
+      teams: () => {
+        const opened = this.opened();
+        return this.teams.map(t => t.channel).filter(c => opened.has(c));
+      },
+      atLatest: () => this.connState === "online" && !!this.room?.loadedHistory && this.pinned,
+      navigate: (team, generation) => { void this.openPush(team, generation).catch(() => {}); },
+      signedOut: () => { this.stop(); this.card("Account changed", this.el("a", { href: CHAT_PATH }, "Reopen chat")); },
+    });
     this.layout();
     this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s) => this.onState(s) });
     this.conn.start();
@@ -368,12 +386,14 @@ export class ChatPage {
     this.env.navigate("/");
   }
 
+  private pushEpoch = 0;
   private wasOnline = false;
 
   private onState(s: ConnState): void {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
+    this.push?.updateFocus();
     if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
     if (s === "online" && !this.wasOnline) {
       this.wasOnline = true;
@@ -471,6 +491,8 @@ export class ChatPage {
     this.discovered = true;
     this.renderSidebar();
     const target = this.hashTeam();
+    if (target && await this.openPush(target)) return;
+    if (this.stopped) return;
     if (target && target !== this.room?.channel) {
       this.open(target);
       if (complete) await this.onboard(target);
@@ -707,6 +729,7 @@ export class ChatPage {
   }
 
   private markRead(channel: string, at: number): void {
+    if (this.pushPreview && this.room?.channel === channel) return;
     const r = this.reads();
     if ((r[channel] ?? -1) >= at) return;
     r[channel] = at;
@@ -906,6 +929,7 @@ export class ChatPage {
       if (!this.feedResize || (width === this.list.clientWidth && height === this.list.clientHeight)) {
         this.pinned = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       }
+      this.push?.updateFocus();
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
@@ -925,8 +949,15 @@ export class ChatPage {
       ev.preventDefault();
       this.files.add(this.room.channel, files as Picked[]);
     });
+    const acknowledge = () => {
+      if (!this.pushPreview || !this.room?.loadedHistory) return;
+      this.pushPreview = undefined;
+      if (this.room.lastShown) this.markRead(this.room.channel, this.room.lastShown.created_at);
+    };
+    this.roomEl.addEventListener("pointerdown", acknowledge);
+    this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.push?.button, this.env.install,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
@@ -1021,7 +1052,41 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- a team (§5.3)
 
-  open(channel: string): void {
+  /** Consume a click once. Never treat it as an invitation or start onboarding.
+   * A warm tab's membership snapshot may be stale after suspension. */
+  private async openPush(team: string, generation?: string): Promise<boolean> {
+    const target = await pushState(this.env.idb, state => {
+      if (!state.target || state.target.team !== team || (generation && generation !== state.target.generation)) return;
+      const click = state.target;
+      delete state.target;
+      return click;
+    });
+    if (!target) return false;
+    if (this.stopped) return true;
+    const reject = () => {
+      if (this.stopped) return true;
+      this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
+      this.closeRoom(this.connState === "online" ? "Choose a team." : "Reconnect to open this message.");
+      return true;
+    };
+    if (!this.discovered || target.expires < this.env.now() || !this.opened().has(team) ||
+        !this.teams.some(t => t.channel === team) || this.connState !== "online") return reject();
+    if (generation) {
+      let complete = true;
+      const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [team], authors: [this.relayKey] }],
+        () => { complete = false; }).catch(() => []);
+      if (!complete || !memberList(events, this.relayKey, team)?.some(([pk]) => pk === this.me)) return reject();
+    }
+    const active = await pushState(this.env.idb, state => state.active);
+    if (this.stopped) return true;
+    if (active?.owner !== this.me || active.generation !== target.generation || this.connState !== "online" ||
+        !this.teams.some(t => t.channel === team)) return reject();
+    this.open(team, target.event);
+    return true;
+  }
+
+  open(channel: string, pushEvent?: string): void {
+    this.pushPreview = pushEvent ? { event: pushEvent, scrolled: false } : undefined;
     this.resetPanel();
     const team = this.teams.find((t) => t.channel === channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search + "#" + channel);
@@ -1056,6 +1121,7 @@ export class ChatPage {
     }
     this.renderSidebar();
     this.renderRoom();
+    this.push?.opened();
   }
 
   private closeRoom(why: string | null): void {
@@ -1064,6 +1130,8 @@ export class ChatPage {
     this.resetPanel();
     this.conn?.unsubscribe("room");
     this.room = null;
+    this.pushPreview = undefined;
+    this.push?.updateFocus();
     this.renderSidebar();
     this.renderRoom(why);
   }
@@ -1307,6 +1375,8 @@ export class ChatPage {
         tool("more", "More options", this.panel === "files" ? "files-panel" : "more-panel")));
     if (this.panel === "more") {
       this.header.append(this.el("div", { class: "more-panel", id: "more-panel" },
+        this.push && !this.push.button.hidden ? this.el("button", { type: "button", id: "push-toggle",
+          onclick: () => this.push?.show() }, this.push.button.textContent ?? "Notifications") : null,
         this.el("button", { type: "button", id: "files-toggle", onclick: () => {
           this.filesWant = [];
           this.togglePanel("files");
@@ -1436,6 +1506,16 @@ export class ChatPage {
     if (last) this.markRead(room.channel, last);
     // On short screens keep the top of the invite visible instead of jumping to its footer.
     if ((shown.length || room.outgoing.size) && (scrollToEnd || atEnd)) this.list.scrollTop = this.list.scrollHeight;
+    if (this.pushPreview) {
+      const row = [...this.list.querySelectorAll<HTMLElement>(".msg")].find(el => el.dataset.id === this.pushPreview?.event);
+      if (row) {
+        row.classList.add("push-target");
+        if (!this.pushPreview.scrolled) row.scrollIntoView?.({ block: "center" });
+      }
+      this.pushPreview.scrolled = true;
+      this.pinned = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+    }
+    this.push?.updateFocus();
   }
 
   private messageRow(e: Event, out: Outgoing | null, roles?: HandleRoles): HTMLElement {
@@ -1754,6 +1834,7 @@ export class ChatPage {
   stop(): void {
     this.env.doc.defaultView?.removeEventListener("online", this.resumeStart);
     this.stopped = true;
+    this.push?.stop();
     const viewport = this.env.doc.defaultView?.visualViewport;
     viewport?.removeEventListener("resize", this.fitViewport);
     viewport?.removeEventListener("scroll", this.fitViewport);

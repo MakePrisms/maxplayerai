@@ -1,8 +1,11 @@
+import { retryPushCleanup } from "./store.ts";
 /**
  * Entry for app.maxplayer.ai/chat (spec §5). The same key store as the account page; first-team setup
  * uses the signup service and the browser signer.
  */
 import type { WindowNostr } from "nostr-tools/nip07";
+import { ChatPush } from "./chat-push.ts";
+import { WEB_CHAT_PUSH } from "./config.ts";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
 import { browserMedia } from "./media-browser.ts";
@@ -10,6 +13,7 @@ import { installButton, registerChatWorker } from "./pwa.ts";
 import { wireMenu } from "./menu.ts";
 
 wireMenu();
+retryPushCleanup();
 
 const root = document.getElementById("app");
 if (root) {
@@ -18,6 +22,7 @@ if (root) {
   const page = new ChatPage({
     doc: document,
     standalone,
+    push: WEB_CHAT_PUSH ? ctx => new ChatPush(ctx) : undefined,
     install: standalone ? undefined : installButton(window),
     root,
     location,

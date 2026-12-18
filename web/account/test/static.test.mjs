@@ -36,7 +36,9 @@ test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page",
 
 test("/account is the account page (index.html), the chat's Account link points there, and nothing links to Buzz", () => {
   const v = JSON.parse(read("vercel.json"));
+  assert.equal(headersFor("/v1/chat/push/key")["Cache-Control"], "private, no-store");
   assert.deepEqual(v.rewrites, [
+    { source: "/v1/chat/push/:action(key|register|confirm|settings|test|revoke|focus)", destination: "https://relay.maxplayer.ai/v1/chat/push/:action" },
     { source: "/account", destination: "/" },
     { source: "/account/team/invite", destination: "https://relay.maxplayer.ai/account/team/invite" },
     // Experts (docs/specs/web-chat-experts.md §4): one fixed path, a 64-hex job id, the relay's private job API.
