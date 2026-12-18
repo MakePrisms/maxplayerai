@@ -120,6 +120,7 @@ pub fn prepare_offer(
         recipients.sort();
         recipients.dedup();
         let body = ContentBody {
+            buzz_reply_v1: None,
             schema: BODY_SCHEMA.into(),
             job_id: options.job_id.into(),
             offer_id: None,

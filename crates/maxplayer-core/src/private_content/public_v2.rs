@@ -253,6 +253,7 @@ impl Context {
         self.store.prepare_once(
             &format!("answer:{key}"),
             ContentBody {
+                buzz_reply_v1: None,
                 schema: super::BODY_SCHEMA.into(),
                 job_id: required(offer, "job")?.into(),
                 offer_id: Some(offer.id.to_hex()),

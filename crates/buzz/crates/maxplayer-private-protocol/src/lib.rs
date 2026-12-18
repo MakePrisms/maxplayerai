@@ -220,6 +220,10 @@ pub struct ContentBody {
     pub author: String,
     pub recipients: Vec<String>,
     pub text: String,
+    /// Canonical, independently signed chat event for negotiated private answers.
+    /// Preserve exact bytes (including signature) for content-intent equality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub buzz_reply_v1: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub requested_output: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -317,6 +321,23 @@ impl ContentBody {
         }
         if let Some(contribution) = &self.contribution {
             contribution.validate(&self.job_id)?;
+        }
+        if let Some(json) = &self.buzz_reply_v1 {
+            if self.kind != ContentType::Answer || self.revision != 0
+                || !self.attachments.is_empty() || self.text.len() > MAX_INLINE_ANSWER_BYTES
+                || self.text.trim().is_empty() || json.len() > MAX_BODY_BYTES {
+                return Err(Error("invalid Buzz answer"));
+            }
+            // Structural guard only. The buyer must separately match trusted routing,
+            // turn, award, signing window and the exact reviewed plaintext.
+            let event: nostr::Event = serde_json::from_str(json)
+                .map_err(|_| Error("invalid Buzz event"))?;
+            if event.kind.as_u16() != 9 || event.pubkey.to_hex() != self.author
+                || event.content != self.text
+                || serde_json::to_string(&event).as_ref().ok() != Some(json)
+                || event.verify().is_err() {
+                return Err(Error("invalid signed Buzz answer"));
+            }
         }
         let mut paths = BTreeSet::new();
         for attachment in &self.attachments {
@@ -418,7 +439,7 @@ impl PreparedContent {
                 return Err(Error("missing content field"));
             }
         }
-        for key in ["requested_output", "dispatch", "contribution"] {
+        for key in ["requested_output", "dispatch", "contribution", "buzz_reply_v1"] {
             if object.get(key).is_some_and(serde_json::Value::is_null) {
                 return Err(Error("null optional content field"));
             }
