@@ -2,25 +2,35 @@
 // workflow owner, DM participants, source channel and current route policy.
 // Single operator, one shared private journal per seller across restarts.
 import {mkdir,open,readFile,rename} from 'node:fs/promises';
-import {join} from 'node:path';
-import {createHash} from 'node:crypto';
+import {join,resolve} from 'node:path';
+import {createHash,randomUUID} from 'node:crypto';
 
 async function flush(dir) {
   const fd=await open(dir,'r');
   try{await fd.sync()}finally{await fd.close()}
 }
 async function persist(dir,name,value){
-  const fd=await open(join(dir,name+'.new'),'wx',0o600);
+  const tmp=join(dir,name+'.'+randomUUID()+'.new');
+  const fd=await open(tmp,'wx',0o600);
   try{await fd.writeFile(value);await fd.sync()}finally{await fd.close()}
-  await rename(join(dir,name+'.new'),join(dir,name));
+  await rename(tmp,join(dir,name));
   await flush(dir);
 }
-export async function deliver({root,source,execute,verify,publish,report}){
+// Run exactly one listener process per journal. Coalesce concurrent retries.
+const active=new Map();
+export async function deliver(input){
+  const {root,source}=input;
   const {relay,channel,event,seller}=source;
   const fields=[relay,channel,event,seller];
   if(!fields.every(x=>typeof x==='string'&&x.length))throw Error('Missing route');
   const key=createHash('sha256').update(JSON.stringify(fields)).digest('hex');
-  const dir=join(root,key);
+  const dir=resolve(root,key);
+  if(active.has(dir))return active.get(dir);
+  const task=attempt(input,dir,key);
+  active.set(dir,task);
+  try{return await task}finally{active.delete(dir)}
+}
+async function attempt({root,source,execute,verify,publish,report},dir,key){
   let acquired=false;
   try{await mkdir(dir,{mode:0o700});acquired=true}
   catch(err){if(err.code!=='EEXIST')throw err}

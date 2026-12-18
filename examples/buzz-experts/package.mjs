@@ -1,23 +1,44 @@
 // node package.mjs /private/path/catalog.json /new/folder
-import fs from 'node:fs';
-import {valid} from './plugin.js';
-import {join} from 'node:path';
-import {fileURLToPath} from 'node:url';
-const src=fileURLToPath(new URL('.',import.meta.url));
-const [input,dir]=process.argv.slice(2);
-const rows=JSON.parse(fs.readFileSync(input,'utf8'));
-const keys=new Set(),names=new Set();
-if(!Array.isArray(rows)||!rows.length||rows.length>50)throw Error("Expected 1–50 pinned sellers");
-for(const row of rows){
- const {key,handle,origin,channel,viewer,enabled,until}=row;
- if(!valid(row)||typeof enabled!=="boolean"||!([key,handle,origin,channel,viewer].every(x=>typeof x==="string"))||
-   Object.keys(row).sort().join()!=="channel,enabled,handle,key,origin,sats,until,viewer"||
-   (enabled&&(until*1000<=Date.now()||until*1000>Date.now()+3600000))||
-   rows.some(r=>r.origin!==origin||r.channel!==channel||r.viewer!==viewer)||
-   keys.has(key)||names.has(handle))throw Error("Invalid, mixed-scope or duplicate listing");
- keys.add(key);names.add(handle);
+import fs from "node:fs";
+import { valid } from "./plugin.js";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+const src = fileURLToPath(new URL(".", import.meta.url));
+const [input, dir] = process.argv.slice(2);
+const rows = JSON.parse(fs.readFileSync(input, "utf8"));
+const keys = new Set(),
+  names = new Set();
+if (!Array.isArray(rows) || !rows.length || rows.length > 50)
+  throw Error("Expected 1–50 pinned sellers");
+for (const row of rows) {
+  const { key, handle, origin, channel, viewer, enabled, until } = row;
+  if (
+    !valid(row) ||
+    typeof enabled !== "boolean" ||
+    ![key, handle, origin, channel, viewer].every(
+      (x) => typeof x === "string",
+    ) ||
+    Object.keys(row).sort().join() !==
+      "channel,enabled,handle,key,origin,sats,until,viewer" ||
+    (enabled &&
+      (until * 1000 <= Date.now() || until * 1000 > Date.now() + 3600000)) ||
+    rows.some(
+      (r) =>
+        r.origin !== origin || r.channel !== channel || r.viewer !== viewer,
+    ) ||
+    keys.has(key) ||
+    names.has(handle)
+  )
+    throw Error("Invalid, mixed-scope or duplicate listing");
+  keys.add(key);
+  names.add(handle);
 }
-const js=fs.readFileSync(join(src,'plugin.js'),'utf8').replace('/* PINNED */ []',()=>JSON.stringify(rows));
-fs.mkdirSync(dir,{mode:0o700});
-fs.copyFileSync(join(src,'manifest.json'),join(dir,'manifest.json'));
-fs.writeFileSync(join(dir,'plugin.js'),js,{mode:0o600});
+const icon = fs.readFileSync(join(src, "../../web/app/public/favicon-192.png"));
+const js = fs
+  .readFileSync(join(src, "plugin.js"), "utf8")
+  .replace("PINNED_LOGO", "data:image/png;base64," + icon.toString("base64"))
+  .replace("/* PINNED */ []", () => JSON.stringify(rows));
+fs.mkdirSync(dir, { mode: 0o700 });
+fs.copyFileSync(join(src, "manifest.json"), join(dir, "manifest.json"));
+fs.writeFileSync(join(dir, "plugin.js"), js, { mode: 0o600 });
+fs.writeFileSync(join(dir, "icon.png"), icon, { mode: 0o600 });

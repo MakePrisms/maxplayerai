@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdtemp,rm,readdir,writeFile} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {deliver} from './delivery.mjs';
@@ -21,7 +21,8 @@ test('lost response replays identical signed reply, not the job',async t=>{
  assert.equal(f.jobs(),1);assert.deepEqual(f.published,['signed-body','signed-body']);assert.equal(f.errors[0].reason,'ECONNRESET');
 });
 test('concurrent duplicate never executes a second job',async t=>{
- const f=await fixture(t);await Promise.all([deliver(f),deliver(f)]);assert.equal(f.jobs(),1);
+ const f=await fixture(t);assert.deepEqual(await Promise.all([deliver(f),deliver(f)]),['confirmed','confirmed']);
+ assert.equal(f.jobs(),1);assert.equal(f.published.length,2);
 });
 test('ambiguous compute requires reconciliation, different channels do not alias',async t=>{
  const f=await fixture(t);await assert.rejects(deliver({...f,execute:async()=>{throw Error('lost')}}));
@@ -31,4 +32,13 @@ test('ambiguous compute requires reconciliation, different channels do not alias
 test('wrong event ID is neither confirmed nor automatically retried',async t=>{
  const f=await fixture(t);await assert.rejects(deliver({...f,publish:async()=>({accepted:true,event_id:'wrong'})}));
  assert.equal(f.errors.length,1);assert.equal(await deliver(f),'confirmed');assert.equal(f.jobs(),1);
+});
+test('an interrupted ack write cannot block concurrent redelivery',async t=>{
+ const f=await fixture(t);
+ await assert.rejects(deliver({...f,publish:async()=>({accepted:false})}));
+ const [dir]=await readdir(f.root);
+ await writeFile(join(f.root,dir,'ack.new'),'partial');
+ assert.deepEqual(await Promise.all([deliver(f),deliver(f)]),['confirmed','confirmed']);
+ assert.equal(f.jobs(),1);assert.equal(f.published.length,2);
+ assert.equal(await deliver(f),'confirmed');assert.equal(f.published.length,2);
 });

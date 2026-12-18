@@ -52,3 +52,17 @@ test("readback missing is not success",async()=>{
  const m=mock();m.now.session.workflows.save=()=>{m.ops.push({eventId:"x",outcome:"succeeded"});return "x"};
  await assert.rejects(m.go(),/acknowledged/)
 });
+test("a longer handle does not shadow its prefix",async()=>{
+ const m=mock();await m.go();await m.go({...second,handle:"math"});
+ assert.equal(m.items.length,2);
+});
+test("scope guard refuses a mid-grant account change",async()=>{
+ const m=mock();m.admin.run=async(id,change,unused,guard)=>{
+   assert.equal(guard(),true);m.now.viewer=second.key;assert.equal(guard(),false);
+ };
+ await assert.rejects(m.go(),/not confirmed/);assert.deepEqual(m.writes,[]);
+});
+test("a failed workflow receipt is not a confirmation",async()=>{
+ const m=mock();m.now.session.workflows.save=()=>{m.ops.push({eventId:"x",outcome:"failed"});return "x"};
+ await assert.rejects(m.go(),/Not confirmed/);
+});
