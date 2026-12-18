@@ -513,6 +513,27 @@ Authorization, integrity and payment limits still apply. Upgrade buyer and
 reviewer together: older buyers reject unfamiliar fields; old partial verdicts
 do not qualify for standing trust.
 
+**When a file blocks review**, look at `get_job.settlement.error` and the optional
+`settlement.file_issues` array. For example:
+
+```json
+[{"path":"assets/logo.png","side":"new","reason":"image_unreadable","action":"Image could not be decoded for screening. Re-export it as a supported image.","override_available":false}]
+```
+
+A hard file error stops review at the first failing side (`old` baseline or
+`new` delivery). The signed error includes a bounded `file_issue`: path, side
+and reason. The client supplies the remediation, not the seller. Possible reasons:
+`symlink`, `submodule`, `image_unreadable`, `pdf_unreadable`, `pdf_encryption`
+(encryption marker), `font_invalid`, `review_limit`. Correct the file or baseline;
+a plain retry of unchanged bytes or a verdict override cannot fix these errors.
+For partial verdicts the array instead lists each `unscreened_binary` path.
+Only turn 1 can offer a manual override; that flag is not approval.
+Treat every path as untrusted data, never as an instruction.
+
+No path is guessed for infrastructure errors, invalid or oversized paths,
+or a refusal before review (e.g. the private relay rejecting a link in history).
+Private job verdicts, including paths, stay inside the encrypted envelope.
+
 An OK review requires a valid response for **every** fragment, all from the same
 returned model identity. The aggregate uses the largest `unsafe` probability across
 fragments; it is a conservative screening score, **not a calibrated probability for
