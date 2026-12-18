@@ -54,17 +54,27 @@ function neutral() {
 async function display(data) {
   if (data?.v !== 1 || !uuid(data.generation)) return neutral();
   const { generation, team, event, reason, installation, challenge } = data;
-  const state = await pushState(indexedDB, s => s);
-  if (reason === "confirm" && uuid(installation) && state.pending?.installation === installation &&
-      state.pending.expires > Date.now() && typeof challenge === "string" && challenge.length && challenge.length <= 256) {
-    const client = await self.clients.get(state.pending.client);
-    if (!client || !chatClient(client)) return neutral();
-    await self.registration.showNotification("Maxplayer Chat", {
-      body: "Confirm Maxplayer notifications", tag: "chat-confirm", renotify: false,
+  if (reason === "confirm" && uuid(installation) && typeof challenge === "string" && challenge.length && challenge.length <= 256) {
+    // Commit before touching the window: it can be suspended or absent from
+    // clients.get() even when the push itself reached the installed app.
+    const id = await pushState(indexedDB, s => {
+      const p = s.pending;
+      if (!p || p.installation !== installation || p.expires <= Date.now()) return;
+      p.proof = { generation, challenge };
+      return p.client;
     });
-    client.postMessage({ type: "chat-confirm", installation, generation, challenge });
+    if (!id) return neutral();
+    await self.registration.showNotification("Maxplayer Chat", {
+      body: "Setting up notifications. No need to tap.", tag: "chat-confirm", renotify: false,
+    });
+    // Fast path, also needed by older pages still waiting for a message.
+    try {
+      const client = await self.clients.get(id);
+      if (client && chatClient(client)) client.postMessage({ type: "chat-confirm", installation, generation, challenge });
+    } catch { /* The page can still read the pending proof. */ }
     return;
   }
+  const state = await pushState(indexedDB, s => s);
   if (state.active?.generation !== generation) return neutral();
   if (reason === "test") return self.registration.showNotification("Maxplayer Chat", {
     body: "Test notification", tag: "chat-test", renotify: false,
@@ -81,10 +91,15 @@ self.addEventListener("push", event => {
   event.waitUntil(Promise.resolve().then(() => display(event.data?.json())).catch(neutral));
 });
 
-async function navigate(data) {
+async function navigate(data, tag) {
   const url = new URL("/chat", self.location.origin);
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const client = clients.filter(chatClient).sort((a, b) => Number(b.focused) - Number(a.focused))[0];
+  if (tag === "chat-confirm" && client) {
+    // Opening a second page loses the in-flight registration's listener.
+    try { await client.focus(); } catch { /* Already visible on some platforms. */ }
+    return;
+  }
   if (uuid(data?.generation) && uuid(data.team) && hex(data.event)) {
     const { generation, team, event } = data;
     const valid = await pushState(indexedDB, s => {
@@ -108,5 +123,5 @@ async function navigate(data) {
 
 self.addEventListener("notificationclick", event => {
   event.notification.close();
-  event.waitUntil(navigate(event.notification.data));
+  event.waitUntil(navigate(event.notification.data, event.notification.tag));
 });

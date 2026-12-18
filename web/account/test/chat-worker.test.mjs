@@ -9,6 +9,8 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   const origin = "https://app.maxplayer.ai";
   const client = { id: "tab", url: origin + "/chat", postMessage: m => posted.push(m), focus: async () => {} };
   let windows = [client];
+  let focused = 0;
+  client.focus = async () => { focused++; };
   const indexedDB = new IDBFactory();
   const { outputFiles } = await build({
     entryPoints: ["scripts/chat-worker.js"], bundle: true, write: false,
@@ -25,14 +27,17 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   const { pushState, KeyStore } = await import("../src/store.ts");
   const generation = crypto.randomUUID(), team = crypto.randomUUID(), installation = crypto.randomUUID();
   const push = data => new Promise(resolve => handlers.push({ waitUntil: resolve, data: { json: () => data } }));
-  const click = data => new Promise(resolve => handlers.notificationclick({ waitUntil: resolve, notification: { data, close() {} } }));
+  const click = (data, tag) => new Promise(resolve => handlers.notificationclick({ waitUntil: resolve, notification: { data, tag, close() {} } }));
   await pushState(indexedDB, s => { s.pending = { installation, client: "tab", expires: Date.now() + 10000 }; });
   const confirm = { v: 1, reason: "confirm", installation, generation, challenge: "challenge" };
   await push({ ...confirm, installation: crypto.randomUUID() });
   assert.equal(posted.length, 0);
   await push(confirm);
   assert.equal(posted[0].challenge, "challenge");
-  assert.equal(shown.at(-1).body, "Confirm Maxplayer notifications");
+  assert.match(shown.at(-1).body, /No need to tap/);
+  await click(undefined, shown.at(-1).tag);
+  assert.equal(focused, 1);
+  assert.deepEqual(opened, []);
   assert.ok(!JSON.stringify(shown).includes("challenge"));
   await pushState(indexedDB, s => { delete s.pending; s.active = { generation, token: "token" }; });
   const message = { v: 1, reason: "mention", generation, team, event: "a".repeat(64), body: "private", url: "https://untrusted.test" };
