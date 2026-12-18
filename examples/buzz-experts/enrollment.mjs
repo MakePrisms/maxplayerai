@@ -32,7 +32,8 @@ async function json(url, options) {
     redirect: "error",
     signal: AbortSignal.timeout(7000),
   });
-  requireOK(r.ok, r.status === 403 || r.status === 401 ? 409 : 502);
+  const rejected = r.status === 400 && url.endsWith("/events");
+  requireOK(r.ok || rejected, r.status === 403 || r.status === 401 ? 409 : 502);
   let data = "",
     size = 0;
   const decoder = new TextDecoder();
@@ -41,7 +42,13 @@ async function json(url, options) {
     requireOK(size <= 2 ** 20);
     data += decoder.decode(chunk, { stream: true });
   }
-  return JSON.parse(data + decoder.decode());
+  const result = JSON.parse(data + decoder.decode());
+  if (rejected) {
+    requireOK(result?.error === "invalid: root tag does not match thread ancestry", 502);
+    return { accepted: false, ancestryMismatch: true };
+  }
+  requireOK(!result?.ancestryMismatch);
+  return result;
 }
 export async function connect(origin, secret) {
   requireOK(typeof origin === "string" && hosted.test(origin));
@@ -302,9 +309,9 @@ export function pilot({
       const [version, channel, event, ...rest] = e.content.split(" ");
       const question = rest.join(" "),
         prefix = "@" + handle + " ";
-      const topLevel = !r.threaded && version === "vps-channel-v1";
+      const sharedReply = !r.threaded && version === "vps-channel-v1";
       if (
-        (!topLevel && version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1")) ||
+        (!sharedReply && version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1")) ||
         channel !== r.channel ||
         !hex.test(event ?? "") ||
         r.seen.has(event) ||
@@ -321,13 +328,18 @@ export function pilot({
         if (!source.thread) continue;
       }
       const nested = r.threaded && source.thread !== event;
-      const tags = [
+      // A private workflow lacks ancestry. Try the single confirmed root
+      // with the real parent; Buzz checks the pair before storing anything.
+      const candidate = sharedReply && r.answers.size === 1
+        ? r.answers.keys().next().value : undefined;
+      const thread = nested ? source.thread : candidate;
+      const channelTags = [["h", channel], ["p", r.viewer]];
+      const tags = sharedReply && !candidate ? channelTags : [
         ["h", channel],
-        ...(nested ? [["e", source.thread, "", "root"]] : []),
-        ...(topLevel ? [] : [["e", event, "", "reply"]]),
+        ...(thread ? [["e", thread, "", "root"]] : []),
+        ["e", event, "", "reply"],
         ["p", r.viewer],
       ];
-      if (nested) r.answers.delete(source.thread);
       r.seen.add(event);
       budget--;
       let signed;
@@ -338,6 +350,9 @@ export function pilot({
         execute: async () => {
           await member(r);
           const answer = await execute({ source, viewer: r.viewer, prompt });
+          // A settled second turn consumes this two-turn session, even
+          // if the subsequent Buzz publish needs reconciliation.
+          if (nested) r.answers.delete(source.thread);
           requireOK(
             typeof answer === "string" &&
               answer.trim() &&
@@ -356,12 +371,15 @@ export function pilot({
           requireOK(
             reply.kind === 9 &&
               reply.pubkey === key &&
-              exact(reply, tags) &&
+              (exact(reply, tags) || (candidate && exact(reply, channelTags))) &&
               verifyEvent(reply),
           );
           signed = reply;
           return reply.id;
         },
+        fallback: candidate ? () => JSON.stringify(finalizeEvent({
+          created_at: now(), kind: 9, tags: channelTags, content: signed.content,
+        }, secret)) : undefined,
         publish: async (body) => {
           await admitted(r);
           await member(r);
@@ -369,7 +387,7 @@ export function pilot({
           return r.client.publish(body);
         },
       });
-      if (r.threaded && !nested && result === "confirmed")
+      if (!sharedReply && !nested && result === "confirmed")
         r.answers.set(event, { id: signed.id, at: signed.created_at });
       report({ result });
     }

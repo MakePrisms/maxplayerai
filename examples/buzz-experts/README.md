@@ -107,9 +107,11 @@ reply to the root or directly to the expert answer. Unknown threads,
 unsupported marker layouts and missing events do not start jobs. No fallback
 to the most recent conversation. Private Post only cannot fetch the original event. The paired private
 workflow uses Buzz's reply flag to select one of two DM templates. Tagged
-top-level questions receive threaded answers; tagged replies receive
-top-level answers visible to everyone in the channel. No thread ID is
-inferred. Both share the same two-turn session per relay, channel,
+top-level questions receive threaded answers. For a tagged reply the
+listener tries its sole confirmed root with the actual reply as parent.
+Buzz checks ancestry before storage. Without a candidate, or on an explicit
+first-attempt ancestry mismatch, the answer goes to the channel top level,
+visible to everyone in the channel. Never switch on timeout or replay. Both share the same two-turn session per relay, channel,
 viewer and expert, even across different threads. No untagged conversation
 is included. Replace old workflows to enable this behavior.
 

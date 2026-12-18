@@ -30,7 +30,7 @@ export async function deliver(input){
   active.set(dir,task);
   try{return await task}finally{active.delete(dir)}
 }
-async function attempt({root,source,execute,verify,publish,report},dir,key){
+async function attempt({root,source,execute,verify,publish,report,fallback},dir,key){
   let acquired=false;
   try{await mkdir(dir,{mode:0o700});acquired=true}
   catch(err){if(err.code!=='EEXIST')throw err}
@@ -45,7 +45,7 @@ async function attempt({root,source,execute,verify,publish,report},dir,key){
   let signed;
   try{signed=await readFile(join(dir,'signed'),'utf8')}
   catch(err){if(err.code==='ENOENT')return 'reconcile';throw err}
-  const id=await verify(signed,source);
+  let id=await verify(signed,source);
   if(!/^[0-9a-f]{64}$/.test(id))throw Error('Invalid verified ID');
   try{if(await readFile(join(dir,'ack'),'utf8')===id)return 'confirmed'}
   catch(err){if(err.code!=='ENOENT')throw err}
@@ -58,6 +58,16 @@ async function attempt({root,source,execute,verify,publish,report},dir,key){
         ?err.cause.code:err.name==='TimeoutError'?'timeout':'unknown';
       report({key,attempt:n,reason});
       if(reason==='unknown'||n===2)throw err;
+      continue;
+    }
+    // Only a definitive pre-storage rejection on a fresh first publish
+    // permits changing destination. Never switch on replay or timeout.
+    if(acquired && n===1 && fallback && ack?.ancestryMismatch===true && ack.accepted===false){
+      signed=await fallback(signed);
+      id=await verify(signed,source);
+      if(!/^[0-9a-f]{64}$/.test(id))throw Error('Invalid fallback ID');
+      await persist(dir,'signed',signed);
+      report({key,attempt:n,reason:'thread mismatch'});
       continue;
     }
     if(!ack?.accepted||ack.event_id!==id){

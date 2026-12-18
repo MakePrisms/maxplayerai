@@ -346,7 +346,7 @@ test("unknown, mismatched, stale, tampered, self and private replies cannot run"
   assert.equal(f.reports.at(-1).status,412);
 });
 
-test("private tagged follow-up shares session and posts once at channel level", async t => {
+test("private tagged follow-up shares session and tries the confirmed root", async t => {
   const f = await fixture(t);
   await f.listen();
   await f.p.tick();
@@ -368,5 +368,51 @@ test("private tagged follow-up shares session and posts once at channel level", 
   assert.equal(f.sent.length, 3); // first answer retried once
   const reply = JSON.parse(f.sent.at(-1));
   assert(verifyEvent(reply));
-  assert.deepEqual(reply.tags, [["h",f.input.channel],["p",f.input.viewer]]);
+  assert.deepEqual(reply.tags, [["h",f.input.channel],["e",first.tags[1][1],"","root"],
+    ["e","e".repeat(64),"","reply"],["p",f.input.viewer]]);
+});
+
+for (const lost of [false,true]) test("private ancestry rejection after timeout="+lost,async t=>{
+  const f=await fixture(t), client=await f.config.open(), sent=[];
+  const p=pilot({...f.config,open:async()=>({...client,publish:async body=>{
+    const e=JSON.parse(body);
+    sent.push(e);
+    assert(verifyEvent(e));
+    if(lost && sent.length===2) throw new DOMException("lost","TimeoutError");
+    if(e.tags.some(t=>t[3]==="root")) return {accepted:false,ancestryMismatch:true};
+    return {accepted:true,event_id:e.id};
+  }})});
+  await p.pair({...f.input,phase:"listen"});
+  await p.tick();
+  f.data[9]=[f.sign(9,f.data[9][0].tags,"vps-channel-v1 "+f.input.channel+" "+"e".repeat(64)+" @alpha river?")];
+  await p.tick();
+  assert.equal(f.jobs.length,2);
+  assert.equal(sent.length,3);
+  assert.equal(sent[2].content,sent[1].content);
+  if(lost) assert.equal(sent[2].id,sent[1].id);
+  else assert.deepEqual(sent[2].tags,[["h",f.input.channel],["p",f.input.viewer]]);
+});
+
+test("only the exact pre-storage HTTP rejection permits fallback", async t=>{
+ const c=await (async()=>{
+   t.mock.method(globalThis,"fetch",async()=>Response.json({self:"a".repeat(64),requires_nip_fi:false}));
+   return connect("https://example.communities.buzz.xyz",generateSecretKey());
+ })();
+ for(const [status,error,ok] of [[400,"invalid: root tag does not match thread ancestry",true],[400,"invalid: reply parent not found",false],[500,"invalid: root tag does not match thread ancestry",false]]){
+   globalThis.fetch.mock.mockImplementation(async()=>Response.json({error},{status}));
+   if(ok) assert.equal((await c.publish("{}")).ancestryMismatch,true);
+   else await assert.rejects(c.publish("{}"));
+ }
+});
+
+test("public thread survives failure before a follow-up settles", async t=>{
+ const f=await threads(t);
+ const a=await f.send("France");
+ const original=f.jobs.push;
+ f.jobs.push=()=>{throw Error("before settlement")};
+ await f.send("failed",[["e",a,"","reply"]]);
+ f.jobs.push=original;
+ await f.send("retry",[["e",a,"","reply"]]);
+ assert.equal(f.jobs[1].source.thread,a);
+ assert.equal(f.jobs[1].prompt,"retry");
 });
