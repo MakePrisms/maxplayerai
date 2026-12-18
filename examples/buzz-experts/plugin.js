@@ -215,120 +215,42 @@ export async function configure(relay, captured, e, remove = false) {
 // The packager embeds the same official mark that ships as icon.png.
 const logo = "PINNED_LOGO";
 
-// Original, local SVGs: no requests to seller-controlled image hosts.
-function portrait(h, cool) {
-  const [light, base, dark] = cool
-    ? ["#b4edff", "#638cf9", "#293281"]
-    : ["#fff6ac", "#ffad32", "#bf491c"];
-  const path = (d, fill, extra = {}) => h("path", { d, fill, ...extra });
-  const circle = (cx, cy, r, fill) => h("circle", { cx, cy, r, fill });
-  const rect = (x, y, width, height, rx, fill) =>
-    h("rect", { x, y, width, height, rx, fill });
-  const gradient = (id, a, b, c) =>
-    h(
-      "linearGradient",
-      { id, x2: "25%", y2: "100%" },
-      ...[a, b, c].map((stopColor, i) =>
-        h("stop", { key: i, offset: [0, 0.6, 1][i], stopColor }),
-      ),
-    );
-  const id = cool ? "mpCloud" : "mpEmber";
-  const paint = "url(#" + id + ")";
-  return h(
-    "svg",
-    {
-      viewBox: "0 0 140 138",
-      width: 134,
-      height: 132,
-      "aria-hidden": true,
-      style: { display: "block", overflow: "visible", margin: "0 auto" },
-    },
-    h(
-      "defs",
-      null,
-      gradient(id, light, base, dark),
-      gradient(id + "glass", "#485277", "#182036", "#080d21"),
-    ),
-    h("ellipse", {
-      cx: 70,
-      cy: 126,
-      rx: 41,
-      ry: 5,
-      fill: "#000",
-      opacity: 0.17,
-    }),
-    h(
-      "g",
-      { transform: cool ? "rotate(5 70 70)" : "rotate(-6 70 70)" },
-      rect(45, 94, 50, 29, 14, paint),
-      rect(53, 103, 34, 10, 5, dark),
-      ...[0, 1, 2].map((i) =>
-        h("path", {
-          key: i,
-          d: "M" + (62 + 7 * i) + " 105l-2 6h4l2-6z",
-          fill: light,
-        }),
-      ),
-      path(cool ? "M74 33L91 13" : "M61 32L47 13", "none", {
-        stroke: dark,
-        strokeWidth: 5,
-      }),
-      circle(cool ? 92 : 46, 12, 8, paint),
-      circle(cool ? 90 : 44, 9, 2.5, "white"),
-      rect(9, 52, 122, 36, 13, dark),
-      rect(8, 54, 124, 26, 11, paint),
-      rect(19, 24, 102, 80, 34, paint),
-      rect(25, 32, 90, 66, 29, light),
-      rect(29, 36, 82, 58, 25, "url(#" + id + "glass)"),
-      path("M38 59Q42 39 64 41L87 41Q57 46 38 63Z", "#ffffff33"),
-      ...[51, 89].map((x) =>
-        h(
-          "g",
-          { key: x },
-          rect(x - 5, 54, 10, 19, 5, light),
-          circle(x - 1, 58, 2.5, "white"),
-          rect(x - 7, 76, 13, 4, 2, "#ff9282"),
-        ),
-      ),
-      path(cool ? "M64 76Q70 83 76 76" : "M63 75Q70 85 77 75", "none", {
-        stroke: "#fff",
-        strokeWidth: 3,
-        strokeLinecap: "round",
-      }),
-      cool
-        ? path("M16 66Q12 17 70 17Q127 17 124 66", "none", {
-            stroke: base,
-            strokeWidth: 6,
-          })
-        : path("M23 46Q38 9 83 24L117 46H23Z", paint),
-      !cool && rect(13, 40, 111, 9, 5, light),
-    ),
-    ...[
-      [13, 26, 6],
-      [126, 101, 7],
-      [116, 13, 4],
-    ].map(([x, y, r]) =>
-      h("path", {
-        key: x,
-        transform: "translate(" + x + " " + y + ") scale(" + r + ")",
-        fill: base,
-        d: "M0 -1Q.1 -.1 1 0Q.1 .1 0 1Q-.1 .1 -1 0Q-.1 -.1 0 -1",
-      }),
-    ),
-  );
-}
+// Mirror web/account/src/chat.ts expertsPanel and account.css, without global CSS.
+const label = (e) =>
+  e.handle
+    .split("-")
+    .filter(Boolean)
+    .map((word) =>
+      word === "vps"
+        ? word.toUpperCase()
+        : word[0].toUpperCase() + word.slice(1),
+    )
+    .join(" ");
+const safeName = (c) =>
+  String(c?.name ?? "unavailable").replace(/[\p{Cc}\p{Cf}]/gu, "");
+const live = (e) => e.enabled === true && Date.now() < e.until * 1000;
 
 export function apply(ctx) {
   const { react: R, relay } = ctx,
     h = R.createElement;
-  const line = "1px solid var(--border-standard, #8885)";
-  const quiet = { opacity: 0.7, fontSize: 14, lineHeight: 1.5 };
-  const box = {
-    border: line,
-    borderRadius: 20,
-    padding: "24px 18px",
-    textAlign: "center",
-    minWidth: 0,
+  const edge = "1px solid rgba(255,255,255,.09)";
+  const fine = {
+    fontSize: 14,
+    lineHeight: 1.45,
+    color: "#d2d2ce",
+    margin: 0,
+    overflowWrap: "anywhere",
+  };
+  const bar = {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    flexWrap: "wrap",
+  };
+  const handle = {
+    font: '12px/1.4 "SF Mono",ui-monospace,Menlo,Consolas,monospace',
+    color: "#ffdf00",
+    overflowWrap: "anywhere",
   };
   ctx.pages.register({
     id: "main",
@@ -341,361 +263,356 @@ export function apply(ctx) {
         relay.snapshot,
         relay.snapshot,
       );
-      const [query, search] = R.useState(""),
-        [confirm, select] = R.useState(null);
-      const [status, set] = R.useState(""),
+      const [query, search] = R.useState(null),
+        [selection, select] = R.useState(null);
+      const [status, set] = R.useState(null),
         [busy, wait] = R.useState(false);
-      const [tab, change] = R.useState("Marketplace"),
-        [detail, open] = R.useState(null);
       const listings = catalog.filter((e) => valid(e) && matches(s, e));
-      const rows = listings.filter((e) =>
-        e.handle.includes(query.trim().replace(/^@/, "").toLowerCase()),
-      );
-      const preview = !listings.some(
-        (e) => e.enabled && Date.now() < e.until * 1000,
-      );
-      const button = (label, onClick, disabled = false, primary = false) =>
-        h(
+      const channels = listings.length
+        ? s.session.channels.list().channels
+        : [];
+      const target = listings[0]?.channel;
+      const channel = channels.find((c) => c.id === target);
+      const preview = !listings.some(live);
+      const term = query?.trim().toLowerCase() ?? "";
+      const rows =
+        query === null
+          ? listings
+          : listings
+              .filter((e) =>
+                [label(e), "@" + e.handle, "Free expert"].some((t) =>
+                  t.toLowerCase().includes(term),
+                ),
+              )
+              .sort((a, b) => a.handle.localeCompare(b.handle));
+      const selected =
+        selection?.session === s.session && listings.includes(selection?.entry)
+          ? selection.entry
+          : null;
+      function button(
+        text,
+        onClick,
+        primary = false,
+        disabled = false,
+        style = {},
+        aria = text,
+      ) {
+        return h(
           "button",
           {
             type: "button",
-            disabled: disabled || busy,
             onClick,
+            disabled: busy || disabled,
+            "aria-label": aria,
             style: {
               font: "inherit",
-              fontSize: 14,
-              fontWeight: 550,
+              fontWeight: 500,
+              fontSize: 15,
+              letterSpacing: "-.012em",
+              lineHeight: 1.2,
+              padding: "0 17px",
+              minHeight: 40,
+              borderRadius: 24,
               border: 0,
-              color: primary ? "var(--surface-panel,Canvas)" : "inherit",
-              background: primary
-                ? "var(--surface-inverse,CanvasText)"
-                : "color-mix(in srgb,currentColor 8%,transparent)",
-              borderRadius: 50,
-              padding: "11px 19px",
-              margin: "4px",
-              cursor: disabled || busy ? "default" : "pointer",
-              opacity: disabled ? 0.55 : 1,
+              color: primary ? "#111" : "#fff",
+              background: primary ? "#fff" : "transparent",
+              boxShadow: primary
+                ? "none"
+                : "inset 0 0 0 1px rgba(255,255,255,.18)",
+              opacity: busy || disabled ? 0.45 : 1,
+              cursor: busy || disabled ? "default" : "pointer",
+              ...style,
             },
           },
-          label,
+          text,
         );
-      function card(e) {
-        const c = s.session.channels
-          .list()
-          .channels.find((x) => x.id === e.channel);
-        const active = e.enabled === true && Date.now() < e.until * 1000;
-        const selected = confirm?.entry === e && confirm.session === s.session;
-        const choose = (remove) => {
-          set("");
-          select({ entry: e, session: s.session, remove });
-        };
-        async function commit() {
-          wait(true);
-          set("Checking Buzz…");
-          try {
-            set(await configure(relay, s, e, confirm.remove));
-          } catch (err) {
-            set(
-              err instanceof PilotError
-                ? err.message
-                : "Not confirmed. Check Buzz Workflows and Manage members.",
-            );
-          } finally {
-            wait(false);
-            select(null);
-          }
+      }
+      function switchView(next) {
+        search(next);
+        select(null);
+        set(null);
+      }
+      async function commit() {
+        if (!selected || busy || (!selection.remove && !live(selected))) return;
+        wait(true);
+        const report = (text) => set({ session: s.session, text });
+        report("Checking Buzz…");
+        try {
+          report(await configure(relay, s, selected, selection.remove));
+        } catch (err) {
+          report(
+            err instanceof PilotError
+              ? err.message
+              : "Not confirmed. Check Buzz Workflows and Manage members.",
+          );
+        } finally {
+          wait(false);
+          select(null);
         }
-        const expanded = detail === e;
+      }
+      function review(e) {
+        const remove = selection.remove;
         return h(
-          "article",
-          { key: e.key, style: box },
-          portrait(h, listings.indexOf(e) % 2 === 1),
-          h(
-            "h3",
-            {
-              style: {
-                fontSize: 18,
-                fontWeight: 600,
-                margin: "10px 0 4px",
-                overflowWrap: "anywhere",
-              },
+          "div",
+          {
+            style: {
+              gridColumn: "1 / -1",
+              borderTop: edge,
+              marginTop: 10,
+              paddingTop: 14,
+              display: "grid",
+              gap: 10,
+              minWidth: 0,
             },
-            "@" + e.handle,
+          },
+          h(
+            "strong",
+            { style: { fontSize: 16, overflowWrap: "anywhere" } },
+            remove
+              ? "Stop forwarding in #" + safeName(channel) + "?"
+              : "Add @" + e.handle + " to #" + safeName(channel) + "?",
           ),
           h(
             "p",
-            { style: { ...quiet, margin: "0 0 14px" } },
-            "Free · " + (active ? "Post only" : "Preview"),
+            { style: fine },
+            remove
+              ? "Only your matching rule will be removed. Remove Post only separately in Manage members."
+              : "Only this channel. Post only lets the expert post, even unprompted, but not read the private channel’s history.",
           ),
-          button(expanded ? "Hide details" : "View expert", () => {
-            open(expanded ? null : e);
-            select(null);
-          }),
-          expanded &&
+          !remove &&
+            h(
+              "p",
+              { style: fine },
+              "Only your new top-level messages starting with @" +
+                e.handle +
+                " and a space (up to 400 bytes) are forwarded. Typed text counts. Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. Questions share a pilot session. No payment.",
+            ),
+          h(
+            "details",
+            null,
+            h(
+              "summary",
+              { style: { ...fine, cursor: "pointer" } },
+              "Verify identity",
+            ),
             h(
               "div",
+              { style: { ...handle, marginTop: 6 } },
+              e.origin,
+              h("br"),
+              "Channel: ",
+              e.channel,
+              h("br"),
+              "Expert: ",
+              e.key,
+            ),
+          ),
+          !remove &&
+            h(
+              "p",
+              { style: fine },
+              live(e)
+                ? "Until " +
+                    new Date(e.until * 1000).toUTCString() +
+                    ". Uninstalling won’t stop the rule."
+                : "Preview only. Nothing will be added. Check Workflows for existing rules.",
+            ),
+          h(
+            "div",
+            { style: bar },
+            button(
+              remove ? "Remove rule" : "Enable for me",
+              commit,
+              true,
+              !remove && (!live(e) || !channel),
+            ),
+            button("Cancel", () => select(null)),
+            !remove &&
+              e.enabled &&
+              button("Stop forwarding", () =>
+                select({ ...selection, remove: true }),
+              ),
+          ),
+        );
+      }
+      function row(e, i) {
+        return h(
+          "li",
+          {
+            key: e.key,
+            style: {
+              display: "grid",
+              gridTemplateColumns: "minmax(0,1fr) auto",
+              alignItems: "center",
+              gap: "4px 12px",
+              padding: "14px 16px",
+              borderTop: i ? edge : 0,
+            },
+          },
+          h(
+            "div",
+            {
+              style: {
+                ...bar,
+                alignItems: "baseline",
+                gap: "2px 8px",
+                minWidth: 0,
+                overflowWrap: "anywhere",
+              },
+            },
+            h(
+              "strong",
               {
                 style: {
-                  borderTop: line,
-                  marginTop: 18,
-                  paddingTop: 14,
-                  textAlign: "left",
-                  overflowWrap: "anywhere",
+                  fontSize: 16,
+                  letterSpacing: "-.02em",
+                  fontWeight: 600,
                 },
               },
-              h(
-                "p",
-                { style: quiet },
-                e.origin +
-                  " / #" +
-                  String(c?.name ?? "unavailable").replace(
-                    /[\p{Cc}\p{Cf}]/gu,
-                    "",
-                  ),
-              ),
-              h(
-                "details",
-                null,
-                h(
-                  "summary",
-                  { style: { cursor: "pointer", fontWeight: 500 } },
-                  "Verify identity",
-                ),
-                h(
-                  "code",
-                  { style: { fontSize: 12 } },
-                  e.key + " · " + e.channel,
-                ),
-              ),
-              h(
-                "p",
-                { style: quiet },
-                active
-                  ? "Until " + new Date(e.until * 1000).toUTCString()
-                  : "Preview only. Check Workflows to stop any existing rules.",
-              ),
-              selected
-                ? h(
-                    "div",
-                    null,
-                    h(
-                      "p",
-                      null,
-                      confirm.remove
-                        ? "Stop forwarding? Post only membership remains. Remove it separately in Manage members."
-                        : "Grant Post only if needed. This seller can post unsolicited messages. Buzz sends your new top-level posts starting with @" +
-                            e.handle +
-                            " and a space (up to 400 bytes) via visible DM, including text and routing IDs, for private AI processing. Literal text counts. Replies share this pilot session. No history or payment. Removing this plugin does not stop the rule.",
-                    ),
-                    button(
-                      confirm.remove ? "Remove rule" : "Enable for me",
-                      commit,
-                      false,
-                      true,
-                    ),
-                    button("Cancel", () => select(null)),
-                  )
-                : h(
-                    "div",
-                    null,
-                    active &&
-                      button("Add to channel", () => choose(false), !c, true),
-                    e.enabled && button("Stop forwarding", () => choose(true)),
-                  ),
+              label(e),
             ),
+            h("span", { style: handle }, "@" + e.handle),
+          ),
+          h(
+            "p",
+            { style: fine },
+            live(e) ? "Free expert · Post only" : "Free expert · Preview",
+          ),
+          button(
+            "Add",
+            () => {
+              select({ entry: e, session: s.session, remove: false });
+              set(null);
+            },
+            true,
+            false,
+            { gridColumn: 2, gridRow: "1 / 3", minWidth: 78 },
+            "Add @" + e.handle,
+          ),
+          selected === e && review(e),
         );
       }
       return h(
         "section",
         {
+          "aria-label": "Maxplayer experts",
           style: {
-            maxWidth: 960,
-            margin: "0 auto",
-            padding: "22px clamp(12px,4%,42px) 36px",
-            fontSize: 15,
-            lineHeight: 1.45,
-            colorScheme: "light dark",
+            boxSizing: "border-box",
+            display: "flex",
+            flexDirection: "column",
+            gap: 12,
+            width: "100%",
+            maxWidth: 680,
+            margin: "24px auto",
+            padding: "clamp(14px,3%,24px)",
+            colorScheme: "dark",
+            background: "#1a1a1a",
+            color: "#fff",
+            fontFamily:
+              '"Instrument Sans","Helvetica Neue",Helvetica,Arial,sans-serif',
+            lineHeight: 1.4,
+            borderRadius: 20,
           },
         },
         h(
-          "nav",
-          {
-            "aria-label": "Experts",
-            style: { display: "flex", gap: 24, marginBottom: 24 },
-          },
-          ...["Marketplace", "How it works"].map((label) =>
-            h(
-              "button",
-              {
-                key: label,
-                type: "button",
-                "aria-pressed": tab === label,
-                disabled: busy,
-                onClick: () => {
-                  change(label);
-                  select(null);
-                  set("");
-                },
-                style: {
-                  background: "none",
-                  border: 0,
-                  padding: "4px 0 9px",
-                  font: "inherit",
-                  fontWeight: 500,
-                  color: "inherit",
-                  cursor: "pointer",
-                  opacity: tab === label ? 1 : 0.62,
-                  borderBottom:
-                    "2px solid " +
-                    (tab === label ? "currentColor" : "transparent"),
-                },
-              },
-              label,
-            ),
-          ),
-        ),
-        h(
-          "header",
-          { style: { ...box, padding: "28px 16px" } },
-          h("img", {
-            src: logo,
-            width: 50,
-            height: 50,
-            alt: "",
-            style: { margin: "0 auto", display: "block" },
-          }),
+          "div",
+          { style: { ...bar, gap: 10 } },
+          query !== null
+            ? button(
+                "←",
+                () => switchView(null),
+                false,
+                false,
+                {},
+                "Back to Maxplayer experts",
+              )
+            : h("img", { src: logo, alt: "", width: 28, height: 28 }),
           h(
             "h2",
             {
               style: {
-                fontSize: 25,
-                fontWeight: 600,
-                letterSpacing: "-.035em",
-                margin: "4px 0 6px",
+                margin: 0,
+                fontSize: "clamp(18px,3vw,21px)",
+                fontWeight: 550,
+                letterSpacing: "-.025em",
+                color: "#fff",
               },
             },
-            "Maxplayer Experts",
+            query === null ? "Maxplayer experts" : "All experts",
           ),
+          query === null &&
+            button("All experts", () => switchView(""), false, false, {
+              marginLeft: "auto",
+              padding: "0 13px",
+            }),
+        ),
+        query !== null &&
+          h("input", {
+            type: "search",
+            autoFocus: true,
+            autoComplete: "off",
+            value: query,
+            onChange: (ev) => {
+              search(ev.target.value);
+              select(null);
+            },
+            placeholder: "Search by name or handle",
+            "aria-label": "Search by name or handle",
+            style: {
+              boxSizing: "border-box",
+              width: "100%",
+              minHeight: 44,
+              border: edge,
+              borderRadius: 24,
+              background: "#101010",
+              color: "white",
+              padding: "0 16px",
+              fontSize: 16,
+            },
+          }),
+        listings.length > 0 &&
           h(
             "p",
-            { style: { ...quiet, margin: "0 auto 17px" } },
-            preview
-              ? "Browse free experts for your Buzz channels."
-              : "Ask an expert without sharing channel history.",
+            { style: fine },
+            "Free experts for ",
+            h("strong", { style: { color: "#fff" } }, "#" + safeName(channel)),
+            ". Forwarding is personal, not team-wide.",
           ),
-          tab === "Marketplace"
-            ? h(
-                "label",
-                {
-                  style: {
-                    display: "flex",
-                    alignItems: "center",
-                    gap: 9,
-                    width: "min(100%,350px)",
-                    boxSizing: "border-box",
-                    border: line,
-                    borderRadius: 40,
-                    padding: "11px 16px",
-                    margin: "auto",
-                    background:
-                      "color-mix(in srgb,currentColor 5%,transparent)",
-                  },
-                },
-                h(
-                  "svg",
-                  {
-                    width: 18,
-                    height: 18,
-                    viewBox: "0 0 24 24",
-                    fill: "none",
-                    stroke: "currentColor",
-                    strokeWidth: 2,
-                    "aria-hidden": true,
-                  },
-                  h("circle", { cx: 10, cy: 10, r: 7 }),
-                  h("path", { d: "M15 15L21 21" }),
-                ),
-                h("input", {
-                  type: "search",
-                  placeholder: "Search experts",
-                  value: query,
-                  disabled: busy,
-                  "aria-label": "Search experts",
-                  onChange: (x) => {
-                    search(x.target.value);
-                    select(null);
-                    open(null);
-                  },
-                  style: {
-                    background: "transparent",
-                    font: "inherit",
-                    border: 0,
-                    padding: 0,
-                    width: "100%",
-                    minWidth: 0,
-                    color: "inherit",
-                  },
-                }),
-              )
-            : button(
-                "Explore the marketplace",
-                () => {
-                  search("");
-                  change("Marketplace");
-                },
-                false,
-                true,
-              ),
-        ),
-        status && h("p", { role: "status", style: { marginTop: 16 } }, status),
         h(
-          "div",
+          "ul",
           {
             style: {
-              display: "grid",
-              gap: 12,
-              gridTemplateColumns:
-                "repeat(auto-fit,minmax(min(100%,265px),1fr))",
-              marginTop: 12,
-              alignItems: "start",
+              margin: 0,
+              padding: 0,
+              listStyle: "none",
+              background: "#101010",
+              border: edge,
+              borderRadius: 16,
             },
           },
-          ...(tab === "Marketplace"
-            ? rows.length
-              ? rows.map(card)
-              : [
-                  h(
-                    "div",
-                    { key: "empty", style: box },
-                    listings.length
-                      ? "No matching experts."
-                      : "No listings for this account and community.",
-                    listings.length > 0 &&
-                      button("Clear search", () => search("")),
-                  ),
-                ]
-            : [
-                [
-                  "Post only",
-                  "An expert can post in a private channel but cannot browse its history. Only enable experts you trust.",
-                ],
-                [
-                  "Your questions",
-                  "When enabled, your top-level @handle messages are copied to a visible workflow DM. That copy can outlast the channel post.",
-                ],
-                [
-                  "You’re in control",
-                  "Stop forwarding in the expert’s details or delete the rule in Workflows. Revoke Post only separately in Manage members.",
-                ],
-              ].map(([label, copy]) =>
-                h(
-                  "article",
-                  { key: label, style: { ...box, textAlign: "left" } },
-                  h("strong", null, label),
-                  h("p", { style: quiet }, copy),
-                ),
-              )),
+          rows.length
+            ? rows.map(row)
+            : h(
+                "li",
+                {
+                  role: "status",
+                  style: { ...fine, padding: 18, textAlign: "center" },
+                },
+                !listings.length
+                  ? "Open the approved Buzz community and account to see experts."
+                  : "No matching experts.",
+              ),
         ),
+        status?.session === s.session &&
+          status &&
+          h("p", { role: "status", style: fine }, status.text),
+        listings.length > 0 &&
+          preview &&
+          h(
+            "p",
+            { style: { ...fine, color: "#aaa", fontSize: 13 } },
+            "Preview only. Add shows the permissions without changing your channel.",
+          ),
       );
     },
   });

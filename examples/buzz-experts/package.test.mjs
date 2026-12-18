@@ -16,7 +16,7 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
     channel: "00000000-0000-4000-8000-000000000001",
     viewer: "a".repeat(64),
     key: "b".repeat(64),
-    handle: "math-lab",
+    handle: "math--lab",
     enabled: false,
     until: 1900000000,
     sats: 0,
@@ -36,9 +36,36 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
   const { apply } = await import(
     "data:text/javascript;base64," + js.toString("base64")
   );
-  let page;
+  const snapshot = {
+    status: "ready",
+    viewer: row.viewer,
+    origin: row.origin,
+    session: {
+      channels: {
+        list: () => ({ channels: [{ id: row.channel, name: "test" }] }),
+      },
+    },
+  };
+  let page, index;
+  const state = [];
+  const buttons = new Map();
+  function render() {
+    buttons.clear();
+    index = 0;
+    page.component();
+  }
   apply({
-    react: { createElement: () => {} },
+    react: {
+      createElement: (tag, props, ...children) => {
+        if (tag === "button") buttons.set(children[0], props);
+      },
+      useSyncExternalStore: () => snapshot,
+      useState: (initial) => {
+        const i = index++;
+        if (!(i in state)) state[i] = initial;
+        return [state[i], (value) => (state[i] = value)];
+      },
+    },
     relay: {},
     pages: {
       register: (p) => {
@@ -46,6 +73,15 @@ test("the packaged primary page and folder use the official Maxplayer mark", asy
       },
     },
   });
+  render();
+  buttons.get("Add").onClick();
+  render();
+  assert.equal(buttons.get("Enable for me").disabled, true);
+  assert.equal(buttons.has("Stop forwarding"), false);
+  snapshot.viewer = "c".repeat(64);
+  render();
+  assert.equal(buttons.has("Add"), false);
+  assert.equal(buttons.has("Enable for me"), false);
   assert.equal(page.primary, true);
   assert.equal(page.icon, "data:image/png;base64," + icon.toString("base64"));
 });
