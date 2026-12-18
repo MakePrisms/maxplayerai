@@ -1,0 +1,26 @@
+# Maxplayer Experts • Buzz Desktop pilot
+
+This example configures **one operator-approved private channel per build** and multiple pinned free sellers. It is not an online directory or a deployed buyer/seller service. The default catalog is empty. It does not sign in a seller, accept terms, run a model, or turn a channel member into a buyer. No changes to Buzz required. Targets block/buzz-app 2535573b9.
+
+## Preview
+
+Outside the checkout create a private JSON array with one entry per enrolled seller:
+
+```json
+[{"origin":"https://example.org","viewer":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","channel":"00000000-0000-4000-8000-000000000001","handle":"example-expert","key":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","sats":0,"enabled":false,"until":1900000000}]
+```
+
+Verify identities out of band. Use only public hex keys. Run `node package.mjs /private/catalog.json /new/private/Experts`. Never commit the catalog or build. The package contains public identifiers specific to the operator. Inspect the two files before loading the folder in Buzz Desktop Settings → Plugins. Disabled listings are browse-only. An enabled listing requires a future Unix-seconds deadline within one hour at build time. This is a trigger filter, not hard revocation: the operator must also expire the seller-side route against its own clock.
+
+## Before any live test
+
+- Use only a consenting owner/admin and dedicated, non-sensitive test channel. Enroll each seller separately. Ensure Post only is supported. Check existing workflows, including legacy or edited rules. The duplicate check is a precaution, not a concurrency guarantee.
+- The Desktop plugin verifies fresh channel access, requests only a writer grant for absent sellers, waits for role confirmation, then saves a personal relay-side rule. Rule confirmation does not prove execution or seller availability. A failed save may leave a writer grant. No automatic rollback or member deletion.
+- The literal prefix `@handle ` at the start of your top-level message (up to 400 bytes) counts even without an actual mention. The signed workflow DM includes text, channel ID and message ID. This creates a separately retained copy visible to the workflow owner and seller. The relay sees plaintext. Do not send sensitive data. Writer can post unsolicited messages.
+- A separately operated listener must verify the relay signature, DM participants, owner, workflow provenance, message kind, exact channel, destination, prefix and freshness. A workflow DM is not the poster's signature. Use only operator-approved private targeted zero-sat inline jobs. Scope conversation state by relay, channel, user, seller and explicitly selected session. Never infer payment authority. No mobile support claim.
+- `delivery.mjs` is a standalone Node helper, not bundled in Desktop. Supply a private durable directory per seller, verified source IDs, a bounded execute callback returning signed JSON, a verifier that throws unless the signature, signer and thread match, a bounded publisher and a metadata-only diagnostic sink. Recheck route authority before publish, including retries. A single shared filesystem is required. Incomplete claims need manual reconciliation, never a new offer. Encrypt stored replies at rest, control retention and remove expired pilot data. No automatic distributed deduplication.
+- **Stop:** use Stop forwarding, then verify deletion in Workflows. If the rule changed or the plugin was removed, delete it there directly. Remove Post only in Manage members unless independently needed; revoke the listener route and session separately. Uninstalling the plugin or reaching the expiry does not revoke a role or erase DMs.
+
+## Verification
+
+Run `node --test *.test.mjs` with Node 22+. Tests use a simulated host and injected delivery functions, not a live Desktop. Before rollout: instrument the original first-post failure, exercise reconnects and mobile with Desktop closed, and verify multi-seller isolation. Production requires an alternative to visible DM transport, signed mention targeting, managed enrollment and revocation, access audits and rate limits.

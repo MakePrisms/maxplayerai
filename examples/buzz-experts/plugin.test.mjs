@@ -1,0 +1,54 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {configure,rule,valid} from './plugin.js';
+const first={origin:"https://example.org",channel:"00000000-0000-4000-8000-000000000001",viewer:"a".repeat(64),handle:"math-lab",key:"b".repeat(64),sats:0,enabled:true,until:Math.floor(Date.now()/1000)+1200};
+const second={...first,handle:"field-notes",key:"c".repeat(64)};
+function mock(){
+ const writes=[],items=[],ops=[],roles={},channel={id:first.channel,name:"sandbox",channelType:"stream",visibility:"private",viewerRole:"admin"};
+ const authority={roles,canGrantWriter:true,canManage:true};
+ const admin={available:true,snapshot:()=>({status:"ready",authority,operation:admin.op}),
+   refresh:async()=>{},run:async(id,change)=>{
+    assert.equal(id,first.channel); assert.equal(change.expectedRole,"absent");assert.equal(change.role,"writer");
+    writes.push("grant"); roles[change.pubkey]=change.role;admin.op={status:"confirmed",change};
+   }};
+ const session={channels:{list:()=>({status:"ready",channels:[channel]})},memberAdministration:admin,
+ workflows:{availability:{definitions:true,save:true,delete:true},permissions:{canDelete:()=>true},
+ definitions:()=>({snapshot:()=>({status:"ready",data:{items,partial:false}}),refresh:async()=>{},dispose(){}}),
+ operations:{snapshot:()=>ops},save:input=>{
+ writes.push("save");items.push({...input,owner:first.viewer});ops.push({eventId:ops.length,outcome:"succeeded"});return ops.length-1},
+ delete:x=>{writes.push("delete");items.splice(items.indexOf(x),1);ops.push({eventId:ops.length,outcome:"succeeded"});return ops.length-1}}};
+ const now={status:"ready",viewer:first.viewer,session,origin:first.origin};
+ return {admin,channel,writes,items,ops,now,roles,authority,go:(e=first,remove=false)=>configure({snapshot:()=>now},{...now},e,remove)};
+}
+test("two distinct free destinations, stop only the selected rule",async()=>{
+ const m=mock();await m.go();await m.go(second);
+ assert.deepEqual(m.writes,["grant","save","grant","save"]);
+ assert.ok(m.items[0].yaml.includes(first.key));assert.ok(!m.items[0].yaml.includes(second.key));
+ await m.go(first,true);assert.equal(m.items[0].yaml,rule(second));assert.equal(m.roles[first.key],"writer");
+});
+test("existing writer, concurrent clicks and later duplicate",async()=>{
+ const m=mock();m.roles[first.key]="writer";
+ const a=m.go();await assert.rejects(m.go());await a;await assert.rejects(m.go());assert.deepEqual(m.writes,["save"]);
+});
+for(const [label,change] of Object.entries({
+ guest:m=>m.roles[first.key]="guest",participant:m=>m.roles[first.key]="member",
+ old:m=>m.authority.canGrantWriter=undefined,public:m=>m.channel.visibility="public",
+ cached:m=>m.now.cached=true,foreign:m=>m.now.origin="https://example.org.evil.test",
+ account:m=>m.now.viewer=second.key, pending:m=>m.admin.op={status:"uncertain"},
+ switch:m=>m.admin.refresh=async()=>{m.now.session={}},
+ partial:m=>m.now.session.workflows.definitions=()=>({refresh:async()=>{},snapshot:()=>({status:"ready",data:{items:[],partial:true}}),dispose(){}}),
+})){
+ test("no grant or workflow: "+label,async()=>{const m=mock();change(m);await assert.rejects(m.go());assert.deepEqual(m.writes,[])})
+}
+test("fail closed on altered or disabled listings",async()=>{
+ for(const d of [{sats:1},{enabled:false},{until:1000000000},{handle:"bad'\nsteps:"},{key:"bad"}]){
+ const m=mock();await assert.rejects(m.go({...first,...d}));assert.deepEqual(m.writes,[])}
+ assert.equal(valid(first),true)
+});
+test("unconfirmed role cannot authorize a save",async()=>{
+ const m=mock();m.admin.run=async()=>{};await assert.rejects(m.go());assert.deepEqual(m.items,[])
+});
+test("readback missing is not success",async()=>{
+ const m=mock();m.now.session.workflows.save=()=>{m.ops.push({eventId:"x",outcome:"succeeded"});return "x"};
+ await assert.rejects(m.go(),/acknowledged/)
+});
