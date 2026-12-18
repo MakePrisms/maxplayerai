@@ -1061,6 +1061,9 @@ struct QuietTally {
     wraps_payment_repeat: std::sync::atomic::AtomicU64,
     /// A repeat skip of an offer already settled or taken by another seller (first sight prints).
     terminal_offers: std::sync::atomic::AtomicU64,
+    /// Private content the bounded unbound inbox refused (sender quota full, or a conflicting
+    /// id). Routine admission, not a fault: one line per wrap filled the journal (#1660).
+    content_not_staged: std::sync::atomic::AtomicU64,
 }
 
 impl QuietTally {
@@ -1086,6 +1089,7 @@ impl QuietTally {
             ("repeat payments for unrecorded jobs", take(&self.wraps_unknown_job)),
             ("repeat unreadable payments", take(&self.wraps_payment_repeat)),
             ("settled or taken offers skipped again", take(&self.terminal_offers)),
+            ("private content refused by the bounded inbox", take(&self.content_not_staged)),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -14150,6 +14154,10 @@ impl SellerNodeRunner {
                 match received {
                     Ok(Some(offer)) => self.on_offer(&offer).await,
                     Ok(None) => {},
+                    Err(e) if crate::private_content::store::is_admission_refusal(&e) => {
+                        QuietTally::bump(&self.quiet.content_not_staged);
+                        opline_verbose!("seller private content not staged: {e}");
+                    }
                     Err(e) => opline!("seller private content not staged: {e}"),
                 }
                 return;
@@ -26031,6 +26039,7 @@ esac"#,
             &tally.wraps_unknown_job,
             &tally.wraps_payment_repeat,
             &tally.terminal_offers,
+            &tally.content_not_staged,
         ]
         .into_iter()
         .enumerate()
@@ -26051,6 +26060,7 @@ esac"#,
             "repeat payments for unrecorded jobs: 8",
             "repeat unreadable payments: 9",
             "settled or taken offers skipped again: 10",
+            "private content refused by the bounded inbox: 11",
         ] {
             assert!(summary.contains(expected), "missing {expected:?} in {summary}");
         }
