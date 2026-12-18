@@ -6,9 +6,10 @@ import { setTimeout as sleep } from "node:timers/promises";
 import assert from "node:assert/strict";
 const hex = /^[a-f0-9]{64}$/;
 const now = () => Math.floor(Date.now() / 1000);
-export function buyer({ call, buyerKey, sellerKey, results, screen, until }) {
+export function buyer({ call, buyerKey, sellerKey, results, screen, until, continuity }) {
   assert(hex.test(buyerKey) && hex.test(sellerKey) && buyerKey !== sellerKey);
-  const sessions = new Map();
+  const sessions = continuity ?? new Map();
+  const maxTurns = continuity ? 32 : 2;
   async function answer(j, id, n) {
     const a = j.offer,
       s = j.settlement;
@@ -68,15 +69,16 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until }) {
       thread ?? null,
     ]);
     const previous = sessions.get(scope);
-    assert(previous === undefined || hex.test(previous));
+    assert(previous === undefined || (previous && hex.test(previous.id) &&
+      Number.isSafeInteger(previous.turn) && previous.turn >= 1 && previous.turn < maxTurns));
     // Never turn an unknown follow-up into an offer, or a root into a reply.
     if (thread !== undefined) assert.equal(thread === event, previous === undefined);
     sessions.set(scope, null);
     assert((await screen(prompt)) === true);
     const deadline = Math.min(until, now() + 420);
     assert(deadline > now() + 30);
-    const n = previous ? 2 : 1;
-    let id = previous;
+    const n = previous ? previous.turn + 1 : 1;
+    let id = previous?.id;
     if (n === 1) {
       const r = await call("post_job", {
         seller_pubkey: sellerKey,
@@ -99,7 +101,7 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until }) {
         deadline_secs: deadline - now(),
         max_session_sats: 0,
       });
-      assert(r.ok && r.turn === 2);
+      assert(r.ok && r.turn === n);
     }
     while (now() < deadline) {
       assert(
@@ -129,7 +131,7 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until }) {
         );
         if (j.settlement?.state === "settled" && j.settlement.turn === n) {
           const text = await answer(j, id, n);
-          if (n === 1) sessions.set(scope, id);
+          if (n < maxTurns) sessions.set(scope, { id, turn: n });
           return text;
         }
       }

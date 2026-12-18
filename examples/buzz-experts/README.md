@@ -122,3 +122,40 @@ attempts shared across the entire listener, default two). Ask two separate
 top-level questions, wait for each answer, then tag the expert in the first
 thread. Verify the first job advances and the signed reply has the first
 root as its only reply marker. Remove the rule and membership afterward.
+
+### Standing public listener (operator-only, not the Desktop build)
+
+For one dedicated **public** test stream, with explicit admin consent, use
+Node 24 and a single supervised process calling
+`serveStanding({origin, authority, channel, viewer, secret, handle, grant,
+start, root, market, report}, abortSignal)`. No setup server, channel
+workflow, DM, desktop process or anonymous admission endpoint. This does
+not alter the packaged plugin or make a Post only private stream readable.
+Never run both listeners or leave a forwarding workflow on this channel.
+
+Pin the hosted HTTPS origin and relay signing key, channel UUID, admin
+viewer key and exact signed kind 44100 event ID for the admin adding this
+seller as a member. Set start to the Unix second of opt-in after the grant;
+keep it unchanged on restart. Use seller key bytes from private storage.
+Use a dedicated empty 0700 directory on encrypted local storage, umask 077,
+one process per grant, and an operator retention policy for the signed
+answers and SQLite index. Stop the service and remove membership to revoke.
+Do not wipe or repurpose the index to clear failures or quotas.
+
+Supply market = { buyerKey, call, screen, results } using the isolated
+reviewed free buyer described above. The caller must supervise its MCP,
+storage, inference, relay and reviewer dependencies independently and
+enforce timeouts. Supply a metadata-only report callback. Start without
+a shutdown timer only after provisioning stable dependencies. No production
+deployment or live public delivery is implied.
+
+Use the mention picker and start with `@handle ` as the sole mention.
+Only signed posts by the pinned viewer after activation and within five
+minutes are eligible. Direct replies to a confirmed question continue that
+session (up to 32 turns, subject to seller expiry). New questions start
+fresh sessions. Ambiguous jobs require manual reconciliation, never a
+replacement job. Limit: four requests/minute, 40 per rolling day, including
+failed attempts. Full pages of notices or mentions fail closed. Local
+state prevents duplicate jobs across restarts; this is not an offline
+queue, a service availability guarantee, or automatic crash recovery of
+in-flight work. Monitor paused and rate-limited reports.

@@ -12,13 +12,14 @@ const req = {
   viewer: "d".repeat(64),
   prompt: "question",
 };
-async function setup(t, change = () => {}, pending = false) {
+async function setup(t, change = () => {}, pending = false, continuity) {
   const results = await mkdtemp(join(tmpdir(), "pilot-"));
   t.after(() => rm(results, { recursive: true, force: true }));
   const calls = [];
   const turns = new Map(), ids = [];
   const execute = buyer({
     sellerKey,
+    continuity,
     buyerKey,
     results,
     until: Math.floor(Date.now() / 1000) + 600,
@@ -53,7 +54,7 @@ async function setup(t, change = () => {}, pending = false) {
         pending = false;
         throw Error("private result content is pending; retry the read");
       }
-      const path = join(results, id + (n > 1 ? "-t2" : ""));
+      const path = join(results, id + (n > 1 ? "-t" + n : ""));
       await mkdir(path, { recursive: true });
       await writeFile(join(path, "answer.txt"), "answer " + n);
       const j = {
@@ -132,4 +133,13 @@ test("interleaved roots resume the older job, never the most recent", async t =>
   await assert.rejects(ask(a, c));
   assert.deepEqual(ids, [firstId]);
   assert.deepEqual(calls, ["post_job","get_job","post_job","get_job","reply","get_job"]);
+});
+
+test("standing buyer validates turn three; ambiguous state never reopens a job", async t => {
+  const sessions = new Map();
+  const { execute, calls } = await setup(t, () => {}, false, sessions);
+  for (let n = 1; n <= 3; n++) assert.equal(await execute(req), "answer " + n);
+  sessions.set([...sessions.keys()][0], null);
+  await assert.rejects(execute(req));
+  assert.deepEqual(calls, ["post_job","get_job","reply","get_job","reply","get_job"]);
 });
