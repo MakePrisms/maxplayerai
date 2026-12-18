@@ -31,8 +31,10 @@ maintainer notes are still in `RELEASE_NOTES.md`.
     buyer and reviewer together: older buyers reject unfamiliar fields". Deploying it while 0.8.5
     buyers are active affects them; until it is deployed, the release notes' "a delivery that adds a
     binary file is refused as in 0.8.5" holds.
-  - #1680 Web Push (web chat only, default off): deploy the catalog-only commit `9908f6b5` before
-    migration 100035, per `docs/chat-push-pilot.md`. Not a squash/direct deploy.
+  - #1680 Web Push (web chat only, default off): deploy the compatibility build `a2611921`
+    (relay-v30 plus the catalog change, #1683) before migration 100035, per
+    `docs/chat-push-pilot.md`. Not the feature branch's first commit `9908f6b5`, which predates
+    relay-v30's triage configuration.
 - Buyer store schema 12, seller store 17, unchanged since v0.8.5. New home files since 0.8.5:
   `<home>/skills.json` and `<home>/webhook-<name>.secret` (rc1), `<home>/errors.jsonl` (last 50,
   0600) and `<home>/report-hints.json` (#1681). New config keys `[reports] auto`
