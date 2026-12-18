@@ -86,7 +86,9 @@ async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
         send(ws, json!(["EOSE", req[1]])).await.unwrap();
     }
     for _ in 0..2 {
-        assert_eq!(receive(ws).await.unwrap()[0], "CLOSE")
+        let close = receive(ws).await.unwrap();
+        assert_eq!(close[0], "CLOSE");
+        send(ws, json!(["CLOSED", close[1], ""])).await.unwrap();
     }
 }
 
@@ -248,4 +250,33 @@ async fn roster_requires_pinned_authority() {
     };
     let (access, ()) = tokio::join!(session.access(), server);
     assert_eq!(access, Err(DENIED));
+}
+
+#[tokio::test]
+async fn ignore_only_acks_for_retired_membership_queries() {
+    let (mut a, mut b) = pair().await;
+    for id in ["r1", "c1", "r2", "c2"] {
+        send(&mut b, json!(["CLOSED", id, ""])).await.unwrap();
+    }
+    send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+    assert_eq!(
+        receive_after_close(&mut a, 2).await.unwrap(),
+        json!(["EOSE", "mentions"])
+    );
+    for frame in [
+        json!(["CLOSED", "mentions", ""]),
+        json!(["CLOSED", "mentions", "restricted"]),
+        json!(["CLOSED", "r3", ""]),
+        json!(["CLOSED", "c3", ""]),
+        json!(["CLOSED", "r1", "restricted"]),
+        json!(["CLOSED", "c1"]),
+        json!(["CLOSED", "r0", ""]),
+        json!(["CLOSED", "r01", ""]),
+        json!(["CLOSED", "unknown", ""]),
+    ] {
+        send(&mut b, frame).await.unwrap();
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+        assert!(receive_after_close(&mut a, 2).await.is_err());
+        assert_eq!(receive(&mut a).await.unwrap()[0], "EOSE");
+    }
 }

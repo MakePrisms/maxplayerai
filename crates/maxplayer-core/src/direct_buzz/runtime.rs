@@ -41,13 +41,42 @@ pub(super) async fn send<S: AsyncRead + AsyncWrite + Unpin>(
 pub(super) async fn receive<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
 ) -> Result<Value> {
+    receive_after_close(ws, 0).await
+}
+
+// Hosted Buzz acknowledges client CLOSE with ["CLOSED", id, ""]. Snapshot
+// IDs are monotone and never reused. A delayed ACK may arrive during the next
+// snapshot, while waiting for a publish, or while serving live mentions.
+fn snapshot_ack(msg: &Value, retired: u64) -> bool {
+    if msg.as_array().map(Vec::len) != Some(3) || msg[2] != "" {
+        return false;
+    }
+    let Some(id) = msg[1].as_str() else {
+        return false;
+    };
+    let Some(number) = id.strip_prefix('r').or_else(|| id.strip_prefix('c')) else {
+        return false;
+    };
+    !number.starts_with('0')
+        && number.bytes().all(|b| b.is_ascii_digit())
+        && number.parse::<u64>().is_ok_and(|n| n <= retired)
+}
+
+async fn receive_after_close<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    retired: u64,
+) -> Result<Value> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let msg: Value =
                     serde_json::from_str(&text).map_err(|_| "invalid relay message")?;
                 match msg[0].as_str() {
-                    Some("CLOSED") => return Err("relay closed subscription"),
+                    Some("CLOSED") if snapshot_ack(&msg, retired) => continue,
+                    Some("CLOSED") if msg[1] == "mentions" => {
+                        return Err("relay closed live mentions");
+                    }
+                    Some("CLOSED") => return Err("relay closed membership or other subscription"),
                     Some(_) => return Ok(msg),
                     None => return Err("invalid relay message"),
                 }
@@ -132,7 +161,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let mut seen = BTreeSet::new();
         let mut allowed = BTreeSet::new();
         while !r_done || !c_done {
-            let msg = receive(&mut self.ws).await?;
+            let msg = receive_after_close(&mut self.ws, self.serial - 1).await?;
             let r = msg[1] == roster;
             if !r && msg[1] != channels {
                 self.enqueue(&msg);
@@ -196,7 +225,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     async fn expect(&mut self, reply: Option<String>) -> Result<()> {
         timeout(WAIT, async {
             loop {
-                let msg = receive(&mut self.ws).await?;
+                let msg = receive_after_close(&mut self.ws, self.serial).await?;
                 match &reply {
                     Some(id) if msg[0] == "OK" && msg[1] == *id => {
                         return if msg[2] == true {
@@ -224,14 +253,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         );
         loop {
             let Some((q, author, created)) = self.pending.pop_front() else {
-                let msg = match timeout(Duration::from_secs(30), receive(&mut self.ws)).await {
+                let msg = match timeout(
+                    Duration::from_secs(30),
+                    receive_after_close(&mut self.ws, self.serial),
+                )
+                .await
+                {
                     Ok(res) => res?,
                     Err(_) => timeout(WAIT, async {
                         self.ws
                             .send(Message::Ping(Default::default()))
                             .await
                             .map_err(|_| LOST)?;
-                        receive(&mut self.ws).await
+                        receive_after_close(&mut self.ws, self.serial).await
                     })
                     .await
                     .map_err(|_| LOST)??,
@@ -262,7 +296,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 tokio::select! {
                     biased;
                     done=&mut task=>break done.map_err(|_|"hook worker failed")??,
-                    frame=receive(&mut self.ws)=>self.enqueue(&frame?),
+                    frame=receive_after_close(&mut self.ws, self.serial)=>self.enqueue(&frame?),
                 }
             };
             let Some(text) = result else { continue };
