@@ -123,6 +123,20 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 mod tests {
     use super::*;
     #[test]
+    fn buzz_help_is_not_swallowed_by_parent() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let args = ["buzz".into(), "--help".into()];
+        assert_eq!(crate::sell::run(&args, &mut out, &mut err), 0);
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("--credentials-stdin")
+        );
+        assert!(err.is_empty());
+    }
+
+    #[test]
     fn explicit_only() {
         let mut args: Vec<_> = "streams --community example --relay-key abc"
             .split_whitespace()

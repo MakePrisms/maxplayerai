@@ -148,7 +148,6 @@ async fn exercise_relay(hook: Option<String>) {
         let req = receive(&mut b).await.unwrap();
         assert_eq!(req[2]["#p"], json!([agent]));
         assert_eq!(req[2]["#h"], json!([ROOM]));
-        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
         let ask = |text| signed(&user, 9, text, &[&["h", ROOM], &["p", &agent]]);
         let q = ask("@expert What is the capital of Germany?");
         for event in [
@@ -163,12 +162,15 @@ async fn exercise_relay(hook: Option<String>) {
                 ],
             ),
             q.clone(),
-            q.clone(),
         ] {
             send(&mut b, json!(["EVENT", "mentions", event]))
                 .await
                 .unwrap();
         }
+        for _ in 0..8 {
+            send(&mut b, json!(["EVENT", "mentions", q])).await.unwrap();
+        }
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
         roster(&mut b, &relay, &agent, true).await;
         roster(&mut b, &relay, &agent, true).await;
         let reply = receive(&mut b).await.unwrap();
@@ -183,7 +185,8 @@ async fn exercise_relay(hook: Option<String>) {
         }
         assert!(has(&e, "h", ROOM) && has(&e, "e", &q.id.to_hex()));
         send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
-        // The replay must not run a hook or produce another event.
+        // A later replay is not in the queue: the durable claim must still suppress it.
+        send(&mut b, json!(["EVENT", "mentions", q])).await.unwrap();
         roster(&mut b, &relay, &agent, true).await;
         send(&mut b, json!(["EVENT", "mentions", ask("@expert Second?")]))
             .await

@@ -73,6 +73,9 @@ struct SellOptions {
 
 /// Entry from `cli::run` for `maxplayer seller ...`.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if args.first().map(String::as_str) == Some("buzz") {
+        return crate::seller_buzz::run(&args[1..], out, err);
+    }
     // Help that was asked for goes to stdout and succeeds (mirrors `cli::write_usage`): `--help`
     // must print the seller usage, not reach the parser's catch-all and be reported as an unknown
     // option (empty stdout, exit 1 — the pre-existing regression the rename never carried). Shares
@@ -97,9 +100,6 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // it to exit. Dispatched before the option parser for the same reason as `fees`: it boots nothing.
     if args.first().map(String::as_str) == Some("drain") {
         return crate::seller_drain::run(&args[1..], out, err);
-    }
-    if args.first().map(String::as_str) == Some("buzz") {
-        return crate::seller_buzz::run(&args[1..], out, err);
     }
     // `maxplayer seller hook test <entry>` (hook-agents §10): runs a configured hook entry through
     // the daemon's contract without a relay or money. Boots nothing, so it is dispatched here too.

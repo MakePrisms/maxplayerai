@@ -97,6 +97,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         if time < self.since || time > now() + 15 || time + 120 < now() {
             return;
         }
+        // Only verified questions enter the queue, so a replay cannot use
+        // more than one pending slot. SQLite also covers in-flight/restarted jobs.
+        if self.pending.iter().any(|(q, _, _)| q.source() == e.id) {
+            return;
+        }
         if let Some(q) = stream.question(&e) {
             self.pending.push_back((q, e.pubkey, time));
         }
@@ -159,13 +164,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         if !seen.insert(id) || seen.len() > 100 {
                             return Err(DENIED);
                         }
-                        let stream = e
-                            .tags
-                            .iter()
-                            .map(|t| t.as_slice())
-                            .find(|t| t[0] == "t")
+                        // Buzz kind 39002 uses t for channel type, not topics.
+                        // Never treat an ambiguous group/DM as a chat stream.
+                        let mut types = e.tags.iter().map(|t| t.as_slice()).filter(|t| t[0] == "t");
+                        let stream = types
+                            .next()
                             .and_then(|t| t.get(1))
-                            .is_some_and(|t| t == "stream");
+                            .is_some_and(|v| v == "stream")
+                            && types.next().is_none();
                         if stream && has(&e, "p", &me) {
                             allowed.insert(id);
                         }
