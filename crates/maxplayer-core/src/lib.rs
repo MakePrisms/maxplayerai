@@ -47,6 +47,8 @@ pub(crate) mod store_seed;
 #[cfg(feature = "wallet")]
 pub mod doctor;
 pub mod delivery_transport;
+#[cfg(feature = "wallet")]
+pub mod direct_buzz;
 pub mod driver;
 pub mod durable;
 pub mod engine;
