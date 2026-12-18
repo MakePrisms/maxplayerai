@@ -34,7 +34,7 @@ export function valid(e) {
     validSeller(e)
   );
 }
-export function rule(e, threaded = false) {
+export function rule(e, threaded = false, shared = false) {
   if (!valid(e)) throw Error("Invalid listing");
   const prefix = "@" + e.handle + " ";
   return [
@@ -45,7 +45,7 @@ export function rule(e, threaded = false) {
     "  filter: 'trigger_author == \"" +
       e.viewer +
       '" && ' +
-      (threaded ? "" : "trigger_is_reply == false && ") +
+      (threaded || shared ? "" : "trigger_is_reply == false && ") +
       'str_starts_with(trigger_text, "' +
       prefix +
       '") && str_len(trigger_text) > ' +
@@ -55,10 +55,18 @@ export function rule(e, threaded = false) {
       "\"'",
     "steps:",
     "  - id: ask",
+    ...(shared ? ['    if: "trigger_is_reply == false"'] : []),
     "    action: send_dm",
     '    to: "' + e.key + '"',
     '    text: "' + (threaded ? "vps-thread-v1" : "vps-ai-v1") +
       ' {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
+    ...(shared ? [
+      "  - id: followup",
+      '    if: "trigger_is_reply == true"',
+      "    action: send_dm",
+      '    to: "' + e.key + '"',
+      '    text: "vps-channel-v1 {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
+    ] : []),
     "",
   ].join("\n");
 }
@@ -248,7 +256,7 @@ export async function configure(
     view = w.definitions(id);
     const threaded = isPublic && !!pair;
     const route = threaded ? { ...e, threaded: true } : e;
-    const yaml = rule(e, threaded);
+    const yaml = rule(e, threaded, !isPublic && !!pair);
     async function definitions() {
       await view.refresh();
       check();
@@ -810,8 +818,12 @@ export function apply(ctx) {
               "p",
               { style: fine },
               "Start with @" + e.handle + " and a space (up to 400 bytes). Typed text counts. " +
-                (endpoint && publicTargets.length
-                  ? "Public channels: tagged posts and tagged replies are forwarded. Each top-level question starts a new session. Repeat the tag in its thread to continue. Private channels: top-level only, one session per channel. "
+                (endpoint
+                  ? "Tagged posts and thread replies are forwarded. " +
+                    (publicTargets.length ? "Public: repeat the tag in a thread to continue its session. " : "") +
+                    (chosen.some(c => c.visibility === "private")
+                      ? "Private: your questions share one session per expert and channel. Answers to thread follow-ups appear at the top level, visible to the whole channel. "
+                      : "")
                   : "Only top-level messages are forwarded. Questions in each channel share a pilot session. ") +
                 "Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. No payment.",
             ),

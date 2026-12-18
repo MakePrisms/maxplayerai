@@ -26,7 +26,7 @@ The plugin discovers the connected HTTPS origin, signed-in account and fresh pub
 
 - Use only a consenting owner/admin and dedicated, non-sensitive test channel. Enroll each seller separately. Ensure Post only is supported. Check existing workflows, including legacy or edited rules. The duplicate check is a precaution, not a concurrency guarantee.
 - The Desktop plugin verifies fresh channel access, requests Post only (writer) for private streams or Participate (member) with separate consent for public streams, only for absent sellers, waits for role confirmation, then saves a personal relay-side rule. Rule confirmation does not prove execution or seller availability. A failed save may leave a membership. Public participation allows reading untagged messages and history. Remove the expert before changing a public channel to private; existing members can retain access. Never treat personal routing as a public-channel read restriction. No automatic rollback or member deletion.
-- The literal prefix `@handle ` at the start of your top-level message (or a reply in the opt-in public pilot) (up to 400 bytes) counts even without an actual mention. The signed workflow DM includes text, channel ID and message ID. This creates a separately retained copy visible to the workflow owner and seller. The relay sees plaintext. Do not send sensitive data. Writer can post unsolicited messages.
+- The literal prefix `@handle ` at the start of your top-level message (or a reply in the paired pilot) (up to 400 bytes) counts even without an actual mention. The signed workflow DM includes text, channel ID and message ID. This creates a separately retained copy visible to the workflow owner and seller. The relay sees plaintext. Do not send sensitive data. Writer can post unsolicited messages.
 - A separately operated listener must verify the relay signature, DM participants, owner, workflow provenance, message kind, exact channel, destination, prefix and freshness. A workflow DM is not the poster's signature. Use only operator-approved private targeted zero-sat inline jobs. Scope conversation state by relay, channel, user, seller and explicitly selected session. Never infer payment authority. No mobile support claim.
 - `delivery.mjs` is a standalone Node helper, not bundled in Desktop. Supply a private durable directory per seller, verified source IDs, a bounded execute callback returning signed JSON, a verifier that throws unless the signature, signer and thread match, a bounded publisher and a metadata-only diagnostic sink. Recheck route authority before publish, including retries. Run exactly one listener process per journal on a durable local filesystem; in-flight retries coalesce within that process only. Incomplete claims need manual reconciliation, never a new offer. Encrypt stored replies at rest, control retention and remove expired pilot data. No automatic distributed deduplication.
 - **Stop:** use Stop forwarding, then verify deletion in Workflows. If the rule changed or the plugin was removed, delete it there directly. Remove the membership in Manage members unless independently needed; revoke the listener route and session separately. Uninstalling the plugin or reaching the expiry does not revoke a role or erase DMs.
@@ -105,9 +105,13 @@ event by ID, author and channel, verifying its signature and text. New roots
 start separate jobs. One tagged follow-up is supported per confirmed root:
 reply to the root or directly to the expert answer. Unknown threads,
 unsupported marker layouts and missing events do not start jobs. No fallback
-to the most recent conversation. Private Post only workflows remain
-top-level only: the workflow trigger exposes a reply flag but no ancestry,
-and Post only cannot fetch the signed source.
+to the most recent conversation. Private Post only cannot fetch the original event. The paired private
+workflow uses Buzz's reply flag to select one of two DM templates. Tagged
+top-level questions receive threaded answers; tagged replies receive
+top-level answers visible to everyone in the channel. No thread ID is
+inferred. Both share the same two-turn session per relay, channel,
+viewer and expert, even across different threads. No untagged conversation
+is included. Replace old workflows to enable this behavior.
 
 To test isolation set `attempts: 3` alongside `publicThreads: true` (three
 attempts shared across the entire listener, default two). Ask two separate

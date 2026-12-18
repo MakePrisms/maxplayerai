@@ -182,3 +182,14 @@ test("only paired public streams opt into tagged thread routing",async()=>{
  assert.doesNotMatch(yaml,/trigger_is_reply == false/);
  assert.match(rule(e),/trigger_is_reply == false/);
 });
+
+test("paired private rule separates tagged roots and replies, retaining writer",async()=>{
+ const m=mock(), e={...first,scope:"active"};
+ await configure({snapshot:()=>m.now},{...m.now},e,false,"private",async()=>{});
+ assert.equal(m.roles[e.key],"writer");
+ const yaml=m.items[0].yaml;
+ assert.match(yaml,/if: "trigger_is_reply == false"[^]*vps-ai-v1/);
+ assert.match(yaml,/if: "trigger_is_reply == true"[^]*vps-channel-v1/);
+ assert.match(yaml,/str_starts_with\(trigger_text, "@math-lab "/);
+ assert.doesNotMatch(yaml,/vps-thread-v1/);
+});

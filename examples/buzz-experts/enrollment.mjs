@@ -302,8 +302,9 @@ export function pilot({
       const [version, channel, event, ...rest] = e.content.split(" ");
       const question = rest.join(" "),
         prefix = "@" + handle + " ";
+      const topLevel = !r.threaded && version === "vps-channel-v1";
       if (
-        version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1") ||
+        (!topLevel && version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1")) ||
         channel !== r.channel ||
         !hex.test(event ?? "") ||
         r.seen.has(event) ||
@@ -323,7 +324,7 @@ export function pilot({
       const tags = [
         ["h", channel],
         ...(nested ? [["e", source.thread, "", "root"]] : []),
-        ["e", event, "", "reply"],
+        ...(topLevel ? [] : [["e", event, "", "reply"]]),
         ["p", r.viewer],
       ];
       if (nested) r.answers.delete(source.thread);

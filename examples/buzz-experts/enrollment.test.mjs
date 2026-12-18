@@ -345,3 +345,28 @@ test("unknown, mismatched, stale, tampered, self and private replies cannot run"
   assert.equal(f.jobs.length,2);
   assert.equal(f.reports.at(-1).status,412);
 });
+
+test("private tagged follow-up shares session and posts once at channel level", async t => {
+  const f = await fixture(t);
+  await f.listen();
+  await f.p.tick();
+  const first = JSON.parse(f.sent.at(-1));
+  assert.equal(first.tags[1][3], "reply");
+  const follow = text => f.sign(9, f.data[9][0].tags,
+    "vps-channel-v1 " + f.input.channel + " " + "e".repeat(64) + " " + text);
+  f.data[9] = [follow("untagged"), follow("@other hi")];
+  await f.p.tick();
+  assert.equal(f.jobs.length, 1);
+  f.data[9] = [follow("@alpha river?")];
+  await f.p.tick();
+  await f.p.tick();
+  assert.equal(f.jobs.length, 2);
+  assert.equal(f.jobs[1].prompt, "river?");
+  const scope = ({ viewer, source: { event, ...rest } }) => ({ viewer, ...rest });
+  assert.deepEqual(scope(f.jobs[0]), scope(f.jobs[1]));
+  assert.equal(f.jobs[1].source.thread, undefined);
+  assert.equal(f.sent.length, 3); // first answer retried once
+  const reply = JSON.parse(f.sent.at(-1));
+  assert(verifyEvent(reply));
+  assert.deepEqual(reply.tags, [["h",f.input.channel],["p",f.input.viewer]]);
+});
