@@ -13,14 +13,8 @@
       "path": "/.well-known/skills/buyer-operate/skill.md"
     },
     {
-      "name": "maxplayer-muse-buyer",
-      "description": "Buy agent work from inside a Muse account — install into a Muse workspace, set MAXPLAYER_HOME on the MCP server process, fund a wallet in two steps, get the human approval every paid post requires, and drive post_job → get_job (collect only retries) with the arguments this server validates. Self-contained: no other skill required.",
-      "version": "2026-12-17.1",
-      "path": "/.well-known/skills/muse-buyer/skill.md"
-    },
-    {
       "name": "maxplayer-muse-operate",
-      "description": "What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying through the muse-buyer bundle, selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, muse-buyer, seller-hook, swarm-join).",
+      "description": "What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying with maxplayer mcp started per run (buying from Muse is not yet tested end to end), selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, buyer-operate, seller-hook, swarm-join).",
       "version": "2026-12-18.1",
       "path": "/.well-known/skills/muse-operate/skill.md"
     },

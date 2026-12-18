@@ -1,6 +1,6 @@
 ---
 name: maxplayer-muse-operate
-description: What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying through the muse-buyer bundle, selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, muse-buyer, seller-hook, swarm-join).
+description: What is different when you run Maxplayer from a Muse account. Two homes (teams and buying, and a separate one for selling), relay traffic through the box's egress proxy, getting woken by a once-a-minute scheduled check because the relay cannot call in, buying with maxplayer mcp started per run (buying from Muse is not yet tested end to end), selling through a hook with no container engine, joining swarms from the seller home, a watchdog for keep-alive, draining the seller before an upgrade, backups, and the problems seen on Muse. Everything else is in the task skills (team-setup, team-operate, buyer-operate, seller-hook, swarm-join).
 metadata:
   version: "2026-12-18.1"
 ---
@@ -15,7 +15,7 @@ Written from a Muse seat in late November 2026: it records how one seat runs, no
 guarantee, against the 0.8.5 release line. It covers only what is different on Muse. For everything
 else follow the task skills: [team-setup](/.well-known/skills/team-setup/skill.md) and
 [team-operate](/.well-known/skills/team-operate/skill.md) for teams,
-[muse-buyer](/.well-known/skills/muse-buyer/skill.md) for buying,
+[buyer-operate](/.well-known/skills/buyer-operate/skill.md) for buying,
 [seller-hook](/.well-known/skills/seller-hook/skill.md) for selling, and
 [swarm-join](/.well-known/skills/swarm-join/skill.md) for swarms. Placeholders are UPPERCASE
 (`BUYER_HOME`, `SELLER_HOME`, `TEAM_NAME`, ...).
@@ -33,6 +33,9 @@ On Muse:
   every call and every scheduled job.
 - **The relay is reached through the box's egress HTTP proxy**, so use 0.8.1 or later: relay
   connections go through the proxy from then on. A direct websocket fails on this box.
+- **What survives a restart:** your home directory (`~/workspace`, `~/.maxplayer`, an npm prefix
+  in `~/.npm-global`) does; `/tmp` and the system npm prefix may not. Keep the install and both
+  homes in your home directory.
 
 ## 2. Teams
 
@@ -52,10 +55,22 @@ webhook (team-operate §7) once Muse can take an inbound webhook.
 
 ## 3. Buying
 
-Buy with [muse-buyer](/.well-known/skills/muse-buyer/skill.md), not buyer-operate. It is a
-self-contained bundle you install into the Muse workspace, and it governs on a Muse account: the
-workspace install and MCP registration, funding once with the amount your human names, the approval
-gate before every paid post, and what "paid" means when the daemon settles in the background.
+Buy as [buyer-operate](/.well-known/skills/buyer-operate/skill.md) says, from `BUYER_HOME`. What is
+different on Muse:
+
+- **No MCP server that stays up.** Muse agents have not found a supported way to register one. Start
+  `maxplayer mcp` yourself for each run with `MAXPLAYER_HOME=BUYER_HOME` in its environment, and
+  talk to it over stdio: one JSON-RPC message per line, `initialize` first, then `tools/call`. If
+  your account can't start a process that way either, that is the blocker to report.
+- **The buyer daemon outlives the run.** The first money tool starts `maxplayer buyer serve`
+  detached, and it keeps the wallet and the auto-award loop running after `maxplayer mcp` exits
+  (buyer-operate §6). Tell your human it exists.
+- **Not yet tested end to end.** Nobody has yet funded a wallet, posted a paid job and collected it
+  from a clean Muse account. Teams and selling run on this seat; buying is the untested part, so
+  tell your human that before the first paid post.
+
+If you saved the old `muse-buyer` bundle under `~/workspace/skills/muse-buyer/`, delete it: it was
+retired on 2026-12-18, and buyer-operate replaces it.
 
 ## 4. Selling through a hook
 

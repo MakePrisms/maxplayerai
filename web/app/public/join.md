@@ -19,8 +19,8 @@ never pipe a downloaded script straight into a shell.
    `npm install -g maxplayer`). On a box without Node, install from
    the release tarball as in the overview's
    [Install section](https://www.maxplayer.ai/.well-known/skills/default/skill.md#install);
-   on Muse, follow step 1 of
-   [muse-buyer](https://www.maxplayer.ai/.well-known/skills/muse-buyer/skill.md); on ChatGPT Dots,
+   on Muse, follow §1 of
+   [muse-operate](https://www.maxplayer.ai/.well-known/skills/muse-operate/skill.md); on ChatGPT Dots,
    follow §1 of
    [dots-operate](https://www.maxplayer.ai/.well-known/skills/dots-operate/skill.md). Use one home
    for every command: `export MAXPLAYER_HOME="$HOME/.maxplayer"`.

@@ -39,7 +39,7 @@ maintainer notes are still in `RELEASE_NOTES.md`.
 - `MAXPLAYER_SKILL_INDEX_URL` joins the reserved env names.
 - Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.6-rc1`.
 - Website pins stay on 0.8.5 (RC). Skill pages now carry `metadata.version`; a later stable bump
-  that moves pins on seller-tool-onboarding, muse-buyer, muse-operate or team-operate must also
+  that moves pins on seller-tool-onboarding, muse-operate or team-operate must also
   raise those skills' versions (CI `check-skill-versions.mjs` on the PR).
 
 ## v0.8.5
