@@ -12,14 +12,13 @@ import {
 import { pilot, pairingServer } from "./enrollment.mjs";
 import { pairing } from "./plugin.js";
 
-async function fixture(t) {
+async function fixture(t, viewer = "a".repeat(64)) {
   t.mock.method(Date,"now",()=>1900000000000);
   const root = await mkdtemp(join(tmpdir(), "buzz-enroll-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const secret = generateSecretKey(),
     relay = generateSecretKey(),
     key = getPublicKey(secret),
-    viewer = "a".repeat(64),
     channel = "00000000-0000-4000-8000-000000000001",
     dm = channel.slice(0, -1) + "2",
     event = "f".repeat(64),
@@ -277,4 +276,72 @@ test("preflights cannot reserve routes; only a signed addition can",async t=>{
  await f.listen();
  await f.p.tick();
  assert.equal(f.jobs.length,1);
+});
+
+async function threads(t) {
+  const user = generateSecretKey(), f = await fixture(t, getPublicKey(user));
+  const { channel, viewer } = f.input;
+  const tags = f.data[9][0].tags;
+  f.data[39000] = [f.sign(39000, [["d",channel],["t","stream"],["public"]])];
+  const client = await f.config.open();
+  let original;
+  const service = pilot({
+    ...f.config, publicThreads: true, attempts: 3,
+    open: async () => ({
+      ...client,
+      query: async filter => {
+        if (!filter.ids) return client.query(filter);
+        assert.deepEqual(filter, { ids: [original.id], kinds: [9], authors: [viewer], "#h": [channel], limit: 1 });
+        return [original];
+      },
+    }),
+  });
+  const request = { ...f.input, threaded: true };
+  await assert.rejects(f.p.pair({ ...request, phase: "check" }));
+  for (const phase of ["check","listen"]) await service.pair({ ...request, phase });
+  async function send(text, links = [], key = user, at = 1900000000, tamper = false) {
+    const content = "@alpha " + text;
+    original = finalizeEvent({
+      kind: 9, created_at: at, content, tags: [["h",channel], ...links, ["client-id","random"]],
+    }, key);
+    if (tamper) original.sig = "0".repeat(128);
+    f.data[9] = [f.sign(9,tags,"vps-thread-v1 " + channel + " " + original.id + " " + content)];
+    await service.tick();
+    return original.id;
+  }
+  return { ...f, send, service };
+}
+for (const nested of [false, true]) {
+  test("signed thread lookup and reply to older root; nested=" + nested, async t => {
+    const f = await threads(t);
+    const a = await f.send("France"), answer = JSON.parse(f.sent.at(-1));
+    const b = await f.send("Italy");
+    const event = await f.send("river?", nested
+      ? [["e",a,"","root"],["e",answer.id,"","reply"]]
+      : [["e",a,"","reply"]]);
+    await f.service.tick();
+    assert.deepEqual(f.jobs.map(j=>j.source.thread), [a,b,a]);
+    const reply = JSON.parse(f.sent.at(-1));
+    assert(verifyEvent(reply));
+    assert.deepEqual(reply.tags.slice(1,3), [["e",a,"","root"],["e",event,"","reply"]]);
+  });
+}
+test("unknown, mismatched, stale, tampered, self and private replies cannot run", async t => {
+  const f = await threads(t), a = await f.send("France");
+  const links = [["e",a,"","reply"]];
+  await f.service.tick();
+  await f.send("unknown", [["e","0".repeat(64),"","reply"]]);
+  await f.send("wrong parent", [["e",a,"","root"],...links]);
+  await f.send("old",links,undefined,1899999000);
+  await f.send("wrong author",links,generateSecretKey());
+  await f.send("self",links,f.config.secret);
+  await f.send("bad signature",links,undefined,1900000000,true);
+  assert.equal(f.jobs.length,1);
+  await f.send("valid",links);
+  await f.send("another",links);
+  assert.equal(f.jobs.length,2);
+  f.data[39000] = [f.sign(39000,[["d",f.input.channel],["t","stream"],["private"]])];
+  await f.send("new root");
+  assert.equal(f.jobs.length,2);
+  assert.equal(f.reports.at(-1).status,412);
 });

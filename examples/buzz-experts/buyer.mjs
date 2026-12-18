@@ -58,14 +58,19 @@ export function buyer({ call, buyerKey, sellerKey, results, screen, until }) {
         prompt.trim() &&
         Buffer.byteLength(prompt) <= 400,
     );
+    const { thread, event } = source;
+    if (thread !== undefined) assert(hex.test(thread) && hex.test(event));
     const scope = JSON.stringify([
       source.relay,
       source.channel,
       sellerKey,
       viewer,
+      thread ?? null,
     ]);
     const previous = sessions.get(scope);
     assert(previous === undefined || hex.test(previous));
+    // Never turn an unknown follow-up into an offer, or a root into a reply.
+    if (thread !== undefined) assert.equal(thread === event, previous === undefined);
     sessions.set(scope, null);
     assert((await screen(prompt)) === true);
     const deadline = Math.min(until, now() + 420);

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 const sellerKey = "b".repeat(64),
   buyerKey = "a".repeat(64),
-  id = "c".repeat(64);
+  firstId = "c".repeat(64);
 const req = {
   source: { seller: sellerKey, channel: "first", relay: "example" },
   viewer: "d".repeat(64),
@@ -16,7 +16,7 @@ async function setup(t, change = () => {}, pending = false) {
   const results = await mkdtemp(join(tmpdir(), "pilot-"));
   t.after(() => rm(results, { recursive: true, force: true }));
   const calls = [];
-  let n = 1;
+  const turns = new Map(), ids = [];
   const execute = buyer({
     sellerKey,
     buyerKey,
@@ -37,11 +37,16 @@ async function setup(t, change = () => {}, pending = false) {
           ],
           [sellerKey, "private", "none", 0, 0, ["inline"]],
         );
-        return { job_id: id };
+        const next = turns.size ? "e".repeat(64) : firstId;
+        turns.set(next, 1);
+        return { job_id: next };
       }
-      assert.equal(args.job_id, id);
+      const id = args.job_id;
+      assert(turns.has(id));
+      let n = turns.get(id);
       if (method === "reply") {
-        n++;
+        ids.push(id);
+        turns.set(id, ++n);
         return { ok: true, turn: n };
       }
       if (pending) {
@@ -80,7 +85,7 @@ async function setup(t, change = () => {}, pending = false) {
       return j;
     },
   });
-  return { calls, execute };
+  return { calls, execute, ids };
 }
 test("private free settlement, same-channel follow-up only", async (t) => {
   const { execute, calls } = await setup(t);
@@ -111,4 +116,20 @@ test("transient private result retries only get_job", async (t) => {
   const { execute, calls } = await setup(t, () => {}, true);
   assert.equal(await execute(req), "answer 1");
   assert.deepEqual(calls, ["post_job", "get_job", "get_job"]);
+});
+
+test("interleaved roots resume the older job, never the most recent", async t => {
+  const { execute, calls, ids } = await setup(t);
+  const a = "1".repeat(64), b = "2".repeat(64), c = "3".repeat(64);
+  const ask = (thread, event = thread, viewer = req.viewer) =>
+    execute({ ...req, viewer, source: { ...req.source, event, thread } });
+  await ask(a);
+  await ask(b);
+  await assert.rejects(ask(a));
+  await assert.rejects(ask(a, c, buyerKey));
+  await assert.rejects(ask("4".repeat(64), c));
+  assert.equal(await ask(a, c), "answer 2");
+  await assert.rejects(ask(a, c));
+  assert.deepEqual(ids, [firstId]);
+  assert.deepEqual(calls, ["post_job","get_job","post_job","get_job","reply","get_job"]);
 });

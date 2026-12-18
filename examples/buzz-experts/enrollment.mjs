@@ -97,6 +97,8 @@ export function pilot({
   execute,
   report,
   open = connect,
+  publicThreads = false,
+  attempts = 2,
 }) {
   const key = getPublicKey(secret),
     started = now(),
@@ -106,7 +108,8 @@ export function pilot({
     Number.isSafeInteger(until) && until > started && until <= started + 3600,
   );
   requireOK(typeof allowedViewer === "string" && hex.test(allowedViewer) && allowedViewer !== key);
-  let budget = 2;
+  requireOK(attempts === 2 || (publicThreads === true && attempts === 3));
+  let budget = attempts;
   function active() {
     requireOK(now() < until, 410);
   }
@@ -147,7 +150,19 @@ export function pilot({
       409,
     );
   }
+  async function publicStream(r) {
+    const rows = await read(r, [39000], { "#d": [r.channel] });
+    const [e] = rows;
+    requireOK(
+      rows.length === 1 && one(e, "d") === r.channel &&
+        values(e, "t")[0] === "stream" &&
+        e.tags.some(t => t.length === 1 && t[0] === "public") &&
+        !values(e, "private").length,
+      412,
+    );
+  }
   async function member(r) {
+    if (r.threaded) await publicStream(r);
     const rows = await read(r, [44100, 44101], { "#p": [key], since: started });
     const ns = rows.filter(
       (e) =>
@@ -184,12 +199,40 @@ export function pilot({
     );
     return id;
   }
+  // The DM provides a pointer, never thread authority. Read only that
+  // exact event, from a public stream, signed by the enrolled viewer.
+  async function resolveThread(r, event, question) {
+    const rows = await r.client.query({
+      ids: [event], kinds: [9], authors: [r.viewer], "#h": [r.channel], limit: 1,
+    });
+    active();
+    if (!Array.isArray(rows) || rows.length !== 1) return;
+    const post = structuredClone(rows[0]);
+    if (post?.id !== event || post.pubkey !== r.viewer || post.kind !== 9 ||
+        post.content !== question || !verifyEvent(post) ||
+        one(post, "h") !== r.channel ||
+        !fresh(post, Math.max(r.since, now() - 420)) || post.created_at >= until)
+      return;
+    const links = post.tags.filter(t => t[0] === "e");
+    if (!links.length) return event;
+    // Only canonical direct and nested Buzz replies, never quotes or
+    // malformed markers. A nested parent must be our confirmed answer.
+    const [first, last] = links;
+    const thread = first[1], answer = r.answers.get(thread);
+    if (!answer || event === thread || answer.at > post.created_at ||
+        links.some(t => t.length !== 4 || t[2] !== "")) return;
+    if (links.length === 1 && first[3] === "reply") return thread;
+    if (links.length === 2 && first[3] === "root" &&
+        last[3] === "reply" && last[1] === answer.id) return thread;
+  }
   async function pair(input) {
     active();
     requireOK(
       input &&
         Object.keys(input).sort().join() ===
-          "channel,handle,key,origin,phase,until,viewer" &&
+          (input.threaded === true && publicThreads === true
+            ? "channel,handle,key,origin,phase,threaded,until,viewer"
+            : "channel,handle,key,origin,phase,until,viewer") &&
         ["check", "listen"].includes(input.phase) &&
         input.key === key &&
         input.handle === handle &&
@@ -217,9 +260,13 @@ export function pilot({
           channel,
           client: await open(origin, secret),
           seen: new Set(),
+          threaded: input.threaded === true,
+          answers: new Map(),
         };
       }
+      requireOK(r.threaded === (input.threaded === true), 409);
       await admitted(r);
+      if (r.threaded && phase === "check") await publicStream(r);
       if (phase === "listen") {
         const n = await member(r);
         r.notice = n.id;
@@ -256,7 +303,7 @@ export function pilot({
       const question = rest.join(" "),
         prefix = "@" + handle + " ";
       if (
-        version !== "vps-ai-v1" ||
+        version !== (r.threaded ? "vps-thread-v1" : "vps-ai-v1") ||
         channel !== r.channel ||
         !hex.test(event ?? "") ||
         r.seen.has(event) ||
@@ -267,13 +314,22 @@ export function pilot({
         continue;
       const prompt = question.slice(prefix.length).trim();
       const source = { relay: r.origin, channel, event, seller: key };
+      if (r.threaded) {
+        await publicStream(r);
+        source.thread = await resolveThread(r, event, question);
+        if (!source.thread) continue;
+      }
+      const nested = r.threaded && source.thread !== event;
       const tags = [
         ["h", channel],
+        ...(nested ? [["e", source.thread, "", "root"]] : []),
         ["e", event, "", "reply"],
         ["p", r.viewer],
       ];
+      if (nested) r.answers.delete(source.thread);
       r.seen.add(event);
       budget--;
+      let signed;
       const result = await deliver({
         root,
         source,
@@ -302,6 +358,7 @@ export function pilot({
               exact(reply, tags) &&
               verifyEvent(reply),
           );
+          signed = reply;
           return reply.id;
         },
         publish: async (body) => {
@@ -311,6 +368,8 @@ export function pilot({
           return r.client.publish(body);
         },
       });
+      if (r.threaded && !nested && result === "confirmed")
+        r.answers.set(event, { id: signed.id, at: signed.created_at });
       report({ result });
     }
   }

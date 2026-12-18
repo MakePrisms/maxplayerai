@@ -34,7 +34,7 @@ export function valid(e) {
     validSeller(e)
   );
 }
-export function rule(e) {
+export function rule(e, threaded = false) {
   if (!valid(e)) throw Error("Invalid listing");
   const prefix = "@" + e.handle + " ";
   return [
@@ -44,7 +44,8 @@ export function rule(e) {
     "  on: message_posted",
     "  filter: 'trigger_author == \"" +
       e.viewer +
-      '" && trigger_is_reply == false && ' +
+      '" && ' +
+      (threaded ? "" : "trigger_is_reply == false && ") +
       'str_starts_with(trigger_text, "' +
       prefix +
       '") && str_len(trigger_text) > ' +
@@ -56,7 +57,8 @@ export function rule(e) {
     "  - id: ask",
     "    action: send_dm",
     '    to: "' + e.key + '"',
-    '    text: "vps-ai-v1 {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
+    '    text: "' + (threaded ? "vps-thread-v1" : "vps-ai-v1") +
+      ' {{trigger.channel_id}} {{trigger.message_id}} {{trigger.text}}"',
     "",
   ].join("\n");
 }
@@ -160,6 +162,7 @@ export function pairing(host, url) {
     const { origin, viewer, channel, key, handle, until } = e;
     const body = JSON.stringify({
       phase,
+      ...(e.threaded ? { threaded: true } : {}),
       origin,
       viewer,
       channel,
@@ -243,7 +246,9 @@ export async function configure(
       "Update Buzz Desktop to manage workflows.",
     );
     view = w.definitions(id);
-    const yaml = rule(e);
+    const threaded = isPublic && !!pair;
+    const route = threaded ? { ...e, threaded: true } : e;
+    const yaml = rule(e, threaded);
     async function definitions() {
       await view.refresh();
       check();
@@ -295,8 +300,8 @@ export async function configure(
     }
     if (pair) {
       requireState(
-        access === "private" && e.scope === "active",
-        "Automatic setup currently supports private channels only.",
+        e.scope === "active",
+        "Automatic setup requires a portable listing.",
       );
       const before = await role();
       requireState(
@@ -319,7 +324,7 @@ export async function configure(
       );
       if (!roster.tags.some(([t, p]) => t === "member" && p === key))
         throw new AdmissionNeeded("Community approval required.");
-      await pair("check", e, check);
+      await pair("check", route, check);
       check();
     }
     if ((await role()) === undefined) {
@@ -352,7 +357,7 @@ export async function configure(
     );
     check();
     if (pair) {
-      await pair("listen", e, check);
+      await pair("listen", route, check);
       check();
       unique(await definitions());
       requireState(
@@ -750,7 +755,7 @@ export function apply(ctx) {
                   (endpoint
                     ? ". Setup sends this community address, your public key, selected channel IDs, expert identity and deadline to " +
                       endpoint +
-                      ". Community admission may also grant access to default channels. Private channels only in this pilot."
+                      ". Community admission may also grant access to default channels."
                     : ". Confirm the seller is enrolled here.") +
                   " Experts can post without being tagged." +
                   (chosen.some((c) => c.visibility === "private")
@@ -804,9 +809,11 @@ export function apply(ctx) {
             h(
               "p",
               { style: fine },
-              "Only your new top-level messages starting with @" +
-                e.handle +
-                " and a space (up to 400 bytes) are forwarded. Typed text counts. Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. Questions in each channel share a pilot session. No payment.",
+              "Start with @" + e.handle + " and a space (up to 400 bytes). Typed text counts. " +
+                (endpoint && publicTargets.length
+                  ? "Public channels: tagged posts and tagged replies are forwarded. Each top-level question starts a new session. Repeat the tag in its thread to continue. Private channels: top-level only, one session per channel. "
+                  : "Only top-level messages are forwarded. Questions in each channel share a pilot session. ") +
+                "Buzz copies the text and routing IDs to a visible workflow DM for private AI processing. The DM can outlast the post. No payment.",
             ),
           h(
             "details",
@@ -845,8 +852,7 @@ export function apply(ctx) {
               remove ? "Remove rule" : selection.admission ? "Retry setup" : "Enable for me",
               commit,
               true,
-              (endpoint && !remove && publicTargets.length > 0) ||
-                needsConsent ||
+              needsConsent ||
                 !e.enabled ||
                 (!remove && !live(e)),
             ),

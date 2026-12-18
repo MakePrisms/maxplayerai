@@ -169,3 +169,16 @@ test("missing expert stays local until admission; retry rechecks roster", async(
  await go();
  assert.deepEqual(m.writes,["check","grant","listen","save"]);
 });
+
+test("only paired public streams opt into tagged thread routing",async()=>{
+ const m=mock(), e={...first,scope:"active"}, phases=[];
+ m.channel.visibility="public";m.authority.canGrantWriter=false;
+ m.roles[e.key]="member";
+ await configure({snapshot:()=>m.now},{...m.now},e,false,"public",async(phase,r)=>phases.push([phase,r.threaded]));
+ assert.deepEqual(phases,[["check",true],["listen",true]]);
+ const yaml=m.items[0].yaml;
+ assert.match(yaml,/vps-thread-v1/);
+ assert.match(yaml,/str_starts_with\(trigger_text, "@math-lab "/);
+ assert.doesNotMatch(yaml,/trigger_is_reply == false/);
+ assert.match(rule(e),/trigger_is_reply == false/);
+});
