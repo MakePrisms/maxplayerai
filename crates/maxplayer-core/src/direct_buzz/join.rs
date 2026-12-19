@@ -305,8 +305,14 @@ pub struct DirectJoin<'a> {
     pub unrestricted: bool,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum JoinOutcome {
+    Claimed,
+    PreviouslyRecorded,
+}
+
 impl DirectJoin<'_> {
-    pub async fn claim(&self, input: &[u8]) -> Result<()> {
+    pub async fn claim(&self, input: &[u8]) -> Result<JoinOutcome> {
         let host = identity::host(self.community)?;
         let link = std::str::from_utf8(input).map_err(|_| INVALID)?.trim();
         let i = parse_link(link, now() + TTL).ok_or("expected a hosted Buzz v2 invitation")?;
@@ -343,7 +349,7 @@ impl DirectJoin<'_> {
             &credentials.seller,
         )?;
         if ledger.joined()? {
-            return Ok(());
+            return Ok(JoinOutcome::PreviouslyRecorded);
         }
         let api = Hosted {
             client: identity::client()?,
@@ -361,7 +367,8 @@ impl DirectJoin<'_> {
             age_confirmed: self.age_confirmed,
         };
         redeem(&api, consent, &i).await?;
-        ledger.confirm(&digest)
+        ledger.confirm(&digest)?;
+        Ok(JoinOutcome::Claimed)
     }
 }
 

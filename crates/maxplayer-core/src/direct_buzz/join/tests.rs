@@ -479,8 +479,14 @@ async fn direct_claim_uses_private_saved_vault_and_daemon_ledger() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(saved(home).is_err());
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
-    let config = setup(home, seller);
-    config.install_saved().unwrap();
+    assert!(setup(home, seller).install_saved().is_err());
+    assert!(!home.join(FILE).exists());
+    fs::write(
+        home.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    setup(home, seller).install_saved().unwrap();
     let a = approval(home).unwrap();
     let ledger = Ledger::open(home, &a).unwrap();
     let digest = ledger.reserve(&invite(), now()).unwrap().unwrap();
@@ -498,7 +504,10 @@ async fn direct_claim_uses_private_saved_vault_and_daemon_ledger() {
         age_confirmed: true,
         unrestricted: false,
     };
-    join.claim(link.as_bytes()).await.unwrap();
+    assert_eq!(
+        join.claim(link.as_bytes()).await.unwrap(),
+        JoinOutcome::PreviouslyRecorded
+    );
     assert!(
         join.claim(link.replace("trial", "other").as_bytes())
             .await

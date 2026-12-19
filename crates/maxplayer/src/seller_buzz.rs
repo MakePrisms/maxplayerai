@@ -308,10 +308,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                     age_confirmed: true,
                     unrestricted,
                 };
-                rt.block_on(join.claim(&read()?))?;
+                let result = match rt.block_on(join.claim(&read()?))? {
+                    join::JoinOutcome::Claimed => "Join confirmed.",
+                    join::JoinOutcome::PreviouslyRecorded => {
+                        "Previous join on file; no new claim or membership check performed."
+                    }
+                };
                 let _ = writeln!(
                     out,
-                    "Join recorded. Use streams to verify current access. No listener started."
+                    "{result} Use streams to verify current access. No listener started."
                 );
                 return Ok(());
             }

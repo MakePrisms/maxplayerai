@@ -36,7 +36,9 @@ fn callback(raw: &[u8], host: &str, path: &str) -> Option<String> {
     if actual != path {
         return None;
     }
-    let mut pairs = url::form_urlencoded::parse(q.as_bytes());
+    let mut query = reqwest::Url::parse("http://127.0.0.1/").ok()?;
+    query.set_query(Some(q));
+    let mut pairs = query.query_pairs();
     let (name, code) = pairs.next()?;
     if name != "code"
         || code.is_empty()
@@ -51,15 +53,19 @@ fn callback(raw: &[u8], host: &str, path: &str) -> Option<String> {
 
 async fn accept(mut socket: TcpStream, host: &str, path: &str) -> Option<String> {
     let mut buf = [0u8; 16384];
-    let mut end = 0;
+    let mut end: usize = 0;
     loop {
         let n = socket.read(&mut buf[end..]).await.ok()?;
         if n == 0 {
             return None;
         }
+        let start = end.saturating_sub(3);
         end += n;
-        if buf[..end].windows(4).any(|v| v == b"\r\n\r\n") {
+        if buf[start..end].windows(4).any(|v| v == b"\r\n\r\n") {
             break;
+        }
+        if end == buf.len() {
+            return None;
         }
     }
     let code = callback(&buf[..end], host, path);
@@ -87,6 +93,23 @@ fn checked(exchange: &Value, session: &Value) -> Result<()> {
     Ok(())
 }
 
+// Browsers may open speculative connections before the real callback.
+async fn wait_for_code(listener: &TcpListener, host: &str, path: &str) -> Result<String> {
+    use futures_util::{StreamExt, stream::FuturesUnordered};
+    let mut requests = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            accepted=listener.accept(), if requests.len()<4=>{
+                let (socket,_)=accepted.map_err(|_|FAIL)?;
+                requests.push(timeout(Duration::from_secs(3),accept(socket,host,path)));
+            }
+            result=requests.next(), if !requests.is_empty()=>{
+                if let Some(Ok(Some(code)))=result{return Ok(code)}
+            }
+        }
+    }
+}
+
 pub(super) async fn login() -> Result<String> {
     let mut tty = std::fs::OpenOptions::new()
         .write(true)
@@ -101,7 +124,7 @@ pub(super) async fn login() -> Result<String> {
     let secret =
         URL_SAFE_NO_PAD.encode([*Uuid::new_v4().as_bytes(), *Uuid::new_v4().as_bytes()].concat());
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(secret.as_bytes()));
-    let mut url = url::Url::parse(&format!("{BASE}/login/start")).map_err(|_| FAIL)?;
+    let mut url = reqwest::Url::parse(&format!("{BASE}/login/start")).map_err(|_| FAIL)?;
     url.query_pairs_mut()
         .append_pair("return_to", &format!("http://{host}{path}"))
         .append_pair("handoff_challenge", &challenge)
@@ -111,16 +134,10 @@ pub(super) async fn login() -> Result<String> {
         "Open privately within 5 minutes on this machine ({host}); do not share:\n{url}"
     )
     .map_err(|_| FAIL)?;
-    let code = timeout(Duration::from_secs(300), async {
-        loop {
-            let (socket, _) = listener.accept().await.map_err(|_| FAIL)?;
-            if let Ok(Some(code)) =
-                timeout(Duration::from_secs(3), accept(socket, &host, &path)).await
-            {
-                return Ok::<_, &'static str>(code);
-            }
-        }
-    })
+    let code = timeout(
+        Duration::from_secs(300),
+        wait_for_code(&listener, &host, &path),
+    )
     .await
     .map_err(|_| "sign-in timed out; no enrollment attempted")??;
     drop(listener);
@@ -184,5 +201,32 @@ mod tests {
         assert!(checked(&e, &data("2099-01-01T00:00:01Z")).is_err());
         let old = data("2000-01-01T00:00:00Z");
         assert!(checked(&old, &old).is_err());
+    }
+
+    #[tokio::test]
+    async fn callback_does_not_wait_for_stalled_or_oversized_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let host = addr.to_string();
+        let _stalled = TcpStream::connect(addr).await.unwrap();
+        let mut large = TcpStream::connect(addr).await.unwrap();
+        large.write_all(&[b'x'; 16384]).await.unwrap();
+        let mut browser = TcpStream::connect(addr).await.unwrap();
+        browser
+            .write_all(format!("GET /nonce?code=x%2By HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes())
+            .await
+            .unwrap();
+        let code = timeout(
+            Duration::from_secs(2),
+            wait_for_code(&listener, &host, "/nonce"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(code, "x+y");
+        let mut reply = String::new();
+        browser.read_to_string(&mut reply).await.unwrap();
+        assert!(reply.starts_with("HTTP/1.1 200 OK"));
+        assert!(!reply.contains("x+y"));
     }
 }

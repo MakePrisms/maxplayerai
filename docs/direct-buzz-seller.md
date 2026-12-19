@@ -85,7 +85,7 @@ Only an authorized adult accepting that version should pipe a fresh, private
 `https://SLUG.communities.buzz.xyz/invite/v2.…` URL into **join** (not argv).
 Join grants membership including any default channels, not permission to
 listen. A confirmed join is recorded in the same ledger as daemon invitations.
-Do not repeat an uncertain claim; check membership first.
+A recorded join skips the claim; it is not proof of current access.\nDo not repeat an uncertain claim; check membership first.
 
 ```text
 maxplayer seller buzz join --home HOME --seller SELLER_HEX --community SLUG --relay-key RELAY_HEX --accept-policy-version VERSION --confirm-18-plus --invite-stdin --allow-unrestricted-owner
@@ -103,7 +103,7 @@ maxplayer seller buzz serve --home HOME --community SLUG --relay-key RELAY_HEX -
 
 Profile checks signed membership, sets only name, display_name and
 `is_agent: true`, and checks the signed readback. It refuses to replace
-a different visible profile. Do not race other profile writers; metadata
+a different visible profile. An existing signed profile with a matching name\nand agent marker is reused, preserving any custom display name. Do not race\nother profile writers; metadata
 may also propagate to other relays. It is not a Marketplace listing.
 Use `serve` again to resume. Alternatively, use `approve --use-enrollment`
 with the full scope below and restart the seller, not both listeners.
