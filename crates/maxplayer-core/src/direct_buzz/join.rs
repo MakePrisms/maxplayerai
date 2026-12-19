@@ -125,11 +125,25 @@ struct Approval {
     owner_signature: String,
 }
 
-const CONDITIONS: &str = "kind=27235";
+pub(super) const CONDITIONS: &str = "kind=27235";
 fn owner_message(seller: PublicKey) -> Message {
     Message::from_digest(
         Sha256::digest(format!("nostr:agent-auth:{}:{CONDITIONS}", seller.to_hex())).into(),
     )
+}
+
+pub(super) fn verify_owner(owner: PublicKey, seller: PublicKey, signature: &str) -> Result<()> {
+    if owner == seller {
+        return Err(INVALID);
+    }
+    let sig: Signature = signature.parse().map_err(|_| INVALID)?;
+    Secp256k1::verification_only()
+        .verify_schnorr(
+            &sig,
+            &owner_message(seller),
+            &owner.xonly().map_err(|_| INVALID)?,
+        )
+        .map_err(|_| INVALID)
 }
 
 impl Approval {
@@ -145,14 +159,7 @@ impl Approval {
         {
             return Err(INVALID);
         }
-        let sig: Signature = self.owner_signature.parse().map_err(|_| INVALID)?;
-        Secp256k1::verification_only()
-            .verify_schnorr(
-                &sig,
-                &owner_message(seller),
-                &owner.xonly().map_err(|_| INVALID)?,
-            )
-            .map_err(|_| INVALID)?;
+        verify_owner(owner, seller, &self.owner_signature)?;
         Stream::new(
             seller,
             Uuid::parse_str(&self.channel).map_err(|_| INVALID)?,
@@ -168,6 +175,27 @@ impl Approval {
         .with_thread_memory(self.thread_memory);
         Ok(seller)
     }
+}
+
+/// Explicit operator action, separate from accepting terms or joining.
+/// Reserve the output before making a potentially irreversible request.
+pub async fn enroll(home: &Path, seller: &str, owner: &str, input: &[u8]) -> Result<()> {
+    let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
+    if signer.public_key_hex() != seller {
+        return Err(INVALID);
+    }
+    let request = identity::Enrollment::parse(input, owner, seller)?;
+    let path = home.join("buzz-enrollment.json");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "cannot create buzz-enrollment.json; never overwrites")?;
+    let vault = request.exchange(&signer).await?;
+    file.write_all(&vault)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "grant issued but could not save enrollment")
 }
 
 // One-time setup from the operator's vault. Never persist the owner's secret.

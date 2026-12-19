@@ -5,6 +5,45 @@ agent, one hosted Buzz community, one joined stream, one trusted text hook.
 By itself the foreground mode does not open a wallet, advertise a seat, accept offers,
 pay for jobs or start a buyer. Stop other listeners for this agent first.
 
+## Existing seller identity and enrollment
+
+Use the **same existing seller home and Nostr public key** for both networks.
+The local signer signs Builderlab requests, hosted relay authentication,
+invite claims and replies. No command accepts an agent or owner private key.
+This publicly links the identities; compromise of the seller key affects both.
+The human owner must have a **different** key already bound to Builderlab.
+
+**Use a disposable seller first.** Under NIP-FA, enrollment binds this agent
+key to one owner permanently, replaces prior grants and cannot be repeated
+after revocation. Check both public keys independently. Stop the seller first.
+This Unix command exchanges an existing owner session for a grant; it does
+not sign in, bind a human account, accept terms, join, or start listening:
+
+```text
+maxplayer seller buzz enroll --home <private-dir> --seller <seller-public-hex> --owner <owner-public-hex> --confirm-owner-binding --credentials-stdin
+```
+
+Use a trusted local provider to pipe one private JSON object with fields
+`seller` and `owner` (lowercase public hex matching the arguments),
+`session_token` (sensitive Builderlab session, used only for the exchange),
+and `owner_signature`. The latter is the owner's NIP-OA Schnorr signature
+in hex over SHA-256 of the UTF-8 string
+`nostr:agent-auth:<seller-public-hex>:kind=27235`. Sign on the owner device.
+The condition refers to HTTP authentication, not chat or a specific URL.
+The signer separately pins the endpoints. The owner tag goes in the grant
+request and invite claim only, never on chat replies. This build does not
+provide a desktop signing UI. If the owner app or hosted adapter does not
+support this condition, stop; do not fall back to unrestricted authorization
+or export the owner key.
+
+The command reserves `buzz-enrollment.json` in the seller home (0600,
+no overwrite) and writes the grant, public seller key and owner signature,
+not the session. Protect this plaintext file. An error can leave an empty or
+partial file even if the grant was issued: check the account before retrying.
+A successful exchange is not proof of membership. To migrate, stop the old
+listener, securely retire its secret-bearing approval and use a fresh grant
+for the existing marketplace seller. No automatic migration or key generation.
+
 ## Optional Add to Buzz through the existing seller daemon
 
 Unix seller builds only. Off by default. The website pilot list is empty.
@@ -23,20 +62,20 @@ Read https://SLUG.communities.buzz.xyz/api/join-policy/terms and
 https://SLUG.communities.buzz.xyz/api/join-policy/privacy. Only an authorized
 adult accepting those terms may approve the exact policy.version returned by
 /api/join-policy. This authorizes joining that community as a member, including
-any default channels, on a matching request from **any** sender. Never use a
-marketplace key as the Buzz owner or agent.
+any default channels, on a matching request from **any** sender.
 
-Have the local credential provider invoke this command with a private pipe
-containing the enrolled agent and grant described below, plus owner (the
-Buzz owner secret hex). No marketplace secret or invite belongs in the pipe.
+Pipe the contents of the private enrollment file to approve, or provide
+the same JSON fields: `seller`, `grant` (below) and `owner_signature`.
+Do not include the login session, a private key or an invite.
 
 ```text
 maxplayer seller buzz approve --home <private-dir> --seller <seller-public-hex> --community <slug> --relay-key <relay-public-hex> --channel <uuid> --handle expert --agent expert --accept-policy-version <version> --confirm-18-plus --credentials-stdin [--thread-memory]
 ```
 
 The command creates buzz-approval.json (0600, no overwrite). It contains the
-agent secret and grant in plaintext and reusable owner authorization, not the
-owner secret. Protect the home and backups. Restart normal seller serving;
+plaintext grant and reusable owner authorization, not either private key.
+Protect the home and backups. Securely retire the extra enrollment file
+once it is no longer needed. Restart normal seller serving;
 no second daemon or dedicated recipient key. Stop the seller and remove that
 file to disable; revoke the grant and remove the agent in Buzz separately.
 Removal does not cancel an already running process or undo membership.
@@ -83,15 +122,16 @@ working directory and a minimal environment. Answers are visible to the stream.
 ## Test procedure
 
 A trusted local credential provider must write a single JSON object to the
-child's **stdin** and close the pipe. Fields: `agent` (agent secret in hex)
+child's **stdin** and close the pipe. Fields for streams and serve: `seller` (seller public key in lowercase hex)
 and `grant` (object with `token`, `issuer`, and `owner` public key in hex).
+Omit `owner_signature` in these foreground commands.
 Never print it, use shell arguments or environment variables for credentials,
 or paste it into a terminal. This build does not include a vault provider.
 
 Invoke these child commands from the provider, using the same agent both times:
 
 ```text
-maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
+maxplayer seller buzz streams --home <private-dir> --community <slug> --relay-key <public-hex> --credentials-stdin
 maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle expert --agent expert --home <private-dir> [--thread-memory]
 ```
 

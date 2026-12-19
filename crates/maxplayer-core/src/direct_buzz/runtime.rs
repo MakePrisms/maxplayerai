@@ -223,7 +223,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let roster = format!("r{}", self.serial);
         let channels = format!("c{}", self.serial);
         let signer = self.authority.to_hex();
-        let me = self.signer.public_key_hex();
+        let me = self.signer.public_key_hex().to_owned();
         send(
             &mut self.ws,
             json!(["REQ",roster,{"authors":[signer],"kinds":[13534],"limit":1}]),

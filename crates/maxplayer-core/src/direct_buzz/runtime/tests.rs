@@ -195,6 +195,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         let e: Event = serde_json::from_value(reply[1].clone()).unwrap();
         e.verify().unwrap();
         assert_eq!(e.pubkey.to_hex(), agent);
+        assert!(!e.tags.iter().any(|t| t.as_slice()[0] == "auth"));
         if real {
             assert!(e.content.contains("Berlin"));
         } else {

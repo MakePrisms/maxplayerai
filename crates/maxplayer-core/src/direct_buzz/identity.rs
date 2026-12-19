@@ -116,6 +116,8 @@ impl Credentials {
 // caller-selected URL, tag list, kind, timestamp or digest interface.
 pub(crate) struct Request(Operation);
 enum Operation {
+    #[cfg(unix)]
+    Enroll(Enrollment),
     Assertion(String),
     #[cfg(unix)]
     Claim {
@@ -140,6 +142,12 @@ fn assertion_body(seller: &str, name: &str) -> String {
 impl Request {
     pub(crate) fn sign(self, keys: &Keys) -> Result<Event> {
         match self.0 {
+            #[cfg(unix)]
+            Operation::Enroll(request) => proof(
+                keys,
+                GRANT_ENDPOINT,
+                &request.body(&keys.public_key().to_hex())?,
+            ),
             Operation::Assertion(slug) => proof(
                 keys,
                 ENDPOINT,
@@ -237,6 +245,114 @@ fn encode(proof: Event) -> Result<String> {
     Ok(format!("Nostr {encoded}"))
 }
 
+#[cfg(unix)]
+const GRANT_ENDPOINT: &str = "https://app.builderlab.xyz/api/goose/v1/nip-fi/agent-grant";
+#[cfg(unix)]
+const GRANT_TYPE: &str = "urn:nostr:params:oauth:token-type:nip-fi-agent-grant";
+#[cfg(unix)]
+const ENROLL: &str = "Buzz enrollment unconfirmed; check grant state before retrying";
+
+#[cfg(unix)]
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Enrollment {
+    session_token: String,
+    owner_signature: String,
+    owner: String,
+    seller: String,
+}
+
+#[cfg(unix)]
+impl Enrollment {
+    pub(super) fn parse(input: &[u8], owner: &str, seller: &str) -> Result<Self> {
+        let request: Self = serde_json::from_slice(input).map_err(|_| ENROLL)?;
+        if request.owner != owner || request.seller != seller {
+            return Err(ENROLL);
+        }
+        request.body(seller)?;
+        Ok(request)
+    }
+
+    fn body(&self, seller: &str) -> Result<String> {
+        let owner = PublicKey::from_hex(&self.owner).map_err(|_| ENROLL)?;
+        let agent = PublicKey::from_hex(seller).map_err(|_| ENROLL)?;
+        if self.seller != agent.to_hex()
+            || self.owner != owner.to_hex()
+            || self.session_token.trim().is_empty()
+            || self.session_token.len() > 8192
+        {
+            return Err(ENROLL);
+        }
+        super::join::verify_owner(owner, agent, &self.owner_signature)?;
+        let tag = json!([
+            "auth",
+            self.owner,
+            super::join::CONDITIONS,
+            self.owner_signature
+        ])
+        .to_string();
+        let mut url = reqwest::Url::parse(GRANT_ENDPOINT).map_err(|_| ENROLL)?;
+        url.query_pairs_mut().extend_pairs([
+            (
+                "grant_type",
+                "urn:ietf:params:oauth:grant-type:token-exchange",
+            ),
+            ("subject_token", self.session_token.as_str()),
+            (
+                "subject_token_type",
+                "urn:nostr:params:oauth:token-type:nip-fa-session",
+            ),
+            ("requested_token_type", GRANT_TYPE),
+            ("agent_pubkey", seller),
+            ("owner_attestation", tag.as_str()),
+        ]);
+        Ok(url
+            .query()
+            .filter(|s| s.len() <= 8192)
+            .ok_or(ENROLL)?
+            .to_owned())
+    }
+
+    fn vault(&self, response: Value) -> Result<Vec<u8>> {
+        if response["issued_token_type"] != GRANT_TYPE
+            || response["token_type"] != "N_A"
+            || response["nostr_owner_pubkey"] != self.owner
+        {
+            return Err(ENROLL);
+        }
+        let token = response["access_token"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty() && *v != self.session_token)
+            .ok_or(ENROLL)?;
+        let issuer = response["nip_fi_issuer"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or(ENROLL)?;
+        let data = serde_json::to_vec(
+            &json!({"seller":self.seller,"owner_signature":self.owner_signature,
+            "grant":{"owner":self.owner,"issuer":issuer,"token":token}}),
+        )
+        .map_err(|_| ENROLL)?;
+        if data.len() > 16384 {
+            return Err(ENROLL);
+        }
+        Ok(data)
+    }
+
+    pub(super) async fn exchange(self, signer: &SignerHandle) -> Result<Vec<u8>> {
+        let body = self.body(signer.public_key_hex())?;
+        let event = signer
+            .buzz_sign(Request(Operation::Enroll(self.clone())))
+            .await?;
+        let req = client()?
+            .post(GRANT_ENDPOINT)
+            .header("Nostr-Authorization", encode(event)?)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .body(body);
+        self.vault(post(req).await.map_err(|_| ENROLL)?)
+    }
+}
+
 pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Result<String> {
     let host = host(slug)?;
     let agent = signer.public_key_hex();
@@ -246,21 +362,32 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Re
             .buzz_sign(Request(Operation::Assertion(slug.into())))
             .await?,
     )?;
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .retry(reqwest::retry::never())
-        .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| HTTP)?;
-    let mut response = client
+    let request = client()?
         .post(ENDPOINT)
         .bearer_auth(&grant.token)
         .header("Nostr-Authorization", authorization)
         .header("Content-Type", "application/json")
-        .body(body)
-        .send()
-        .await
-        .map_err(|_| HTTP)?;
+        .body(body);
+    check(
+        &post(request).await?,
+        grant,
+        agent,
+        &host,
+        Timestamp::now().as_secs(),
+    )
+}
+
+fn client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .timeout(Duration::from_secs(15))
+        .build()
+        .map_err(|_| HTTP)
+}
+
+async fn post(request: reqwest::RequestBuilder) -> Result<Value> {
+    let mut response = request.send().await.map_err(|_| HTTP)?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(HTTP);
     }
@@ -271,13 +398,7 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Re
         }
         buf.extend_from_slice(&chunk);
     }
-    check(
-        &serde_json::from_slice(&buf).map_err(|_| INVALID)?,
-        grant,
-        agent,
-        &host,
-        Timestamp::now().as_secs(),
-    )
+    serde_json::from_slice(&buf).map_err(|_| INVALID)
 }
 
 pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
@@ -342,6 +463,98 @@ pub(super) async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn local_signer_pins_grant_assertion_and_claim_without_private_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = crate::home::bootstrap(dir.path()).unwrap();
+        let signer = crate::seller_node::signer::spawn(&home).unwrap();
+        let seller = signer.public_key_hex();
+        let owner = Keys::generate();
+        let public = owner.public_key().to_hex();
+        let sign = |conditions: &str| {
+            owner
+                .sign_schnorr(&nostr_sdk::secp256k1::Message::from_digest(
+                    Sha256::digest(format!("nostr:agent-auth:{seller}:{conditions}")).into(),
+                ))
+                .to_string()
+        };
+        let input = |conditions: &str| {
+            serde_json::to_vec(&json!({"owner":public,"seller":seller,"owner_signature":sign(conditions),"session_token":"test&session=1"})).unwrap()
+        };
+        for bad in ["", "kind=9"] {
+            assert!(Enrollment::parse(&input(bad), &public, seller).is_err());
+        }
+        let data = input("kind=27235");
+        assert!(Enrollment::parse(&data, seller, seller).is_err());
+        let req = Enrollment::parse(&data, &public, seller).unwrap();
+        let form = req.body(seller).unwrap();
+        assert_eq!(form.split('&').count(), 6);
+        assert!(form.contains("subject_token=test%26session%3D1"));
+        let check = |e: Event, endpoint: &str, body: &str| {
+            e.verify().unwrap();
+            assert_eq!(e.pubkey.to_hex(), seller);
+            assert_eq!(e.kind.as_u16(), 27235);
+            assert!(e.content.is_empty());
+            let tags = serde_json::to_value(&e.tags).unwrap();
+            assert_eq!(tags.as_array().unwrap().len(), 4);
+            assert_eq!(tags[0], json!(["u", endpoint]));
+            assert_eq!(tags[1], json!(["method", "POST"]));
+            assert_eq!(
+                tags[2],
+                json!(["payload", hex::encode(Sha256::digest(body.as_bytes()))])
+            );
+            assert_eq!(tags[3][0], "nonce");
+        };
+        check(
+            signer
+                .buzz_sign(Request(Operation::Enroll(req.clone())))
+                .await
+                .unwrap(),
+            GRANT_ENDPOINT,
+            &form,
+        );
+        check(
+            signer
+                .buzz_sign(Request(Operation::Assertion("trial".into())))
+                .await
+                .unwrap(),
+            ENDPOINT,
+            &assertion_body(seller, "trial.communities.buzz.xyz"),
+        );
+        let claim_body = r#"{"code":"test","policy_receipt":"receipt"}"#;
+        let header = claim(&signer, "trial", claim_body).await.unwrap();
+        check(
+            serde_json::from_slice(
+                &STANDARD
+                    .decode(header.strip_prefix("Nostr ").unwrap())
+                    .unwrap(),
+            )
+            .unwrap(),
+            "https://trial.communities.buzz.xyz/api/invites/claim",
+            claim_body,
+        );
+        assert!(claim(&signer, "evil.example", claim_body).await.is_err());
+        assert!(
+            signer
+                .buzz_sign(Request(Operation::Challenge {
+                    slug: "trial".into(),
+                    value: "".into()
+                }))
+                .await
+                .is_err()
+        );
+        let mut response = json!({"issued_token_type":GRANT_TYPE,"token_type":"N_A","nostr_owner_pubkey":public,"access_token":"test-grant","nip_fi_issuer":"test"});
+        let vault = req.vault(response.clone()).unwrap();
+        assert!(
+            !std::str::from_utf8(&vault)
+                .unwrap()
+                .contains("test&session")
+        );
+        response["nostr_owner_pubkey"] = json!(seller);
+        assert!(req.vault(response).is_err());
+    }
+
     #[test]
     fn bind_origin_owner_agent_and_expiry() {
         for bad in ["", "a.b", "b/c", "a:80", "user@host", "a-", "-a", "a?", "A"] {
