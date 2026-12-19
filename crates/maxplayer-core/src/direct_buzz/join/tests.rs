@@ -448,3 +448,22 @@ fn desktop_approval_requires_explicit_consent_and_preserves_tag() {
     saved.unrestricted = false;
     assert!(saved.validate(root, seller).is_err());
 }
+
+#[test]
+fn full_hosted_policy_fits_but_other_join_responses_stay_small() {
+    let mut document = Vec::new();
+    for chunk in vec![b'p'; 111_636].chunks(8192) {
+        Step::Policy.append_response(&mut document, chunk).unwrap();
+    }
+    assert_eq!(document.len(), 111_636);
+    document.resize(256 * 1024, 0);
+    assert!(Step::Policy.append_response(&mut document, &[0]).is_err());
+    assert_eq!(document.len(), 256 * 1024);
+    for step in [Step::Accept, Step::Claim] {
+        let mut bytes = Vec::new();
+        step.append_response(&mut bytes, &vec![0; 64 * 1024])
+            .unwrap();
+        assert!(step.append_response(&mut bytes, &[1]).is_err());
+        assert_eq!(bytes.len(), 64 * 1024);
+    }
+}

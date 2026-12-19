@@ -306,6 +306,22 @@ enum Step {
     Claim,
 }
 impl Step {
+    fn response_limit(&self) -> usize {
+        match self {
+            // Hosted policies include full terms and privacy documents.
+            Self::Policy => 256 * 1024,
+            Self::Accept | Self::Claim => 64 * 1024,
+        }
+    }
+
+    fn append_response(&self, bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+        if bytes.len().saturating_add(chunk.len()) > self.response_limit() {
+            return Err(FAILED);
+        }
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
     fn path(&self) -> &'static str {
         match self {
             Self::Policy => "join-policy",
@@ -363,10 +379,7 @@ impl Api for Hosted<'_> {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(|_| FAILED)? {
-            if bytes.len() + chunk.len() > 65536 {
-                return Err(FAILED);
-            }
-            bytes.extend_from_slice(&chunk);
+            step.append_response(&mut bytes, &chunk)?;
         }
         serde_json::from_slice(&bytes).map_err(|_| FAILED)
     }
