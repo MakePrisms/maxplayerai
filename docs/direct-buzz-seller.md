@@ -25,7 +25,7 @@ Only use a text model that cannot invoke tools or access private context.
 Any member who can post in this stream can supply hostile input. Do not
 point this at a general coding agent. This mode uses the v1 job message
 as a local process protocol, not a marketplace order. The hook must accept
-a single turn without ping, files, session, history or close and return
+a single turn without ping, files, session or close and return
 a done answer within 60 seconds and 4,076 bytes. It gets a fresh temporary
 working directory and a minimal environment. Answers are visible to the stream.
 
@@ -41,7 +41,7 @@ Invoke these child commands from the provider, using the same agent both times:
 
 ```text
 maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
-maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle expert --agent expert --home <private-dir>
+maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle expert --agent expert --home <private-dir> [--thread-memory]
 ```
 
 1. The first command lists joined stream UUIDs from up to 100 signed stream
@@ -59,12 +59,31 @@ maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --creden
    is pending and verify no new answer. Test Desktop, iPhone and Android
    separately, closing Desktop for mobile. Never share credentials or chat logs.
 
+## Optional thread memory
+
+Leave `--thread-memory` off for standalone prompts. Enabling it on `serve`
+allows a context-aware text hook to receive prior exchanges for the same
+signed author and thread root in this stream. Notify members before enabling.
+The optional `buzz_context` array contains up to three earlier
+`{"prompt":"…","answer":"…"}` pairs, oldest first. The current prompt
+stays separate. This does not set the marketplace session or history fields.
+Treat **all** prompt and answer text as untrusted data. A hook must explicitly
+consume this array to give contextual answers; existing hooks may ignore it.
+
+Only explicitly addressed questions whose answers the relay acknowledged
+are eligible. No history fetches, other people's prompts, or untagged messages.
+The cache is per listener (one community, agent and stream), RAM only,
+48 pairs total. Entries expire for use after 15 minutes, are pruned on
+access, and disappear on process exit. Deleting a message on the relay
+does not flush this local cache. Restart to clear it. These constraints
+do not control how the trusted hook itself handles data.
+
 ## Scope and limits
 
 - A regular Buzz member can have broader read access than the bot uses.
   This command requests signed roster and stream membership metadata and,
   when serving, new kind-9 notifications scoped to one agent and stream.
-  It does not request chat history or DMs. The current message after the
+  It does not request chat history or DMs. By default the current message after the
   mention, including any text the sender quotes there, is the only model prompt.
 - Trust the pinned relay to return current membership, enforce posting
   permissions at publish time, and deliver genuine subscriptions. Recheck

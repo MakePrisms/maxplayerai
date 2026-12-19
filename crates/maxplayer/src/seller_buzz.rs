@@ -5,8 +5,10 @@ use std::path::PathBuf;
 
 const USAGE:&str="Usage:
   maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
-  maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir>
+  maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
+Optional --thread-memory sends up to three confirmed exchanges (15 min) from the
+same author and thread to a trusted context-aware hook. Off by default.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
 from a local vault, never paste them. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
@@ -22,8 +24,10 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
     let cmd = args.next().map(String::as_str).ok_or("missing command")?;
     let mut flags = std::collections::BTreeMap::new();
     let mut stdin = false;
+    let mut memory = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            "--thread-memory" if cmd == "serve" && !memory => memory = true,
             "--credentials-stdin" if !stdin => stdin = true,
             "--community" | "--relay-key" | "--agent" | "--handle" | "--channel" | "--home" => {
                 let value = args
@@ -58,7 +62,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
                 .clone();
             let handle = flags.remove("--handle").ok_or("missing --handle")?.clone();
             let name = flags.remove("--agent").ok_or("missing --agent")?;
-            Some(Seller::from_home(home, name, channel, handle)?)
+            Some(Seller::from_home(home, name, channel, handle)?.with_thread_memory(memory))
         }
         _ => return Err("expected streams or serve with the options below"),
     };
@@ -145,6 +149,9 @@ mod tests {
         assert!(parse(&args).is_err());
         args.push("--credentials-stdin".into());
         assert!(parse(&args).unwrap().seller.is_none());
+        args.push("--thread-memory".into());
+        assert!(parse(&args).is_err());
+        args.pop();
         args.push("--credentials-stdin".into());
         assert!(parse(&args).is_err());
         args.pop();

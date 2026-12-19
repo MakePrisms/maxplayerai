@@ -1,9 +1,9 @@
 //! One foreground seller, one pinned community and one operator-selected stream.
-//! No buyer, wallet, files, history, or implicit opt-in from marketplace settings.
+//! No buyer, wallet, files, history fetches, or implicit opt-in from marketplace settings.
 use super::{Question, Stream, identity};
 use crate::hook;
 use futures_util::{SinkExt, StreamExt};
-use nostr_sdk::prelude::{Event, Keys, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Event, EventId, Keys, PublicKey, Timestamp};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -102,6 +102,55 @@ fn room(e: &Event) -> Result<Uuid> {
         return Err(DENIED);
     }
     Ok(id)
+}
+
+// Local to one listener: exactly one relay, agent, and stream for its lifetime.
+// No disk, backfill, shared cache, or reuse across authenticated connections.
+#[derive(Default)]
+struct ThreadMemory(VecDeque<Exchange>);
+
+struct Exchange {
+    root: EventId,
+    author: PublicKey,
+    at: Instant,
+    prompt: String,
+    answer: String,
+}
+
+impl ThreadMemory {
+    fn prune(&mut self, now: Instant) {
+        self.0
+            .retain(|item| now.duration_since(item.at) < Duration::from_secs(900));
+    }
+
+    fn confirmed(&mut self, q: Question, author: PublicKey, answer: String, at: Instant) {
+        self.prune(at);
+        let same = |e: &Exchange| e.author == author && e.root == q.root;
+        if self.0.iter().filter(|e| same(e)).count() >= 3 {
+            if let Some(i) = self.0.iter().position(same) {
+                self.0.remove(i);
+            }
+        }
+        if self.0.len() >= 48 {
+            self.0.pop_front();
+        }
+        self.0.push_back(Exchange {
+            root: q.root,
+            author,
+            at,
+            prompt: q.prompt,
+            answer,
+        });
+    }
+
+    fn context(&mut self, root: EventId, author: PublicKey, now: Instant) -> Vec<Value> {
+        self.prune(now);
+        self.0
+            .iter()
+            .filter(|e| e.author == author && e.root == root)
+            .map(|e| json!({"prompt":e.prompt,"answer":e.answer}))
+            .collect()
+    }
 }
 
 struct Session<S> {
@@ -247,6 +296,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let stream = self.stream.as_ref().ok_or(DENIED)?;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[stream.channel.to_string()],"#p":[self.keys.public_key().to_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
+        let mut memory = serve.thread_memory.then(ThreadMemory::default);
+        if memory.is_some() {
+            let _ = writeln!(
+                out,
+                "Thread memory on: last 3 confirmed exchanges per author, up to 15 minutes."
+            );
+        }
         let _ = writeln!(
             out,
             "READY: listening for explicit mentions in one stream. Ctrl+C to stop."
@@ -281,6 +337,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let argv = serve.hook.clone();
             let prompt = q.prompt().to_owned();
             self.access().await?;
+            let context = memory
+                .as_mut()
+                .map(|m| m.context(q.root, author, Instant::now()))
+                .unwrap_or_default();
             let mut task = tokio::task::spawn_blocking(move || {
                 if !reserve(
                     &mut Connection::open(db).map_err(|_| STORAGE)?,
@@ -290,7 +350,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 )? {
                     return Ok(None);
                 }
-                Ok::<_, &'static str>(answer(&argv, &id, &prompt))
+                Ok::<_, &'static str>(answer(&argv, &id, &prompt, context))
             });
             let result = loop {
                 tokio::select! {
@@ -304,6 +364,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let reply = q.reply(&self.keys, &text).ok_or("invalid hook reply")?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
+            if let Some(m) = &mut memory {
+                m.confirmed(q, author, text, Instant::now());
+            }
             let _ = writeln!(out, "Thread reply accepted.");
         }
     }
@@ -330,7 +393,7 @@ fn reserve(db: &mut Connection, id: &str, author: &str, time: u64) -> Result<boo
     Ok(changes == 1)
 }
 
-fn answer(argv: &[String], id: &str, prompt: &str) -> Option<String> {
+fn answer(argv: &[String], id: &str, prompt: &str, context: Vec<Value>) -> Option<String> {
     let dir = tempfile::tempdir().ok()?;
     let input = hook::job_event(
         id,
@@ -345,6 +408,17 @@ fn answer(argv: &[String], id: &str, prompt: &str) -> Option<String> {
         now() + 60 + hook::PUBLISH_MARGIN_SECS,
         None,
     );
+    // Not a marketplace session: keep job_id, prompt and v1 history semantics
+    // intact. Only a context-aware hook needs to understand this optional field.
+    let input = if context.is_empty() {
+        input
+    } else {
+        let mut event: Value = serde_json::from_slice(&input).ok()?;
+        event["buzz_context"] = Value::Array(context);
+        let mut bytes = serde_json::to_vec(&event).ok()?;
+        bytes.push(b'\n');
+        bytes
+    };
     let report = hook::run_with_env(
         argv,
         &input,
@@ -359,6 +433,7 @@ fn answer(argv: &[String], id: &str, prompt: &str) -> Option<String> {
 }
 
 pub struct Seller {
+    thread_memory: bool,
     hook: Vec<String>,
     home: PathBuf,
     channel: String,
@@ -366,6 +441,11 @@ pub struct Seller {
 }
 
 impl Seller {
+    pub fn with_thread_memory(mut self, enabled: bool) -> Self {
+        self.thread_memory = enabled;
+        self
+    }
+
     pub fn from_home(home: PathBuf, name: &str, channel: String, handle: String) -> Result<Self> {
         let raw =
             std::fs::read_to_string(home.join("config.toml")).map_err(|_| "missing config.toml")?;
@@ -380,6 +460,7 @@ impl Seller {
             })
             .ok_or("expected an explicitly configured hook with absolute executable path")?;
         Ok(Self {
+            thread_memory: false,
             hook,
             home,
             channel,

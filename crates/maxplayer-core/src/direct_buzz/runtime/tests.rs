@@ -95,7 +95,8 @@ async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
 #[cfg(unix)]
 #[tokio::test]
 async fn signed_stream_through_hook_and_revocation_before_send() {
-    exercise_relay(None).await;
+    exercise_relay(None, false).await;
+    exercise_relay(None, true).await;
 }
 
 #[cfg(unix)]
@@ -104,11 +105,11 @@ async fn signed_stream_through_hook_and_revocation_before_send() {
 async fn local_hook_smoke() {
     let hook = std::env::var("BUZZ_TEST_HOOK").expect("absolute path to local hook executable");
     assert!(std::path::Path::new(&hook).is_absolute());
-    exercise_relay(Some(hook)).await;
+    exercise_relay(Some(hook), true).await;
 }
 
 #[cfg(unix)]
-async fn exercise_relay(hook: Option<String>) {
+async fn exercise_relay(hook: Option<String>, memory: bool) {
     let (a, mut b) = pair().await;
     let keys = Keys::generate();
     let relay = Keys::generate();
@@ -140,6 +141,7 @@ async fn exercise_relay(hook: Option<String>) {
         ]
     };
     let seller = Seller {
+        thread_memory: memory,
         home: home.path().into(),
         channel: ROOM.into(),
         handle: "expert".into(),
@@ -190,7 +192,17 @@ async fn exercise_relay(hook: Option<String>) {
         // A later replay is not in the queue: the durable claim must still suppress it.
         send(&mut b, json!(["EVENT", "mentions", q])).await.unwrap();
         roster(&mut b, &relay, &agent, true).await;
-        send(&mut b, json!(["EVENT", "mentions", ask("@expert Second?")]))
+        let second = signed(
+            &user,
+            9,
+            "@expert Second?",
+            &[
+                &["h", ROOM],
+                &["p", &agent],
+                &["e", &q.id.to_hex(), "", "reply"],
+            ],
+        );
+        send(&mut b, json!(["EVENT", "mentions", second]))
             .await
             .unwrap();
         roster(&mut b, &relay, &agent, true).await;
@@ -221,6 +233,15 @@ async fn exercise_relay(hook: Option<String>) {
     assert_eq!(inputs.len(), 2);
     assert_eq!(inputs[0]["prompt"], "What is the capital of Germany?");
     assert_eq!(inputs[1]["prompt"], "Second?");
+    assert!(inputs[0].get("buzz_context").is_none());
+    if memory {
+        assert_eq!(
+            inputs[1]["buzz_context"],
+            json!([{"prompt":"What is the capital of Germany?","answer":"Berlin."}])
+        );
+    } else {
+        assert!(inputs[1].get("buzz_context").is_none());
+    }
     assert!(
         inputs
             .iter()
@@ -279,4 +300,53 @@ async fn ignore_only_acks_for_retired_membership_queries() {
         assert!(receive_after_close(&mut a, 2).await.is_err());
         assert_eq!(receive(&mut a).await.unwrap()[0], "EOSE");
     }
+}
+
+#[test]
+fn memory_is_author_and_thread_local_bounded_and_expires() {
+    let agent = Keys::generate();
+    let user = Keys::generate();
+    let author = user.public_key();
+    let stream = Stream::new(agent.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let mut memory = ThreadMemory::default();
+    let at = Instant::now();
+    let root = EventId::from_hex(&"12".repeat(32)).unwrap();
+    for i in 0..5 {
+        let question = signed(
+            &user,
+            9,
+            &format!("@expert ask {i}"),
+            &[
+                &["h", ROOM],
+                &["p", &agent.public_key().to_hex()],
+                &["e", &root.to_hex(), "", "reply"],
+            ],
+        );
+        memory.confirmed(
+            stream.question(&question).unwrap(),
+            author,
+            format!("answer {i}"),
+            at,
+        );
+    }
+    let kept = memory.context(root, author, at);
+    assert_eq!(kept.len(), 3);
+    assert_eq!(kept[0]["prompt"], "ask 2");
+    assert_eq!(kept[2]["answer"], "answer 4");
+    assert!(
+        memory
+            .context(root, Keys::generate().public_key(), at)
+            .is_empty()
+    );
+    assert!(
+        memory
+            .context(EventId::from_hex(&"34".repeat(32)).unwrap(), author, at)
+            .is_empty()
+    );
+    assert!(
+        memory
+            .context(root, author, at + Duration::from_secs(900))
+            .is_empty()
+    );
+    assert!(memory.0.is_empty());
 }
