@@ -2309,6 +2309,7 @@ dependencies = [
  "cashu",
  "cdk",
  "cdk-sqlite",
+ "chrono",
  "ciborium",
  "config",
  "flate2",

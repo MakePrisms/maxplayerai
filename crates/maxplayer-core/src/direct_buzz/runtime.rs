@@ -69,12 +69,23 @@ async fn receive_after_close<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     retired: u64,
 ) -> Result<Value> {
+    receive_retired(ws, retired, false).await
+}
+
+async fn receive_retired<S: AsyncRead + AsyncWrite + Unpin>(
+    ws: &mut WebSocketStream<S>,
+    retired: u64,
+    profile_closed: bool,
+) -> Result<Value> {
     loop {
         match ws.next().await {
             Some(Ok(Message::Text(text))) => {
                 let msg: Value =
                     serde_json::from_str(&text).map_err(|_| "invalid relay message")?;
                 match msg[0].as_str() {
+                    Some("CLOSED") if profile_closed && msg == json!(["CLOSED", "profile", ""]) => {
+                        continue;
+                    }
                     Some("CLOSED") if snapshot_ack(&msg, retired) => continue,
                     Some("CLOSED") if msg[1] == "mentions" => {
                         return Err("relay closed live mentions");
@@ -299,6 +310,70 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         Ok(allowed)
     }
+    // Create only on a vacant profile. Do not merge, replay, or sign arbitrary
+    // relay metadata. Verify the signed event again after the relay ACK.
+    #[cfg(unix)]
+    async fn publish_profile(&mut self, handle: &str) -> Result<()> {
+        self.access().await?;
+        timeout(WAIT, self.ensure_profile(handle))
+            .await
+            .map_err(|_| "profile status uncertain; check the relay before retrying")?
+    }
+
+    #[cfg(unix)]
+    async fn ensure_profile(&mut self, handle: &str) -> Result<()> {
+        let author = self.signer.public_key_hex().to_owned();
+        let mut published = None;
+        for sub in ["profile", "verify"] {
+            send(
+                &mut self.ws,
+                json!(["REQ",sub,{"kinds":[0],"authors":[author],"limit":1}]),
+            )
+            .await?;
+            let mut found = false;
+            loop {
+                let msg = receive_retired(&mut self.ws, self.serial, published.is_some()).await?;
+                if msg[1] != sub {
+                    return Err(DENIED);
+                }
+                if msg[0] == "EOSE" {
+                    break;
+                }
+                if msg[0] != "EVENT" || found {
+                    return Err(DENIED);
+                }
+                let e: Event = serde_json::from_value(msg[2].clone()).map_err(|_| DENIED)?;
+                if e.kind != nostr_sdk::Kind::Metadata
+                    || e.pubkey.to_hex() != author
+                    || e.verify().is_err()
+                    || published.is_some_and(|id| id != e.id)
+                {
+                    return Err(DENIED);
+                }
+                let data: Value = serde_json::from_str(&e.content).map_err(|_| DENIED)?;
+                if data["name"] != handle || data["is_agent"] != true {
+                    return Err("existing Buzz profile differs; not overwriting");
+                }
+                found = true;
+            }
+            if found {
+                return Ok(());
+            }
+            if published.is_some() {
+                return Err("profile not visible after publish");
+            }
+            send(&mut self.ws, json!(["CLOSE", sub])).await?;
+            let e = identity::profile(&self.signer, handle).await?;
+            published = Some(e.id);
+            send(&mut self.ws, json!(["EVENT", e])).await?;
+            let ack = receive_retired(&mut self.ws, self.serial, true).await?;
+            if ack[0] != "OK" || ack[1] != e.id.to_hex() || ack[2] != true {
+                return Err("profile publication not confirmed");
+            }
+        }
+        Err(DENIED)
+    }
+
     async fn expect(&mut self, reply: Option<String>) -> Result<()> {
         timeout(WAIT, async {
             loop {
@@ -524,19 +599,8 @@ pub(super) async fn run_signed(
     seller: Option<Seller>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let authority =
-        PublicKey::from_hex(authority).map_err(|_| "expected relay public key in hex")?;
     let agent = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller")?;
-    let ws = identity::connect(slug, &signer, creds).await?;
-    let mut session = Session {
-        signer,
-        ws,
-        authority,
-        since: now(),
-        stream: None,
-        pending: VecDeque::new(),
-        serial: 0,
-    };
+    let mut session = connected(slug, authority, creds, signer).await?;
     if let Some(seller) = seller {
         let channel = Uuid::parse_str(&seller.channel).map_err(|_| "expected stream UUID")?;
         session.stream =
@@ -548,6 +612,43 @@ pub(super) async fn run_signed(
         }
         Ok(())
     }
+}
+
+async fn connected(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+) -> Result<Session<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>> {
+    let authority =
+        PublicKey::from_hex(authority).map_err(|_| "expected relay public key in hex")?;
+    let ws = identity::connect(slug, &signer, creds).await?;
+    Ok(Session {
+        signer,
+        ws,
+        authority,
+        since: now(),
+        stream: None,
+        pending: VecDeque::new(),
+        serial: 0,
+    })
+}
+
+#[cfg(unix)]
+pub(super) async fn profile(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+    handle: &str,
+) -> Result<()> {
+    if !super::valid_handle(handle) {
+        return Err("invalid Buzz handle");
+    }
+    connected(slug, authority, creds, signer)
+        .await?
+        .publish_profile(handle)
+        .await
 }
 
 #[cfg(test)]

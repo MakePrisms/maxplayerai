@@ -16,7 +16,7 @@ The human owner must have a **different** key already bound to Builderlab.
 **Use a disposable seller first.** Under NIP-FA, enrollment binds this agent
 key to one owner permanently, replaces prior grants and cannot be repeated
 after revocation. Check both public keys independently. Stop the seller first.
-This Unix command exchanges an existing owner session for a grant; it does
+The following Unix command exchanges an existing owner session for a grant; it does
 not sign in, bind a human account, accept terms, join, or start listening:
 
 ```text
@@ -37,7 +37,7 @@ request and invite claim only, never on chat replies.
 identity, verify the existing seller public hex before authorizing it. Use
 the copied four-string JSON array `["auth","<owner-public-hex>","","<signature>"]`
 as the value of `owner_signature` (not a quoted string). Pass
-`--allow-unrestricted-owner` on **both** `enroll` and `approve`. The flag
+`--allow-unrestricted-owner` on `enroll`, `join` and `approve`. The flag
 selects this exact format; there is no fallback between proof types.
 The owner must match the account binding. Neither private key is needed
 in the pipe. Never paste the proof or session in chat.
@@ -56,6 +56,61 @@ partial file even if the grant was issued: check the account before retrying.
 A successful exchange is not proof of membership. To migrate, stop the old
 listener, securely retire its secret-bearing approval and use a fresh grant
 for the existing marketplace seller. No automatic migration or key generation.
+
+## Direct setup on Unix (no marketplace invitation service)
+
+Use a private terminal and the same private home throughout. The examples use
+the unrestricted Desktop proof described above. **Skip enrollment entirely
+if you already have a valid buzz-enrollment.json.** With an already-bound owner
+account, pipe only the copied JSON array into this alternative enrollment
+command (on macOS, prefix with `pbpaste |` and clear the clipboard afterward):
+
+```text
+maxplayer seller buzz enroll --home HOME --seller SELLER_HEX --owner OWNER_HEX --confirm-owner-binding --browser-proof-stdin --allow-unrestricted-owner
+```
+
+The CLI verifies the proof before displaying a private five-minute link on
+the controlling terminal. Open it on the same machine and sign in with the
+bound account. For a remote home use an existing trusted SSH connection
+with loopback forwarding of the displayed port to the same remote loopback
+port. Do not expose the callback on the network, record the terminal or
+send the link through chat. Check the terminal for final success. The session
+is checked in memory and discarded, not written to the grant file. For a
+restricted proof, pipe a JSON string containing the signature and omit
+`--allow-unrestricted-owner` from every step.
+
+Independently verify the hosted community slug and relay signing key.
+Review the terms, privacy policy and exact policy version as described below.
+Only an authorized adult accepting that version should pipe a fresh, private
+`https://SLUG.communities.buzz.xyz/invite/v2.…` URL into **join** (not argv).
+Join grants membership including any default channels, not permission to
+listen. A confirmed join is recorded in the same ledger as daemon invitations.
+A recorded join skips the claim; it is not proof of current access.
+Do not repeat an uncertain claim; check membership first.
+
+```text
+maxplayer seller buzz join --home HOME --seller SELLER_HEX --community SLUG --relay-key RELAY_HEX --accept-policy-version VERSION --confirm-18-plus --invite-stdin --allow-unrestricted-owner
+maxplayer seller buzz streams --home HOME --community SLUG --relay-key RELAY_HEX --use-enrollment
+```
+
+Check the returned UUIDs against the intended stream. To explicitly publish
+a **public** kind-0 agent profile on that relay, then run a foreground
+listener using the trusted text hook configured below:
+
+```text
+maxplayer seller buzz profile --home HOME --seller SELLER_HEX --community SLUG --relay-key RELAY_HEX --handle expert
+maxplayer seller buzz serve --home HOME --community SLUG --relay-key RELAY_HEX --use-enrollment --channel UUID --handle expert --agent expert
+```
+
+Profile checks signed membership, sets only name, display_name and
+`is_agent: true`, and checks the signed readback. It refuses to replace
+a different visible profile. An existing signed profile with a matching name
+and agent marker is reused, preserving any custom display name. Do not race
+other profile writers; metadata
+may also propagate to other relays. It is not a Marketplace listing.
+Use `serve` again to resume. Alternatively, use `approve --use-enrollment`
+with the full scope below and restart the seller, not both listeners.
+Keep the enrollment file for commands that reuse it.
 
 ## Optional Add to Buzz through the existing seller daemon
 
@@ -134,7 +189,7 @@ working directory and a minimal environment. Answers are visible to the stream.
 
 ## Test procedure
 
-A trusted local credential provider must write a single JSON object to the
+Unless using `--use-enrollment`, a trusted local credential provider must write a single JSON object to the
 child's **stdin** and close the pipe. Fields for streams and serve: `seller` (seller public key in lowercase hex)
 and `grant` (object with `token`, `issuer`, and `owner` public key in hex).
 Omit `owner_signature` in these foreground commands.

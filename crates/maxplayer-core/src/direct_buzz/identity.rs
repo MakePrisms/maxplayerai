@@ -119,6 +119,8 @@ pub(crate) struct Request(Operation);
 enum Operation {
     #[cfg(unix)]
     Enroll(Enrollment),
+    #[cfg(unix)]
+    Profile(String),
     Assertion(String),
     #[cfg(unix)]
     Claim {
@@ -143,6 +145,16 @@ fn assertion_body(seller: &str, name: &str) -> String {
 impl Request {
     pub(crate) fn sign(self, keys: &Keys) -> Result<Event> {
         match self.0 {
+            #[cfg(unix)]
+            Operation::Profile(handle) => {
+                if !super::valid_handle(&handle) {
+                    return Err("invalid Buzz handle");
+                }
+                let metadata = json!({"name":handle,"display_name":handle,"is_agent":true});
+                EventBuilder::new(Kind::Metadata, metadata.to_string())
+                    .sign_with_keys(keys)
+                    .map_err(|_| AUTH)
+            }
             #[cfg(unix)]
             Operation::Enroll(request) => proof(
                 keys,
@@ -190,6 +202,13 @@ impl Request {
             }
         }
     }
+}
+
+#[cfg(unix)]
+pub(super) async fn profile(signer: &SignerHandle, handle: &str) -> Result<Event> {
+    signer
+        .buzz_sign(Request(Operation::Profile(handle.into())))
+        .await
 }
 
 pub(super) async fn reply(
@@ -407,8 +426,9 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Re
     )
 }
 
-fn client() -> Result<reqwest::Client> {
+pub(super) fn client() -> Result<reqwest::Client> {
     reqwest::Client::builder()
+        .user_agent(concat!("Maxplayer/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(15))
@@ -416,7 +436,7 @@ fn client() -> Result<reqwest::Client> {
         .map_err(|_| HTTP)
 }
 
-async fn read_response(mut response: reqwest::Response) -> Result<Value> {
+pub(super) async fn read_response(mut response: reqwest::Response) -> Result<Value> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(HTTP);
     }

@@ -1,4 +1,6 @@
 //! Opt-in hosted Buzz experiment. Nothing in normal seller startup enters here.
+#[cfg(unix)]
+use maxplayer_core::direct_buzz::join;
 use maxplayer_core::direct_buzz::runtime::{self, Seller};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -6,14 +8,23 @@ use std::path::PathBuf;
 #[cfg(unix)]
 const USAGE:&str="Usage:
   maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin [--allow-unrestricted-owner]
+  maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --browser-proof-stdin [--allow-unrestricted-owner]
+  maxplayer seller buzz join --home <dir> --seller <public-hex> --community <slug> --relay-key <public-hex> --accept-policy-version <sha256> --confirm-18-plus --invite-stdin [--allow-unrestricted-owner]
+  maxplayer seller buzz profile --home <dir> --seller <public-hex> --community <slug> --relay-key <public-hex> --handle <handle>
   maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory] [--allow-unrestricted-owner]
   maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
+On Unix, --browser-proof-stdin reads only the JSON owner proof and offers a private
+browser link on the controlling terminal. Join reads a private hosted invite URL.
+Join and profile use buzz-enrollment.json. Profile publishes a public agent identity.
+For streams, serve or approve use --use-enrollment instead of --credentials-stdin
+to reuse the saved grant. Do not re-enroll to start a listener.
+
 Unix enroll permanently binds this seller to the owner and replaces prior grants.
 Pipe seller, owner, owner_signature (kind=27235) and session_token; no private keys.
 For a Desktop ownership proof array in owner_signature, explicitly pass --allow-unrestricted-owner
-on both enroll and approve. This proof has no expiry or kind limits and may authorize
+on enroll, join and approve. This proof has no expiry or kind limits and may authorize
 commands to your Buzz coding agents. Never share the proof.
 On Unix, approve saves a local 0600 grant and owner signature for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
@@ -39,6 +50,24 @@ enum Command {
         seller: String,
         owner: String,
         unrestricted: bool,
+        browser: bool,
+    },
+    #[cfg(unix)]
+    Join {
+        home: PathBuf,
+        seller: String,
+        slug: String,
+        authority: String,
+        policy: String,
+        unrestricted: bool,
+    },
+    #[cfg(unix)]
+    Profile {
+        home: PathBuf,
+        seller: String,
+        slug: String,
+        authority: String,
+        handle: String,
     },
     Local(Box<Options>),
 }
@@ -49,14 +78,16 @@ struct Options {
     authority: String,
     seller: Option<Seller>,
     #[cfg(unix)]
-    setup: Option<maxplayer_core::direct_buzz::join::Setup>,
+    setup: Option<join::Setup>,
+    #[cfg(unix)]
+    saved: bool,
 }
 
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut args = args.iter();
     let cmd = args.next().map(String::as_str).ok_or("missing command")?;
     let mut flags = std::collections::BTreeMap::new();
-    let mut stdin = false;
+    let mut source = None;
     let mut memory = false;
     let mut adult = false;
     #[cfg(unix)]
@@ -67,15 +98,29 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         match flag.as_str() {
             #[cfg(unix)]
             "--allow-unrestricted-owner"
-                if matches!(cmd, "enroll" | "approve") && !unrestricted =>
+                if matches!(cmd, "enroll" | "approve" | "join") && !unrestricted =>
             {
                 unrestricted = true
             }
             #[cfg(unix)]
             "--confirm-owner-binding" if cmd == "enroll" && !bind => bind = true,
             "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
-            "--confirm-18-plus" if cmd == "approve" && !adult => adult = true,
-            "--credentials-stdin" if !stdin => stdin = true,
+            "--confirm-18-plus" if matches!(cmd, "approve" | "join") && !adult => adult = true,
+            "--credentials-stdin" if source.is_none() && !matches!(cmd, "join" | "profile") => {
+                source = Some("pipe")
+            }
+            #[cfg(unix)]
+            "--browser-proof-stdin" if source.is_none() && cmd == "enroll" => {
+                source = Some("browser")
+            }
+            #[cfg(unix)]
+            "--invite-stdin" if source.is_none() && cmd == "join" => source = Some("invite"),
+            #[cfg(unix)]
+            "--use-enrollment"
+                if source.is_none() && matches!(cmd, "serve" | "streams" | "approve") =>
+            {
+                source = Some("saved")
+            }
             "--owner" if !cfg!(unix) || cmd != "enroll" => {
                 return Err("--owner is only for Unix enrollment");
             }
@@ -99,8 +144,8 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             _ => return Err("unexpected option"),
         }
     }
-    if !stdin {
-        return Err("missing --credentials-stdin");
+    if source.is_none() && cmd != "profile" {
+        return Err("missing input source");
     }
     let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
     #[cfg(unix)]
@@ -109,6 +154,7 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             return Err("enrollment requires explicit owner binding");
         }
         return Ok(Command::Enroll {
+            browser: source == Some("browser"),
             unrestricted,
             home,
             seller: flags.remove("--seller").ok_or("missing --seller")?.clone(),
@@ -123,6 +169,36 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         .remove("--relay-key")
         .ok_or("missing --relay-key")?
         .clone();
+    #[cfg(unix)]
+    if matches!(cmd, "join" | "profile") {
+        let seller = flags.remove("--seller").ok_or("missing --seller")?.clone();
+        if flags.len() != 1 {
+            return Err("expected one policy version or profile handle");
+        }
+        if cmd == "profile" {
+            return Ok(Command::Profile {
+                home,
+                seller,
+                slug,
+                authority,
+                handle: flags.remove("--handle").ok_or("missing --handle")?.clone(),
+            });
+        }
+        if !adult {
+            return Err("missing --confirm-18-plus");
+        }
+        return Ok(Command::Join {
+            home,
+            seller,
+            slug,
+            authority,
+            unrestricted,
+            policy: flags
+                .remove("--accept-policy-version")
+                .ok_or("missing policy acceptance")?
+                .clone(),
+        });
+    }
     #[cfg(unix)]
     let mut setup = None;
 
@@ -169,6 +245,8 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
         home,
         #[cfg(unix)]
         setup,
+        #[cfg(unix)]
+        saved: source == Some("saved"),
         slug,
         authority,
         seller,
@@ -200,10 +278,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     };
     let start = || {
-        if std::io::stdin().is_terminal() {
-            return Err("use a vault pipe, not a terminal");
-        }
-        let input = credentials(std::io::stdin().lock())?;
+        let read = || {
+            if std::io::stdin().is_terminal() {
+                return Err("use a vault pipe, not a terminal");
+            }
+            credentials(std::io::stdin().lock())
+        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -211,19 +291,67 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         let options = match options {
             Command::Local(opts) => *opts,
             #[cfg(unix)]
+            Command::Join {
+                home,
+                seller,
+                slug,
+                authority,
+                policy,
+                unrestricted,
+            } => {
+                let join = join::DirectJoin {
+                    home: &home,
+                    seller: &seller,
+                    community: &slug,
+                    relay_key: &authority,
+                    policy_version: &policy,
+                    age_confirmed: true,
+                    unrestricted,
+                };
+                let result = match rt.block_on(join.claim(&read()?))? {
+                    join::JoinOutcome::Claimed => "Join confirmed.",
+                    join::JoinOutcome::PreviouslyRecorded => {
+                        "Previous join on file; no new claim or membership check performed."
+                    }
+                };
+                let _ = writeln!(
+                    out,
+                    "{result} Use streams to verify current access. No listener started."
+                );
+                return Ok(());
+            }
+            #[cfg(unix)]
+            Command::Profile {
+                home,
+                seller,
+                slug,
+                authority,
+                handle,
+            } => {
+                rt.block_on(join::profile(&home, &seller, &slug, &authority, &handle))?;
+                let _ = writeln!(out, "Signed Buzz agent profile verified.");
+                return Ok(());
+            }
+            #[cfg(unix)]
             Command::Enroll {
                 home,
                 seller,
                 owner,
                 unrestricted,
+                browser,
             } => {
-                rt.block_on(maxplayer_core::direct_buzz::join::enroll(
-                    &home,
-                    &seller,
-                    &owner,
-                    &input,
-                    unrestricted,
-                ))?;
+                let input = read()?;
+                if browser {
+                    rt.block_on(join::enroll_browser(
+                        &home,
+                        &seller,
+                        &owner,
+                        &input,
+                        unrestricted,
+                    ))?;
+                } else {
+                    rt.block_on(join::enroll(&home, &seller, &owner, &input, unrestricted))?;
+                }
                 let _ = writeln!(
                     out,
                     "Grant saved to buzz-enrollment.json in the seller home. Not yet approved or joined."
@@ -233,13 +361,28 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         };
         #[cfg(unix)]
         if let Some(setup) = options.setup {
-            setup.install(&input)?;
+            if options.saved {
+                setup.install_saved()?
+            } else {
+                setup.install(&read()?)?
+            }
             let _ = writeln!(
                 out,
-                "Approval saved. Restart the seller to receive invitations. Not yet joined."
+                "Approval saved. Restart the seller to check membership or wait for an invitation."
             );
             return Ok(());
         }
+        #[cfg(unix)]
+        if options.saved {
+            return rt.block_on(join::run_saved(
+                &options.home,
+                &options.slug,
+                &options.authority,
+                options.seller,
+                out,
+            ));
+        }
+        let input = read()?;
         rt.block_on(runtime::run(
             &options.slug,
             &options.authority,
@@ -346,5 +489,49 @@ mod tests {
         assert!(parse(&args).is_err());
         assert!(credentials(&[1; 16385][..]).is_err());
         assert!(credentials(&[][..]).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_sources_are_mutually_exclusive_and_scoped() {
+        let cmd = |s: &str| parse(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        let enroll = "enroll --home dir --owner owner --seller seller --browser-proof-stdin --confirm-owner-binding";
+        assert!(matches!(
+            cmd(enroll),
+            Ok(Command::Enroll { browser: true, .. })
+        ));
+        assert!(cmd(&format!("{enroll} --credentials-stdin")).is_err());
+        let scope = "--home dir --community sample --relay-key hex";
+        let join = format!("join {scope} --seller key --invite-stdin --accept-policy-version hash");
+        assert!(cmd(&join).is_err());
+        assert!(matches!(
+            cmd(&format!(
+                "{join} --confirm-18-plus --allow-unrestricted-owner"
+            )),
+            Ok(Command::Join {
+                unrestricted: true,
+                ..
+            })
+        ));
+        assert!(cmd(&format!("{join} --confirm-18-plus --use-enrollment")).is_err());
+        assert!(matches!(
+            cmd(&format!("profile {scope} --seller key --handle helper")),
+            Ok(Command::Profile { .. })
+        ));
+        assert!(
+            cmd(&format!(
+                "profile {scope} --seller key --handle helper --credentials-stdin"
+            ))
+            .is_err()
+        );
+        assert!(
+            matches!(cmd(&format!("streams {scope} --use-enrollment")),Ok(Command::Local(o)) if o.saved)
+        );
+        assert!(
+            cmd(&format!(
+                "streams {scope} --use-enrollment --credentials-stdin"
+            ))
+            .is_err()
+        );
     }
 }

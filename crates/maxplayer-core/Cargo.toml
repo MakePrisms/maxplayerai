@@ -44,7 +44,7 @@ git-delivery = ["gateway", "dep:git2", "dep:reqwest", "dep:base64", "dep:libc"]
 # calls, and a reqwest async client (with `stream`, for SSE responses) forwarding to the real upstream.
 # It lives under `wallet` because `seller_exec` — the only caller — already does, so reqwest and
 # `tokio/net` are guaranteed present here.
-wallet = ["dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal", "dep:image", "dep:pdf-extract", "dep:flate2"]
+wallet = ["dep:chrono", "dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal", "dep:image", "dep:pdf-extract", "dep:flate2"]
 # TESTS ONLY, opt-in, OFF by default (issue #720). The job_lifecycle pre-publish
 # fee-floor test resolves the home's shipped minibits default over the internet.
 # The two payment_wallet worker-send tests now use cached keysets and an in-process
@@ -55,6 +55,7 @@ live-mints = []
 test-support = []
 
 [dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["std"], optional = true }
 # Collision key for delivered paths on APFS/HFS+ (collect.rs, #1290).
 unicode-normalization = "0.1"
 # Same transport crate as the pinned SDK; observe raw row counts before SDK filtering, and open relay
