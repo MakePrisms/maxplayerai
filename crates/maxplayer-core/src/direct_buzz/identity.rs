@@ -15,7 +15,7 @@ use tokio::{
     time::timeout,
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, client_async_tls_with_config,
+    MaybeTlsStream, WebSocketStream,
     tungstenite::{client::IntoClientRequest, http::HeaderValue, protocol::WebSocketConfig},
 };
 
@@ -208,12 +208,7 @@ pub(super) async fn connect(
         .max_frame_size(Some(2 << 20))
         .max_message_size(Some(2 << 20));
     timeout(Duration::from_secs(25), async {
-        let stream = TcpStream::connect((host, 443))
-            .await
-            .map_err(|_| "relay connection failed")?;
-        let (mut ws, _) = client_async_tls_with_config(request, stream, Some(config), None)
-            .await
-            .map_err(|_| "relay upgrade failed")?;
+        let mut ws = crate::relay_transport::authenticated_socket(request, config).await?;
         authenticate(&mut ws, &keys, &relay).await?;
         Ok((keys, ws))
     })
