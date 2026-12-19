@@ -6,7 +6,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -637,14 +637,16 @@ test("terms, privacy and fees are dated static pages, linked from every footer",
 
 // Bob (2026-10-22, #email-signup): the Try it section is removed, with its /api/try function.
 test("the Try it flow and its Vercel function are gone", () => {
-  assert.ok(!existsSync(join(root, "api")), "no Vercel functions remain");
+  assert.deepEqual(readdirSync(join(root, "api")), ["buzz-invite.ts"], "only the Buzz forwarder is deployed");
   assert.ok(!existsSync(join(root, "src", "try")), "no buyer UI source remains");
   const home = readFileSync(join(root, "dist", "index.html"), "utf8");
   assert.ok(!home.includes("try-section"), "no Try it buyer flow on the homepage");
   // The launch chat is a scripted illustration. It posts no job and calls no function.
   for (const bundle of ["terminal.js", "teams.js", "market.js"]) {
     const js = readFileSync(join(root, "dist", bundle), "utf8");
-    assert.ok(!js.includes("/api/try") && !js.includes("bootTry") && !js.includes("/api/"), `${bundle} never loads the buyer UI or calls a function`);
+    const remaining = bundle === "market.js" ? js.replaceAll('"/api/buzz-invite"', '""') : js;
+    assert.ok(!js.includes("bootTry") && !remaining.includes("/api/"), `${bundle} never loads the buyer UI or calls another function`);
+    assert.ok(!js.includes("BUZZ_RELAY_SECRET") && !js.includes("window.nostr"));
   }
   assert.ok(!readFileSync(join(root, "dist", "teams.js"), "utf8").includes("fetch("), "the homepage bundle makes no request of its own");
   assert.ok(!readFileSync(join(root, "dist", "styles.css"), "utf8").includes(".try-section"), "its styles are gone");

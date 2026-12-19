@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
+import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
 import { unwrapEvent, createWrap, createSeal, createRumor } from "nostr-tools/nip59";
 import { community, seatFor, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
 import { receiveInvite } from "../scripts/buzz-receive.js";
+
+import { forward } from "../src/server/buzz-forward.js";
+import endpoint from "../api/buzz-invite.js";
 
 const sellerKey = generateSecretKey();
 const seller = getPublicKey(sellerKey);
@@ -58,41 +61,72 @@ test("pre-cancelled sends never open a connection", async () => {
   const signal = AbortSignal.abort();
   await assert.rejects(publishInvite(sealInvite(seller,link,now),signal,()=>assert.fail()), /cancelled/);
 });
-test("only linked AUTH followed by the matching EVENT confirmation counts",async()=>{
-  const wrapped=sealInvite(seller,link,now);
-  for (const mode of ["ok","denied","rejected","cancel","changed"]) {
-    const frames:unknown[][]=[];
+const service=generateSecretKey();
+const secret=Buffer.from(service).toString("hex");
+const origin="https://www.maxplayer.ai";
+function request(packet:unknown,from=origin) {
+  const body=JSON.stringify(packet);
+  return new Request(origin+"/api/buzz-invite",{method:"POST",
+    headers:{origin:from,"content-type":"application/json","content-length":String(Buffer.byteLength(body))},body});
+}
+test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",async()=>{
+  for (const mode of ["ok","denied","rejected","cancel"]) {
+    const packet=sealInvite(seller,link);
+    const frames:any[][]=[];
     const ws={onmessage:(_: {data:string})=>{}, close:()=>{},send:(s:string)=>frames.push(JSON.parse(s))};
     const controller=new AbortController();
-    const result=publishInvite(wrapped,controller.signal,()=>ws as unknown as WebSocket,()=>({
-      async signEvent(template) {
-        assert.deepEqual(template.tags,[["relay","wss://relay.maxplayer.ai"],["challenge","nonce"]]);
-        assert.equal(template.kind,22242);
-        assert.equal(template.content,"");
-        if(mode==="changed") template.tags=[];
-        return finalizeEvent(template,generateSecretKey());
-      }
-    }));
-    const expectResult=mode==="ok"?result:assert.rejects(result);
-    const receive=(...args:unknown[])=>ws.onmessage({data:JSON.stringify(args)});
-    receive("OK",wrapped.id,true);
-    receive("AUTH","nonce");
-    if(mode==="cancel") controller.abort();
+    const post:typeof fetch=async(url,init)=>{
+      assert.equal(url,"/api/buzz-invite");
+      assert.equal(init?.credentials,"omit");
+      assert.equal(init?.redirect,"error");
+      assert.ok(!String(init?.body).includes("trial"));
+      const req=new Request(request(JSON.parse(String(init?.body))),{signal:init?.signal});
+      return forward(req,{sellers:[seller],secret,allow:async target=>target===seller,connect:()=>ws as unknown as WebSocket});
+    };
+    const result=publishInvite(packet,controller.signal,post);
+    const done=mode==="ok"?result:assert.rejects(result);
     await new Promise(resolve=>setTimeout(resolve,0));
-    if(mode==="cancel"||mode==="changed"){
-      await expectResult;assert.deepEqual(frames,[]);continue;
-    }
+    const receive=(...args:unknown[])=>ws.onmessage({data:JSON.stringify(args)});
+    receive("OK",packet.id,true);
+    receive("AUTH","nonce");
+    const auth=frames[0]?.[1];
     assert.equal(frames[0]?.[0],"AUTH");
+    assert.equal(auth.pubkey,getPublicKey(service));
+    assert.equal(verifyEvent(auth),true);
+    assert.deepEqual(auth.tags,[["relay","wss://relay.maxplayer.ai"],["challenge","nonce"]]);
+    assert.equal(auth.kind,22242);
+    assert.equal(auth.content,"");
     receive("OK","unrelated",true);
     assert.equal(frames.length,1);
-    receive("OK",(frames[0]?.[1] as {id:string}).id,mode!=="denied");
-    if(mode==="denied"){await expectResult;assert.equal(frames.length,1);continue;}
-    assert.equal(JSON.stringify(frames[1]),JSON.stringify(["EVENT",wrapped]));
-    receive("OK","unrelated",true);
-    receive("OK",wrapped.id,mode==="ok");
-    await expectResult;
+    if(mode==="cancel")controller.abort();
+    receive("OK",auth.id,mode!=="denied");
+    if(mode==="denied"||mode==="cancel"){await done;assert.equal(frames.length,1);continue;}
+    const event=frames[1]?.[1];
+    assert.equal(frames[1]?.[0],"EVENT");
+    assert.notEqual(event.id,packet.id);
+    assert.ok(!JSON.stringify(frames).includes("trial"));
+    assert.ok(!JSON.stringify(frames).includes(secret));
+    assert.equal(verifyEvent(event),true);
+    const rumor=unwrapEvent(event,sellerKey);
+    assert.equal(rumor.kind,14);
+    const body=JSON.parse(rumor.content);
+    assert.equal(body.type,"maxplayer.buzz.forward.v1");
+    assert.equal(body.packet.id,packet.id);
+    assert.equal(receiveInvite(JSON.stringify(body.packet),sellerKey,new Set(),Math.floor(Date.now()/1000))?.link,link);
+    receive("OK",packet.id,true);
+    receive("OK",event.id,mode==="ok");
+    await done;
   }
 });
-test("no linked signer means no publish attempt",async()=>{
-  await assert.rejects(publishInvite(sealInvite(seller,link,now),new AbortController().signal,()=>assert.fail(),()=>undefined));
+test("reject nonmembers of the allowlist, forged, stale, cross-origin and throttled requests before connecting",async()=>{
+  const packet=sealInvite(seller,link);
+  const opts={sellers:[seller],secret,allow:async()=>true,connect:()=>assert.fail("unexpected connection")};
+  assert.equal((await endpoint.fetch(request(packet))).status,503);
+  assert.equal((await forward(request(packet),{...opts,secret:undefined})).status,503);
+  assert.equal((await forward(request(packet,"https://not.example"),opts)).status,403);
+  assert.equal((await forward(request(packet),{...opts,allow:async()=>false})).status,429);
+  assert.equal((await forward(request(packet),{...opts,allow:async()=>{throw Error()}})).status,503);
+  for(const bad of [sealInvite(otherSeller,link),sealInvite(seller,link,now),{...packet,sig:"0".repeat(128)},
+    {...packet,kind:3401},{...packet,link}, {link}])assert.equal((await forward(request(bad),opts)).status,400);
+  await assert.rejects(publishInvite(packet,new AbortController().signal,async()=>Response.json({id:"wrong"},{status:202})));
 });
