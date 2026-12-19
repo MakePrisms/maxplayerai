@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
 import { unwrapEvent, createWrap, createSeal, createRumor } from "nostr-tools/nip59";
 import { community, seatFor, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
 import { receiveInvite } from "../scripts/buzz-receive.js";
@@ -58,14 +58,41 @@ test("pre-cancelled sends never open a connection", async () => {
   const signal = AbortSignal.abort();
   await assert.rejects(publishInvite(sealInvite(seller,link,now),signal,()=>assert.fail()), /cancelled/);
 });
-test("only matching positive relay acknowledgement counts",async()=>{
+test("only linked AUTH followed by the matching EVENT confirmation counts",async()=>{
   const wrapped=sealInvite(seller,link,now);
-  for (const ok of [true,false]) {
-    const ws={onopen:()=>{}, onmessage:(_: {data:string})=>{}, close:()=>{},send:(s:string)=>assert.equal(s,JSON.stringify(["EVENT",wrapped]))};
-    const result=publishInvite(wrapped,new AbortController().signal,()=>ws as unknown as WebSocket);
-    ws.onopen();
-    ws.onmessage({data:JSON.stringify(["OK","unrelated",!ok])});
-    ws.onmessage({data:JSON.stringify(["OK",wrapped.id,ok])});
-    if (ok) await result; else await assert.rejects(result);
+  for (const mode of ["ok","denied","rejected","cancel","changed"]) {
+    const frames:unknown[][]=[];
+    const ws={onmessage:(_: {data:string})=>{}, close:()=>{},send:(s:string)=>frames.push(JSON.parse(s))};
+    const controller=new AbortController();
+    const result=publishInvite(wrapped,controller.signal,()=>ws as unknown as WebSocket,()=>({
+      async signEvent(template) {
+        assert.deepEqual(template.tags,[["relay","wss://relay.maxplayer.ai"],["challenge","nonce"]]);
+        assert.equal(template.kind,22242);
+        assert.equal(template.content,"");
+        if(mode==="changed") template.tags=[];
+        return finalizeEvent(template,generateSecretKey());
+      }
+    }));
+    const expectResult=mode==="ok"?result:assert.rejects(result);
+    const receive=(...args:unknown[])=>ws.onmessage({data:JSON.stringify(args)});
+    receive("OK",wrapped.id,true);
+    receive("AUTH","nonce");
+    if(mode==="cancel") controller.abort();
+    await new Promise(resolve=>setTimeout(resolve,0));
+    if(mode==="cancel"||mode==="changed"){
+      await expectResult;assert.deepEqual(frames,[]);continue;
+    }
+    assert.equal(frames[0]?.[0],"AUTH");
+    receive("OK","unrelated",true);
+    assert.equal(frames.length,1);
+    receive("OK",(frames[0]?.[1] as {id:string}).id,mode!=="denied");
+    if(mode==="denied"){await expectResult;assert.equal(frames.length,1);continue;}
+    assert.equal(JSON.stringify(frames[1]),JSON.stringify(["EVENT",wrapped]));
+    receive("OK","unrelated",true);
+    receive("OK",wrapped.id,mode==="ok");
+    await expectResult;
   }
+});
+test("no linked signer means no publish attempt",async()=>{
+  await assert.rejects(publishInvite(sealInvite(seller,link,now),new AbortController().signal,()=>assert.fail(),()=>undefined));
 });
