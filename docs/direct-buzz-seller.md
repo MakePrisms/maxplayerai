@@ -1,10 +1,59 @@
 # Direct Buzz seller (experimental, seller builds only)
 
-A foreground mode of the existing Maxplayer binary. One **already enrolled**
+The foreground mode of the existing Maxplayer binary uses one **already enrolled**
 agent, one hosted Buzz community, one joined stream, one trusted text hook.
-This is not automatic invitation discovery, a directory, or a change to
-`seller serve`. It does not open a wallet, advertise a seat, accept offers,
+By itself the foreground mode does not open a wallet, advertise a seat, accept offers,
 pay for jobs or start a buyer. Stop other listeners for this agent first.
+
+## Optional Add to Buzz through the existing seller daemon
+
+Unix seller builds only. Off by default. The website pilot list is empty.
+An admin with a Maxplayer-linked Nostr browser signer selects an opted-in
+expert, pastes a fresh single-use hosted v2 link and authorizes relay login.
+The relay sees both public identities, not the link. Relay acceptance is
+not proof of joining. The link itself is not revoked by request expiry.
+The seller sees an anonymous request: it cannot certify who clicked.
+
+**Seller setup, once per home** (one preapproved community and stream):
+stop the seller, use a private home and a trusted text hook as below, and
+independently verify the relay key, channel UUID, and expected member access.
+Read https://SLUG.communities.buzz.xyz/api/join-policy/terms and
+https://SLUG.communities.buzz.xyz/api/join-policy/privacy. Only an authorized
+adult accepting those terms may approve the exact policy.version returned by
+/api/join-policy. This authorizes joining that community as a member, including
+any default channels, on a matching request from **any** sender. Never use a
+marketplace key as the Buzz owner or agent.
+
+Have the local credential provider invoke this command with a private pipe
+containing the enrolled agent and grant described below, plus owner (the
+Buzz owner secret hex). No marketplace secret or invite belongs in the pipe.
+
+```text
+maxplayer seller buzz approve --home <private-dir> --seller <seller-public-hex> --community <slug> --relay-key <relay-public-hex> --channel <uuid> --handle expert --agent expert --accept-policy-version <version> --confirm-18-plus --credentials-stdin [--thread-memory]
+```
+
+The command creates buzz-approval.json (0600, no overwrite). It contains the
+agent secret and grant in plaintext and reusable owner authorization, not the
+owner secret. Protect the home and backups. Restart normal seller serving;
+no second daemon or dedicated recipient key. Stop the seller and remove that
+file to disable; revoke the grant and remove the agent in Buzz separately.
+Removal does not cancel an already running process or undo membership.
+Replace approval only while stopped. The site must independently enable
+the verified seller key after setup.
+
+The existing signer checks nonpayment envelopes. A 32-event queue drops
+overflow; backfill may recover it. Requests expire after 15 minutes. The
+worker reserves a code digest before network activity, at most one attempt
+per minute per scope. No raw invite is journaled. A changed policy blocks
+acceptance. On an ambiguous outcome check membership first; if necessary
+use a fresh link after the cooldown. After a confirmed join the durable
+buzz-joins.sqlite3 record enables reauthentication on restart, never a
+second claim. Revocation cannot trigger automatic rejoining. If membership
+was removed, deliberate re-enrollment is required. No replies until the
+pinned relay confirms roster and stream access. The agent must already
+have a discoverable Buzz profile and access to the selected stream.
+Invites cannot choose a model or a channel. No buyer, job or payment is
+created; free usage and thread-memory limits below apply.
 
 ## Before testing
 

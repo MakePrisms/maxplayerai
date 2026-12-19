@@ -11,6 +11,8 @@ use uuid::Uuid;
 
 #[cfg(feature = "acp")]
 mod identity;
+#[cfg(all(feature = "acp", unix))]
+pub mod join;
 #[cfg(feature = "acp")]
 pub mod runtime;
 

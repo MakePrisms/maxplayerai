@@ -4,9 +4,13 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 const USAGE:&str="Usage:
+  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
   maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
+On Unix, approve saves a local 0600 grant and agent key for the normal seller daemon.
+Only after reviewing this community’s terms and privacy policy, pipe the enrolled
+Buzz vault (owner, agent, grant) to approve. Restart the seller to apply or revoke.
 Optional --thread-memory uses seller session history for the same author and thread
 (six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
@@ -17,6 +21,8 @@ struct Options {
     slug: String,
     authority: String,
     seller: Option<Seller>,
+    #[cfg(unix)]
+    setup: Option<maxplayer_core::direct_buzz::join::Setup>,
 }
 
 fn parse(args: &[String]) -> Result<Options, &'static str> {
@@ -25,11 +31,20 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
     let mut flags = std::collections::BTreeMap::new();
     let mut stdin = false;
     let mut memory = false;
+    let mut adult = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
-            "--thread-memory" if cmd == "serve" && !memory => memory = true,
+            "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
+            "--confirm-18-plus" if cmd == "approve" && !adult => adult = true,
             "--credentials-stdin" if !stdin => stdin = true,
-            "--community" | "--relay-key" | "--agent" | "--handle" | "--channel" | "--home" => {
+            "--community"
+            | "--relay-key"
+            | "--agent"
+            | "--handle"
+            | "--channel"
+            | "--home"
+            | "--seller"
+            | "--accept-policy-version" => {
                 let value = args
                     .next()
                     .filter(|s| !s.starts_with("--") && !s.is_empty())
@@ -52,8 +67,32 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
         .remove("--relay-key")
         .ok_or("missing --relay-key")?
         .clone();
+    #[cfg(unix)]
+    let mut setup = None;
     let seller = match cmd {
         "streams" if flags.is_empty() => None,
+        #[cfg(unix)]
+        "approve" if adult => {
+            setup = Some(maxplayer_core::direct_buzz::join::Setup {
+                seller: flags.remove("--seller").ok_or("missing --seller")?.clone(),
+                community: slug.clone(),
+                relay_key: authority.clone(),
+                policy_version: flags
+                    .remove("--accept-policy-version")
+                    .ok_or("missing policy acceptance")?
+                    .clone(),
+                home: PathBuf::from(flags.remove("--home").ok_or("missing --home")?),
+                hook: flags.remove("--agent").ok_or("missing --agent")?.clone(),
+                channel: flags
+                    .remove("--channel")
+                    .ok_or("missing --channel")?
+                    .clone(),
+                handle: flags.remove("--handle").ok_or("missing --handle")?.clone(),
+                age_confirmed: adult,
+                thread_memory: memory,
+            });
+            None
+        }
         "serve" => {
             let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
             let channel = flags
@@ -64,9 +103,14 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
             let name = flags.remove("--agent").ok_or("missing --agent")?;
             Some(Seller::from_home(home, name, channel, handle)?.with_thread_memory(memory))
         }
-        _ => return Err("expected streams or serve with the options below"),
+        _ => return Err("expected streams, serve or explicit approval with the options below"),
     };
+    if !flags.is_empty() {
+        return Err("unexpected option");
+    }
     Ok(Options {
+        #[cfg(unix)]
+        setup,
         slug,
         authority,
         seller,
@@ -102,6 +146,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return Err("use a vault pipe, not a terminal");
         }
         let input = credentials(std::io::stdin().lock())?;
+        #[cfg(unix)]
+        if let Some(setup) = options.setup {
+            setup.install(&input)?;
+            let _ = writeln!(
+                out,
+                "Approval saved. Restart the seller to receive invitations. Not yet joined."
+            );
+            return Ok(());
+        }
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -138,6 +191,19 @@ mod tests {
                 .contains("--credentials-stdin")
         );
         assert!(err.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn approve_requires_explicit_consent() {
+        let mut args:Vec<_>="approve --community trial --relay-key hex --seller key --home dir --agent hook --channel uuid --handle handle --credentials-stdin".split_whitespace().map(str::to_owned).collect();
+        assert!(parse(&args).is_err());
+        args.push("--confirm-18-plus".into());
+        assert!(parse(&args).is_err());
+        args.extend(["--accept-policy-version".into(), "a".repeat(64)]);
+        assert!(parse(&args).unwrap().setup.is_some());
+        args.remove(args.iter().position(|s| s == "--confirm-18-plus").unwrap());
+        assert!(parse(&args).is_err());
     }
 
     #[test]

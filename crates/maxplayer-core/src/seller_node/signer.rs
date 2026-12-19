@@ -21,6 +21,11 @@ pub struct SignedEvent {
 }
 
 enum Command {
+    #[cfg(all(feature = "acp", unix))]
+    BuzzInvite {
+        event: Box<nostr_sdk::Event>,
+        reply: oneshot::Sender<Option<crate::direct_buzz::join::Invite>>,
+    },
     WrapReview { draft: EventDraft, recipient: nostr_sdk::PublicKey, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     UnwrapReview { event: Box<nostr_sdk::Event>, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     WrapPrivateContent {
@@ -137,6 +142,13 @@ impl std::fmt::Display for SignerActorGone {
 impl std::error::Error for SignerActorGone {}
 
 impl SignerHandle {
+    #[cfg(all(feature = "acp", unix))]
+    pub(crate) async fn buzz_invite(&self, event: nostr_sdk::Event)
+        -> Result<Option<crate::direct_buzz::join::Invite>, SignerActorGone> {
+        let (reply,rx)=oneshot::channel();
+        self.round_trip("buzz_invite", Command::BuzzInvite { event:Box::new(event), reply }, rx).await
+    }
+
     pub async fn wrap_review(&self, draft: EventDraft, recipient: nostr_sdk::PublicKey) -> Result<Result<nostr_sdk::Event,String>,SignerActorGone> {
         let (reply,rx)=oneshot::channel();
         self.round_trip("wrap_review",Command::WrapReview {draft,recipient,reply},rx).await
@@ -435,6 +447,10 @@ pub fn spawn(home: &MaxplayerHome) -> Result<SignerHandle, HomeError> {
                     // The caller may already have given up on its deadline; a full or dropped
                     // channel is that, not an actor fault.
                     let _ = reply.send(result);
+                }
+                #[cfg(all(feature = "acp", unix))]
+                Command::BuzzInvite { event, reply } => {
+                    let _ = reply.send(crate::direct_buzz::join::decode(&keys, &event, Timestamp::now().as_secs()));
                 }
                 Command::UnwrapPaymentWrap { event, reply } => {
                     let result = crate::seller::unwrap_own_payment_gift_wrap(&keys, &event)

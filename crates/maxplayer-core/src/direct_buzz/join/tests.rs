@@ -1,0 +1,291 @@
+use super::*;
+use crate::{home, private_content::transport, seller_node::signer};
+use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
+use tempfile::tempdir;
+
+fn setup(home: &Path, seller: PublicKey) -> Setup {
+    Setup {
+        home: home.to_owned(),
+        community: "trial".into(),
+        seller: seller.to_hex(),
+        relay_key: Keys::generate().public_key().to_hex(),
+        channel: Uuid::new_v4().to_string(),
+        handle: "maxie".into(),
+        hook: "test".into(),
+        policy_version: "a".repeat(64),
+        age_confirmed: true,
+        thread_memory: true,
+    }
+}
+fn vault(owner: &Keys) -> Vec<u8> {
+    serde_json::to_vec(&json!({"owner":owner.secret_key().to_secret_hex(),"agent":Keys::generate().secret_key().to_secret_hex(),
+        "grant":{"issuer":"test","owner":owner.public_key().to_hex(),"token":"test"}})).unwrap()
+}
+fn install(root: &Path, seller: PublicKey) -> Approval {
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    let owner = Keys::generate();
+    let input = vault(&owner);
+    setup(root, seller).install(&input).unwrap();
+    assert!(
+        !fs::read_to_string(root.join(FILE))
+            .unwrap()
+            .contains(&owner.secret_key().to_secret_hex())
+    );
+    assert!(setup(root, seller).install(&input).is_err());
+    approval(root).unwrap()
+}
+fn invite() -> Invite {
+    Invite {
+        slug: "trial".into(),
+        code: format!("v2.{}", "A".repeat(43)),
+        expires: now() + 900,
+    }
+}
+
+#[test]
+fn only_local_private_approval_can_select_a_community() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = Keys::generate().public_key();
+    let mut a = install(root, seller);
+    assert!(a.validate(root, seller).is_ok());
+    assert!(a.validate(root, Keys::generate().public_key()).is_err());
+    a.age_confirmed = false;
+    assert!(a.validate(root, seller).is_err());
+    a.age_confirmed = true;
+    a.credentials.agent = Keys::generate().secret_key().to_secret_hex();
+    assert!(a.validate(root, seller).is_err());
+    fs::set_permissions(root.join(FILE), fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(approval(root).is_err());
+}
+
+#[test]
+fn actual_web_sender_fixture() {
+    // web/app/src/site/buzz-invite.ts sealInvite with disposable bytes [7;32].
+    let keys = Keys::new(SecretKey::from_hex(&"07".repeat(32)).unwrap());
+    let event: Event = serde_json::from_str(include_str!("web-fixture.json")).unwrap();
+    let at = 1750000000;
+    let i = decode(&keys, &event, at).unwrap();
+    assert_eq!(i.slug, "trial");
+    assert_eq!(i.code, invite().code);
+    assert!(decode(&keys, &event, at + 900).is_none());
+    assert!(decode(&keys, &event, at - 31).is_none());
+    assert!(decode(&Keys::generate(), &event, at).is_none());
+}
+
+#[tokio::test]
+async fn signer_only_releases_a_matching_buzz_invite_not_a_payment_or_chat() {
+    let dir = tempdir().unwrap();
+    let h = home::bootstrap(dir.path()).unwrap();
+    let actor = signer::spawn(&h).unwrap();
+    assert!(start(dir.path().to_owned(), actor.clone()).is_none());
+    let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
+    let sender = Keys::generate();
+    let link = format!(
+        "https://trial.communities.buzz.xyz/invite/{}",
+        invite().code
+    );
+    for (kind, target, url, valid) in [
+        ("chat", seller, link.clone(), false),
+        (
+            "maxplayer.buzz.invite.v1",
+            sender.public_key(),
+            link.clone(),
+            false,
+        ),
+        (
+            "maxplayer.buzz.invite.v1",
+            seller,
+            link.replace("trial", "evil@trial"),
+            false,
+        ),
+        (
+            "maxplayer.buzz.invite.v1",
+            seller,
+            format!("{link}?x"),
+            false,
+        ),
+        ("maxplayer.buzz.invite.v1", seller, link, true),
+    ] {
+        let mut received = false;
+        for _ in 0..3 {
+            let t = now();
+            let msg = json!({"type":kind,"seller":target.to_hex(),"link":url,"expires":t+900});
+            let event = transport::wrap(&sender, seller, msg.to_string())
+                .await
+                .unwrap();
+            if now() != t {
+                continue;
+            }
+            assert!(
+                actor
+                    .unwrap_payment_wrap(event.clone())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .is_none()
+            );
+            assert_eq!(actor.buzz_invite(event).await.unwrap().is_some(), valid);
+            received = true;
+            break;
+        }
+        assert!(received);
+    }
+}
+
+struct Mock {
+    version: String,
+    status: String,
+    role: String,
+    host: String,
+    calls: RefCell<Vec<String>>,
+}
+impl Mock {
+    fn new() -> Self {
+        Self {
+            version: "a".repeat(64),
+            status: "joined".into(),
+            role: "member".into(),
+            host: "trial.communities.buzz.xyz".into(),
+            calls: RefCell::default(),
+        }
+    }
+}
+impl Api for Mock {
+    async fn check_grant(&self) -> Result<()> {
+        self.calls.borrow_mut().push("grant".into());
+        Ok(())
+    }
+    async fn request(&self, step: Step, body: Option<Value>) -> Result<Value> {
+        self.calls.borrow_mut().push(step.path().into());
+        Ok(match step {
+            Step::Policy => {
+                assert!(body.is_none());
+                json!({"policy":{"version":self.version}})
+            }
+            Step::Accept => {
+                assert_eq!(
+                    body.unwrap(),
+                    json!({"code":invite().code,"policy_version":self.version,"age_confirmed":true})
+                );
+                json!({"receipt":"synthetic"})
+            }
+            Step::Claim => {
+                assert_eq!(
+                    body.unwrap(),
+                    json!({"code":invite().code,"policy_receipt":"synthetic"})
+                );
+                json!({"status":self.status,"host":self.host,"role":self.role})
+            }
+        })
+    }
+}
+#[tokio::test]
+async fn policy_before_consent_and_membership_binding() {
+    let dir = tempdir().unwrap();
+    let a = install(dir.path(), Keys::generate().public_key());
+    let mut api = Mock::new();
+    let mut i = invite();
+    i.slug = "other".into();
+    assert!(redeem(&api, &a, &i).await.is_err());
+    i = invite();
+    i.expires = now();
+    assert!(redeem(&api, &a, &i).await.is_err());
+    assert!(api.calls.borrow().is_empty());
+    api.version = "b".repeat(64);
+    assert!(redeem(&api, &a, &invite()).await.is_err());
+    assert_eq!(*api.calls.borrow(), ["join-policy"]);
+    api = Mock::new();
+    redeem(&api, &a, &invite()).await.unwrap();
+    assert_eq!(
+        *api.calls.borrow(),
+        ["join-policy", "invites/accept-policy", "invites/claim"]
+    );
+    api.status = "already_member".into();
+    redeem(&api, &a, &invite()).await.unwrap();
+    api.role = "admin".into();
+    assert!(redeem(&api, &a, &invite()).await.is_err());
+    api.role = "member".into();
+    api.host = "other.communities.buzz.xyz".into();
+    assert!(redeem(&api, &a, &invite()).await.is_err());
+    api.host = "trial.communities.buzz.xyz".into();
+    api.status = "pending".into();
+    assert!(redeem(&api, &a, &invite()).await.is_err());
+}
+
+#[test]
+fn restart_never_redeems_a_used_code_or_rejoins_after_success() {
+    let dir = tempdir().unwrap();
+    let seller = Keys::generate().public_key();
+    let a = install(dir.path(), seller);
+    let (keys, _) = a.validate(dir.path(), seller).unwrap();
+    let open = || Ledger::open(dir.path(), &a, &keys).unwrap();
+    let t = now();
+    let mut i = invite();
+    open().reserve(&i, t).unwrap().unwrap();
+    assert!(open().reserve(&i, t + 61).unwrap().is_none());
+    i.code = format!("v2.{}", "B".repeat(43));
+    assert!(open().reserve(&i, t + 1).unwrap().is_none());
+    let digest = open().reserve(&i, t + 61).unwrap().unwrap();
+    open().confirm(&digest).unwrap();
+    assert!(open().joined().unwrap());
+    i.code = format!("v2.{}", "C".repeat(43));
+    assert!(open().reserve(&i, t + 122).unwrap().is_none());
+}
+
+#[tokio::test]
+async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
+    let dir = tempdir().unwrap();
+    let h = home::bootstrap(dir.path()).unwrap();
+    let actor = signer::spawn(&h).unwrap();
+    let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
+    let a = install(dir.path(), seller);
+    let (keys, _) = a.validate(dir.path(), seller).unwrap();
+    let sender = Keys::generate();
+    let api = Mock::new();
+    let ledger = Ledger::open(dir.path(), &a, &keys).unwrap();
+    let (tx, mut rx) = mpsc::channel(8);
+    tx.send(
+        transport::wrap(&sender, seller, "not an invite".into())
+            .await
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    for slug in ["other", "trial"] {
+        let wrap = loop {
+            let t = now();
+            let body = json!({"type":"maxplayer.buzz.invite.v1","seller":seller.to_hex(),
+                "link":format!("https://{slug}.communities.buzz.xyz/invite/{}",invite().code),"expires":t+900});
+            let event = transport::wrap(&sender, seller, body.to_string())
+                .await
+                .unwrap();
+            if t == now() {
+                break event;
+            }
+        };
+        tx.send(wrap.clone()).await.unwrap();
+        tx.send(wrap).await.unwrap();
+    }
+    drop(tx);
+    await_membership(&api, &a, &ledger, &actor, &mut rx)
+        .await
+        .unwrap();
+    assert!(ledger.joined().unwrap());
+    await_membership(&api, &a, &ledger, &actor, &mut rx)
+        .await
+        .unwrap();
+    assert_eq!(
+        *api.calls.borrow(),
+        [
+            "grant",
+            "join-policy",
+            "invites/accept-policy",
+            "invites/claim"
+        ]
+    );
+}

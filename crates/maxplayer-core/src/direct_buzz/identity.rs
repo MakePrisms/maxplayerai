@@ -5,7 +5,7 @@ use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
 use nostr_sdk::prelude::{EventBuilder, Keys, Kind, PublicKey, SecretKey, Tag, Timestamp};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::time::Duration;
@@ -24,18 +24,18 @@ const INVALID: &str = "unexpected agent assertion";
 const HTTP: &str = "could not obtain agent assertion";
 const AUTH: &str = "relay authentication failed";
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Credentials {
-    agent: String,
-    grant: Grant,
+pub(super) struct Credentials {
+    pub(super) agent: String,
+    pub(super) grant: Grant,
 }
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Grant {
-    owner: String,
-    issuer: String,
-    token: String,
+pub(super) struct Grant {
+    pub(super) owner: String,
+    pub(super) issuer: String,
+    pub(super) token: String,
 }
 
 pub(super) fn host(slug: &str) -> Result<String> {
@@ -94,15 +94,13 @@ fn check(data: &Value, grant: &Grant, agent: &str, host: &str, now: u64) -> Resu
     Ok(token.to_owned())
 }
 
-async fn mint(keys: &Keys, grant: Grant, host: &str) -> Result<String> {
-    let agent = keys.public_key().to_hex();
-    let body = json!({"nostr_pubkey":agent,"relay_url":format!("wss://{host}")}).to_string();
+pub(super) fn proof(keys: &Keys, url: &str, body: &str) -> Result<String> {
     let hash = hex::encode(Sha256::digest(body.as_bytes()));
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| HTTP)?;
     let nonce = URL_SAFE_NO_PAD.encode(bytes);
     let tags = [
-        ["u", ENDPOINT],
+        ["u", url],
         ["method", "POST"],
         ["payload", &hash],
         ["nonce", &nonce],
@@ -116,6 +114,13 @@ async fn mint(keys: &Keys, grant: Grant, host: &str) -> Result<String> {
         .sign_with_keys(keys)
         .map_err(|_| HTTP)?;
     let encoded = STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| HTTP)?);
+    Ok(format!("Nostr {encoded}"))
+}
+
+pub(super) async fn mint(keys: &Keys, grant: &Grant, host: &str) -> Result<String> {
+    let agent = keys.public_key().to_hex();
+    let body = json!({"nostr_pubkey":agent,"relay_url":format!("wss://{host}")}).to_string();
+    let authorization = proof(keys, ENDPOINT, &body)?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -125,7 +130,7 @@ async fn mint(keys: &Keys, grant: Grant, host: &str) -> Result<String> {
     let mut response = client
         .post(ENDPOINT)
         .bearer_auth(&grant.token)
-        .header("Nostr-Authorization", format!("Nostr {encoded}"))
+        .header("Nostr-Authorization", authorization)
         .header("Content-Type", "application/json")
         .body(body)
         .send()
@@ -143,7 +148,7 @@ async fn mint(keys: &Keys, grant: Grant, host: &str) -> Result<String> {
     }
     check(
         &serde_json::from_slice(&buf).map_err(|_| INVALID)?,
-        &grant,
+        grant,
         &agent,
         host,
         Timestamp::now().as_secs(),
@@ -196,7 +201,7 @@ pub(super) async fn connect(
     if creds.grant.token.is_empty() || creds.grant.issuer.is_empty() {
         return Err(bad);
     }
-    let jwt = mint(&keys, creds.grant, host).await?;
+    let jwt = mint(&keys, &creds.grant, host).await?;
     let relay = format!("wss://{host}");
     let mut request = relay.as_str().into_client_request().map_err(|_| AUTH)?;
     let mut header = HeaderValue::from_str(&format!("Bearer {jwt}")).map_err(|_| INVALID)?;
