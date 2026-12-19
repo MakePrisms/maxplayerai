@@ -9642,6 +9642,16 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
+        #[cfg(all(feature = "acp", unix))]
+        let draft = {
+            let mut draft = draft;
+            if roster.serving && !self.drain.is_requested()
+                && self.buzz.get().is_some_and(|queue| queue.accepting_invites())
+            {
+                draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
+            }
+            draft
+        };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await

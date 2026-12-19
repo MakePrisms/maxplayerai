@@ -14,6 +14,7 @@ fn setup(home: &Path, seller: PublicKey) -> Setup {
         hook: "test".into(),
         policy_version: "a".repeat(64),
         age_confirmed: true,
+        list_on_profile: false,
         thread_memory: true,
     }
 }
@@ -318,14 +319,46 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
                 drop(still_running);
             });
             let queue = Queue {
+                listed: std::rc::Rc::new(std::cell::Cell::new(true)),
                 tx,
                 task: std::cell::RefCell::new(Some(task)),
             };
             ready.await.unwrap();
             assert!(queue.tx.is_closed());
+            assert!(!queue.accepting_invites());
             queue.stop().await;
             queue.stop().await;
             assert!(done.await.is_err());
         })
         .await;
+}
+
+#[test]
+fn listing_requires_separate_consent_and_a_live_invitation_worker() {
+    let dir = tempdir().unwrap();
+    let seller = Keys::generate().public_key();
+    let a = install(dir.path(), seller);
+    assert!(!a.list_on_profile);
+    let mut old = serde_json::to_value(a).unwrap();
+    old.as_object_mut().unwrap().remove("list_on_profile");
+    assert!(
+        !serde_json::from_value::<Approval>(old)
+            .unwrap()
+            .list_on_profile
+    );
+    let (tx, rx) = mpsc::channel(1);
+    let queue = Queue {
+        tx,
+        listed: std::rc::Rc::new(std::cell::Cell::new(false)),
+        task: RefCell::new(None),
+    };
+    assert!(!queue.accepting_invites());
+    queue.listed.set(true);
+    assert!(queue.accepting_invites());
+    let permit = queue.tx.try_reserve().unwrap();
+    assert!(!queue.accepting_invites());
+    drop(permit);
+    assert!(queue.accepting_invites());
+    drop(rx);
+    assert!(!queue.accepting_invites());
 }
