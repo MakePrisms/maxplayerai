@@ -121,6 +121,9 @@ struct Approval {
     policy_version: String,
     age_confirmed: bool,
     thread_memory: bool,
+    // Consent to join is not consent to publicly advertise availability.
+    #[serde(default)]
+    list_on_profile: bool,
     credentials: Credentials,
     owner_signature: String,
 }
@@ -196,6 +199,7 @@ pub struct Setup {
     pub thread_memory: bool,
     pub seller: String,
     pub age_confirmed: bool,
+    pub list_on_profile: bool,
 }
 impl Setup {
     pub fn install(self, input: &[u8]) -> Result<()> {
@@ -211,6 +215,7 @@ impl Setup {
             hook: self.hook,
             policy_version: self.policy_version,
             age_confirmed: self.age_confirmed,
+            list_on_profile: self.list_on_profile,
             thread_memory: self.thread_memory,
             credentials: Credentials {
                 agent: vault.agent,
@@ -413,14 +418,22 @@ impl Ledger {
 }
 
 pub(crate) struct Queue {
+    listed: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) tx: mpsc::Sender<Event>,
     task: std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Queue {
+    // No credential, community or stream identifier is published. Dropping the
+    // receiver after joining (or failing) automatically withdraws eligibility.
+    pub(crate) fn accepting_invites(&self) -> bool {
+        self.listed.get() && !self.tx.is_closed() && self.tx.capacity() > 0
+    }
+
     // The listener drops its receiver after enrollment, so closing tx is
     // insufficient. Stop it before the daemon drains outstanding payments.
     pub(crate) async fn stop(&self) {
+        self.listed.set(false);
         let task = self.task.borrow_mut().take();
         if let Some(task) = task {
             task.abort();
@@ -448,12 +461,15 @@ pub(crate) fn start(home: PathBuf, signer: SignerHandle) -> Option<Queue> {
         return None;
     }
     let (tx, rx) = mpsc::channel(32);
+    let listed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let ready = listed.clone();
     let task = tokio::task::spawn_local(async move {
-        if let Err(reason) = worker(home, signer, rx).await {
+        if let Err(reason) = worker(home, signer, rx, ready).await {
             eprintln!("seller buzz stopped: {reason}")
         }
     });
     Some(Queue {
+        listed,
         tx,
         task: std::cell::RefCell::new(Some(task)),
     })
@@ -492,7 +508,12 @@ async fn await_membership(
     Ok(())
 }
 
-async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Event>) -> Result<()> {
+async fn worker(
+    home: PathBuf,
+    signer: SignerHandle,
+    mut rx: mpsc::Receiver<Event>,
+    listed: std::rc::Rc<std::cell::Cell<bool>>,
+) -> Result<()> {
     let a = approval(&home)?;
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
     let (keys, _) = a.validate(&home, seller)?;
@@ -511,6 +532,7 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
             approval: &a,
             keys: &keys,
         };
+        listed.set(a.list_on_profile);
         eprintln!("seller buzz: waiting for an approved community invitation");
         await_membership(&api, &a, &ledger, &signer, &mut rx).await?;
         if !ledger.joined()? {

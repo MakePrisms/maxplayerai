@@ -4,13 +4,14 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
 const USAGE:&str="Usage:
-  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
+  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory] [--list-on-profile]
   maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
 On Unix, approve saves a local 0600 grant and agent key for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
 Buzz vault (owner, agent, grant) to approve. Restart the seller to apply or revoke.
+Optional --list-on-profile publicly advertises invitation availability while waiting.
 Optional --thread-memory uses seller session history for the same author and thread
 (six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
@@ -32,9 +33,11 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
     let mut stdin = false;
     let mut memory = false;
     let mut adult = false;
+    let mut listed = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
             "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
+            "--list-on-profile" if cmd == "approve" && !listed => listed = true,
             "--confirm-18-plus" if cmd == "approve" && !adult => adult = true,
             "--credentials-stdin" if !stdin => stdin = true,
             "--community"
@@ -89,6 +92,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
                     .clone(),
                 handle: flags.remove("--handle").ok_or("missing --handle")?.clone(),
                 age_confirmed: adult,
+                list_on_profile: listed,
                 thread_memory: memory,
             });
             None
