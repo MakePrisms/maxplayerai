@@ -6,6 +6,8 @@ mod assets;
 mod batches;
 mod diff;
 mod fonts;
+#[cfg(unix)]
+pub mod malware;
 use batches::Plan;
 use std::sync::Arc;
 use crate::gateway::{MAXPLAYER_TAG, TagSpec};
