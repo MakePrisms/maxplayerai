@@ -11,6 +11,16 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc1
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages.
+  Leave npm `latest` and website pins at v0.8.6. Mint archives ship at the RC version.
+- No relay or reviewer redeploy, store schema change or sandbox image update required.
+- Keep Add to Buzz disabled until the seller has passed a supervised dry run.
+  Follow `web/app/BUZZ-INVITES.md` for the dedicated service identity, production
+  origins, secret and rate limits. Enable only the verified pilot seller key.
+  Disable forwarding first on rollback, then stop the listener and revoke access.
+
 ## v0.8.6
 
 - Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
