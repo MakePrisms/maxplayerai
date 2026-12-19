@@ -289,3 +289,17 @@ async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
         ]
     );
 }
+
+#[test]
+fn web_forwarder_fixture_does_not_refresh_the_original_invite() {
+    let keys = Keys::new(SecretKey::from_hex(&"07".repeat(32)).unwrap());
+    let event: Event = serde_json::from_str(include_str!("forward-fixture.json")).unwrap();
+    let at = 1750000000;
+    assert!(event.content.len() <= 16384);
+    let i = decode(&keys, &event, at + 100).unwrap();
+    assert_eq!(i.slug, "trial");
+    assert_eq!(i.code, invite().code);
+    assert_eq!(i.expires, at + 900);
+    assert!(decode(&keys, &event, at + 900).is_none());
+    assert!(decode(&Keys::generate(), &event, at + 100).is_none());
+}

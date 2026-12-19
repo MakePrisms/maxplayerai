@@ -47,12 +47,37 @@ pub(crate) struct Invite {
     expires: u64,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Forward {
+    #[serde(rename = "type")]
+    kind: String,
+    packet: Event,
+}
+
 // Runs inside the signer actor; no seller key or unrelated DM leaves it.
 pub(crate) fn decode(keys: &Keys, event: &Event, time: u64) -> Option<Invite> {
     if event.content.len() > 16384 {
         return None;
     }
     let rumor = crate::private_content::transport::authenticated_rumor(keys, event).ok()?;
+    // The website service only wraps ciphertext. Independently authenticate
+    // both layers for this seller. Never dispatch an embedded payment or job.
+    let rumor = if let Ok(forward) = serde_json::from_str::<Forward>(&rumor.content) {
+        let at = rumor.created_at.as_secs();
+        if forward.kind != "maxplayer.buzz.forward.v1"
+            || rumor.id.is_none()
+            || at > time.saturating_add(30)
+            || at.checked_add(TTL)? <= time
+            || forward.packet.content.len() > 4096
+        {
+            return None;
+        }
+        crate::private_content::transport::authenticated_rumor(keys, &forward.packet).ok()?
+    } else {
+        rumor
+    };
+    // Only the original browser request sets the expiry; no recursive unwrap.
     let created = rumor.created_at.as_secs();
     let r: Request = serde_json::from_str(&rumor.content).ok()?;
     if rumor.id.is_none()

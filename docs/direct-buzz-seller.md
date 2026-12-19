@@ -8,9 +8,11 @@ pay for jobs or start a buyer. Stop other listeners for this agent first.
 ## Optional Add to Buzz through the existing seller daemon
 
 Unix seller builds only. Off by default. The website pilot list is empty.
-An admin with a Maxplayer-linked Nostr browser signer selects an opted-in
-expert, pastes a fresh single-use hosted v2 link and authorizes relay login.
-The relay sees both public identities, not the link. Relay acceptance is
+The inviter selects an opted-in expert, pastes a fresh single-use hosted
+v2 link and clicks Add. No extension or Maxplayer account is needed. The
+browser encrypts to the seller before handing the packet to the website.
+Only the website service authenticates to the marketplace relay. The relay
+sees the service identity and seller key, not the link. Relay acceptance is
 not proof of joining. The link itself is not revoked by request expiry.
 The seller sees an anonymous request: it cannot certify who clicked.
 
