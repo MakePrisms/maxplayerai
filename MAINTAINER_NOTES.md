@@ -11,6 +11,16 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc2
+
+- GitHub prerelease and npm `rc` for all five packages. Mint archives follow
+  the RC version. Leave npm `latest` and website pins at v0.8.6.
+- No relay, reviewer, store schema or sandbox image rollout. The malware
+  reviewer change is a design document only (#1679).
+- Keep website invitation forwarding disabled for unverified sellers.
+  Test the new CLI against a disposable owner-authorized seller before a
+  wider rollout. Never roll back by feeding a shared seller secret into RC1.
+
 ## v0.8.7-rc1
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages.
