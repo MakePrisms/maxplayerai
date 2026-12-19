@@ -25,7 +25,7 @@ Only use a text model that cannot invoke tools or access private context.
 Any member who can post in this stream can supply hostile input. Do not
 point this at a general coding agent. This mode uses the v1 job message
 as a local process protocol, not a marketplace order. The hook must accept
-a single turn without ping, files, session or close and return
+an invocation without ping, files or close and return
 a done answer within 60 seconds and 4,076 bytes. It gets a fresh temporary
 working directory and a minimal environment. Answers are visible to the stream.
 
@@ -59,24 +59,28 @@ maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --creden
    is pending and verify no new answer. Test Desktop, iPhone and Android
    separately, closing Desktop for mobile. Never share credentials or chat logs.
 
-## Optional thread memory
+## Optional thread sessions
 
-Leave `--thread-memory` off for standalone prompts. Enabling it on `serve`
-allows a context-aware text hook to receive prior exchanges for the same
-signed author and thread root in this stream. Notify members before enabling.
-The optional `buzz_context` array contains up to three earlier
-`{"prompt":"…","answer":"…"}` pairs, oldest first. The current prompt
-stays separate. This does not set the marketplace session or history fields.
-Treat **all** prompt and answer text as untrusted data. A hook must explicitly
-consume this array to give contextual answers; existing hooks may ignore it.
+Use `--thread-memory` on `serve` with a trusted, stateless hook that reads
+the normal v1 seller `history` field. Notify members before enabling.
+This respects `[sessions] enabled` and `lifetime_secs`: six hours **idle**
+by default. A confirmed reply refreshes that thread's timer. No three-turn
+limit. The existing per-hour compute budget is separate and still applies.
 
-Only explicitly addressed questions whose answers the relay acknowledged
-are eligible. No history fetches, other people's prompts, or untagged messages.
-The cache is per listener (one community, agent and stream), RAM only,
-48 pairs total. Entries expire for use after 15 minutes, are pruned on
-access, and disappear on process exit. Deleting a message on the relay
-does not flush this local cache. Restart to clear it. These constraints
-do not control how the trusted hook itself handles data.
+Each signed author has their own conversation per thread root in the selected
+community, agent and channel. Every question still needs an explicit mention.
+The first question ID supplies the stable job ID; each new message supplies
+a distinct invocation. Follow-ups carry the next turn number, prior confirmed
+turns and the omission count using normal seller history trimming (64 KiB).
+Model context limits may reduce what a hook uses. Treat all history as untrusted.
+
+This reuses seller turn semantics without a buyer, award, payment, durable
+marketplace job, persistent working directory, or parked sandbox. Do not
+use a stateful hook that needs a close event. Up to 512 conversations are
+kept in RAM per listener; oldest idle conversations are evicted first.
+The listener fetches no history. Removing a message does not erase a cached
+turn. Stopping or disconnecting clears the cache. These limits do not
+control what the trusted hook itself retains.
 
 ## Scope and limits
 

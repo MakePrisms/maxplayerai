@@ -142,6 +142,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
     };
     let seller = Seller {
         thread_memory: memory,
+        idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
         home: home.path().into(),
         channel: ROOM.into(),
         handle: "expert".into(),
@@ -233,20 +234,25 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
     assert_eq!(inputs.len(), 2);
     assert_eq!(inputs[0]["prompt"], "What is the capital of Germany?");
     assert_eq!(inputs[1]["prompt"], "Second?");
-    assert!(inputs[0].get("buzz_context").is_none());
-    if memory {
-        assert_eq!(
-            inputs[1]["buzz_context"],
-            json!([{"prompt":"What is the capital of Germany?","answer":"Berlin."}])
-        );
-    } else {
-        assert!(inputs[1].get("buzz_context").is_none());
-    }
+    assert!(inputs[0]["history"].is_null());
+    assert_eq!(inputs[0]["turn"], 1);
+    assert_ne!(inputs[0]["invocation"], inputs[1]["invocation"]);
     assert!(
         inputs
             .iter()
-            .all(|v| v["history"].is_null() && v["inputs_dir"].is_null() && v["session"] == false)
+            .all(|v| v["inputs_dir"].is_null() && v["session"] == memory)
     );
+    if memory {
+        assert_eq!(inputs[0]["job_id"], inputs[1]["job_id"]);
+        assert_eq!(inputs[1]["turn"], 2);
+        assert_eq!(
+            inputs[1]["history"],
+            json!([{"turn":1,"status":"done","prompt":"What is the capital of Germany?","answer":"Berlin."}])
+        );
+    } else {
+        assert!(inputs[1]["history"].is_null());
+        assert_ne!(inputs[0]["job_id"], inputs[1]["job_id"]);
+    }
 }
 
 #[tokio::test]
@@ -308,45 +314,67 @@ fn memory_is_author_and_thread_local_bounded_and_expires() {
     let user = Keys::generate();
     let author = user.public_key();
     let stream = Stream::new(agent.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
-    let mut memory = ThreadMemory::default();
+    let idle = Duration::from_secs(crate::home::SessionsConfig::default().lifetime_secs);
+    assert_eq!(idle.as_secs(), 21600);
+    let mut memory = ThreadMemory::new(idle);
     let at = Instant::now();
-    let root = EventId::from_hex(&"12".repeat(32)).unwrap();
-    for i in 0..5 {
-        let question = signed(
+    let ask = |i: u32, root: &str| {
+        let e = signed(
             &user,
             9,
             &format!("@expert ask {i}"),
             &[
                 &["h", ROOM],
                 &["p", &agent.public_key().to_hex()],
-                &["e", &root.to_hex(), "", "reply"],
+                &["e", root, "", "reply"],
             ],
         );
-        memory.confirmed(
-            stream.question(&question).unwrap(),
-            author,
-            format!("answer {i}"),
-            at,
+        stream.question(&e).unwrap()
+    };
+    let root = "12".repeat(32);
+    for i in 0..5 {
+        let now = at + Duration::from_secs(i as u64 * 18000);
+        let q = ask(i, &root);
+        let current = memory.next(&q, author, now);
+        assert_eq!(current.turn, i + 1);
+        assert_eq!(current.history.turns.len(), i as usize);
+        memory.confirmed(current, q.prompt, format!("answer {i}"), now);
+    }
+    let last = at + Duration::from_secs(72000);
+    let q = ask(6, &root);
+    assert_eq!(memory.next(&q, Keys::generate().public_key(), last).turn, 1);
+    assert_eq!(memory.next(&ask(6, &"34".repeat(32)), author, last).turn, 1);
+    assert_eq!(
+        memory
+            .next(&q, author, last + idle - Duration::from_secs(1))
+            .turn,
+        6
+    );
+    // An unconfirmed turn never refreshes idle lifetime.
+    assert_eq!(memory.next(&q, author, last + idle).turn, 1);
+    assert!(memory.parked.is_empty());
+}
+
+#[test]
+fn thread_session_respects_home_config() {
+    let dir = tempfile::tempdir().unwrap();
+    for (config, expected) in [
+        ("", Some(21600)),
+        ("[sessions]\nlifetime_secs = 60", Some(60)),
+        ("[sessions]\nenabled = false", None),
+    ] {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[agents.test]\nhook = ['/bin/false']\n{config}"),
+        )
+        .unwrap();
+        let seller =
+            Seller::from_home(dir.path().into(), "test", ROOM.into(), "expert".into()).unwrap();
+        assert!(!seller.thread_memory);
+        let seller = seller.with_thread_memory(true);
+        assert_eq!(
+            seller.thread_memory.then_some(seller.idle.as_secs()),
+            expected
         );
     }
-    let kept = memory.context(root, author, at);
-    assert_eq!(kept.len(), 3);
-    assert_eq!(kept[0]["prompt"], "ask 2");
-    assert_eq!(kept[2]["answer"], "answer 4");
-    assert!(
-        memory
-            .context(root, Keys::generate().public_key(), at)
-            .is_empty()
-    );
-    assert!(
-        memory
-            .context(EventId::from_hex(&"34".repeat(32)).unwrap(), author, at)
-            .is_empty()
-    );
-    assert!(
-        memory
-            .context(root, author, at + Duration::from_secs(900))
-            .is_empty()
-    );
-    assert!(memory.0.is_empty());
 }

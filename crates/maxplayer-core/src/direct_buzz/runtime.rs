@@ -106,50 +106,75 @@ fn room(e: &Event) -> Result<Uuid> {
 
 // Local to one listener: exactly one relay, agent, and stream for its lifetime.
 // No disk, backfill, shared cache, or reuse across authenticated connections.
-#[derive(Default)]
-struct ThreadMemory(VecDeque<Exchange>);
-
-struct Exchange {
+struct ThreadMemory {
+    idle: Duration,
+    parked: VecDeque<Conversation>,
+}
+#[derive(Clone)]
+struct Conversation {
     root: EventId,
     author: PublicKey,
-    at: Instant,
-    prompt: String,
-    answer: String,
+    job: String,
+    updated: Instant,
+    turn: u32,
+    history: hook::History,
 }
 
 impl ThreadMemory {
+    fn new(idle: Duration) -> Self {
+        Self {
+            idle,
+            parked: VecDeque::new(),
+        }
+    }
     fn prune(&mut self, now: Instant) {
-        self.0
-            .retain(|item| now.duration_since(item.at) < Duration::from_secs(900));
+        self.parked
+            .retain(|s| now.duration_since(s.updated) < self.idle);
     }
 
-    fn confirmed(&mut self, q: Question, author: PublicKey, answer: String, at: Instant) {
+    // A speculative turn never extends the idle timer. Only an accepted
+    // native reply can replace a parked session. One worker per listener.
+    fn next(&mut self, q: &Question, author: PublicKey, now: Instant) -> Conversation {
+        self.prune(now);
+        self.parked
+            .iter()
+            .find(|s| s.root == q.root && s.author == author)
+            .cloned()
+            .unwrap_or_else(|| Conversation {
+                root: q.root,
+                author,
+                job: q.source.to_hex(),
+                updated: now,
+                turn: 1,
+                history: hook::History::default(),
+            })
+    }
+    fn confirmed(
+        &mut self,
+        mut current: Conversation,
+        prompt: String,
+        answer: String,
+        at: Instant,
+    ) {
         self.prune(at);
-        let same = |e: &Exchange| e.author == author && e.root == q.root;
-        if self.0.iter().filter(|e| same(e)).count() >= 3 {
-            if let Some(i) = self.0.iter().position(same) {
-                self.0.remove(i);
-            }
-        }
-        if self.0.len() >= 48 {
-            self.0.pop_front();
-        }
-        self.0.push_back(Exchange {
-            root: q.root,
-            author,
-            at,
-            prompt: q.prompt,
+        self.parked.retain(|s| s.job != current.job);
+        current.history.turns.push(hook::HistoryTurn {
+            turn: current.turn,
+            prompt,
+            status: "done".into(),
             answer,
         });
-    }
-
-    fn context(&mut self, root: EventId, author: PublicKey, now: Instant) -> Vec<Value> {
-        self.prune(now);
-        self.0
-            .iter()
-            .filter(|e| e.author == author && e.root == root)
-            .map(|e| json!({"prompt":e.prompt,"answer":e.answer}))
-            .collect()
+        let omitted = current.history.omitted;
+        current.history = hook::History::trimmed(current.history.turns);
+        current.history.omitted += omitted;
+        current.turn += 1;
+        current.updated = at;
+        // Above the normal six-hour home budget of 300 starts. This cap also
+        // bounds memory for operators configuring a longer idle interval.
+        if self.parked.len() >= 512 {
+            self.parked.pop_front();
+        }
+        self.parked.push_back(current);
     }
 }
 
@@ -296,11 +321,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let stream = self.stream.as_ref().ok_or(DENIED)?;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[stream.channel.to_string()],"#p":[self.keys.public_key().to_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
-        let mut memory = serve.thread_memory.then(ThreadMemory::default);
-        if memory.is_some() {
+        let mut memory = serve.thread_memory.then(|| ThreadMemory::new(serve.idle));
+        if let Some(m) = &memory {
             let _ = writeln!(
                 out,
-                "Thread memory on: last 3 confirmed exchanges per author, up to 15 minutes."
+                "Thread sessions on: {} seconds idle per author and thread.",
+                m.idle.as_secs()
             );
         }
         let _ = writeln!(
@@ -308,6 +334,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             "READY: listening for explicit mentions in one stream. Ctrl+C to stop."
         );
         loop {
+            if let Some(m) = &mut memory {
+                m.prune(Instant::now());
+            }
             let Some((q, author, created)) = self.pending.pop_front() else {
                 let msg = match timeout(
                     Duration::from_secs(30),
@@ -337,10 +366,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let argv = serve.hook.clone();
             let prompt = q.prompt().to_owned();
             self.access().await?;
-            let context = memory
-                .as_mut()
-                .map(|m| m.context(q.root, author, Instant::now()))
-                .unwrap_or_default();
+            let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
+            let turn = context.clone();
             let mut task = tokio::task::spawn_blocking(move || {
                 if !reserve(
                     &mut Connection::open(db).map_err(|_| STORAGE)?,
@@ -350,7 +377,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 )? {
                     return Ok(None);
                 }
-                Ok::<_, &'static str>(answer(&argv, &id, &prompt, context))
+                Ok::<_, &'static str>(answer(&argv, &id, &prompt, turn.as_ref()))
             });
             let result = loop {
                 tokio::select! {
@@ -364,8 +391,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let reply = q.reply(&self.keys, &text).ok_or("invalid hook reply")?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
-            if let Some(m) = &mut memory {
-                m.confirmed(q, author, text, Instant::now());
+            if let (Some(m), Some(current)) = (&mut memory, context) {
+                m.confirmed(current, q.prompt, text, Instant::now());
             }
             let _ = writeln!(out, "Thread reply accepted.");
         }
@@ -393,32 +420,26 @@ fn reserve(db: &mut Connection, id: &str, author: &str, time: u64) -> Result<boo
     Ok(changes == 1)
 }
 
-fn answer(argv: &[String], id: &str, prompt: &str, context: Vec<Value>) -> Option<String> {
+fn answer(
+    argv: &[String],
+    id: &str,
+    prompt: &str,
+    context: Option<&Conversation>,
+) -> Option<String> {
     let dir = tempfile::tempdir().ok()?;
     let input = hook::job_event(
         id,
         1,
         LIMIT,
-        id,
-        1,
-        false,
+        context.map_or(id, |s| s.job.as_str()),
+        context.map_or(1, |s| s.turn),
+        context.is_some(),
         prompt,
         Some("text/plain"),
         None,
         now() + 60 + hook::PUBLISH_MARGIN_SECS,
-        None,
+        context.filter(|s| s.turn > 1).map(|s| &s.history),
     );
-    // Not a marketplace session: keep job_id, prompt and v1 history semantics
-    // intact. Only a context-aware hook needs to understand this optional field.
-    let input = if context.is_empty() {
-        input
-    } else {
-        let mut event: Value = serde_json::from_slice(&input).ok()?;
-        event["buzz_context"] = Value::Array(context);
-        let mut bytes = serde_json::to_vec(&event).ok()?;
-        bytes.push(b'\n');
-        bytes
-    };
     let report = hook::run_with_env(
         argv,
         &input,
@@ -434,6 +455,7 @@ fn answer(argv: &[String], id: &str, prompt: &str, context: Vec<Value>) -> Optio
 
 pub struct Seller {
     thread_memory: bool,
+    idle: Duration,
     hook: Vec<String>,
     home: PathBuf,
     channel: String,
@@ -442,7 +464,7 @@ pub struct Seller {
 
 impl Seller {
     pub fn with_thread_memory(mut self, enabled: bool) -> Self {
-        self.thread_memory = enabled;
+        self.thread_memory = enabled && !self.idle.is_zero();
         self
     }
 
@@ -461,6 +483,11 @@ impl Seller {
             .ok_or("expected an explicitly configured hook with absolute executable path")?;
         Ok(Self {
             thread_memory: false,
+            idle: if config.sessions.enabled() {
+                Duration::from_secs(config.sessions.lifetime_secs)
+            } else {
+                Duration::ZERO
+            },
             hook,
             home,
             channel,

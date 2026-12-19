@@ -7,8 +7,8 @@ const USAGE:&str="Usage:
   maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
-Optional --thread-memory sends up to three confirmed exchanges (15 min) from the
-same author and thread to a trusted context-aware hook. Off by default.
+Optional --thread-memory uses seller session history for the same author and thread
+(six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
 from a local vault, never paste them. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
