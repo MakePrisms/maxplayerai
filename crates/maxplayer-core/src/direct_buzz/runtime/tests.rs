@@ -78,10 +78,17 @@ fn replay_survives_reopen_and_budgets_are_rolling() {
     assert!(reserve(&mut db, "last", "b", 5001).unwrap());
 }
 async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
+    roster_for(ws, signer, agent, allowed, true).await;
+}
+
+async fn roster_for(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool, filtered: bool) {
     let r = receive(ws).await.unwrap();
     let c = receive(ws).await.unwrap();
     assert_eq!(r[2]["kinds"], json!([13534]));
-    assert_eq!(c[2]["#d"], json!([ROOM]));
+    assert_eq!(
+        c[2]["#d"],
+        if filtered { json!([ROOM]) } else { Value::Null }
+    );
     let member = signed(signer, 13534, "", &[&["member", agent]]);
     let stream = signed(
         signer,
@@ -390,4 +397,62 @@ fn thread_session_respects_home_config() {
             expected
         );
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn agent_profile_needs_roster_ack_and_signed_readback() {
+    let (ws, mut peer) = pair().await;
+    let (signer, key) = local_signer();
+    let relay = Keys::generate();
+    let mut session = Session {
+        ws,
+        signer,
+        authority: relay.public_key(),
+        stream: None,
+        pending: VecDeque::new(),
+        since: now(),
+        serial: 0,
+    };
+    assert!(
+        identity::profile(&session.signer, "bad handle")
+            .await
+            .is_err()
+    );
+    let server = async {
+        roster_for(&mut peer, &relay, &key.to_hex(), true, false).await;
+        let req = receive(&mut peer).await.unwrap();
+        assert_eq!(req[2]["authors"], json!([key.to_hex()]));
+        send(&mut peer, json!(["EOSE", req[1]])).await.unwrap();
+        assert_eq!(receive(&mut peer).await.unwrap()[0], "CLOSE");
+        send(&mut peer, json!(["CLOSED", "profile", ""]))
+            .await
+            .unwrap();
+        let event = receive(&mut peer).await.unwrap();
+        let e: Event = serde_json::from_value(event[1].clone()).unwrap();
+        e.verify().unwrap();
+        assert_eq!(e.pubkey, key);
+        assert!(e.tags.is_empty());
+        assert_eq!(e.kind, Kind::Metadata);
+        assert_eq!(
+            serde_json::from_str::<Value>(&e.content).unwrap(),
+            json!({"name":"helper","display_name":"helper","is_agent":true})
+        );
+        send(&mut peer, json!(["OK", e.id, true, ""]))
+            .await
+            .unwrap();
+        for _ in 0..2 {
+            let req = receive(&mut peer).await.unwrap();
+            send(&mut peer, json!(["EVENT", req[1], e])).await.unwrap();
+            send(&mut peer, json!(["EOSE", req[1]])).await.unwrap();
+        }
+    };
+    let client = async {
+        session.publish_profile("helper").await.unwrap();
+        assert_eq!(
+            session.ensure_profile("other").await,
+            Err("existing Buzz profile differs; not overwriting")
+        );
+    };
+    tokio::join!(server, client);
 }

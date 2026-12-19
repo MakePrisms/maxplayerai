@@ -25,6 +25,7 @@ use uuid::Uuid;
 
 const INVALID: &str = "invalid Buzz approval";
 const FAILED: &str = "Buzz enrollment unconfirmed";
+const ENROLLMENT: &str = "buzz-enrollment.json";
 const FILE: &str = "buzz-approval.json";
 const TTL: u64 = 900;
 fn now() -> u64 {
@@ -89,8 +90,11 @@ pub(crate) fn decode(keys: &Keys, event: &Event, time: u64) -> Option<Invite> {
     {
         return None;
     }
-    let (slug, code) = r
-        .link
+    parse_link(&r.link, r.expires)
+}
+
+fn parse_link(link: &str, expires: u64) -> Option<Invite> {
+    let (slug, code) = link
         .strip_prefix("https://")?
         .split_once(".communities.buzz.xyz/invite/")?;
     identity::host(slug).ok()?;
@@ -105,7 +109,7 @@ pub(crate) fn decode(keys: &Keys, event: &Event, time: u64) -> Option<Invite> {
     Some(Invite {
         slug: slug.into(),
         code: code.into(),
-        expires: r.expires,
+        expires,
     })
 }
 
@@ -180,7 +184,20 @@ fn owner_message(seller: PublicKey, conditions: &str) -> Message {
     )
 }
 
+struct Consent<'a> {
+    community: &'a str,
+    policy_version: &'a str,
+    age_confirmed: bool,
+}
+
 impl Approval {
+    fn consent(&self) -> Consent<'_> {
+        Consent {
+            community: &self.community,
+            policy_version: &self.policy_version,
+            age_confirmed: self.age_confirmed,
+        }
+    }
     fn validate(&self, home: &Path, seller: PublicKey) -> Result<Seller> {
         identity::host(&self.community)?;
         PublicKey::from_hex(&self.relay_key).map_err(|_| INVALID)?;
@@ -226,7 +243,7 @@ pub async fn enroll(
         return Err(INVALID);
     }
     let request = identity::Enrollment::prepare(input, owner, &signer, unrestricted).await?;
-    let path = home.join("buzz-enrollment.json");
+    let path = home.join(ENROLLMENT);
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -239,6 +256,113 @@ pub async fn enroll(
     file.write_all(&vault)
         .and_then(|_| file.sync_all())
         .map_err(|_| "grant issued but could not save --home/buzz-enrollment.json")
+}
+
+fn saved(home: &Path) -> Result<Vault> {
+    let input = private_file(home, ENROLLMENT)
+        .map_err(|_| "expected private buzz-enrollment.json in seller home")?;
+    serde_json::from_slice(&input)
+        .map_err(|_| "invalid or incomplete buzz-enrollment.json; check grant state")
+}
+
+impl Vault {
+    fn credentials(self) -> Credentials {
+        Credentials {
+            seller: self.seller,
+            grant: self.grant,
+        }
+    }
+}
+
+/// The owner proof is not needed for relay operations and never reaches the runtime.
+pub async fn run_saved(
+    home: &Path,
+    community: &str,
+    relay_key: &str,
+    listener: Option<Seller>,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
+    runtime::run_signed(
+        community,
+        relay_key,
+        &saved(home)?.credentials(),
+        signer,
+        listener,
+        out,
+    )
+    .await
+}
+
+/// Direct operator invite. No hook, listener or daemon approval is created.
+pub struct DirectJoin<'a> {
+    pub home: &'a Path,
+    pub seller: &'a str,
+    pub community: &'a str,
+    pub relay_key: &'a str,
+    pub policy_version: &'a str,
+    pub age_confirmed: bool,
+    pub unrestricted: bool,
+}
+
+impl DirectJoin<'_> {
+    pub async fn claim(&self, input: &[u8]) -> Result<()> {
+        let host = identity::host(self.community)?;
+        let link = std::str::from_utf8(input).map_err(|_| INVALID)?.trim();
+        let i = parse_link(link, now() + TTL).ok_or("expected a hosted Buzz v2 invitation")?;
+        if i.slug != self.community
+            || !self.age_confirmed
+            || self.policy_version.len() != 64
+            || !self.policy_version.bytes().all(|b| b.is_ascii_hexdigit())
+            || PublicKey::from_hex(self.relay_key)
+                .map_err(|_| INVALID)?
+                .to_hex()
+                != self.relay_key
+        {
+            return Err(INVALID);
+        }
+        let signer = crate::seller_node::signer::existing(self.home).map_err(|_| INVALID)?;
+        if signer.public_key_hex() != self.seller {
+            return Err(INVALID);
+        }
+        let seller = PublicKey::from_hex(self.seller).map_err(|_| INVALID)?;
+        let vault = saved(self.home)?;
+        let proof = vault.owner_signature.clone();
+        proof.check_mode(self.unrestricted)?;
+        proof.verify(
+            PublicKey::from_hex(&vault.grant.owner).map_err(|_| INVALID)?,
+            seller,
+        )?;
+        let credentials = vault.credentials();
+        credentials.validate(seller)?;
+        let ledger = Ledger::open_scope(
+            self.home,
+            self.seller,
+            self.community,
+            self.relay_key,
+            &credentials.seller,
+        )?;
+        if ledger.joined()? {
+            return Ok(());
+        }
+        let api = Hosted {
+            client: identity::client()?,
+            host,
+            community: self.community,
+            grant: &credentials.grant,
+            proof: &proof,
+            signer: &signer,
+        };
+        api.check_grant().await?;
+        let digest=ledger.reserve(&i,now())?.ok_or("invite already attempted or recent join; check membership before requesting a fresh invite")?;
+        let consent = Consent {
+            community: self.community,
+            policy_version: self.policy_version,
+            age_confirmed: self.age_confirmed,
+        };
+        redeem(&api, consent, &i).await?;
+        ledger.confirm(&digest)
+    }
 }
 
 // One-time setup from the operator's vault. Never persist the owner's secret.
@@ -265,6 +389,10 @@ pub struct Setup {
     pub unrestricted: bool,
 }
 impl Setup {
+    pub fn install_saved(self) -> Result<()> {
+        let data = private_file(&self.home, ENROLLMENT)?;
+        self.install(&data)
+    }
     pub fn install(self, input: &[u8]) -> Result<()> {
         let vault: Vault = serde_json::from_slice(input).map_err(|_| INVALID)?;
         let seller =
@@ -337,18 +465,16 @@ trait Api {
 struct Hosted<'a> {
     client: reqwest::Client,
     host: String,
-    approval: &'a Approval,
+    community: &'a str,
+    grant: &'a identity::Grant,
+    proof: &'a OwnerProof,
     signer: &'a SignerHandle,
 }
 impl Api for Hosted<'_> {
     async fn check_grant(&self) -> Result<()> {
-        identity::mint(
-            self.signer,
-            &self.approval.credentials.grant,
-            &self.approval.community,
-        )
-        .await
-        .map(|_| ())
+        identity::mint(self.signer, self.grant, self.community)
+            .await
+            .map(|_| ())
     }
     async fn request(&self, step: Step, body: Option<Value>) -> Result<Value> {
         let url = format!("https://{}/api/{}", self.host, step.path());
@@ -360,14 +486,11 @@ impl Api for Hosted<'_> {
                 .post(&url)
                 .header("Content-Type", "application/json");
             if matches!(step, Step::Claim) {
-                let tag = self
-                    .approval
-                    .owner_signature
-                    .tag(&self.approval.credentials.grant.owner);
+                let tag = self.proof.tag(&self.grant.owner);
                 req = req
                     .header(
                         "Authorization",
-                        identity::claim(self.signer, &self.approval.community, &body).await?,
+                        identity::claim(self.signer, self.community, &body).await?,
                     )
                     .header("x-auth-tag", tag.to_string());
             }
@@ -385,7 +508,7 @@ impl Api for Hosted<'_> {
     }
 }
 
-async fn redeem(api: &impl Api, a: &Approval, i: &Invite) -> Result<()> {
+async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
     if i.slug != a.community || !a.age_confirmed || i.expires <= now() {
         return Err(INVALID);
     }
@@ -412,7 +535,7 @@ async fn redeem(api: &impl Api, a: &Approval, i: &Invite) -> Result<()> {
             Some(json!({"code":i.code,"policy_receipt":receipt})),
         )
         .await?;
-    if claim["host"] != identity::host(&a.community)?
+    if claim["host"] != identity::host(a.community)?
         || claim["role"] != "member"
         || !matches!(claim["status"].as_str(), Some("joined" | "already_member"))
     {
@@ -422,10 +545,14 @@ async fn redeem(api: &impl Api, a: &Approval, i: &Invite) -> Result<()> {
 }
 
 fn approval(home: &Path) -> Result<Approval> {
+    serde_json::from_slice(&private_file(home, FILE)?).map_err(|_| INVALID)
+}
+
+fn private_file(home: &Path, name: &str) -> Result<Vec<u8>> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(home.join(FILE))
+        .open(home.join(name))
         .map_err(|_| INVALID)?;
     let meta = f.metadata().map_err(|_| INVALID)?;
     // SAFETY: geteuid has no arguments or preconditions.
@@ -438,7 +565,10 @@ fn approval(home: &Path) -> Result<Approval> {
     }
     let mut buf = Vec::new();
     f.take(32769).read_to_end(&mut buf).map_err(|_| INVALID)?;
-    serde_json::from_slice(&buf).map_err(|_| INVALID)
+    if buf.len() > 32768 {
+        return Err(INVALID);
+    }
+    Ok(buf)
 }
 
 // Persist no link or credential. Reserve before the first network side
@@ -449,15 +579,27 @@ struct Ledger {
 }
 impl Ledger {
     fn open(home: &Path, a: &Approval) -> Result<Self> {
+        Self::open_scope(
+            home,
+            &a.seller,
+            &a.community,
+            &a.relay_key,
+            &a.credentials.seller,
+        )
+    }
+    fn open_scope(
+        home: &Path,
+        seller: &str,
+        community: &str,
+        relay_key: &str,
+        agent: &str,
+    ) -> Result<Self> {
         let db = rusqlite::Connection::open(home.join("buzz-joins.sqlite3")).map_err(|_| FAILED)?;
         db.busy_timeout(Duration::ZERO).map_err(|_| FAILED)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS joins(scope TEXT, digest TEXT, ts INTEGER, joined INTEGER DEFAULT 0, PRIMARY KEY(scope,digest))").map_err(|_|FAILED)?;
         Ok(Self {
             db,
-            scope: format!(
-                "{}:{}:{}:{}",
-                a.seller, a.community, a.relay_key, a.credentials.seller
-            ),
+            scope: format!("{}:{}:{}:{}", seller, community, relay_key, agent),
         })
     }
     fn joined(&self) -> Result<bool> {
@@ -559,7 +701,7 @@ async fn await_membership(
         if api.check_grant().await.is_err() {
             return Err("check Buzz grant before requesting a fresh invite");
         }
-        if redeem(api, a, &i).await.is_err() {
+        if redeem(api, a.consent(), &i).await.is_err() {
             eprintln!(
                 "seller buzz: join not confirmed; check policy and membership before requesting a fresh invitation"
             );
@@ -588,7 +730,9 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
         let api = Hosted {
             client,
             host,
-            approval: &a,
+            community: &a.community,
+            grant: &a.credentials.grant,
+            proof: &a.owner_signature,
             signer: &signer,
         };
         eprintln!("seller buzz: waiting for an approved community invitation");
@@ -623,3 +767,54 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
 
 #[cfg(test)]
 mod tests;
+
+/// Verify the external authorization before opening the browser. Never bind
+/// a new owner key or persist the short-lived account session.
+pub async fn enroll_browser(
+    home: &Path,
+    seller: &str,
+    owner: &str,
+    input: &[u8],
+    unrestricted: bool,
+) -> Result<()> {
+    let key = crate::seller_node::signer::existing_public_key(home).map_err(|_| INVALID)?;
+    let human = PublicKey::from_hex(owner).map_err(|_| INVALID)?;
+    if key.to_hex() != seller || human.to_hex() != owner {
+        return Err(INVALID);
+    }
+    let proof: OwnerProof =
+        serde_json::from_slice(input).map_err(|_| "pipe the JSON owner proof only")?;
+    proof.check_mode(unrestricted)?;
+    proof.verify(human, key)?;
+    if home.join(ENROLLMENT).try_exists().map_err(|_| INVALID)? {
+        return Err("existing buzz-enrollment.json; inspect grant before retrying");
+    }
+    let token = super::login::login().await?;
+    let input = serde_json::to_vec(
+        &json!({"seller":seller,"owner":owner,"owner_signature":proof,"session_token":token}),
+    )
+    .map_err(|_| INVALID)?;
+    enroll(home, seller, owner, &input, unrestricted).await
+}
+
+/// Explicitly create a minimal agent profile after verifying signed membership.
+pub async fn profile(
+    home: &Path,
+    seller: &str,
+    community: &str,
+    relay_key: &str,
+    handle: &str,
+) -> Result<()> {
+    let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
+    if signer.public_key_hex() != seller {
+        return Err(INVALID);
+    }
+    runtime::profile(
+        community,
+        relay_key,
+        &saved(home)?.credentials(),
+        signer,
+        handle,
+    )
+    .await
+}

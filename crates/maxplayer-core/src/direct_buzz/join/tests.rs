@@ -243,30 +243,30 @@ async fn policy_before_consent_and_membership_binding() {
     let mut api = Mock::new();
     let mut i = invite();
     i.slug = "other".into();
-    assert!(redeem(&api, &a, &i).await.is_err());
+    assert!(redeem(&api, a.consent(), &i).await.is_err());
     i = invite();
     i.expires = now();
-    assert!(redeem(&api, &a, &i).await.is_err());
+    assert!(redeem(&api, a.consent(), &i).await.is_err());
     assert!(api.calls.borrow().is_empty());
     api.version = "b".repeat(64);
-    assert!(redeem(&api, &a, &invite()).await.is_err());
+    assert!(redeem(&api, a.consent(), &invite()).await.is_err());
     assert_eq!(*api.calls.borrow(), ["join-policy"]);
     api = Mock::new();
-    redeem(&api, &a, &invite()).await.unwrap();
+    redeem(&api, a.consent(), &invite()).await.unwrap();
     assert_eq!(
         *api.calls.borrow(),
         ["join-policy", "invites/accept-policy", "invites/claim"]
     );
     api.status = "already_member".into();
-    redeem(&api, &a, &invite()).await.unwrap();
+    redeem(&api, a.consent(), &invite()).await.unwrap();
     api.role = "admin".into();
-    assert!(redeem(&api, &a, &invite()).await.is_err());
+    assert!(redeem(&api, a.consent(), &invite()).await.is_err());
     api.role = "member".into();
     api.host = "other.communities.buzz.xyz".into();
-    assert!(redeem(&api, &a, &invite()).await.is_err());
+    assert!(redeem(&api, a.consent(), &invite()).await.is_err());
     api.host = "trial.communities.buzz.xyz".into();
     api.status = "pending".into();
-    assert!(redeem(&api, &a, &invite()).await.is_err());
+    assert!(redeem(&api, a.consent(), &invite()).await.is_err());
 }
 
 #[test]
@@ -466,4 +466,48 @@ fn full_hosted_policy_fits_but_other_join_responses_stay_small() {
         assert!(step.append_response(&mut bytes, &[1]).is_err());
         assert_eq!(bytes.len(), 64 * 1024);
     }
+}
+
+#[tokio::test]
+async fn direct_claim_uses_private_saved_vault_and_daemon_ledger() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let seller = local_seller(home);
+    let owner = Keys::generate();
+    let file = home.join(ENROLLMENT);
+    fs::write(&file, vault(&owner, seller)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(saved(home).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let config = setup(home, seller);
+    config.install_saved().unwrap();
+    let a = approval(home).unwrap();
+    let ledger = Ledger::open(home, &a).unwrap();
+    let digest = ledger.reserve(&invite(), now()).unwrap().unwrap();
+    ledger.confirm(&digest).unwrap();
+    let link = format!(
+        "https://trial.communities.buzz.xyz/invite/v2.{}",
+        "a".repeat(43)
+    );
+    let mut join = DirectJoin {
+        home,
+        seller: &a.seller,
+        community: &a.community,
+        relay_key: &a.relay_key,
+        policy_version: &a.policy_version,
+        age_confirmed: true,
+        unrestricted: false,
+    };
+    join.claim(link.as_bytes()).await.unwrap();
+    assert!(
+        join.claim(link.replace("trial", "other").as_bytes())
+            .await
+            .is_err()
+    );
+    assert!(join.claim(format!("{link}?foo").as_bytes()).await.is_err());
+    join.unrestricted = true;
+    assert!(join.claim(link.as_bytes()).await.is_err());
+    join.unrestricted = false;
+    join.age_confirmed = false;
+    assert!(join.claim(link.as_bytes()).await.is_err());
 }
