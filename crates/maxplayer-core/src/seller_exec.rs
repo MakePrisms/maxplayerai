@@ -28,6 +28,15 @@ pub enum ExecError {
     Agent(String),
     /// The deadline-derived unified job timer expired. This says nothing about harness health.
     DeadlineExceeded,
+    /// A harness SELF-PROBE's ACP idle timer expired: the agent process was started and sent
+    /// request `request_id`, then produced no response and no stream update for `idle`.
+    ///
+    /// Typed apart from [`Self::Agent`] because the pre-advertise gate must tell it from a launcher
+    /// that refused to run at all. It is still a health failure for the roster (a probe that cannot
+    /// answer inside its own limit fails the probe), but it is a TIMING failure — a slow or
+    /// unreachable model provider looks exactly like this — so the gate retries it instead of
+    /// refusing to advertise on one silent turn and telling the operator to fix the launcher.
+    ProbeIdle { request_id: u64, idle: Duration },
     /// A delivery-shaping policy refusal (e.g. an un-typeable delivery oid).
     Policy(String),
     /// The binary was built without the `acp` feature, so no agent can run.
@@ -42,6 +51,12 @@ impl std::fmt::Display for ExecError {
             Self::DeadlineExceeded => {
                 write!(f, "job deadline reached while the agent was still running")
             }
+            Self::ProbeIdle { request_id, idle } => write!(
+                f,
+                "seller agent error: ACP request {request_id} timed out waiting for response \
+                 (no response or update for {}s during a harness self-probe)",
+                idle.as_secs()
+            ),
             Self::Policy(message) => write!(f, "seller policy: {message}"),
             Self::AcpRequired => write!(
                 f,
@@ -4380,6 +4395,12 @@ fn classify_run_error(error: crate::engine::EngineError, timeout: AgentRunTimeou
             crate::engine::EngineError::Driver(crate::driver::DriverError::ResponseTimeout { .. }),
             AgentRunTimeout::JobDeadline { .. },
         ) => ExecError::DeadlineExceeded,
+        (
+            crate::engine::EngineError::Driver(crate::driver::DriverError::ResponseTimeout {
+                request_id,
+            }),
+            AgentRunTimeout::HarnessProbe(idle),
+        ) => ExecError::ProbeIdle { request_id, idle },
         (error, _) => ExecError::Agent(error.to_string()),
     }
 }
@@ -8485,7 +8506,12 @@ mod tests {
             EngineError::Driver(DriverError::ResponseTimeout { request_id: 7 }),
             AgentRunTimeout::HarnessProbe(Duration::from_secs(120)),
         );
-        assert!(matches!(probe, ExecError::Agent(_)));
+        // Typed apart from a generic agent error so the pre-advertise gate can retry a silent turn
+        // instead of reading it as a launcher that never ran (report rpt_…8H96W94M).
+        assert!(matches!(
+            probe,
+            ExecError::ProbeIdle { request_id: 7, idle } if idle == Duration::from_secs(120)
+        ));
         assert!(probe.to_string().contains("ACP request 7 timed out"));
     }
 

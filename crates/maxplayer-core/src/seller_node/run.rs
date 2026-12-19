@@ -4046,6 +4046,8 @@ fn boot_agent_registry(home: &MaxplayerHome) -> Result<AgentRegistry, NodeError>
 ///   attributable to the job budget and reaches the roster as a non-striking failure.
 /// - [`ExecError::Agent`] — deliberately UNPROVEN. Remaining agent errors do not carry enough
 ///   evidence to distinguish transient from structural, so the self-probe decides.
+/// - [`ExecError::ProbeIdle`] — a self-probe that went silent. UNPROVEN like any failed probe, so a
+///   restore probe that times out still keeps the harness dropped.
 /// - [`ExecError::Policy`] — OUR OWN refusal (e.g. an un-typeable delivery oid). Never the harness.
 fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
     match error {
@@ -4056,7 +4058,9 @@ fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
             MissingCapability::HarnessConfig(detail.clone()),
         ))),
         ExecError::DeadlineExceeded => Some(ExecutionFailure::DeadlineExceeded),
-        ExecError::Agent(_) => Some(ExecutionFailure::Harness(Fault::Unproven)),
+        ExecError::Agent(_) | ExecError::ProbeIdle { .. } => {
+            Some(ExecutionFailure::Harness(Fault::Unproven))
+        }
         ExecError::Policy(_) => None,
     }
 }
@@ -4799,10 +4803,10 @@ fn harness_probe_prompt(sentinel: &str) -> String {
     )
 }
 
-/// How many self-probe turns the FLAKY shape gets before the pre-advertise gate gives up on a harness.
+/// How many self-probe turns the FLAKY shapes get before the pre-advertise gate gives up on a harness.
 ///
-/// Only the "completed the turn but produced no artifact" shape is retried, and only up to this many
-/// turns total (#472). A model that flakes on one turn often delivers on the next, so grounding a seat
+/// Only the "completed the turn but produced no artifact" and the "went silent past the idle timer"
+/// shapes are retried, and only up to this many turns total (#472). A model that flakes on one turn often delivers on the next, so grounding a seat
 /// on a single empty turn would drop a working harness; but one that never produces the sentinel across
 /// three turns is not flaky, it is broken. A launcher/exec failure is NEVER counted here — it is
 /// structural (a permission or containment barrier does not clear by re-asking) and stops on the first
@@ -4847,6 +4851,13 @@ enum ProbeAttempt {
     /// The ACP turn completed but left no artifact carrying the sentinel. Carries the agent's own last
     /// message when it said anything — the cause is in there or nowhere.
     CompletedNoArtifact { agent_message: Option<String> },
+    /// The agent process was started, then went SILENT: ACP request `request_id` got no response and
+    /// no stream update inside the probe's idle timer. RETRIED like `CompletedNoArtifact`: a slow
+    /// or briefly unreachable model provider produces exactly this, and the next turn often answers.
+    /// It is NOT `Unrunnable` — the launcher ran, so "fix the launcher, then restart" would be a
+    /// guess presented as a finding (report rpt_…8H96W94M: a 0.8.6 opencode seat refused to
+    /// advertise twice on this shape, then proved on the third boot with no change).
+    Stalled { request_id: u64, idle: Duration },
     /// A failure retrying cannot fix. Carries the operator reason (which NAMES the launcher/containment
     /// remedy) and the fault to record.
     Unrunnable { reason: String, fault: Fault },
@@ -4932,6 +4943,22 @@ pub const INLINE_ANSWER_MAX_BYTES: usize = crate::delivery_orchestrator::OUTCOME
     - (crate::engine::INLINE_ANSWER_MARKER.len() + 1);
 const _: () = assert!(INLINE_ANSWER_MAX_BYTES <= crate::private_content::MAX_INLINE_ANSWER_BYTES);
 
+/// The refusal reason once every retry went silent past the probe's idle timer.
+///
+/// Says what was observed — the process started and then stopped answering — and, like
+/// [`flaky_harness_reason`], does not name a cause it cannot know. It must not send the operator to
+/// the launcher config: the launcher ran.
+fn stalled_harness_reason(attempts: usize, request_id: u64, idle: Duration) -> String {
+    format!(
+        "the harness started but went silent on {attempts} self-probe turn(s): ACP request \
+         {request_id} got no response or update for {}s — this does NOT establish the cause: a slow \
+         or unreachable model provider, an exhausted plan and a hung harness all end a probe this \
+         way (remedy: check the harness's model provider and the sandbox egress; a seat that proves \
+         on a later boot with no change was slow, not broken)",
+        idle.as_secs()
+    )
+}
+
 /// The refusal reason for the UNRUNNABLE launcher/exec shape.
 ///
 /// The opposite remedy to [`flaky_harness_reason`]: the turn never executed, so the fault is the
@@ -5012,6 +5039,16 @@ fn probe_step(attempt: usize, max_attempts: usize, outcome: ProbeAttempt) -> Pro
                 )))
             }
         }
+        ProbeAttempt::Stalled { request_id, idle } => {
+            if attempt + 1 < max_attempts {
+                ProbeStep::Retry
+            } else {
+                ProbeStep::Done(Err((
+                    stalled_harness_reason(max_attempts, request_id, idle),
+                    Fault::Unproven,
+                )))
+            }
+        }
     }
 }
 
@@ -5060,6 +5097,10 @@ async fn run_harness_probe_once(
     .await
     {
         Ok(report) => report,
+        Err(ExecError::ProbeIdle { request_id, idle }) => {
+            // The process started and then went silent. Not structural: retried by the gate.
+            return ProbeAttempt::Stalled { request_id, idle };
+        }
         Err(error) => {
             // The turn never ran: structural, so do not retry. The remedy STRING is routed by class —
             // an auth failure needs a sign-in, not a containment fix (#555) — but the shape and fault
@@ -5106,6 +5147,10 @@ async fn run_harness_probe(
         ProbeAttempt::Unrunnable { reason, fault } => Err((reason, fault)),
         ProbeAttempt::CompletedNoArtifact { agent_message } => Err((
             flaky_harness_reason(1, agent_message.as_deref()),
+            Fault::Unproven,
+        )),
+        ProbeAttempt::Stalled { request_id, idle } => Err((
+            stalled_harness_reason(1, request_id, idle),
             Fault::Unproven,
         )),
     }
@@ -5269,19 +5314,24 @@ async fn probe_one_harness(
         let _ = std::fs::remove_dir_all(&workdir);
         // Kept before `probe_step` consumes the outcome, so a retry can print what the agent said on
         // THIS turn instead of making the operator wait for the final verdict to learn it.
-        let said = match &outcome {
-            ProbeAttempt::CompletedNoArtifact { agent_message } => {
+        let retry_note = match &outcome {
+            ProbeAttempt::CompletedNoArtifact { agent_message } => format!(
+                "completed with NO artifact, retrying — the agent said: {}",
                 quoted_agent_message(agent_message.as_deref())
-            }
-            _ => None,
+                    .as_deref()
+                    .unwrap_or("<nothing>")
+            ),
+            ProbeAttempt::Stalled { request_id, idle } => format!(
+                "went silent (ACP request {request_id} got no response or update for {}s), retrying",
+                idle.as_secs()
+            ),
+            _ => String::new(),
         };
         match probe_step(attempt, HARNESS_PROBE_MAX_ATTEMPTS, outcome) {
             ProbeStep::Done(result) => return result,
             ProbeStep::Retry => opline!(
-                "seller node harness probe {label}: turn {} completed with NO artifact, retrying — \
-                 the agent said: {}",
-                attempt + 1,
-                said.as_deref().unwrap_or("<nothing>")
+                "seller node harness probe {label}: turn {} {retry_note}",
+                attempt + 1
             ),
         }
     }
@@ -32654,6 +32704,78 @@ esac"#,
             old.contains("launcher/sandbox") && !old.contains("/login"),
             "the pre-#555 path must still yield the sandbox/launcher remedy (red-prove anchor): {old}"
         );
+    }
+
+    #[test]
+    fn probe_step_retries_a_silent_turn_then_fails_closed_without_blaming_the_launcher() {
+        // The shape from report rpt_…8H96W94M: a 0.8.6 opencode seat's probe got no answer to ACP
+        // request 3 inside the 120 s idle timer. It used to be Unrunnable — one attempt, then
+        // "the launcher could not run a probe turn … fix the launcher/sandbox config" — and the
+        // third systemd restart proved the same seat with no change.
+        let stalled = || ProbeAttempt::Stalled {
+            request_id: 3,
+            idle: HARNESS_PROBE_TIMEOUT,
+        };
+        assert!(matches!(probe_step(0, 3, stalled()), ProbeStep::Retry));
+        assert!(matches!(probe_step(1, 3, stalled()), ProbeStep::Retry));
+        let ProbeStep::Done(Err((reason, fault))) = probe_step(2, 3, stalled()) else {
+            panic!("the last silent attempt must be Done(Err), not a retry");
+        };
+        assert_eq!(fault, Fault::Unproven);
+        assert!(
+            reason.contains("ACP request 3") && reason.contains("120s"),
+            "the verdict must name the request and the idle window: {reason}"
+        );
+        assert!(
+            reason.contains("does NOT establish the cause"),
+            "the verdict must not assert a cause it cannot know: {reason}"
+        );
+        assert!(
+            !reason.contains("could not run a probe turn") && !reason.contains("fix the launcher"),
+            "the launcher ran; the verdict must not send the operator to its config: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_harness_that_answers_after_silent_turns_is_proven() {
+        let script = [
+            ProbeAttempt::Stalled {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            },
+            ProbeAttempt::Stalled {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            },
+            ProbeAttempt::Proven { model: None },
+        ];
+        let mut verdict = None;
+        for (attempt, outcome) in script.into_iter().enumerate() {
+            match probe_step(attempt, 3, outcome) {
+                ProbeStep::Done(result) => {
+                    verdict = Some(result);
+                    break;
+                }
+                ProbeStep::Retry => continue,
+            }
+        }
+        assert!(
+            matches!(verdict, Some(Ok(None))),
+            "a harness that answers on its third turn must be proven, not grounded: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn a_silent_probe_still_counts_against_the_harness() {
+        // Retrying at boot must not weaken the drop rule: a restore probe that goes silent keeps the
+        // harness dropped, exactly as the untyped agent error did before.
+        assert!(matches!(
+            harness_fault_for(&ExecError::ProbeIdle {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            }),
+            Some(ExecutionFailure::Harness(Fault::Unproven))
+        ));
     }
 
     #[test]
