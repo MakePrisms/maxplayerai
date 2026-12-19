@@ -26,15 +26,26 @@ maxplayer seller buzz enroll --home <private-dir> --seller <seller-public-hex> -
 Use a trusted local provider to pipe one private JSON object with fields
 `seller` and `owner` (lowercase public hex matching the arguments),
 `session_token` (sensitive Builderlab session, used only for the exchange),
-and `owner_signature`. The latter is the owner's NIP-OA Schnorr signature
+and `owner_signature`. By default the latter is the owner's NIP-OA Schnorr signature
 in hex over SHA-256 of the UTF-8 string
 `nostr:agent-auth:<seller-public-hex>:kind=27235`. Sign on the owner device.
 The condition refers to HTTP authentication, not chat or a specific URL.
 The signer separately pins the endpoints. The owner tag goes in the grant
-request and invite claim only, never on chat replies. This build does not
-provide a desktop signing UI. If the owner app or hosted adapter does not
-support this condition, stop; do not fall back to unrestricted authorization
-or export the owner key.
+request and invite claim only, never on chat replies.
+
+**Buzz Desktop option (unrestricted):** In Security → Authorize external
+identity, verify the existing seller public hex before authorizing it. Use
+the copied four-string JSON array `["auth","<owner-public-hex>","","<signature>"]`
+as the value of `owner_signature` (not a quoted string). Pass
+`--allow-unrestricted-owner` on **both** `enroll` and `approve`. The flag
+selects this exact format; there is no fallback between proof types.
+The owner must match the account binding. Neither private key is needed
+in the pipe. Never paste the proof or session in chat.
+
+This proof has **no expiry or event-kind limits**. Someone controlling the
+seller key and proof could act as you, including directing Buzz coding
+agents. Local signing restrictions do not narrow what other software
+could do with both. Removing a local approval does not invalidate the proof.
 
 The standalone CLI uses its own local signer, not the running daemon.
 After verifying the owner signature and preparing the signed HTTP request,

@@ -15,6 +15,7 @@ fn setup(home: &Path, seller: PublicKey) -> Setup {
         hook: "test".into(),
         policy_version: "a".repeat(64),
         age_confirmed: true,
+        unrestricted: false,
         thread_memory: true,
     }
 }
@@ -24,7 +25,7 @@ fn local_seller(root: &Path) -> PublicKey {
 }
 
 fn vault(owner: &Keys, seller: PublicKey) -> Vec<u8> {
-    serde_json::to_vec(&json!({"seller":seller.to_hex(),"owner_signature":owner.sign_schnorr(&owner_message(seller)).to_string(),
+    serde_json::to_vec(&json!({"seller":seller.to_hex(),"owner_signature":owner.sign_schnorr(&owner_message(seller,"kind=27235")).to_string(),
         "grant":{"issuer":"test","owner":owner.public_key().to_hex(),"token":"test"}})).unwrap()
 }
 
@@ -44,7 +45,11 @@ fn approval_needs_existing_seller_and_external_owner_signature() {
     let seller = local_seller(root);
     assert!(setup(root, other).install(&vault(&owner, other)).is_err());
     let mut bad: Value = serde_json::from_slice(&vault(&owner, seller)).unwrap();
-    bad["owner_signature"] = json!(owner.sign_schnorr(&owner_message(other)).to_string());
+    bad["owner_signature"] = json!(
+        owner
+            .sign_schnorr(&owner_message(other, "kind=27235"))
+            .to_string()
+    );
     assert!(
         setup(root, seller)
             .install(&serde_json::to_vec(&bad).unwrap())
@@ -388,20 +393,58 @@ async fn enrollment_preflight_and_no_overwrite_before_dispatch() {
     let input = |key: PublicKey| {
         serde_json::to_vec(&json!({
             "owner":public, "seller":seller.to_hex(), "session_token":"test",
-            "owner_signature":owner.sign_schnorr(&owner_message(key)).to_string()
+            "owner_signature":owner.sign_schnorr(&owner_message(key,"kind=27235")).to_string()
         }))
         .unwrap()
     };
     assert!(
-        enroll(root, &seller.to_hex(), &public, &input(owner.public_key()))
-            .await
-            .is_err()
+        enroll(
+            root,
+            &seller.to_hex(),
+            &public,
+            &input(owner.public_key()),
+            false
+        )
+        .await
+        .is_err()
     );
     assert!(!path.exists());
     fs::write(&path, "existing").unwrap();
     assert_eq!(
-        enroll(root, &seller.to_hex(), &public, &input(seller)).await,
+        enroll(root, &seller.to_hex(), &public, &input(seller), false).await,
         Err("cannot create buzz-enrollment.json; never overwrites")
     );
     assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+}
+
+#[test]
+fn desktop_approval_requires_explicit_consent_and_preserves_tag() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = local_seller(root);
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    let owner = Keys::generate();
+    let public = owner.public_key().to_hex();
+    let tag = json!([
+        "auth",
+        public,
+        "",
+        owner.sign_schnorr(&owner_message(seller, "")).to_string()
+    ]);
+    let mut v: Value = serde_json::from_slice(&vault(&owner, seller)).unwrap();
+    v["owner_signature"] = tag.clone();
+    let data = serde_json::to_vec(&v).unwrap();
+    assert!(setup(root, seller).install(&data).is_err());
+    let mut setup = setup(root, seller);
+    setup.unrestricted = true;
+    setup.install(&data).unwrap();
+    let mut saved = approval(root).unwrap();
+    assert!(saved.validate(root, seller).is_ok());
+    assert_eq!(saved.owner_signature.tag(&public), tag);
+    saved.unrestricted = false;
+    assert!(saved.validate(root, seller).is_err());
 }

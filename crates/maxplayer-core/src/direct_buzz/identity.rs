@@ -258,7 +258,7 @@ const ENROLL: &str = "Buzz enrollment unconfirmed; check grant state before retr
 #[serde(deny_unknown_fields)]
 pub(super) struct Enrollment {
     session_token: String,
-    owner_signature: String,
+    owner_signature: super::join::OwnerProof,
     owner: String,
     seller: String,
 }
@@ -284,14 +284,8 @@ impl Enrollment {
         {
             return Err(ENROLL);
         }
-        super::join::verify_owner(owner, agent, &self.owner_signature)?;
-        let tag = json!([
-            "auth",
-            self.owner,
-            super::join::CONDITIONS,
-            self.owner_signature
-        ])
-        .to_string();
+        self.owner_signature.verify(owner, agent)?;
+        let tag = self.owner_signature.tag(&self.owner).to_string();
         let mut url = reqwest::Url::parse(GRANT_ENDPOINT).map_err(|_| ENROLL)?;
         url.query_pairs_mut().extend_pairs([
             (
@@ -346,8 +340,10 @@ impl Enrollment {
         input: &[u8],
         owner: &str,
         signer: &SignerHandle,
+        unrestricted: bool,
     ) -> Result<PreparedEnrollment> {
         let (enrollment, body) = Self::parse(input, owner, signer.public_key_hex())?;
+        enrollment.owner_signature.check_mode(unrestricted)?;
         let event = signer
             .buzz_sign(Request(Operation::Enroll(enrollment.clone())))
             .await?;
@@ -521,7 +517,51 @@ mod tests {
         let data = input("kind=27235");
         assert!(Enrollment::parse(&data, seller, seller).is_err());
         let (req, form) = Enrollment::parse(&data, &public, seller).unwrap();
-        let prepared = Enrollment::prepare(&data, &public, &signer).await.unwrap();
+        let prepared = Enrollment::prepare(&data, &public, &signer, false)
+            .await
+            .unwrap();
+        assert!(
+            Enrollment::prepare(&data, &public, &signer, true)
+                .await
+                .is_err()
+        );
+        let desktop = |tag: Value| {
+            serde_json::to_vec(&json!({"owner":public,"seller":seller,"owner_signature":tag,"session_token":"test"})).unwrap()
+        };
+        let tag = json!(["auth", public, "", sign("")]);
+        let native = desktop(tag.clone());
+        assert!(
+            Enrollment::prepare(&native, &public, &signer, false)
+                .await
+                .is_err()
+        );
+        let desktop_req = Enrollment::prepare(&native, &public, &signer, true)
+            .await
+            .unwrap();
+        let mut parsed = reqwest::Url::parse(GRANT_ENDPOINT).unwrap();
+        parsed.set_query(Some(
+            std::str::from_utf8(desktop_req.request.body().unwrap().as_bytes().unwrap()).unwrap(),
+        ));
+        assert_eq!(
+            parsed
+                .query_pairs()
+                .find(|(key, _)| key == "owner_attestation")
+                .unwrap()
+                .1,
+            tag.to_string()
+        );
+        for malformed in [
+            json!(["auth", seller, "", sign("")]),
+            json!(["auth", public, "kind=9", sign("kind=9")]),
+            json!(["auth", public, "", sign("kind=27235")]),
+            json!(["other", public, "", sign("")]),
+        ] {
+            assert!(
+                Enrollment::prepare(&desktop(malformed), &public, &signer, true)
+                    .await
+                    .is_err()
+            );
+        }
         let wire = prepared.request;
         assert_eq!(wire.method(), reqwest::Method::POST);
         assert_eq!(wire.url().as_str(), GRANT_ENDPOINT);

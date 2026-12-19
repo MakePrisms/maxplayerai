@@ -5,13 +5,16 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 const USAGE:&str="Usage:
-  maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin
-  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
+  maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin [--allow-unrestricted-owner]
+  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory] [--allow-unrestricted-owner]
   maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
 Unix enroll permanently binds this seller to the owner and replaces prior grants.
 Pipe seller, owner, owner_signature (kind=27235) and session_token; no private keys.
+For a Desktop ownership proof array in owner_signature, explicitly pass --allow-unrestricted-owner
+on both enroll and approve. This proof has no expiry or kind limits and may authorize
+commands to your Buzz coding agents. Never share the proof.
 On Unix, approve saves a local 0600 grant and owner signature for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
 seller public hex (seller), grant and owner_signature to approve. Restart the seller to apply or revoke.
@@ -35,6 +38,7 @@ enum Command {
         home: PathBuf,
         seller: String,
         owner: String,
+        unrestricted: bool,
     },
     Local(Box<Options>),
 }
@@ -57,8 +61,16 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut adult = false;
     #[cfg(unix)]
     let mut bind = false;
+    #[cfg(unix)]
+    let mut unrestricted = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            #[cfg(unix)]
+            "--allow-unrestricted-owner"
+                if matches!(cmd, "enroll" | "approve") && !unrestricted =>
+            {
+                unrestricted = true
+            }
             #[cfg(unix)]
             "--confirm-owner-binding" if cmd == "enroll" && !bind => bind = true,
             "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
@@ -97,6 +109,7 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             return Err("enrollment requires explicit owner binding");
         }
         return Ok(Command::Enroll {
+            unrestricted,
             home,
             seller: flags.remove("--seller").ok_or("missing --seller")?.clone(),
             owner: flags.remove("--owner").ok_or("missing --owner")?.clone(),
@@ -133,6 +146,7 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
                     .clone(),
                 handle: flags.remove("--handle").ok_or("missing --handle")?.clone(),
                 age_confirmed: adult,
+                unrestricted,
                 thread_memory: memory,
             });
             None
@@ -201,9 +215,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
                 home,
                 seller,
                 owner,
+                unrestricted,
             } => {
                 rt.block_on(maxplayer_core::direct_buzz::join::enroll(
-                    &home, &seller, &owner, &input,
+                    &home,
+                    &seller,
+                    &owner,
+                    &input,
+                    unrestricted,
                 ))?;
                 let _ = writeln!(
                     out,
@@ -280,6 +299,17 @@ mod tests {
         assert!(parse(&args).is_err());
         args.push("--confirm-owner-binding".into());
         assert!(matches!(parse(&args), Ok(Command::Enroll { .. })));
+        args.push("--allow-unrestricted-owner".into());
+        assert!(matches!(
+            parse(&args),
+            Ok(Command::Enroll {
+                unrestricted: true,
+                ..
+            })
+        ));
+        args.push("--allow-unrestricted-owner".into());
+        assert!(parse(&args).is_err());
+        args.pop();
         args.push("--confirm-owner-binding".into());
         assert!(parse(&args).is_err());
     }

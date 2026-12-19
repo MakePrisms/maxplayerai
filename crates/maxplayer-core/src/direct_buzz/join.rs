@@ -120,30 +120,64 @@ struct Approval {
     hook: String,
     policy_version: String,
     age_confirmed: bool,
+    #[serde(default)]
+    unrestricted: bool,
     thread_memory: bool,
     credentials: Credentials,
-    owner_signature: String,
+    owner_signature: OwnerProof,
 }
 
-pub(super) const CONDITIONS: &str = "kind=27235";
-fn owner_message(seller: PublicKey) -> Message {
-    Message::from_digest(
-        Sha256::digest(format!("nostr:agent-auth:{}:{CONDITIONS}", seller.to_hex())).into(),
-    )
+// The restricted format is a bare signature. Desktop emits a complete
+// four-string NIP-OA tag. Never infer a broader scope by retrying verification.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum OwnerProof {
+    Restricted(String),
+    Desktop([String; 4]),
 }
 
-pub(super) fn verify_owner(owner: PublicKey, seller: PublicKey, signature: &str) -> Result<()> {
-    if owner == seller {
-        return Err(INVALID);
+impl OwnerProof {
+    pub(super) fn check_mode(&self, unrestricted: bool) -> Result<()> {
+        if matches!(self, Self::Desktop(_)) != unrestricted {
+            return Err("owner proof must match --allow-unrestricted-owner (Desktop proof only)");
+        }
+        Ok(())
     }
-    let sig: Signature = signature.parse().map_err(|_| INVALID)?;
-    Secp256k1::verification_only()
-        .verify_schnorr(
-            &sig,
-            &owner_message(seller),
-            &owner.xonly().map_err(|_| INVALID)?,
-        )
-        .map_err(|_| INVALID)
+
+    pub(super) fn tag(&self, owner: &str) -> Value {
+        match self {
+            Self::Restricted(sig) => json!(["auth", owner, "kind=27235", sig]),
+            Self::Desktop(tag) => json!(tag),
+        }
+    }
+
+    pub(super) fn verify(&self, owner: PublicKey, seller: PublicKey) -> Result<()> {
+        let (conditions, signature) = match self {
+            Self::Restricted(sig) => ("kind=27235", sig),
+            Self::Desktop([name, key, scope, sig])
+                if name == "auth" && key == &owner.to_hex() && scope.is_empty() =>
+            {
+                ("", sig)
+            }
+            _ => return Err(INVALID),
+        };
+        if owner == seller {
+            return Err(INVALID);
+        }
+        let sig: Signature = signature.parse().map_err(|_| INVALID)?;
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &sig,
+                &owner_message(seller, conditions),
+                &owner.xonly().map_err(|_| INVALID)?,
+            )
+            .map_err(|_| INVALID)
+    }
+}
+fn owner_message(seller: PublicKey, conditions: &str) -> Message {
+    Message::from_digest(
+        Sha256::digest(format!("nostr:agent-auth:{}:{conditions}", seller.to_hex())).into(),
+    )
 }
 
 impl Approval {
@@ -159,7 +193,8 @@ impl Approval {
         {
             return Err(INVALID);
         }
-        verify_owner(owner, seller, &self.owner_signature)?;
+        self.owner_signature.check_mode(self.unrestricted)?;
+        self.owner_signature.verify(owner, seller)?;
         Stream::new(
             seller,
             Uuid::parse_str(&self.channel).map_err(|_| INVALID)?,
@@ -179,12 +214,18 @@ impl Approval {
 
 /// Explicit operator action, separate from accepting terms or joining.
 /// Reserve the output before making a potentially irreversible request.
-pub async fn enroll(home: &Path, seller: &str, owner: &str, input: &[u8]) -> Result<()> {
+pub async fn enroll(
+    home: &Path,
+    seller: &str,
+    owner: &str,
+    input: &[u8],
+    unrestricted: bool,
+) -> Result<()> {
     let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
     if signer.public_key_hex() != seller {
         return Err(INVALID);
     }
-    let request = identity::Enrollment::prepare(input, owner, &signer).await?;
+    let request = identity::Enrollment::prepare(input, owner, &signer, unrestricted).await?;
     let path = home.join("buzz-enrollment.json");
     let mut file = OpenOptions::new()
         .write(true)
@@ -204,7 +245,7 @@ pub async fn enroll(home: &Path, seller: &str, owner: &str, input: &[u8]) -> Res
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Vault {
-    owner_signature: String,
+    owner_signature: OwnerProof,
     seller: String,
     grant: identity::Grant,
 }
@@ -221,6 +262,7 @@ pub struct Setup {
     pub thread_memory: bool,
     pub seller: String,
     pub age_confirmed: bool,
+    pub unrestricted: bool,
 }
 impl Setup {
     pub fn install(self, input: &[u8]) -> Result<()> {
@@ -236,6 +278,7 @@ impl Setup {
             hook: self.hook,
             policy_version: self.policy_version,
             age_confirmed: self.age_confirmed,
+            unrestricted: self.unrestricted,
             thread_memory: self.thread_memory,
             credentials: Credentials {
                 seller: vault.seller,
@@ -301,12 +344,10 @@ impl Api for Hosted<'_> {
                 .post(&url)
                 .header("Content-Type", "application/json");
             if matches!(step, Step::Claim) {
-                let tag = json!([
-                    "auth",
-                    self.approval.credentials.grant.owner,
-                    CONDITIONS,
-                    self.approval.owner_signature
-                ]);
+                let tag = self
+                    .approval
+                    .owner_signature
+                    .tag(&self.approval.credentials.grant.owner);
                 req = req
                     .header(
                         "Authorization",
