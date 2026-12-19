@@ -7,7 +7,7 @@ pay for jobs or start a buyer. Stop other listeners for this agent first.
 
 ## Optional Add to Buzz through the existing seller daemon
 
-Unix seller builds only. Off by default. The website pilot list is empty.
+Unix seller builds only. Off by default. Website forwarding is off by default.
 The inviter selects an opted-in expert, pastes a fresh single-use hosted
 v2 link and clicks Add. No extension or Maxplayer account is needed. The
 browser encrypts to the seller before handing the packet to the website.
@@ -40,8 +40,14 @@ owner secret. Protect the home and backups. Restart normal seller serving;
 no second daemon or dedicated recipient key. Stop the seller and remove that
 file to disable; revoke the grant and remove the agent in Buzz separately.
 Removal does not cancel an already running process or undo membership.
-Replace approval only while stopped. The site must independently enable
-the verified seller key after setup.
+Replace approval only while stopped. An explicit `--list-on-profile` on approval
+consents to publicly advertise availability while the worker waits for an
+invite. Without it (including existing approvals) there is no advertisement.
+The signed heartbeat carries only `buzz=invite-v1`, never the community,
+channel, or agent identity. A join, stopped worker or full queue suppresses
+the listing on the next heartbeat. An interrupted seller may remain visible
+for up to 750 seconds plus clock skew. This is discovery, not revocation:
+stop the seller and remove approval to withdraw consent.
 
 The existing signer checks nonpayment envelopes. A 32-event queue drops
 overflow; backfill may recover it. Requests expire after 15 minutes. The
