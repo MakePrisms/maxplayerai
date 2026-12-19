@@ -7520,6 +7520,8 @@ impl SellerNodeRunner {
         }
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
+        #[cfg(all(feature = "acp", unix))]
+        if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -7963,6 +7965,8 @@ impl SellerNodeRunner {
                 // an unlistened SIGTERM used to be.
                 reason = shutdown::next_request(&mut shutdown_rx) => {
                     opline!("seller node: shutdown requested ({reason}); retracting the seat and ending the loop");
+                    #[cfg(all(feature = "acp", unix))]
+                    if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
                     // hook-agents §5.1: running hook groups get SIGTERM, the grace, then SIGKILL.
                     // Their journal entries stay, so a boot after an unclean exit still reaps.
                     // The latch is process-wide and never unlatches, so in the test binary one
@@ -14177,7 +14181,7 @@ impl SellerNodeRunner {
                 #[cfg(all(feature = "acp", unix))]
                 if let Some(queue) = self.buzz.get() {
                     if event.content.len() <= 16384 && event.tags.len() == 1 {
-                        if let Ok(slot) = queue.try_reserve() {
+                        if let Ok(slot) = queue.tx.try_reserve() {
                             slot.send(event.clone());
                         }
                     }

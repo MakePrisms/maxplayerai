@@ -303,3 +303,29 @@ fn web_forwarder_fixture_does_not_refresh_the_original_invite() {
     assert!(decode(&keys, &event, at + 900).is_none());
     assert!(decode(&Keys::generate(), &event, at + 100).is_none());
 }
+
+#[tokio::test]
+async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            let (tx, rx) = mpsc::channel(1);
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let (still_running, done) = tokio::sync::oneshot::channel::<()>();
+            let task = tokio::task::spawn_local(async move {
+                drop(rx);
+                started.send(()).unwrap();
+                std::future::pending::<()>().await;
+                drop(still_running);
+            });
+            let queue = Queue {
+                tx,
+                task: std::cell::RefCell::new(Some(task)),
+            };
+            ready.await.unwrap();
+            assert!(queue.tx.is_closed());
+            queue.stop().await;
+            queue.stop().await;
+            assert!(done.await.is_err());
+        })
+        .await;
+}

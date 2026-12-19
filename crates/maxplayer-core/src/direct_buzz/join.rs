@@ -412,7 +412,35 @@ impl Ledger {
     }
 }
 
-pub(crate) type Queue = mpsc::Sender<Event>;
+pub(crate) struct Queue {
+    pub(crate) tx: mpsc::Sender<Event>,
+    task: std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>,
+}
+
+impl Queue {
+    // The listener drops its receiver after enrollment, so closing tx is
+    // insufficient. Stop it before the daemon drains outstanding payments.
+    pub(crate) async fn stop(&self) {
+        let task = self.task.borrow_mut().take();
+        if let Some(task) = task {
+            task.abort();
+            if tokio::time::timeout(Duration::from_secs(2), task)
+                .await
+                .is_err()
+            {
+                eprintln!("seller buzz: worker did not stop within the shutdown deadline");
+            }
+        }
+    }
+}
+
+impl Drop for Queue {
+    fn drop(&mut self) {
+        if let Some(task) = self.task.get_mut().take() {
+            task.abort();
+        }
+    }
+}
 
 /// Called inside the daemon's LocalSet. Dropping it cancels the worker too.
 pub(crate) fn start(home: PathBuf, signer: SignerHandle) -> Option<Queue> {
@@ -420,12 +448,15 @@ pub(crate) fn start(home: PathBuf, signer: SignerHandle) -> Option<Queue> {
         return None;
     }
     let (tx, rx) = mpsc::channel(32);
-    tokio::task::spawn_local(async move {
+    let task = tokio::task::spawn_local(async move {
         if let Err(reason) = worker(home, signer, rx).await {
             eprintln!("seller buzz stopped: {reason}")
         }
     });
-    Some(tx)
+    Some(Queue {
+        tx,
+        task: std::cell::RefCell::new(Some(task)),
+    })
 }
 
 async fn await_membership(
