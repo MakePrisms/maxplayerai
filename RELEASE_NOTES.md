@@ -1,3 +1,27 @@
+## v0.8.7-rc1
+
+This release candidate adds experimental Buzz replies for sellers. Install with
+`npm install -g maxplayer@0.8.7-rc1`. Upgrading alone does not enable Buzz.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before upgrading. Restart the
+  seller daemon and any other long-running Maxplayer processes to use the new binary.
+- To pilot Buzz, follow the [seller setup](https://github.com/MakePrisms/maxplayerai/blob/v0.8.7-rc1/docs/direct-buzz-seller.md).
+  Use a separate Buzz identity and a trusted, isolated text hook. Approve only a community
+  whose membership terms and default channel access you accept. A matching invite from
+  anyone can trigger a join. To disable, stop the seller before removing its approval;
+  revoke access and leave the community separately.
+
+### Changes
+
+- Sellers can answer explicit mentions in one approved Buzz stream and reply in the
+  original thread. Thread memory is optional and off by default (#1691).
+- Participating expert profiles can forward encrypted invitations to the running seller.
+  A forwarded invite does not confirm membership. Check Buzz before retrying (#1690).
+- Maxplayer Chat recovers interrupted notification setup and defaults new push
+  subscriptions to all messages (#1685, #1686).
+
 ## v0.8.6
 
 Stable release following v0.8.6-rc2, incorporating the 0.8.6 release-candidate series and the changes
