@@ -100,6 +100,7 @@ impl Credentials {
     pub(super) fn validate(&self, seller: PublicKey) -> Result<()> {
         let bad = "invalid Buzz seller grant";
         let owner = PublicKey::from_hex(&self.grant.owner).map_err(|_| bad)?;
+        owner.xonly().map_err(|_| bad)?;
         if self.seller != seller.to_hex()
             || owner == seller
             || self.grant.owner != owner.to_hex()
@@ -264,13 +265,13 @@ pub(super) struct Enrollment {
 
 #[cfg(unix)]
 impl Enrollment {
-    pub(super) fn parse(input: &[u8], owner: &str, seller: &str) -> Result<Self> {
+    fn parse(input: &[u8], owner: &str, seller: &str) -> Result<(Self, String)> {
         let request: Self = serde_json::from_slice(input).map_err(|_| ENROLL)?;
         if request.owner != owner || request.seller != seller {
             return Err(ENROLL);
         }
-        request.body(seller)?;
-        Ok(request)
+        let body = request.body(seller)?;
+        Ok((request, body))
     }
 
     fn body(&self, seller: &str) -> Result<String> {
@@ -339,17 +340,50 @@ impl Enrollment {
         Ok(data)
     }
 
-    pub(super) async fn exchange(self, signer: &SignerHandle) -> Result<Vec<u8>> {
-        let body = self.body(signer.public_key_hex())?;
+    // A dedicated CLI signer, never the live daemon. Independently reconstruct
+    // and verify the form inside the actor before signing it.
+    pub(super) async fn prepare(
+        input: &[u8],
+        owner: &str,
+        signer: &SignerHandle,
+    ) -> Result<PreparedEnrollment> {
+        let (enrollment, body) = Self::parse(input, owner, signer.public_key_hex())?;
         let event = signer
-            .buzz_sign(Request(Operation::Enroll(self.clone())))
+            .buzz_sign(Request(Operation::Enroll(enrollment.clone())))
             .await?;
-        let req = client()?
+        let client = client()?;
+        let request = client
             .post(GRANT_ENDPOINT)
             .header("Nostr-Authorization", encode(event)?)
             .header("Content-Type", "application/x-www-form-urlencoded")
-            .body(body);
-        self.vault(post(req).await.map_err(|_| ENROLL)?)
+            .body(body)
+            .build()
+            .map_err(|_| ENROLL)?;
+        Ok(PreparedEnrollment {
+            enrollment,
+            client,
+            request,
+        })
+    }
+}
+
+#[cfg(unix)]
+pub(super) struct PreparedEnrollment {
+    enrollment: Enrollment,
+    client: reqwest::Client,
+    request: reqwest::Request,
+}
+
+#[cfg(unix)]
+impl PreparedEnrollment {
+    pub(super) async fn exchange(self) -> Result<Vec<u8>> {
+        let response = self
+            .client
+            .execute(self.request)
+            .await
+            .map_err(|_| ENROLL)?;
+        self.enrollment
+            .vault(read_response(response).await.map_err(|_| ENROLL)?)
     }
 }
 
@@ -369,7 +403,7 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Re
         .header("Content-Type", "application/json")
         .body(body);
     check(
-        &post(request).await?,
+        &read_response(request.send().await.map_err(|_| HTTP)?).await?,
         grant,
         agent,
         &host,
@@ -386,8 +420,7 @@ fn client() -> Result<reqwest::Client> {
         .map_err(|_| HTTP)
 }
 
-async fn post(request: reqwest::RequestBuilder) -> Result<Value> {
-    let mut response = request.send().await.map_err(|_| HTTP)?;
+async fn read_response(mut response: reqwest::Response) -> Result<Value> {
     if response.status() != reqwest::StatusCode::OK {
         return Err(HTTP);
     }
@@ -487,8 +520,17 @@ mod tests {
         }
         let data = input("kind=27235");
         assert!(Enrollment::parse(&data, seller, seller).is_err());
-        let req = Enrollment::parse(&data, &public, seller).unwrap();
-        let form = req.body(seller).unwrap();
+        let (req, form) = Enrollment::parse(&data, &public, seller).unwrap();
+        let prepared = Enrollment::prepare(&data, &public, &signer).await.unwrap();
+        let wire = prepared.request;
+        assert_eq!(wire.method(), reqwest::Method::POST);
+        assert_eq!(wire.url().as_str(), GRANT_ENDPOINT);
+        assert!(wire.headers().get("authorization").is_none());
+        assert_eq!(
+            wire.headers()["content-type"],
+            "application/x-www-form-urlencoded"
+        );
+        assert!(wire.body().unwrap().as_bytes().unwrap() == form.as_bytes());
         assert_eq!(form.split('&').count(), 6);
         assert!(form.contains("subject_token=test%26session%3D1"));
         let check = |e: Event, endpoint: &str, body: &str| {
@@ -506,11 +548,14 @@ mod tests {
             );
             assert_eq!(tags[3][0], "nonce");
         };
+        let header = wire.headers()["nostr-authorization"].to_str().unwrap();
         check(
-            signer
-                .buzz_sign(Request(Operation::Enroll(req.clone())))
-                .await
-                .unwrap(),
+            serde_json::from_slice(
+                &STANDARD
+                    .decode(header.strip_prefix("Nostr ").unwrap())
+                    .unwrap(),
+            )
+            .unwrap(),
             GRANT_ENDPOINT,
             &form,
         );

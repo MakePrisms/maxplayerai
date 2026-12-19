@@ -36,7 +36,9 @@ provide a desktop signing UI. If the owner app or hosted adapter does not
 support this condition, stop; do not fall back to unrestricted authorization
 or export the owner key.
 
-The command reserves `buzz-enrollment.json` in the seller home (0600,
+The standalone CLI uses its own local signer, not the running daemon.
+After verifying the owner signature and preparing the signed HTTP request,
+it reserves `buzz-enrollment.json` in the seller home (0600,
 no overwrite) and writes the grant, public seller key and owner signature,
 not the session. Protect this plaintext file. An error can leave an empty or
 partial file even if the grant was issued: check the account before retrying.

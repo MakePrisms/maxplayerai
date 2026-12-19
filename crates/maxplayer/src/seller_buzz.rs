@@ -3,6 +3,7 @@ use maxplayer_core::direct_buzz::runtime::{self, Seller};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
+#[cfg(unix)]
 const USAGE:&str="Usage:
   maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin
   maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
@@ -19,6 +20,14 @@ Optional --thread-memory uses seller session history for the same author and thr
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
 from a local vault (seller, grant), never private keys. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
+
+#[cfg(not(unix))]
+const USAGE:&str="Usage:
+  maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
+  maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
+
+Enrollment and approval require Unix. Supply only seller public hex and grant via a private pipe.
+Never supply private keys. Use a trusted text-only hook; it runs as your OS user.";
 
 enum Command {
     #[cfg(unix)]
@@ -55,6 +64,9 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
             "--confirm-18-plus" if cmd == "approve" && !adult => adult = true,
             "--credentials-stdin" if !stdin => stdin = true,
+            "--owner" if !cfg!(unix) || cmd != "enroll" => {
+                return Err("--owner is only for Unix enrollment");
+            }
             "--community"
             | "--relay-key"
             | "--agent"
@@ -270,6 +282,17 @@ mod tests {
         assert!(matches!(parse(&args), Ok(Command::Enroll { .. })));
         args.push("--confirm-owner-binding".into());
         assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn owner_is_enrollment_only() {
+        for cmd in ["streams", "serve", "approve"] {
+            assert!(matches!(
+                parse(&[cmd.into(), "--owner".into(), "key".into()]),
+                Err("--owner is only for Unix enrollment")
+            ));
+        }
+        assert_eq!(USAGE.contains("--owner"), cfg!(unix));
     }
 
     #[test]

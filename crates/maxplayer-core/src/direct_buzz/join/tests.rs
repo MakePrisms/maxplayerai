@@ -376,3 +376,32 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
         })
         .await;
 }
+
+#[tokio::test]
+async fn enrollment_preflight_and_no_overwrite_before_dispatch() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = local_seller(root);
+    let owner = Keys::generate();
+    let public = owner.public_key().to_hex();
+    let path = root.join("buzz-enrollment.json");
+    let input = |key: PublicKey| {
+        serde_json::to_vec(&json!({
+            "owner":public, "seller":seller.to_hex(), "session_token":"test",
+            "owner_signature":owner.sign_schnorr(&owner_message(key)).to_string()
+        }))
+        .unwrap()
+    };
+    assert!(
+        enroll(root, &seller.to_hex(), &public, &input(owner.public_key()))
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    fs::write(&path, "existing").unwrap();
+    assert_eq!(
+        enroll(root, &seller.to_hex(), &public, &input(seller)).await,
+        Err("cannot create buzz-enrollment.json; never overwrites")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+}

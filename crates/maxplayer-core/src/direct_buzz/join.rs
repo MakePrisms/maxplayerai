@@ -184,7 +184,7 @@ pub async fn enroll(home: &Path, seller: &str, owner: &str, input: &[u8]) -> Res
     if signer.public_key_hex() != seller {
         return Err(INVALID);
     }
-    let request = identity::Enrollment::parse(input, owner, seller)?;
+    let request = identity::Enrollment::prepare(input, owner, &signer).await?;
     let path = home.join("buzz-enrollment.json");
     let mut file = OpenOptions::new()
         .write(true)
@@ -192,10 +192,12 @@ pub async fn enroll(home: &Path, seller: &str, owner: &str, input: &[u8]) -> Res
         .mode(0o600)
         .open(path)
         .map_err(|_| "cannot create buzz-enrollment.json; never overwrites")?;
-    let vault = request.exchange(&signer).await?;
+    // After dispatch, never assume the grant was not issued, even after
+    // an HTTP error. Keep the reservation to prevent a blind second exchange.
+    let vault = request.exchange().await.map_err(|_| "enrollment uncertain; inspect --home/buzz-enrollment.json and check Builderlab grant state before retrying")?;
     file.write_all(&vault)
         .and_then(|_| file.sync_all())
-        .map_err(|_| "grant issued but could not save enrollment")
+        .map_err(|_| "grant issued but could not save --home/buzz-enrollment.json")
 }
 
 // One-time setup from the operator's vault. Never persist the owner's secret.
