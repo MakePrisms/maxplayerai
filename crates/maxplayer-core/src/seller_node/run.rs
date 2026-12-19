@@ -4818,6 +4818,9 @@ const HARNESS_PROBE_MAX_ATTEMPTS: usize = 3;
 ///
 /// - [`Self::CompletedNoArtifact`] — the launcher ran the turn and the turn completed, but no artifact
 ///   carries the sentinel. RETRIED, because a model that flakes on one turn often delivers on the next.
+/// - [`Self::Stalled`] — the harness started and then went silent past the probe's idle timer
+///   ([`ExecError::ProbeIdle`]). RETRIED like `CompletedNoArtifact`: the launcher ran, and a slow model
+///   provider or cold sandbox often answers on the next turn.
 /// - [`Self::Unrunnable`] — the turn never ran (a typed launcher/exec [`ExecError`], or our own workdir
 ///   could not be created). The remedy is to fix the launcher/containment, not the model. NOT retried:
 ///   re-asking a launcher that refused only delays a fail-closed boot.
@@ -4950,7 +4953,7 @@ const _: () = assert!(INLINE_ANSWER_MAX_BYTES <= crate::private_content::MAX_INL
 /// the launcher config: the launcher ran.
 fn stalled_harness_reason(attempts: usize, request_id: u64, idle: Duration) -> String {
     format!(
-        "the harness started but went silent on {attempts} self-probe turn(s): ACP request \
+        "the harness failed {attempts} self-probe turn(s) and the last one went silent: ACP request \
          {request_id} got no response or update for {}s — this does NOT establish the cause: a slow \
          or unreachable model provider, an exhausted plan and a hung harness all end a probe this \
          way (remedy: check the harness's model provider and the sandbox egress; a seat that proves \
@@ -5023,8 +5026,9 @@ fn unrunnable_reason(error: &ExecError) -> String {
 /// - `Proven` → `Done(Ok)`.
 /// - `Unrunnable` → `Done(Err)`, always, whatever the attempt index: a launcher that refused does not
 ///   start working because we asked again.
-/// - `CompletedNoArtifact` → `Retry` while turns remain, else `Done(Err(flaky))`. This is the ONLY
-///   shape that retries, and only up to `max_attempts`.
+/// - `CompletedNoArtifact` / `Stalled` → `Retry` while turns remain, else `Done(Err(flaky|stalled))`,
+///   with the reason naming the LAST turn's shape. These are the ONLY shapes that retry, and only up
+///   to `max_attempts`.
 fn probe_step(attempt: usize, max_attempts: usize, outcome: ProbeAttempt) -> ProbeStep {
     match outcome {
         ProbeAttempt::Proven { model } => ProbeStep::Done(Ok(model)),
@@ -5296,7 +5300,7 @@ pub struct HarnessProbeVerdict {
 ///
 /// Each attempt gets a FRESH identity and workdir, so a retry must be earned by THIS turn — no stale
 /// artifact or replayed transcript can satisfy a later attempt. Only the flaky `CompletedNoArtifact`
-/// shape loops; [`probe_step`] returns `Done` immediately for a proven or unrunnable turn, so a bogus
+/// and `Stalled` shapes loop; [`probe_step`] returns `Done` immediately for a proven or unrunnable turn, so a bogus
 /// launcher costs exactly one spawn, not three.
 async fn probe_one_harness(
     index: usize,
