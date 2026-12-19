@@ -6027,6 +6027,8 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
+    #[cfg(all(feature = "acp", unix))]
+    buzz: std::cell::OnceCell<crate::direct_buzz::join::Queue>,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6654,6 +6656,8 @@ impl SellerNodeRunner {
         log_runsc_gate(&runsc_gate);
 
         Ok(Self {
+            #[cfg(all(feature = "acp", unix))]
+            buzz: std::cell::OnceCell::new(),
             node,
             client,
             publisher,
@@ -7510,8 +7514,14 @@ impl SellerNodeRunner {
     /// `accepting=y` standing exactly as before. Consumer-side recency filtering stays the only
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
+        #[cfg(all(feature = "acp", unix))]
+        if let Some(queue) = crate::direct_buzz::join::start(self.node.home().root.clone(), self.node.signer().clone()) {
+            let _ = self.buzz.set(queue);
+        }
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
+        #[cfg(all(feature = "acp", unix))]
+        if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -7955,6 +7965,8 @@ impl SellerNodeRunner {
                 // an unlistened SIGTERM used to be.
                 reason = shutdown::next_request(&mut shutdown_rx) => {
                     opline!("seller node: shutdown requested ({reason}); retracting the seat and ending the loop");
+                    #[cfg(all(feature = "acp", unix))]
+                    if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
                     // hook-agents §5.1: running hook groups get SIGTERM, the grace, then SIGKILL.
                     // Their journal entries stay, so a boot after an unclean exit still reaps.
                     // The latch is process-wide and never unlatches, so in the test binary one
@@ -14165,6 +14177,15 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
+                // Only non-payments; never wait here for Buzz or its signer request.
+                #[cfg(all(feature = "acp", unix))]
+                if let Some(queue) = self.buzz.get() {
+                    if event.content.len() <= 16384 && event.tags.len() == 1 {
+                        if let Ok(slot) = queue.tx.try_reserve() {
+                            slot.send(event.clone());
+                        }
+                    }
+                }
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");

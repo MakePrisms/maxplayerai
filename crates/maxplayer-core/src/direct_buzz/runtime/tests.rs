@@ -1,0 +1,380 @@
+use super::*;
+use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use tokio::io::DuplexStream;
+use tokio_tungstenite::tungstenite::protocol::Role;
+
+const ROOM: &str = "ecba5f2b-0300-4399-8f84-12143aade419";
+type Socket = WebSocketStream<DuplexStream>;
+
+async fn pair() -> (Socket, Socket) {
+    let (a, b) = tokio::io::duplex(128 * 1024);
+    (
+        WebSocketStream::from_raw_socket(a, Role::Client, None).await,
+        WebSocketStream::from_raw_socket(b, Role::Server, None).await,
+    )
+}
+fn signed(k: &Keys, kind: u16, text: &str, tags: &[&[&str]]) -> Event {
+    EventBuilder::new(Kind::from(kind), text)
+        .tags(tags.iter().map(|t| Tag::parse(t.iter().copied()).unwrap()))
+        .sign_with_keys(k)
+        .unwrap()
+}
+#[tokio::test]
+async fn challenge_auth_is_bound_to_agent_and_exact_relay() {
+    let (mut a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let relay = "wss://example.communities.buzz.xyz";
+    let server = async {
+        send(&mut b, json!(["AUTH", "challenge-1"])).await.unwrap();
+        let m = receive(&mut b).await.unwrap();
+        assert_eq!(m[0], "AUTH");
+        let e: Event = serde_json::from_value(m[1].clone()).unwrap();
+        e.verify().unwrap();
+        assert_eq!(e.pubkey, keys.public_key());
+        assert_eq!(e.kind.as_u16(), 22242);
+        assert!(has(&e, "relay", relay) && has(&e, "challenge", "challenge-1"));
+        send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
+    };
+    let (r, ()) = tokio::join!(identity::authenticate(&mut a, &keys, relay), server);
+    r.unwrap();
+}
+
+#[test]
+fn replay_survives_reopen_and_budgets_are_rolling() {
+    let tmp = tempfile::tempdir().unwrap();
+    let claim = |i: usize, t| {
+        reserve(
+            &mut Connection::open(tmp.path().join("db")).unwrap(),
+            &i.to_string(),
+            &(i / 10).to_string(),
+            t,
+        )
+        .unwrap()
+    };
+    assert!(claim(0, 5000));
+    assert!(!claim(0, 5001));
+    for i in 1..50 {
+        assert!(claim(i, 5010))
+    }
+    assert!(!claim(50, 5020));
+    assert!(claim(50, 8601));
+    let mut db = Connection::open_in_memory().unwrap();
+    for i in 0..10 {
+        assert!(reserve(&mut db, &i.to_string(), "a", 5000).unwrap())
+    }
+    assert!(!reserve(&mut db, "last", "a", 5001).unwrap());
+    assert!(reserve(&mut db, "last", "b", 5001).unwrap());
+}
+async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
+    let r = receive(ws).await.unwrap();
+    let c = receive(ws).await.unwrap();
+    assert_eq!(r[2]["kinds"], json!([13534]));
+    assert_eq!(c[2]["#d"], json!([ROOM]));
+    let member = signed(signer, 13534, "", &[&["member", agent]]);
+    let stream = signed(
+        signer,
+        39002,
+        "",
+        &[
+            &["d", ROOM],
+            &["t", "stream"],
+            &["p", if allowed { agent } else { "other" }],
+        ],
+    );
+    for (req, e) in [(r, member), (c, stream)] {
+        send(ws, json!(["EVENT", req[1], e])).await.unwrap();
+        send(ws, json!(["EOSE", req[1]])).await.unwrap();
+    }
+    for _ in 0..2 {
+        let close = receive(ws).await.unwrap();
+        assert_eq!(close[0], "CLOSE");
+        send(ws, json!(["CLOSED", close[1], ""])).await.unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn signed_stream_through_hook_and_revocation_before_send() {
+    exercise_relay(None, false).await;
+    exercise_relay(None, true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires a trusted locally installed text hook"]
+async fn local_hook_smoke() {
+    let hook = std::env::var("BUZZ_TEST_HOOK").expect("absolute path to local hook executable");
+    assert!(std::path::Path::new(&hook).is_absolute());
+    exercise_relay(Some(hook), true).await;
+}
+
+#[cfg(unix)]
+async fn exercise_relay(hook: Option<String>, memory: bool) {
+    let (a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let relay = Keys::generate();
+    let user = Keys::generate();
+    let agent = keys.public_key().to_hex();
+    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let mut session = Session {
+        ws: a,
+        keys,
+        authority: relay.public_key(),
+        stream: Some(stream),
+        pending: VecDeque::new(),
+        serial: 0,
+        since: now(),
+    };
+    let home = tempfile::tempdir().unwrap();
+    let capture = home.path().join("input");
+    let script = r#"cat >> "$1"; echo '{"status":"done","answer":"Berlin."}'"#;
+    let real = hook.is_some();
+    let argv = if let Some(cmd) = hook {
+        vec![cmd]
+    } else {
+        vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            script.into(),
+            "hook".into(),
+            capture.to_str().unwrap().into(),
+        ]
+    };
+    let seller = Seller {
+        thread_memory: memory,
+        idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
+        home: home.path().into(),
+        channel: ROOM.into(),
+        handle: "expert".into(),
+        hook: argv,
+    };
+    let server = async {
+        roster(&mut b, &relay, &agent, true).await;
+        let req = receive(&mut b).await.unwrap();
+        assert_eq!(req[2]["#p"], json!([agent]));
+        assert_eq!(req[2]["#h"], json!([ROOM]));
+        let ask = |text| signed(&user, 9, text, &[&["h", ROOM], &["p", &agent]]);
+        let q = ask("@expert What is the capital of Germany?");
+        for event in [
+            ask("no mention"),
+            signed(
+                &user,
+                9,
+                "@expert not here",
+                &[
+                    &["p", &agent],
+                    &["h", "a037c2a1-ff60-4e75-8fa8-3343b8508037"],
+                ],
+            ),
+            q.clone(),
+        ] {
+            send(&mut b, json!(["EVENT", "mentions", event]))
+                .await
+                .unwrap();
+        }
+        for _ in 0..8 {
+            send(&mut b, json!(["EVENT", "mentions", q])).await.unwrap();
+        }
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+        roster(&mut b, &relay, &agent, true).await;
+        roster(&mut b, &relay, &agent, true).await;
+        let reply = receive(&mut b).await.unwrap();
+        assert_eq!(reply[0], "EVENT");
+        let e: Event = serde_json::from_value(reply[1].clone()).unwrap();
+        e.verify().unwrap();
+        assert_eq!(e.pubkey.to_hex(), agent);
+        if real {
+            assert!(e.content.contains("Berlin"));
+        } else {
+            assert_eq!(e.content, "Berlin.");
+        }
+        assert!(has(&e, "h", ROOM) && has(&e, "e", &q.id.to_hex()));
+        send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
+        // A later replay is not in the queue: the durable claim must still suppress it.
+        send(&mut b, json!(["EVENT", "mentions", q])).await.unwrap();
+        roster(&mut b, &relay, &agent, true).await;
+        let second = signed(
+            &user,
+            9,
+            "@expert Second?",
+            &[
+                &["h", ROOM],
+                &["p", &agent],
+                &["e", &q.id.to_hex(), "", "reply"],
+            ],
+        );
+        send(&mut b, json!(["EVENT", "mentions", second]))
+            .await
+            .unwrap();
+        roster(&mut b, &relay, &agent, true).await;
+        roster(&mut b, &relay, &agent, false).await;
+    };
+    let mut log = Vec::new();
+    let (result, ()) = timeout(Duration::from_secs(if real { 150 } else { 10 }), async {
+        tokio::join!(session.listen(seller, &mut log), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(DENIED));
+    assert_eq!(
+        String::from_utf8(log)
+            .unwrap()
+            .matches("Thread reply accepted")
+            .count(),
+        1
+    );
+    if real {
+        return;
+    }
+    let raw = std::fs::read(capture).unwrap();
+    let inputs = serde_json::Deserializer::from_slice(&raw)
+        .into_iter::<Value>()
+        .map(|x| x.unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(inputs.len(), 2);
+    assert_eq!(inputs[0]["prompt"], "What is the capital of Germany?");
+    assert_eq!(inputs[1]["prompt"], "Second?");
+    assert!(inputs[0]["history"].is_null());
+    assert_eq!(inputs[0]["turn"], 1);
+    assert_ne!(inputs[0]["invocation"], inputs[1]["invocation"]);
+    assert!(
+        inputs
+            .iter()
+            .all(|v| v["inputs_dir"].is_null() && v["session"] == memory)
+    );
+    if memory {
+        assert_eq!(inputs[0]["job_id"], inputs[1]["job_id"]);
+        assert_eq!(inputs[1]["turn"], 2);
+        assert_eq!(
+            inputs[1]["history"],
+            json!([{"turn":1,"status":"done","prompt":"What is the capital of Germany?","answer":"Berlin."}])
+        );
+    } else {
+        assert!(inputs[1]["history"].is_null());
+        assert_ne!(inputs[0]["job_id"], inputs[1]["job_id"]);
+    }
+}
+
+#[tokio::test]
+async fn roster_requires_pinned_authority() {
+    let (a, mut b) = pair().await;
+    let keys = Keys::generate();
+    let agent = keys.public_key().to_hex();
+    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let mut session = Session {
+        ws: a,
+        keys,
+        authority: Keys::generate().public_key(),
+        stream: Some(stream),
+        pending: VecDeque::new(),
+        serial: 0,
+        since: now(),
+    };
+    let server = async {
+        let req = receive(&mut b).await.unwrap();
+        let e = signed(&Keys::generate(), 13534, "", &[&["member", &agent]]);
+        send(&mut b, json!(["EVENT", req[1], e])).await.unwrap();
+    };
+    let (access, ()) = tokio::join!(session.access(), server);
+    assert_eq!(access, Err(DENIED));
+}
+
+#[tokio::test]
+async fn ignore_only_acks_for_retired_membership_queries() {
+    let (mut a, mut b) = pair().await;
+    for id in ["r1", "c1", "r2", "c2"] {
+        send(&mut b, json!(["CLOSED", id, ""])).await.unwrap();
+    }
+    send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+    assert_eq!(
+        receive_after_close(&mut a, 2).await.unwrap(),
+        json!(["EOSE", "mentions"])
+    );
+    for frame in [
+        json!(["CLOSED", "mentions", ""]),
+        json!(["CLOSED", "mentions", "restricted"]),
+        json!(["CLOSED", "r3", ""]),
+        json!(["CLOSED", "c3", ""]),
+        json!(["CLOSED", "r1", "restricted"]),
+        json!(["CLOSED", "c1"]),
+        json!(["CLOSED", "r0", ""]),
+        json!(["CLOSED", "r01", ""]),
+        json!(["CLOSED", "unknown", ""]),
+    ] {
+        send(&mut b, frame).await.unwrap();
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+        assert!(receive_after_close(&mut a, 2).await.is_err());
+        assert_eq!(receive(&mut a).await.unwrap()[0], "EOSE");
+    }
+}
+
+#[test]
+fn memory_is_author_and_thread_local_bounded_and_expires() {
+    let agent = Keys::generate();
+    let user = Keys::generate();
+    let author = user.public_key();
+    let stream = Stream::new(agent.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let idle = Duration::from_secs(crate::home::SessionsConfig::default().lifetime_secs);
+    assert_eq!(idle.as_secs(), 21600);
+    let mut memory = ThreadMemory::new(idle);
+    let at = Instant::now();
+    let ask = |i: u32, root: &str| {
+        let e = signed(
+            &user,
+            9,
+            &format!("@expert ask {i}"),
+            &[
+                &["h", ROOM],
+                &["p", &agent.public_key().to_hex()],
+                &["e", root, "", "reply"],
+            ],
+        );
+        stream.question(&e).unwrap()
+    };
+    let root = "12".repeat(32);
+    for i in 0..5 {
+        let now = at + Duration::from_secs(i as u64 * 18000);
+        let q = ask(i, &root);
+        let current = memory.next(&q, author, now);
+        assert_eq!(current.turn, i + 1);
+        assert_eq!(current.history.turns.len(), i as usize);
+        memory.confirmed(current, q.prompt, format!("answer {i}"), now);
+    }
+    let last = at + Duration::from_secs(72000);
+    let q = ask(6, &root);
+    assert_eq!(memory.next(&q, Keys::generate().public_key(), last).turn, 1);
+    assert_eq!(memory.next(&ask(6, &"34".repeat(32)), author, last).turn, 1);
+    assert_eq!(
+        memory
+            .next(&q, author, last + idle - Duration::from_secs(1))
+            .turn,
+        6
+    );
+    // An unconfirmed turn never refreshes idle lifetime.
+    assert_eq!(memory.next(&q, author, last + idle).turn, 1);
+    assert!(memory.parked.is_empty());
+}
+
+#[test]
+fn thread_session_respects_home_config() {
+    let dir = tempfile::tempdir().unwrap();
+    for (config, expected) in [
+        ("", Some(21600)),
+        ("[sessions]\nlifetime_secs = 60", Some(60)),
+        ("[sessions]\nenabled = false", None),
+    ] {
+        std::fs::write(
+            dir.path().join("config.toml"),
+            format!("[agents.test]\nhook = ['/bin/false']\n{config}"),
+        )
+        .unwrap();
+        let seller =
+            Seller::from_home(dir.path().into(), "test", ROOM.into(), "expert".into()).unwrap();
+        assert!(!seller.thread_memory);
+        let seller = seller.with_thread_memory(true);
+        assert_eq!(
+            seller.thread_memory.then_some(seller.idle.as_secs()),
+            expected
+        );
+    }
+}

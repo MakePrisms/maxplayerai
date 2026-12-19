@@ -32,6 +32,8 @@ use nostr_sdk::{
     prelude::*,
 };
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "wallet", feature = "acp"))]
+pub(crate) use tunnel::authenticated_socket;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tunnel::{HttpProxy, ProxySettings};
 
@@ -272,33 +274,7 @@ mod tunnel {
         // host_str already brackets an IPv6 literal.
         let target = format!("{host}:{port}");
         let attempt = async {
-            let mut tcp = dial(&proxy.host, proxy.port).await.map_err(|e| {
-                io::Error::new(e.kind(), format!("could not reach proxy {proxy}: {e}"))
-            })?;
-            let _ = tcp.set_nodelay(true);
-            let mut request =
-                format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").into_bytes();
-            if let Some(auth) = &proxy.auth {
-                request.extend_from_slice(b"Proxy-Authorization: ");
-                request.extend_from_slice(auth.as_bytes());
-                request.extend_from_slice(b"\r\n");
-            }
-            request.extend_from_slice(b"\r\n");
-            tcp.write_all(&request).await?;
-            let code = read_connect_response(&mut tcp).await.map_err(|e| {
-                io::Error::new(
-                    e.kind(),
-                    format!("proxy {proxy} gave no usable CONNECT answer for {target}: {e}"),
-                )
-            })?;
-            if !(200..300).contains(&code) {
-                // The status code only: the reason phrase and headers are the proxy's text and may
-                // echo the credential we sent.
-                return Err(io::Error::new(
-                    io::ErrorKind::ConnectionRefused,
-                    format!("proxy {proxy} refused CONNECT {target} with status {code}"),
-                ));
-            }
+            let tcp = open_tunnel(proxy, &target).await?;
             // NOTE: Box::pin, as the SDK does: the handshake future is large.
             let (socket, _) = Box::pin(tokio_tungstenite::client_async_tls(url.as_str(), tcp))
                 .await
@@ -318,6 +294,68 @@ mod tunnel {
                 ),
             )
         })?
+    }
+
+    async fn open_tunnel(proxy: &HttpProxy, target: &str) -> io::Result<TcpStream> {
+        let mut tcp = dial(&proxy.host, proxy.port)
+            .await
+            .map_err(|e| io::Error::new(e.kind(), format!("could not reach proxy {proxy}: {e}")))?;
+        let _ = tcp.set_nodelay(true);
+        let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n").into_bytes();
+        if let Some(auth) = &proxy.auth {
+            request.extend_from_slice(b"Proxy-Authorization: ");
+            request.extend_from_slice(auth.as_bytes());
+            request.extend_from_slice(b"\r\n");
+        }
+        request.extend_from_slice(b"\r\n");
+        tcp.write_all(&request).await?;
+        let code = read_connect_response(&mut tcp).await.map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("proxy {proxy} gave no usable CONNECT answer for {target}: {e}"),
+            )
+        })?;
+        if !(200..300).contains(&code) {
+            // The status code only: the reason phrase and headers are the proxy's text and may
+            // echo the credential we sent.
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionRefused,
+                format!("proxy {proxy} refused CONNECT {target} with status {code}"),
+            ));
+        }
+        Ok(tcp)
+    }
+
+    /// Hosted Buzz requires an assertion in the TLS-protected upgrade, never in CONNECT.
+    /// The caller bounds the whole dial, upgrade and relay login with one deadline.
+    #[cfg(all(feature = "wallet", feature = "acp"))]
+    pub(crate) async fn authenticated_socket(
+        request: tokio_tungstenite::tungstenite::http::Request<()>,
+        config: tokio_tungstenite::tungstenite::protocol::WebSocketConfig,
+    ) -> Result<
+        tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
+        &'static str,
+    > {
+        let fail = "relay connection failed";
+        let url = Url::parse(&request.uri().to_string()).map_err(|_| fail)?;
+        if url.scheme() != "wss" || url.port().is_some() {
+            return Err(fail);
+        }
+        let host = url.host_str().ok_or(fail)?;
+        let stream = match ProxySettings::from_env().proxy_for(&url) {
+            Some(proxy) => open_tunnel(&proxy, &format!("{host}:443")).await,
+            None => TcpStream::connect((host, 443)).await,
+        }
+        .map_err(|_| fail)?;
+        let (ws, _) = Box::pin(tokio_tungstenite::client_async_tls_with_config(
+            request,
+            stream,
+            Some(config),
+            None,
+        ))
+        .await
+        .map_err(|_| "relay upgrade failed")?;
+        Ok(ws)
     }
 
     /// How long one proxy address gets before the next one is tried alongside it.
