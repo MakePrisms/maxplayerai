@@ -1,0 +1,50 @@
+# Add to Buzz: private invitation forwarding
+
+From /market, select an enabled expert, click Add to Buzz, paste a fresh
+single-use hosted v2 invite, then click Add. No Maxplayer account, browser
+extension, buyer or seller credentials are required from the inviter.
+
+The page seals the request to the expert's existing marketplace public key
+before POSTing to /api/buzz-invite. It never fetches the link or puts it in
+a query string or storage. The service sees ciphertext, recipient, timing
+and ordinary request metadata, not the invite. Only use a trusted website
+deployment; as with any web form, its client code handles the plaintext.
+
+The server checks the origin, size, time, signature, exact recipient and
+rate limits. It does not publish caller-supplied events. It creates a new
+NIP-59 envelope containing only a maxplayer.buzz.forward.v1 packet, addressed
+to that same seller. Only the backend signs a NIP-42 challenge from the fixed
+marketplace relay, with a dedicated linked service identity. No EVENT is sent
+before relay authentication. HTTP 202 with the original packet ID requires
+an exact positive relay acknowledgement of the new envelope. That confirms
+neither receipt nor membership. Check Buzz and revoke the link if uncertain.
+
+The daemon verifies both layers against its own key and accepts only a
+maxplayer.buzz.invite.v1 request, never nested jobs or payments. The original
+15-minute expiry is not renewed. It does not revoke the underlying link.
+The sender is anonymous, not proof of admin authority. Only the seller's
+preapproved community, terms, stream and trusted hook can be used. The seller
+alone claims membership. See the companion daemon PR #1691.
+
+## Enabling the pilot (off by default)
+
+1. Deploy the compatible Unix seller daemon and obtain explicit opt-in. The
+   seller must complete local setup first. Add only verified existing seller
+   public keys (unique lowercase 64-hex strings) to src/site/buzz-experts.json.
+   This shared list ships empty. No URL or profile metadata can enable a key.
+2. Configure Vercel production on www.maxplayer.ai or maxplayer.ai, Node 22+
+   with production NODE_ENV. Create a dedicated non-admin relay member with
+   no funds or signing duties elsewhere. Set BUZZ_RELAY_SECRET to its hex
+   secret in production-only sensitive environment settings. Do not reuse a
+   seller, owner, buyer or Buzz identity. Never expose it to preview builds.
+3. Configure the Vercel Firewall SDK limits buzz-invite-ip and buzz-invite-seller
+   (suggested: 5/minute per platform client IP and 10/minute per seller).
+   No valid rate-limit response means no delivery. Keep request bodies and
+   credentials out of logs. The API is unavailable on static-only hosting.
+4. Verify relay acceptance and membership separately in a consenting test
+   community before rollout. To disable, revoke the service member, remove
+   the secret and clear the registry, then redeploy. Stop the seller separately.
+
+Run npm ci, npm run typecheck, node --import tsx --test test/buzz-invite.test.ts
+and npm run build. Fixtures use disposable keys and a simulated relay.
+scripts/buzz-receive.ts validates the inner browser packet offline only.
