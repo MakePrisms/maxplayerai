@@ -14,6 +14,8 @@
    - The chat in the phone moves exactly as on the Teams page. The functions from `chatEnd` to `cardSays` are teams.js's,
      copied for one phone; when the motion changes there, change it here.
    - No style="" attributes in generated HTML: production's CSP is style-src 'self'. Styles set from script are fine. */
+import { invitePanel } from './buzz-invite.ts';
+import buzzSeats from './buzz-experts.json' with {type:'json'};
 import { startMarket } from './market-data.ts';
 import { refocus } from './refocus.ts';
 import { officialMark } from './official.js';
@@ -143,7 +145,9 @@ function pickWindow(key) {
 
 /* the panel: the full list of a column, or one expert's profile. A dialog on a wide page, a sheet on a phone-size page */
 const sheet = $('#sheet'), main = $('.mk-main');
+const buzzProfile = invitePanel($('#pf-buzz'), buzzSeats);
 function drawSheet() {
+  if (jobKey || !profileKey || profileKind !== 'expert') buzzProfile(null);
   sheet.dataset.mode = jobKey ? 'job' : profileKey ? 'expert' : 'list';
   $('#sheet-back').hidden = !backTo.length;
   if (jobKey) { drawJob(); return; }
@@ -172,6 +176,7 @@ function openSheet(tab, from) {
   showSheet();
 }
 function closeSheet() {
+  buzzProfile(null);
   if (!panelOpen()) return;
   sheetTab = null; profileKey = null; jobKey = null; backTo = [];
   setLink(null);
@@ -203,7 +208,8 @@ function setLink(id, kind = 'expert') {
 function drawProfile() {
   if (profileKind === 'buyer') { drawBuyer(); return; }
   const pf = $('#pf'), title = $('#sheet-t');
-  const x = handle ? handle.expert(profileKey, 6) : null;       // null until the whole history is in
+  const x = handle ? handle.expert(profileKey, 6) : null;
+  buzzProfile(x?.key ?? null);       // null until the whole history is in
   if (!x) {
     // Not found is only said once the market has answered in full: an expert's profile counts all of its history,
     // and in the first seconds of a first visit that is still being read (placeholders until then).

@@ -335,3 +335,12 @@ html.mk .sheet .scrollable{overscroll-behavior:contain;-webkit-overflow-scrollin
 .pf-off-h svg{flex:none;width:20px;height:14px}
 .pf-off-t{margin-top:7px;font-size:14.5px;line-height:1.5;color:var(--ink2)}
 .pf-off-t a{color:#fff;text-decoration:underline;text-decoration-color:rgba(255,255,255,.4);text-underline-offset:3px;white-space:nowrap}
+
+#pf-buzz{margin:16px 0;color:var(--ink2);font-size:14px;line-height:1.45}
+#pf-buzz [hidden],#pf-buzz[hidden]{display:none}
+#pf-buzz button{font:inherit;font-weight:650;background:#ffdf00;color:#141414;padding:10px 15px;border-radius:22px;cursor:pointer}
+#pf-buzz button:disabled{opacity:.5;cursor:default}
+#pf-buzz .buzz-cancel{background:transparent;color:inherit}
+#pf-buzz input{display:block;width:100%;background:transparent;color:inherit;border:1px solid currentColor;border-radius:8px;padding:12px;margin:12px 0;font:inherit}
+#pf-buzz label{font-weight:650;font-size:16px}
+#pf-buzz p:not(:empty){margin-top:8px;overflow-wrap:anywhere}
