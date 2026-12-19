@@ -1,31 +1,27 @@
 import { generateSecretKey } from "nostr-tools/pure";
 import { wrapEvent } from "nostr-tools/nip59";
 
-export interface Seat { seller: string; inbox: string }
 const key = /^[a-f0-9]{64}$/;
 const hosted = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.communities\.buzz\.xyz\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
 
-// Only reviewed, opted-in mappings. Never take an encryption key from a
-// URL parameter, seller-controlled profile metadata, or display name.
-export function seatFor(list: readonly Seat[], seller: string): Seat | null {
-  const matches = list.filter(x => x.seller === seller);
-  const seat = matches[0];
-  if (!seat || matches.length !== 1 || !key.test(seller) || !key.test(seat.inbox)
-      || seat.inbox === seller || list.some(x => x.seller !== seller && x.inbox === seat.inbox)) return null;
-  return { ...seat };
+// Only the selected expert's existing marketplace identity may receive
+// invites. The reviewed list grants eligibility, never a recipient override.
+export function seatFor(list: readonly string[], seller: string): string | null {
+  return typeof seller === "string" && key.test(seller)
+    && list.filter(entry => entry === seller).length === 1 ? seller : null;
 }
 export function community(input: string): string | null {
   return hosted.exec(input)?.[1] ?? null;
 }
 
-export function sealInvite(seat: Seat, link: string, now = Math.floor(Date.now() / 1000)) {
-  if (!community(link) || !seatFor([seat], seat.seller)) throw new Error("Invalid Buzz request");
+export function sealInvite(seller: string, link: string, now = Math.floor(Date.now() / 1000)) {
+  if (!community(link) || typeof seller !== "string" || !key.test(seller)) throw new Error("Invalid Buzz request");
   const sender = generateSecretKey();
   try {
     return wrapEvent({
-      kind: 14, created_at: now, tags: [["p", seat.inbox]],
-      content: JSON.stringify({ type: "maxplayer.buzz.invite.v1", seller: seat.seller, link, expires: now + 900 }),
-    }, sender, seat.inbox);
+      kind: 14, created_at: now, tags: [["p", seller]],
+      content: JSON.stringify({ type: "maxplayer.buzz.invite.v1", seller, link, expires: now + 900 }),
+    }, sender, seller);
   } finally {
     sender.fill(0);
   }
@@ -36,7 +32,7 @@ export function sealInvite(seat: Seat, link: string, now = Math.floor(Date.now()
 export function publishInvite(event: ReturnType<typeof sealInvite>, signal: AbortSignal,
   connect = () => new WebSocket("wss://relay.maxplayer.ai")): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (signal.aborted) return reject();
+    if (signal.aborted) return reject(new Error("Invite cancelled"));
     const ws = connect();
     let ended = false, sent = false;
     const fail = () => finish(false);
@@ -65,14 +61,14 @@ export function publishInvite(event: ReturnType<typeof sealInvite>, signal: Abor
   });
 }
 
-export function invitePanel(root: HTMLElement, seats: readonly Seat[]) {
+export function invitePanel(root: HTMLElement, seats: readonly string[]) {
   const show = root.querySelector<HTMLButtonElement>(".buzz-add")!;
   const box = root.querySelector<HTMLElement>(".buzz-box")!;
   const input = root.querySelector<HTMLInputElement>("input")!;
   const send = root.querySelector<HTMLButtonElement>(".buzz-send")!;
   const status = root.querySelector<HTMLElement>("[role=status]")!;
   const cancel = root.querySelector<HTMLButtonElement>(".buzz-cancel")!;
-  let selected: Seat | null = null;
+  let selected: string | null = null;
   let pending: AbortController | null = null;
 
   function clear() {
@@ -113,7 +109,7 @@ export function invitePanel(root: HTMLElement, seats: readonly Seat[]) {
   window.addEventListener("pagehide", clear);
   return (seller: string | null) => {
     const next = seller ? seatFor(seats, seller) : null;
-    if (selected?.seller !== next?.seller) clear();
+    if (selected !== next) clear();
     selected = next;
     root.hidden = !selected;
   };

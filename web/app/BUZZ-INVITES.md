@@ -1,25 +1,27 @@
 # Add to Buzz: private handoff pilot
 
-The expert panel on /market can send a short-lived request to a **dedicated**
-seller inbox. The pilot registry (src/site/buzz-experts.json) intentionally
-ships empty. No URL flag, seller-supplied metadata or unverified heartbeat
-can enable a recipient. Do not add a live entry until the seller opts in,
-control of both public keys has been verified, and their receiver is running.
-A row contains seller and inbox, two distinct 64-character lower-case hex
-public keys. Each seller and each inbox has exactly one mapping.
+The /market expert panel encrypts the request directly to the selected
+seller’s existing marketplace public key. No second key or service is needed.
+The pilot list (src/site/buzz-experts.json) is an empty JSON array. Each entry
+must be a unique lower-case 64-character hex seller public key. Neither
+profile metadata nor a URL can override the recipient. Only enable a seller
+after explicit opt-in and deployment of invite handling in the seller daemon.
 
 Only the selected expert gets the request. After a deliberate click the page
 publishes a NIP-59 gift wrap containing a kind-14 rumor, signed seal and a
-fresh throwaway sender. The relay sees the inbox public key and timing, not
+fresh throwaway sender. The relay sees the seller public key and timing, not
 the invite. The browser does not fetch the URL, put it in a query or write it
 to storage. Use only fresh single-use links; the invite bearer can join.
 The 15-minute request expiry **does not revoke the underlying Buzz link**.
 A matching relay OK does not establish receipt, community admission, or chat
 access. Revoke the invite in Buzz if delivery is uncertain.
 
-scripts/buzz-inbox.ts is the offline receiving contract, never a website
-entrypoint. The receiver should pass only bounded 1059 events for its own
-inbox, retain replay IDs until expiry, and never log payloads. The sender is
+The existing seller daemon subscribes to kind 1059 by seller public key.
+It does not yet handle Buzz requests. scripts/buzz-receive.ts is an offline
+reference only, not a website entrypoint. Never give the website a private key.
+The daemon should recognize maxplayer.buzz.invite.v1 separately from payments
+and jobs, verify the outer and inner recipients and request seller against its
+own key, retain replay IDs until expiry, and never log payloads. The sender is
 anonymous. A valid encrypted message is not proof of administrator identity
 or permission to claim, sign, open a URL, or accept terms. An operator must
 approve the exact hosted community and any required policy separately.
