@@ -9,7 +9,8 @@ after explicit opt-in and deployment of invite handling in the seller daemon.
 
 Only the selected expert gets the request. After a deliberate click the page
 publishes a NIP-59 gift wrap containing a kind-14 rumor, signed seal and a
-fresh throwaway sender. The relay sees the seller public key and timing, not
+fresh throwaway sender. Outer timestamps use Maxplayer’s three-minute
+window, not the library’s two-day window, so active sellers can receive them. The relay sees the seller public key and timing, not
 the invite. The browser does not fetch the URL, put it in a query or write it
 to storage. Use only fresh single-use links; the invite bearer can join.
 The 15-minute request expiry **does not revoke the underlying Buzz link**.

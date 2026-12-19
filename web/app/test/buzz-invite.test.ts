@@ -28,6 +28,7 @@ test("only canonical hosted Buzz v2 invites", () => {
 test("round trip without relay plaintext; wrong keys, expired and replayed requests fail closed",()=>{
   const wrapped=sealInvite(seller,link,now);
   assert.equal(wrapped.kind,1059);
+  assert.ok(wrapped.created_at <= now && wrapped.created_at > now - 180);
   assert.deepEqual(wrapped.tags,[["p",seller]]);
   assert.equal(verifyEvent(wrapped),true);
   assert.ok(!JSON.stringify(wrapped).includes("trial"));
