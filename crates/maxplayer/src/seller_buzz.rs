@@ -3,21 +3,48 @@ use maxplayer_core::direct_buzz::runtime::{self, Seller};
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 
+#[cfg(unix)]
 const USAGE:&str="Usage:
-  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
-  maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
+  maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin [--allow-unrestricted-owner]
+  maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory] [--allow-unrestricted-owner]
+  maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
-On Unix, approve saves a local 0600 grant and agent key for the normal seller daemon.
+Unix enroll permanently binds this seller to the owner and replaces prior grants.
+Pipe seller, owner, owner_signature (kind=27235) and session_token; no private keys.
+For a Desktop ownership proof array in owner_signature, explicitly pass --allow-unrestricted-owner
+on both enroll and approve. This proof has no expiry or kind limits and may authorize
+commands to your Buzz coding agents. Never share the proof.
+On Unix, approve saves a local 0600 grant and owner signature for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
-Buzz vault (owner, agent, grant) to approve. Restart the seller to apply or revoke.
+seller public hex (seller), grant and owner_signature to approve. Restart the seller to apply or revoke.
 Optional --thread-memory uses seller session history for the same author and thread
 (six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
-from a local vault, never paste them. Free answers only. Use a trusted text-only hook:
+from a local vault (seller, grant), never private keys. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
 
+#[cfg(not(unix))]
+const USAGE:&str="Usage:
+  maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
+  maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
+
+Enrollment and approval require Unix. Supply only seller public hex and grant via a private pipe.
+Never supply private keys. Use a trusted text-only hook; it runs as your OS user.";
+
+enum Command {
+    #[cfg(unix)]
+    Enroll {
+        home: PathBuf,
+        seller: String,
+        owner: String,
+        unrestricted: bool,
+    },
+    Local(Box<Options>),
+}
+
 struct Options {
+    home: PathBuf,
     slug: String,
     authority: String,
     seller: Option<Seller>,
@@ -25,24 +52,40 @@ struct Options {
     setup: Option<maxplayer_core::direct_buzz::join::Setup>,
 }
 
-fn parse(args: &[String]) -> Result<Options, &'static str> {
+fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut args = args.iter();
     let cmd = args.next().map(String::as_str).ok_or("missing command")?;
     let mut flags = std::collections::BTreeMap::new();
     let mut stdin = false;
     let mut memory = false;
     let mut adult = false;
+    #[cfg(unix)]
+    let mut bind = false;
+    #[cfg(unix)]
+    let mut unrestricted = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            #[cfg(unix)]
+            "--allow-unrestricted-owner"
+                if matches!(cmd, "enroll" | "approve") && !unrestricted =>
+            {
+                unrestricted = true
+            }
+            #[cfg(unix)]
+            "--confirm-owner-binding" if cmd == "enroll" && !bind => bind = true,
             "--thread-memory" if matches!(cmd, "serve" | "approve") && !memory => memory = true,
             "--confirm-18-plus" if cmd == "approve" && !adult => adult = true,
             "--credentials-stdin" if !stdin => stdin = true,
+            "--owner" if !cfg!(unix) || cmd != "enroll" => {
+                return Err("--owner is only for Unix enrollment");
+            }
             "--community"
             | "--relay-key"
             | "--agent"
             | "--handle"
             | "--channel"
             | "--home"
+            | "--owner"
             | "--seller"
             | "--accept-policy-version" => {
                 let value = args
@@ -59,6 +102,19 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
     if !stdin {
         return Err("missing --credentials-stdin");
     }
+    let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
+    #[cfg(unix)]
+    if cmd == "enroll" {
+        if !bind || flags.len() != 2 {
+            return Err("enrollment requires explicit owner binding");
+        }
+        return Ok(Command::Enroll {
+            unrestricted,
+            home,
+            seller: flags.remove("--seller").ok_or("missing --seller")?.clone(),
+            owner: flags.remove("--owner").ok_or("missing --owner")?.clone(),
+        });
+    }
     let slug = flags
         .remove("--community")
         .ok_or("missing --community")?
@@ -69,6 +125,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
         .clone();
     #[cfg(unix)]
     let mut setup = None;
+
     let seller = match cmd {
         "streams" if flags.is_empty() => None,
         #[cfg(unix)]
@@ -81,7 +138,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
                     .remove("--accept-policy-version")
                     .ok_or("missing policy acceptance")?
                     .clone(),
-                home: PathBuf::from(flags.remove("--home").ok_or("missing --home")?),
+                home: home.clone(),
                 hook: flags.remove("--agent").ok_or("missing --agent")?.clone(),
                 channel: flags
                     .remove("--channel")
@@ -89,32 +146,33 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
                     .clone(),
                 handle: flags.remove("--handle").ok_or("missing --handle")?.clone(),
                 age_confirmed: adult,
+                unrestricted,
                 thread_memory: memory,
             });
             None
         }
         "serve" => {
-            let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
             let channel = flags
                 .remove("--channel")
                 .ok_or("missing --channel")?
                 .clone();
             let handle = flags.remove("--handle").ok_or("missing --handle")?.clone();
             let name = flags.remove("--agent").ok_or("missing --agent")?;
-            Some(Seller::from_home(home, name, channel, handle)?.with_thread_memory(memory))
+            Some(Seller::from_home(home.clone(), name, channel, handle)?.with_thread_memory(memory))
         }
         _ => return Err("expected streams, serve or explicit approval with the options below"),
     };
     if !flags.is_empty() {
         return Err("unexpected option");
     }
-    Ok(Options {
+    Ok(Command::Local(Box::new(Options {
+        home,
         #[cfg(unix)]
         setup,
         slug,
         authority,
         seller,
-    })
+    })))
 }
 
 fn credentials(reader: impl Read) -> Result<Vec<u8>, &'static str> {
@@ -146,6 +204,33 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             return Err("use a vault pipe, not a terminal");
         }
         let input = credentials(std::io::stdin().lock())?;
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| "runtime startup failed")?;
+        let options = match options {
+            Command::Local(opts) => *opts,
+            #[cfg(unix)]
+            Command::Enroll {
+                home,
+                seller,
+                owner,
+                unrestricted,
+            } => {
+                rt.block_on(maxplayer_core::direct_buzz::join::enroll(
+                    &home,
+                    &seller,
+                    &owner,
+                    &input,
+                    unrestricted,
+                ))?;
+                let _ = writeln!(
+                    out,
+                    "Grant saved to buzz-enrollment.json in the seller home. Not yet approved or joined."
+                );
+                return Ok(());
+            }
+        };
         #[cfg(unix)]
         if let Some(setup) = options.setup {
             setup.install(&input)?;
@@ -155,13 +240,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             );
             return Ok(());
         }
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .map_err(|_| "runtime startup failed")?;
         rt.block_on(runtime::run(
             &options.slug,
             &options.authority,
+            &options.home,
             input,
             options.seller,
             out,
@@ -201,9 +283,46 @@ mod tests {
         args.push("--confirm-18-plus".into());
         assert!(parse(&args).is_err());
         args.extend(["--accept-policy-version".into(), "a".repeat(64)]);
-        assert!(parse(&args).unwrap().setup.is_some());
+        assert!(matches!(parse(&args),Ok(Command::Local(opts)) if opts.setup.is_some()));
         args.remove(args.iter().position(|s| s == "--confirm-18-plus").unwrap());
         assert!(parse(&args).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn explicit_binding_only() {
+        let mut args: Vec<_> =
+            "enroll --home dir --owner owner --seller seller --credentials-stdin"
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect();
+        assert!(parse(&args).is_err());
+        args.push("--confirm-owner-binding".into());
+        assert!(matches!(parse(&args), Ok(Command::Enroll { .. })));
+        args.push("--allow-unrestricted-owner".into());
+        assert!(matches!(
+            parse(&args),
+            Ok(Command::Enroll {
+                unrestricted: true,
+                ..
+            })
+        ));
+        args.push("--allow-unrestricted-owner".into());
+        assert!(parse(&args).is_err());
+        args.pop();
+        args.push("--confirm-owner-binding".into());
+        assert!(parse(&args).is_err());
+    }
+
+    #[test]
+    fn owner_is_enrollment_only() {
+        for cmd in ["streams", "serve", "approve"] {
+            assert!(matches!(
+                parse(&[cmd.into(), "--owner".into(), "key".into()]),
+                Err("--owner is only for Unix enrollment")
+            ));
+        }
+        assert_eq!(USAGE.contains("--owner"), cfg!(unix));
     }
 
     #[test]
@@ -214,7 +333,9 @@ mod tests {
             .collect();
         assert!(parse(&args).is_err());
         args.push("--credentials-stdin".into());
-        assert!(parse(&args).unwrap().seller.is_none());
+        assert!(parse(&args).is_err());
+        args.extend(["--home".into(), "dir".into()]);
+        assert!(matches!(parse(&args),Ok(Command::Local(opts)) if opts.seller.is_none()));
         args.push("--thread-memory".into());
         assert!(parse(&args).is_err());
         args.pop();

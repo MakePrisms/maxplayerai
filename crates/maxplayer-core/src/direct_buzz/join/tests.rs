@@ -1,5 +1,6 @@
 use super::*;
 use crate::{home, private_content::transport, seller_node::signer};
+use nostr_sdk::SecretKey;
 use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};
 use tempfile::tempdir;
 
@@ -14,12 +15,63 @@ fn setup(home: &Path, seller: PublicKey) -> Setup {
         hook: "test".into(),
         policy_version: "a".repeat(64),
         age_confirmed: true,
+        unrestricted: false,
         thread_memory: true,
     }
 }
-fn vault(owner: &Keys) -> Vec<u8> {
-    serde_json::to_vec(&json!({"owner":owner.secret_key().to_secret_hex(),"agent":Keys::generate().secret_key().to_secret_hex(),
+fn local_seller(root: &Path) -> PublicKey {
+    let h = home::bootstrap(root).unwrap();
+    PublicKey::from_hex(&home::public_key_hex(&h).unwrap()).unwrap()
+}
+
+fn vault(owner: &Keys, seller: PublicKey) -> Vec<u8> {
+    serde_json::to_vec(&json!({"seller":seller.to_hex(),"owner_signature":owner.sign_schnorr(&owner_message(seller,"kind=27235")).to_string(),
         "grant":{"issuer":"test","owner":owner.public_key().to_hex(),"token":"test"}})).unwrap()
+}
+
+#[test]
+fn approval_needs_existing_seller_and_external_owner_signature() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let owner = Keys::generate();
+    let other = Keys::generate().public_key();
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    assert!(setup(root, other).install(&vault(&owner, other)).is_err());
+    assert!(!root.join("key").exists());
+    let seller = local_seller(root);
+    assert!(setup(root, other).install(&vault(&owner, other)).is_err());
+    let mut bad: Value = serde_json::from_slice(&vault(&owner, seller)).unwrap();
+    bad["owner_signature"] = json!(
+        owner
+            .sign_schnorr(&owner_message(other, "kind=27235"))
+            .to_string()
+    );
+    assert!(
+        setup(root, seller)
+            .install(&serde_json::to_vec(&bad).unwrap())
+            .is_err()
+    );
+    for field in ["agent", "owner"] {
+        let mut old: Value = serde_json::from_slice(&vault(&owner, seller)).unwrap();
+        old[field] = json!("legacy secret");
+        assert!(
+            setup(root, seller)
+                .install(&serde_json::to_vec(&old).unwrap())
+                .is_err()
+        );
+    }
+    assert!(!root.join(FILE).exists());
+    let a = install(root, seller);
+    assert_eq!(a.credentials.seller, seller.to_hex());
+    assert!(
+        !fs::read_to_string(root.join(FILE))
+            .unwrap()
+            .contains(fs::read_to_string(root.join("key")).unwrap().trim())
+    );
 }
 fn install(root: &Path, seller: PublicKey) -> Approval {
     fs::write(
@@ -28,7 +80,7 @@ fn install(root: &Path, seller: PublicKey) -> Approval {
     )
     .unwrap();
     let owner = Keys::generate();
-    let input = vault(&owner);
+    let input = vault(&owner, seller);
     setup(root, seller).install(&input).unwrap();
     assert!(
         !fs::read_to_string(root.join(FILE))
@@ -50,14 +102,14 @@ fn invite() -> Invite {
 fn only_local_private_approval_can_select_a_community() {
     let dir = tempdir().unwrap();
     let root = dir.path();
-    let seller = Keys::generate().public_key();
+    let seller = local_seller(dir.path());
     let mut a = install(root, seller);
     assert!(a.validate(root, seller).is_ok());
     assert!(a.validate(root, Keys::generate().public_key()).is_err());
     a.age_confirmed = false;
     assert!(a.validate(root, seller).is_err());
     a.age_confirmed = true;
-    a.credentials.agent = Keys::generate().secret_key().to_secret_hex();
+    a.credentials.seller = Keys::generate().public_key().to_hex();
     assert!(a.validate(root, seller).is_err());
     fs::set_permissions(root.join(FILE), fs::Permissions::from_mode(0o644)).unwrap();
     assert!(approval(root).is_err());
@@ -187,7 +239,7 @@ impl Api for Mock {
 #[tokio::test]
 async fn policy_before_consent_and_membership_binding() {
     let dir = tempdir().unwrap();
-    let a = install(dir.path(), Keys::generate().public_key());
+    let a = install(dir.path(), local_seller(dir.path()));
     let mut api = Mock::new();
     let mut i = invite();
     i.slug = "other".into();
@@ -220,10 +272,10 @@ async fn policy_before_consent_and_membership_binding() {
 #[test]
 fn restart_never_redeems_a_used_code_or_rejoins_after_success() {
     let dir = tempdir().unwrap();
-    let seller = Keys::generate().public_key();
+    let seller = local_seller(dir.path());
     let a = install(dir.path(), seller);
-    let (keys, _) = a.validate(dir.path(), seller).unwrap();
-    let open = || Ledger::open(dir.path(), &a, &keys).unwrap();
+    a.validate(dir.path(), seller).unwrap();
+    let open = || Ledger::open(dir.path(), &a).unwrap();
     let t = now();
     let mut i = invite();
     open().reserve(&i, t).unwrap().unwrap();
@@ -244,10 +296,10 @@ async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
     let actor = signer::spawn(&h).unwrap();
     let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
     let a = install(dir.path(), seller);
-    let (keys, _) = a.validate(dir.path(), seller).unwrap();
+    a.validate(dir.path(), seller).unwrap();
     let sender = Keys::generate();
     let api = Mock::new();
-    let ledger = Ledger::open(dir.path(), &a, &keys).unwrap();
+    let ledger = Ledger::open(dir.path(), &a).unwrap();
     let (tx, mut rx) = mpsc::channel(8);
     tx.send(
         transport::wrap(&sender, seller, "not an invite".into())
@@ -328,4 +380,90 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
             assert!(done.await.is_err());
         })
         .await;
+}
+
+#[tokio::test]
+async fn enrollment_preflight_and_no_overwrite_before_dispatch() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = local_seller(root);
+    let owner = Keys::generate();
+    let public = owner.public_key().to_hex();
+    let path = root.join("buzz-enrollment.json");
+    let input = |key: PublicKey| {
+        serde_json::to_vec(&json!({
+            "owner":public, "seller":seller.to_hex(), "session_token":"test",
+            "owner_signature":owner.sign_schnorr(&owner_message(key,"kind=27235")).to_string()
+        }))
+        .unwrap()
+    };
+    assert!(
+        enroll(
+            root,
+            &seller.to_hex(),
+            &public,
+            &input(owner.public_key()),
+            false
+        )
+        .await
+        .is_err()
+    );
+    assert!(!path.exists());
+    fs::write(&path, "existing").unwrap();
+    assert_eq!(
+        enroll(root, &seller.to_hex(), &public, &input(seller), false).await,
+        Err("cannot create buzz-enrollment.json; never overwrites")
+    );
+    assert_eq!(fs::read_to_string(path).unwrap(), "existing");
+}
+
+#[test]
+fn desktop_approval_requires_explicit_consent_and_preserves_tag() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = local_seller(root);
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    let owner = Keys::generate();
+    let public = owner.public_key().to_hex();
+    let tag = json!([
+        "auth",
+        public,
+        "",
+        owner.sign_schnorr(&owner_message(seller, "")).to_string()
+    ]);
+    let mut v: Value = serde_json::from_slice(&vault(&owner, seller)).unwrap();
+    v["owner_signature"] = tag.clone();
+    let data = serde_json::to_vec(&v).unwrap();
+    assert!(setup(root, seller).install(&data).is_err());
+    let mut setup = setup(root, seller);
+    setup.unrestricted = true;
+    setup.install(&data).unwrap();
+    let mut saved = approval(root).unwrap();
+    assert!(saved.validate(root, seller).is_ok());
+    assert_eq!(saved.owner_signature.tag(&public), tag);
+    saved.unrestricted = false;
+    assert!(saved.validate(root, seller).is_err());
+}
+
+#[test]
+fn full_hosted_policy_fits_but_other_join_responses_stay_small() {
+    let mut document = Vec::new();
+    for chunk in vec![b'p'; 111_636].chunks(8192) {
+        Step::Policy.append_response(&mut document, chunk).unwrap();
+    }
+    assert_eq!(document.len(), 111_636);
+    document.resize(256 * 1024, 0);
+    assert!(Step::Policy.append_response(&mut document, &[0]).is_err());
+    assert_eq!(document.len(), 256 * 1024);
+    for step in [Step::Accept, Step::Claim] {
+        let mut bytes = Vec::new();
+        step.append_response(&mut bytes, &vec![0; 64 * 1024])
+            .unwrap();
+        assert!(step.append_response(&mut bytes, &[1]).is_err());
+        assert_eq!(bytes.len(), 64 * 1024);
+    }
 }

@@ -7,7 +7,7 @@ use super::{
 };
 use crate::seller_node::signer::SignerHandle;
 use nostr_sdk::{
-    prelude::{Event, Keys, PublicKey, SecretKey, Timestamp},
+    prelude::{Event, Keys, PublicKey, Timestamp},
     secp256k1::{Message, Secp256k1, schnorr::Signature},
 };
 use serde::{Deserialize, Serialize};
@@ -120,46 +120,83 @@ struct Approval {
     hook: String,
     policy_version: String,
     age_confirmed: bool,
+    #[serde(default)]
+    unrestricted: bool,
     thread_memory: bool,
     credentials: Credentials,
-    owner_signature: String,
+    owner_signature: OwnerProof,
 }
 
-fn owner_message(keys: &Keys) -> Message {
+// The restricted format is a bare signature. Desktop emits a complete
+// four-string NIP-OA tag. Never infer a broader scope by retrying verification.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(super) enum OwnerProof {
+    Restricted(String),
+    Desktop([String; 4]),
+}
+
+impl OwnerProof {
+    pub(super) fn check_mode(&self, unrestricted: bool) -> Result<()> {
+        if matches!(self, Self::Desktop(_)) != unrestricted {
+            return Err("owner proof must match --allow-unrestricted-owner (Desktop proof only)");
+        }
+        Ok(())
+    }
+
+    pub(super) fn tag(&self, owner: &str) -> Value {
+        match self {
+            Self::Restricted(sig) => json!(["auth", owner, "kind=27235", sig]),
+            Self::Desktop(tag) => json!(tag),
+        }
+    }
+
+    pub(super) fn verify(&self, owner: PublicKey, seller: PublicKey) -> Result<()> {
+        let (conditions, signature) = match self {
+            Self::Restricted(sig) => ("kind=27235", sig),
+            Self::Desktop([name, key, scope, sig])
+                if name == "auth" && key == &owner.to_hex() && scope.is_empty() =>
+            {
+                ("", sig)
+            }
+            _ => return Err(INVALID),
+        };
+        if owner == seller {
+            return Err(INVALID);
+        }
+        let sig: Signature = signature.parse().map_err(|_| INVALID)?;
+        Secp256k1::verification_only()
+            .verify_schnorr(
+                &sig,
+                &owner_message(seller, conditions),
+                &owner.xonly().map_err(|_| INVALID)?,
+            )
+            .map_err(|_| INVALID)
+    }
+}
+fn owner_message(seller: PublicKey, conditions: &str) -> Message {
     Message::from_digest(
-        Sha256::digest(format!("nostr:agent-auth:{}:", keys.public_key().to_hex())).into(),
+        Sha256::digest(format!("nostr:agent-auth:{}:{conditions}", seller.to_hex())).into(),
     )
 }
 
 impl Approval {
-    fn validate(&self, home: &Path, seller: PublicKey) -> Result<(Keys, Seller)> {
+    fn validate(&self, home: &Path, seller: PublicKey) -> Result<Seller> {
         identity::host(&self.community)?;
         PublicKey::from_hex(&self.relay_key).map_err(|_| INVALID)?;
-        let keys = Keys::new(SecretKey::from_hex(&self.credentials.agent).map_err(|_| INVALID)?);
-        let grant = &self.credentials.grant;
-        let owner = PublicKey::from_hex(&grant.owner).map_err(|_| INVALID)?;
+        self.credentials.validate(seller)?;
+        let owner = PublicKey::from_hex(&self.credentials.grant.owner).map_err(|_| INVALID)?;
         if !self.age_confirmed
             || self.seller != seller.to_hex()
             || self.policy_version.len() != 64
             || !self.policy_version.bytes().all(|b| b.is_ascii_hexdigit())
-            || grant.token.is_empty()
-            || grant.issuer.is_empty()
-            || owner == keys.public_key()
-            || keys.public_key() == seller
-            || owner == seller
         {
             return Err(INVALID);
         }
-        let sig: Signature = self.owner_signature.parse().map_err(|_| INVALID)?;
-        Secp256k1::verification_only()
-            .verify_schnorr(
-                &sig,
-                &owner_message(&keys),
-                &owner.xonly().map_err(|_| INVALID)?,
-            )
-            .map_err(|_| INVALID)?;
+        self.owner_signature.check_mode(self.unrestricted)?;
+        self.owner_signature.verify(owner, seller)?;
         Stream::new(
-            keys.public_key(),
+            seller,
             Uuid::parse_str(&self.channel).map_err(|_| INVALID)?,
             &self.handle,
         )
@@ -171,16 +208,45 @@ impl Approval {
             self.handle.clone(),
         )?
         .with_thread_memory(self.thread_memory);
-        Ok((keys, seller))
+        Ok(seller)
     }
+}
+
+/// Explicit operator action, separate from accepting terms or joining.
+/// Reserve the output before making a potentially irreversible request.
+pub async fn enroll(
+    home: &Path,
+    seller: &str,
+    owner: &str,
+    input: &[u8],
+    unrestricted: bool,
+) -> Result<()> {
+    let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
+    if signer.public_key_hex() != seller {
+        return Err(INVALID);
+    }
+    let request = identity::Enrollment::prepare(input, owner, &signer, unrestricted).await?;
+    let path = home.join("buzz-enrollment.json");
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(|_| "cannot create buzz-enrollment.json; never overwrites")?;
+    // After dispatch, never assume the grant was not issued, even after
+    // an HTTP error. Keep the reservation to prevent a blind second exchange.
+    let vault = request.exchange().await.map_err(|_| "enrollment uncertain; inspect --home/buzz-enrollment.json and check Builderlab grant state before retrying")?;
+    file.write_all(&vault)
+        .and_then(|_| file.sync_all())
+        .map_err(|_| "grant issued but could not save --home/buzz-enrollment.json")
 }
 
 // One-time setup from the operator's vault. Never persist the owner's secret.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Vault {
-    owner: String,
-    agent: String,
+    owner_signature: OwnerProof,
+    seller: String,
     grant: identity::Grant,
 }
 
@@ -196,12 +262,13 @@ pub struct Setup {
     pub thread_memory: bool,
     pub seller: String,
     pub age_confirmed: bool,
+    pub unrestricted: bool,
 }
 impl Setup {
     pub fn install(self, input: &[u8]) -> Result<()> {
         let vault: Vault = serde_json::from_slice(input).map_err(|_| INVALID)?;
-        let owner = Keys::new(SecretKey::from_hex(&vault.owner).map_err(|_| INVALID)?);
-        let agent = Keys::new(SecretKey::from_hex(&vault.agent).map_err(|_| INVALID)?);
+        let seller =
+            crate::seller_node::signer::existing_public_key(&self.home).map_err(|_| INVALID)?;
         let approval = Approval {
             seller: self.seller,
             community: self.community,
@@ -211,17 +278,15 @@ impl Setup {
             hook: self.hook,
             policy_version: self.policy_version,
             age_confirmed: self.age_confirmed,
+            unrestricted: self.unrestricted,
             thread_memory: self.thread_memory,
             credentials: Credentials {
-                agent: vault.agent,
+                seller: vault.seller,
                 grant: vault.grant,
             },
-            owner_signature: owner.sign_schnorr(&owner_message(&agent)).to_string(),
+            owner_signature: vault.owner_signature,
         };
-        approval.validate(
-            &self.home,
-            PublicKey::from_hex(&approval.seller).map_err(|_| INVALID)?,
-        )?;
+        approval.validate(&self.home, seller)?;
         let data = serde_json::to_vec(&approval).map_err(|_| INVALID)?;
         let mut file = OpenOptions::new()
             .write(true)
@@ -241,6 +306,22 @@ enum Step {
     Claim,
 }
 impl Step {
+    fn response_limit(&self) -> usize {
+        match self {
+            // Hosted policies include full terms and privacy documents.
+            Self::Policy => 256 * 1024,
+            Self::Accept | Self::Claim => 64 * 1024,
+        }
+    }
+
+    fn append_response(&self, bytes: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+        if bytes.len().saturating_add(chunk.len()) > self.response_limit() {
+            return Err(FAILED);
+        }
+        bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
     fn path(&self) -> &'static str {
         match self {
             Self::Policy => "join-policy",
@@ -257,13 +338,17 @@ struct Hosted<'a> {
     client: reqwest::Client,
     host: String,
     approval: &'a Approval,
-    keys: &'a Keys,
+    signer: &'a SignerHandle,
 }
 impl Api for Hosted<'_> {
     async fn check_grant(&self) -> Result<()> {
-        identity::mint(self.keys, &self.approval.credentials.grant, &self.host)
-            .await
-            .map(|_| ())
+        identity::mint(
+            self.signer,
+            &self.approval.credentials.grant,
+            &self.approval.community,
+        )
+        .await
+        .map(|_| ())
     }
     async fn request(&self, step: Step, body: Option<Value>) -> Result<Value> {
         let url = format!("https://{}/api/{}", self.host, step.path());
@@ -275,14 +360,15 @@ impl Api for Hosted<'_> {
                 .post(&url)
                 .header("Content-Type", "application/json");
             if matches!(step, Step::Claim) {
-                let tag = json!([
-                    "auth",
-                    self.approval.credentials.grant.owner,
-                    "",
-                    self.approval.owner_signature
-                ]);
+                let tag = self
+                    .approval
+                    .owner_signature
+                    .tag(&self.approval.credentials.grant.owner);
                 req = req
-                    .header("Authorization", identity::proof(self.keys, &url, &body)?)
+                    .header(
+                        "Authorization",
+                        identity::claim(self.signer, &self.approval.community, &body).await?,
+                    )
                     .header("x-auth-tag", tag.to_string());
             }
             req = req.body(body);
@@ -293,10 +379,7 @@ impl Api for Hosted<'_> {
         }
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await.map_err(|_| FAILED)? {
-            if bytes.len() + chunk.len() > 65536 {
-                return Err(FAILED);
-            }
-            bytes.extend_from_slice(&chunk);
+            step.append_response(&mut bytes, &chunk)?;
         }
         serde_json::from_slice(&bytes).map_err(|_| FAILED)
     }
@@ -365,7 +448,7 @@ struct Ledger {
     scope: String,
 }
 impl Ledger {
-    fn open(home: &Path, a: &Approval, keys: &Keys) -> Result<Self> {
+    fn open(home: &Path, a: &Approval) -> Result<Self> {
         let db = rusqlite::Connection::open(home.join("buzz-joins.sqlite3")).map_err(|_| FAILED)?;
         db.busy_timeout(Duration::ZERO).map_err(|_| FAILED)?;
         db.execute_batch("CREATE TABLE IF NOT EXISTS joins(scope TEXT, digest TEXT, ts INTEGER, joined INTEGER DEFAULT 0, PRIMARY KEY(scope,digest))").map_err(|_|FAILED)?;
@@ -373,10 +456,7 @@ impl Ledger {
             db,
             scope: format!(
                 "{}:{}:{}:{}",
-                a.seller,
-                a.community,
-                a.relay_key,
-                keys.public_key()
+                a.seller, a.community, a.relay_key, a.credentials.seller
             ),
         })
     }
@@ -495,9 +575,9 @@ async fn await_membership(
 async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Event>) -> Result<()> {
     let a = approval(&home)?;
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
-    let (keys, _) = a.validate(&home, seller)?;
+    a.validate(&home, seller)?;
     let host = identity::host(&a.community)?;
-    let ledger = Ledger::open(&home, &a, &keys)?;
+    let ledger = Ledger::open(&home, &a)?;
     if !ledger.joined()? {
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -509,7 +589,7 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
             client,
             host,
             approval: &a,
-            keys: &keys,
+            signer: &signer,
         };
         eprintln!("seller buzz: waiting for an approved community invitation");
         await_membership(&api, &a, &ledger, &signer, &mut rx).await?;
@@ -519,15 +599,15 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
     }
     drop(rx);
     drop(ledger);
-    let input = serde_json::to_vec(&a.credentials).map_err(|_| INVALID)?;
     let mut wait = 5;
     loop {
-        let (_, listener) = a.validate(&home, seller)?;
+        let listener = a.validate(&home, seller)?;
         let start = std::time::Instant::now();
-        let _ = runtime::run(
+        let _ = runtime::run_signed(
             &a.community,
             &a.relay_key,
-            input.clone(),
+            &a.credentials,
+            signer.clone(),
             Some(listener),
             &mut std::io::stderr(),
         )
