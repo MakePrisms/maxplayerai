@@ -1,10 +1,22 @@
 use super::*;
-use nostr_sdk::prelude::{EventBuilder, Kind, Tag};
+use nostr_sdk::prelude::{EventBuilder, Keys, Kind, Tag};
 use tokio::io::DuplexStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
 
 const ROOM: &str = "ecba5f2b-0300-4399-8f84-12143aade419";
 type Socket = WebSocketStream<DuplexStream>;
+
+fn local_signer() -> (SignerHandle, PublicKey) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = crate::home::bootstrap(dir.path()).unwrap();
+    let signer = signer::existing(dir.path()).unwrap();
+    assert_eq!(
+        signer.public_key_hex(),
+        crate::home::public_key_hex(&home).unwrap()
+    );
+    let key = PublicKey::from_hex(signer.public_key_hex()).unwrap();
+    (signer, key)
+}
 
 async fn pair() -> (Socket, Socket) {
     let (a, b) = tokio::io::duplex(128 * 1024);
@@ -22,7 +34,7 @@ fn signed(k: &Keys, kind: u16, text: &str, tags: &[&[&str]]) -> Event {
 #[tokio::test]
 async fn challenge_auth_is_bound_to_agent_and_exact_relay() {
     let (mut a, mut b) = pair().await;
-    let keys = Keys::generate();
+    let (signer, key) = local_signer();
     let relay = "wss://example.communities.buzz.xyz";
     let server = async {
         send(&mut b, json!(["AUTH", "challenge-1"])).await.unwrap();
@@ -30,12 +42,12 @@ async fn challenge_auth_is_bound_to_agent_and_exact_relay() {
         assert_eq!(m[0], "AUTH");
         let e: Event = serde_json::from_value(m[1].clone()).unwrap();
         e.verify().unwrap();
-        assert_eq!(e.pubkey, keys.public_key());
+        assert_eq!(e.pubkey, key);
         assert_eq!(e.kind.as_u16(), 22242);
         assert!(has(&e, "relay", relay) && has(&e, "challenge", "challenge-1"));
         send(&mut b, json!(["OK", e.id, true, ""])).await.unwrap();
     };
-    let (r, ()) = tokio::join!(identity::authenticate(&mut a, &keys, relay), server);
+    let (r, ()) = tokio::join!(identity::authenticate(&mut a, &signer, "example"), server);
     r.unwrap();
 }
 
@@ -111,14 +123,14 @@ async fn local_hook_smoke() {
 #[cfg(unix)]
 async fn exercise_relay(hook: Option<String>, memory: bool) {
     let (a, mut b) = pair().await;
-    let keys = Keys::generate();
+    let (signer, key) = local_signer();
     let relay = Keys::generate();
     let user = Keys::generate();
-    let agent = keys.public_key().to_hex();
-    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let agent = key.to_hex();
+    let stream = Stream::new(key, ROOM.parse().unwrap(), "expert").unwrap();
     let mut session = Session {
         ws: a,
-        keys,
+        signer,
         authority: relay.public_key(),
         stream: Some(stream),
         pending: VecDeque::new(),
@@ -258,12 +270,12 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
 #[tokio::test]
 async fn roster_requires_pinned_authority() {
     let (a, mut b) = pair().await;
-    let keys = Keys::generate();
-    let agent = keys.public_key().to_hex();
-    let stream = Stream::new(keys.public_key(), ROOM.parse().unwrap(), "expert").unwrap();
+    let (signer, key) = local_signer();
+    let agent = key.to_hex();
+    let stream = Stream::new(key, ROOM.parse().unwrap(), "expert").unwrap();
     let mut session = Session {
         ws: a,
-        keys,
+        signer,
         authority: Keys::generate().public_key(),
         stream: Some(stream),
         pending: VecDeque::new(),

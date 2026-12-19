@@ -1,10 +1,12 @@
 //! Hosted Buzz only. Never follow a redirect with a grant or a relay assertion.
+use super::Question;
 use super::runtime::{Result, receive, send};
+use crate::seller_node::signer::SignerHandle;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use nostr_sdk::prelude::{EventBuilder, Keys, Kind, PublicKey, SecretKey, Tag, Timestamp};
+use nostr_sdk::prelude::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -27,7 +29,7 @@ const AUTH: &str = "relay authentication failed";
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Credentials {
-    pub(super) agent: String,
+    pub(super) seller: String,
     pub(super) grant: Grant,
 }
 #[derive(Deserialize, Serialize)]
@@ -94,7 +96,121 @@ fn check(data: &Value, grant: &Grant, agent: &str, host: &str, now: u64) -> Resu
     Ok(token.to_owned())
 }
 
-pub(super) fn proof(keys: &Keys, url: &str, body: &str) -> Result<String> {
+impl Credentials {
+    pub(super) fn validate(&self, seller: PublicKey) -> Result<()> {
+        let bad = "invalid Buzz seller grant";
+        let owner = PublicKey::from_hex(&self.grant.owner).map_err(|_| bad)?;
+        if self.seller != seller.to_hex()
+            || owner == seller
+            || self.grant.owner != owner.to_hex()
+            || self.grant.token.trim().is_empty()
+            || self.grant.issuer.trim().is_empty()
+        {
+            return Err(bad);
+        }
+        Ok(())
+    }
+}
+
+// Only this module can construct signing commands. There is no raw event,
+// caller-selected URL, tag list, kind, timestamp or digest interface.
+pub(crate) struct Request(Operation);
+enum Operation {
+    Assertion(String),
+    #[cfg(unix)]
+    Claim {
+        slug: String,
+        body: String,
+    },
+    Challenge {
+        slug: String,
+        value: String,
+    },
+    Reply {
+        channel: uuid::Uuid,
+        question: Question,
+        text: String,
+    },
+}
+
+fn assertion_body(seller: &str, name: &str) -> String {
+    json!({"nostr_pubkey":seller,"relay_url":format!("wss://{name}")}).to_string()
+}
+
+impl Request {
+    pub(crate) fn sign(self, keys: &Keys) -> Result<Event> {
+        match self.0 {
+            Operation::Assertion(slug) => proof(
+                keys,
+                ENDPOINT,
+                &assertion_body(&keys.public_key().to_hex(), &host(&slug)?),
+            ),
+            #[cfg(unix)]
+            Operation::Claim { slug, body } => {
+                if body.len() > 65536 {
+                    return Err(HTTP);
+                }
+                proof(
+                    keys,
+                    &format!("https://{}/api/invites/claim", host(&slug)?),
+                    &body,
+                )
+            }
+            Operation::Challenge { slug, value } => {
+                if value.is_empty() || value.len() > 4096 {
+                    return Err(AUTH);
+                }
+                let relay = format!("wss://{}", host(&slug)?);
+                EventBuilder::new(Kind::from(22242u16), "")
+                    .tags([
+                        Tag::parse(["relay", &relay]).map_err(|_| AUTH)?,
+                        Tag::parse(["challenge", &value]).map_err(|_| AUTH)?,
+                    ])
+                    .sign_with_keys(keys)
+                    .map_err(|_| AUTH)
+            }
+            Operation::Reply {
+                channel,
+                question,
+                text,
+            } => {
+                if channel != question.channel {
+                    return Err("wrong Buzz channel");
+                }
+                question.reply(keys, &text).ok_or("invalid hook reply")
+            }
+        }
+    }
+}
+
+pub(super) async fn reply(
+    signer: &SignerHandle,
+    channel: uuid::Uuid,
+    question: &Question,
+    text: &str,
+) -> Result<Event> {
+    signer
+        .buzz_sign(Request(Operation::Reply {
+            channel,
+            question: question.clone(),
+            text: text.into(),
+        }))
+        .await
+}
+
+#[cfg(unix)]
+pub(super) async fn claim(signer: &SignerHandle, slug: &str, body: &str) -> Result<String> {
+    encode(
+        signer
+            .buzz_sign(Request(Operation::Claim {
+                slug: slug.into(),
+                body: body.into(),
+            }))
+            .await?,
+    )
+}
+
+fn proof(keys: &Keys, url: &str, body: &str) -> Result<Event> {
     let hash = hex::encode(Sha256::digest(body.as_bytes()));
     let mut bytes = [0; 32];
     getrandom::fill(&mut bytes).map_err(|_| HTTP)?;
@@ -113,14 +229,23 @@ pub(super) fn proof(keys: &Keys, url: &str, body: &str) -> Result<String> {
         .tags(tags)
         .sign_with_keys(keys)
         .map_err(|_| HTTP)?;
+    Ok(proof)
+}
+
+fn encode(proof: Event) -> Result<String> {
     let encoded = STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| HTTP)?);
     Ok(format!("Nostr {encoded}"))
 }
 
-pub(super) async fn mint(keys: &Keys, grant: &Grant, host: &str) -> Result<String> {
-    let agent = keys.public_key().to_hex();
-    let body = json!({"nostr_pubkey":agent,"relay_url":format!("wss://{host}")}).to_string();
-    let authorization = proof(keys, ENDPOINT, &body)?;
+pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Result<String> {
+    let host = host(slug)?;
+    let agent = signer.public_key_hex();
+    let body = assertion_body(agent, &host);
+    let authorization = encode(
+        signer
+            .buzz_sign(Request(Operation::Assertion(slug.into())))
+            .await?,
+    )?;
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
@@ -149,16 +274,16 @@ pub(super) async fn mint(keys: &Keys, grant: &Grant, host: &str) -> Result<Strin
     check(
         &serde_json::from_slice(&buf).map_err(|_| INVALID)?,
         grant,
-        &agent,
-        host,
+        agent,
+        &host,
         Timestamp::now().as_secs(),
     )
 }
 
 pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
-    keys: &Keys,
-    relay: &str,
+    signer: &SignerHandle,
+    slug: &str,
 ) -> Result<()> {
     let mut pending = None;
     loop {
@@ -169,13 +294,12 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
                     .as_str()
                     .filter(|s| !s.is_empty() && s.len() <= 4096)
                     .ok_or(AUTH)?;
-                let event = EventBuilder::new(Kind::from(22242u16), "")
-                    .tags([
-                        Tag::parse(["relay", relay]).map_err(|_| AUTH)?,
-                        Tag::parse(["challenge", challenge]).map_err(|_| AUTH)?,
-                    ])
-                    .sign_with_keys(keys)
-                    .map_err(|_| AUTH)?;
+                let event = signer
+                    .buzz_sign(Request(Operation::Challenge {
+                        slug: slug.into(),
+                        value: challenge.into(),
+                    }))
+                    .await?;
                 pending = Some(event.id.to_hex());
                 send(ws, json!(["AUTH", event])).await?;
             }
@@ -189,19 +313,13 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 }
 
 pub(super) async fn connect(
-    host: &str,
-    input: Vec<u8>,
-) -> Result<(Keys, WebSocketStream<MaybeTlsStream<TcpStream>>)> {
-    let bad = "invalid credentials; expected an enrolled agent and grant";
-    let creds = serde_json::from_slice::<Credentials>(&input).map_err(|_| bad)?;
-    drop(input);
-    let keys = Keys::new(SecretKey::from_hex(&creds.agent).map_err(|_| bad)?);
-    drop(creds.agent);
-    PublicKey::from_hex(&creds.grant.owner).map_err(|_| bad)?;
-    if creds.grant.token.is_empty() || creds.grant.issuer.is_empty() {
-        return Err(bad);
-    }
-    let jwt = mint(&keys, &creds.grant, host).await?;
+    slug: &str,
+    signer: &SignerHandle,
+    creds: &Credentials,
+) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
+    let host = host(slug)?;
+    creds.validate(PublicKey::from_hex(signer.public_key_hex()).map_err(|_| AUTH)?)?;
+    let jwt = mint(signer, &creds.grant, slug).await?;
     let relay = format!("wss://{host}");
     let mut request = relay.as_str().into_client_request().map_err(|_| AUTH)?;
     let mut header = HeaderValue::from_str(&format!("Bearer {jwt}")).map_err(|_| INVALID)?;
@@ -214,8 +332,8 @@ pub(super) async fn connect(
         .max_message_size(Some(2 << 20));
     timeout(Duration::from_secs(25), async {
         let mut ws = crate::relay_transport::authenticated_socket(request, config).await?;
-        authenticate(&mut ws, &keys, &relay).await?;
-        Ok((keys, ws))
+        authenticate(&mut ws, signer, slug).await?;
+        Ok(ws)
     })
     .await
     .map_err(|_| "relay login timed out")?

@@ -1,9 +1,12 @@
 //! One foreground seller, one pinned community and one operator-selected stream.
 //! No buyer, wallet, files, history fetches, or implicit opt-in from marketplace settings.
 use super::{Question, Stream, identity};
-use crate::hook;
+use crate::{
+    hook,
+    seller_node::signer::{self, SignerHandle},
+};
 use futures_util::{SinkExt, StreamExt};
-use nostr_sdk::prelude::{Event, EventId, Keys, PublicKey, Timestamp};
+use nostr_sdk::prelude::{Event, EventId, PublicKey, Timestamp};
 use rusqlite::{Connection, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -180,7 +183,7 @@ impl ThreadMemory {
 
 struct Session<S> {
     ws: WebSocketStream<S>,
-    keys: Keys,
+    signer: SignerHandle,
     authority: PublicKey,
     since: u64,
     stream: Option<Stream>,
@@ -220,7 +223,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let roster = format!("r{}", self.serial);
         let channels = format!("c{}", self.serial);
         let signer = self.authority.to_hex();
-        let me = self.keys.public_key().to_hex();
+        let me = self.signer.public_key_hex();
         send(
             &mut self.ws,
             json!(["REQ",roster,{"authors":[signer],"kinds":[13534],"limit":1}]),
@@ -318,8 +321,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     }
     async fn listen(&mut self, serve: Seller, out: &mut dyn Write) -> Result<()> {
         self.access().await?;
-        let stream = self.stream.as_ref().ok_or(DENIED)?;
-        send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[stream.channel.to_string()],"#p":[self.keys.public_key().to_hex()],"since":self.since}])).await?;
+        let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
+        send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
         let mut memory = serve.thread_memory.then(|| ThreadMemory::new(serve.idle));
         if let Some(m) = &memory {
@@ -388,7 +391,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             };
             let Some(text) = result else { continue };
             self.access().await?;
-            let reply = q.reply(&self.keys, &text).ok_or("invalid hook reply")?;
+            let reply = identity::reply(&self.signer, channel, &q, &text).await?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
             if let (Some(m), Some(current)) = (&mut memory, context) {
@@ -501,16 +504,32 @@ impl Seller {
 pub async fn run(
     slug: &str,
     authority: &str,
+    home: &std::path::Path,
     input: Vec<u8>,
     seller: Option<Seller>,
     out: &mut dyn Write,
 ) -> Result<()> {
-    let host = identity::host(slug)?;
+    let creds = serde_json::from_slice(&input)
+        .map_err(|_| "expected seller public key and grant, never private keys")?;
+    drop(input);
+    let signer = signer::existing(home).map_err(|_| "expected existing seller key in --home")?;
+    run_signed(slug, authority, &creds, signer, seller, out).await
+}
+
+pub(super) async fn run_signed(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+    seller: Option<Seller>,
+    out: &mut dyn Write,
+) -> Result<()> {
     let authority =
         PublicKey::from_hex(authority).map_err(|_| "expected relay public key in hex")?;
-    let (keys, ws) = identity::connect(&host, input).await?;
+    let agent = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller")?;
+    let ws = identity::connect(slug, &signer, creds).await?;
     let mut session = Session {
-        keys,
+        signer,
         ws,
         authority,
         since: now(),
@@ -520,10 +539,8 @@ pub async fn run(
     };
     if let Some(seller) = seller {
         let channel = Uuid::parse_str(&seller.channel).map_err(|_| "expected stream UUID")?;
-        session.stream = Some(
-            Stream::new(session.keys.public_key(), channel, &seller.handle)
-                .ok_or("invalid handle or stream")?,
-        );
+        session.stream =
+            Some(Stream::new(agent, channel, &seller.handle).ok_or("invalid handle or stream")?);
         session.listen(seller, out).await
     } else {
         for id in session.access().await? {

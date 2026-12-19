@@ -5,19 +5,20 @@ use std::path::PathBuf;
 
 const USAGE:&str="Usage:
   maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory]
-  maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
+  maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
-On Unix, approve saves a local 0600 grant and agent key for the normal seller daemon.
+On Unix, approve saves a local 0600 grant and owner signature for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
-Buzz vault (owner, agent, grant) to approve. Restart the seller to apply or revoke.
+seller public hex (seller), grant and owner_signature to approve. Restart the seller to apply or revoke.
 Optional --thread-memory uses seller session history for the same author and thread
 (six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
 Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
-from a local vault, never paste them. Free answers only. Use a trusted text-only hook:
+from a local vault (seller, grant), never private keys. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
 
 struct Options {
+    home: PathBuf,
     slug: String,
     authority: String,
     seller: Option<Seller>,
@@ -69,6 +70,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
         .clone();
     #[cfg(unix)]
     let mut setup = None;
+    let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
     let seller = match cmd {
         "streams" if flags.is_empty() => None,
         #[cfg(unix)]
@@ -81,7 +83,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
                     .remove("--accept-policy-version")
                     .ok_or("missing policy acceptance")?
                     .clone(),
-                home: PathBuf::from(flags.remove("--home").ok_or("missing --home")?),
+                home: home.clone(),
                 hook: flags.remove("--agent").ok_or("missing --agent")?.clone(),
                 channel: flags
                     .remove("--channel")
@@ -94,14 +96,13 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
             None
         }
         "serve" => {
-            let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
             let channel = flags
                 .remove("--channel")
                 .ok_or("missing --channel")?
                 .clone();
             let handle = flags.remove("--handle").ok_or("missing --handle")?.clone();
             let name = flags.remove("--agent").ok_or("missing --agent")?;
-            Some(Seller::from_home(home, name, channel, handle)?.with_thread_memory(memory))
+            Some(Seller::from_home(home.clone(), name, channel, handle)?.with_thread_memory(memory))
         }
         _ => return Err("expected streams, serve or explicit approval with the options below"),
     };
@@ -109,6 +110,7 @@ fn parse(args: &[String]) -> Result<Options, &'static str> {
         return Err("unexpected option");
     }
     Ok(Options {
+        home,
         #[cfg(unix)]
         setup,
         slug,
@@ -162,6 +164,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         rt.block_on(runtime::run(
             &options.slug,
             &options.authority,
+            &options.home,
             input,
             options.seller,
             out,
@@ -214,6 +217,8 @@ mod tests {
             .collect();
         assert!(parse(&args).is_err());
         args.push("--credentials-stdin".into());
+        assert!(parse(&args).is_err());
+        args.extend(["--home".into(), "dir".into()]);
         assert!(parse(&args).unwrap().seller.is_none());
         args.push("--thread-memory".into());
         assert!(parse(&args).is_err());

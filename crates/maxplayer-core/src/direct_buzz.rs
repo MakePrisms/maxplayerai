@@ -10,7 +10,7 @@ use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Ta
 use uuid::Uuid;
 
 #[cfg(feature = "acp")]
-mod identity;
+pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
 pub mod join;
 #[cfg(feature = "acp")]
@@ -25,6 +25,7 @@ pub struct Stream {
 }
 
 /// Routing fields are private and derived from the original signed message.
+#[derive(Clone)]
 pub struct Question {
     agent: PublicKey,
     channel: Uuid,
