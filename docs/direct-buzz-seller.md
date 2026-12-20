@@ -12,6 +12,8 @@ use `--agent market:opencode` on **approve**, or set `"hook": "market:opencode"`
 in the automatic policy below (substitute the actual seller preset). This is
 not a foreground `serve` option. A mention still cannot choose an agent.
 No fallback to a hook, public offer, different agent or payment.
+The daemon signer comes from the seller home. A missing or changed home key
+disables all Buzz listeners, including hooks, until the identity is verified.
 
 Before enabling, obtain permission for **tool execution and public marketplace
 metadata** as well as screening. The task and result use targeted private job
@@ -29,7 +31,8 @@ not be able to run your sandbox agent. Provider usage still costs resources.
 
 * Requires an already serving free seat (`takes_no_payment = true`, zero rate)
   that admits its own public key as a targeted buyer, a named ACP preset,
-  Docker container delivery, a dedicated sandbox network, no uncontained
+  Docker container delivery, a dedicated named sandbox network (not host,
+  container sharing, default, none or bridge), no uncontained
   extra environment variables and no held or MCP tools. Do not broaden admission
   to all buyers just for Buzz. The harness can use ordinary in-container tools
   and its configured network and credentials. No seller MEMORY.md injection.

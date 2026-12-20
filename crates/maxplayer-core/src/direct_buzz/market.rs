@@ -206,7 +206,16 @@ pub(crate) fn eligible(cfg: &MaxplayerConfig, harness: &str) -> bool {
         && !cfg.agents.get(harness).is_some_and(|p| p.hook.is_some())
         && cfg.sandbox.as_ref().is_some_and(|s| {
             s.container_delivery_enabled(crate::seller_exec::job_identity().0)
-                && s.network.as_deref().is_some_and(|n| !n.trim().is_empty())
+                && policy.sandbox_network().is_some_and(|name| {
+                    !matches!(name, "host" | "bridge" | "none" | "default")
+                        && name
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && name
+                            .bytes()
+                            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+                })
                 && s.held_tools.is_empty()
                 && s.mcp_tools.is_empty()
         })
@@ -241,26 +250,51 @@ fn now() -> u64 {
     nostr_sdk::Timestamp::now().as_secs()
 }
 
-async fn wait(home: &MaxplayerHome, id: &str, stage: WaitFor, until: u64) -> Option<jobs::JobView> {
+// Retry only reads. Never re-submit signed work on a transient error.
+fn checked_read(
+    id: &str,
+    read: Result<jobs::JobView, jobs::JobLifecycleError>,
+) -> Result<Option<jobs::JobView>, ()> {
+    match read {
+        Err(jobs::JobLifecycleError::Relay(_)) => Ok(None),
+        Ok(view) if view.job_id == id && view.publish_refused.is_none() => Ok(Some(view)),
+        _ => Err(()),
+    }
+}
+
+async fn wait(
+    home: &MaxplayerHome,
+    id: &str,
+    stage: WaitFor,
+    followup: Option<&str>,
+    until: u64,
+) -> Option<jobs::JobView> {
     while now() < until {
-        let view = jobs::get_job_async(
+        // WaitFor::Result also wakes for previous turns; poll for the signed reply instead.
+        let read = jobs::get_job_async(
             home,
             jobs::GetJobRequest {
                 job_id: id.into(),
-                wait_for: Some(stage),
-                timeout_secs: Some(10),
+                wait_for: followup.is_none().then_some(stage),
+                timeout_secs: followup.is_none().then_some(10),
                 include_display_names: false,
             },
         )
-        .await
-        .ok()?;
-        if view.job_id != id || view.publish_refused.is_some() {
-            return None;
+        .await;
+        if let Some(view) = checked_read(id, read).ok()? {
+            if !view.pending
+                && view.read_confirmed
+                && jobs::view_is_ready(&view, stage)
+                && followup.is_none_or(|fid| {
+                    view.results
+                        .iter()
+                        .any(|r| r.session.reply.as_deref() == Some(fid))
+                })
+            {
+                return Some(view);
+            }
         }
-        if !view.pending && view.read_confirmed && jobs::view_is_ready(&view, stage) {
-            return Some(view);
-        }
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::time::sleep(Duration::from_secs(2)).await;
     }
     None
 }
@@ -309,7 +343,7 @@ async fn answer(
     thread.posted(&id)?;
     eprintln!("seller buzz: private free job posted job_id={id}");
     let view = tokio::select! {
-        view = wait(home, &id, WaitFor::Claim, now() + 60) => view?,
+        view = wait(home, &id, WaitFor::Claim, None, now() + 60) => view?,
         _ = async { while !drain.is_requested() {tokio::time::sleep(Duration::from_secs(1)).await;} } => return None,
     };
     let offer = view.offer.as_ref()?;
@@ -357,7 +391,7 @@ async fn answer(
     ) {
         return None;
     }
-    let view = wait(home, &id, WaitFor::Result, deadline + 15).await?;
+    let view = wait(home, &id, WaitFor::Result, None, deadline + 15).await?;
     let result = view.results.iter().find(|r| {
         r.seller_pubkey == seller
             && r.session.reply.is_none()
@@ -451,50 +485,33 @@ async fn resume(
     )
     .await
     .ok()?;
-    // WaitFor::Result also matches earlier turns. Match the signed reply
-    // reference instead, never the last item returned by a relay.
-    while now() < deadline + 15 {
-        let view = jobs::get_job_async(
-            home,
-            jobs::GetJobRequest {
-                job_id: id.into(),
-                wait_for: None,
-                timeout_secs: None,
-                include_display_names: false,
-            },
-        )
+    let view = wait(home, id, WaitFor::Result, Some(&fid), deadline + 15).await?;
+    let r = view.results.iter().find(|r| {
+        r.session.reply.as_deref() == Some(&fid)
+            && r.seller_pubkey == seller
+            && r.private_evidence.is_some()
+            && r.inline_answer.is_some()
+    })?;
+    let bind = jobs::accept_turn_async(home, id, &fid).await.ok()?;
+    if bind.job_id != id
+        || bind.seller_pubkey != seller
+        || bind.claim_id != prior.claim_id
+        || bind.result_id != r.result_id
+        || bind.followup_id.as_deref() != Some(&fid)
+        || bind.private_evidence.is_none()
+        || bind.inline_answer.is_none()
+        || !bind.payment_mode.is_free()
+        || bind.amount_sats != 0
+    {
+        return None;
+    }
+    let receipt = crate::collect::collect_turn_async(home, None, id, &fid, turn, &[])
         .await
         .ok()?;
-        if let Some(r) = view.results.iter().find(|r| {
-            r.session.reply.as_deref() == Some(&fid)
-                && r.seller_pubkey == seller
-                && r.private_evidence.is_some()
-                && r.inline_answer.is_some()
-        }) {
-            let bind = jobs::accept_turn_async(home, id, &fid).await.ok()?;
-            if bind.job_id != id
-                || bind.seller_pubkey != seller
-                || bind.claim_id != prior.claim_id
-                || bind.result_id != r.result_id
-                || bind.followup_id.as_deref() != Some(&fid)
-                || bind.private_evidence.is_none()
-                || bind.inline_answer.is_none()
-                || !bind.payment_mode.is_free()
-                || bind.amount_sats != 0
-            {
-                return None;
-            }
-            let receipt = crate::collect::collect_turn_async(home, None, id, &fid, turn, &[])
-                .await
-                .ok()?;
-            if !receipt.pay.is_free() || receipt.commit_oid != bind.commit_oid {
-                return None;
-            }
-            return delivered(bind, id, fid, r.session.context_reset);
-        }
-        tokio::time::sleep(Duration::from_secs(2)).await;
+    if !receipt.pay.is_free() || receipt.commit_oid != bind.commit_oid {
+        return None;
     }
-    None
+    delivered(bind, id, fid, r.session.context_reset)
 }
 
 #[test]
@@ -612,4 +629,36 @@ fn thread_binding_survives_reopen_but_never_resumes_an_unacknowledged_turn() {
         assert_eq!(other.begin().unwrap(), None);
         assert!(other.begin().is_err()); // crash before post
     }
+}
+
+#[test]
+fn retry_only_relay_read_errors_never_refusals_or_other_jobs() {
+    let view = jobs::JobView {
+        job_id: "job".into(),
+        offer: None,
+        claims: vec![],
+        results: vec![],
+        live_claim_id: None,
+        accepted: None,
+        pending: false,
+        read_confirmed: true,
+        publish_refused: None,
+    };
+    assert!(matches!(
+        checked_read("job", Err(jobs::JobLifecycleError::Relay("timeout".into()))),
+        Ok(None)
+    ));
+    assert!(matches!(checked_read("job", Ok(view.clone())), Ok(Some(_))));
+    assert!(checked_read("different", Ok(view.clone())).is_err());
+    assert!(
+        checked_read(
+            "job",
+            Ok(jobs::JobView {
+                publish_refused: Some("denied".into()),
+                ..view
+            })
+        )
+        .is_err()
+    );
+    assert!(checked_read("job", Err(jobs::JobLifecycleError::Input("invalid".into()))).is_err());
 }

@@ -706,6 +706,20 @@ container_delivery = true
     assert!(!allowed(true, true, 0, true, "opencode"));
     assert!(!allowed(true, true, 0, false, "other"));
     assert!(load(&format!("{config}\n[sessions]\nenabled = false")).is_err());
+    for invalid in [
+        "host",
+        "container:other",
+        "bridge",
+        "default",
+        "none",
+        "name,alias=host",
+        " host ",
+    ] {
+        assert!(
+            load(&config.replace("buzz-jobs", invalid)).is_err(),
+            "{invalid}"
+        );
+    }
     let s = load(config).unwrap().with_thread_memory(true);
     assert!(load(&config.replace("network = \"buzz-jobs\"", "")).is_err());
     assert!(load(&format!("{config}\nforward_env = ['UNTRUSTED_SECRET']")).is_err());
@@ -722,4 +736,23 @@ container_delivery = true
         ))
         .is_err()
     );
+}
+
+#[tokio::test]
+async fn market_roster_denies_revoked_stream_even_while_still_a_member() {
+    let (a, mut b) = pair().await;
+    let (signer, key) = local_signer();
+    let authority = Keys::generate();
+    let mut session = Session {
+        ws: a,
+        signer,
+        authority: authority.public_key(),
+        stream: Some(Stream::new(key, ROOM.parse().unwrap(), "expert").unwrap()),
+        pending: VecDeque::new(),
+        serial: 0,
+        since: now(),
+    };
+    let agent = key.to_hex();
+    let (access, ()) = tokio::join!(session.roster(), roster(&mut b, &authority, &agent, false));
+    assert!(matches!(access, Err(DENIED)));
 }
