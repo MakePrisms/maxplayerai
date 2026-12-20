@@ -11,6 +11,17 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc3
+
+- GitHub prerelease and npm `rc` on all five packages. Publish matching
+  mint archives and sandbox images. Keep npm `latest` and website version
+  pins at v0.8.6.
+- No relay or reviewer protocol rollout: Buzz uses the encrypted message
+  review contract. Check signed verdicts before enabling live sellers.
+- Website discovery requires a signed invitation capability. Verify invite
+  delivery, owner/admin activation and screened replies in two communities
+  alongside marketplace service before promoting to stable.
+
 ## v0.8.7-rc2
 
 - GitHub prerelease and npm `rc` for all five packages. Mint archives follow
