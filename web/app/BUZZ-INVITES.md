@@ -11,7 +11,12 @@ and ordinary request metadata, not the invite. Only use a trusted website
 deployment; as with any web form, its client code handles the plaintext.
 
 The server checks the origin, size, time, signature, exact recipient and
-rate limits. It does not publish caller-supplied events. It creates a new
+rate limits. After authentication it reads the latest signed kind-30340
+`d=maxplayer-seller` for the recipient from the fixed relay through EOSE.
+The profile and forwarder require `accepting=y` and `buzz=invite-v1` on that
+same beat, at most 750 seconds old and no more than 30 seconds ahead.
+This is a public availability claim, not proof of successful enrollment.
+A newer beat without the tag withdraws it. It does not publish caller-supplied events. It creates a new
 NIP-59 envelope containing only a maxplayer.buzz.forward.v1 packet, addressed
 to that same seller. Only the backend signs a NIP-42 challenge from the fixed
 marketplace relay, with a dedicated linked service identity. No EVENT is sent
@@ -29,9 +34,9 @@ alone claims membership. See the companion daemon PR #1691.
 ## Enabling the pilot (off by default)
 
 1. Deploy the compatible Unix seller daemon and obtain explicit opt-in. The
-   seller must complete local setup first. Add only verified existing seller
-   public keys (unique lowercase 64-hex strings) to src/site/buzz-experts.json.
-   This shared list ships empty. No URL or profile metadata can enable a key.
+   seller must separately authorize public listing. Old approvals are private.
+   There is no per-seller registry. A public rollout enables every eligible
+   signed seat, so leave the deployment switch off during setup.
 2. Configure Vercel production on www.maxplayer.ai or maxplayer.ai, Node 22+
    with production NODE_ENV. Create a dedicated non-admin relay member with
    no funds or signing duties elsewhere. Set BUZZ_RELAY_SECRET to its hex
@@ -41,9 +46,11 @@ alone claims membership. See the companion daemon PR #1691.
    (suggested: 5/minute per platform client IP and 10/minute per seller).
    No valid rate-limit response means no delivery. Keep request bodies and
    credentials out of logs. The API is unavailable on static-only hosting.
-4. Verify relay acceptance and membership separately in a consenting test
+4. Only after checking both limits, set BUZZ_ENABLED=1 in production and
+   rebuild. The browser receives only a boolean, not the secret.
+   Verify relay acceptance and membership separately in a consenting test
    community before rollout. To disable, revoke the service member, remove
-   the secret and clear the registry, then redeploy. Stop the seller separately.
+   the secret and unset BUZZ_ENABLED, then redeploy. Stop the seller separately.
 
 Run npm ci, npm run typecheck, node --import tsx --test test/buzz-invite.test.ts
 and npm run build. Fixtures use disposable keys and a simulated relay.

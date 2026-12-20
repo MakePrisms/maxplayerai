@@ -336,6 +336,7 @@ async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
         &actor,
         &mut rx,
         [("trial".into(), trial), ("other".into(), other)].into(),
+        None,
     )
     .await
     .unwrap();
@@ -388,6 +389,7 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
                 drop(still_running);
             });
             let queue = Queue {
+                listed: Default::default(),
                 tx,
                 task: std::cell::RefCell::new(Some(task)),
             };
