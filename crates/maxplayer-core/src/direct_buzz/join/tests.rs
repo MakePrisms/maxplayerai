@@ -135,12 +135,12 @@ async fn signer_only_releases_a_matching_buzz_invite_not_a_payment_or_chat() {
     let h = home::bootstrap(dir.path()).unwrap();
     let actor = signer::spawn(&h).unwrap();
     let client = crate::relay_transport::client(Keys::generate());
-    assert!(start(&h, actor.clone(), client.clone()).is_none());
+    assert!(start(&h, actor.clone(), client.clone(), Default::default()).is_none());
     install(
         dir.path(),
         PublicKey::from_hex(actor.public_key_hex()).unwrap(),
     );
-    assert!(start(&h, actor.clone(), client).is_none());
+    assert!(start(&h, actor.clone(), client, Default::default()).is_none());
     let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
     let sender = Keys::generate();
     let link = format!(
@@ -389,6 +389,7 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
                 drop(still_running);
             });
             let queue = Queue {
+                lane: crate::direct_buzz::market::Lane::new(Default::default()),
                 announced: Default::default(),
                 listed: Default::default(),
                 tx,
@@ -582,7 +583,7 @@ async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacit
     let actor = signer::spawn(&home).unwrap();
     let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
     let client = crate::relay_transport::client(Keys::generate());
-    assert!(start(&home, actor.clone(), client.clone()).is_none());
+    assert!(start(&home, actor.clone(), client.clone(), Default::default()).is_none());
     fs::write(
         root.join("config.toml"),
         "[agents.test]\nhook = ['/bin/false']\n",
@@ -600,6 +601,10 @@ async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacit
             .unwrap();
     };
     write(ENROLLMENT, &vault(&Keys::generate(), seller));
+    write(auto::FILE, b"{}");
+    let other = tempdir().unwrap();
+    let foreign = signer::spawn(&home::bootstrap(other.path()).unwrap()).unwrap();
+    assert!(start(&home, foreign, client.clone(), Default::default()).is_none());
     let mut p = json!({"seller":seller.to_hex(),"confirm_18_plus":true,"accept_hosted_invites":true,
        "advertise":true,"max_communities":1,"handle":"expert","hook":"test","policy_version":"a".repeat(64),
        "blocked":["blocked"],"allow_unrestricted_owner":false});
@@ -609,7 +614,7 @@ async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacit
         let h = &home;
         write(auto::FILE, p.to_string().as_bytes());
         async move {
-            let queue = start(h, actor, client).unwrap();
+            let queue = start(h, actor, client, Default::default()).unwrap();
             tokio::task::yield_now().await;
             assert_eq!(queue.accepting_invites(), want);
             assert_eq!(queue.listing_changed(), want);

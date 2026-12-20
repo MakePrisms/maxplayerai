@@ -685,6 +685,24 @@ container_delivery = true
             "expert".into(),
         )
     };
+    let cfg = crate::home::parse_config_toml(config).unwrap();
+    let allowed = |private, free, amount, hook, chosen: &str| {
+        super::super::market::can_execute(
+            &cfg,
+            private,
+            free,
+            amount,
+            hook,
+            Some("opencode"),
+            Some(chosen),
+        )
+    };
+    assert!(allowed(true, true, 0, false, "opencode"));
+    assert!(!allowed(false, true, 0, false, "opencode"));
+    assert!(!allowed(true, false, 0, false, "opencode"));
+    assert!(!allowed(true, true, 1, false, "opencode"));
+    assert!(!allowed(true, true, 0, true, "opencode"));
+    assert!(!allowed(true, true, 0, false, "other"));
     let s = load(config).unwrap().with_thread_memory(true);
     assert!(load(&config.replace("network = \"buzz-jobs\"", "")).is_err());
     assert!(load(&format!("{config}\nforward_env = ['UNTRUSTED_SECRET']")).is_err());

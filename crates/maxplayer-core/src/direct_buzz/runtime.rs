@@ -513,6 +513,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
             let turn = context.clone();
             let signer = self.signer.clone();
+            #[cfg(unix)]
+            let active = match &execution {
+                Execution::Market(_) => {
+                    let (_, lane) = gate.market_home().ok_or("marketplace unavailable")?;
+                    let Some(permit) = lane.admit().await else {
+                        return Ok(());
+                    };
+                    Some(permit)
+                }
+                _ => None,
+            };
             let work = async {
                 let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
                 if event.created_at.as_secs() + 120 < now() {
@@ -540,14 +551,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     .map_err(|_| "hook worker failed")?,
                     #[cfg(unix)]
                     Execution::Market(harness) => {
-                        let home = gate.market_home().ok_or("marketplace unavailable")?;
-                        let result = timeout(
-                            Duration::from_secs(390),
-                            super::market::answer(home, signer.public_key_hex(), &harness, &prompt),
+                        let (home, lane) = gate.market_home().ok_or("marketplace unavailable")?;
+                        // Only hold screening capacity while screening, not while waiting
+                        // for a seller slot, Docker or the signed result.
+                        drop(permit);
+                        let result = super::market::run(
+                            home.clone(),
+                            signer.public_key_hex().to_owned(),
+                            harness,
+                            prompt,
+                            lane.drain.clone(),
+                            active.clone().ok_or(STORAGE)?,
                         )
-                        .await
-                        .ok()
-                        .flatten();
+                        .await;
+                        let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
                         if result.is_none() {
                             eprintln!(
                                 "seller buzz: marketplace job did not return an accepted inline answer; reply withheld"
@@ -640,7 +657,7 @@ fn answer(
 
 trait Screening {
     #[cfg(unix)]
-    fn market_home(&self) -> Option<&crate::home::MaxplayerHome> {
+    fn market_home(&self) -> Option<&(Arc<crate::home::MaxplayerHome>, super::market::Lane)> {
         None
     }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore>;
@@ -650,7 +667,7 @@ trait Screening {
 #[derive(Clone)]
 pub(super) struct Gate {
     #[cfg(unix)]
-    pub(super) market: Option<Arc<crate::home::MaxplayerHome>>,
+    pub(super) market: Option<(Arc<crate::home::MaxplayerHome>, super::market::Lane)>,
     config: Arc<crate::home::MaxplayerConfig>,
     client: nostr_sdk::Client,
     slots: Arc<tokio::sync::Semaphore>,
@@ -704,8 +721,8 @@ impl Gate {
 
 impl Screening for Gate {
     #[cfg(unix)]
-    fn market_home(&self) -> Option<&crate::home::MaxplayerHome> {
-        self.market.as_deref()
+    fn market_home(&self) -> Option<&(Arc<crate::home::MaxplayerHome>, super::market::Lane)> {
+        self.market.as_ref()
     }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
         self.slots.clone()

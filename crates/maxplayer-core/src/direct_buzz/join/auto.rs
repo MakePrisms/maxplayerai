@@ -423,7 +423,12 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
             "claim-uncertain".to_owned()
         } else if let Some(id) = channel {
             format!(
-                "activated stream={}",
+                "activated mode={} stream={}",
+                if id.starts_with("market:") {
+                    "market"
+                } else {
+                    "hook"
+                },
                 Uuid::parse_str(id.strip_prefix("market:").unwrap_or(&id)).map_err(|_| INVALID)?
             )
         } else {

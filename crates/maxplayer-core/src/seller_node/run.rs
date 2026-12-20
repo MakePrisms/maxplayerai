@@ -7140,7 +7140,10 @@ impl SellerNodeRunner {
         lane: &Option<LaneFuture>,
         queue: &schedule::WorkQueue<Box<nostr_sdk::Event>>,
     ) -> DrainLeft {
-        self.drain_remaining(lane.is_some(), queue.queued_events())
+        let busy = lane.is_some();
+        #[cfg(all(feature = "acp", unix))]
+        let busy = busy || self.buzz.get().is_some_and(|queue| queue.busy());
+        self.drain_remaining(busy, queue.queued_events())
     }
 
     /// #1299: unsent private-content copies and carriers (capped count), for the drain.
@@ -7569,7 +7572,7 @@ impl SellerNodeRunner {
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
         #[cfg(all(feature = "acp", unix))]
-        if let Some(queue) = crate::direct_buzz::join::start(self.node.home(), self.node.signer().clone(), self.client.clone()) {
+        if let Some(queue) = crate::direct_buzz::join::start(self.node.home(), self.node.signer().clone(), self.client.clone(), self.drain.clone()) {
             let _ = self.buzz.set(queue);
         }
         let mut in_flight: Option<LaneFuture> = None;
@@ -12423,11 +12426,11 @@ impl SellerNodeRunner {
         #[cfg(not(all(unix, feature = "acp")))]
         let buzz_job = false;
         #[cfg(all(unix, feature = "acp"))]
-        if buzz_job && (private_execution.is_none() || !offer.payment_mode.is_free()
-            || offer.amount_sats != 0 || selected.agent.kind.is_hook()
-            || !offer.requested_agent.as_deref().is_some_and(|name|
-                selected.agent.name.as_deref() == Some(name)
-                && crate::direct_buzz::market::eligible(&self.node.home().config, name))) {
+        if buzz_job && !crate::direct_buzz::market::can_execute(
+            &self.node.home().config, private_execution.is_some(), offer.payment_mode.is_free(),
+            offer.amount_sats, selected.agent.kind.is_hook(), offer.requested_agent.as_deref(),
+            selected.agent.name.as_deref(),
+        ) {
             self.fail_job(job_id).await;
             return;
         }

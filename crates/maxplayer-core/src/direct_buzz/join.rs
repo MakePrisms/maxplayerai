@@ -686,6 +686,7 @@ impl Ledger {
 }
 
 pub(crate) struct Queue {
+    lane: super::market::Lane,
     announced: std::cell::Cell<bool>,
     listed: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) tx: mpsc::Sender<Event>,
@@ -693,6 +694,9 @@ pub(crate) struct Queue {
 }
 
 impl Queue {
+    pub(crate) fn busy(&self) -> bool {
+        self.lane.busy()
+    }
     pub(crate) fn mark_announced(&self, accepting: bool) {
         self.announced.set(accepting);
     }
@@ -732,6 +736,7 @@ pub(crate) fn start(
     home: &crate::home::MaxplayerHome,
     signer: SignerHandle,
     client: nostr_sdk::Client,
+    drain: crate::seller_node::shutdown::DrainSignal,
 ) -> Option<Queue> {
     let config = &home.config;
     let market = std::sync::Arc::new(home.clone());
@@ -747,8 +752,15 @@ pub(crate) fn start(
         );
         return None;
     }
+    // The private buyer lifecycle uses the local home key, not a delegated
+    // identity. Refuse a missing or replaced key before opening any listener.
+    if crate::home::public_key_hex(&market).ok().as_deref() != Some(signer.public_key_hex()) {
+        eprintln!("seller buzz disabled: local key does not match the seller signer");
+        return None;
+    }
     let mut gate = runtime::Gate::new(config.clone(), client);
-    gate.market = Some(market);
+    let lane = super::market::Lane::new(drain);
+    gate.market = Some((market, lane.clone()));
     let (tx, rx) = mpsc::channel(32);
     let listed = std::rc::Rc::new(std::cell::Cell::new(false));
     let live = listed.clone();
@@ -758,6 +770,7 @@ pub(crate) fn start(
         }
     });
     Some(Queue {
+        lane,
         announced: Default::default(),
         listed,
         tx,
