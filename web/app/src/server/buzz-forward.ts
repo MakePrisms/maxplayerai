@@ -61,7 +61,7 @@ function deliver(event:Event, seller:string, secret:Uint8Array, signal:AbortSign
     const ws=connect();
     let authId:string|undefined, reading=false, sent=false, ended=false;
     const subscription="current-buzz-seat";
-    let beat:Event|undefined;
+    const beats:Event[]=[];
     const fail=()=>finish(false);
     function finish(ok:boolean){
       if(ended)return;
@@ -91,12 +91,16 @@ function deliver(event:Event, seller:string, secret:Uint8Array, signal:AbortSign
           reading=true;
           ws.send(JSON.stringify(["REQ",subscription,{authors:[seller],kinds:[HEARTBEAT],"#d":["maxplayer-seller"],limit:1}]));
         }else if(reading && frame[1]===subscription && frame[0]==="EVENT"){
-          if(beat || !frame[2] || typeof frame[2]!=="object")return fail();
-          beat=frame[2] as Event;
+          if(beats.length>=8 || !frame[2] || typeof frame[2]!=="object")return fail();
+          const beat=frame[2] as Event;
+          if(beat.pubkey!==seller || beat.kind!==HEARTBEAT || typeof beat.id!=="string"
+            || !Number.isSafeInteger(beat.created_at) || !Array.isArray(beat.tags)
+            || beat.tags.find(t=>t?.[0]==="d")?.[1]!=="maxplayer-seller" || !verifyEvent(beat))return fail();
+          beats.push(beat);
         }else if(reading && frame[1]===subscription && frame[0]==="CLOSED"){
           return fail();
         }else if(reading && frame[1]===subscription && frame[0]==="EOSE"){
-          if(!beat || !acceptsBuzz([beat],seller,Math.floor(Date.now()/1000)))return fail();
+          if(!acceptsBuzz(beats,seller,Math.floor(Date.now()/1000)))return fail();
           reading=false;
           ws.send(JSON.stringify(["CLOSE",subscription]));
           sent=true;

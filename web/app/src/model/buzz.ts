@@ -9,6 +9,7 @@ export function acceptsBuzz(events: readonly RawEvent[], seller: string, now: nu
   for (const e of events) {
     if (e.kind !== HEARTBEAT || e.pubkey !== seller || !Number.isSafeInteger(e.created_at)
       || !Array.isArray(e.tags) || e.tags.find(t => t?.[0] === "d")?.[1] !== "maxplayer-seller") continue;
+    if (typeof e.id !== "string" || !/^[a-f0-9]{64}$/.test(e.id)) return false;
     if (!latest || e.created_at > latest.created_at
         || (e.created_at === latest.created_at && e.id < latest.id)) latest = e;
   }

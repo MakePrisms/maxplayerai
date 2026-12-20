@@ -329,6 +329,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             .iter()
             .filter_map(|tag| {
                 let fields = tag.as_slice();
+                if !matches!(fields.get(2).map(String::as_str), Some("admin" | "owner")) {
+                    return None;
+                }
                 let key = PublicKey::from_hex(fields.get(1)?).ok()?;
                 (fields[0] == "member" && manages(&roster, key)).then_some(key)
             })
@@ -355,6 +358,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 activation_channel(&e, agent, &roster, &allowed, slug, handle, since)
             {
                 let (streams, fresh) = timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??;
+                send(&mut self.ws, json!(["CLOSE", "activate"])).await?;
                 if streams.contains(&channel) && manages(&fresh, e.pubkey) {
                     return Ok(channel);
                 }

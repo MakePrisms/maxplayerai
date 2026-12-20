@@ -51,6 +51,18 @@ fn database(home: &Path) -> Result<Connection> {
     Ok(db)
 }
 
+// Durable before dispatch, independently of the final confirmation transaction.
+// A lost response or failure to commit leaves this slug quarantined, even
+// for another token, a rotated relay key or a restart.
+fn pending(db: &Connection, seller: &str, slug: &str, relay: &str, policy: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO auto_memberships(seller,slug,relay,joined,policy) VALUES(?1,?2,?3,0,?4)",
+        params![seller, slug, relay, policy],
+    )
+    .map_err(|_| FAILED)?;
+    Ok(())
+}
+
 impl State {
     fn load(home: PathBuf, signer: SignerHandle, gate: runtime::Gate) -> Result<Self> {
         let policy: Policy =
@@ -171,17 +183,25 @@ impl State {
             age_confirmed: self.policy.confirm_18_plus,
         };
         api.check_grant().await?;
-        redeem(&api, consent, &i).await?;
+        redeem_guarded(&api, consent, &i, || {
+            pending(
+                &ledger.db,
+                &self.policy.seller,
+                &i.slug,
+                &relay,
+                &self.policy.policy_version,
+            )
+        })
+        .await?;
         let joined = now();
-        // A crash before commit leaves a used digest, never an auto-retry.
-        ledger
-            .db
-            .execute_batch("BEGIN IMMEDIATE")
-            .map_err(|_| FAILED)?;
+        let tx = ledger.db.unchecked_transaction().map_err(|_| FAILED)?;
         ledger.confirm(&digest)?;
-        ledger.db.execute("INSERT INTO auto_memberships(seller,slug,relay,joined,policy) VALUES(?1,?2,?3,?4,?5)",
-            params![self.policy.seller,i.slug,relay,joined,self.policy.policy_version]).map_err(|_|FAILED)?;
-        ledger.db.execute_batch("COMMIT").map_err(|_| FAILED)?;
+        let n = tx.execute("UPDATE auto_memberships SET joined=?1 WHERE seller=?2 AND slug=?3 AND relay=?4 AND joined=0 AND disabled=0",
+            params![joined,self.policy.seller,i.slug,relay]).map_err(|_|FAILED)?;
+        if n != 1 {
+            return Err(FAILED);
+        }
+        tx.commit().map_err(|_| FAILED)?;
         Ok(Membership {
             slug: i.slug,
             relay,
@@ -255,7 +275,9 @@ impl State {
             identity::host(&m.slug)?;
             if available > 0 && excluded.insert(m.slug.clone()) {
                 available -= 1;
-                workers.push(self.serve(m));
+                if m.joined != 0 {
+                    workers.push(self.serve(m));
+                }
             }
         }
         let (tx, mut new_members) = mpsc::channel(1);
@@ -279,6 +301,7 @@ impl State {
                             continue;
                         }
                     }
+                    let slug = i.slug.clone();
                     match self.join(i).await {
                         Ok(m) => {
                             eprintln!("seller buzz: {} joined; awaiting admin activation", m.slug);
@@ -286,9 +309,22 @@ impl State {
                             available -= 1;
                             tx.send(m).await.map_err(|_| FAILED)?;
                         }
-                        Err(_) => eprintln!(
-                            "seller buzz: automatic join not confirmed; check membership and terms before a fresh invite"
-                        ),
+                        Err(_) => {
+                            eprintln!(
+                                "seller buzz: automatic join not confirmed; check status and membership"
+                            );
+                            // Count ambiguous claims against capacity. Fail closed on storage errors.
+                            match database(&self.home)
+                                .and_then(|db| eligible(&db, &self.policy.seller, &slug))
+                            {
+                                Ok(true) => (),
+                                Ok(false) => {
+                                    excluded.insert(slug);
+                                    available -= 1;
+                                }
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
                 listed.set(false);
@@ -352,7 +388,7 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
     }
     let db = database(home)?;
     let mut stmt = db
-        .prepare("SELECT slug,channel,disabled FROM auto_memberships WHERE seller=?1 ORDER BY slug")
+        .prepare("SELECT slug,channel,disabled,joined FROM auto_memberships WHERE seller=?1 ORDER BY slug")
         .map_err(|_| FAILED)?;
     let mut rows = stmt.query([key.to_hex()]).map_err(|_| FAILED)?;
     while let Some(row) = rows.next().map_err(|_| FAILED)? {
@@ -361,6 +397,8 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
         let channel: Option<String> = row.get(1).map_err(|_| FAILED)?;
         let state = if row.get::<_, bool>(2).map_err(|_| FAILED)? {
             "disabled".to_owned()
+        } else if row.get::<_, u64>(3).map_err(|_| FAILED)? == 0 {
+            "claim-uncertain".to_owned()
         } else if let Some(id) = channel {
             format!(
                 "activated stream={}",
@@ -409,6 +447,24 @@ pub async fn leave(home: &Path, seller: &str, slug: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn lost_claim_cannot_be_repeated_with_another_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let seller = crate::home::public_key_hex(&crate::home::bootstrap(path).unwrap()).unwrap();
+        let ledger = Ledger::open_scope(path, &seller, "trial", "relay", &seller).unwrap();
+        let db = database(path).unwrap();
+        pending(&db, &seller, "trial", "relay", "policy").unwrap();
+        drop(db);
+        drop(ledger);
+        let db = database(path).unwrap();
+        assert!(!eligible(&db, &seller, "trial").unwrap());
+        assert!(pending(&db, &seller, "trial", "other", "new").is_err());
+        assert!(eligible(&db, &seller, "other").unwrap());
+        let mut out = Vec::new();
+        status(path, &mut out).unwrap();
+        assert_eq!(out, b"trial claim-uncertain\n");
+    }
     #[tokio::test]
     async fn leave_tombstone_survives_missing_grant_and_never_rejoins() {
         let dir = tempfile::tempdir().unwrap();

@@ -116,6 +116,8 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
     const sub=frames[1]?.[1];
     assert.deepEqual(frames[1]?.[2],{authors:[seller],kinds:[30340],"#d":["maxplayer-seller"],limit:1});
     const beat=heartbeat(Math.floor(Date.now()/1000),mode==="off"?[]:undefined);
+    // An over-returning relay cannot revive a withdrawn listing or hide a newer opt-in.
+    if(mode==="off" || mode==="ok")receive("EVENT",sub,heartbeat(beat.created_at-1,mode==="ok"?[]:undefined));
     if(mode!=="missing")receive("EVENT",sub,mode==="forged"?{...beat,sig:"0".repeat(128)}:beat);
     assert.equal(frames.length,2);
     receive("EOSE",sub);

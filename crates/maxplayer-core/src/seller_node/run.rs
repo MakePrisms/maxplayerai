@@ -9697,18 +9697,23 @@ impl SellerNodeRunner {
         .with_slots(seats)
         .to_event_draft();
         #[cfg(all(feature = "acp", unix))]
+        let buzz_ready = self.buzz.get().is_some_and(|queue| queue.accepting_invites());
+        #[cfg(all(feature = "acp", unix))]
         let draft = {
             let mut draft = draft;
-            if roster.serving && !self.drain.is_requested()
-                && self.buzz.get().is_some_and(|queue| queue.accepting_invites())
-            {
+            if roster.serving && !self.drain.is_requested() && buzz_ready {
                 draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
             }
             draft
         };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        self.publish_seat_announcement(draft, "heartbeat").await
+        let published = self.publish_seat_announcement(draft, "heartbeat").await;
+        #[cfg(all(feature = "acp", unix))]
+        if published && let Some(queue) = self.buzz.get() {
+            queue.mark_announced(buzz_ready);
+        }
+        published
     }
 
     /// Has the slot gate's free count moved since the last beat was built? `false` before the first
@@ -9716,6 +9721,11 @@ impl SellerNodeRunner {
     /// redundant beat AND start the debounce window, delaying the first real change by up to
     /// [`SEAT_CHANGE_BEAT_DEBOUNCE`].
     fn seats_changed_since_last_beat(&self) -> bool {
+        // Reuse the debounced seat-change lane for availability and retraction.
+        #[cfg(all(feature = "acp", unix))]
+        if self.buzz.get().is_some_and(|queue| queue.listing_changed()) {
+            return true;
+        }
         let announced = self
             .announced_free_slots
             .load(std::sync::atomic::Ordering::SeqCst);

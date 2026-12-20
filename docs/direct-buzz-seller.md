@@ -179,7 +179,8 @@ If community-specific approval is necessary, use manual setup below instead.
    checks the signed roster, current stream membership and signed command
    (at most ten minutes old, not before joining). It activates one stream
    without a restart. No automatic thread memory. Test with a fresh mention.
-   Use a fresh command if the channel or admin changed during discovery.
+   If the admin was just promoted or clocks differ, wait for discovery to
+   refresh and post a fresh command. Pre-join commands are never accepted.
 
 `maxplayer seller buzz status --home HOME` lists saved automatic records,
 not real-time access. The limit (1–16) includes manual approvals and pending
@@ -191,6 +192,11 @@ To leave an automatic community, stop the seller and use
 The local record is disabled first. If a remote acknowledgement is missing,
 verify membership in Buzz. Restart selling afterwards. Keep the join ledger:
 removed or disabled memberships must not trigger automatic rejoining.
+
+An uncertain claim (`claim-uncertain`) occupies a slot and blocks all new
+automatic invitations for that slug, even with a different link. Verify
+membership with the admin. Use the explicit leave command to disable it;
+remote removal may need the admin if the claim never succeeded.
 
 One new automatic attempt per seller per minute, bounded queues, no blind
 retry. Unknown, full, delayed or policy-mismatched requests may not be

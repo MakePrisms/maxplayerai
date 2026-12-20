@@ -389,6 +389,7 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
                 drop(still_running);
             });
             let queue = Queue {
+                announced: Default::default(),
                 listed: Default::default(),
                 tx,
                 task: std::cell::RefCell::new(Some(task)),
@@ -611,8 +612,12 @@ async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacit
             let queue = start(h, actor, client).unwrap();
             tokio::task::yield_now().await;
             assert_eq!(queue.accepting_invites(), want);
+            assert_eq!(queue.listing_changed(), want);
+            queue.mark_announced(want);
+            assert!(!queue.listing_changed());
             queue.stop().await;
             assert!(!queue.accepting_invites());
+            assert_eq!(queue.listing_changed(), want);
         }
     };
     tokio::task::LocalSet::new()
@@ -627,4 +632,28 @@ async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacit
             check(p.clone(), false).await;
         })
         .await;
+}
+
+#[tokio::test]
+async fn claim_guard_runs_after_policy_and_before_irreversible_claim() {
+    let dir = tempdir().unwrap();
+    let a = install(dir.path(), local_seller(dir.path()));
+    let mut api = Mock::new();
+    assert!(
+        redeem_guarded(&api, a.consent(), &invite(), || Err(FAILED))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *api.calls.borrow(),
+        ["join-policy", "invites/accept-policy"]
+    );
+    api.version = "b".repeat(64);
+    assert!(
+        redeem_guarded(&api, a.consent(), &invite(), || panic!(
+            "policy mismatch must not reserve"
+        ))
+        .await
+        .is_err()
+    );
 }

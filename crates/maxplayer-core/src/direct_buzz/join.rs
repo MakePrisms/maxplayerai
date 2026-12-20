@@ -550,6 +550,15 @@ impl Api for Hosted<'_> {
 }
 
 async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
+    redeem_guarded(api, a, i, || Ok(())).await
+}
+
+async fn redeem_guarded(
+    api: &impl Api,
+    a: Consent<'_>,
+    i: &Invite,
+    before_claim: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if i.slug != a.community || !a.age_confirmed || i.expires <= now() {
         return Err(INVALID);
     }
@@ -570,6 +579,7 @@ async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
     if i.expires <= now() {
         return Err(FAILED);
     }
+    before_claim()?;
     let claim = api
         .request(
             Step::Claim,
@@ -676,12 +686,19 @@ impl Ledger {
 }
 
 pub(crate) struct Queue {
+    announced: std::cell::Cell<bool>,
     listed: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) tx: mpsc::Sender<Event>,
     task: std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Queue {
+    pub(crate) fn mark_announced(&self, accepting: bool) {
+        self.announced.set(accepting);
+    }
+    pub(crate) fn listing_changed(&self) -> bool {
+        self.accepting_invites() != self.announced.get()
+    }
     pub(crate) fn accepting_invites(&self) -> bool {
         self.listed.get() && !self.tx.is_closed() && self.tx.capacity() > 0
     }
@@ -739,6 +756,7 @@ pub(crate) fn start(
         }
     });
     Some(Queue {
+        announced: Default::default(),
         listed,
         tx,
         task: std::cell::RefCell::new(Some(task)),
@@ -815,7 +833,13 @@ async fn worker(
         });
     }
     let (tx, inbox) = mpsc::channel(8);
-    let automatic = manual_ok && home.join(auto::FILE).try_exists().unwrap_or(false);
+    let configured = home.join(auto::FILE).try_exists().unwrap_or(false);
+    if configured && !manual_ok {
+        eprintln!(
+            "seller buzz: automatic onboarding disabled by invalid or duplicate manual approval"
+        );
+    }
+    let automatic = manual_ok && configured;
     let manual = routes.keys().cloned().collect();
     let auto_signer = signer.clone();
     let manager = async move {
