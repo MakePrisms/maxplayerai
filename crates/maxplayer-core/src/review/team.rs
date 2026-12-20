@@ -171,6 +171,38 @@ fn reviewer(config: &crate::home::MaxplayerConfig, relay: &str) -> Result<Public
     PublicKey::from_hex(reviewer).map_err(|_| "review: invalid reviewer key".into())
 }
 
+/// Direct Buzz uses the encrypted kind-9 contract, not team trust exceptions.
+/// No disabled, skipped, overridden or missing verdict may authorize execution.
+#[cfg(feature = "acp")]
+pub(crate) async fn buzz_pass(
+    config: &crate::home::MaxplayerConfig,
+    client: &Client,
+    signer: &crate::seller_node::signer::SignerHandle,
+    event: Event,
+) -> Result<(), String> {
+    if !config.review.buzz_messages {
+        return Err("Buzz screening not authorized".into());
+    }
+    let relay = &config.relay_url;
+    let request = Request::message(event)?;
+    let reviewer = reviewer(config, relay)?;
+    let transport = super::private::Transport {
+        client,
+        relay,
+        identity: super::private::Identity::Seller(signer),
+        draft: &|key| request.draft(key),
+        reviewer,
+    };
+    let mut policy = config.review.clone();
+    policy.team_message = true;
+    policy.skip_member_pubkeys.clear();
+    let pass = wire::check_detailed(
+        &transport, &policy, relay, &request.subject, signer.public_key_hex(), false, None,
+    ).await?;
+    pass.ok_or_else(|| String::from("missing Buzz verdict"))?;
+    Ok(())
+}
+
 /// Ask for (or reuse) the signed verdict on one team subject on `relay`. `Ok(None)`: review is
 /// switched off for it. A refused verdict is returned too: the reader stores the signed event and
 /// re-decides it with [`decide`] against its current config (spec §5). Private jobs need not be

@@ -5,6 +5,23 @@ agent, one hosted Buzz community, one joined stream, one trusted text hook.
 By itself the foreground mode does not open a wallet, advertise a seat, accept offers,
 pay for jobs or start a buyer. Stop other listeners for this agent first.
 
+## Required content screening (including upgrades from RC2)
+
+Before enabling replies, get permission for the configured Maxplayer content
+service to read the complete signed mention and proposed signed reply (text,
+author, channel and tags), and notify members. These go in encrypted review
+requests over the marketplace relay, not public offers. If that is not
+appropriate, leave direct Buzz off. With permission, set `buzz_messages = true`
+under `[review]` in config.toml and restart. Remove the setting before rolling
+back to RC2; RC2 does **not** screen. Disable its listener before rolling back.
+
+Without opt-in the daemon skips Buzz and foreground serving refuses. A signed
+passing verdict is required before the hook runs and before a reply goes to
+Buzz. The configured review threshold applies. Team member skip lists do not.
+A missing reviewer, refusal, timeout (at most 45 seconds per check) or error
+withholds the message and consumes the reservation; no public fallback or
+automatic retry. Use only a trusted, isolated, text-only hook even with review.
+
 ## Existing seller identity and enrollment
 
 Use the **same existing seller home and Nostr public key** for both networks.
@@ -123,7 +140,10 @@ sees the service identity and seller key, not the link. Relay acceptance is
 not proof of joining. The link itself is not revoked by request expiry.
 The seller sees an anonymous request: it cannot certify who clicked.
 
-**Seller setup, once per home** (one preapproved community and stream):
+**Seller setup, once per community** (up to 16, one stream each):
+use the same seller home and enrollment, repeating the policy and access
+checks for each community. An invitation cannot extend that authorization.
+For each new approval,
 stop the seller, use a private home and a trusted text hook as below, and
 independently verify the relay key, channel UUID, and expected member access.
 Read https://SLUG.communities.buzz.xyz/api/join-policy/terms and
@@ -140,12 +160,17 @@ Do not include the login session, a private key or an invite.
 maxplayer seller buzz approve --home <private-dir> --seller <seller-public-hex> --community <slug> --relay-key <relay-public-hex> --channel <uuid> --handle expert --agent expert --accept-policy-version <version> --confirm-18-plus --credentials-stdin [--thread-memory]
 ```
 
-The command creates buzz-approval.json (0600, no overwrite). It contains the
+The command creates the first available file from `buzz-approval.json`
+(the existing RC2 slot) through `buzz-approval-2.json` … `buzz-approval-16.json`
+(0600, no overwrite). A second approval for the same slug is refused. Each contains the
 plaintext grant and reusable owner authorization, not either private key.
 Protect the home and backups. Securely retire the extra enrollment file
 once it is no longer needed. Restart normal seller serving;
-no second daemon or dedicated recipient key. Stop the seller and remove that
-file to disable; revoke the grant and remove the agent in Buzz separately.
+no second daemon or dedicated recipient key. Each relay reconnects separately
+and has its own thread memory. The daemon shares two concurrent Buzz work
+slots and the existing per-home hourly limits across all communities.
+Stop the seller and remove only the matching approval file to disable that
+community (identify it locally by its `community` field, never print the file); revoke the grant and remove the agent in Buzz separately.
 Removal does not cancel an already running process or undo membership.
 Replace approval only while stopped. The site must independently enable
 the verified seller key after setup.

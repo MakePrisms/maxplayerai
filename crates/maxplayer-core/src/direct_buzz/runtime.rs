@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeSet, VecDeque},
     io::Write,
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::{
@@ -198,7 +199,7 @@ struct Session<S> {
     authority: PublicKey,
     since: u64,
     stream: Option<Stream>,
-    pending: VecDeque<(Question, PublicKey, u64)>,
+    pending: VecDeque<(Question, Event)>,
     serial: u64,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
@@ -216,11 +217,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         // Only verified questions enter the queue, so a replay cannot use
         // more than one pending slot. SQLite also covers in-flight/restarted jobs.
-        if self.pending.iter().any(|(q, _, _)| q.source() == e.id) {
+        if self.pending.iter().any(|(q, _)| q.source() == e.id) {
             return;
         }
         if let Some(q) = stream.question(&e) {
-            self.pending.push_back((q, e.pubkey, time));
+            self.pending.push_back((q, e));
         }
     }
 
@@ -394,7 +395,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         .await
         .map_err(|_| "no confirmation from relay; not resending")?
     }
-    async fn listen(&mut self, serve: Seller, out: &mut dyn Write) -> Result<()> {
+    async fn listen(
+        &mut self,
+        serve: Seller,
+        out: &mut dyn Write,
+        gate: &impl Screening,
+    ) -> Result<()> {
         self.access().await?;
         let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
@@ -415,7 +421,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if let Some(m) = &mut memory {
                 m.prune(Instant::now());
             }
-            let Some((q, author, created)) = self.pending.pop_front() else {
+            let Some((q, event)) = self.pending.pop_front() else {
                 let msg = match timeout(
                     Duration::from_secs(30),
                     receive_after_close(&mut self.ws, self.serial),
@@ -436,7 +442,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 self.enqueue(&msg);
                 continue;
             };
-            if created + 120 < now() {
+            let author = event.pubkey;
+            if event.created_at.as_secs() + 120 < now() {
                 continue;
             }
             let id = q.source().to_hex();
@@ -446,31 +453,56 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             self.access().await?;
             let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
             let turn = context.clone();
-            let mut task = tokio::task::spawn_blocking(move || {
-                if !reserve(
-                    &mut Connection::open(db).map_err(|_| STORAGE)?,
-                    &id,
-                    &author.to_hex(),
-                    now(),
-                )? {
+            let signer = self.signer.clone();
+            let work = async {
+                let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
+                if event.created_at.as_secs() + 120 < now() {
                     return Ok(None);
                 }
-                Ok::<_, &'static str>(answer(&argv, &id, &prompt, turn.as_ref()))
-            });
+                let claim = id.clone();
+                let fresh = tokio::task::spawn_blocking(move || {
+                    reserve(
+                        &mut Connection::open(db).map_err(|_| STORAGE)?,
+                        &claim,
+                        &author.to_hex(),
+                        now(),
+                    )
+                })
+                .await
+                .map_err(|_| STORAGE)??;
+                if !fresh || !gate.allow(&signer, event).await {
+                    return Ok(None);
+                }
+                // Keep the permit with a blocking hook even if the socket goes away.
+                let (answer, _permit) = tokio::task::spawn_blocking(move || {
+                    (answer(&argv, &id, &prompt, turn.as_ref()), permit)
+                })
+                .await
+                .map_err(|_| "hook worker failed")?;
+                let Some(text) = answer else { return Ok(None) };
+                let reply = identity::reply(&signer, channel, &q, &text).await?;
+                Ok::<_, &'static str>(
+                    gate.allow(&signer, reply.clone())
+                        .await
+                        .then_some((text, reply)),
+                )
+            };
+            tokio::pin!(work);
             let result = loop {
                 tokio::select! {
                     biased;
-                    done=&mut task=>break done.map_err(|_|"hook worker failed")??,
+                    done=&mut work=>break done?,
                     frame=receive_after_close(&mut self.ws, self.serial)=>self.enqueue(&frame?),
                 }
             };
-            let Some(text) = result else { continue };
+            let Some((text, reply)) = result else {
+                continue;
+            };
             self.access().await?;
-            let reply = identity::reply(&self.signer, channel, &q, &text).await?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
             if let (Some(m), Some(current)) = (&mut memory, context) {
-                m.confirmed(current, q.prompt, text, Instant::now());
+                m.confirmed(current, q.prompt.clone(), text, Instant::now());
             }
             let _ = writeln!(out, "Thread reply accepted.");
         }
@@ -531,7 +563,84 @@ fn answer(
     }
 }
 
+trait Screening {
+    fn capacity(&self) -> Arc<tokio::sync::Semaphore>;
+    async fn allow(&self, signer: &SignerHandle, event: Event) -> bool;
+}
+
+#[derive(Clone)]
+pub(super) struct Gate {
+    config: Arc<crate::home::MaxplayerConfig>,
+    client: nostr_sdk::Client,
+    slots: Arc<tokio::sync::Semaphore>,
+}
+
+impl Gate {
+    pub(super) fn new(config: crate::home::MaxplayerConfig, client: nostr_sdk::Client) -> Self {
+        Self {
+            config: Arc::new(config),
+            client,
+            slots: Arc::new(tokio::sync::Semaphore::new(2)),
+        }
+    }
+
+    async fn foreground(home: &std::path::Path, signer: &SignerHandle) -> Result<Self> {
+        const UNAVAILABLE: &str = "Buzz content screening unavailable";
+        let raw = std::fs::read_to_string(home.join("config.toml")).map_err(|_| UNAVAILABLE)?;
+        let config = crate::home::parse_config_toml(&raw).map_err(|_| UNAVAILABLE)?;
+        if !config.review.buzz_messages {
+            return Err("review the screening disclosure and set [review] buzz_messages = true");
+        }
+        let keys = nostr_sdk::Keys::parse(
+            crate::home::read_key_file_hex(&home.join("key")).map_err(|_| UNAVAILABLE)?,
+        )
+        .map_err(|_| UNAVAILABLE)?;
+        if keys.public_key().to_hex() != signer.public_key_hex() {
+            return Err(UNAVAILABLE);
+        }
+        let client = crate::relay_transport::builder()
+            .signer(keys)
+            .opts(nostr_sdk::prelude::ClientOptions::new().automatic_authentication(true))
+            .build();
+        client
+            .add_relay(&config.relay_url)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        let mut notes = client
+            .relay(&config.relay_url)
+            .await
+            .map_err(|_| UNAVAILABLE)?
+            .notifications();
+        client.connect().await;
+        crate::relay_auth::wait_for_nip42_auth(&mut notes, WAIT)
+            .await
+            .map_err(|_| UNAVAILABLE)?;
+        Ok(Self::new(config, client))
+    }
+}
+
+impl Screening for Gate {
+    fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
+        self.slots.clone()
+    }
+    async fn allow(&self, signer: &SignerHandle, event: Event) -> bool {
+        let passed = matches!(
+            timeout(
+                Duration::from_secs(45),
+                crate::review::team::buzz_pass(&self.config, &self.client, signer, event)
+            )
+            .await,
+            Ok(Ok(()))
+        );
+        if !passed {
+            eprintln!("seller buzz: message withheld; content review did not pass");
+        }
+        passed
+    }
+}
+
 pub struct Seller {
+    pub(super) gate: Option<Gate>,
     thread_memory: bool,
     idle: Duration,
     hook: Vec<String>,
@@ -560,6 +669,7 @@ impl Seller {
             })
             .ok_or("expected an explicitly configured hook with absolute executable path")?;
         Ok(Self {
+            gate: None,
             thread_memory: false,
             idle: if config.sessions.enabled() {
                 Duration::from_secs(config.sessions.lifetime_secs)
@@ -601,11 +711,15 @@ pub(super) async fn run_signed(
 ) -> Result<()> {
     let agent = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller")?;
     let mut session = connected(slug, authority, creds, signer).await?;
-    if let Some(seller) = seller {
+    if let Some(mut seller) = seller {
         let channel = Uuid::parse_str(&seller.channel).map_err(|_| "expected stream UUID")?;
         session.stream =
             Some(Stream::new(agent, channel, &seller.handle).ok_or("invalid handle or stream")?);
-        session.listen(seller, out).await
+        let gate = match seller.gate.take() {
+            Some(gate) => gate,
+            None => Gate::foreground(&seller.home, &session.signer).await?,
+        };
+        session.listen(seller, out, &gate).await
     } else {
         for id in session.access().await? {
             writeln!(out, "{id}").map_err(|_| "output unavailable")?;

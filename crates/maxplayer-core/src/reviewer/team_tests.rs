@@ -271,3 +271,54 @@ fn team_bundle_with_job_shaped_offer_is_refused() {
     // It is still parsed as a team bundle, never as a job bundle.
     assert!(matches!(parse_bundle(&json), Ok(Bundle::Team(_))));
 }
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
+    tokio::task::LocalSet::new().run_until(async {
+        let relay = crate::test_relay::start_default().await;
+        let url = relay.url().await.to_string();
+        let (provider, calls, http) = super::tests::http_provider(vec![
+            (200, None, super::tests::response(0.01)),
+            (200, None, super::tests::response(0.99)),
+        ]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let reviewer = Keys::generate();
+        let config = ServiceConfig {
+            relay: url.clone(), signer_file: root.join("unused"), provider_key_file: root.join("unused"),
+            database: root.join("reviews.db"), repositories: BTreeMap::new(), accepted_mints: review_mints(),
+            private_git_base: Some("https://relay.example/git/".into()), model: "fixture".into(), window_seconds: 300,
+        };
+        let key = reviewer.public_key().to_hex();
+        let worker = tokio::task::spawn_local(run_worker(config, reviewer, provider));
+        let home = crate::home::bootstrap(&root).unwrap();
+        let seller = crate::seller_node::signer::spawn(&home).unwrap();
+        let mut cfg = home.config;
+        cfg.relay_url = url.clone();
+        cfg.review.reviewers.insert(url.clone(), key.clone());
+        cfg.privacy.service_pubkey = Some(key);
+        cfg.review.timeout_seconds = 12;
+        cfg.review.buzz_messages = true;
+        cfg.review.team_message = false;
+        cfg.review.skip_member_pubkeys.push(seller.public_key_hex().into());
+        let client = crate::relay_transport::client(Keys::parse(crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap());
+        client.add_relay(&url).await.unwrap();
+        client.connect().await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let author = Keys::generate();
+        let check = |text: &'static str| {
+            let event = EventBuilder::new(Kind::Custom(9), text).tag(Tag::parse(["h", CHANNEL]).unwrap())
+                .sign_with_keys(&author).unwrap();
+            crate::review::team::buzz_pass(&cfg, &client, &seller, event)
+        };
+        check("@expert question").await.unwrap();
+        let refusal = check("proposed answer").await.unwrap_err();
+        assert!(refusal.starts_with(crate::review::VERDICT_REFUSED_PREFIX), "{refusal}");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        worker.abort();
+        http.abort();
+        client.disconnect().await;
+        relay.shutdown();
+    }).await;
+}

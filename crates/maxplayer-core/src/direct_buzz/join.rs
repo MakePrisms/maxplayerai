@@ -704,13 +704,26 @@ impl Drop for Queue {
 }
 
 /// Called inside the daemon's LocalSet. Dropping it cancels the worker too.
-pub(crate) fn start(home: PathBuf, signer: SignerHandle) -> Option<Queue> {
+pub(crate) fn start(
+    home: &crate::home::MaxplayerHome,
+    signer: SignerHandle,
+    client: nostr_sdk::Client,
+) -> Option<Queue> {
+    let config = &home.config;
+    let home = home.root.clone();
     if !slots().any(|name| home.join(name).try_exists().unwrap_or(true)) {
         return None;
     }
+    if !config.review.buzz_messages {
+        eprintln!(
+            "seller buzz disabled: review the screening disclosure and set [review] buzz_messages = true"
+        );
+        return None;
+    }
+    let gate = runtime::Gate::new(config.clone(), client);
     let (tx, rx) = mpsc::channel(32);
     let task = tokio::task::spawn_local(async move {
-        if let Err(reason) = worker(home, signer, rx).await {
+        if let Err(reason) = worker(home, signer, rx, gate).await {
             eprintln!("seller buzz stopped: {reason}")
         }
     });
@@ -749,7 +762,12 @@ async fn await_membership(
     Ok(())
 }
 
-async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Event>) -> Result<()> {
+async fn worker(
+    home: PathBuf,
+    signer: SignerHandle,
+    mut rx: mpsc::Receiver<Event>,
+    gate: runtime::Gate,
+) -> Result<()> {
     let mut routes = std::collections::BTreeMap::new();
     let workers = FuturesUnordered::new();
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
@@ -773,8 +791,9 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
         entry.insert(tx);
         let signer = signer.clone();
         let home = home.clone();
+        let gate = gate.clone();
         workers.push(async move {
-            if let Err(reason) = community(home, signer, a, inbox).await {
+            if let Err(reason) = community(home, signer, a, inbox, gate).await {
                 eprintln!("seller buzz: {name} stopped: {reason}");
             }
         });
@@ -784,10 +803,8 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
         let mut workers = workers;
         while workers.next().await.is_some() {}
     };
-    tokio::select! {
-        _ = listeners => Ok(()),
-        result = dispatch(&signer, &mut rx, routes) => result,
-    }
+    let (_, result) = tokio::join!(listeners, dispatch(&signer, &mut rx, routes));
+    result
 }
 
 async fn dispatch(
@@ -798,7 +815,8 @@ async fn dispatch(
     while let Some(event) = rx.recv().await {
         if routes.values().all(mpsc::Sender::is_closed) {
             // Continue serving established sessions without decrypting more wraps.
-            std::future::pending::<()>().await;
+            rx.close();
+            break;
         }
         if let Some(i) = signer.buzz_invite(event).await.map_err(|_| FAILED)?
             && let Some(tx) = routes.get(&i.slug)
@@ -814,6 +832,7 @@ async fn community(
     signer: SignerHandle,
     a: Approval,
     mut rx: mpsc::Receiver<Invite>,
+    gate: runtime::Gate,
 ) -> Result<()> {
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
     a.validate(&home, seller)?;
@@ -844,7 +863,8 @@ async fn community(
     drop(ledger);
     let mut wait = 5;
     loop {
-        let listener = a.validate(&home, seller)?;
+        let mut listener = a.validate(&home, seller)?;
+        listener.gate = Some(gate.clone());
         let start = std::time::Instant::now();
         let _ = runtime::run_signed(
             &a.community,

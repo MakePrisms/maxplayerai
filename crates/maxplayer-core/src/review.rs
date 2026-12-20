@@ -42,6 +42,9 @@ pub struct ReviewConfig {
     /// Provisional mock-stage default; calibration is required before release.
     pub reject_at_or_above_ppm: u32,
     pub timeout_seconds: u64,
+    /// Explicitly authorize encrypted screening of direct Buzz mentions and replies.
+    /// False disables direct Buzz execution, never just the check.
+    pub buzz_messages: bool,
     /// Team chat messages and followed posts (docs/specs/maxplayer-team.md §7).
     pub team_message: bool,
     pub team_commit: bool,
@@ -62,6 +65,7 @@ impl Default for ReviewConfig {
             )]),
             reject_at_or_above_ppm: 500_000,
             timeout_seconds: 300,
+            buzz_messages: false,
             team_message: true,
             team_commit: true,
             skip_member_pubkeys: vec![],
