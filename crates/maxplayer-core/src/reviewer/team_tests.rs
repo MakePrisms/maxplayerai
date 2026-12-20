@@ -302,7 +302,7 @@ async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
         cfg.review.buzz_messages = true;
         cfg.review.team_message = false;
         cfg.review.skip_member_pubkeys.push(seller.public_key_hex().into());
-        let client = crate::relay_transport::client(Keys::parse(crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap());
+        let client = crate::relay_transport::client(Keys::parse(&crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap());
         client.add_relay(&url).await.unwrap();
         client.connect().await;
         tokio::time::sleep(Duration::from_millis(150)).await;

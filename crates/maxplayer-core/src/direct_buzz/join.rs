@@ -803,8 +803,14 @@ async fn worker(
         let mut workers = workers;
         while workers.next().await.is_some() {}
     };
-    let (_, result) = tokio::join!(listeners, dispatch(&signer, &mut rx, routes));
-    result
+    tokio::try_join!(
+        async {
+            listeners.await;
+            Ok(())
+        },
+        dispatch(&signer, &mut rx, routes)
+    )?;
+    Ok(())
 }
 
 async fn dispatch(

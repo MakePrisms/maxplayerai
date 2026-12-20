@@ -180,6 +180,18 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
             signed(
                 &user,
                 9,
+                "@expert malformed",
+                &[&["h", ROOM, "extra"], &["p", &agent]],
+            ),
+            signed(
+                &user,
+                9,
+                "@expert oversized",
+                &[&["h", ROOM], &["p", &agent], &["x", &"a".repeat(33000)]],
+            ),
+            signed(
+                &user,
+                9,
                 "@expert not here",
                 &[
                     &["p", &agent],

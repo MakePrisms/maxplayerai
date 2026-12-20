@@ -134,7 +134,13 @@ async fn signer_only_releases_a_matching_buzz_invite_not_a_payment_or_chat() {
     let dir = tempdir().unwrap();
     let h = home::bootstrap(dir.path()).unwrap();
     let actor = signer::spawn(&h).unwrap();
-    assert!(start(dir.path().to_owned(), actor.clone()).is_none());
+    let client = crate::relay_transport::client(Keys::generate());
+    assert!(start(&h, actor.clone(), client.clone()).is_none());
+    install(
+        dir.path(),
+        PublicKey::from_hex(actor.public_key_hex()).unwrap(),
+    );
+    assert!(start(&h, actor.clone(), client).is_none());
     let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
     let sender = Keys::generate();
     let link = format!(

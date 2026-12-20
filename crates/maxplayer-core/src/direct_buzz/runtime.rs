@@ -220,7 +220,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         if self.pending.iter().any(|(q, _)| q.source() == e.id) {
             return;
         }
-        if let Some(q) = stream.question(&e) {
+        // Reject unscreenable tag shapes and oversized signed events before
+        // they can occupy a pending slot or consume the shared hourly budget.
+        if let Some(q) = stream.question(&e)
+            && crate::review::team::message_repo(&e).is_ok()
+        {
             self.pending.push_back((q, e));
         }
     }
@@ -474,18 +478,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                     return Ok(None);
                 }
                 // Keep the permit with a blocking hook even if the socket goes away.
-                let (answer, _permit) = tokio::task::spawn_blocking(move || {
+                let (answer, permit) = tokio::task::spawn_blocking(move || {
                     (answer(&argv, &id, &prompt, turn.as_ref()), permit)
                 })
                 .await
                 .map_err(|_| "hook worker failed")?;
                 let Some(text) = answer else { return Ok(None) };
                 let reply = identity::reply(&signer, channel, &q, &text).await?;
-                Ok::<_, &'static str>(
-                    gate.allow(&signer, reply.clone())
-                        .await
-                        .then_some((text, reply)),
-                )
+                let passed = gate.allow(&signer, reply.clone()).await;
+                drop(permit);
+                Ok::<_, &'static str>(passed.then_some((text, reply)))
             };
             tokio::pin!(work);
             let result = loop {
@@ -592,7 +594,7 @@ impl Gate {
             return Err("review the screening disclosure and set [review] buzz_messages = true");
         }
         let keys = nostr_sdk::Keys::parse(
-            crate::home::read_key_file_hex(&home.join("key")).map_err(|_| UNAVAILABLE)?,
+            &crate::home::read_key_file_hex(&home.join("key")).map_err(|_| UNAVAILABLE)?,
         )
         .map_err(|_| UNAVAILABLE)?;
         if keys.public_key().to_hex() != signer.public_key_hex() {
