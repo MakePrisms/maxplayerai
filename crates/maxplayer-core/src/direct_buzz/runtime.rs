@@ -456,6 +456,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         out: &mut dyn Write,
         gate: &impl Screening,
     ) -> Result<()> {
+        #[cfg(unix)]
+        if matches!(&serve.execution, Execution::Market(_)) && gate.market_home().is_none() {
+            return Err("market: requires the running seller daemon");
+        }
         self.access().await?;
         let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
@@ -503,7 +507,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             }
             let id = q.source().to_hex();
             let db = serve.home.join("buzz-claims.sqlite3");
-            let argv = serve.hook.clone();
+            let execution = serve.execution.clone();
             let prompt = q.prompt().to_owned();
             self.access().await?;
             let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
@@ -528,12 +532,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 if !fresh || !gate.allow(&signer, event).await {
                     return Ok(None);
                 }
-                // Keep the permit with a blocking hook even if the socket goes away.
-                let (answer, permit) = tokio::task::spawn_blocking(move || {
-                    (answer(&argv, &id, &prompt, turn.as_ref()), permit)
-                })
-                .await
-                .map_err(|_| "hook worker failed")?;
+                let (answer, permit) = match execution {
+                    Execution::Hook(argv) => tokio::task::spawn_blocking(move || {
+                        (answer(&argv, &id, &prompt, turn.as_ref()), permit)
+                    })
+                    .await
+                    .map_err(|_| "hook worker failed")?,
+                    #[cfg(unix)]
+                    Execution::Market(harness) => {
+                        let home = gate.market_home().ok_or("marketplace unavailable")?;
+                        let result = timeout(
+                            Duration::from_secs(390),
+                            super::market::answer(home, signer.public_key_hex(), &harness, &prompt),
+                        )
+                        .await
+                        .ok()
+                        .flatten();
+                        if result.is_none() {
+                            eprintln!(
+                                "seller buzz: marketplace job did not return an accepted inline answer; reply withheld"
+                            );
+                        }
+                        (result, permit)
+                    }
+                };
                 let Some(text) = answer else { return Ok(None) };
                 let reply = identity::reply(&signer, channel, &q, &text).await?;
                 let passed = gate.allow(&signer, reply.clone()).await;
@@ -617,12 +639,18 @@ fn answer(
 }
 
 trait Screening {
+    #[cfg(unix)]
+    fn market_home(&self) -> Option<&crate::home::MaxplayerHome> {
+        None
+    }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore>;
     async fn allow(&self, signer: &SignerHandle, event: Event) -> bool;
 }
 
 #[derive(Clone)]
 pub(super) struct Gate {
+    #[cfg(unix)]
+    pub(super) market: Option<Arc<crate::home::MaxplayerHome>>,
     config: Arc<crate::home::MaxplayerConfig>,
     client: nostr_sdk::Client,
     slots: Arc<tokio::sync::Semaphore>,
@@ -631,6 +659,8 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new(config: crate::home::MaxplayerConfig, client: nostr_sdk::Client) -> Self {
         Self {
+            #[cfg(unix)]
+            market: None,
             config: Arc::new(config),
             client,
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -673,6 +703,10 @@ impl Gate {
 }
 
 impl Screening for Gate {
+    #[cfg(unix)]
+    fn market_home(&self) -> Option<&crate::home::MaxplayerHome> {
+        self.market.as_deref()
+    }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
         self.slots.clone()
     }
@@ -692,11 +726,18 @@ impl Screening for Gate {
     }
 }
 
+#[derive(Clone)]
+enum Execution {
+    Hook(Vec<String>),
+    #[cfg(unix)]
+    Market(String),
+}
+
 pub struct Seller {
     pub(super) gate: Option<Gate>,
     thread_memory: bool,
     idle: Duration,
-    hook: Vec<String>,
+    execution: Execution,
     home: PathBuf,
     channel: String,
     handle: String,
@@ -712,6 +753,23 @@ impl Seller {
         let raw =
             std::fs::read_to_string(home.join("config.toml")).map_err(|_| "missing config.toml")?;
         let mut config = crate::home::parse_config_toml(&raw).map_err(|_| "invalid config.toml")?;
+        #[cfg(unix)]
+        if let Some(harness) = name.strip_prefix("market:") {
+            if !super::market::eligible(&config, harness) {
+                return Err(
+                    "market: requires a free, named ACP seat with Docker container delivery and no attached tools",
+                );
+            }
+            return Ok(Self {
+                gate: None,
+                thread_memory: false,
+                idle: Duration::ZERO,
+                execution: Execution::Market(harness.into()),
+                home,
+                channel,
+                handle,
+            });
+        }
         let hook = config
             .agents
             .remove(name)
@@ -729,7 +787,7 @@ impl Seller {
             } else {
                 Duration::ZERO
             },
-            hook,
+            execution: Execution::Hook(hook),
             home,
             channel,
             handle,

@@ -1,4 +1,4 @@
-//! Native, member-to-member Buzz messages. No marketplace offer, buyer or receipt.
+//! Native, member-to-member Buzz messages. Marketplace execution requires an explicit operator selection.
 //!
 //! This is a wire boundary, not permission to run a model. The runtime must scope
 //! each stream to one authenticated community, check current roster and channel
@@ -13,6 +13,8 @@ use uuid::Uuid;
 pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
 pub mod join;
+#[cfg(all(feature = "acp", unix))]
+pub(crate) mod market;
 #[cfg(all(feature = "acp", unix))]
 mod login;
 #[cfg(feature = "acp")]

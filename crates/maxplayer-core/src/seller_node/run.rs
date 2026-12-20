@@ -12415,6 +12415,22 @@ impl SellerNodeRunner {
             self.fail_job_with_feedback(job_id, &offer.buyer_pubkey, UNDISPATCHABLE_REASON_CODE, CAPABILITY_MISSING_FEEDBACK, None).await;
             return;
         };
+        // Check again on resume: a changed operator configuration must never
+        // downgrade a sponsored community task into a host job or a hook.
+        #[cfg(all(unix, feature = "acp"))]
+        let buzz_job = offer.buyer_pubkey == self.seller_pubkey.to_hex()
+            && offer.task.starts_with(crate::direct_buzz::market::PREFIX);
+        #[cfg(not(all(unix, feature = "acp")))]
+        let buzz_job = false;
+        #[cfg(all(unix, feature = "acp"))]
+        if buzz_job && (private_execution.is_none() || !offer.payment_mode.is_free()
+            || offer.amount_sats != 0 || selected.agent.kind.is_hook()
+            || !offer.requested_agent.as_deref().is_some_and(|name|
+                selected.agent.name.as_deref() == Some(name)
+                && crate::direct_buzz::market::eligible(&self.node.home().config, name))) {
+            self.fail_job(job_id).await;
+            return;
+        }
         let agent_kind = selected.agent.kind.clone();
         if inline_ceiling_short {
             opline!("{}", inline_short_line(job_id, agent_kind.is_hook()));
@@ -12475,10 +12491,9 @@ impl SellerNodeRunner {
         let container_delivery = self.container_delivery();
         let (commit, branch, usage, wall_time_ms, turn_session) = if container_delivery {
             let deadline = offer.deadline_unix.max(0) as u64;
-            let memory_section = job_memory_section(
-                &self.node.home().root,
-                &self.node.home().config.seller_memory,
-            );
+            let memory_section = if buzz_job { None } else {
+                job_memory_section(&self.node.home().root, &self.node.home().config.seller_memory)
+            };
             let prompt = job_prompt(
                 &offer,
                 &seller.git_remote,

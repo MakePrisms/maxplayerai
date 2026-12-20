@@ -345,6 +345,26 @@ pub(crate) fn inline_fixture_with_metadata(
     nostr_sdk::Keys,
     Policy,
 ) {
+    inline_fixture_parties(targeted, paid, deadline, mints, task, answer, maximal_metadata, false)
+}
+
+#[cfg(all(test, feature = "wallet"))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inline_fixture_parties(
+    targeted: bool,
+    paid: bool,
+    deadline: u64,
+    mints: Vec<String>,
+    task: &str,
+    answer: &str,
+    maximal_metadata: bool,
+    same_key: bool,
+) -> (
+    PrivateEvidence,
+    crate::authorize_pay::AuthorizePayRequest,
+    nostr_sdk::Keys,
+    Policy,
+) {
     let amount = if paid { 10 } else { 0 };
     let payment_mode = if paid {
         crate::gateway::PaymentMode::Sat
@@ -356,7 +376,7 @@ pub(crate) fn inline_fixture_with_metadata(
     use nostr_sdk::prelude::*;
     use nostr_sdk::secp256k1::Message;
     let buyer = Keys::parse(&format!("{:064x}", 1)).unwrap();
-    let seller = Keys::parse(&format!("{:064x}", 2)).unwrap();
+    let seller = if same_key { buyer.clone() } else { Keys::parse(&format!("{:064x}", 2)).unwrap() };
     let service = Keys::parse(&format!("{:064x}", 3))
         .unwrap()
         .public_key()

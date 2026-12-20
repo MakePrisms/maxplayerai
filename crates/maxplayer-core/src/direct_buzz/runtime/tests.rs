@@ -166,7 +166,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         home: home.path().into(),
         channel: ROOM.into(),
         handle: "expert".into(),
-        hook: argv,
+        execution: Execution::Hook(argv),
     };
     let server = async {
         roster(&mut b, &relay, &agent, true).await;
@@ -524,7 +524,7 @@ async fn two_relays_one_signer_screen_both_directions_and_isolate_failures() {
                 home: home.into(),
                 channel: ROOM.into(),
                 handle: "expert".into(),
-                hook: vec![
+                execution: Execution::Hook(vec![
                     "/bin/sh".into(),
                     "-c".into(),
                     r#"input=$(cat); echo "$input" >> "$1"
@@ -534,7 +534,7 @@ printf '{"status":"done","answer":"%s"}' "$answer""#
                     "hook".into(),
                     capture.to_str().unwrap().into(),
                     name.into(),
-                ],
+                ]),
             };
             let server = async {
                 roster(&mut peer, &relay, &agent, true).await;

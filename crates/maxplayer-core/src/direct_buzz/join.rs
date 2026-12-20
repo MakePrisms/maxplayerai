@@ -734,6 +734,7 @@ pub(crate) fn start(
     client: nostr_sdk::Client,
 ) -> Option<Queue> {
     let config = &home.config;
+    let market = std::sync::Arc::new(home.clone());
     let home = home.root.clone();
     if !home.join(auto::FILE).try_exists().unwrap_or(true)
         && !slots().any(|name| home.join(name).try_exists().unwrap_or(true))
@@ -746,7 +747,8 @@ pub(crate) fn start(
         );
         return None;
     }
-    let gate = runtime::Gate::new(config.clone(), client);
+    let mut gate = runtime::Gate::new(config.clone(), client);
+    gate.market = Some(market);
     let (tx, rx) = mpsc::channel(32);
     let listed = std::rc::Rc::new(std::cell::Cell::new(false));
     let live = listed.clone();
