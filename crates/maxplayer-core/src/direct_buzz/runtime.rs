@@ -223,6 +223,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         // Reject unscreenable tag shapes and oversized signed events before
         // they can occupy a pending slot or consume the shared hourly budget.
         if let Some(q) = stream.question(&e)
+            && !q.prompt().starts_with("enable screening ")
             && crate::review::team::message_repo(&e).is_ok()
         {
             self.pending.push_back((q, e));
@@ -235,6 +236,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         timeout(WAIT, self.snapshot()).await.map_err(|_| DENIED)?
     }
     async fn snapshot(&mut self) -> Result<BTreeSet<Uuid>> {
+        self.roster().await.map(|(streams, _)| streams)
+    }
+    async fn roster(&mut self) -> Result<(BTreeSet<Uuid>, Event)> {
         self.serial += 1;
         let roster = format!("r{}", self.serial);
         let channels = format!("c{}", self.serial);
@@ -250,7 +254,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             filter["#d"] = json!([stream.channel.to_string()]);
         }
         send(&mut self.ws, json!(["REQ", channels, filter])).await?;
-        let (mut r_done, mut c_done, mut member) = (false, false, false);
+        let (mut r_done, mut c_done, mut member) = (false, false, None);
         let mut seen = BTreeSet::new();
         let mut allowed = BTreeSet::new();
         while !r_done || !c_done {
@@ -274,10 +278,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         return Err(DENIED);
                     }
                     if r {
-                        if e.kind.as_u16() != 13534 || member || !has(&e, "member", &me) {
+                        if e.kind.as_u16() != 13534 || member.is_some() || !has(&e, "member", &me) {
                             return Err(DENIED);
                         }
-                        member = true;
+                        member = Some(e);
                     } else {
                         if e.kind.as_u16() != 39002 {
                             return Err(DENIED);
@@ -305,7 +309,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         for id in [roster, channels] {
             send(&mut self.ws, json!(["CLOSE", id])).await?
         }
-        if !member
+        if member.is_none()
             || self
                 .stream
                 .as_ref()
@@ -313,7 +317,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         {
             return Err(DENIED);
         }
-        Ok(allowed)
+        Ok((allowed, member.ok_or(DENIED)?))
+    }
+    #[cfg(unix)]
+    async fn activation(&mut self, slug: &str, handle: &str, joined: u64) -> Result<Uuid> {
+        let agent = PublicKey::from_hex(self.signer.public_key_hex()).map_err(|_| DENIED)?;
+        let since = joined.max(now().saturating_sub(600));
+        let (allowed, roster) = timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??;
+        let admins: BTreeSet<_> = roster
+            .tags
+            .iter()
+            .filter_map(|tag| {
+                let fields = tag.as_slice();
+                if !matches!(fields.get(2).map(String::as_str), Some("admin" | "owner")) {
+                    return None;
+                }
+                let key = PublicKey::from_hex(fields.get(1)?).ok()?;
+                (fields[0] == "member" && manages(&roster, key)).then_some(key)
+            })
+            .collect();
+        if allowed.is_empty() || admins.is_empty() {
+            return Err(DENIED);
+        }
+        send(
+            &mut self.ws,
+            json!(["REQ","activate",{"kinds":[9],"authors":admins,
+            "#p":[agent],"#h":allowed,"since":since,"limit":20}]),
+        )
+        .await?;
+        // No hook, external review or conversation memory until an admin opts in.
+        loop {
+            let msg = receive_after_close(&mut self.ws, self.serial).await?;
+            if msg[0] != "EVENT" || msg[1] != "activate" {
+                continue;
+            }
+            let Ok(e) = serde_json::from_value::<Event>(msg[2].clone()) else {
+                continue;
+            };
+            if let Some(channel) =
+                activation_channel(&e, agent, &roster, &allowed, slug, handle, since)
+            {
+                let (streams, fresh) = timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??;
+                send(&mut self.ws, json!(["CLOSE", "activate"])).await?;
+                if streams.contains(&channel) && manages(&fresh, e.pubkey) {
+                    return Ok(channel);
+                }
+                return Err(DENIED);
+            }
+        }
     }
     // Create only on a vacant profile. Do not merge, replay, or sign arbitrary
     // relay metadata. Verify the signed event again after the relay ACK.
@@ -728,6 +779,87 @@ pub(super) async fn run_signed(
         }
         Ok(())
     }
+}
+
+#[cfg(unix)]
+fn manages(roster: &Event, author: PublicKey) -> bool {
+    let key = author.to_hex();
+    let mut rows = roster
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|t| t[0] == "member" && t.get(1) == Some(&key));
+    matches!(
+        rows.next().and_then(|t| t.get(2)).map(String::as_str),
+        Some("owner" | "admin")
+    ) && rows.next().is_none()
+}
+
+#[cfg(unix)]
+fn activation_channel(
+    e: &Event,
+    agent: PublicKey,
+    roster: &Event,
+    allowed: &BTreeSet<Uuid>,
+    slug: &str,
+    handle: &str,
+    since: u64,
+) -> Option<Uuid> {
+    let at = e.created_at.as_secs();
+    if at < since
+        || at < now().saturating_sub(600)
+        || at > now() + 15
+        || !manages(roster, e.pubkey)
+        || e.tags.iter().any(|t| t.as_slice()[0] == "e")
+    {
+        return None;
+    }
+    let mut rooms = e
+        .tags
+        .iter()
+        .map(|tag| tag.as_slice())
+        .filter(|t| t[0] == "h");
+    let room = rooms.next()?;
+    if room.len() != 2 || rooms.next().is_some() {
+        return None;
+    }
+    let channel = Uuid::parse_str(&room[1]).ok()?;
+    let q = Stream::new(agent, channel, handle)?.question(e)?;
+    (allowed.contains(&channel) && q.prompt() == format!("enable screening {slug}"))
+        .then_some(channel)
+}
+
+#[cfg(unix)]
+pub(super) async fn leave(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+) -> Result<()> {
+    let mut session = connected(slug, authority, creds, signer).await?;
+    session.access().await?;
+    let event = identity::leave(&session.signer).await?;
+    send(&mut session.ws, json!(["EVENT", event])).await?;
+    session.expect(Some(event.id.to_hex())).await
+}
+
+#[cfg(unix)]
+pub(super) async fn activate(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+    handle: &str,
+    joined: u64,
+) -> Result<Uuid> {
+    let mut session = connected(slug, authority, creds, signer).await?;
+    session.publish_profile(handle).await?;
+    timeout(
+        Duration::from_secs(120),
+        session.activation(slug, handle, joined),
+    )
+    .await
+    .map_err(|_| DENIED)?
 }
 
 async fn connected(

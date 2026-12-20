@@ -1,8 +1,9 @@
+import { acceptsBuzz } from "../src/model/buzz.js";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
+import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
 import { unwrapEvent, createWrap, createSeal, createRumor } from "nostr-tools/nip59";
-import { community, seatFor, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
+import { community, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
 import { receiveInvite } from "../scripts/buzz-receive.js";
 
 import { forward } from "../src/server/buzz-forward.js";
@@ -14,12 +15,22 @@ const otherKey = generateSecretKey();
 const otherSeller = getPublicKey(otherKey);
 const link = "https://trial.communities.buzz.xyz/invite/v2." + "A".repeat(43);
 const now = 1750000000;
-test("only an opted-in, unambiguous marketplace key can be selected", () => {
-  assert.equal(seatFor([],seller),null);
-  assert.equal(seatFor([seller],otherSeller),null);
-  assert.equal(seatFor([seller,seller],seller),null);
-  assert.equal(seatFor(["bad"],"bad"),null);
-  assert.equal(seatFor([otherSeller,seller],seller),seller);
+function heartbeat(at:number, extra:string[][]=[["buzz","invite-v1"]],accepting="y"){
+  return finalizeEvent({kind:30340,created_at:at,content:"",tags:[
+    ["d","maxplayer-seller"],["v","1"],["t","maxplayer"],["accepting",accepting],...extra]},sellerKey);
+}
+test("only the latest fresh signed heartbeat can advertise Buzz",()=>{
+  const on=heartbeat(now);
+  assert.ok(acceptsBuzz([on],seller,now));
+  assert.ok(!acceptsBuzz([on],otherSeller,now));
+  assert.ok(!acceptsBuzz([],seller,now));
+  for(const newer of [heartbeat(now+1,[]),heartbeat(now+1,undefined,"n"),
+    heartbeat(now+1,[["buzz","invite-v1"],["buzz","invite-v1"]])]){
+    assert.ok(!acceptsBuzz([newer,on],seller,now));
+    assert.ok(!acceptsBuzz([on,newer],seller,now));
+  }
+  for(const bad of [heartbeat(now-751),heartbeat(now+31),{...on,sig:"0".repeat(128)}])
+    assert.ok(!acceptsBuzz([bad],seller,now));
 });
 test("only canonical hosted Buzz v2 invites", () => {
   assert.equal(community(link),"trial");
@@ -70,7 +81,7 @@ function request(packet:unknown,from=origin) {
     headers:{origin:from,"content-type":"application/json","content-length":String(Buffer.byteLength(body))},body});
 }
 test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",async()=>{
-  for (const mode of ["ok","denied","rejected","cancel"]) {
+  for (const mode of ["ok","denied","rejected","cancel","off","missing","forged"]) {
     const packet=sealInvite(seller,link);
     const frames:any[][]=[];
     const ws={onmessage:(_: {data:string})=>{}, close:()=>{},send:(s:string)=>frames.push(JSON.parse(s))};
@@ -81,7 +92,7 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
       assert.equal(init?.redirect,"error");
       assert.ok(!String(init?.body).includes("trial"));
       const req=new Request(request(JSON.parse(String(init?.body))),{signal:init?.signal});
-      return forward(req,{sellers:[seller],secret,allow:async target=>target===seller,connect:()=>ws as unknown as WebSocket});
+      return forward(req,{secret,allow:async target=>target===seller,connect:()=>ws as unknown as WebSocket});
     };
     const result=publishInvite(packet,controller.signal,post);
     const done=mode==="ok"?result:assert.rejects(result);
@@ -101,8 +112,19 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
     if(mode==="cancel")controller.abort();
     receive("OK",auth.id,mode!=="denied");
     if(mode==="denied"||mode==="cancel"){await done;assert.equal(frames.length,1);continue;}
-    const event=frames[1]?.[1];
-    assert.equal(frames[1]?.[0],"EVENT");
+    assert.equal(frames[1]?.[0],"REQ");
+    const sub=frames[1]?.[1];
+    assert.deepEqual(frames[1]?.[2],{authors:[seller],kinds:[30340],"#d":["maxplayer-seller"],limit:1});
+    const beat=heartbeat(Math.floor(Date.now()/1000),mode==="off"?[]:undefined);
+    // An over-returning relay cannot revive a withdrawn listing or hide a newer opt-in.
+    if(mode==="off" || mode==="ok")receive("EVENT",sub,heartbeat(beat.created_at-1,mode==="ok"?[]:undefined));
+    if(mode!=="missing")receive("EVENT",sub,mode==="forged"?{...beat,sig:"0".repeat(128)}:beat);
+    assert.equal(frames.length,2);
+    receive("EOSE",sub);
+    if(["off","missing","forged"].includes(mode)){await done;assert.equal(frames.length,2);continue;}
+    assert.equal(frames[2]?.[0],"CLOSE");
+    assert.equal(frames[3]?.[0],"EVENT");
+    const event=frames[3]?.[1];
     assert.notEqual(event.id,packet.id);
     assert.ok(!JSON.stringify(frames).includes("trial"));
     assert.ok(!JSON.stringify(frames).includes(secret));
@@ -118,15 +140,15 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
     await done;
   }
 });
-test("reject nonmembers of the allowlist, forged, stale, cross-origin and throttled requests before connecting",async()=>{
+test("reject forged, stale, cross-origin and throttled requests before connecting",async()=>{
   const packet=sealInvite(seller,link);
-  const opts={sellers:[seller],secret,allow:async()=>true,connect:()=>assert.fail("unexpected connection")};
+  const opts={secret,allow:async()=>true,connect:()=>assert.fail("unexpected connection")};
   assert.equal((await endpoint.fetch(request(packet))).status,503);
   assert.equal((await forward(request(packet),{...opts,secret:undefined})).status,503);
   assert.equal((await forward(request(packet,"https://not.example"),opts)).status,403);
   assert.equal((await forward(request(packet),{...opts,allow:async()=>false})).status,429);
   assert.equal((await forward(request(packet),{...opts,allow:async()=>{throw Error()}})).status,503);
-  for(const bad of [sealInvite(otherSeller,link),sealInvite(seller,link,now),{...packet,sig:"0".repeat(128)},
+  for(const bad of [sealInvite(seller,link,now),{...packet,sig:"0".repeat(128)},
     {...packet,kind:3401},{...packet,link}, {link}])assert.equal((await forward(request(bad),opts)).status,400);
   await assert.rejects(publishInvite(packet,new AbortController().signal,async()=>Response.json({id:"wrong"},{status:202})));
 });

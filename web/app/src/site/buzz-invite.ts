@@ -5,12 +5,6 @@ import { v2 } from "nostr-tools/nip44";
 const key = /^[a-f0-9]{64}$/;
 const hosted = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.communities\.buzz\.xyz\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
 
-// Only the selected expert's existing marketplace identity may receive
-// invites. The reviewed list grants eligibility, never a recipient override.
-export function seatFor(list: readonly string[], seller: string): string | null {
-  return typeof seller === "string" && key.test(seller)
-    && list.filter(entry => entry === seller).length === 1 ? seller : null;
-}
 export function community(input: string): string | null {
   return hosted.exec(input)?.[1] ?? null;
 }
@@ -63,7 +57,7 @@ export async function publishInvite(event: ReturnType<typeof sealInvite>, signal
     throw new Error("Delivery unconfirmed");
 }
 
-export function invitePanel(root: HTMLElement, seats: readonly string[]) {
+export function invitePanel(root: HTMLElement) {
   const show = root.querySelector<HTMLButtonElement>(".buzz-add")!;
   const box = root.querySelector<HTMLElement>(".buzz-box")!;
   const input = root.querySelector<HTMLInputElement>("input")!;
@@ -91,6 +85,7 @@ export function invitePanel(root: HTMLElement, seats: readonly string[]) {
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
+    const slug = community(input.value.trim());
     const controller = new AbortController();
     pending = controller;
     send.disabled = true; input.disabled = true;
@@ -101,7 +96,7 @@ export function invitePanel(root: HTMLElement, seats: readonly string[]) {
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite accepted by the relay. Check Buzz for the expert’s arrival.";
+      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
     } catch {
       if (pending !== controller) return;
       clear();
@@ -110,7 +105,7 @@ export function invitePanel(root: HTMLElement, seats: readonly string[]) {
   };
   window.addEventListener("pagehide", clear);
   return (seller: string | null) => {
-    const next = seller ? seatFor(seats, seller) : null;
+    const next = seller && key.test(seller) ? seller : null;
     if (selected !== next) clear();
     selected = next;
     root.hidden = !selected;

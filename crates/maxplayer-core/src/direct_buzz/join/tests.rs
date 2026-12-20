@@ -336,6 +336,7 @@ async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
         &actor,
         &mut rx,
         [("trial".into(), trial), ("other".into(), other)].into(),
+        None,
     )
     .await
     .unwrap();
@@ -388,6 +389,8 @@ async fn shutdown_joins_a_listener_even_after_it_drops_the_invitation_queue() {
                 drop(still_running);
             });
             let queue = Queue {
+                announced: Default::default(),
+                listed: Default::default(),
                 tx,
                 task: std::cell::RefCell::new(Some(task)),
             };
@@ -566,5 +569,91 @@ fn multiple_approvals_survive_restart_and_removal_independently() {
     assert_eq!(
         read_approval(root, "buzz-approval-2.json").unwrap().channel,
         second.channel
+    );
+}
+
+#[tokio::test]
+async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacity() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut home = home::bootstrap(root).unwrap();
+    home.config.review.buzz_messages = true;
+    let actor = signer::spawn(&home).unwrap();
+    let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
+    let client = crate::relay_transport::client(Keys::generate());
+    assert!(start(&home, actor.clone(), client.clone()).is_none());
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    let write = |name: &str, data: &[u8]| {
+        OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(root.join(name))
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+    };
+    write(ENROLLMENT, &vault(&Keys::generate(), seller));
+    let mut p = json!({"seller":seller.to_hex(),"confirm_18_plus":true,"accept_hosted_invites":true,
+       "advertise":true,"max_communities":1,"handle":"expert","hook":"test","policy_version":"a".repeat(64),
+       "blocked":["blocked"],"allow_unrestricted_owner":false});
+    let check = |p: Value, want| {
+        let client = client.clone();
+        let actor = actor.clone();
+        let h = &home;
+        write(auto::FILE, p.to_string().as_bytes());
+        async move {
+            let queue = start(h, actor, client).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(queue.accepting_invites(), want);
+            assert_eq!(queue.listing_changed(), want);
+            queue.mark_announced(want);
+            assert!(!queue.listing_changed());
+            queue.stop().await;
+            assert!(!queue.accepting_invites());
+            assert_eq!(queue.listing_changed(), want);
+        }
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for field in ["advertise", "confirm_18_plus", "accept_hosted_invites"] {
+                p[field] = json!(false);
+                check(p.clone(), false).await;
+                p[field] = json!(true);
+            }
+            check(p.clone(), true).await;
+            install(root, seller);
+            check(p.clone(), false).await;
+        })
+        .await;
+}
+
+#[tokio::test]
+async fn claim_guard_runs_after_policy_and_before_irreversible_claim() {
+    let dir = tempdir().unwrap();
+    let a = install(dir.path(), local_seller(dir.path()));
+    let mut api = Mock::new();
+    assert!(
+        redeem_guarded(&api, a.consent(), &invite(), || Err(FAILED))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        *api.calls.borrow(),
+        ["join-policy", "invites/accept-policy"]
+    );
+    api.version = "b".repeat(64);
+    assert!(
+        redeem_guarded(&api, a.consent(), &invite(), || panic!(
+            "policy mismatch must not reserve"
+        ))
+        .await
+        .is_err()
     );
 }

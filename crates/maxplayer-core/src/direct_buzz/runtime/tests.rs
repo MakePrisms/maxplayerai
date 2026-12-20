@@ -615,3 +615,37 @@ async fn production_gate_rejects_missing_consent_and_unpinned_reviewers() {
     config.review.reviewers.clear();
     assert!(!Gate::new(config, client).allow(&signer, msg).await);
 }
+
+#[cfg(unix)]
+#[test]
+fn only_a_current_admin_can_activate_the_named_community_and_stream() {
+    let agent = Keys::generate().public_key();
+    let admin = Keys::generate();
+    let server = Keys::generate();
+    let actor = admin.public_key().to_hex();
+    let event = signed(
+        &admin,
+        9,
+        "@expert enable screening trial",
+        &[&["h", ROOM], &["p", &agent.to_hex()]],
+    );
+    let streams = BTreeSet::from([ROOM.parse().unwrap()]);
+    let roster = |role| signed(&server, 13534, "", &[&["member", &actor, role]]);
+    let check = |msg: &Event, r: &Event, rooms: &BTreeSet<Uuid>, slug: &str, since: u64| {
+        activation_channel(msg, agent, r, rooms, slug, "expert", since)
+    };
+    for role in ["admin", "owner"] {
+        assert_eq!(
+            check(&event, &roster(role), &streams, "trial", 0),
+            Some(ROOM.parse().unwrap())
+        );
+    }
+    let r = roster("owner");
+    assert!(check(&event, &roster("member"), &streams, "trial", 0).is_none());
+    assert!(check(&event, &r, &streams, "other", 0).is_none());
+    assert!(check(&event, &r, &BTreeSet::new(), "trial", 0).is_none());
+    assert!(check(&event, &r, &streams, "trial", now() + 1).is_none());
+    let mut forged = event;
+    forged.content.push(' ');
+    assert!(check(&forged, &r, &streams, "trial", 0).is_none());
+}

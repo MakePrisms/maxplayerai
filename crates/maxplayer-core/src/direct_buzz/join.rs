@@ -24,6 +24,8 @@ use std::{
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
+mod auto;
+pub use auto::{leave, status};
 const INVALID: &str = "invalid Buzz approval";
 const FAILED: &str = "Buzz enrollment unconfirmed";
 const ENROLLMENT: &str = "buzz-enrollment.json";
@@ -548,6 +550,15 @@ impl Api for Hosted<'_> {
 }
 
 async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
+    redeem_guarded(api, a, i, || Ok(())).await
+}
+
+async fn redeem_guarded(
+    api: &impl Api,
+    a: Consent<'_>,
+    i: &Invite,
+    before_claim: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if i.slug != a.community || !a.age_confirmed || i.expires <= now() {
         return Err(INVALID);
     }
@@ -568,6 +579,7 @@ async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
     if i.expires <= now() {
         return Err(FAILED);
     }
+    before_claim()?;
     let claim = api
         .request(
             Step::Claim,
@@ -674,14 +686,26 @@ impl Ledger {
 }
 
 pub(crate) struct Queue {
+    announced: std::cell::Cell<bool>,
+    listed: std::rc::Rc<std::cell::Cell<bool>>,
     pub(crate) tx: mpsc::Sender<Event>,
     task: std::cell::RefCell<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Queue {
+    pub(crate) fn mark_announced(&self, accepting: bool) {
+        self.announced.set(accepting);
+    }
+    pub(crate) fn listing_changed(&self) -> bool {
+        self.accepting_invites() != self.announced.get()
+    }
+    pub(crate) fn accepting_invites(&self) -> bool {
+        self.listed.get() && !self.tx.is_closed() && self.tx.capacity() > 0
+    }
     // The listener drops its receiver after enrollment, so closing tx is
     // insufficient. Stop it before the daemon drains outstanding payments.
     pub(crate) async fn stop(&self) {
+        self.listed.set(false);
         let task = self.task.borrow_mut().take();
         if let Some(task) = task {
             task.abort();
@@ -711,7 +735,9 @@ pub(crate) fn start(
 ) -> Option<Queue> {
     let config = &home.config;
     let home = home.root.clone();
-    if !slots().any(|name| home.join(name).try_exists().unwrap_or(true)) {
+    if !home.join(auto::FILE).try_exists().unwrap_or(true)
+        && !slots().any(|name| home.join(name).try_exists().unwrap_or(true))
+    {
         return None;
     }
     if !config.review.buzz_messages {
@@ -722,12 +748,16 @@ pub(crate) fn start(
     }
     let gate = runtime::Gate::new(config.clone(), client);
     let (tx, rx) = mpsc::channel(32);
+    let listed = std::rc::Rc::new(std::cell::Cell::new(false));
+    let live = listed.clone();
     let task = tokio::task::spawn_local(async move {
-        if let Err(reason) = worker(home, signer, rx, gate).await {
+        if let Err(reason) = worker(home, signer, rx, gate, live).await {
             eprintln!("seller buzz stopped: {reason}")
         }
     });
     Some(Queue {
+        announced: Default::default(),
+        listed,
         tx,
         task: std::cell::RefCell::new(Some(task)),
     })
@@ -767,8 +797,10 @@ async fn worker(
     signer: SignerHandle,
     mut rx: mpsc::Receiver<Event>,
     gate: runtime::Gate,
+    listed: std::rc::Rc<std::cell::Cell<bool>>,
 ) -> Result<()> {
     let mut routes = std::collections::BTreeMap::new();
+    let mut manual_ok = true;
     let workers = FuturesUnordered::new();
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
     for name in slots() {
@@ -779,12 +811,14 @@ async fn worker(
             a.validate(&home, seller)?;
             Ok(a)
         }) else {
+            manual_ok = false;
             eprintln!("seller buzz: skipping invalid {name}");
             continue;
         };
         let (tx, inbox) = mpsc::channel(4);
         let std::collections::btree_map::Entry::Vacant(entry) = routes.entry(a.community.clone())
         else {
+            manual_ok = false;
             eprintln!("seller buzz: skipping duplicate {name}");
             continue;
         };
@@ -798,6 +832,22 @@ async fn worker(
             }
         });
     }
+    let (tx, inbox) = mpsc::channel(8);
+    let configured = home.join(auto::FILE).try_exists().unwrap_or(false);
+    if configured && !manual_ok {
+        eprintln!(
+            "seller buzz: automatic onboarding disabled by invalid or duplicate manual approval"
+        );
+    }
+    let automatic = manual_ok && configured;
+    let manual = routes.keys().cloned().collect();
+    let auto_signer = signer.clone();
+    let manager = async move {
+        if automatic {
+            auto::run(home, auto_signer, gate, manual, inbox, listed).await;
+        }
+        Ok::<(), &'static str>(())
+    };
     // No detached tasks: aborting the parent drops every listener and retry.
     let listeners = async move {
         let mut workers = workers;
@@ -808,7 +858,8 @@ async fn worker(
             listeners.await;
             Ok(())
         },
-        dispatch(&signer, &mut rx, routes)
+        manager,
+        dispatch(&signer, &mut rx, routes, automatic.then_some(tx))
     )?;
     Ok(())
 }
@@ -817,15 +868,18 @@ async fn dispatch(
     signer: &SignerHandle,
     rx: &mut mpsc::Receiver<Event>,
     routes: std::collections::BTreeMap<String, mpsc::Sender<Invite>>,
+    automatic: Option<mpsc::Sender<Invite>>,
 ) -> Result<()> {
     while let Some(event) = rx.recv().await {
-        if routes.values().all(mpsc::Sender::is_closed) {
+        if automatic.as_ref().is_none_or(mpsc::Sender::is_closed)
+            && routes.values().all(mpsc::Sender::is_closed)
+        {
             // Continue serving established sessions without decrypting more wraps.
             rx.close();
             break;
         }
         if let Some(i) = signer.buzz_invite(event).await.map_err(|_| FAILED)?
-            && let Some(tx) = routes.get(&i.slug)
+            && let Some(tx) = routes.get(&i.slug).or(automatic.as_ref())
         {
             let _ = tx.try_send(i);
         }

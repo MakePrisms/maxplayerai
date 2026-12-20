@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 const USAGE:&str="Usage:
+  maxplayer seller buzz status --home <dir>  (automatic membership records, not live health)
+  maxplayer seller buzz leave --home <dir> --seller <public-hex> --community <slug> --confirm-leave
   maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin [--allow-unrestricted-owner]
   maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --browser-proof-stdin [--allow-unrestricted-owner]
   maxplayer seller buzz join --home <dir> --seller <public-hex> --community <slug> --relay-key <public-hex> --accept-policy-version <sha256> --confirm-18-plus --invite-stdin [--allow-unrestricted-owner]
@@ -44,6 +46,14 @@ Enrollment and approval require Unix. Supply only seller public hex and grant vi
 Never supply private keys. Use a trusted text-only hook; it runs as your OS user.";
 
 enum Command {
+    #[cfg(unix)]
+    Status(PathBuf),
+    #[cfg(unix)]
+    Leave {
+        home: PathBuf,
+        seller: String,
+        slug: String,
+    },
     #[cfg(unix)]
     Enroll {
         home: PathBuf,
@@ -97,6 +107,8 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
     while let Some(flag) = args.next() {
         match flag.as_str() {
             #[cfg(unix)]
+            "--confirm-leave" if cmd == "leave" && source.is_none() => source = Some("leave"),
+            #[cfg(unix)]
             "--allow-unrestricted-owner"
                 if matches!(cmd, "enroll" | "approve" | "join") && !unrestricted =>
             {
@@ -143,6 +155,26 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             }
             _ => return Err("unexpected option"),
         }
+    }
+    #[cfg(unix)]
+    if cmd == "status" && flags.len() == 1 && source.is_none() {
+        return Ok(Command::Status(PathBuf::from(
+            flags.remove("--home").ok_or("missing --home")?,
+        )));
+    }
+    #[cfg(unix)]
+    if cmd == "leave" {
+        if flags.len() != 3 || source != Some("leave") {
+            return Err("leaving requires an explicit seller, community, home and --confirm-leave");
+        }
+        return Ok(Command::Leave {
+            home: PathBuf::from(flags.remove("--home").ok_or("missing --home")?),
+            seller: flags.remove("--seller").ok_or("missing --seller")?.clone(),
+            slug: flags
+                .remove("--community")
+                .ok_or("missing --community")?
+                .clone(),
+        });
     }
     if source.is_none() && cmd != "profile" {
         return Err("missing input source");
@@ -289,6 +321,14 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             .build()
             .map_err(|_| "runtime startup failed")?;
         let options = match options {
+            #[cfg(unix)]
+            Command::Status(home) => return join::status(&home, out),
+            #[cfg(unix)]
+            Command::Leave { home, seller, slug } => {
+                rt.block_on(join::leave(&home, &seller, &slug))?;
+                let _ = writeln!(out, "Automatic listener disabled and leave acknowledged.");
+                return Ok(());
+            }
             Command::Local(opts) => *opts,
             #[cfg(unix)]
             Command::Join {
@@ -533,5 +573,18 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn automatic_membership_commands_require_exact_scope() {
+        let valid =
+            |s: &str| parse(&s.split_whitespace().map(String::from).collect::<Vec<_>>()).is_ok();
+        assert!(valid("status --home dir"));
+        assert!(!valid("status --home dir --credentials-stdin"));
+        let cmd = "leave --home dir --community trial --seller key";
+        assert!(!valid(cmd));
+        assert!(valid(&format!("{cmd} --confirm-leave")));
+        assert!(!valid(&format!("{cmd} --confirm-leave --confirm-leave")));
     }
 }
