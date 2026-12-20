@@ -302,6 +302,7 @@ function drawJob() {
     ['Deadline', j.live && j.deadline ? esc(until(j.deadline)) : ''],
     ['Rounds', j.rounds > 1 ? String(j.rounds) : ''],
     ['Claimed by', j.claimants > 1 ? `${j.claimants} experts` : ''],
+    ['Commission', j.events.some(e => e.self) ? 'Self-commissioned' : ''],
     ['Sent to', j.direct ? 'One expert, by name' : ''],
     ['Visibility', j.priv ? 'Private' : ''],
   ]));

@@ -459,3 +459,15 @@ test("online is judged on the latest heartbeat, and a retraction is not online",
   const reopened = ev(HEARTBEAT, SELLER, now - 5, [["d", "seat"], ["accepting", "y"]]);
   assert.equal(sellerBoard([open, retracted, reopened], now)[0]!.online, true);
 });
+
+test("a private free offer targeting its signer is visible but self-commissioned", () => {
+  for (const seller of [BUYER, SELLER]) {
+    const raw = ev(OFFER, BUYER, T0, [["p", seller], ["visibility", "private"],
+      ["discovery", "targeted"], ["amount", "0", "sat"], ["param", "payment", "none"], ["i", "not public"]]);
+    const e = parseEvent(raw)!;
+    assert.equal(e.description, "Private task");
+    assert.equal(e.selfTrade, seller === BUYER);
+    assert.equal(e.free, true);
+    assert.equal(e.targetSeller, seller);
+  }
+});

@@ -429,7 +429,10 @@ function parseEventUncached(event: RawEvent): ParsedEvent | null {
       return { ...base, offerId: event.id, buyer: event.pubkey,
                // A buyer commissioning its own seller marks the offer
                // ["t","self-trade"]. A structured predicate, not prose.
-               selfTrade: tagsNamed(event, "t").some((t) => t[1] === SELF_TRADE_TAG),
+               // A targeted offer to the signing key is also self-commissioned.
+               // Never infer the source community (or even Buzz) from that fact.
+               selfTrade: firstTag(event, "p") === event.pubkey ||
+                 tagsNamed(event, "t").some((t) => t[1] === SELF_TRADE_TAG),
                free: settlesWithoutPayment(event),
                amount: firstNumber(event, "amount", "rate", "price", "sats"),
                targetSeller: firstTag(event, "p"),
