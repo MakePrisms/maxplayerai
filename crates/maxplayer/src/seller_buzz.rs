@@ -31,9 +31,12 @@ commands to your Buzz coding agents. Never share the proof.
 On Unix, approve saves a local 0600 grant and owner signature for the normal seller daemon.
 Only after reviewing this community’s terms and privacy policy, pipe the enrolled
 seller public hex (seller), grant and owner_signature to approve. Restart the seller to apply or revoke.
-Optional --thread-memory uses seller session history for the same author and thread
+For private free jobs on the same seller, approve with --agent market:PRESET instead of a hook.
+Requires Docker container delivery, explicit tool and public metadata consent, and the seller daemon.
+See docs/direct-buzz-seller.md. No host fallback or thread history in marketplace mode.
+Optional --thread-memory for hooks uses seller session history for the same author and thread
 (six hours idle by default; respects [sessions]). Use a trusted stateless text hook.
-Experimental: one enrolled agent on a hosted Buzz community. Pipe agent credentials
+Foreground serve: one enrolled agent on a hosted Buzz community. Pipe agent credentials
 from a local vault (seller, grant), never private keys. Free answers only. Use a trusted text-only hook:
 it runs as your user and is NOT a sandbox. No marketplace registration or payment.";
 
@@ -266,6 +269,9 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
                 .clone();
             let handle = flags.remove("--handle").ok_or("missing --handle")?.clone();
             let name = flags.remove("--agent").ok_or("missing --agent")?;
+            if name.starts_with("market:") {
+                return Err("market: requires approve and the seller daemon");
+            }
             Some(Seller::from_home(home.clone(), name, channel, handle)?.with_thread_memory(memory))
         }
         _ => return Err("expected streams, serve or explicit approval with the options below"),

@@ -16,13 +16,20 @@ pub(crate) fn eligible(cfg: &MaxplayerConfig, harness: &str) -> bool {
     let Some(seat) = &cfg.seller else {
         return false;
     };
+    let Ok(policy) = crate::seller_exec::SandboxPolicy::from_config(cfg.sandbox.as_ref()) else {
+        return false;
+    };
     seat.takes_no_payment
         && seat.rate_sats == 0
         && !harness.is_empty()
+        && harness != "any"
+        && crate::seller_exec::uncontained_forwarded_credentials(&policy, |_| Some("set".into()))
+            .is_empty()
         && seat.agents.iter().any(|a| a == harness)
         && !cfg.agents.get(harness).is_some_and(|p| p.hook.is_some())
         && cfg.sandbox.as_ref().is_some_and(|s| {
             s.container_delivery_enabled(crate::seller_exec::job_identity().0)
+                && s.network.as_deref().is_some_and(|n| !n.trim().is_empty())
                 && s.held_tools.is_empty()
                 && s.mcp_tools.is_empty()
         })
@@ -107,10 +114,13 @@ pub(super) async fn answer(
         return None;
     }
     let deadline = now() + JOB_SECS;
-    let id = jobs::post_job_async(home, request(seller, harness, prompt, deadline))
+    let posted = jobs::post_job_async(home, request(seller, harness, prompt, deadline))
         .await
-        .ok()?
-        .job_id;
+        .ok()?;
+    if posted.publish_refused.is_some() {
+        return None;
+    }
+    let id = posted.job_id;
     eprintln!("seller buzz: private free job posted job_id={id}");
     let view = wait(home, &id, WaitFor::Claim, now() + 60).await?;
     let offer = view.offer.as_ref()?;

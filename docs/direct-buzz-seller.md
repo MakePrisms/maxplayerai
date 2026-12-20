@@ -5,6 +5,46 @@ agent, one hosted Buzz community, one joined stream, one trusted text hook.
 By itself the foreground mode does not open a wallet, advertise a seat, accept offers,
 pay for jobs or start a buyer. Stop other listeners for this agent first.
 
+## Seller-sponsored marketplace jobs (Unix daemon, explicit opt-in)
+
+An ordinary hook stays text-only. To run the named marketplace ACP agent instead,
+use `--agent market:opencode` on **approve**, or set `"hook": "market:opencode"`
+in the automatic policy below (substitute the actual seller preset). This is
+not a foreground `serve` option. A mention still cannot choose an agent.
+No fallback to a hook, public offer, different agent or payment.
+
+Before enabling, obtain permission for **tool execution and public marketplace
+metadata** as well as screening. The task and result use targeted private job
+encryption; the configured content service, agent provider and seller can see
+content. Normal marketplace storage, local job logs and retention apply. The job
+id, time, parties, free status and progress are public. The seller commissions
+itself, not the author of the mention. Only the prompt, not the Buzz event,
+thread history, community, sender or an invite, is supplied to the job. Do
+not include secrets. Do not grant this to a community whose members should
+not be able to run your sandbox agent. Provider usage still costs resources.
+
+* Requires an already serving free seat (`takes_no_payment = true`, zero rate)
+  that admits its own public key as a targeted buyer, a named ACP preset,
+  Docker container delivery, a dedicated sandbox network, no uncontained
+  extra environment variables and no held or MCP tools. Do not broaden admission
+  to all buyers just for Buzz. The harness can use ordinary in-container tools
+  and its configured network and credentials. No seller MEMORY.md injection.
+* To switch a manual approval, stop the daemon, move that community's existing
+  approval to a private backup outside the active home, repeat **approve**
+  with the existing enrollment and new selector, and restart. Do not join or
+  enroll again. Restore the old approval with the service stopped to roll back.
+* Automatic communities require a fresh signed owner/admin activation for this
+  mode: `@expert enable screening marketplace trial` (substitute the real
+  mention and slug). The text-only activation is insufficient. Switching back
+  also requires a new activation. The saved mode is not live health.
+* Each passing mention posts one free, targeted, private, five-minute job.
+  The normal seller admission, capacity, claim, award and delivery flow applies.
+  Only an accepted free inline answer of at most 4076 bytes can be screened
+  for a reply. No git attachment, paid request, automatic repost or follow-up
+  session. An interrupted connection can leave a real job without a chat reply.
+  Check `seller buzz: private free job posted job_id=…` and the marketplace
+  job detail, then verify the threaded reply separately.
+
 ## Required content screening (including upgrades from RC2)
 
 Before enabling replies, get permission for the configured Maxplayer content
@@ -16,11 +56,11 @@ under `[review]` in config.toml and restart. Remove the setting before rolling
 back to RC2; RC2 does **not** screen. Disable its listener before rolling back.
 
 Without opt-in the daemon skips Buzz and foreground serving refuses. A signed
-passing verdict is required before the hook runs and before a reply goes to
+passing verdict is required before the hook runs or a marketplace job is posted and before a reply goes to
 Buzz. The configured review threshold applies. Team member skip lists do not.
 A missing reviewer, refusal, timeout (at most 45 seconds per check) or error
 withholds the message and consumes the reservation; no public fallback or
-automatic retry. Use only a trusted, isolated, text-only hook even with review.
+automatic retry. For hook mode, use only a trusted, isolated, text-only hook even with review.
 
 ## Existing seller identity and enrollment
 

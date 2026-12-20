@@ -63,6 +63,15 @@ fn pending(db: &Connection, seller: &str, slug: &str, relay: &str, policy: &str)
     Ok(())
 }
 
+fn activated(value: &str, market: bool) -> Option<String> {
+    let id = if market {
+        value.strip_prefix("market:")?
+    } else {
+        value
+    };
+    Some(Uuid::parse_str(id).ok()?.to_string())
+}
+
 impl State {
     fn load(home: PathBuf, signer: SignerHandle, gate: runtime::Gate) -> Result<Self> {
         let policy: Policy =
@@ -212,6 +221,13 @@ impl State {
 
     async fn serve(&self, mut m: Membership) -> Result<()> {
         let p = &self.policy;
+        let market = p.hook.starts_with("market:");
+        // A legacy bare UUID only authorized the text hook. Store the stronger
+        // approval with a mode prefix that legacy clients cannot parse as a UUID.
+        let previous = m.channel.clone();
+        m.channel = previous
+            .as_deref()
+            .and_then(|value| activated(value, market));
         let mut wait = 5;
         loop {
             if let Some(channel) = &m.channel {
@@ -242,12 +258,18 @@ impl State {
                 self.signer.clone(),
                 &p.handle,
                 m.joined,
+                market,
             )
             .await
             {
                 let channel = channel.to_string();
-                let n = database(&self.home)?.execute("UPDATE auto_memberships SET channel=?1 WHERE seller=?2 AND slug=?3 AND relay=?4 AND channel IS NULL",
-                    params![channel,p.seller,m.slug,m.relay]).map_err(|_|FAILED)?;
+                let record = if market {
+                    format!("market:{channel}")
+                } else {
+                    channel.clone()
+                };
+                let n = database(&self.home)?.execute("UPDATE auto_memberships SET channel=?1 WHERE seller=?2 AND slug=?3 AND relay=?4 AND channel IS ?5 AND disabled=0",
+                    params![record,p.seller,m.slug,m.relay,previous]).map_err(|_|FAILED)?;
                 if n != 1 {
                     return Err(FAILED);
                 }
@@ -402,7 +424,7 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
         } else if let Some(id) = channel {
             format!(
                 "activated stream={}",
-                Uuid::parse_str(&id).map_err(|_| INVALID)?
+                Uuid::parse_str(id.strip_prefix("market:").unwrap_or(&id)).map_err(|_| INVALID)?
             )
         } else {
             "awaiting-admin".to_owned()
@@ -498,4 +520,14 @@ mod tests {
         assert_eq!(check(), "trial disabled\n");
         assert!(!eligible(&ledger.db, &key, "trial").unwrap());
     }
+}
+
+#[test]
+fn a_text_activation_is_not_marketplace_permission() {
+    let id = Uuid::new_v4().to_string();
+    let market = format!("market:{id}");
+    assert!(activated(&id, true).is_none());
+    assert!(activated(&market, false).is_none());
+    assert_eq!(activated(&id, false).as_ref(), Some(&id));
+    assert_eq!(activated(&market, true).as_ref(), Some(&id));
 }

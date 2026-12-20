@@ -641,6 +641,16 @@ fn only_a_current_admin_can_activate_the_named_community_and_stream() {
         );
     }
     let r = roster("owner");
+    let scope = activation_scope("trial", true);
+    let job = signed(
+        &admin,
+        9,
+        "@expert enable screening marketplace trial",
+        &[&["h", ROOM], &["p", &agent.to_hex()]],
+    );
+    assert!(check(&event, &r, &streams, &scope, 0).is_none());
+    assert!(check(&job, &r, &streams, "trial", 0).is_none());
+    assert!(check(&job, &r, &streams, &scope, 0).is_some());
     assert!(check(&event, &roster("member"), &streams, "trial", 0).is_none());
     assert!(check(&event, &r, &streams, "other", 0).is_none());
     assert!(check(&event, &r, &BTreeSet::new(), "trial", 0).is_none());
@@ -648,4 +658,47 @@ fn only_a_current_admin_can_activate_the_named_community_and_stream() {
     let mut forged = event;
     forged.content.push(' ');
     assert!(check(&forged, &r, &streams, "trial", 0).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn market_requires_explicit_free_docker_acp_and_no_hook_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = r#"
+[seller]
+agents = ["opencode"]
+git_remote = "https://example.org"
+rate_sats = 0
+takes_no_payment = true
+[sandbox]
+mode = "docker"
+image = "test"
+network = "buzz-jobs"
+container_delivery = true
+"#;
+    let load = |raw: &str| {
+        std::fs::write(dir.path().join("config.toml"), raw).unwrap();
+        Seller::from_home(
+            dir.path().into(),
+            "market:opencode",
+            ROOM.into(),
+            "expert".into(),
+        )
+    };
+    let s = load(config).unwrap().with_thread_memory(true);
+    assert!(load(&config.replace("network = \"buzz-jobs\"", "")).is_err());
+    assert!(load(&format!("{config}\nforward_env = ['UNTRUSTED_SECRET']")).is_err());
+    assert!(matches!(s.execution,Execution::Market(ref h) if h=="opencode"));
+    assert!(!s.thread_memory);
+    assert!(load(&config.replace("takes_no_payment = true", "takes_no_payment = false")).is_err());
+    assert!(
+        load(&config.replace("container_delivery = true", "container_delivery = false")).is_err()
+    );
+    assert!(load(&config.replace("opencode", "other")).is_err());
+    assert!(
+        load(&format!(
+            "{config}\n[agents.opencode]\nhook = ['/bin/false']"
+        ))
+        .is_err()
+    );
 }

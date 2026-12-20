@@ -757,7 +757,7 @@ impl Seller {
         if let Some(harness) = name.strip_prefix("market:") {
             if !super::market::eligible(&config, harness) {
                 return Err(
-                    "market: requires a free, named ACP seat with Docker container delivery and no attached tools",
+                    "market: requires a free, named ACP seat with network-contained Docker delivery, no raw extra credentials and no attached tools",
                 );
             }
             return Ok(Self {
@@ -902,6 +902,15 @@ pub(super) async fn leave(
 }
 
 #[cfg(unix)]
+fn activation_scope(slug: &str, market: bool) -> String {
+    if market {
+        format!("marketplace {slug}")
+    } else {
+        slug.to_owned()
+    }
+}
+
+#[cfg(unix)]
 pub(super) async fn activate(
     slug: &str,
     authority: &str,
@@ -909,12 +918,13 @@ pub(super) async fn activate(
     signer: SignerHandle,
     handle: &str,
     joined: u64,
+    market: bool,
 ) -> Result<Uuid> {
     let mut session = connected(slug, authority, creds, signer).await?;
     session.publish_profile(handle).await?;
     timeout(
         Duration::from_secs(120),
-        session.activation(slug, handle, joined),
+        session.activation(&activation_scope(slug, market), handle, joined),
     )
     .await
     .map_err(|_| DENIED)?

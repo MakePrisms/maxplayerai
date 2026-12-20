@@ -96,7 +96,7 @@ export function invitePanel(root: HTMLElement) {
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
+      status.textContent = "Invite relayed, not yet active. After member notice and permission, an admin must mention the agent in the chosen stream. Text only: @agent enable screening " + slug + ". For a marketplace agent only, authorize sandbox tools and public job metadata (not chat text): @agent enable screening marketplace " + slug + ". Use the mention picker and omit the final period.";
     } catch {
       if (pending !== controller) return;
       clear();
