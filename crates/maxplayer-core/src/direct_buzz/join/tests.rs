@@ -570,3 +570,61 @@ fn multiple_approvals_survive_restart_and_removal_independently() {
         second.channel
     );
 }
+
+#[tokio::test]
+async fn public_discovery_needs_explicit_private_consent_and_retracts_at_capacity() {
+    use std::os::unix::fs::OpenOptionsExt;
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let mut home = home::bootstrap(root).unwrap();
+    home.config.review.buzz_messages = true;
+    let actor = signer::spawn(&home).unwrap();
+    let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
+    let client = crate::relay_transport::client(Keys::generate());
+    assert!(start(&home, actor.clone(), client.clone()).is_none());
+    fs::write(
+        root.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    let write = |name: &str, data: &[u8]| {
+        OpenOptions::new()
+            .mode(0o600)
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(root.join(name))
+            .unwrap()
+            .write_all(data)
+            .unwrap();
+    };
+    write(ENROLLMENT, &vault(&Keys::generate(), seller));
+    let mut p = json!({"seller":seller.to_hex(),"confirm_18_plus":true,"accept_hosted_invites":true,
+       "advertise":true,"max_communities":1,"handle":"expert","hook":"test","policy_version":"a".repeat(64),
+       "blocked":["blocked"],"allow_unrestricted_owner":false});
+    let check = |p: Value, want| {
+        let client = client.clone();
+        let actor = actor.clone();
+        let h = &home;
+        write(auto::FILE, p.to_string().as_bytes());
+        async move {
+            let queue = start(h, actor, client).unwrap();
+            tokio::task::yield_now().await;
+            assert_eq!(queue.accepting_invites(), want);
+            queue.stop().await;
+            assert!(!queue.accepting_invites());
+        }
+    };
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for field in ["advertise", "confirm_18_plus", "accept_hosted_invites"] {
+                p[field] = json!(false);
+                check(p.clone(), false).await;
+                p[field] = json!(true);
+            }
+            check(p.clone(), true).await;
+            install(root, seller);
+            check(p.clone(), false).await;
+        })
+        .await;
+}

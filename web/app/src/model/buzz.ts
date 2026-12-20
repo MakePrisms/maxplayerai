@@ -1,3 +1,4 @@
+import { HEARTBEAT } from "./kinds.js";
 import { verifyEvent, type Event } from "nostr-tools/pure";
 import type { RawEvent } from "./events.js";
 
@@ -6,7 +7,7 @@ import type { RawEvent } from "./events.js";
 export function acceptsBuzz(events: readonly RawEvent[], seller: string, now: number): boolean {
   let latest: RawEvent | undefined;
   for (const e of events) {
-    if (e.kind !== 30340 || e.pubkey !== seller || !Number.isSafeInteger(e.created_at)
+    if (e.kind !== HEARTBEAT || e.pubkey !== seller || !Number.isSafeInteger(e.created_at)
       || !Array.isArray(e.tags) || e.tags.find(t => t?.[0] === "d")?.[1] !== "maxplayer-seller") continue;
     if (!latest || e.created_at > latest.created_at
         || (e.created_at === latest.created_at && e.id < latest.id)) latest = e;

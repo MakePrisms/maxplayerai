@@ -45,7 +45,7 @@ fn database(home: &Path) -> Result<Connection> {
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS auto_memberships(
       seller TEXT NOT NULL, slug TEXT NOT NULL, relay TEXT NOT NULL, joined INTEGER NOT NULL,
-      policy TEXT NOT NULL, channel TEXT, PRIMARY KEY(seller,slug))",
+      policy TEXT NOT NULL, channel TEXT, disabled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(seller,slug))",
     )
     .map_err(|_| FAILED)?;
     Ok(db)
@@ -102,7 +102,7 @@ impl State {
         let mut stmt = db
             .prepare(
                 "SELECT slug,relay,joined,channel FROM auto_memberships
-          WHERE seller=?1 AND policy=?2 ORDER BY joined,slug",
+          WHERE seller=?1 AND policy=?2 AND disabled=0 ORDER BY joined,slug",
             )
             .map_err(|_| FAILED)?;
         let rows = stmt
@@ -120,6 +120,18 @@ impl State {
             .map_err(|_| FAILED)?;
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(|_| FAILED)
+    }
+
+    fn admit(&self, i: &Invite) -> Result<bool> {
+        let throttle = Ledger::open_scope(
+            &self.home,
+            &self.policy.seller,
+            "auto",
+            "admission",
+            &self.creds.seller,
+        )?;
+        Ok(eligible(&throttle.db, &self.policy.seller, &i.slug)?
+            && throttle.reserve(i, now())?.is_some())
     }
 
     async fn join(&self, i: Invite) -> Result<Membership> {
@@ -247,53 +259,52 @@ impl State {
             }
         }
         let (tx, mut new_members) = mpsc::channel(1);
-        let intake = async {
-            while available > 0 {
-                listed.set(true);
-                let Some(i) = inbox.recv().await else { break };
-                if excluded.contains(&i.slug) || i.expires <= now() {
-                    continue;
+        {
+            let intake = async {
+                while available > 0 {
+                    listed.set(true);
+                    let Some(i) = inbox.recv().await else { break };
+                    if excluded.contains(&i.slug) || i.expires <= now() {
+                        continue;
+                    }
+                    listed.set(false);
+                    // One serial admission lane, independent of established sockets.
+                    match self.admit(&i) {
+                        Ok(true) => (),
+                        Ok(false) => continue,
+                        Err(_) => {
+                            eprintln!(
+                                "seller buzz: admission unavailable; check membership storage"
+                            );
+                            continue;
+                        }
+                    }
+                    match self.join(i).await {
+                        Ok(m) => {
+                            eprintln!("seller buzz: {} joined; awaiting admin activation", m.slug);
+                            excluded.insert(m.slug.clone());
+                            available -= 1;
+                            tx.send(m).await.map_err(|_| FAILED)?;
+                        }
+                        Err(_) => eprintln!(
+                            "seller buzz: automatic join not confirmed; check membership and terms before a fresh invite"
+                        ),
+                    }
                 }
                 listed.set(false);
-                // One serial admission lane, independent of established sockets.
-                let throttle = Ledger::open_scope(
-                    &self.home,
-                    &self.policy.seller,
-                    "auto",
-                    "admission",
-                    &self.creds.seller,
-                )?;
-                if !eligible(&throttle.db, &self.policy.seller, &i.slug)?
-                    || throttle.reserve(&i, now())?.is_none()
-                {
-                    continue;
+                Ok::<(), &'static str>(())
+            };
+            tokio::pin!(intake);
+            // A single task owns every future; cancelling it drops all sockets.
+            loop {
+                tokio::select! {
+                    Some(m) = new_members.recv() => workers.push(self.serve(m)),
+                    result = &mut intake => {result?;break;}
+                    Some(_) = workers.next(), if !workers.is_empty() => eprintln!("seller buzz: automatic listener stopped"),
                 }
-
-                drop(throttle);
-                match self.join(i).await {
-                    Ok(m) => {
-                        eprintln!("seller buzz: {} joined; awaiting admin activation", m.slug);
-                        excluded.insert(m.slug.clone());
-                        available -= 1;
-                        tx.send(m).await.map_err(|_| FAILED)?;
-                    }
-                    Err(_) => eprintln!(
-                        "seller buzz: automatic join not confirmed; check membership and terms before a fresh invite"
-                    ),
-                }
-            }
-            listed.set(false);
-            Ok::<(), &'static str>(())
-        };
-        tokio::pin!(intake);
-        // A single task owns every future; cancelling it drops all sockets.
-        loop {
-            tokio::select! {
-                Some(m) = new_members.recv() => workers.push(self.serve(m)),
-                result = &mut intake => {result?;break;}
-                Some(_) = workers.next(), if !workers.is_empty() => eprintln!("seller buzz: automatic listener stopped"),
             }
         }
+        inbox.close();
         while let Ok(m) = new_members.try_recv() {
             workers.push(self.serve(m));
         }
@@ -330,5 +341,105 @@ pub(super) async fn run(
         eprintln!(
             "seller buzz: automatic onboarding disabled; check private policy, grant, hook and storage"
         );
+    }
+}
+
+/// Local records only; a recorded activation is not proof of live connectivity.
+pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
+    let key = crate::seller_node::signer::existing_public_key(home).map_err(|_| INVALID)?;
+    if !home.join("buzz-joins.sqlite3").exists() {
+        return Ok(());
+    }
+    let db = database(home)?;
+    let mut stmt = db
+        .prepare("SELECT slug,channel,disabled FROM auto_memberships WHERE seller=?1 ORDER BY slug")
+        .map_err(|_| FAILED)?;
+    let mut rows = stmt.query([key.to_hex()]).map_err(|_| FAILED)?;
+    while let Some(row) = rows.next().map_err(|_| FAILED)? {
+        let slug: String = row.get(0).map_err(|_| FAILED)?;
+        identity::host(&slug)?;
+        let channel: Option<String> = row.get(1).map_err(|_| FAILED)?;
+        let state = if row.get::<_, bool>(2).map_err(|_| FAILED)? {
+            "disabled".to_owned()
+        } else if let Some(id) = channel {
+            format!(
+                "activated stream={}",
+                Uuid::parse_str(&id).map_err(|_| INVALID)?
+            )
+        } else {
+            "awaiting-admin".to_owned()
+        };
+        writeln!(out, "{slug} {state}").map_err(|_| FAILED)?;
+    }
+    Ok(())
+}
+
+pub async fn leave(home: &Path, seller: &str, slug: &str) -> Result<()> {
+    use crate::seller_node::{LOCK_FILE, lock::HomeLock};
+    identity::host(slug)?;
+    let signer = crate::seller_node::signer::existing(home).map_err(|_| INVALID)?;
+    if signer.public_key_hex() != seller {
+        return Err(INVALID);
+    }
+    let _lock =
+        HomeLock::acquire(home.join(LOCK_FILE)).map_err(|_| "stop the seller before leaving")?;
+    for name in slots() {
+        if home.join(&name).try_exists().map_err(|_| INVALID)?
+            && read_approval(home, &name)?.community == slug
+        {
+            return Err("remove the manual approval first");
+        }
+    }
+    let db = database(home)?;
+    let relay: String = db
+        .query_row(
+            "UPDATE auto_memberships SET disabled=1 WHERE seller=?1 AND slug=?2 RETURNING relay",
+            params![seller, slug],
+            |r| r.get(0),
+        )
+        .map_err(|_| "expected an automatic membership")?;
+    drop(db);
+    const UNKNOWN: &str = "Disabled locally; remote leave not confirmed. Check Buzz membership.";
+    let creds = saved(home).map_err(|_| UNKNOWN)?.credentials();
+    runtime::leave(slug, &relay, &creds, signer)
+        .await
+        .map_err(|_| UNKNOWN)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[tokio::test]
+    async fn leave_tombstone_survives_missing_grant_and_never_rejoins() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let home = crate::home::bootstrap(root).unwrap();
+        let key = crate::home::public_key_hex(&home).unwrap();
+        let ledger = Ledger::open_scope(root, &key, "trial", "relay", &key).unwrap();
+        let db = database(root).unwrap();
+        assert!(eligible(&db, &key, "trial").unwrap());
+        db.execute("INSERT INTO auto_memberships(seller,slug,relay,joined,policy) VALUES (?1,'trial','relay',1,'version')",[&key]).unwrap();
+        assert!(!eligible(&db, &key, "trial").unwrap());
+        assert!(eligible(&db, &key, "trial2").unwrap());
+        let check = || {
+            let mut out = Vec::new();
+            status(root, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(check(), "trial awaiting-admin\n");
+        let lock =
+            crate::seller_node::lock::HomeLock::acquire(root.join(crate::seller_node::LOCK_FILE))
+                .unwrap();
+        assert!(leave(root, &key, "trial").await.is_err());
+        drop(lock);
+        assert_eq!(check(), "trial awaiting-admin\n");
+        assert!(
+            leave(root, &key, "trial")
+                .await
+                .unwrap_err()
+                .contains("Disabled locally")
+        );
+        assert_eq!(check(), "trial disabled\n");
+        assert!(!eligible(&ledger.db, &key, "trial").unwrap());
     }
 }

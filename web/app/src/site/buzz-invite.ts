@@ -85,6 +85,7 @@ export function invitePanel(root: HTMLElement) {
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
+    const slug = community(input.value.trim());
     const controller = new AbortController();
     pending = controller;
     send.disabled = true; input.disabled = true;
@@ -95,7 +96,7 @@ export function invitePanel(root: HTMLElement) {
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite accepted by the relay. Check Buzz for the expert’s arrival.";
+      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
     } catch {
       if (pending !== controller) return;
       clear();

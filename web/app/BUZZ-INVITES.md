@@ -27,9 +27,11 @@ neither receipt nor membership. Check Buzz and revoke the link if uncertain.
 The daemon verifies both layers against its own key and accepts only a
 maxplayer.buzz.invite.v1 request, never nested jobs or payments. The original
 15-minute expiry is not renewed. It does not revoke the underlying link.
-The sender is anonymous, not proof of admin authority. Only the seller's
-preapproved community, terms, stream and trusted hook can be used. The seller
-alone claims membership. See the companion daemon PR #1691.
+The sender is anonymous, not proof of admin authority. The seller must separately authorize automatic hosted membership under a
+specific reviewed policy. After the agent appears, notify members and get
+permission for external screening. A current owner/admin activates one stream
+in Buzz with a top-level mention: `@expert enable screening SLUG`. Use the real
+agent mention and community slug. See docs/direct-buzz-seller.md.
 
 ## Enabling the pilot (off by default)
 

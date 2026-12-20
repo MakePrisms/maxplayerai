@@ -631,7 +631,7 @@ fn only_a_current_admin_can_activate_the_named_community_and_stream() {
     );
     let streams = BTreeSet::from([ROOM.parse().unwrap()]);
     let roster = |role| signed(&server, 13534, "", &[&["member", &actor, role]]);
-    let check = |msg, r, rooms, slug, since| {
+    let check = |msg: &Event, r: &Event, rooms: &BTreeSet<Uuid>, slug: &str, since: u64| {
         activation_channel(msg, agent, r, rooms, slug, "expert", since)
     };
     for role in ["admin", "owner"] {

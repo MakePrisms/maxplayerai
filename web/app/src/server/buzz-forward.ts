@@ -1,3 +1,4 @@
+import { HEARTBEAT } from "../model/kinds.js";
 import { finalizeEvent, verifyEvent, type Event } from "nostr-tools/pure";
 import { acceptsBuzz } from "../model/buzz.js";
 import { wrapForSeller } from "../site/buzz-invite.js";
@@ -88,7 +89,7 @@ function deliver(event:Event, seller:string, secret:Uint8Array, signal:AbortSign
         }else if(frame[0]==="OK" && !reading && !sent && authId && frame[1]===authId){
           if(frame[2]!==true)return fail();
           reading=true;
-          ws.send(JSON.stringify(["REQ",subscription,{authors:[seller],kinds:[30340],"#d":["maxplayer-seller"],limit:1}]));
+          ws.send(JSON.stringify(["REQ",subscription,{authors:[seller],kinds:[HEARTBEAT],"#d":["maxplayer-seller"],limit:1}]));
         }else if(reading && frame[1]===subscription && frame[0]==="EVENT"){
           if(beat || !frame[2] || typeof frame[2]!=="object")return fail();
           beat=frame[2] as Event;

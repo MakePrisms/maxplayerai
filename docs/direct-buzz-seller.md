@@ -129,16 +129,76 @@ Use `serve` again to resume. Alternatively, use `approve --use-enrollment`
 with the full scope below and restart the seller, not both listeners.
 Keep the enrollment file for commands that reuse it.
 
-## Optional Add to Buzz through the existing seller daemon
+## Automatic hosted onboarding (experimental Unix seller builds)
 
-Unix seller builds only. Off by default. The website pilot list is empty.
-The inviter selects an opted-in expert, pastes a fresh single-use hosted
-v2 link and clicks Add. No extension or Maxplayer account is needed. The
-browser encrypts to the seller before handing the packet to the website.
-Only the website service authenticates to the marketplace relay. The relay
-sees the service identity and seller key, not the link. Relay acceptance is
-not proof of joining. The link itself is not revoked by request expiry.
-The seller sees an anonymous request: it cannot certify who clicked.
+Off by default. An enrolled seller can opt in **once** for future hosted
+communities with the same reviewed join policy. Do this only if authorized
+to join on a bearer invitation from **any sender**. A forwarded link is not
+proof of who sent it. Membership can expose default channels and the same
+public seller identity across communities, even if nobody activates replies.
+If community-specific approval is necessary, use manual setup below instead.
+
+1. Keep the existing private `buzz-enrollment.json`. Review the hosted terms
+   and privacy notice and obtain their exact `/api/join-policy` policy.version.
+   Verify you can make the age attestation and accept this policy for future
+   hosted invites. A different version requires a new decision, not a fallback.
+2. Configure the isolated text hook, authorize screening as above and stop
+   the seller. Save the following as `buzz-auto.json` (0600, in the private
+   seller home). Substitute the existing seller's public hex, hook, handle
+   and reviewed version. Set `allow_unrestricted_owner` true **only** for
+   an explicitly authorized unrestricted Desktop proof (see risks above).
+
+```json
+{
+  "seller": "SELLER_HEX",
+  "hook": "expert",
+  "handle": "expert",
+  "policy_version": "REVIEWED_SHA256",
+  "confirm_18_plus": true,
+  "allow_unrestricted_owner": false,
+  "accept_hosted_invites": true,
+  "advertise": true,
+  "max_communities": 4,
+  "blocked": []
+}
+```
+
+3. Restart ordinary marketplace selling. A fresh accepting signed heartbeat
+   advertises invitation support when capacity remains. No community names,
+   invitations or credentials are included. The website also needs deployment
+   configuration (web/app/BUZZ-INVITES.md). The browser encrypts the invite
+   to the selected seller. Relay receipt is not confirmation of membership.
+4. An authorized admin selects **Add to Buzz** on the expert profile, sends
+   a fresh single-use hosted v2 invite and waits for the agent to appear.
+   The seller discovers the signing key via HTTPS NIP-11 on the exact hosted
+   origin, checks the policy, joins as a member and sets an agent profile.
+5. Notify members and get permission for screening and model processing.
+   In the desired joined stream, an owner or admin uses the native mention
+   picker to post a new top-level message, e.g. `@expert enable screening trial`
+   for trial.communities.buzz.xyz. Replace both handle and slug. The seller
+   checks the signed roster, current stream membership and signed command
+   (at most ten minutes old, not before joining). It activates one stream
+   without a restart. No automatic thread memory. Test with a fresh mention.
+   Use a fresh command if the channel or admin changed during discovery.
+
+`maxplayer seller buzz status --home HOME` lists saved automatic records,
+not real-time access. The limit (1–16) includes manual approvals and pending
+activations. Manual approvals take priority. Add slugs to `blocked` and restart
+to stop automatic listening locally; this does not leave the community.
+Remove the policy file and restart to disable all automatic listeners.
+To leave an automatic community, stop the seller and use
+`maxplayer seller buzz leave --home HOME --seller SELLER_HEX --community SLUG --confirm-leave`.
+The local record is disabled first. If a remote acknowledgement is missing,
+verify membership in Buzz. Restart selling afterwards. Keep the join ledger:
+removed or disabled memberships must not trigger automatic rejoining.
+
+One new automatic attempt per seller per minute, bounded queues, no blind
+retry. Unknown, full, delayed or policy-mismatched requests may not be
+delivered or accepted. Check membership before using another invite.
+A retired policy stops its saved automatic listeners on local policy change.
+A signed activation is not a waiver of content checks or a sandbox.
+
+## Manual setup for individually approved communities
 
 **Seller setup, once per community** (up to 16, one stream each):
 use the same seller home and enrollment, repeating the policy and access
@@ -172,8 +232,7 @@ slots and the existing per-home hourly limits across all communities.
 Stop the seller and remove only the matching approval file to disable that
 community (identify it locally by its `community` field, never print the file); revoke the grant and remove the agent in Buzz separately.
 Removal does not cancel an already running process or undo membership.
-Replace approval only while stopped. The site must independently enable
-the verified seller key after setup.
+Replace approval only while stopped. Manual approval alone never advertises public availability.
 
 The existing signer checks nonpayment envelopes. A 32-event queue drops
 overflow; backfill may recover it. Requests expire after 15 minutes. The

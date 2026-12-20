@@ -826,6 +826,20 @@ fn activation_channel(
 }
 
 #[cfg(unix)]
+pub(super) async fn leave(
+    slug: &str,
+    authority: &str,
+    creds: &identity::Credentials,
+    signer: SignerHandle,
+) -> Result<()> {
+    let mut session = connected(slug, authority, creds, signer).await?;
+    session.access().await?;
+    let event = identity::leave(&session.signer).await?;
+    send(&mut session.ws, json!(["EVENT", event])).await?;
+    session.expect(Some(event.id.to_hex())).await
+}
+
+#[cfg(unix)]
 pub(super) async fn activate(
     slug: &str,
     authority: &str,

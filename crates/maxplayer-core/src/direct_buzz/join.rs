@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 mod auto;
+pub use auto::{leave, status};
 const INVALID: &str = "invalid Buzz approval";
 const FAILED: &str = "Buzz enrollment unconfirmed";
 const ENROLLMENT: &str = "buzz-enrollment.json";

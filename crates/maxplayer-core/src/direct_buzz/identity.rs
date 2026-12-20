@@ -121,6 +121,8 @@ enum Operation {
     Enroll(Enrollment),
     #[cfg(unix)]
     Profile(String),
+    #[cfg(unix)]
+    Leave,
     Assertion(String),
     #[cfg(unix)]
     Claim {
@@ -145,6 +147,11 @@ fn assertion_body(seller: &str, name: &str) -> String {
 impl Request {
     pub(crate) fn sign(self, keys: &Keys) -> Result<Event> {
         match self.0 {
+            #[cfg(unix)]
+            Operation::Leave => EventBuilder::new(Kind::from(28936u16), "")
+                .tag(Tag::parse(["-"]).map_err(|_| AUTH)?)
+                .sign_with_keys(keys)
+                .map_err(|_| AUTH),
             #[cfg(unix)]
             Operation::Profile(handle) => {
                 if !super::valid_handle(&handle) {
@@ -202,6 +209,11 @@ impl Request {
             }
         }
     }
+}
+
+#[cfg(unix)]
+pub(super) async fn leave(signer: &SignerHandle) -> Result<Event> {
+    signer.buzz_sign(Request(Operation::Leave)).await
 }
 
 #[cfg(unix)]
