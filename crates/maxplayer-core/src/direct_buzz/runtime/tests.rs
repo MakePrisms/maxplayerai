@@ -160,6 +160,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         ]
     };
     let seller = Seller {
+        gate: None,
         thread_memory: memory,
         idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
         home: home.path().into(),
@@ -176,6 +177,18 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         let q = ask("@expert What is the capital of Germany?");
         for event in [
             ask("no mention"),
+            signed(
+                &user,
+                9,
+                "@expert malformed",
+                &[&["h", ROOM, "extra"], &["p", &agent]],
+            ),
+            signed(
+                &user,
+                9,
+                "@expert oversized",
+                &[&["h", ROOM], &["p", &agent], &["x", &"a".repeat(33000)]],
+            ),
             signed(
                 &user,
                 9,
@@ -231,7 +244,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
     };
     let mut log = Vec::new();
     let (result, ()) = timeout(Duration::from_secs(if real { 150 } else { 10 }), async {
-        tokio::join!(session.listen(seller, &mut log), server)
+        tokio::join!(session.listen(seller, &mut log, &Pass), server)
     })
     .await
     .unwrap();
@@ -455,4 +468,150 @@ async fn agent_profile_needs_roster_ack_and_signed_readback() {
         );
     };
     tokio::join!(server, client);
+}
+
+struct Pass;
+impl Screening for Pass {
+    fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    }
+    async fn allow(&self, _: &SignerHandle, event: Event) -> bool {
+        crate::review::team::Request::message(event).is_ok()
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn two_relays_one_signer_screen_both_directions_and_isolate_failures() {
+    struct Filter(Arc<tokio::sync::Semaphore>);
+    impl Screening for Filter {
+        fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
+            self.0.clone()
+        }
+        async fn allow(&self, _: &SignerHandle, event: Event) -> bool {
+            event.verify().unwrap();
+            !event.content.contains("blocked")
+        }
+    }
+    let gate = Filter(Arc::new(tokio::sync::Semaphore::new(2)));
+    let home = tempfile::tempdir().unwrap();
+    let (signer, key) = local_signer();
+    let user = Keys::generate();
+    let ready = tokio::sync::Barrier::new(2);
+    let disconnected = tokio::sync::Notify::new();
+    let run = |name: &'static str| {
+        let signer = signer.clone();
+        let (gate, ready, disconnected, home, user) =
+            (&gate, &ready, &disconnected, home.path(), &user);
+        async move {
+            let (ws, mut peer) = pair().await;
+            let relay = Keys::generate();
+            let agent = key.to_hex();
+            let mut session = Session {
+                ws,
+                signer,
+                authority: relay.public_key(),
+                stream: Stream::new(key, ROOM.parse().unwrap(), "expert"),
+                pending: VecDeque::new(),
+                serial: 0,
+                since: now(),
+            };
+            let capture = home.join(name);
+            let seller = Seller {
+                gate: None,
+                thread_memory: true,
+                idle: Duration::from_secs(600),
+                home: home.into(),
+                channel: ROOM.into(),
+                handle: "expert".into(),
+                hook: vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    r#"input=$(cat); echo "$input" >> "$1"
+case "$input" in *refuse*) answer=blocked;; *) answer=$2;; esac
+printf '{"status":"done","answer":"%s"}' "$answer""#
+                        .into(),
+                    "hook".into(),
+                    capture.to_str().unwrap().into(),
+                    name.into(),
+                ],
+            };
+            let server = async {
+                roster(&mut peer, &relay, &agent, true).await;
+                let req = receive(&mut peer).await.unwrap();
+                assert_eq!(req[1], "mentions");
+                send(&mut peer, json!(["EOSE", "mentions"])).await.unwrap();
+                ready.wait().await;
+                if name == "beta" {
+                    disconnected.notified().await;
+                }
+                for prompt in ["blocked", "refuse", "ok"] {
+                    let q = signed(
+                        user,
+                        9,
+                        &format!("@expert {name} {prompt}"),
+                        &[&["h", ROOM], &["p", &agent]],
+                    );
+                    send(&mut peer, json!(["EVENT", "mentions", q]))
+                        .await
+                        .unwrap();
+                    roster(&mut peer, &relay, &agent, true).await;
+                    if prompt != "ok" {
+                        continue;
+                    }
+                    roster(&mut peer, &relay, &agent, true).await;
+                    let msg = receive(&mut peer).await.unwrap();
+                    let reply: Event = serde_json::from_value(msg[1].clone()).unwrap();
+                    reply.verify().unwrap();
+                    assert_eq!(reply.pubkey, key);
+                    assert!(has(&reply, "e", &q.id.to_hex()));
+                    assert_eq!(reply.content, name);
+                    send(&mut peer, json!(["OK", reply.id, true, ""]))
+                        .await
+                        .unwrap();
+                }
+                peer.close(None).await.unwrap();
+            };
+            let mut log = Vec::new();
+            let (result, ()) = tokio::join!(session.listen(seller, &mut log, gate), server);
+            assert!(result.is_err());
+            let input = std::fs::read_to_string(capture).unwrap();
+            assert!(!input.contains("blocked"));
+            assert!(
+                input.contains(&format!("{name} refuse")) && input.contains(&format!("{name} ok"))
+            );
+            assert_eq!(
+                String::from_utf8(log)
+                    .unwrap()
+                    .matches("Thread reply accepted")
+                    .count(),
+                1
+            );
+            if name == "alpha" {
+                disconnected.notify_one();
+            }
+        }
+    };
+    timeout(Duration::from_secs(15), async {
+        tokio::join!(run("alpha"), run("beta"));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn production_gate_rejects_missing_consent_and_unpinned_reviewers() {
+    let (signer, _) = local_signer();
+    let msg = signed(&Keys::generate(), 9, "question", &[&["h", ROOM]]);
+    let mut config = crate::home::MaxplayerConfig::default();
+    assert!(!config.review.buzz_messages);
+    let client = crate::relay_transport::client(Keys::generate());
+    assert!(
+        !Gate::new(config.clone(), client.clone())
+            .allow(&signer, msg.clone())
+            .await
+    );
+    config.review.buzz_messages = true;
+    config.review.reviewers.clear();
+    assert!(!Gate::new(config, client).allow(&signer, msg).await);
 }

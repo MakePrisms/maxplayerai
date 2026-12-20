@@ -1,4 +1,4 @@
-//! A single locally approved hosted community. The marketplace message can
+//! Locally approved hosted communities. The marketplace message can
 //! supply a bearer code, never an endpoint, hook, stream, consent or identity.
 use super::{
     Stream,
@@ -6,6 +6,7 @@ use super::{
     runtime::{self, Result, Seller},
 };
 use crate::seller_node::signer::SignerHandle;
+use futures_util::{StreamExt, stream::FuturesUnordered};
 use nostr_sdk::{
     prelude::{Event, Keys, PublicKey, Timestamp},
     secp256k1::{Message, Secp256k1, schnorr::Signature},
@@ -27,6 +28,13 @@ const INVALID: &str = "invalid Buzz approval";
 const FAILED: &str = "Buzz enrollment unconfirmed";
 const ENROLLMENT: &str = "buzz-enrollment.json";
 const FILE: &str = "buzz-approval.json";
+// Bounded slot scan: no directory traversal or user-controlled filenames.
+// The first slot remains readable by RC2.
+const MAX_COMMUNITIES: usize = 16;
+fn slots() -> impl Iterator<Item = String> {
+    std::iter::once(FILE.to_owned())
+        .chain((2..=MAX_COMMUNITIES).map(|n| format!("buzz-approval-{n}.json")))
+}
 const TTL: u64 = 900;
 fn now() -> u64 {
     Timestamp::now().as_secs()
@@ -423,11 +431,35 @@ impl Setup {
         };
         approval.validate(&self.home, seller)?;
         let data = serde_json::to_vec(&approval).map_err(|_| INVALID)?;
+        if data.len() > 32768 {
+            return Err(INVALID);
+        }
+        // Serialize allocation even if a previous slot was removed.
+        let lock = std::fs::File::open(&self.home).map_err(|_| INVALID)?;
+        lock.try_lock()
+            .map_err(|_| "could not lock approval directory")?;
+        let mut free = None;
+        for name in slots() {
+            match self.home.join(&name).symlink_metadata() {
+                Ok(_) => {
+                    if read_approval(&self.home, &name)?.community == approval.community {
+                        return Err(
+                            "community already approved; stop the seller before replacing its approval",
+                        );
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    free.get_or_insert(name);
+                }
+                Err(_) => return Err(INVALID),
+            }
+        }
+        let name = free.ok_or("maximum of 16 approved Buzz communities reached")?;
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(self.home.join(FILE))
+            .open(self.home.join(name))
             .map_err(|_| "could not create approval; never overwrites an existing file")?;
         file.write_all(&data)
             .and_then(|_| file.sync_all())
@@ -551,8 +583,8 @@ async fn redeem(api: &impl Api, a: Consent<'_>, i: &Invite) -> Result<()> {
     Ok(())
 }
 
-fn approval(home: &Path) -> Result<Approval> {
-    serde_json::from_slice(&private_file(home, FILE)?).map_err(|_| INVALID)
+fn read_approval(home: &Path, name: &str) -> Result<Approval> {
+    serde_json::from_slice(&private_file(home, name)?).map_err(|_| INVALID)
 }
 
 fn private_file(home: &Path, name: &str) -> Result<Vec<u8>> {
@@ -672,13 +704,26 @@ impl Drop for Queue {
 }
 
 /// Called inside the daemon's LocalSet. Dropping it cancels the worker too.
-pub(crate) fn start(home: PathBuf, signer: SignerHandle) -> Option<Queue> {
-    if !home.join(FILE).try_exists().unwrap_or(true) {
+pub(crate) fn start(
+    home: &crate::home::MaxplayerHome,
+    signer: SignerHandle,
+    client: nostr_sdk::Client,
+) -> Option<Queue> {
+    let config = &home.config;
+    let home = home.root.clone();
+    if !slots().any(|name| home.join(name).try_exists().unwrap_or(true)) {
         return None;
     }
+    if !config.review.buzz_messages {
+        eprintln!(
+            "seller buzz disabled: review the screening disclosure and set [review] buzz_messages = true"
+        );
+        return None;
+    }
+    let gate = runtime::Gate::new(config.clone(), client);
     let (tx, rx) = mpsc::channel(32);
     let task = tokio::task::spawn_local(async move {
-        if let Err(reason) = worker(home, signer, rx).await {
+        if let Err(reason) = worker(home, signer, rx, gate).await {
             eprintln!("seller buzz stopped: {reason}")
         }
     });
@@ -692,13 +737,9 @@ async fn await_membership(
     api: &impl Api,
     a: &Approval,
     ledger: &Ledger,
-    signer: &SignerHandle,
-    rx: &mut mpsc::Receiver<Event>,
+    rx: &mut mpsc::Receiver<Invite>,
 ) -> Result<()> {
-    while let Some(event) = rx.recv().await {
-        let Some(i) = signer.buzz_invite(event).await.map_err(|_| FAILED)? else {
-            continue;
-        };
+    while let Some(i) = rx.recv().await {
         if i.slug != a.community || i.expires <= now() {
             continue;
         }
@@ -721,8 +762,84 @@ async fn await_membership(
     Ok(())
 }
 
-async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Event>) -> Result<()> {
-    let a = approval(&home)?;
+async fn worker(
+    home: PathBuf,
+    signer: SignerHandle,
+    mut rx: mpsc::Receiver<Event>,
+    gate: runtime::Gate,
+) -> Result<()> {
+    let mut routes = std::collections::BTreeMap::new();
+    let workers = FuturesUnordered::new();
+    let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
+    for name in slots() {
+        if !home.join(&name).try_exists().unwrap_or(true) {
+            continue;
+        }
+        let Ok(a) = read_approval(&home, &name).and_then(|a| {
+            a.validate(&home, seller)?;
+            Ok(a)
+        }) else {
+            eprintln!("seller buzz: skipping invalid {name}");
+            continue;
+        };
+        let (tx, inbox) = mpsc::channel(4);
+        let std::collections::btree_map::Entry::Vacant(entry) = routes.entry(a.community.clone())
+        else {
+            eprintln!("seller buzz: skipping duplicate {name}");
+            continue;
+        };
+        entry.insert(tx);
+        let signer = signer.clone();
+        let home = home.clone();
+        let gate = gate.clone();
+        workers.push(async move {
+            if let Err(reason) = community(home, signer, a, inbox, gate).await {
+                eprintln!("seller buzz: {name} stopped: {reason}");
+            }
+        });
+    }
+    // No detached tasks: aborting the parent drops every listener and retry.
+    let listeners = async move {
+        let mut workers = workers;
+        while workers.next().await.is_some() {}
+    };
+    tokio::try_join!(
+        async {
+            listeners.await;
+            Ok(())
+        },
+        dispatch(&signer, &mut rx, routes)
+    )?;
+    Ok(())
+}
+
+async fn dispatch(
+    signer: &SignerHandle,
+    rx: &mut mpsc::Receiver<Event>,
+    routes: std::collections::BTreeMap<String, mpsc::Sender<Invite>>,
+) -> Result<()> {
+    while let Some(event) = rx.recv().await {
+        if routes.values().all(mpsc::Sender::is_closed) {
+            // Continue serving established sessions without decrypting more wraps.
+            rx.close();
+            break;
+        }
+        if let Some(i) = signer.buzz_invite(event).await.map_err(|_| FAILED)?
+            && let Some(tx) = routes.get(&i.slug)
+        {
+            let _ = tx.try_send(i);
+        }
+    }
+    Ok(())
+}
+
+async fn community(
+    home: PathBuf,
+    signer: SignerHandle,
+    a: Approval,
+    mut rx: mpsc::Receiver<Invite>,
+    gate: runtime::Gate,
+) -> Result<()> {
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
     a.validate(&home, seller)?;
     let host = identity::host(&a.community)?;
@@ -743,7 +860,7 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
             signer: &signer,
         };
         eprintln!("seller buzz: waiting for an approved community invitation");
-        await_membership(&api, &a, &ledger, &signer, &mut rx).await?;
+        await_membership(&api, &a, &ledger, &mut rx).await?;
         if !ledger.joined()? {
             return Ok(());
         }
@@ -752,7 +869,8 @@ async fn worker(home: PathBuf, signer: SignerHandle, mut rx: mpsc::Receiver<Even
     drop(ledger);
     let mut wait = 5;
     loop {
-        let listener = a.validate(&home, seller)?;
+        let mut listener = a.validate(&home, seller)?;
+        listener.gate = Some(gate.clone());
         let start = std::time::Instant::now();
         let _ = runtime::run_signed(
             &a.community,

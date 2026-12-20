@@ -88,7 +88,7 @@ fn install(root: &Path, seller: PublicKey) -> Approval {
             .contains(&owner.secret_key().to_secret_hex())
     );
     assert!(setup(root, seller).install(&input).is_err());
-    approval(root).unwrap()
+    read_approval(root, FILE).unwrap()
 }
 fn invite() -> Invite {
     Invite {
@@ -112,7 +112,7 @@ fn only_local_private_approval_can_select_a_community() {
     a.credentials.seller = Keys::generate().public_key().to_hex();
     assert!(a.validate(root, seller).is_err());
     fs::set_permissions(root.join(FILE), fs::Permissions::from_mode(0o644)).unwrap();
-    assert!(approval(root).is_err());
+    assert!(read_approval(root, FILE).is_err());
 }
 
 #[test]
@@ -134,7 +134,13 @@ async fn signer_only_releases_a_matching_buzz_invite_not_a_payment_or_chat() {
     let dir = tempdir().unwrap();
     let h = home::bootstrap(dir.path()).unwrap();
     let actor = signer::spawn(&h).unwrap();
-    assert!(start(dir.path().to_owned(), actor.clone()).is_none());
+    let client = crate::relay_transport::client(Keys::generate());
+    assert!(start(&h, actor.clone(), client.clone()).is_none());
+    install(
+        dir.path(),
+        PublicKey::from_hex(actor.public_key_hex()).unwrap(),
+    );
+    assert!(start(&h, actor.clone(), client).is_none());
     let seller = PublicKey::from_hex(actor.public_key_hex()).unwrap();
     let sender = Keys::generate();
     let link = format!(
@@ -324,11 +330,23 @@ async fn signer_to_claim_ignores_noise_and_never_reclaims_on_redelivery() {
         tx.send(wrap).await.unwrap();
     }
     drop(tx);
-    await_membership(&api, &a, &ledger, &actor, &mut rx)
+    let (trial, mut inbox) = mpsc::channel(4);
+    let (other, mut other_inbox) = mpsc::channel(4);
+    dispatch(
+        &actor,
+        &mut rx,
+        [("trial".into(), trial), ("other".into(), other)].into(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(other_inbox.len(), 2);
+    assert_eq!(other_inbox.recv().await.unwrap().slug, "other");
+    assert_eq!(inbox.len(), 2);
+    await_membership(&api, &a, &ledger, &mut inbox)
         .await
         .unwrap();
     assert!(ledger.joined().unwrap());
-    await_membership(&api, &a, &ledger, &actor, &mut rx)
+    await_membership(&api, &a, &ledger, &mut inbox)
         .await
         .unwrap();
     assert_eq!(
@@ -442,7 +460,7 @@ fn desktop_approval_requires_explicit_consent_and_preserves_tag() {
     let mut setup = setup(root, seller);
     setup.unrestricted = true;
     setup.install(&data).unwrap();
-    let mut saved = approval(root).unwrap();
+    let mut saved = read_approval(root, FILE).unwrap();
     assert!(saved.validate(root, seller).is_ok());
     assert_eq!(saved.owner_signature.tag(&public), tag);
     saved.unrestricted = false;
@@ -487,7 +505,7 @@ async fn direct_claim_uses_private_saved_vault_and_daemon_ledger() {
     )
     .unwrap();
     setup(home, seller).install_saved().unwrap();
-    let a = approval(home).unwrap();
+    let a = read_approval(home, FILE).unwrap();
     let ledger = Ledger::open(home, &a).unwrap();
     let digest = ledger.reserve(&invite(), now()).unwrap().unwrap();
     ledger.confirm(&digest).unwrap();
@@ -519,4 +537,34 @@ async fn direct_claim_uses_private_saved_vault_and_daemon_ledger() {
     join.unrestricted = false;
     join.age_confirmed = false;
     assert!(join.claim(link.as_bytes()).await.is_err());
+}
+
+#[test]
+fn multiple_approvals_survive_restart_and_removal_independently() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let seller = local_seller(root);
+    let first = install(root, seller);
+    let input = vault(&Keys::generate(), seller);
+    let add = || {
+        let mut b = setup(root, seller);
+        b.community = "second".into();
+        b.install(&input)
+    };
+    add().unwrap();
+    let second = read_approval(root, "buzz-approval-2.json").unwrap();
+    assert_eq!(second.community, "second");
+    second.validate(root, seller).unwrap();
+    let ledger = Ledger::open(root, &first).unwrap();
+    let digest = ledger.reserve(&invite(), now()).unwrap().unwrap();
+    ledger.confirm(&digest).unwrap();
+    assert!(!Ledger::open(root, &second).unwrap().joined().unwrap());
+    assert!(Ledger::open(root, &first).unwrap().joined().unwrap());
+    fs::remove_file(root.join(FILE)).unwrap();
+    assert!(add().is_err());
+    assert!(!root.join(FILE).exists());
+    assert_eq!(
+        read_approval(root, "buzz-approval-2.json").unwrap().channel,
+        second.channel
+    );
 }
