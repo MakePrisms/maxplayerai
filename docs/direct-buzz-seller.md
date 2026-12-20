@@ -18,7 +18,8 @@ metadata** as well as screening. The task and result use targeted private job
 encryption; the configured content service, agent provider and seller can see
 content. This is not ephemeral chat. Normal marketplace storage and logs apply:
 the seller home retains job records, the accepted answer and a plaintext copy
-in `results/<job-id>/answer.txt` even if the final Buzz check withholds it.
+in `results/<job-id>/answer.txt` (later turns: `results/<job-id>-t<n>/answer.txt`)
+even if the final Buzz check withholds it.
 There is no automatic cleanup. Restrict access and plan disk capacity and retention. The job
 id, time, parties, free status and progress are public. The seller commissions
 itself, not the author of the mention. Only the prompt, not the Buzz event,
@@ -40,11 +41,23 @@ not be able to run your sandbox agent. Provider usage still costs resources.
   mode: `@expert enable screening marketplace trial` (substitute the real
   mention and slug). The text-only activation is insufficient. Switching back
   also requires a new activation. The saved mode is not live health.
-* Each passing mention posts one free, targeted, private, five-minute job.
-  The normal seller admission, capacity, claim, award and delivery flow applies.
-  Only an accepted free inline answer of at most 4076 bytes can be screened
-  for a reply. No git attachment, paid request, automatic repost or follow-up
-  session. An interrupted connection can leave a real job without a chat reply.
+* Requires sessions enabled and a session-capable seller. The first screened
+  mention starts a private zero-sat marketplace job. Mention the same seller
+  again **in the same thread** to continue that job, including answering an
+  agent question. The author, seller, community, relay, stream, thread root,
+  approval generation and agent must all match. Replies are visible to the
+  stream, not private DMs. Other users get separate workspaces.
+* Start a new top-level thread for a fresh session. The seller's normal parked
+  idle limit applies (default six hours), distinct from the five-minute turn
+  deadline. Each turn is screened both ways. No transcript is replayed by
+  Buzz. Only verified inline text up to 4076 UTF-8 bytes can be returned.
+  An expired session or undeliverable result gets a screened notice when
+  possible. No files, silent truncation, paid fallback or automatic repost.
+* The existing claims database keeps a scope digest and marketplace IDs.
+  A missing Buzz acknowledgement fences that thread against reuse, including
+  across restarts. An interrupted job may still finish without a Buzz reply.
+  Check the job before repeating work. Session closure is best effort on
+  failure; unreachable sandboxes remain subject to normal seller cleanup.
   There is one outstanding turn per stream, at most two concurrent sponsored
   requests per seller, independent of hook screening capacity. A graceful
   drain stops new sponsorship and waits for awarded turns and replies.

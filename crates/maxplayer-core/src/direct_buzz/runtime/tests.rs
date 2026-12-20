@@ -160,6 +160,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         ]
     };
     let seller = Seller {
+        approval: String::new(),
         gate: None,
         thread_memory: memory,
         idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
@@ -518,6 +519,7 @@ async fn two_relays_one_signer_screen_both_directions_and_isolate_failures() {
             };
             let capture = home.join(name);
             let seller = Seller {
+                approval: String::new(),
                 gate: None,
                 thread_memory: true,
                 idle: Duration::from_secs(600),
@@ -703,6 +705,7 @@ container_delivery = true
     assert!(!allowed(true, true, 1, false, "opencode"));
     assert!(!allowed(true, true, 0, true, "opencode"));
     assert!(!allowed(true, true, 0, false, "other"));
+    assert!(load(&format!("{config}\n[sessions]\nenabled = false")).is_err());
     let s = load(config).unwrap().with_thread_memory(true);
     assert!(load(&config.replace("network = \"buzz-jobs\"", "")).is_err());
     assert!(load(&format!("{config}\nforward_env = ['UNTRUSTED_SECRET']")).is_err());

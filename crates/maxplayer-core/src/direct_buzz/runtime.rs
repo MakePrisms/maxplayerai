@@ -27,6 +27,9 @@ pub(super) type Result<T> = std::result::Result<T, &'static str>;
 const LOST: &str = "relay disconnected; restart to reauthenticate";
 const DENIED: &str = "could not confirm current community and stream membership";
 const STORAGE: &str = "could not reserve message id and budget";
+#[cfg(unix)]
+const SESSION_ENDED: &str =
+    "This session ended or could not deliver a text answer. Start a new thread to try again.";
 const LIMIT: usize = 4076;
 const WAIT: Duration = Duration::from_secs(15);
 fn now() -> u64 {
@@ -320,7 +323,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         Ok((allowed, member.ok_or(DENIED)?))
     }
     #[cfg(unix)]
-    async fn activation(&mut self, slug: &str, handle: &str, joined: u64) -> Result<Uuid> {
+    async fn activation(
+        &mut self,
+        slug: &str,
+        handle: &str,
+        joined: u64,
+    ) -> Result<(Uuid, EventId)> {
         let agent = PublicKey::from_hex(self.signer.public_key_hex()).map_err(|_| DENIED)?;
         let since = joined.max(now().saturating_sub(600));
         let (allowed, roster) = timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??;
@@ -360,7 +368,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 let (streams, fresh) = timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??;
                 send(&mut self.ws, json!(["CLOSE", "activate"])).await?;
                 if streams.contains(&channel) && manages(&fresh, e.pubkey) {
-                    return Ok(channel);
+                    return Ok((channel, e.id));
                 }
                 return Err(DENIED);
             }
@@ -464,7 +472,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
-        let mut memory = serve.thread_memory.then(|| ThreadMemory::new(serve.idle));
+        let mut memory = (serve.thread_memory && matches!(serve.execution, Execution::Hook(_)))
+            .then(|| ThreadMemory::new(serve.idle));
         if let Some(m) = &memory {
             let _ = writeln!(
                 out,
@@ -509,90 +518,163 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let db = serve.home.join("buzz-claims.sqlite3");
             let execution = serve.execution.clone();
             let prompt = q.prompt().to_owned();
-            self.access().await?;
             let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
             let turn = context.clone();
             let signer = self.signer.clone();
             #[cfg(unix)]
-            let active = match &execution {
-                Execution::Market(_) => {
-                    let (_, lane) = gate.market_home().ok_or("marketplace unavailable")?;
-                    let Some(permit) = lane.admit().await else {
-                        return Ok(());
+            let mut confirmed = None;
+            #[cfg(unix)]
+            let mut attempted = false;
+            #[cfg(unix)]
+            let market = match &execution {
+                Execution::Market(harness) => {
+                    let (home, lane) = gate.market_home().ok_or("marketplace unavailable")?;
+                    let admission = lane.admit();
+                    tokio::pin!(admission);
+                    let permit = loop {
+                        tokio::select! {
+                            biased;
+                            value=&mut admission=>break value,
+                            frame=receive_after_close(&mut self.ws,self.serial)=>self.enqueue(&frame?),
+                        }
                     };
-                    Some(permit)
+                    let Some(permit) = permit else { return Ok(()) };
+                    let thread = super::market::Thread::new(
+                        db.clone(),
+                        &serve.approval,
+                        &self.authority.to_hex(),
+                        &q,
+                        &author.to_hex(),
+                        harness,
+                    );
+                    Some((thread, home, permit))
                 }
                 _ => None,
             };
-            let work = async {
-                let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
-                if event.created_at.as_secs() + 120 < now() {
-                    return Ok(None);
+            #[cfg(unix)]
+            if market.is_some() {
+                if !has(
+                    &timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??.1,
+                    "member",
+                    &author.to_hex(),
+                ) {
+                    continue;
                 }
-                let claim = id.clone();
-                let fresh = tokio::task::spawn_blocking(move || {
-                    reserve(
-                        &mut Connection::open(db).map_err(|_| STORAGE)?,
-                        &claim,
-                        &author.to_hex(),
-                        now(),
-                    )
-                })
-                .await
-                .map_err(|_| STORAGE)??;
-                if !fresh || !gate.allow(&signer, event).await {
-                    return Ok(None);
-                }
-                let (answer, permit) = match execution {
-                    Execution::Hook(argv) => tokio::task::spawn_blocking(move || {
-                        (answer(&argv, &id, &prompt, turn.as_ref()), permit)
+            } else {
+                self.access().await?;
+            }
+            #[cfg(not(unix))]
+            self.access().await?;
+            let result = {
+                let work = async {
+                    let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
+                    if event.created_at.as_secs() + 120 < now() {
+                        return Ok(None);
+                    }
+                    let claim = id.clone();
+                    let fresh = tokio::task::spawn_blocking(move || {
+                        reserve(
+                            &mut Connection::open(db).map_err(|_| STORAGE)?,
+                            &claim,
+                            &author.to_hex(),
+                            now(),
+                        )
                     })
                     .await
-                    .map_err(|_| "hook worker failed")?,
-                    #[cfg(unix)]
-                    Execution::Market(harness) => {
-                        let (home, lane) = gate.market_home().ok_or("marketplace unavailable")?;
-                        // Only hold screening capacity while screening, not while waiting
-                        // for a seller slot, Docker or the signed result.
-                        drop(permit);
-                        let result = super::market::run(
-                            home.clone(),
-                            signer.public_key_hex().to_owned(),
-                            harness,
-                            prompt,
-                            lane.drain.clone(),
-                            active.clone().ok_or(STORAGE)?,
-                        )
-                        .await;
-                        let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
-                        if result.is_none() {
-                            eprintln!(
-                                "seller buzz: marketplace job did not return an accepted inline answer; reply withheld"
-                            );
-                        }
-                        (result, permit)
+                    .map_err(|_| STORAGE)??;
+                    if !fresh || !gate.allow(&signer, event).await {
+                        return Ok(None);
                     }
+                    let (answer, permit) = match execution {
+                        Execution::Hook(argv) => tokio::task::spawn_blocking(move || {
+                            (answer(&argv, &id, &prompt, turn.as_ref()), permit)
+                        })
+                        .await
+                        .map_err(|_| "hook worker failed")?,
+                        #[cfg(unix)]
+                        Execution::Market(harness) => {
+                            let (home, lane) =
+                                gate.market_home().ok_or("marketplace unavailable")?;
+                            // Only hold screening capacity while screening, not while waiting
+                            // for a seller slot, Docker or the signed result.
+                            drop(permit);
+                            attempted = true;
+                            let result = super::market::run(
+                                home.clone(),
+                                signer.public_key_hex().to_owned(),
+                                harness,
+                                prompt,
+                                market.as_ref().ok_or(STORAGE)?.0.clone(),
+                                lane.drain.clone(),
+                                market.as_ref().ok_or(STORAGE)?.2.clone(),
+                            )
+                            .await;
+                            let permit =
+                                gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
+                            let result = match result {
+                                Some(answer) => {
+                                    confirmed = Some((answer.job, answer.accepted));
+                                    Some(answer.text)
+                                }
+                                None => Some(SESSION_ENDED.to_owned()),
+                            };
+                            (result, permit)
+                        }
+                    };
+                    let Some(text) = answer else { return Ok(None) };
+                    let reply = identity::reply(&signer, channel, &q, &text).await?;
+                    let passed = gate.allow(&signer, reply.clone()).await;
+                    #[cfg(unix)]
+                    if !passed && confirmed.take().is_some() {
+                        let notice = identity::reply(&signer, channel, &q, SESSION_ENDED).await?;
+                        return Ok(gate
+                            .allow(&signer, notice.clone())
+                            .await
+                            .then(|| (SESSION_ENDED.into(), notice)));
+                    }
+                    drop(permit);
+                    Ok::<_, &'static str>(passed.then_some((text, reply)))
                 };
-                let Some(text) = answer else { return Ok(None) };
-                let reply = identity::reply(&signer, channel, &q, &text).await?;
-                let passed = gate.allow(&signer, reply.clone()).await;
-                drop(permit);
-                Ok::<_, &'static str>(passed.then_some((text, reply)))
-            };
-            tokio::pin!(work);
-            let result = loop {
-                tokio::select! {
-                    biased;
-                    done=&mut work=>break done?,
-                    frame=receive_after_close(&mut self.ws, self.serial)=>self.enqueue(&frame?),
+                tokio::pin!(work);
+                loop {
+                    tokio::select! {
+                        biased;
+                        done=&mut work=>break done?,
+                        frame=receive_after_close(&mut self.ws, self.serial)=>self.enqueue(&frame?),
+                    }
                 }
             };
+            #[cfg(unix)]
+            if let Some((thread, home, _)) = &market {
+                if attempted && confirmed.is_none() {
+                    thread.close(home).await;
+                }
+                if result.is_some()
+                    && !has(
+                        &timeout(WAIT, self.roster()).await.map_err(|_| DENIED)??.1,
+                        "member",
+                        &author.to_hex(),
+                    )
+                {
+                    thread.close(home).await;
+                    continue;
+                }
+            }
             let Some((text, reply)) = result else {
                 continue;
             };
+            #[cfg(unix)]
+            if market.is_none() {
+                self.access().await?;
+            }
+            #[cfg(not(unix))]
             self.access().await?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
+            #[cfg(unix)]
+            if let (Some((thread, _, _)), Some((job, accepted))) = (&market, confirmed) {
+                thread.confirm(&job, &accepted).ok_or(STORAGE)?;
+            }
             if let (Some(m), Some(current)) = (&mut memory, context) {
                 m.confirmed(current, q.prompt.clone(), text, Instant::now());
             }
@@ -754,6 +836,7 @@ pub struct Seller {
     pub(super) gate: Option<Gate>,
     thread_memory: bool,
     idle: Duration,
+    pub(super) approval: String,
     execution: Execution,
     home: PathBuf,
     channel: String,
@@ -781,6 +864,7 @@ impl Seller {
                 gate: None,
                 thread_memory: false,
                 idle: Duration::ZERO,
+                approval: String::new(),
                 execution: Execution::Market(harness.into()),
                 home,
                 channel,
@@ -804,6 +888,7 @@ impl Seller {
             } else {
                 Duration::ZERO
             },
+            approval: String::new(),
             execution: Execution::Hook(hook),
             home,
             channel,
@@ -840,6 +925,7 @@ pub(super) async fn run_signed(
     let agent = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller")?;
     let mut session = connected(slug, authority, creds, signer).await?;
     if let Some(mut seller) = seller {
+        seller.approval = format!("{slug}:{}", seller.approval);
         let channel = Uuid::parse_str(&seller.channel).map_err(|_| "expected stream UUID")?;
         session.stream =
             Some(Stream::new(agent, channel, &seller.handle).ok_or("invalid handle or stream")?);
@@ -936,7 +1022,7 @@ pub(super) async fn activate(
     handle: &str,
     joined: u64,
     market: bool,
-) -> Result<Uuid> {
+) -> Result<(Uuid, EventId)> {
     let mut session = connected(slug, authority, creds, signer).await?;
     session.publish_profile(handle).await?;
     timeout(

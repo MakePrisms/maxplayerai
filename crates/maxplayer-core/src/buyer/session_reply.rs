@@ -201,7 +201,9 @@ pub(super) fn sweep_no_response_seen_at(
             let (job, n) = (&turn.job_id, turn.turn);
             match store.mark_turn_no_response_and_release(&turn.followup_id, now) {
                 Ok(None) => {}
-                Ok(Some(reservations::Released::Freed { .. } | reservations::Released::AlreadyReleased)) => crate::opline!(
+                Ok(Some(
+                    reservations::Released::Freed { .. } | reservations::Released::AlreadyReleased,
+                )) => crate::opline!(
                     "buyer: session {job} turn {n} got no result by its deadline; reservation released"
                 ),
                 Ok(Some(reservations::Released::NoReservation)) => crate::opline!(
@@ -477,53 +479,17 @@ async fn reply_inner(context: &Arc<BuyerContext>, params: ReplyParams) -> Result
     let quoted = claim_creq_mints(&view, &award.claim_id);
     let seller = award.seller_pubkey.clone();
     let sign = |turn: u32, prev: &str| -> Result<(String, String), String> {
-        let followup = FollowUp {
-            offer_id: job_id.to_owned(),
-            seller_pubkey: seller.clone(),
-            status: FollowUpStatus::Turn,
-            prev_result_id: Some(prev.to_owned()),
-            turn: Some(turn),
-            deadline_unix: Some(deadline),
-            text: private.is_none().then(|| text.clone()),
-        };
-        let draft = crate::session::followup_draft(&followup).map_err(|e| e.to_string())?;
-        let Some(chain) = &private else {
-            let event = sign_draft(keys, &draft)?;
-            return Ok((event.id.to_hex(), event.as_json()));
-        };
-        use crate::private_content as pc;
-        let mut ctx = pc::channel::ContentContext::open(home, &keys.public_key().to_hex())
-            .map_err(|e| e.to_string())?;
-        let content = ctx
-            .prepare(
-                &format!("followup:{job_id}:{turn}:{deadline}"),
-                &chain.offer,
-                Some(&chain.claim),
-                Some(&chain.award),
-                pc::ContentType::FollowUp,
-                text.clone(),
-                None,
-            )
-            .map_err(|e| e.to_string())?;
-        let draft = pc::carriers::project(
-            &chain.offer,
-            &draft,
-            Some(&chain.award),
-            Some(&content),
-            &ctx.policy.host,
+        sign_turn(
+            home,
+            keys,
+            job_id,
+            &seller,
+            private.as_ref(),
+            turn,
+            prev,
+            deadline,
+            &text,
         )
-        .map_err(|e| e.to_string())?;
-        let event = sign_draft(keys, &draft)?;
-        ctx.enqueue(
-            &event,
-            &chain.offer,
-            Some(&chain.claim),
-            Some(&chain.award),
-            None,
-            &content,
-        )
-        .map_err(|e| e.to_string())?;
-        Ok((event.id.to_hex(), event.as_json()))
     };
     let reserve = |followup_id: String| async move {
         let ceiling = award_ceiling(context, &followup_id, &quoted, price).await?;
@@ -581,6 +547,97 @@ async fn reply_inner(context: &Arc<BuyerContext>, params: ReplyParams) -> Result
     }))
 }
 
+// Both the buyer daemon and the seller's self-sponsored lane use the
+// same signed carrier and encrypted outbox. Only the daemon supports public turns.
+fn sign_turn(
+    home: &MaxplayerHome,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    seller: &str,
+    private: Option<&Private>,
+    turn: u32,
+    prev: &str,
+    deadline: u64,
+    text: &str,
+) -> Result<(String, String), String> {
+    let followup = FollowUp {
+        offer_id: job_id.to_owned(),
+        seller_pubkey: seller.to_owned(),
+        status: FollowUpStatus::Turn,
+        prev_result_id: Some(prev.to_owned()),
+        turn: Some(turn),
+        deadline_unix: Some(deadline),
+        text: private.is_none().then(|| text.to_owned()),
+    };
+    let draft = crate::session::followup_draft(&followup).map_err(|e| e.to_string())?;
+    let Some(chain) = private else {
+        let event = sign_draft(keys, &draft)?;
+        return Ok((event.id.to_hex(), event.as_json()));
+    };
+    use crate::private_content as pc;
+    let mut ctx = pc::channel::ContentContext::open(home, &keys.public_key().to_hex())
+        .map_err(|e| e.to_string())?;
+    let content = ctx
+        .prepare(
+            &format!("followup:{job_id}:{turn}:{deadline}"),
+            &chain.offer,
+            Some(&chain.claim),
+            Some(&chain.award),
+            pc::ContentType::FollowUp,
+            text.to_owned(),
+            None,
+        )
+        .map_err(|e| e.to_string())?;
+    let draft = pc::carriers::project(
+        &chain.offer,
+        &draft,
+        Some(&chain.award),
+        Some(&content),
+        &ctx.policy.host,
+    )
+    .map_err(|e| e.to_string())?;
+    let event = sign_draft(keys, &draft)?;
+    ctx.enqueue(
+        &event,
+        &chain.offer,
+        Some(&chain.claim),
+        Some(&chain.award),
+        None,
+        &content,
+    )
+    .map_err(|e| e.to_string())?;
+    Ok((event.id.to_hex(), event.as_json()))
+}
+
+#[cfg(all(unix, feature = "acp"))]
+pub(crate) async fn sponsored_turn(
+    home: &MaxplayerHome,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    turn: u32,
+    prev: &str,
+    deadline: u64,
+    text: &str,
+) -> Result<String, String> {
+    let chain = private_chain(home, job_id)?.ok_or("expected private session")?;
+    if chain.offer.pubkey != keys.public_key() || chain.claim.pubkey != keys.public_key() {
+        return Err("not a self-sponsored session".into());
+    }
+    let (id, _) = sign_turn(
+        home,
+        keys,
+        job_id,
+        &keys.public_key().to_hex(),
+        Some(&chain),
+        turn,
+        prev,
+        deadline,
+        text,
+    )?;
+    flush_private(home, keys).await;
+    Ok(id)
+}
+
 fn sign_draft(
     keys: &nostr_sdk::Keys,
     draft: &crate::gateway::EventDraft,
@@ -604,14 +661,12 @@ async fn flush_private(home: &MaxplayerHome, keys: &nostr_sdk::Keys) {
     }
 }
 
-/// The `close` follow-up (§2.1): no turn fields, never paid; the session closes locally at once.
-pub(super) async fn send_close(
-    context: &BuyerContext,
+pub(crate) fn close_event(
+    home: &MaxplayerHome,
+    keys: &nostr_sdk::Keys,
     job_id: &str,
     seller: &str,
-) -> Result<(), String> {
-    let home = &context.home;
-    let keys = buyer_keys(home)?;
+) -> Result<nostr_sdk::Event, String> {
     let draft = crate::session::followup_draft(&FollowUp {
         offer_id: job_id.to_owned(),
         seller_pubkey: seller.to_owned(),
@@ -637,7 +692,18 @@ pub(super) async fn send_close(
         }
         None => draft,
     };
-    let event = sign_draft(&keys, &draft)?;
+    sign_draft(keys, &draft)
+}
+
+/// The `close` follow-up (§2.1): no turn fields, never paid; the session closes locally at once.
+pub(super) async fn send_close(
+    context: &BuyerContext,
+    job_id: &str,
+    seller: &str,
+) -> Result<(), String> {
+    let home = &context.home;
+    let keys = buyer_keys(home)?;
+    let event = close_event(home, &keys, job_id, seller)?;
     context
         .store
         .close_session(job_id, now_unix())
@@ -1186,7 +1252,10 @@ async fn settle_job_turns(
                 if !replacement && !settlement::throttle_retry_due(context, &status) {
                     return;
                 }
-                Some((settlement::HoldSeen::of(&status), (!replacement).then_some(status)))
+                Some((
+                    settlement::HoldSeen::of(&status),
+                    (!replacement).then_some(status),
+                ))
             }
             Err(error) => {
                 crate::opline!("buyer: {job_id} turn {}: {error}", next.turn);
@@ -1640,7 +1709,10 @@ mod tests {
     fn a_turn_is_released_only_by_a_read_after_its_deadline_and_only_while_still_waiting() {
         let (_dir, store) = store();
         let reserved = |id: &str| {
-            matches!(store.reservation(id).unwrap(), Some((reservations::ReservationState::Reserved, _)))
+            matches!(
+                store.reservation(id).unwrap(),
+                Some((reservations::ReservationState::Reserved, _))
+            )
         };
         for (id, n) in [("t", 2), ("raced", 3)] {
             store.put_turn(id, "job", n, "{}", 10, 100, 1).unwrap();
@@ -1663,7 +1735,10 @@ mod tests {
         assert_eq!(store.turn("t").unwrap().unwrap().state, "no_response");
         assert!(!reserved("t"), "released");
         let raced = store.turn("raced").unwrap().unwrap();
-        assert_eq!((raced.state.as_str(), raced.result_id.as_deref()), ("delivered", Some("r")));
+        assert_eq!(
+            (raced.state.as_str(), raced.result_id.as_deref()),
+            ("delivered", Some("r"))
+        );
         assert!(reserved("raced"), "a delivered turn keeps its reservation");
     }
 }

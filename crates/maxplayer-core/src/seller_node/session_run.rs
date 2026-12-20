@@ -1441,6 +1441,17 @@ impl SellerNodeRunner {
                     ReasonCode::CapabilityMissing,
                     "requested agent unavailable".to_owned(),
                 ))?;
+            #[cfg(all(unix, feature = "acp"))]
+            if offer.buyer_pubkey == seller_pubkey
+                && offer.task.starts_with(crate::direct_buzz::market::PREFIX)
+                && !crate::direct_buzz::market::can_execute(
+                    &home.config, private, offer.payment_mode.is_free(), offer.amount_sats,
+                    selected.agent.kind.is_hook(), offer.requested_agent.as_deref(),
+                    selected.agent.name.as_deref(),
+                )
+            {
+                return Err(setup("sponsored session no longer eligible").into());
+            }
             (
                 selected.agent.argv.clone(),
                 selected.agent.name.clone(),

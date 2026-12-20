@@ -3030,7 +3030,7 @@ async fn publish_draft_async(
 
     publish_signed_event_async(home, keys, &event).await
 }
-async fn publish_signed_event_async(home: &MaxplayerHome, keys: &nostr_sdk::Keys, event: &nostr_sdk::Event) -> Result<String, JobLifecycleError> {
+pub(crate) async fn publish_signed_event_async(home: &MaxplayerHome, keys: &nostr_sdk::Keys, event: &nostr_sdk::Event) -> Result<String, JobLifecycleError> {
     let client = crate::relay_transport::client(keys.clone());
     client
         .add_relay(&home.config.relay_url)

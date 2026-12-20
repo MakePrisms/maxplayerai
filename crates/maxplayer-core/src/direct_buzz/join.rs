@@ -126,6 +126,8 @@ fn parse_link(link: &str, expires: u64) -> Option<Invite> {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Approval {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    generation: Option<String>,
     seller: String,
     community: String,
     relay_key: String,
@@ -228,13 +230,16 @@ impl Approval {
             &self.handle,
         )
         .ok_or(INVALID)?;
-        let seller = Seller::from_home(
+        let mut seller = Seller::from_home(
             home.to_owned(),
             &self.hook,
             self.channel.clone(),
             self.handle.clone(),
         )?
         .with_thread_memory(self.thread_memory);
+        if self.hook.starts_with("market:") {
+            seller.approval = self.generation.clone().ok_or(INVALID)?;
+        }
         Ok(seller)
     }
 }
@@ -415,6 +420,10 @@ impl Setup {
         let seller =
             crate::seller_node::signer::existing_public_key(&self.home).map_err(|_| INVALID)?;
         let approval = Approval {
+            generation: self
+                .hook
+                .starts_with("market:")
+                .then(|| uuid::Uuid::new_v4().to_string()),
             seller: self.seller,
             community: self.community,
             relay_key: self.relay_key,

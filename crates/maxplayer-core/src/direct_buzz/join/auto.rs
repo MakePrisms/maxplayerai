@@ -65,7 +65,9 @@ fn pending(db: &Connection, seller: &str, slug: &str, relay: &str, policy: &str)
 
 fn activated(value: &str, market: bool) -> Option<String> {
     let id = if market {
-        value.strip_prefix("market:")?
+        let (generation, id) = value.strip_prefix("market:")?.split_once(':')?;
+        nostr_sdk::EventId::from_hex(generation).ok()?;
+        id
     } else {
         value
     };
@@ -224,7 +226,7 @@ impl State {
         let market = p.hook.starts_with("market:");
         // A legacy bare UUID only authorized the text hook. Store the stronger
         // approval with a mode prefix that legacy clients cannot parse as a UUID.
-        let previous = m.channel.clone();
+        let mut previous = m.channel.clone();
         m.channel = previous
             .as_deref()
             .and_then(|value| activated(value, market));
@@ -238,6 +240,12 @@ impl State {
                     p.handle.clone(),
                 )?;
                 listener.gate = Some(self.gate.clone());
+                listener.approval = format!(
+                    "auto:{}:{}:{}",
+                    m.joined,
+                    p.policy_version,
+                    previous.as_deref().unwrap_or_default()
+                );
                 let started = std::time::Instant::now();
                 let _ = runtime::run_signed(
                     &m.slug,
@@ -251,7 +259,7 @@ impl State {
                 if started.elapsed().as_secs() > 300 {
                     wait = 5;
                 }
-            } else if let Ok(channel) = runtime::activate(
+            } else if let Ok((channel, activation)) = runtime::activate(
                 &m.slug,
                 &m.relay,
                 &self.creds,
@@ -264,7 +272,7 @@ impl State {
             {
                 let channel = channel.to_string();
                 let record = if market {
-                    format!("market:{channel}")
+                    format!("market:{}:{channel}", activation.to_hex())
                 } else {
                     channel.clone()
                 };
@@ -273,6 +281,7 @@ impl State {
                 if n != 1 {
                     return Err(FAILED);
                 }
+                previous = Some(record);
                 m.channel = Some(channel);
                 eprintln!("seller buzz: {} admin activation confirmed", m.slug);
                 wait = 5;
@@ -429,7 +438,7 @@ pub fn status(home: &Path, out: &mut dyn Write) -> Result<()> {
                 } else {
                     "hook"
                 },
-                Uuid::parse_str(id.strip_prefix("market:").unwrap_or(&id)).map_err(|_| INVALID)?
+                activated(&id, id.starts_with("market:")).ok_or(INVALID)?
             )
         } else {
             "awaiting-admin".to_owned()
@@ -530,7 +539,8 @@ mod tests {
 #[test]
 fn a_text_activation_is_not_marketplace_permission() {
     let id = Uuid::new_v4().to_string();
-    let market = format!("market:{id}");
+    let market = format!("market:{}:{id}", "ab".repeat(32));
+    assert!(activated(&format!("market:{id}"), true).is_none());
     assert!(activated(&id, true).is_none());
     assert!(activated(&market, false).is_none());
     assert_eq!(activated(&id, false).as_ref(), Some(&id));

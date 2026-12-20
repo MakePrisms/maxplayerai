@@ -31,7 +31,7 @@ pub mod store;
 mod preparations;
 mod auto_award_retry;
 /// Session jobs (docs/specs/session-jobs.md §8, §10): `reply`, `get_job.session`, turn collect.
-mod session_reply;
+pub(crate) mod session_reply;
 mod seller_failure;
 /// `get_job.settlement`: whether the daemon settles a delivery on its own, and where it stands.
 mod settlement;
