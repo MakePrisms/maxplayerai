@@ -309,6 +309,13 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
                 .await
                 .unwrap();
             let root = first.id.to_hex();
+            let sub = receive(&mut b).await.unwrap();
+            assert_eq!(sub[1], "threads");
+            assert_eq!(sub[2]["#e"], json!([root]));
+            assert_eq!(sub[2]["#h"], json!([ROOM]));
+            assert_eq!(sub[2]["authors"], json!([buyer]));
+            assert_eq!(sub[2]["limit"], 0);
+            send(&mut b, json!(["EOSE", "threads"])).await.unwrap();
             let parent = notice.id.to_hex();
             let root_tag = ["e", root.as_str(), "", "root"];
             let parent_tag = ["e", parent.as_str(), "", "reply"];
@@ -316,7 +323,10 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             let tags: Vec<&[&str]> = vec![&["h", ROOM], &root_tag, &parent_tag, &target];
             post!(desktop(&Keys::generate(), "confirm", tags.clone()));
             if owner_pilot {
-                post!(signed(&user, 9, "confirm", &tags));
+                let consent = signed(&user, 9, "confirm", &tags[..3]);
+                send(&mut b, json!(["EVENT", "threads", consent]))
+                    .await
+                    .unwrap();
             } else {
                 post!(desktop(&user, "confirm", tags));
             }
@@ -346,7 +356,37 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             .take(if continuous { 4 } else { 3 })
             .enumerate()
         {
-            if i > 0 || !continuous {
+            if continuous && (i == 1 || i == 3) {
+                let root = first.id.to_hex();
+                let flat = ["e", root.as_str(), "", "reply"];
+                let h = ["h", ROOM];
+                let other = ["p", &admin];
+                let wrong = ["e", &"cd".repeat(32), "", "reply"];
+                for bad in [
+                    signed(&Keys::generate(), 9, "foreign", &[&h, &flat]),
+                    signed(&user, 9, "foreign", &[&h, &wrong]),
+                    signed(&user, 9, "foreign", &[&h, &flat, &other]),
+                    signed(&user, 9, "@someone-else foreign", &[&h, &flat]),
+                    signed(&user, 9, "unrelated", &[&h]),
+                ] {
+                    send(&mut b, json!(["EVENT", "threads", bad]))
+                        .await
+                        .unwrap();
+                }
+                let text = if i == 1 { "two" } else { "three" };
+                let client = Uuid::new_v4().to_string();
+                let flat_event = signed(
+                    &user,
+                    9,
+                    text,
+                    &[&h, &flat, &["client-id", &client], &["ms", "42"]],
+                );
+                for _ in 0..2 {
+                    send(&mut b, json!(["EVENT", "threads", flat_event]))
+                        .await
+                        .unwrap();
+                }
+            } else if i > 0 || !continuous {
                 post!(event.clone());
                 post!(event.clone());
             }
@@ -375,7 +415,14 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             reply.verify().unwrap();
             assert_eq!(reply.pubkey, key);
             assert_eq!(reply.content, answer);
-            assert!(has(&reply, "e", &event.id.to_hex()));
+            let refs: Vec<_> = reply
+                .tags
+                .iter()
+                .map(|t| t.as_slice())
+                .filter(|t| t[0] == "e")
+                .collect();
+            assert_eq!(refs.len(), 1);
+            assert_eq!(refs[0], ["e", &first.id.to_hex(), "", "reply"]);
             send(&mut b, json!(["OK", reply.id, case != Case::Refused, ""]))
                 .await
                 .unwrap();
@@ -539,7 +586,7 @@ fn desktop_metadata_cannot_retarget_or_replace_thread_authority() {
 }
 
 #[tokio::test]
-async fn persistent_owner_and_approved_member_pass_three_turn_boundary() {
+async fn flat_thread_and_direct_replies_share_one_workspace_for_owner_and_member() {
     for owner in [true, false] {
         timeout(
             Duration::from_secs(10),

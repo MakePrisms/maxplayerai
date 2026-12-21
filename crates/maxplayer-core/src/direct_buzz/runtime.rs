@@ -90,6 +90,7 @@ async fn receive_retired<S: AsyncRead + AsyncWrite + Unpin>(
                     Some("CLOSED") if profile_closed && msg == json!(["CLOSED", "profile", ""]) => {
                         continue;
                     }
+                    Some("CLOSED") if msg == json!(["CLOSED", "threads", ""]) => continue,
                     Some("CLOSED") if snapshot_ack(&msg, retired) => continue,
                     Some("CLOSED") if msg[1] == "mentions" => {
                         return Err("relay closed live mentions");
@@ -207,7 +208,10 @@ struct Session<S> {
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn enqueue(&mut self, msg: &Value) {
-        if msg[0] != "EVENT" || msg[1] != "mentions" || self.pending.len() >= 5 {
+        if msg[0] != "EVENT"
+            || (msg[1] != "mentions" && msg[1] != "threads")
+            || self.pending.len() >= 5
+        {
             return;
         }
         let Some(stream) = &self.stream else { return };
@@ -225,7 +229,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         // Reject unscreenable tag shapes and oversized signed events before
         // they can occupy a pending slot or consume the shared hourly budget.
-        if let Some(q) = stream.parse_question(&e, cfg!(target_os = "linux"))
+        let mut question = stream.question(&e).filter(|_| msg[1] == "mentions");
+        #[cfg(target_os = "linux")]
+        if question.is_none() && !stream.threads.is_empty() {
+            question = stream
+                .parse_question(&e, true)
+                .filter(|q| stream.threads.contains(&(e.pubkey.to_hex(), q.root)));
+        }
+        if let Some(q) = question
             && !q.prompt().starts_with("enable screening ")
             && crate::review::team::message_repo(&e).is_ok()
         {

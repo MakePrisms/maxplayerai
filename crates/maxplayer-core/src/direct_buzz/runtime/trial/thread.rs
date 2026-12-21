@@ -89,7 +89,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     gate: &impl Screening,
     claims: &mut Connection,
     pending: &mut Option<Pending>,
-    working: bool,
+    acknowledged: Option<&str>,
     q: Question,
     event: Event,
     previous: Option<String>,
@@ -102,15 +102,17 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     if let Some(parent) = previous {
-        if working {
-            if confirmation {
+        if let Some(latest) = acknowledged {
+            if confirmation || (parent != q.root.to_hex() && parent != latest) {
                 return Ok(None);
             }
-            // The workspace scope and durable ledger enforce exact root and latest parent.
+            // The flat composer names the original root, not the most recent
+            // answer. Bind to the last ACK from this exact live workspace.
+            // The ledger still checks it atomically and deduplicates by source.
             return Ok(Some(Request {
                 question: q,
                 event,
-                previous: Some(parent),
+                previous: Some(latest.to_owned()),
                 claimed: false,
             }));
         }
@@ -156,7 +158,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     {
         return Ok(None);
     }
-    if working || pending.is_some() {
+    if acknowledged.is_some() || pending.is_some() {
         return Ok(None);
     }
     // Unpredictable per connection/request even if the relay replays a root.
@@ -164,7 +166,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| STORAGE)?;
     let text = format!(
-        "Reply here with @{} confirm within two minutes to run this task and follow-ups. Tasks and replies are screened externally. The model provider sees tasks and workspace context. Replies are visible here. No secrets. Free to you; the seller pays. Ref: {}",
+        "Reply here with @{} confirm within two minutes to run this task. After that, your messages in this thread continue the task without a mention. Tasks and replies are screened externally. The model provider sees tasks and workspace context. Replies are visible here. No secrets. Free to you; the seller pays. Ref: {}",
         seller.handle,
         hex::encode(nonce)
     );

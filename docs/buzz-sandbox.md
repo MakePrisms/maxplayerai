@@ -48,13 +48,16 @@ for "Buzz OpenCode ready" in its log. A failure does not select the hook.
 
 1. Mention the seller in a new message: **@agent Create calculator.py.**
 2. Reply directly to the consent notice with **@agent confirm** within two
-   minutes. **confirm** alone works when the client tags the seller and signs
-   the root and reply IDs. The previous **@agent confirm sandbox** still works.
+   minutes. **confirm** alone works when the client signs the original thread root
+   and the notice as its reply target. The previous **@agent confirm sandbox** still works.
    Only the original author can confirm that request. External screening
    processes tasks and replies; the model provider receives tasks and
    workspace context. Replies are visible in the stream. Do not send secrets.
-3. Reply to the latest answer with **@agent Add multiplication.** Continue
-   the same way or start a new thread for separate work.
+3. Once the seller answers, type **Add multiplication** in the open thread.
+   No mention or Reply click is needed. The original requester's messages
+   in that thread continue the task and are screened. Direct replies to the
+   latest answer still work. The seller always posts at the original thread
+   root, not as a child of the follow-up. Start a new thread for separate work.
 
 There is no turn count or activation timer. Each thread has its own files,
 consent and recent context, scoped to requester, seller, stream and community.

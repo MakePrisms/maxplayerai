@@ -548,11 +548,12 @@ pub(super) fn route(event: &Event) -> Option<Option<String>> {
             _ => return None,
         }
     }
-    // Only nested replies to the same explicit recipient can carry Desktop intent.
-    let target = target?;
+    // A normal composer reply has just one e tag and often no p tag.
+    // The stream parser has already verified any recipient and the signer.
     (client == millis
-        && root == previous.is_some()
-        && intent.is_none_or(|key| root && key == target))
+        && (!root || previous.is_some())
+        && (target.is_some() || previous.is_some())
+        && intent.is_none_or(|key| previous.is_some() && target == Some(key)))
     .then_some(previous)
 }
 
@@ -580,7 +581,31 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin, T>(
     }
 }
 
+// A separate, live-only subscription avoids ingesting unrelated channel chat.
+// Replace it only on a scope change; a relay filter never grants authority.
+async fn sync_threads<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut Session<S>,
+    active: BTreeSet<(String, EventId)>,
+) -> Result<()> {
+    let stream = s.stream.as_mut().ok_or(DENIED)?;
+    if stream.threads == active {
+        return Ok(());
+    }
+    let msg = if active.is_empty() {
+        json!(["CLOSE", "threads"])
+    } else {
+        let authors: BTreeSet<_> = active.iter().map(|(a, _)| a).collect();
+        let roots: Vec<_> = active.iter().map(|(_, id)| id.to_hex()).collect();
+        json!(["REQ","threads",{"kinds":[9],"#h":[stream.channel.to_string()],
+              "authors":authors,"#e":roots,"limit":0}])
+    };
+    send(&mut s.ws, msg).await?;
+    stream.threads = active;
+    Ok(())
+}
+
 struct Workspace {
+    acknowledged: Option<String>,
     dir: seller_exec::EphemeralJob,
     scope: String,
     bytes: u64,
@@ -593,6 +618,7 @@ impl Workspace {
     fn new(home: &Path, scope: String) -> Result<Self> {
         Ok(Self {
             scope,
+            acknowledged: None,
             bytes: 0,
             history: Vec::new(),
             dir: seller_exec::EphemeralJob::create(home).map_err(|_| STORAGE)?,
@@ -672,6 +698,13 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
     loop {
         workspaces.retain(|_, w| w.last.elapsed() < Duration::from_secs(idle));
         waiting.retain(|_, p| p.fresh());
+        if threaded {
+            sync_threads(
+                s,
+                waiting.keys().chain(workspaces.keys()).cloned().collect(),
+            )
+            .await?;
+        }
         let Some((q, event)) = s.pending.pop_front() else {
             match timeout(
                 Duration::from_secs(30),
@@ -720,7 +753,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
                 gate,
                 &mut claims,
                 &mut pending,
-                workspaces.contains_key(&key),
+                workspaces.get(&key).and_then(|w| w.acknowledged.as_deref()),
                 q,
                 event,
                 previous,
@@ -891,6 +924,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(STORAGE);
         }
         if threaded {
+            w.acknowledged = Some(id);
             if w.history.len() >= 8 {
                 w.history.remove(0);
             }

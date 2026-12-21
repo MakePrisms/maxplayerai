@@ -31,6 +31,10 @@ pub struct Stream {
     channel: Uuid,
     handle: String,
     uri: String,
+    // Live on this authenticated connection only. Populated after a signed
+    // notice or answer is acknowledged; never populated by ordinary hooks.
+    #[cfg(all(feature = "acp", target_os = "linux"))]
+    threads: std::collections::BTreeSet<(String, EventId)>,
 }
 
 /// Routing fields are private and derived from the original signed message.
@@ -61,6 +65,8 @@ impl Stream {
             agent,
             channel,
             handle: format!("@{handle}"),
+            #[cfg(all(feature = "acp", target_os = "linux"))]
+            threads: Default::default(),
             uri: format!("nostr:{}", agent.to_bech32().ok()?),
         })
     }
@@ -72,9 +78,9 @@ impl Stream {
         self.parse_question(event, false)
     }
 
-    // Only the signed listener may queue a bare confirmation candidate. The
-    // sandbox binds it to the exact notice, buyer and root; hooks discard it.
-    fn parse_question(&self, event: &Event, allow_confirm: bool) -> Option<Question> {
+    // A bare thread message is only a candidate. The listener checks the
+    // exact signer and active root before queueing, then verifies consent.
+    fn parse_question(&self, event: &Event, thread: bool) -> Option<Question> {
         if event.kind != Kind::from(9u16)
             || event.pubkey == self.agent
             || event.content.len() > 8192
@@ -97,6 +103,7 @@ impl Stream {
                     channel = Some(self.channel);
                 }
                 "p" if value == Some(&key) => addressed = true,
+                "p" | "mention" if thread => return None,
                 "mention" if value == Some(&key) => return None,
                 "buzz:sent-from-thread" => return None,
                 "e" => {
@@ -113,19 +120,16 @@ impl Stream {
                 _ => {}
             }
         }
-        if !addressed || (root.is_some() && parent.is_none()) {
+        if (!addressed && !thread) || ((root.is_some() || thread) && parent.is_none()) {
             return None;
         }
-        let prompt = if allow_confirm
-            && parent.is_some()
-            && root.is_some()
-            && event.content.trim() == "confirm"
-        {
-            "confirm"
+        let text = event.content.trim();
+        let prompt = if thread && !text.starts_with(['@', '>']) && !text.starts_with("nostr:") {
+            text
         } else {
-            let (target, rest) = event.content.trim().split_once(char::is_whitespace)?;
+            let (target, rest) = text.split_once(char::is_whitespace)?;
             let target = target.trim_end_matches([',', ':']);
-            if !target.eq_ignore_ascii_case(&self.handle) && target != self.uri {
+            if !addressed || (!target.eq_ignore_ascii_case(&self.handle) && target != self.uri) {
                 return None;
             }
             rest.trim()
@@ -155,18 +159,27 @@ impl Question {
         self.source
     }
 
-    /// Sign with the enrolled agent only. Direct replies carry a single reply
-    /// marker; nested replies retain the original root and name the new parent.
+    /// Always post as a sibling in the original thread. A second e marker
+    /// targeting the latest user message would create another nesting level.
     pub fn reply(&self, agent: &Keys, answer: &str) -> Option<Event> {
         if agent.public_key() != self.agent || answer.trim().is_empty() || answer.len() > 4076 {
             return None;
         }
-        let mut tags = vec![Tag::parse(["h", &self.channel.to_string()]).ok()?];
-        if self.root != self.source {
-            tags.push(Tag::parse(["e", &self.root.to_hex(), "", "root"]).ok()?);
+        let mut tags = vec![
+            Tag::parse(["h", &self.channel.to_string()]).ok()?,
+            Tag::parse(["e", &self.root.to_hex(), "", "reply"]).ok()?,
+            Tag::parse(["-"]).ok()?,
+        ];
+        // Two equal answers in the same second now have the same e tag.
+        // Give each its own Desktop-compatible message token, not a child reply.
+        if self.source != self.root {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .subsec_millis();
+            tags.push(Tag::parse(["client-id", &Uuid::new_v4().to_string()]).ok()?);
+            tags.push(Tag::parse(["ms", &ms.to_string()]).ok()?);
         }
-        tags.push(Tag::parse(["e", &self.source.to_hex(), "", "reply"]).ok()?);
-        tags.push(Tag::parse(["-"]).ok()?);
         EventBuilder::new(Kind::from(9u16), answer)
             .tags(tags)
             .sign_with_keys(agent)
@@ -241,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_reply_preserves_root_not_just_previous_parent() {
+    fn flat_and_nested_inputs_both_reply_once_to_the_original_root() {
         let (agent, user, stream) = setup();
         let key = agent.public_key().to_hex();
         let body = format!(
@@ -265,8 +278,10 @@ mod tests {
             assert_eq!(q.prompt(), "follow up");
             let a = q.reply(&agent, "answer").unwrap();
             let out: Vec<_> = a.tags.iter().map(|t| t.as_slice()).collect();
-            assert_eq!(out[1], ["e", &root, "", "root"]);
-            assert_eq!(out[2], ["e", &msg.id.to_hex(), "", "reply"]);
+            assert_eq!(out.iter().filter(|t| t[0] == "e").count(), 1);
+            assert_ne!(a.id, q.reply(&agent, "answer").unwrap().id);
+            assert_eq!(out[1], ["e", &root, "", "reply"]);
+            assert_eq!(out[2], ["-"]);
         }
     }
 
