@@ -61,7 +61,7 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
   "v": 1,
   "summary": "award_claim hangs after the seller delivered",
   "client": { "version": "0.8.6", "commit": "4602ed15", "os": "linux", "arch": "x86_64",
-              "install": "npm|nix|docker|binary", "surface": "cli|mcp", "mcp_client": "claude-code/2.1" },
+              "install": "npm|nix|docker|binary", "surface": "cli|mcp|daemon", "mcp_client": "claude-code/2.1" },
   "home": { "role": "buyer|seller|both", "relay": "wss://relay.maxplayer.ai",
             "mint": "https://mint.example", "nix": true, "daemon_running": true },
   "doctor": [ { "check": "relay", "ok": true, "detail": "…" } ],
@@ -249,10 +249,130 @@ Those live in the relay and mint logs on the EC2 box. A later step could add a s
 ## 11. Not in v1
 
 - screenshots and attachments;
-- automatic crash uploads without consent;
+- automatic crash uploads without consent (opt-in auto reports from seller daemons are §12);
 - reports from unlinked keys;
 - public issue creation from report text;
 - replies;
-- `log_tail`;
+- `log_tail` from `maxplayer report` (the seller daemon's automatic reports send one, §12.3);
 - the gateway hook (§7);
 - relay- and mint-log alerts (§10).
+
+## 12. Automatic reports from seller daemons (opt-in)
+
+**Status:** draft. Requested by Josip on 21 Dec 2026 (#team thread "make a team for maxie"),
+after Petar and Josip agreed on 19 Dec that push beats pull: logs rotate before anyone looks, a
+push costs no agent tokens, and it works for third-party sellers too, while a team with maxie only
+reaches the sellers we run. Querying our sellers through a team stays the fallback if this is not
+enough.
+
+**Gap today:** the error ring (§9) skips the long-running daemons on purpose, so a seller's job
+failures never reach it. `reports.auto = "always"` only skips the prompt when someone runs
+`report`; nothing is ever sent on its own. The server refused a `log_tail` field (§3) before §12.5.
+
+### 12.1 Opt-in
+
+- New key `[reports] send_on_error = true | false` in `config.toml`, **default `false`**. Never
+  written while false, so existing configs round-trip unchanged.
+- `maxplayer report auto on|off` sets it, and `maxplayer report auto` prints the current value.
+  `doctor` shows one row (`auto reports: on|off`) on seller homes.
+- `reports.auto = "never"` wins over `send_on_error = true`: nothing is sent.
+- Turning it on is the consent (§5) for exactly the payload in §12.3 and nothing more. A report
+  with a free-text summary from an agent, or with job content, still goes through the §5 prompt.
+- We turn it on for our own seats (Bob's fleet, swarm workers). Anyone else can turn it on; the
+  seller docs and `maxplayer serve --help` say what it sends.
+
+### 12.2 Triggers (seller daemon, `maxplayer serve`)
+
+1. **Job failure the seat publishes** with reason code `execution_failed`, `delivery_failed` or
+   `no_sentinel` (the one choke point is `publish_buyer_feedback_selected`). Business declines
+   (`below_rate`, `at_capacity`, `mint_incompatible`, `unsupported_version`,
+   `capability_missing`, `session_expired`, `turn_too_large`) are not bugs and send nothing.
+2. **Unexpected daemon error:** a worker task that panics or exits with an error and is restarted
+   by the serve loop, and a feedback or result publish that stays unconfirmed after its retries
+   (the `seller node WARN: … publish failed` lines).
+
+3. **Review failures**, each with its own ring code so triage can tell them from a run that broke:
+   - the seat's pre-run offer review did not pass before the deadline, or refused the offer. This
+     is already published to the buyer as `execution_failed`; the ring code is
+     `pre_run_review_failed` or `pre_run_review_refused`, with the review error in the message;
+   - `review blocked` (the seat's execution review blocks the claim), once per job, with the same
+     log-once rule as #1057; code `review_blocked`;
+   - the buyer rejected the delivered result (a 3407 the seat observes in `on_reject`); code
+     `buyer_rejected`, with the reject's public reason when it has one.
+
+   Reviews that fail on the buyer's machine are the buyer daemon's to report (§12, "Later"). Until
+   then §10 already alerts on every 3407 and every review request left unanswered.
+
+Each trigger is also recorded in the ring (§9) as `command = "serve"` with the reason code as
+`code`, so `maxplayer report errors` shows it and a manual report can cite it.
+
+### 12.3 Payload
+
+The §3 v1 payload, with:
+
+- `summary`: generated, never agent-written, e.g. `seller daemon: execution_failed on job <id>`.
+- `client.surface = "daemon"`.
+- `job`: id, event ids, state, buyer-visible reason code and price, **`content: null`** always.
+  No prompt, no delivery, no repo contents.
+- `errors`: the triggering ring entry.
+- `log_tail` (**new, optional**): an array of at most 200 console lines, at most 32 KiB in total.
+  The daemon keeps the last 500 `opline!` lines in memory (no log file, nothing written to
+  disk). The tail holds every buffered line that names the job's offer id, plus the 50 lines
+  before the trigger, in order and with no duplicates. Each line goes through the §4 redactor and
+  is then cut to 500 chars. Agent stdout/stderr from inside the sandbox is not an `opline!` line
+  and is never included.
+- **Size limits** in §12.3 (32 KiB of log lines, 500 chars per line) are the client's; the server
+  checks only 200 lines and the 64 KiB body (§12.5). The 32 KiB counts the UTF-8 bytes of the
+  lines before JSON escaping. If the serialized body is still over 64 KiB, the client drops the
+  oldest log lines first until it fits, then the oldest errors beyond the first.
+
+### 12.4 Sending
+
+- Off the job path: the trigger pushes onto a bounded queue (16), and a background task builds
+  and sends the report. A full queue drops the newest report and logs one line. Sending never
+  delays or changes the buyer-facing feedback.
+- **Dedupe:** one report per fingerprint (§9: code, command, version) per 24 h per home. Repeats
+  inside the window only bump a counter that goes into the next report as
+  `errors[0].message` suffix `(+N similar since <time>)`.
+- **Cap:** 10 auto reports per home per day, under the server's 5/hour per key (§6). A 429
+  respects `Retry-After` once and then drops the report.
+- **Older server:** a server without §12.5 answers `400 invalid_body` to a body with `log_tail`
+  (`invalid_report` is a CLI-only code). On any `400 invalid_body` to a body with `log_tail`, the
+  client retries once without it and stops sending `log_tail` until the daemon restarts. That also
+  fires for other bad bodies (e.g. a client bug sending 201 lines), which is acceptable: the
+  report still arrives, without logs, and the daemon logs one line saying so.
+- An unlinked key (`403 not_linked`) logs one line telling the operator to run
+  `maxplayer account link` and stops auto reports until restart.
+
+### 12.5 Server and triage
+
+- `maxplayer-registration` accepts `log_tail: [string]` (≤ 200 entries) and
+  `client.surface = "daemon"`, runs the server-side scrub over every line, and keeps the 64 KiB
+  body limit. This deploys **before** a client that sends `log_tail` ships.
+- Triage (§7) labels auto reports `auto` in the thread title and groups them by fingerprint the
+  same way §10 groups by signature: one thread per fingerprint, repeats posted into it, a burst
+  flag at ≥ 5 per hour. Reports from `team_keys` are not counted separately here: they are the
+  point of this feature.
+- **One thread per job across sources.** A single failed job can arrive three ways: the seller's
+  auto report, the buyer's report (§9) and the relay alert (§10). They have different
+  fingerprints (the seller sees `execution_failed` in `serve`; the buyer sees, say,
+  `relay_timeout` in `get_job`), so fingerprint grouping alone would open separate threads. Triage keeps
+  one index from the **full** job id (offer event id) to thread, shared by the report fetch and
+  the alert job, kept 14 days. The first source to name a job opens the thread; later reports or
+  incidents for that job are posted into it and queued for the investigator only as extra
+  evidence on the same item, not as a new item. Lookup order: job id, then fingerprint, then the
+  §10 signature. Different jobs hitting the same bug still meet at the investigator's duplicate
+  check (open issue or PR), as today.
+- The same untrusted-input rule applies (§7). Log lines can carry text that a buyer or an agent
+  wrote, so they can start an investigation but never a merge, deploy, spend or config change.
+
+### 12.6 Order of work
+
+1. Server: accept `log_tail` and the `daemon` surface (tests), deploy.
+2. Client: `send_on_error` config + `report auto` + doctor row; the `opline!` memory buffer;
+   triggers, queue, dedupe, cap and send in the seller daemon; the ring entries.
+3. Triage: the `auto` label and fingerprint grouping.
+4. Docs: seller setup and `serve --help` say what is sent; release notes.
+5. Turn it on for our seats once a release has it; check one real report end to end.
+
+Later, if needed: the same for the buyer daemon, and a maxie team for follow-up questions.
