@@ -6,6 +6,7 @@ import { announceChange, capability, drainPush, PUSH_CHANNEL, PUSH_PATH, pushLoc
 type Mode = "mentions" | "all" | "muted";
 interface Settings {
   revision: number;
+  default_mode?: Mode; // Absent on older relays.
   modes: Record<string, Mode>;
 }
 interface PublicKey {
@@ -161,7 +162,7 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     });
     if (!accepted) throw new Error();
     announceChange();
-    return { ...binding, revision: result.revision, modes: result.modes };
+    return { ...binding, revision: result.revision, default_mode: result.default_mode, modes: result.modes };
   } catch (error) {
     await pushState(indexedDB, s => { if (s.pending?.installation === installation) retire(s); });
     void drainPush(indexedDB).catch(() => {});
@@ -351,7 +352,7 @@ export class ChatPush {
     // during confirmation. Never overwrite an existing mode.
     for (const team of this.ctx.teams()) {
       if (this.settings.modes[team]) continue;
-      this.unsaved = { team, mode: "all", initial: true };
+      this.unsaved = { team, mode: this.settings.default_mode ?? "all", initial: true };
       await this.save();
     }
     this.note = "Notifications now enabled!";
@@ -361,7 +362,7 @@ export class ChatPush {
     this.updateFocus();
     const team = this.ctx.current();
     if (team && this.settings && !this.settings.modes[team] && !this.busy && !this.unsaved && !this.retry) {
-      this.change(team, "all", true);
+      this.change(team, this.settings.default_mode ?? "all", true);
     }
   }
 
@@ -378,9 +379,17 @@ export class ChatPush {
       return;
     }
     try {
+      // A join on another device may have seeded this team since our last read.
+      if (initial && this.settings!.default_mode) {
+        this.settings = await this.post<Settings>("settings");
+        if (this.settings.modes[team]) {
+          this.unsaved = undefined;
+          return;
+        }
+      }
       const revision = this.settings!.revision;
       if (!Number.isSafeInteger(revision)) throw new Error();
-      this.settings = await this.post("settings", { team, mode, revision });
+      this.settings = await this.post("settings", { team, mode: initial ? this.settings!.default_mode ?? mode : mode, revision });
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 409) throw error;
       this.settings = await this.post<Settings>("settings");
@@ -390,6 +399,40 @@ export class ChatPush {
     if (!this.settings.modes[team]) throw new Error();
     this.unsaved = undefined;
   };
+
+  private refreshDefaults = async () => {
+    this.settings = await this.post("settings");
+    this.note = "Settings refreshed. Check them before applying again.";
+  };
+
+  private async saveDefault(change: { default_mode: Mode } | { apply_all: true }): Promise<void> {
+    const revision = this.settings!.revision;
+    try {
+      const saved = await this.post<Settings>("settings", { ...change, revision });
+      if (!saved.default_mode || saved.revision !== revision + 1) throw new Error();
+      this.settings = saved;
+      this.note = "apply_all" in change ? "Default applied to all teams on this device." : "Default saved for new teams.";
+    } catch (error) {
+      // A lost response may mean the change already committed. Never replay
+      // a bulk overwrite against a newer revision, even on an explicit retry.
+      if (error instanceof HttpError && error.status === 409) {
+        try { return await this.refreshDefaults(); } catch { /* retry only the read */ }
+      }
+      this.note = "Could not verify the change. Retry to reload settings.";
+      this.retry = this.refreshDefaults;
+    }
+  }
+
+  private picker(label: string, saved: Mode | undefined, change: (mode: Mode) => void): void {
+    const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
+      !saved && h(document, "option", { value: "", disabled: true }, "Not enabled for this team"),
+      h(document, "option", { value: "all" }, "All messages"),
+      h(document, "option", { value: "mentions" }, "Mentions & replies"),
+      h(document, "option", { value: "muted" }, "Muted"));
+    select.value = saved ?? "";
+    select.onchange = () => change(select.value as Mode);
+    this.dialog.append(h(document, "label", { class: "push-team" }, label, select));
+  }
 
   private run(task: () => Promise<void>): void {
     if (this.busy || this.stopped) return;
@@ -439,15 +482,23 @@ export class ChatPush {
     if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));
     if (this.binding) {
       if (this.settings && team) {
-        const saved = this.settings.modes[team];
-        const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
-          !saved && h(document, "option", { value: "", disabled: true }, "Not enabled for this team"),
-          h(document, "option", { value: "all" }, "All messages"),
-          h(document, "option", { value: "mentions" }, "Mentions & replies"),
-          h(document, "option", { value: "muted" }, "Muted"));
-        select.value = saved ?? "";
-        select.onchange = () => this.change(team, select.value as Mode);
-        this.dialog.append(h(document, "label", { class: "push-team" }, "This team", select));
+        this.picker("This team", this.settings.modes[team], mode => this.change(team, mode));
+      }
+      if (this.settings?.default_mode) {
+        this.picker("Default for new teams", this.settings.default_mode, mode =>
+          this.run(() => this.saveDefault({ default_mode: mode })));
+        const apply = h(document, "button", {
+          type: "button", class: "btn secondary", disabled: this.busy || !!this.unsaved,
+          onclick: () => {
+            const mode = this.settings?.default_mode;
+            if (!mode) return;
+            const label = { all: "All messages", mentions: "Mentions & replies", muted: "Muted" }[mode];
+            if (window.confirm('Replace all team settings on this device with "' + label + '", including individual exceptions?')) {
+              this.run(() => this.saveDefault({ apply_all: true }));
+            }
+          },
+        }, "Apply default to all teams");
+        this.dialog.append(apply);
       }
       this.dialog.append(action("Disable notifications", this.disable, "push-disable"));
     } else if (this.key && !this.retry && !denied) {

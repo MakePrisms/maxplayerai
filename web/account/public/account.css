@@ -494,7 +494,7 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
   .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
 }
 
-#push-toggle::before, .push-button::before, #push-title::before {
+.push-button::before, #push-title::before {
   content: ""; flex: none; width: 20px; height: 20px; background: currentColor;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9a6 6 0 0 0-12 0c0 5-2.5 5-2.5 8h17C20.5 14 18 14 18 9ZM10 20a2.5 2.5 0 0 0 4 0M12 2v1'/%3E%3C/svg%3E") center / contain no-repeat;
 }
