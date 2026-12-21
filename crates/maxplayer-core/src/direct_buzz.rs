@@ -9,6 +9,9 @@
 use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, ToBech32};
 use uuid::Uuid;
 
+#[cfg(test)]
+mod connector;
+
 #[cfg(feature = "acp")]
 pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
