@@ -291,6 +291,18 @@ failures never reach it. `reports.auto = "always"` only skips the prompt when so
    by the serve loop, and a feedback or result publish that stays unconfirmed after its retries
    (the `seller node WARN: … publish failed` lines).
 
+3. **Review failures**, each with its own ring code so triage can tell them from a run that broke:
+   - the seat's pre-run offer review did not pass before the deadline, or refused the offer. This
+     is already published to the buyer as `execution_failed`; the ring code is
+     `pre_run_review_failed` or `pre_run_review_refused`, with the review error in the message;
+   - `review blocked` (the seat's execution review blocks the claim), once per job, with the same
+     log-once rule as #1057; code `review_blocked`;
+   - the buyer rejected the delivered result (a 3407 the seat observes in `on_reject`); code
+     `buyer_rejected`, with the reject's public reason when it has one.
+
+   Reviews that fail on the buyer's machine are the buyer daemon's to report (§12, "Later"). Until
+   then §10 already alerts on every 3407 and every review request left unanswered.
+
 Each trigger is also recorded in the ring (§9) as `command = "serve"` with the reason code as
 `code`, so `maxplayer report errors` shows it and a manual report can cite it.
 
