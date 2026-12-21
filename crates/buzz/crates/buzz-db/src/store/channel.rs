@@ -194,7 +194,9 @@ pub async fn create_channel(
     .execute(tx.conn())
     .await?;
 
-    super::channel_members::seed_push_defaults(&mut tx, id, &[created_by.to_vec()]).await?;
+    if visibility.as_str() == "private" && channel_type.as_str() == "stream" && ttl_seconds.is_none() {
+        super::channel_members::seed_push_defaults(&mut tx, id, &[created_by.to_vec()]).await?;
+    }
 
     let row = sqlx::query(
         r#"
@@ -474,9 +476,11 @@ async fn insert_channel_rows(
             .execute(tx.conn())
             .await?;
         }
-        let mut owners = members.to_vec();
-        owners.push(created_by.to_vec());
-        super::channel_members::seed_push_defaults(tx, channel_id, &owners).await?;
+        if visibility.as_str() == "private" && channel_type.as_str() == "stream" && ttl_seconds.is_none() {
+            let mut owners = members.to_vec();
+            owners.push(created_by.to_vec());
+            super::channel_members::seed_push_defaults(tx, channel_id, &owners).await?;
+        }
     }
 
     Ok(was_created)

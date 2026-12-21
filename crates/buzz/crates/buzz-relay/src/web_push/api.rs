@@ -343,7 +343,7 @@ async fn signed(
                  JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
                  WHERE m.community_id=$1 AND m.pubkey=$3 AND m.removed_at IS NULL
                    AND ch.channel_type='stream' AND ch.visibility='private'
-                   AND ch.deleted_at IS NULL AND ch.archived_at IS NULL
+                   AND ch.deleted_at IS NULL AND ch.archived_at IS NULL AND ch.ttl_seconds IS NULL
                  ON CONFLICT (community_id,generation,team) DO UPDATE
                  SET mode=excluded.mode,updated_at=clock_timestamp()",
             )

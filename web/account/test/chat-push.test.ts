@@ -256,6 +256,7 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     ui.show();
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
+    assert.equal(button("Apply default to all teams"), undefined); // Legacy relay
     current = second;
     ui.opened();
     await wait("Retry");
@@ -282,6 +283,49 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.equal(writes, 1);
     assert.equal(document.querySelector("select")?.value, "muted");
     assert.match(document.body.textContent!, /not saved/i);
+    (await wait("Disable notifications")).click();
+    await wait("Enable notifications");
+    const legacy = globalThis.fetch;
+    const edits: unknown[] = [];
+    let accept = false;
+    Object.assign(win, { confirm: () => accept });
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).endsWith("/confirm")) {
+        const data = await (await legacy(url, opts)).json();
+        return Response.json({ ...data, default_mode: "all" });
+      }
+      if (!String(url).endsWith("/settings")) return legacy(url, opts);
+      const data = JSON.parse(String(opts!.body));
+      if (data.revision !== undefined) edits.push(data);
+      return Response.json({ revision: 1 + edits.length, default_mode: "mentions",
+        modes: { [team]: data.apply_all ? "mentions" : "muted", [second]: "mentions" } });
+    };
+    (await wait("Enable notifications")).click();
+    const bulk = "Apply default to all teams";
+    await wait(bulk);
+    const picker = document.querySelectorAll("select")[1]!;
+    assert.equal(picker.value, "all");
+    picker.value = "mentions";
+    picker.dispatchEvent(new win.Event("change") as unknown as Event);
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.deepEqual(edits, [{ generation, revision: 1, default_mode: "mentions" }]);
+    assert.equal(document.querySelector("select")?.value, "muted");
+    current = second;
+    ui.opened();
+    ui.show();
+    await wait(bulk);
+    assert.equal(document.querySelector("select")?.value, "mentions");
+    assert.equal(edits.length, 1);
+    current = team;
+    ui.opened();
+    ui.show();
+    accept = true;
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.deepEqual(edits[1], { generation, revision: 2, apply_all: true });
+    assert.equal(document.querySelector("select")?.value, "mentions");
+    globalThis.fetch = legacy;
     (await wait("Disable notifications")).click();
     await wait("Enable notifications");
     outcome = "denied";

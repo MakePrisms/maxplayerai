@@ -1094,7 +1094,7 @@ async fn put_members_on(
         }
     }
 
-    if private && channel.channel_type == "stream" {
+    if private && channel.channel_type == "stream" && channel.ttl_seconds.is_none() {
         let joined: Vec<_> = targets.iter().zip(&decided)
             .filter(|(_, decision)| matches!(decision, Ok((None, _))))
             .map(|(target, _)| target.pubkey.to_vec())
@@ -1131,10 +1131,7 @@ pub(super) async fn seed_push_defaults(
         WITH devices AS MATERIALIZED (
             SELECT d.generation, d.owner, d.default_mode
             FROM web_push_devices d
-            JOIN channels ch ON ch.community_id=d.community_id AND ch.id=$2
             WHERE d.community_id=$1 AND d.owner=ANY($3::bytea[]) AND d.active
-              AND ch.channel_type='stream' AND ch.visibility='private'
-              AND ch.deleted_at IS NULL AND ch.archived_at IS NULL
             ORDER BY d.generation FOR UPDATE OF d
         ), seeded AS (
             INSERT INTO web_push_teams(community_id,generation,owner,team,mode)

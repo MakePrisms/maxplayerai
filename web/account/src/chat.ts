@@ -1401,8 +1401,6 @@ export class ChatPage {
         tool("more", "More options", this.panel === "files" ? "files-panel" : "more-panel")));
     if (this.panel === "more") {
       this.header.append(this.el("div", { class: "more-panel", id: "more-panel" },
-        this.push && !this.push.button.hidden ? this.el("button", { type: "button", id: "push-toggle",
-          onclick: () => this.push?.show() }, this.push.button.textContent ?? "Notifications") : null,
         this.el("button", { type: "button", id: "files-toggle", onclick: () => {
           this.filesWant = [];
           this.togglePanel("files");

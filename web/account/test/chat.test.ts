@@ -1639,10 +1639,12 @@ test("a push during discovery waits for opened member teams before resuming with
     s.target = { generation, team: TEAM2, event: event.id, expires: Number.MAX_SAFE_INTEGER };
   });
   const seeded: string[][] = [];
+  const bell = h.env.doc.createElement("button");
+  bell.textContent = "Notifications";
   const page = new ChatPage({ ...chatEnv(h), push(ctx) {
     ctx.navigate(TEAM2, generation);
     return {
-      button: h.env.doc.createElement("button"), show() {}, stop() {}, updateFocus() {}, opened() {},
+      button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
       teamsDiscovered(complete) { if (complete) seeded.push(ctx.teams().sort()); },
     };
   } });
@@ -1659,6 +1661,9 @@ test("a push during discovery waits for opened member teams before resuming with
     await started;
     assert.deepEqual(seeded, [[TEAM, TEAM2]]);
     await h.until(() => h.qa(".push-target").length > 0, "early push target");
+    assert.ok(h.q("#team-panel").contains(bell));
+    h.button("More options").click();
+    assert.doesNotMatch(h.q("#more-panel").textContent!, /Notifications/);
     assert.match(h.q(".push-target").textContent!, /Early click/);
     assert.equal(await pushState(h.idb, s => s.target), undefined);
   } finally { release(); page.stop(); }
