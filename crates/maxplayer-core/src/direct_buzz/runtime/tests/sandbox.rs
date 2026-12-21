@@ -103,15 +103,15 @@ async fn snapshot(
     let r = receive(ws).await.unwrap();
     let c = receive(ws).await.unwrap();
     assert_eq!(r[2]["kinds"], json!([13534]));
+    let mut rows = vec![vec!["member", agent], vec!["member", admin, "admin"]];
+    if buyer != admin {
+        rows.push(vec!["member", buyer]);
+    }
     let member = signed(
         relay,
         13534,
         "",
-        &[
-            &["member", agent],
-            &["member", admin, "admin"],
-            &["member", buyer],
-        ],
+        &rows.iter().map(Vec::as_slice).collect::<Vec<_>>(),
     );
     let room = signed(
         relay,
@@ -139,7 +139,11 @@ async fn scenario(case: Case) {
     let (signer, key) = local_signer();
     let relay = Keys::generate();
     let user = Keys::generate();
-    let owner = Keys::generate();
+    let owner = if case == Case::Pass {
+        user.clone()
+    } else {
+        Keys::generate()
+    };
     let (agent, buyer, admin, authority) = (
         key.to_hex(),
         user.public_key().to_hex(),

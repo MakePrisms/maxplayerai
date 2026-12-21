@@ -2,7 +2,7 @@
 //! No wallet or implicit opt-in from marketplace settings. The Linux daemon alone
 //! supports a separately approved, targeted sandbox trial.
 #[cfg(target_os = "linux")]
-mod trial;
+pub(super) mod trial;
 use super::{Question, Stream, identity};
 use crate::{
     hook,
@@ -511,6 +511,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 self.enqueue(&msg);
                 continue;
             };
+            #[cfg(target_os = "linux")]
+            if trial::envelope(q.prompt()) {
+                continue;
+            }
             let author = event.pubkey;
             if event.created_at.as_secs() + 120 < now() {
                 continue;
@@ -718,6 +722,7 @@ impl Screening for Gate {
     }
 }
 
+#[derive(Clone)]
 pub struct Seller {
     #[cfg(target_os = "linux")]
     trial: Option<trial::Grant>,
@@ -797,6 +802,12 @@ pub(super) async fn run_signed(
     out: &mut dyn Write,
 ) -> Result<()> {
     let agent = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller")?;
+    #[cfg(target_os = "linux")]
+    let _hook_lease = seller
+        .as_ref()
+        .filter(|s| s.trial.is_none())
+        .map(|s| trial::hook_lease(&s.home, slug))
+        .transpose()?;
     let mut session = connected(slug, authority, creds, signer).await?;
     if let Some(mut seller) = seller {
         let channel = Uuid::parse_str(&seller.channel).map_err(|_| "expected stream UUID")?;

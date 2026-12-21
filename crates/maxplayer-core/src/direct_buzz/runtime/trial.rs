@@ -19,7 +19,7 @@ const REFUSED: &str = "sandbox trial not authorized";
 const MAX_TURNS: u32 = 3;
 const LIMIT_SECS: u64 = 300;
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Grant {
     seller: String,
@@ -37,6 +37,105 @@ pub(super) struct Grant {
     opencode_file_credential: Option<crate::home::FileCredential>,
     #[serde(skip)]
     bytes: Vec<u8>,
+    #[serde(skip)]
+    pilot: Option<Pilot>,
+}
+
+// A separate marker is the route latch. Removing just the grant must never
+// reactivate the hook, even after a daemon restart.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pilot {
+    approval_sha256: String,
+    grant_sha256: String,
+    allow_owner_pilot: bool,
+    #[serde(skip)]
+    slot: String,
+    #[serde(skip)]
+    marker: Vec<u8>,
+    #[serde(skip)]
+    lease: Option<Arc<std::fs::File>>,
+}
+
+fn digest(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+fn marker(slug: &str) -> Result<String> {
+    identity::host(slug)?;
+    Ok(format!("buzz-pilot-{slug}.json"))
+}
+
+pub(in crate::direct_buzz) fn selected(home: &Path, slug: &str) -> Result<bool> {
+    match std::fs::symlink_metadata(home.join(marker(slug)?)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(REFUSED),
+        Ok(_) => Ok(true),
+    }
+}
+
+// Shared for existing hooks, exclusive for the owner pilot across reconnects.
+// Use the validated community, not the grant or marker inode (both are replaceable).
+fn lease(home: &Path, slug: &str, exclusive: bool) -> Result<std::fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    identity::host(slug)?;
+    let f = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(home.join(format!("buzz-route-{slug}.lock")))
+        .map_err(|_| REFUSED)?;
+    let meta = f.metadata().map_err(|_| REFUSED)?;
+    // SAFETY: geteuid has no arguments or preconditions.
+    if !meta.is_file() || meta.mode() & 0o077 != 0 || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(REFUSED);
+    }
+    if exclusive {
+        f.try_lock()
+    } else {
+        f.try_lock_shared()
+    }
+    .map_err(|_| REFUSED)?;
+    Ok(f)
+}
+
+pub(super) fn hook_lease(home: &Path, slug: &str) -> Result<std::fs::File> {
+    let f = lease(home, slug, false)?;
+    if selected(home, slug)? {
+        return Err(REFUSED);
+    }
+    Ok(f)
+}
+
+// Avoid sending delayed pilot envelopes through the hook after explicit rollback.
+pub(super) fn envelope(text: &str) -> bool {
+    let Some(rest) = [
+        "job ",
+        "enable free sandbox screening ",
+        "consent free sandbox screening ",
+    ]
+    .iter()
+    .find_map(|prefix| text.strip_prefix(prefix)) else {
+        return false;
+    };
+    let mut fields = rest.split_ascii_whitespace();
+    let hex = |s: &str, n| s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit());
+    fields.next().is_some_and(|s| identity::host(s).is_ok())
+        && fields.next().is_some_and(|s| hex(s, 32))
+        && fields.next().is_some_and(|s| hex(s, 64))
+}
+
+impl Pilot {
+    fn current(&self, home: &Path, slug: &str) -> bool {
+        marker(slug)
+            .and_then(|name| private_file(home, &name))
+            .is_ok_and(|m| m == self.marker)
+            && private_file(home, &self.slot).is_ok_and(|a| digest(&a) == self.approval_sha256)
+    }
 }
 
 impl Grant {
@@ -59,7 +158,12 @@ impl Grant {
                 .all(|s| PublicKey::from_hex(s).is_ok_and(|k| k.to_hex() == *s))
     }
     fn current(&self, home: &Path) -> bool {
-        self.valid(now()) && private_file(home, FILE).is_ok_and(|v| v == self.bytes)
+        self.valid(now())
+            && private_file(home, FILE).is_ok_and(|v| v == self.bytes)
+            && self
+                .pilot
+                .as_ref()
+                .is_none_or(|p| p.current(home, &self.community))
     }
     async fn revoked(&self, home: &Path) {
         while self.current(home) {
@@ -69,6 +173,45 @@ impl Grant {
 }
 
 impl Seller {
+    pub(in crate::direct_buzz) fn pin_pilot(
+        mut self,
+        slot: &str,
+        approval: &[u8],
+        owner: &str,
+    ) -> Result<Self> {
+        let g = self.trial.as_mut().ok_or(REFUSED)?;
+        let bytes = private_file(&self.home, &marker(&g.community)?)?;
+        let mut pin: Pilot = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
+        if !pin.allow_owner_pilot
+            || g.admin != owner
+            || g.buyer != owner
+            || g.opencode_file_credential.is_none()
+            || pin.approval_sha256 != digest(approval)
+            || pin.grant_sha256 != digest(&g.bytes)
+        {
+            return Err(REFUSED);
+        }
+        pin.lease = Some(Arc::new(lease(&self.home, &g.community, true)?));
+        pin.slot = slot.to_owned();
+        pin.marker = bytes;
+        g.pilot = Some(pin);
+        self.check_pilot()?;
+        Ok(self)
+    }
+
+    pub(in crate::direct_buzz) fn check_pilot(&self) -> Result<()> {
+        self.trial
+            .as_ref()
+            .filter(|g| {
+                g.pilot.is_some()
+                    && self.hook.is_empty()
+                    && !self.thread_memory
+                    && g.current(&self.home)
+            })
+            .map(|_| ())
+            .ok_or(REFUSED)
+    }
+
     pub(in crate::direct_buzz) fn sandbox(
         home: &Path,
         seller: &str,
@@ -670,4 +813,29 @@ pub(super) fn example_provider() -> crate::home::FileCredential {
         "upstream":"https://provider.example","endpoint_args":["--endpoint"]
     }))
     .unwrap()
+}
+
+#[test]
+fn pilot_excludes_other_listeners_and_reserves_only_trial_envelopes() {
+    let home = tempfile::tempdir().unwrap();
+    let hook = hook_lease(home.path(), "test").unwrap();
+    assert!(lease(home.path(), "test", true).is_err());
+    drop(hook);
+    let pilot = lease(home.path(), "test", true).unwrap();
+    assert!(hook_lease(home.path(), "test").is_err());
+    assert!(hook_lease(home.path(), "other").is_ok());
+    assert!(lease(home.path(), "test", true).is_err());
+    drop(pilot);
+    std::fs::write(home.path().join("buzz-pilot-test.json"), "invalid").unwrap();
+    assert!(hook_lease(home.path(), "test").is_err());
+    let challenge = format!("test {} {}", "ab".repeat(16), "cd".repeat(32));
+    for prefix in [
+        "job",
+        "enable free sandbox screening",
+        "consent free sandbox screening",
+    ] {
+        assert!(envelope(&format!("{prefix} {challenge}")));
+    }
+    assert!(envelope(&format!("job {challenge} build it")));
+    assert!(!envelope("job search help"));
 }

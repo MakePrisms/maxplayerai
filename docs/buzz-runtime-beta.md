@@ -1,8 +1,8 @@
 # Opt-in sandbox connector: branch-only engineering trial
 
-Design for a regular Linux wallet+ACP daemon binary. Not a release or permission for live users. Local fixture tests and supervised disposable lab only. Require the offline VM proof before hosted testing. No new bot, no self-hiring, no fabricated offers/awards/accepts or payment. Avoid modifying the conventional seller flow.
+Linux wallet+ACP daemon binary. Two separate routes: the original fresh-seat lab and an explicit existing-owner pilot (below). Not a release or permission for live users. Local fixture tests and supervised disposable lab only. Require the offline VM proof before hosted testing. No new bot, no self-hiring, no fabricated offers/awards/accepts or payment. Avoid modifying the conventional seller flow.
 
-- Explicit manual daemon approval selector sandbox:opencode only, never automatic onboarding or foreground hooks. One private operator grant file pins seller, relay key, slug, policy, stream, one admin, one disposable allowlisted buyer, random one-time trial identifier and <=1h validity. No fallback on missing or invalid grant. Never upgrade existing hooks. Do not turn a chat message into registration: both participants pre-vetted and opted in out of band; only test accounts. File deletion or change revokes.
+- **Fresh-seat lab only:** explicit manual daemon approval selector sandbox:opencode only, never automatic onboarding or foreground hooks. One private operator grant file pins seller, relay key, slug, policy, stream, one admin, one disposable allowlisted buyer, random one-time trial identifier and <=1h validity. No fallback on missing or invalid grant. Never overwrite existing hooks. Do not turn a chat message into registration: both participants pre-vetted and opted in out of band; only test accounts. File deletion or change revokes.
 - After connect, require explicit fresh signed stream commands from pinned current admin and buyer authorizing free sandbox execution and external screening for this exact trial; reset on reconnect. Re-query pinned community and stream rosters before admission and release. Trust local authenticated relay for origin in this trial only, not independent proof. Require signed single-target mention with trial ID prefix on each request for replay/domain separation. No bare requests in this trial.
 - Use existing seller free-job and targeted buyer policy, healthy configured opencode ACP seat and real shared slot/drain gate. Only Docker runsc with configured isolated seller network and existing credential containment. Reject host execution, extra tools, unapproved credentials or private memory; no wallet or home in workspace. No new provider setup. One workspace cap, tempdir scoped to buyer, seller, thread, community and stream. No workspace recovery on reconnect. 300s max compute, three turns, 900s idle. Prevent work displacing a held slot.
 - Keep RC3 hourly budget/replay and mandatory encrypted input and exact signed output screening. One durable SQLite connector ledger across communities, strict parent and root, no retry if uncertain. Stage before publish, mark seller-reported only on exact positive ACK; no reputation/statistics. Only this route can execute a connector mention. Test with synthetic events, local relay and injected runner; actual sandbox proof remains a separate prerequisite. No production rollout.
@@ -36,14 +36,75 @@ to make a host pass.
   held tools, MCP tools or host account login. Without file credentials, existing
   built-in provider credentials use the standard seller containment path. No seller
   memory injection. The workload is **not** the disconnected #1705 proof image.
-- A separate disposable home and seller enrollment for any hosted trial. Bind only
+- For the original fresh-seat route, use a separate disposable home and seller enrollment. Bind only
   test accounts already verified and consented outside this flow. Check applicable
   community terms, buyer eligibility, provider/data disclosure and resources first.
   Do not use production keys or run a second seller using an existing home.
 
-## Supervised trial procedure (after prerequisites; not rollout instructions)
+## Existing-owner pilot (branch-only, not cleared for live use)
 
-On the disposable Linux seat, supply a private, owner-only regular file named
+This separate, reversible route can use an already joined manual hook approval,
+its existing seller home and its enrolled owner as both admin and sole buyer.
+No new seller, invite, enrollment, approval, key or hook edits. Automatic joins,
+pending invitations and standalone foreground hooks cannot opt in. This is not
+a migration of the approval. One daemon and one selected community only.
+
+**Before any real activation:** complete the offline gate in
+[buzz-connector.md](buzz-connector.md) and independently validate the provider
+endpoint, network isolation, cancellation, revocation, cleanup and hosted event
+shape. Verify consent, eligibility, screening/data disclosures, provider spend
+limits and rollback with the operator. Use a rate-limited provider; the pilot
+requires the exact single file credential pin below. Do not share the home
+with another process or another binary version. Test with disposable identities
+and files first. The local tests are not authorization for live service.
+
+1. Drain and stop the seller; stop any foreground listeners and prevent an
+   automatic restart during the switch. Verify a clean shutdown. Keep the
+   existing manual approval and hook configuration intact, including thread
+   memory settings. Identify its actual slot (buzz-approval.json or numbered
+   variant) and verify it is the only approval for this community.
+2. Prepare the private grant described below. Set both buyer and admin to
+   the enrolled grant owner's exact public hex key, distinct from the seller.
+   Use fresh trial randomness and at most one hour. Match the saved community,
+   policy, channel, relay and seller. The owner must also have an admin or
+   owner role in the signed community roster and belong to the stream.
+3. With the daemon stopped, install the following additional owner-only
+   regular file named `buzz-pilot-<community>.json` in that same home. Replace
+   the two values with lowercase SHA-256 hex of the **exact file bytes**, including
+   any trailing newline. Compute locally without printing files or secrets.
+   Use atomic file installation, mode 0600, seller ownership, no symlinks.
+
+   ```json
+   {
+     "allow_owner_pilot": true,
+     "approval_sha256": "<digest of existing manual approval>",
+     "grant_sha256": "<digest of buzz-runtime.json>"
+   }
+   ```
+
+4. Do **not** issue another approve command. Start the pilot-capable binary.
+   The marker reserves the community: a broken pin, absent grant, expired
+   grant or conflicting listener prevents the pilot and does not select the
+   hook. The sandbox runs without hook memory. The community lock is held
+   across reconnects. Never remove or replace a route lock file.
+5. Follow the signed messages below, with the existing handle. The same
+   owner sends **both** messages separately, then explicit jobs. Activation
+   is not inherited from the old approval. Each reconnect requires a new
+   challenge. Unrelated communities and conventional selling remain separate.
+
+**Revoke:** remove only `buzz-runtime.json`; leave the pilot marker in place.
+Grant, marker and approval are rechecked during work and before publication.
+Expiry or revocation stops authorization, not an already published reply.
+The listener does not switch back to a hook on a failure or reconnect.
+
+**Rollback:** drain and stop, verify cleanup and the unchanged approval,
+remove both pilot files while stopped, then restart with the original hook.
+Verify ordinary readiness and a benign hook mention. Keep the claim and
+connector databases; never replay an uncertain send. No live hot switch.
+
+## Fresh-seat trial and shared grant format (after prerequisites)
+
+For either route, supply a private, owner-only regular file named
 `buzz-runtime.json` under its seller home. No comments or additional fields.
 Replace the placeholders below; timestamps are Unix seconds. Use fresh random
 16-byte hex for each trial. Set the expiry to at most one hour after issue.
@@ -57,8 +118,8 @@ operator's test-only allowlist, not evidence of marketplace account registration
   "relay_key": "<pinned relay public hex>",
   "policy_version": "<accepted policy digest>",
   "channel": "<stream UUID>",
-  "buyer": "<disposable buyer public hex>",
-  "admin": "<disposable admin public hex>",
+  "buyer": "<approved buyer public hex>",
+  "admin": "<approved admin public hex>",
   "trial": "<32 hex characters>",
   "issued": 0,
   "expires": 0,
@@ -105,11 +166,13 @@ Revoke by removing the private grant; changing it also requires fresh activation
 
 ### Activate the trial
 
-Use the [manual approval flow](direct-buzz-seller.md) for this fresh home and
+**Fresh seat only:** use the [manual approval flow](direct-buzz-seller.md) for this fresh home and
 scope only, with `--agent sandbox:opencode` instead of a hook, no
 `--thread-memory`. The selector is daemon-only. Foreground serving and automatic
 invitations cannot select it. Existing approvals are never overwritten. Restart
-the test daemon. The operator passes the entire locally printed challenge
+the test daemon.
+
+**Both routes:** The operator passes the entire locally printed challenge
 (`slug trial nonce`) to the two testers. It is not a credential; only the
 pinned principals can activate it.
 

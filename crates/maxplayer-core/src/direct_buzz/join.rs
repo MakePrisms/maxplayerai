@@ -610,6 +610,29 @@ async fn redeem_guarded(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn pilot_listener(home: &Path, slot: &str, bytes: &[u8], a: &Approval) -> Result<Option<Seller>> {
+    if !runtime::trial::selected(home, &a.community)? {
+        return Ok(None);
+    }
+    // Only after validating the existing manual approval, and never on a
+    // pending invitation, automatic enrollment or native sandbox approval.
+    if a.hook == "sandbox:opencode" || !Ledger::open(home, a)?.joined()? {
+        return Err(INVALID);
+    }
+    Seller::sandbox(
+        home,
+        &a.seller,
+        &a.community,
+        &a.relay_key,
+        &a.policy_version,
+        &a.channel,
+        &a.handle,
+    )?
+    .pin_pilot(slot, bytes, &a.credentials.grant.owner)
+    .map(Some)
+}
+
 fn read_approval(home: &Path, name: &str) -> Result<Approval> {
     serde_json::from_slice(&private_file(home, name)?).map_err(|_| INVALID)
 }
@@ -829,9 +852,10 @@ async fn worker(
         if !home.join(&name).try_exists().unwrap_or(true) {
             continue;
         }
-        let Ok(a) = read_approval(&home, &name).and_then(|a| {
+        let Ok((a, bytes)) = private_file(&home, &name).and_then(|bytes| {
+            let a: Approval = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
             a.validate(&home, seller)?;
-            Ok(a)
+            Ok((a, bytes))
         }) else {
             manual_ok = false;
             eprintln!("seller buzz: skipping invalid {name}");
@@ -845,11 +869,23 @@ async fn worker(
             continue;
         };
         entry.insert(tx);
+        // Reserve this community even on a broken pilot; never hand it to
+        // automatic onboarding or suppress unrelated communities.
+        #[cfg(target_os = "linux")]
+        let Ok(pilot) = pilot_listener(&home, &name, &bytes, &a) else {
+            eprintln!("seller buzz: pilot paused for {name}; no hook fallback");
+            continue;
+        };
+        #[cfg(not(target_os = "linux"))]
+        let pilot = {
+            drop(bytes);
+            None
+        };
         let signer = signer.clone();
         let home = home.clone();
         let gate = gate.clone();
         workers.push(async move {
-            if let Err(reason) = community(home, signer, a, inbox, gate).await {
+            if let Err(reason) = community(home, signer, a, inbox, gate, pilot).await {
                 eprintln!("seller buzz: {name} stopped: {reason}");
             }
         });
@@ -915,12 +951,16 @@ async fn community(
     a: Approval,
     mut rx: mpsc::Receiver<Invite>,
     gate: runtime::Gate,
+    pilot: Option<Seller>,
 ) -> Result<()> {
     let seller = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| INVALID)?;
     a.validate(&home, seller)?;
     let host = identity::host(&a.community)?;
     let ledger = Ledger::open(&home, &a)?;
     if !ledger.joined()? {
+        if pilot.is_some() {
+            return Err(INVALID);
+        }
         let client = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .retry(reqwest::retry::never())
@@ -945,7 +985,14 @@ async fn community(
     drop(ledger);
     let mut wait = 5;
     loop {
-        let mut listener = a.validate(&home, seller)?;
+        // The route is fixed at startup. Never reselect a hook on reconnect.
+        let mut listener = if let Some(p) = &pilot {
+            #[cfg(target_os = "linux")]
+            p.check_pilot()?;
+            p.clone()
+        } else {
+            a.validate(&home, seller)?
+        };
         listener.gate = Some(gate.clone());
         let start = std::time::Instant::now();
         let _ = runtime::run_signed(

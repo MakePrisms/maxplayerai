@@ -671,3 +671,71 @@ async fn claim_guard_runs_after_policy_and_before_irreversible_claim() {
         .is_err()
     );
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pilot_preserves_approval_and_never_falls_back_on_revocation() {
+    let dir = tempdir().unwrap();
+    let home = dir.path();
+    let seller = local_seller(home);
+    let a = install(home, seller);
+    let approval = private_file(home, FILE).unwrap();
+    let select = || {
+        a.validate(home, seller)?;
+        pilot_listener(home, FILE, &approval, &a)
+    };
+    assert!(select().unwrap().is_none());
+    let grant = home.join("buzz-runtime.json");
+    let marker = home.join("buzz-pilot-trial.json");
+    let write = |path: &Path, value: &Value| {
+        fs::write(path, value.to_string()).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let owner = &a.credentials.grant.owner;
+    let mut data = json!({"community":a.community,"seller":a.seller,"channel":a.channel,
+        "buyer":owner,"admin":owner,"relay_key":a.relay_key,"policy_version":a.policy_version,
+        "trial":"ca".repeat(16),"issued":now(),"expires":now()+300,
+        "allow_free_sandbox_and_screening":true,
+        "opencode_file_credential":{"path":"/lab/test.json","field":"api_key","env":"LAB_KEY",
+        "upstream":"https://provider.example","endpoint_args":["--endpoint"]}});
+    let pin = |v: &Value| {
+        write(&grant, v);
+        write(
+            &marker,
+            &json!({"allow_owner_pilot":true,
+            "approval_sha256":hex::encode(Sha256::digest(&approval)),
+            "grant_sha256":hex::encode(Sha256::digest(v.to_string().as_bytes()))}),
+        );
+    };
+    pin(&data);
+    assert!(select().is_err());
+    let ledger = Ledger::open(home, &a).unwrap();
+    let digest = ledger.reserve(&invite(), now()).unwrap().unwrap();
+    ledger.confirm(&digest).unwrap();
+    let active = select().unwrap().unwrap();
+    active.check_pilot().unwrap();
+    fs::remove_file(&grant).unwrap();
+    assert!(active.check_pilot().is_err());
+    assert!(select().is_err());
+    let mut other = data.clone();
+    other["buyer"] = json!(Keys::generate().public_key().to_hex());
+    pin(&other);
+    assert!(select().is_err());
+    pin(&data);
+    data["trial"] = json!("de".repeat(16));
+    write(&grant, &data);
+    assert!(select().is_err());
+    pin(&data);
+    assert!(active.check_pilot().is_err());
+    drop(active);
+    let restarted = select().unwrap().unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(restarted.check_pilot().is_err());
+    drop(restarted);
+    std::os::unix::fs::symlink("missing", &marker).unwrap();
+    assert!(select().is_err());
+    fs::remove_file(&marker).unwrap();
+    fs::remove_file(&grant).unwrap();
+    assert!(select().unwrap().is_none());
+    assert_eq!(private_file(home, FILE).unwrap(), approval);
+}
