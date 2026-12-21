@@ -228,6 +228,21 @@ impl Approval {
             &self.handle,
         )
         .ok_or(INVALID)?;
+        #[cfg(target_os = "linux")]
+        if self.hook == "sandbox:opencode" {
+            if self.thread_memory {
+                return Err(INVALID);
+            }
+            return Seller::sandbox(
+                home,
+                &self.seller,
+                &self.community,
+                &self.relay_key,
+                &self.policy_version,
+                &self.channel,
+                &self.handle,
+            );
+        }
         let seller = Seller::from_home(
             home.to_owned(),
             &self.hook,
@@ -599,7 +614,7 @@ fn read_approval(home: &Path, name: &str) -> Result<Approval> {
     serde_json::from_slice(&private_file(home, name)?).map_err(|_| INVALID)
 }
 
-fn private_file(home: &Path, name: &str) -> Result<Vec<u8>> {
+pub(super) fn private_file(home: &Path, name: &str) -> Result<Vec<u8>> {
     let f = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -732,6 +747,7 @@ pub(crate) fn start(
     home: &crate::home::MaxplayerHome,
     signer: SignerHandle,
     client: nostr_sdk::Client,
+    #[cfg(target_os = "linux")] runner: Option<&crate::seller_node::run::SellerNodeRunner>,
 ) -> Option<Queue> {
     let config = &home.config;
     let home = home.root.clone();
@@ -747,6 +763,12 @@ pub(crate) fn start(
         return None;
     }
     let gate = runtime::Gate::new(config.clone(), client);
+    #[cfg(target_os = "linux")]
+    let gate = if let Some(runner) = runner {
+        gate.with_runner(runner)
+    } else {
+        gate
+    };
     let (tx, rx) = mpsc::channel(32);
     let listed = std::rc::Rc::new(std::cell::Cell::new(false));
     let live = listed.clone();

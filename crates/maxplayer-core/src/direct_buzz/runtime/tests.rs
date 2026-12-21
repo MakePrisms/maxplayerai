@@ -160,6 +160,8 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         ]
     };
     let seller = Seller {
+        #[cfg(target_os = "linux")]
+        trial: None,
         gate: None,
         thread_memory: memory,
         idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
@@ -518,6 +520,8 @@ async fn two_relays_one_signer_screen_both_directions_and_isolate_failures() {
             };
             let capture = home.join(name);
             let seller = Seller {
+                #[cfg(target_os = "linux")]
+                trial: None,
                 gate: None,
                 thread_memory: true,
                 idle: Duration::from_secs(600),
@@ -649,3 +653,6 @@ fn only_a_current_admin_can_activate_the_named_community_and_stream() {
     forged.content.push(' ');
     assert!(check(&forged, &r, &streams, "trial", 0).is_none());
 }
+
+#[cfg(target_os = "linux")]
+mod sandbox;

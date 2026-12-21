@@ -1,4 +1,4 @@
-//! Offline Buzz ledger. Callers supply canonical event IDs and a conversation
+//! Private Buzz turn ledger. Callers supply canonical event IDs and a conversation
 //! scope including principals. Keep all communities in the same database.
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 
@@ -119,6 +119,7 @@ pub(super) fn ack(db: &Connection, id: &str, reply: &str, now: u64) -> bool {
         )
 }
 
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Barrier;

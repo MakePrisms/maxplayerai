@@ -1,5 +1,8 @@
 //! One foreground seller, one pinned community and one operator-selected stream.
-//! No buyer, wallet, files, history fetches, or implicit opt-in from marketplace settings.
+//! No wallet or implicit opt-in from marketplace settings. The Linux daemon alone
+//! supports a separately approved, targeted sandbox trial.
+#[cfg(target_os = "linux")]
+mod trial;
 use super::{Question, Stream, identity};
 use crate::{
     hook,
@@ -239,6 +242,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         self.roster().await.map(|(streams, _)| streams)
     }
     async fn roster(&mut self) -> Result<(BTreeSet<Uuid>, Event)> {
+        self.roster_for(&[]).await
+    }
+    async fn roster_for(&mut self, required: &[&str]) -> Result<(BTreeSet<Uuid>, Event)> {
         self.serial += 1;
         let roster = format!("r{}", self.serial);
         let channels = format!("c{}", self.serial);
@@ -278,7 +284,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                         return Err(DENIED);
                     }
                     if r {
-                        if e.kind.as_u16() != 13534 || member.is_some() || !has(&e, "member", &me) {
+                        if e.kind.as_u16() != 13534
+                            || member.is_some()
+                            || !has(&e, "member", &me)
+                            || required.iter().any(|k| !has(&e, "member", k))
+                        {
                             return Err(DENIED);
                         }
                         member = Some(e);
@@ -298,7 +308,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                             .and_then(|t| t.get(1))
                             .is_some_and(|v| v == "stream")
                             && types.next().is_none();
-                        if stream && has(&e, "p", &me) {
+                        if stream && has(&e, "p", &me) && required.iter().all(|k| has(&e, "p", k)) {
                             allowed.insert(id);
                         }
                     }
@@ -460,6 +470,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
+        #[cfg(target_os = "linux")]
+        if let Some(grant) = serve.trial.as_ref() {
+            return trial::serve(self, &serve, grant, gate, out).await;
+        }
         let mut memory = serve.thread_memory.then(|| ThreadMemory::new(serve.idle));
         if let Some(m) = &memory {
             let _ = writeln!(
@@ -617,12 +631,18 @@ fn answer(
 }
 
 trait Screening {
+    #[cfg(target_os = "linux")]
+    fn backend(&self) -> Option<&dyn trial::Backend> {
+        None
+    }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore>;
     async fn allow(&self, signer: &SignerHandle, event: Event) -> bool;
 }
 
 #[derive(Clone)]
 pub(super) struct Gate {
+    #[cfg(target_os = "linux")]
+    backend: Option<Arc<trial::Live>>,
     config: Arc<crate::home::MaxplayerConfig>,
     client: nostr_sdk::Client,
     slots: Arc<tokio::sync::Semaphore>,
@@ -631,6 +651,8 @@ pub(super) struct Gate {
 impl Gate {
     pub(super) fn new(config: crate::home::MaxplayerConfig, client: nostr_sdk::Client) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            backend: None,
             config: Arc::new(config),
             client,
             slots: Arc::new(tokio::sync::Semaphore::new(2)),
@@ -673,6 +695,10 @@ impl Gate {
 }
 
 impl Screening for Gate {
+    #[cfg(target_os = "linux")]
+    fn backend(&self) -> Option<&dyn trial::Backend> {
+        self.backend.as_deref().map(|b| b as &dyn trial::Backend)
+    }
     fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
         self.slots.clone()
     }
@@ -693,6 +719,8 @@ impl Screening for Gate {
 }
 
 pub struct Seller {
+    #[cfg(target_os = "linux")]
+    trial: Option<trial::Grant>,
     pub(super) gate: Option<Gate>,
     thread_memory: bool,
     idle: Duration,
@@ -722,6 +750,8 @@ impl Seller {
             })
             .ok_or("expected an explicitly configured hook with absolute executable path")?;
         Ok(Self {
+            #[cfg(target_os = "linux")]
+            trial: None,
             gate: None,
             thread_memory: false,
             idle: if config.sessions.enabled() {

@@ -1,0 +1,346 @@
+use super::*;
+use crate::seller_node::{
+    run::connector_slots::{Lease, Slots},
+    shutdown::DrainSignal,
+};
+use std::{
+    cell::{Cell, RefCell},
+    os::unix::fs::PermissionsExt,
+    path::Path,
+    rc::Rc,
+};
+
+struct Output(Rc<RefCell<Vec<u8>>>);
+impl Write for Output {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.borrow_mut().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Case {
+    Pass,
+    Missing,
+    Revoked,
+    Refused,
+    BlockOutput,
+    BlockInput,
+}
+struct Fixture {
+    case: Case,
+    slots: Slots,
+    calls: Cell<u32>,
+    reviews: Cell<u32>,
+    path: RefCell<PathBuf>,
+}
+impl Screening for Fixture {
+    fn backend(&self) -> Option<&dyn trial::Backend> {
+        Some(self)
+    }
+    fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
+        Arc::new(tokio::sync::Semaphore::new(1))
+    }
+    async fn allow(&self, signer: &SignerHandle, event: Event) -> bool {
+        event.verify().unwrap();
+        self.reviews.set(self.reviews.get() + 1);
+        let output = event.pubkey.to_hex() == signer.public_key_hex();
+        if output {
+            self.case != Case::BlockOutput
+        } else {
+            self.case != Case::BlockInput
+        }
+    }
+}
+#[async_trait::async_trait(?Send)]
+impl trial::Backend for Fixture {
+    fn acquire(&self, _: &str) -> Option<Lease> {
+        self.slots.enter(&DrainSignal::new())
+    }
+    async fn run(&self, dir: &Path, task: &str) -> Option<String> {
+        assert_eq!(self.slots.running(), 1);
+        self.calls.set(self.calls.get() + 1);
+        *self.path.borrow_mut() = dir.to_owned();
+        if self.case == Case::Revoked {
+            return std::future::pending().await;
+        }
+        let f = dir.join("example");
+        match task {
+            "one" => {
+                std::fs::write(&f, "a").unwrap();
+                Some("saved".into())
+            }
+            "two" => {
+                assert_eq!(std::fs::read(&f).unwrap(), b"a");
+                std::fs::write(&f, "ab").unwrap();
+                Some("updated".into())
+            }
+            "three" => std::fs::read_to_string(f).ok(),
+            _ => panic!("unapproved request"),
+        }
+    }
+}
+
+async fn snapshot(
+    ws: &mut Socket,
+    relay: &Keys,
+    agent: &str,
+    buyer: &str,
+    admin: &str,
+    allow: bool,
+) {
+    let r = receive(ws).await.unwrap();
+    let c = receive(ws).await.unwrap();
+    assert_eq!(r[2]["kinds"], json!([13534]));
+    let member = signed(
+        relay,
+        13534,
+        "",
+        &[
+            &["member", agent],
+            &["member", admin, "admin"],
+            &["member", buyer],
+        ],
+    );
+    let room = signed(
+        relay,
+        39002,
+        "",
+        &[
+            &["d", ROOM],
+            &["t", "stream"],
+            &["p", agent],
+            &["p", admin],
+            &["p", if allow { buyer } else { "absent" }],
+        ],
+    );
+    for (req, event) in [(r, member), (c, room)] {
+        send(ws, json!(["EVENT", req[1], event])).await.unwrap();
+        send(ws, json!(["EOSE", req[1]])).await.unwrap();
+    }
+    for _ in 0..2 {
+        assert_eq!(receive(ws).await.unwrap()[0], "CLOSE");
+    }
+}
+
+async fn scenario(case: Case) {
+    let (a, mut b) = pair().await;
+    let (signer, key) = local_signer();
+    let relay = Keys::generate();
+    let user = Keys::generate();
+    let owner = Keys::generate();
+    let (agent, buyer, admin, authority) = (
+        key.to_hex(),
+        user.public_key().to_hex(),
+        owner.public_key().to_hex(),
+        relay.public_key().to_hex(),
+    );
+    let mut s = Session {
+        ws: a,
+        signer,
+        authority: relay.public_key(),
+        since: now(),
+        stream: Some(Stream::new(key, ROOM.parse().unwrap(), "expert").unwrap()),
+        pending: VecDeque::new(),
+        serial: 0,
+    };
+    let home = tempfile::tempdir().unwrap();
+    let grant = home.path().join("buzz-runtime.json");
+    let data = json!({"community":"example","seller":agent,"channel":ROOM,"buyer":buyer,"admin":admin,"relay_key":authority,"policy_version":"ab".repeat(32),"trial":"ca".repeat(16),"issued":now(),"expires":now()+300,"allow_free_sandbox_and_screening":true});
+    std::fs::write(&grant, data.to_string()).unwrap();
+    std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let seller = Seller::sandbox(
+        home.path(),
+        &agent,
+        "example",
+        &authority,
+        &"ab".repeat(32),
+        ROOM,
+        "expert",
+    )
+    .unwrap();
+    assert!(
+        Seller::sandbox(
+            home.path(),
+            &agent,
+            "other",
+            &authority,
+            &"ab".repeat(32),
+            ROOM,
+            "expert"
+        )
+        .is_err()
+    );
+    let gate = Fixture {
+        case,
+        slots: Slots::single(),
+        calls: Cell::new(0),
+        reviews: Cell::new(0),
+        path: RefCell::default(),
+    };
+    let mut out = Output(Rc::default());
+    let console = out.0.clone();
+    let server = async {
+        roster(&mut b, &relay, &agent, true).await;
+        assert_eq!(receive(&mut b).await.unwrap()[1], "mentions");
+        send(&mut b, json!(["EOSE", "mentions"])).await.unwrap();
+        macro_rules! check {
+            ($allow:expr) => {
+                snapshot(&mut b, &relay, &agent, &buyer, &admin, $allow).await
+            };
+        }
+        check!(true);
+        let challenge = loop {
+            let log = String::from_utf8(console.borrow().clone()).unwrap();
+            if let Some((_, value)) = log.split_once("not active): ") {
+                break value.trim().to_owned();
+            }
+            tokio::task::yield_now().await;
+        };
+        let msg = |who: &Keys, text: &str| {
+            signed(
+                who,
+                9,
+                &format!("@expert {text}"),
+                &[&["h", ROOM], &["p", &agent]],
+            )
+        };
+        macro_rules! post {
+            ($event:expr) => {
+                send(&mut b, json!(["EVENT", "mentions", $event]))
+                    .await
+                    .unwrap()
+            };
+        }
+        post!(msg(&user, &format!("job {challenge} before")));
+        post!(msg(
+            &owner,
+            &format!("enable free sandbox screening {challenge}")
+        ));
+        check!(true);
+        post!(msg(&user, "consent free sandbox screening old-connection"));
+        post!(msg(&user, &format!("job {challenge} not-authorized")));
+        post!(msg(
+            &user,
+            &format!("consent free sandbox screening {challenge}")
+        ));
+        check!(true);
+        post!(msg(&Keys::generate(), &format!("job {challenge} impostor")));
+        post!(msg(&user, "job old-connection replay"));
+        let first = msg(&user, &format!("job {challenge} one"));
+        let mut event = first.clone();
+        for (i, answer) in ["saved", "updated", "ab"].into_iter().enumerate() {
+            post!(event.clone());
+            post!(event.clone());
+            check!(true);
+            if case == Case::BlockInput {
+                break;
+            }
+            check!(true);
+            if case == Case::Revoked {
+                while gate.calls.get() == 0 {
+                    tokio::task::yield_now().await;
+                }
+                std::fs::remove_file(&grant).unwrap();
+                break;
+            }
+            if case == Case::BlockOutput {
+                break;
+            }
+            check!(case != Case::Missing);
+            if case == Case::Missing {
+                break;
+            }
+            let sent = receive(&mut b).await.unwrap();
+            assert_eq!(sent[0], "EVENT");
+            let reply: Event = serde_json::from_value(sent[1].clone()).unwrap();
+            reply.verify().unwrap();
+            assert_eq!(reply.pubkey, key);
+            assert_eq!(reply.content, answer);
+            assert!(has(&reply, "e", &event.id.to_hex()));
+            send(&mut b, json!(["OK", reply.id, case != Case::Refused, ""]))
+                .await
+                .unwrap();
+            if case == Case::Refused {
+                break;
+            }
+            let task = if i == 0 { "two" } else { "three" };
+            event = signed(
+                &user,
+                9,
+                &format!("@expert job {challenge} {task}"),
+                &[
+                    &["h", ROOM],
+                    &["p", &agent],
+                    &["e", &first.id.to_hex(), "", "root"],
+                    &["e", &reply.id.to_hex(), "", "reply"],
+                ],
+            );
+        }
+        if matches!(case, Case::BlockInput | Case::BlockOutput | Case::Pass) {
+            b.close(None).await.unwrap();
+        } else {
+            assert!(receive(&mut b).await.is_err());
+        }
+    };
+    let (r, ()) = tokio::join!(
+        async {
+            let r = s.listen(seller, &mut out, &gate).await;
+            drop(s);
+            r
+        },
+        server
+    );
+    assert!(r.is_err());
+    assert_eq!(gate.slots.running(), 0);
+    assert_eq!(
+        gate.calls.get(),
+        match case {
+            Case::Pass => 3,
+            Case::BlockInput => 0,
+            _ => 1,
+        }
+    );
+    assert_eq!(
+        gate.reviews.get(),
+        match case {
+            Case::Pass => 6,
+            Case::BlockInput | Case::Revoked => 1,
+            _ => 2,
+        }
+    );
+    assert!(!gate.path.borrow().exists());
+    let db = Connection::open(home.path().join("buzz-connector.sqlite3")).unwrap();
+    let (total, delivered): (u32, u32) = db
+        .query_row(
+            "SELECT count(*),sum(delivery='seller-reported') FROM connector_history",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        (total, delivered),
+        if case == Case::Pass { (3, 3) } else { (1, 0) }
+    );
+}
+#[tokio::test]
+async fn runtime_three_signed_turns_and_no_hook() {
+    timeout(Duration::from_secs(10), scenario(Case::Pass))
+        .await
+        .unwrap()
+}
+#[tokio::test]
+async fn runtime_withholds_on_review_access_or_ack_failure() {
+    for c in [
+        Case::BlockInput,
+        Case::BlockOutput,
+        Case::Missing,
+        Case::Refused,
+        Case::Revoked,
+    ] {
+        timeout(Duration::from_secs(10), scenario(c)).await.unwrap()
+    }
+}

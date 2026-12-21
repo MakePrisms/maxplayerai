@@ -7569,7 +7569,11 @@ impl SellerNodeRunner {
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
         #[cfg(all(feature = "acp", unix))]
-        if let Some(queue) = crate::direct_buzz::join::start(self.node.home(), self.node.signer().clone(), self.client.clone()) {
+        if let Some(queue) = crate::direct_buzz::join::start(
+            self.node.home(), self.node.signer().clone(), self.client.clone(),
+            #[cfg(target_os = "linux")]
+            Some(&self),
+        ) {
             let _ = self.buzz.set(queue);
         }
         let mut in_flight: Option<LaneFuture> = None;
@@ -15084,7 +15088,7 @@ impl SellerNodeRunner {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "acp", target_os = "linux")))]
 #[path = "connector_slots.rs"]
 pub(crate) mod connector_slots;
 

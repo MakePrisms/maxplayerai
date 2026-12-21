@@ -1,0 +1,475 @@
+//! Deliberately narrow branch-only daemon route, not a new buyer protocol.
+use super::*;
+use crate::{
+    direct_buzz::{join::private_file, ledger},
+    engine::marked_inline_answer,
+    seller_exec::{self, AgentRunTimeout, SandboxPolicy},
+    seller_git::DeliveryAgentIdentity,
+    seller_node::{
+        run::connector_slots::{Lease, Slots},
+        shutdown::DrainSignal,
+    },
+    seller_roster::LiveRoster,
+};
+use serde::Deserialize;
+use std::path::Path;
+
+const FILE: &str = "buzz-runtime.json";
+const REFUSED: &str = "sandbox trial not authorized";
+const MAX_TURNS: u32 = 3;
+const LIMIT_SECS: u64 = 300;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Grant {
+    seller: String,
+    community: String,
+    relay_key: String,
+    policy_version: String,
+    channel: String,
+    buyer: String,
+    admin: String,
+    trial: String,
+    issued: u64,
+    expires: u64,
+    allow_free_sandbox_and_screening: bool,
+    #[serde(skip)]
+    bytes: Vec<u8>,
+}
+
+impl Grant {
+    fn valid(&self, t: u64) -> bool {
+        self.allow_free_sandbox_and_screening
+            && self.buyer != self.seller
+            && self.admin != self.seller
+            && self.issued <= t
+            && t < self.expires
+            && self.expires - self.issued <= 3600
+            && self.trial.len() == 32
+            && self.trial.bytes().all(|b| b.is_ascii_hexdigit())
+            && [&self.seller, &self.buyer, &self.admin, &self.relay_key]
+                .into_iter()
+                .all(|s| PublicKey::from_hex(s).is_ok_and(|k| k.to_hex() == *s))
+    }
+    fn current(&self, home: &Path) -> bool {
+        self.valid(now()) && private_file(home, FILE).is_ok_and(|v| v == self.bytes)
+    }
+    async fn revoked(&self, home: &Path) {
+        while self.current(home) {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+}
+
+impl Seller {
+    pub(in crate::direct_buzz) fn sandbox(
+        home: &Path,
+        seller: &str,
+        community: &str,
+        relay: &str,
+        policy: &str,
+        channel: &str,
+        handle: &str,
+    ) -> Result<Self> {
+        let bytes = private_file(home, FILE)?;
+        let mut g: Grant = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
+        if !g.valid(now())
+            || g.seller != seller
+            || g.community != community
+            || g.relay_key != relay
+            || g.policy_version != policy
+            || g.channel != channel
+            || channel.parse::<Uuid>().is_err()
+        {
+            return Err(REFUSED);
+        }
+        g.bytes = bytes;
+        Ok(Self {
+            gate: None,
+            trial: Some(g),
+            thread_memory: false,
+            idle: Duration::ZERO,
+            hook: vec![],
+            home: home.into(),
+            channel: channel.into(),
+            handle: handle.into(),
+        })
+    }
+}
+
+#[async_trait::async_trait(?Send)]
+pub(super) trait Backend {
+    fn acquire(&self, buyer: &str) -> Option<Lease>;
+    async fn run(&self, dir: &Path, task: &str) -> Option<String>;
+}
+
+pub(super) struct Live {
+    slots: Slots,
+    drain: DrainSignal,
+    roster: Arc<LiveRoster>,
+    config: Arc<crate::home::MaxplayerConfig>,
+    seller: String,
+}
+impl Gate {
+    pub(in crate::direct_buzz) fn with_runner(
+        mut self,
+        runner: &crate::seller_node::run::SellerNodeRunner,
+    ) -> Self {
+        self.backend = Some(Arc::new(Live {
+            slots: Slots::for_runner(runner),
+            drain: runner.drain_handle(),
+            roster: Slots::roster(runner),
+            config: self.config.clone(),
+            seller: Slots::seller(runner),
+        }));
+        self
+    }
+}
+
+fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPolicy> {
+    let seller = cfg.seller.as_ref()?;
+    let sandbox = cfg.sandbox.as_ref()?;
+    if !cfg.review.buzz_messages
+        || !cfg.sessions.enabled()
+        || cfg.sessions.lifetime_secs == 0
+        || !seller.takes_no_payment
+        || seller.rate_sats != 0
+        || !(seller.accept_open_targeted
+            || seller.accept_offers_only_from.iter().any(|s| s == buyer))
+        || !seller.agents.iter().any(|s| s == "opencode")
+        || sandbox.runtime.as_deref() != Some("runsc")
+        || !sandbox.held_tools.is_empty()
+        || !sandbox.mcp_tools.is_empty()
+        || !sandbox.file_credentials.is_empty()
+        || sandbox.codex_chatgpt.is_some()
+        || !sandbox.forward_env.is_empty()
+    {
+        return None;
+    }
+    let p = SandboxPolicy::from_config(Some(sandbox)).ok()?;
+    p.docker_image()?;
+    let network = p.sandbox_network()?;
+    if matches!(network, "none" | "host" | "bridge" | "default")
+        || !network
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        || !network
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+    {
+        return None;
+    }
+    Some(p)
+}
+
+#[async_trait::async_trait(?Send)]
+impl Backend for Live {
+    fn acquire(&self, buyer: &str) -> Option<Lease> {
+        if seller_exec::job_identity().0 == 0 || buyer == self.seller {
+            return None;
+        }
+        policy(&self.config, buyer)?;
+        self.roster.dispatch_acp(Some("opencode"))?;
+        self.slots.enter(&self.drain)
+    }
+
+    async fn run(&self, dir: &Path, task: &str) -> Option<String> {
+        if self.drain.is_requested() {
+            return None;
+        }
+        let argv = self
+            .roster
+            .dispatch_acp(Some("opencode"))?
+            .agent
+            .argv
+            .clone();
+        let sandbox = SandboxPolicy::from_config(self.config.sandbox.as_ref()).ok()?;
+        let duration = self
+            .config
+            .seller
+            .as_ref()?
+            .job_timeout_secs
+            .unwrap_or(LIMIT_SECS)
+            .min(LIMIT_SECS);
+        if duration == 0 {
+            return None;
+        }
+        let deadline = AgentRunTimeout::JobDeadline {
+            remaining: Duration::from_secs(duration),
+            deadline_unix: now() + duration,
+        };
+        let prompt = format!(
+            "Answer this free Buzz task in the current isolated workspace. Do not expose secrets. Reply only with MAXPLAYER-ANSWER-V1 followed by a space and at most 4076 UTF-8 bytes. User task:\n{task}"
+        );
+        let identity = DeliveryAgentIdentity::for_seller(&self.seller);
+        let report = timeout(
+            Duration::from_secs(duration),
+            seller_exec::run_agent_job_with_env(
+                &argv, &sandbox, &prompt, dir, &identity, deadline, None,
+            ),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        marked_inline_answer(report.last_agent_message.as_deref()?).map(str::to_owned)
+    }
+}
+
+// Never accept a second target, an implicit root, or an ambiguous reply marker.
+fn route(event: &Event) -> Option<Option<String>> {
+    let mut target = false;
+    let mut root = false;
+    let mut previous = None;
+    for tag in event.tags.iter() {
+        let t = tag.as_slice();
+        match t.first()?.as_str() {
+            "h" if t.len() == 2 => (),
+            "p" if t.len() == 2 && !target => target = true,
+            "e" if t.len() == 4 && t[2].is_empty() => match t[3].as_str() {
+                "root" if !root => root = true,
+                "reply" if previous.is_none() => {
+                    previous = Some(EventId::from_hex(&t[1]).ok()?.to_hex())
+                }
+                _ => return None,
+            },
+            "-" if t.len() == 1 => (),
+            _ => return None,
+        }
+    }
+    (target && root == previous.is_some()).then_some(previous)
+}
+
+async fn access<S: AsyncRead + AsyncWrite + Unpin>(s: &mut Session<S>, g: &Grant) -> Result<()> {
+    let (_, roster) = timeout(WAIT, s.roster_for(&[&g.buyer, &g.admin]))
+        .await
+        .map_err(|_| DENIED)??;
+    if !manages(&roster, PublicKey::from_hex(&g.admin).map_err(|_| DENIED)?) {
+        return Err(DENIED);
+    }
+    Ok(())
+}
+
+async fn pump<S: AsyncRead + AsyncWrite + Unpin, T>(
+    s: &mut Session<S>,
+    work: impl std::future::Future<Output = T>,
+) -> Result<T> {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            result=&mut work=>return Ok(result),
+            frame=receive_after_close(&mut s.ws,s.serial)=>s.enqueue(&frame?),
+        }
+    }
+}
+
+struct Workspace {
+    dir: tempfile::TempDir,
+    _parent: tempfile::TempDir,
+    scope: String,
+    last: Instant,
+}
+
+pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut Session<S>,
+    seller: &Seller,
+    g: &Grant,
+    gate: &impl Screening,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let backend = gate.backend().ok_or(REFUSED)?;
+    if g.seller != s.signer.public_key_hex()
+        || g.relay_key != s.authority.to_hex()
+        || !g.current(&seller.home)
+        || !seller.hook.is_empty()
+    {
+        return Err(REFUSED);
+    }
+    tokio::select! {
+        biased;
+        _=g.revoked(&seller.home)=>Err(REFUSED),
+        result=listen(s,seller,g,gate,backend,out)=>result,
+    }
+}
+
+async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut Session<S>,
+    seller: &Seller,
+    g: &Grant,
+    gate: &impl Screening,
+    backend: &dyn Backend,
+    out: &mut dyn Write,
+) -> Result<()> {
+    access(s, g).await?;
+    let mut db =
+        Connection::open(seller.home.join("buzz-connector.sqlite3")).map_err(|_| STORAGE)?;
+    db.busy_timeout(Duration::ZERO).map_err(|_| STORAGE)?;
+    ledger::init(&db).map_err(|_| STORAGE)?;
+    let mut claims =
+        Connection::open(seller.home.join("buzz-claims.sqlite3")).map_err(|_| STORAGE)?;
+    claims.busy_timeout(Duration::ZERO).map_err(|_| STORAGE)?;
+    let nonce = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+    let challenge = format!("{} {} {}", g.community, g.trial, nonce);
+    let mut admin = false;
+    let mut buyer = false;
+    let mut workspace: Option<Workspace> = None;
+    let _ = writeln!(out, "Sandbox trial challenge (not active): {challenge}");
+    let signer = s.signer.clone();
+    let fresh = |e: &Event| {
+        now()
+            .checked_sub(e.created_at.as_secs())
+            .is_some_and(|age| age <= 120)
+    };
+    loop {
+        if workspace
+            .as_ref()
+            .is_some_and(|w| w.last.elapsed() >= Duration::from_secs(900))
+        {
+            workspace = None;
+        }
+        let Some((q, event)) = s.pending.pop_front() else {
+            match timeout(
+                Duration::from_secs(30),
+                receive_after_close(&mut s.ws, s.serial),
+            )
+            .await
+            {
+                Ok(frame) => s.enqueue(&frame?),
+                Err(_) => {
+                    s.ws.send(Message::Ping(Default::default()))
+                        .await
+                        .map_err(|_| LOST)?
+                }
+            }
+            continue;
+        };
+        let Some(previous) = route(&event) else {
+            continue;
+        };
+        let author = event.pubkey.to_hex();
+        let source = q.source.to_hex();
+        if !fresh(&event) || !g.current(&seller.home) {
+            continue;
+        }
+        let command = q.prompt();
+        if previous.is_none()
+            && ((author == g.admin
+                && command == format!("enable free sandbox screening {challenge}"))
+                || (author == g.buyer
+                    && command == format!("consent free sandbox screening {challenge}")))
+        {
+            if !reserve(&mut claims, &source, &author, now())? {
+                continue;
+            }
+            access(s, g).await?;
+            if command.starts_with("enable ") {
+                admin = true;
+            } else {
+                buyer = true;
+            }
+            if admin && buyer {
+                let _ = writeln!(out, "Sandbox trial authorized.");
+            }
+            continue;
+        }
+        if !admin || !buyer || author != g.buyer {
+            continue;
+        }
+        let Some(task) = command
+            .strip_prefix(&format!("job {challenge} "))
+            .filter(|v| !v.trim().is_empty())
+        else {
+            continue;
+        };
+        let scope = serde_json::to_string(&(
+            &g.community,
+            &g.channel,
+            q.root.to_hex(),
+            &author,
+            &g.seller,
+            &g.trial,
+        ))
+        .map_err(|_| STORAGE)?;
+        match (&workspace, &previous) {
+            (None, None) => (),
+            (Some(w), Some(_))
+                if w.scope == scope && ledger::resumable(&db, &scope, now()) == Some(true) =>
+            {
+                ()
+            }
+            _ => continue,
+        }
+        let Some(_review) = gate.capacity().try_acquire_owned().ok() else {
+            continue;
+        };
+        if !reserve(&mut claims, &source, &author, now())? {
+            continue;
+        }
+        let Some(turn) = ledger::reserve(
+            &mut db,
+            &source,
+            &scope,
+            previous.as_deref(),
+            MAX_TURNS,
+            now(),
+        ) else {
+            continue;
+        };
+        access(s, g).await?;
+        if !pump(s, gate.allow(&signer, event.clone())).await? {
+            workspace = None;
+            continue;
+        }
+        access(s, g).await?;
+        if !fresh(&event) || !g.current(&seller.home) {
+            return Err(REFUSED);
+        }
+        let Some(_lease) = backend.acquire(&author) else {
+            workspace = None;
+            continue;
+        };
+        if turn == 1 {
+            let root = tempfile::tempdir().map_err(|_| STORAGE)?;
+            let dir = tempfile::Builder::new()
+                .prefix("buzz-")
+                .tempdir_in(root.path())
+                .map_err(|_| STORAGE)?;
+            workspace = Some(Workspace {
+                scope,
+                last: Instant::now(),
+                dir,
+                _parent: root,
+            });
+        }
+        let w = workspace.as_mut().ok_or(STORAGE)?;
+        let dir = w.dir.path();
+        if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            return Err(STORAGE);
+        }
+        let Some(text) = pump(s, backend.run(dir, task)).await? else {
+            workspace = None;
+            continue;
+        };
+        let reply = identity::reply(&signer, q.channel, &q, &text).await?;
+        if !pump(s, gate.allow(&signer, reply.clone())).await? {
+            workspace = None;
+            continue;
+        }
+        access(s, g).await?;
+        let id = reply.id.to_hex();
+        if !g.current(&seller.home) || !ledger::stage(&db, &source, &id) {
+            return Err(REFUSED);
+        }
+        send(&mut s.ws, json!(["EVENT", reply])).await?;
+        s.expect(Some(id.clone())).await?;
+        if !ledger::ack(&db, &source, &id, now()) {
+            return Err(STORAGE);
+        }
+        w.last = Instant::now();
+        if turn == MAX_TURNS {
+            workspace = None;
+        }
+        let _ = writeln!(out, "Sandbox turn {turn}: relay acknowledged reply.");
+    }
+}

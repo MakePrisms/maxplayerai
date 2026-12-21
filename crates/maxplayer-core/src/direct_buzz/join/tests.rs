@@ -1,4 +1,18 @@
 use super::*;
+
+fn start(
+    home: &crate::home::MaxplayerHome,
+    signer: SignerHandle,
+    client: nostr_sdk::Client,
+) -> Option<Queue> {
+    super::start(
+        home,
+        signer,
+        client,
+        #[cfg(target_os = "linux")]
+        None,
+    )
+}
 use crate::{home, private_content::transport, seller_node::signer};
 use nostr_sdk::SecretKey;
 use std::{cell::RefCell, fs, os::unix::fs::PermissionsExt};

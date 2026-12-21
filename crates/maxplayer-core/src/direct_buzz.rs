@@ -12,6 +12,10 @@ use uuid::Uuid;
 #[cfg(test)]
 pub(crate) mod connector;
 
+#[cfg(any(test, all(feature = "acp", target_os = "linux")))]
+#[path = "direct_buzz/connector/ledger.rs"]
+mod ledger;
+
 #[cfg(feature = "acp")]
 pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
