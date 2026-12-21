@@ -7759,9 +7759,19 @@ mod tests {
                 format!("http://{}:{port}", crate::credential_proxy::PROXY_HOST_ALIAS),
             ]);
             last.clone_from(placeholder);
+            let addr = ("127.0.0.1", port);
+            drop(tokio::net::TcpStream::connect(addr).await.unwrap());
             drop(c);
-            tokio::task::yield_now().await;
-            assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+            // Dropping the proxy aborts its accept task asynchronously.
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                loop {
+                    match tokio::net::TcpStream::connect(addr).await {
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                        Err(e) => panic!("unexpected socket error: {e}"),
+                        Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                    }
+                }
+            }).await.expect("proxy listener survived job teardown");
         }
         std::fs::remove_file(&cred.path).unwrap();
         assert!(start().await.is_err());

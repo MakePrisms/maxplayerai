@@ -40,6 +40,11 @@ pub(super) struct Grant {
 }
 
 impl Grant {
+    #[cfg(test)]
+    pub(super) fn test_provider(&self) -> Option<&crate::home::FileCredential> {
+        self.opencode_file_credential.as_ref()
+    }
+
     fn valid(&self, t: u64) -> bool {
         self.allow_free_sandbox_and_screening
             && self.buyer != self.seller
@@ -649,7 +654,7 @@ fn file_credential_requires_an_exact_exclusive_provider_grant() {
 }
 
 #[cfg(test)]
-fn example_provider() -> crate::home::FileCredential {
+pub(super) fn example_provider() -> crate::home::FileCredential {
     serde_json::from_value(json!({
         "path":"/lab/provider.json","field":"api_key","env":"LAB_KEY",
         "upstream":"https://provider.example","endpoint_args":["--endpoint"]

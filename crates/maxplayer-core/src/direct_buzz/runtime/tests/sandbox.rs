@@ -57,13 +57,18 @@ impl Screening for Fixture {
 }
 #[async_trait::async_trait(?Send)]
 impl trial::Backend for Fixture {
-    fn admits(&self, _: &trial::Grant) -> bool {
-        true
+    fn admits(&self, grant: &trial::Grant) -> bool {
+        grant.test_provider()
+            == (self.case == Case::Pass)
+                .then(trial::example_provider)
+                .as_ref()
     }
-    fn acquire(&self, _: &trial::Grant) -> Option<Lease> {
+    fn acquire(&self, grant: &trial::Grant) -> Option<Lease> {
+        assert!(self.admits(grant));
         self.slots.enter(&DrainSignal::new())
     }
-    async fn run(&self, _: &trial::Grant, dir: &Path, task: &str) -> Option<String> {
+    async fn run(&self, grant: &trial::Grant, dir: &Path, task: &str) -> Option<String> {
+        assert!(self.admits(grant));
         assert_eq!(self.slots.running(), 1);
         self.calls.set(self.calls.get() + 1);
         *self.path.borrow_mut() = dir.to_owned();
@@ -152,7 +157,10 @@ async fn scenario(case: Case) {
     };
     let home = tempfile::tempdir().unwrap();
     let grant = home.path().join("buzz-runtime.json");
-    let data = json!({"community":"example","seller":agent,"channel":ROOM,"buyer":buyer,"admin":admin,"relay_key":authority,"policy_version":"ab".repeat(32),"trial":"ca".repeat(16),"issued":now(),"expires":now()+300,"allow_free_sandbox_and_screening":true});
+    let mut data = json!({"community":"example","seller":agent,"channel":ROOM,"buyer":buyer,"admin":admin,"relay_key":authority,"policy_version":"ab".repeat(32),"trial":"ca".repeat(16),"issued":now(),"expires":now()+300,"allow_free_sandbox_and_screening":true});
+    if case == Case::Pass {
+        data["opencode_file_credential"] = json!(trial::example_provider());
+    }
     std::fs::write(&grant, data.to_string()).unwrap();
     std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o600)).unwrap();
     let seller = Seller::sandbox(
