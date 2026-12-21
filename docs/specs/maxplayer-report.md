@@ -61,7 +61,7 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
   "v": 1,
   "summary": "award_claim hangs after the seller delivered",
   "client": { "version": "0.8.6", "commit": "4602ed15", "os": "linux", "arch": "x86_64",
-              "install": "npm|nix|docker|binary", "surface": "cli|mcp", "mcp_client": "claude-code/2.1" },
+              "install": "npm|nix|docker|binary", "surface": "cli|mcp|daemon", "mcp_client": "claude-code/2.1" },
   "home": { "role": "buyer|seller|both", "relay": "wss://relay.maxplayer.ai",
             "mint": "https://mint.example", "nix": true, "daemon_running": true },
   "doctor": [ { "check": "relay", "ok": true, "detail": "…" } ],
@@ -253,7 +253,7 @@ Those live in the relay and mint logs on the EC2 box. A later step could add a s
 - reports from unlinked keys;
 - public issue creation from report text;
 - replies;
-- `log_tail`;
+- `log_tail` from `maxplayer report` (the seller daemon's automatic reports send one, §12.3);
 - the gateway hook (§7);
 - relay- and mint-log alerts (§10).
 
@@ -267,7 +267,7 @@ enough.
 
 **Gap today:** the error ring (§9) skips the long-running daemons on purpose, so a seller's job
 failures never reach it. `reports.auto = "always"` only skips the prompt when someone runs
-`report`; nothing is ever sent on its own. The server refuses a `log_tail` field (§3).
+`report`; nothing is ever sent on its own. The server refused a `log_tail` field (§3) before §12.5.
 
 ### 12.1 Opt-in
 
@@ -321,6 +321,10 @@ The §3 v1 payload, with:
   before the trigger, in order and with no duplicates. Each line goes through the §4 redactor and
   is then cut to 500 chars. Agent stdout/stderr from inside the sandbox is not an `opline!` line
   and is never included.
+- **Size limits** in §12.3 (32 KiB of log lines, 500 chars per line) are the client's; the server
+  checks only 200 lines and the 64 KiB body (§12.5). The 32 KiB counts the UTF-8 bytes of the
+  lines before JSON escaping. If the serialized body is still over 64 KiB, the client drops the
+  oldest log lines first until it fits, then the oldest errors beyond the first.
 
 ### 12.4 Sending
 
@@ -332,8 +336,11 @@ The §3 v1 payload, with:
   `errors[0].message` suffix `(+N similar since <time>)`.
 - **Cap:** 10 auto reports per home per day, under the server's 5/hour per key (§6). A 429
   respects `Retry-After` once and then drops the report.
-- **Older server:** if the server answers 400 `invalid_report` to a body with `log_tail`, the
-  client retries once without it and stops sending `log_tail` until the daemon restarts.
+- **Older server:** a server without §12.5 answers `400 invalid_body` to a body with `log_tail`
+  (`invalid_report` is a CLI-only code). On any `400 invalid_body` to a body with `log_tail`, the
+  client retries once without it and stops sending `log_tail` until the daemon restarts. That also
+  fires for other bad bodies (e.g. a client bug sending 201 lines), which is acceptable: the
+  report still arrives, without logs, and the daemon logs one line saying so.
 - An unlinked key (`403 not_linked`) logs one line telling the operator to run
   `maxplayer account link` and stops auto reports until restart.
 
