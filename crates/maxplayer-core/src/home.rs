@@ -51,6 +51,7 @@
 //! | `trade.relays` (list) | `MAXPLAYER_TRADE__RELAYS=wss://a,wss://b` |
 //! | `trade.mint_relays` (list) | `MAXPLAYER_TRADE__MINT_RELAYS=wss://a` |
 //! | `reports.auto` | `MAXPLAYER_REPORTS__AUTO=ask\|always\|never` |
+//! | `reports.send_on_error` | `MAXPLAYER_REPORTS__SEND_ON_ERROR=true\|false` |
 //!
 //! List fields comma-split only for the paths in [`LIST_ENV_KEYS`]. The `agents` map is file-only
 //! via env: its keys are dynamic, so a nested `argv` list path cannot be pre-registered for
@@ -1987,16 +1988,27 @@ pub enum ReportsAuto {
 }
 
 /// `[reports]` — bug reports to the maxplayer team (docs/specs/maxplayer-report.md §5). Defaults
-/// (`auto = "ask"`) when absent; never written while default, so an existing `config.toml` round-trips
-/// unchanged.
+/// (`auto = "ask"`, `send_on_error = false`) when absent; never written while default, so an existing
+/// `config.toml` round-trips unchanged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ReportsConfig {
     pub auto: ReportsAuto,
+    /// Spec §12.1: the seller daemon (`maxplayer seller serve`) sends an error report on its own
+    /// when a job fails or the daemon hits an unexpected error. Off by default and never written
+    /// while off; `maxplayer report auto on|off` sets it. `auto = "never"` wins over it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub send_on_error: bool,
 }
 impl ReportsConfig {
     pub fn is_default(&self) -> bool {
         self == &Self::default()
+    }
+
+    /// Whether the seller daemon sends automatic error reports: `send_on_error = true` and not
+    /// `auto = "never"` (spec §12.1: `never` wins).
+    pub fn sends_on_error(&self) -> bool {
+        self.send_on_error && self.auto != ReportsAuto::Never
     }
 }
 
@@ -4597,6 +4609,59 @@ mod tests {
         );
         assert!(parse_config_toml("[reports]\nauto = \"sometimes\"\n").is_err());
         assert!(parse_config_toml("[reports]\nbogus = 1\n").is_err());
+    }
+
+    /// `[reports] send_on_error` (docs/specs/maxplayer-report.md §12.1): `false` when absent and
+    /// never written while false, so an existing config round-trips byte for byte; `true` survives a
+    /// write and a reload, parses from the environment, and `auto = "never"` wins over it.
+    #[test]
+    fn reports_send_on_error_is_off_by_default_and_round_trips() {
+        let config = MaxplayerConfig::default();
+        assert!(!config.reports.send_on_error);
+        assert!(!config.reports.sends_on_error());
+        let written = toml::to_string(&config).unwrap();
+        assert!(!written.contains("send_on_error"), "{written}");
+        assert!(!written.contains("reports"), "{written}");
+
+        // An existing `[reports] auto = "always"` file is written back without the new key.
+        let always = parse_config_toml("[reports]\nauto = \"always\"\n").unwrap();
+        assert!(!always.reports.send_on_error);
+        let rewritten = toml::to_string(&always).unwrap();
+        assert!(!rewritten.contains("send_on_error"), "{rewritten}");
+        assert_eq!(parse_config_toml(&rewritten).unwrap(), always);
+
+        // Through the real file writer and loader.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CONFIG_FILE);
+        let mut on = MaxplayerConfig::default();
+        on.reports.send_on_error = true;
+        write_config(&path, &on).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("send_on_error = true"), "{text}");
+        let loaded = load_config(&path).unwrap();
+        assert!(loaded.reports.send_on_error && loaded.reports.sends_on_error());
+        assert_eq!(loaded.reports, on.reports);
+        on.reports.send_on_error = false;
+        write_config(&path, &on).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("send_on_error"), "{text}");
+        assert_eq!(
+            load_config(&path).unwrap().reports,
+            ReportsConfig::default()
+        );
+
+        let from_env = apply_env_layer(
+            &MaxplayerConfig::default(),
+            env(&[("MAXPLAYER_REPORTS__SEND_ON_ERROR", "true")]),
+        )
+        .expect("send_on_error env");
+        assert!(from_env.reports.send_on_error);
+
+        let never =
+            parse_config_toml("[reports]\nauto = \"never\"\nsend_on_error = true\n").unwrap();
+        assert!(never.reports.send_on_error);
+        assert!(!never.reports.sends_on_error(), "auto = never wins");
+        assert!(parse_config_toml("[reports]\nsend_on_error = \"yes\"\n").is_err());
     }
 
     #[test]
