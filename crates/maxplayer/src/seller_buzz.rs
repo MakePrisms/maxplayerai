@@ -1,4 +1,4 @@
-//! Opt-in hosted Buzz experiment. Nothing in normal seller startup enters here.
+//! Opt-in hosted Buzz enrollment, routing and sandbox controls.
 #[cfg(unix)]
 use maxplayer_core::direct_buzz::join;
 use maxplayer_core::direct_buzz::runtime::{self, Seller};
@@ -7,6 +7,8 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 const USAGE:&str="Usage:
+  maxplayer seller buzz sandbox enable --home <dir> --community <slug> --accept-provider-costs
+  maxplayer seller buzz sandbox status|revoke|disable --home <dir> --community <slug>
   maxplayer seller buzz status --home <dir>  (automatic membership records, not live health)
   maxplayer seller buzz leave --home <dir> --seller <public-hex> --community <slug> --confirm-leave
   maxplayer seller buzz enroll --home <dir> --seller <public-hex> --owner <public-hex> --confirm-owner-binding --credentials-stdin [--allow-unrestricted-owner]
@@ -16,6 +18,12 @@ const USAGE:&str="Usage:
   maxplayer seller buzz approve --seller <public-hex> --community <slug> --relay-key <public-hex> --channel <uuid> --handle <handle> --agent <hook> --home <dir> --accept-policy-version <sha256> --confirm-18-plus --credentials-stdin [--thread-memory] [--allow-unrestricted-owner]
   maxplayer seller buzz streams --home <dir> --community <slug> --relay-key <public-hex> --credentials-stdin
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
+
+Linux sandbox: stop the seller before enable or disable; restart to apply.
+Enable selects the joined stream's enrolled owner for 30 minutes, three OpenCode
+turns total. Tasks and replies are externally screened. Provider usage may be
+billable to the seller. Revoke while running to pause without restoring the hook.
+Status reports local configuration, not connection health.
 
 On Unix, --browser-proof-stdin reads only the JSON owner proof and offers a private
 browser link on the controlling terminal. Join reads a private hosted invite URL.
@@ -46,6 +54,8 @@ Enrollment and approval require Unix. Supply only seller public hex and grant vi
 Never supply private keys. Use a trusted text-only hook; it runs as your OS user.";
 
 enum Command {
+    #[cfg(target_os = "linux")]
+    Sandbox(PathBuf, String, join::SandboxAction),
     #[cfg(unix)]
     Status(PathBuf),
     #[cfg(unix)]
@@ -96,6 +106,16 @@ struct Options {
 fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut args = args.iter();
     let cmd = args.next().map(String::as_str).ok_or("missing command")?;
+    #[cfg(target_os = "linux")]
+    let sandbox = if cmd == "sandbox" {
+        Some(
+            args.next()
+                .ok_or("expected enable, status, revoke or disable")?
+                .as_str(),
+        )
+    } else {
+        None
+    };
     let mut flags = std::collections::BTreeMap::new();
     let mut source = None;
     let mut memory = false;
@@ -106,6 +126,10 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut unrestricted = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            #[cfg(unix)]
+            "--accept-provider-costs" if cmd == "sandbox" && source.is_none() => {
+                source = Some("costs")
+            }
             #[cfg(unix)]
             "--confirm-leave" if cmd == "leave" && source.is_none() => source = Some("leave"),
             #[cfg(unix)]
@@ -155,6 +179,30 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             }
             _ => return Err("unexpected option"),
         }
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(action) = sandbox {
+        use join::SandboxAction::*;
+        let home = PathBuf::from(flags.remove("--home").ok_or("missing --home")?);
+        let slug = flags
+            .remove("--community")
+            .ok_or("missing --community")?
+            .clone();
+        if !flags.is_empty() {
+            return Err("unexpected sandbox option");
+        }
+        return Ok(Command::Sandbox(
+            home,
+            slug,
+            match (action, source) {
+                ("enable", Some("costs")) => Enable,
+                ("enable", _) => return Err("enable requires --accept-provider-costs"),
+                ("disable", None) => Disable,
+                ("revoke", None) => Revoke,
+                ("status", None) => Status,
+                _ => return Err("unexpected sandbox action or option"),
+            },
+        ));
     }
     #[cfg(unix)]
     if cmd == "status" && flags.len() == 1 && source.is_none() {
@@ -321,6 +369,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             .build()
             .map_err(|_| "runtime startup failed")?;
         let options = match options {
+            #[cfg(target_os = "linux")]
+            Command::Sandbox(home, slug, action) => {
+                return join::sandbox(&home, &slug, action, out);
+            }
             #[cfg(unix)]
             Command::Status(home) => return join::status(&home, out),
             #[cfg(unix)]

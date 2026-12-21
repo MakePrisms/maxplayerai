@@ -512,7 +512,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
                 continue;
             };
             #[cfg(target_os = "linux")]
-            if trial::envelope(q.prompt()) {
+            if trial::envelope(q.prompt())
+                || q.prompt() == "confirm sandbox"
+                || (q.root != q.source && trial::reserved_thread(&serve.home, &q.root.to_hex())?)
+            {
                 continue;
             }
             let author = event.pubkey;

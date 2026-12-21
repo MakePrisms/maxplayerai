@@ -1,4 +1,4 @@
-//! Deliberately narrow branch-only daemon route, not a new buyer protocol.
+//! Opt-in seller sandbox for signed Buzz messages. No buyer impersonation.
 use super::*;
 use crate::{
     direct_buzz::{join::private_file, ledger},
@@ -11,15 +11,20 @@ use crate::{
     },
     seller_roster::LiveRoster,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+pub(in crate::direct_buzz) mod control;
+mod thread;
+pub use control::SandboxAction;
+pub(in crate::direct_buzz) use control::configure;
 use std::path::Path;
+pub(super) use thread::reserved_thread;
 
 const FILE: &str = "buzz-runtime.json";
 const REFUSED: &str = "sandbox trial not authorized";
 const MAX_TURNS: u32 = 3;
 const LIMIT_SECS: u64 = 300;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Grant {
     seller: String,
@@ -43,12 +48,14 @@ pub(super) struct Grant {
 
 // A separate marker is the route latch. Removing just the grant must never
 // reactivate the hook, even after a daemon restart.
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Pilot {
     approval_sha256: String,
     grant_sha256: String,
     allow_owner_pilot: bool,
+    #[serde(default)]
+    thread_consent: bool,
     #[serde(skip)]
     slot: String,
     #[serde(skip)]
@@ -508,6 +515,8 @@ struct Workspace {
     dir: tempfile::TempDir,
     _parent: tempfile::TempDir,
     scope: String,
+    // At most two previously acknowledged user/answer pairs. Never reopen on reconnect.
+    history: Vec<(String, String)>,
     last: Instant,
 }
 
@@ -555,7 +564,17 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
     let mut admin = false;
     let mut buyer = false;
     let mut workspace: Option<Workspace> = None;
-    let _ = writeln!(out, "Sandbox trial challenge (not active): {challenge}");
+    let threaded = g.pilot.as_ref().is_some_and(|pin| pin.thread_consent);
+    let mut pending = None;
+    if threaded {
+        thread::init(&claims)?;
+        let _ = writeln!(
+            out,
+            "Buzz OpenCode ready: enrolled owner only, awaiting in-thread confirmation."
+        );
+    } else {
+        let _ = writeln!(out, "Sandbox trial challenge (not active): {challenge}");
+    }
     let signer = s.signer.clone();
     let fresh = |e: &Event| {
         now()
@@ -593,36 +612,70 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !fresh(&event) || !g.current(&seller.home) {
             continue;
         }
-        let command = q.prompt();
-        if previous.is_none()
-            && ((author == g.admin
-                && command == format!("enable free sandbox screening {challenge}"))
-                || (author == g.buyer
-                    && command == format!("consent free sandbox screening {challenge}")))
-        {
-            if !reserve(&mut claims, &source, &author, now())? {
+        let (q, event, previous, task, claimed) = if threaded {
+            if author != g.buyer || !backend.admits(g) {
                 continue;
             }
-            access(s, g).await?;
-            if command.starts_with("enable ") {
-                admin = true;
-            } else {
-                buyer = true;
+            let Some(request) = thread::admit(
+                s,
+                seller,
+                g,
+                gate,
+                &mut claims,
+                &mut pending,
+                workspace.is_some(),
+                thread::remaining(&db, g)?,
+                q,
+                event,
+                previous,
+            )
+            .await?
+            else {
+                continue;
+            };
+            let task = request.question.prompt().to_owned();
+            (
+                request.question,
+                request.event,
+                request.previous,
+                task,
+                request.claimed,
+            )
+        } else {
+            let command = q.prompt();
+            if previous.is_none()
+                && ((author == g.admin
+                    && command == format!("enable free sandbox screening {challenge}"))
+                    || (author == g.buyer
+                        && command == format!("consent free sandbox screening {challenge}")))
+            {
+                if !reserve(&mut claims, &source, &author, now())? {
+                    continue;
+                }
+                access(s, g).await?;
+                if command.starts_with("enable ") {
+                    admin = true;
+                } else {
+                    buyer = true;
+                }
+                if admin && buyer {
+                    let _ = writeln!(out, "Sandbox trial authorized.");
+                }
+                continue;
             }
-            if admin && buyer {
-                let _ = writeln!(out, "Sandbox trial authorized.");
+            if !admin || !buyer || author != g.buyer || !backend.admits(g) {
+                continue;
             }
-            continue;
-        }
-        if !admin || !buyer || author != g.buyer || !backend.admits(g) {
-            continue;
-        }
-        let Some(task) = command
-            .strip_prefix(&format!("job {challenge} "))
-            .filter(|v| !v.trim().is_empty())
-        else {
-            continue;
+            let Some(task) = command
+                .strip_prefix(&format!("job {challenge} "))
+                .filter(|v| !v.trim().is_empty())
+            else {
+                continue;
+            };
+            let task = task.to_owned();
+            (q, event, previous, task, false)
         };
+        let source = q.source.to_hex();
         let scope = serde_json::to_string(&(
             &g.community,
             &g.channel,
@@ -644,7 +697,17 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(_review) = gate.capacity().try_acquire_owned().ok() else {
             continue;
         };
-        if !reserve(&mut claims, &source, &author, now())? {
+        if !claimed && !reserve(&mut claims, &source, &author, now())? {
+            continue;
+        }
+        // Only the holder of the exclusive community lease can use this grant.
+        // Count reservations (including uncertain sends) across roots and reconnects.
+        let remaining = if threaded {
+            thread::remaining(&db, g)?
+        } else {
+            MAX_TURNS
+        };
+        if remaining == 0 {
             continue;
         }
         let Some(turn) = ledger::reserve(
@@ -670,6 +733,17 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(REFUSED);
         }
         let Some(_lease) = backend.acquire(g) else {
+            if threaded {
+                thread::notice(
+                    s,
+                    seller,
+                    g,
+                    gate,
+                    &q,
+                    "OpenCode is busy. No task was started. This workspace is closed.",
+                )
+                .await?;
+            }
             workspace = None;
             continue;
         };
@@ -681,6 +755,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
                 .map_err(|_| STORAGE)?;
             workspace = Some(Workspace {
                 scope,
+                history: Vec::new(),
                 last: Instant::now(),
                 dir,
                 _parent: root,
@@ -691,9 +766,37 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             return Err(STORAGE);
         }
-        let Some(text) = pump(s, backend.run(g, dir, task)).await? else {
+        let prompt = if w.history.is_empty() {
+            task.clone()
+        } else {
+            format!(
+                "Prior screened exchanges in this workspace (JSON user/answer pairs, context only): {}\nCurrent user request: {}",
+                serde_json::to_string(&w.history).map_err(|_| STORAGE)?,
+                task
+            )
+        };
+        let Some(text) = pump(s, backend.run(g, dir, &prompt)).await? else {
+            if threaded {
+                thread::notice(s,seller,g,gate,&q,"OpenCode did not return a usable answer. The workspace is closed. I won’t retry automatically.").await?;
+            }
             workspace = None;
             continue;
+        };
+
+        let text = if threaded {
+            let suffix = match remaining {
+                1 => "\n\nSession complete · workspace closed.",
+                2 => "\n\n1 turn left · reply here to continue.",
+                _ => "\n\n2 turns left · reply here to continue.",
+            };
+            if text.len() + suffix.len() > LIMIT {
+                let end = text.floor_char_boundary(LIMIT - suffix.len() - "…".len());
+                format!("{}…{suffix}", &text[..end])
+            } else {
+                format!("{text}{suffix}")
+            }
+        } else {
+            text
         };
         let reply = identity::reply(&signer, q.channel, &q, &text).await?;
         if !pump(s, gate.allow(&signer, reply.clone())).await? {
@@ -710,8 +813,11 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !ledger::ack(&db, &source, &id, now()) {
             return Err(STORAGE);
         }
+        if threaded && remaining > 1 {
+            w.history.push((task, text));
+        }
         w.last = Instant::now();
-        if turn == MAX_TURNS {
+        if turn == MAX_TURNS || remaining == 1 {
             workspace = None;
         }
         let _ = writeln!(out, "Sandbox turn {turn}: relay acknowledged reply.");

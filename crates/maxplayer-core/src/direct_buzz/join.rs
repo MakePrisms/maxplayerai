@@ -25,6 +25,50 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 mod auto;
+#[cfg(target_os = "linux")]
+pub use runtime::trial::SandboxAction;
+
+/// Configure an existing manual approval; never enroll or modify a seller here.
+#[cfg(target_os = "linux")]
+pub fn sandbox(home: &Path, slug: &str, action: SandboxAction, out: &mut dyn Write) -> Result<()> {
+    identity::host(slug)?;
+    runtime::trial::configure(home, slug, action, out, || {
+        let seller = crate::seller_node::signer::existing_public_key(home).map_err(|_| INVALID)?;
+        let mut found = None;
+        for slot in slots() {
+            if !home.join(&slot).try_exists().map_err(|_| INVALID)? {
+                continue;
+            }
+            let bytes = private_file(home, &slot)?;
+            let a: Approval = serde_json::from_slice(&bytes).map_err(|_| INVALID)?;
+            if a.community != slug {
+                continue;
+            }
+            if found.is_some() || a.hook == "sandbox:opencode" {
+                return Err("expected exactly one manual hook approval for this community");
+            }
+            a.validate(home, seller)?;
+            if !Ledger::open(home, &a)?.joined()? {
+                return Err("approved stream not joined");
+            }
+            let owner = a.credentials.grant.owner;
+            let vault = saved(home)?;
+            if vault.seller != a.seller || vault.grant.owner != owner {
+                return Err(INVALID);
+            }
+            found = Some(runtime::trial::control::Binding {
+                approval: bytes,
+                seller: a.seller,
+                relay_key: a.relay_key,
+                channel: a.channel,
+                policy_version: a.policy_version,
+                owner,
+                handle: a.handle,
+            });
+        }
+        found.ok_or("no manual approval for this community")
+    })
+}
 pub use auto::{leave, status};
 const INVALID: &str = "invalid Buzz approval";
 const FAILED: &str = "Buzz enrollment unconfirmed";

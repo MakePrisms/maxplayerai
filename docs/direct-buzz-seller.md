@@ -1,5 +1,9 @@
 # Direct Buzz seller (experimental, seller builds only)
 
+For an existing joined seller, see [OpenCode in Buzz](buzz-sandbox.md)
+for the Linux daemon route, in-thread confirmation and rollback. It does not
+call the foreground hook or require another seller enrollment.
+
 The foreground mode of the existing Maxplayer binary uses one **already enrolled**
 agent, one hosted Buzz community, one joined stream, one trusted text hook.
 By itself the foreground mode does not open a wallet, advertise a seat, accept offers,

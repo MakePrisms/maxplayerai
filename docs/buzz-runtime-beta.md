@@ -1,3 +1,7 @@
+> For the operator command and in-thread consent flow, see [OpenCode in Buzz](buzz-sandbox.md).
+> The hand-written grants and challenge messages below describe the original
+> routes only. Do not mix them with CLI-managed settings.
+
 # Opt-in sandbox connector: branch-only engineering trial
 
 Linux wallet+ACP daemon binary. Two separate routes: the original fresh-seat lab and an explicit existing-owner pilot (below). Not a release or permission for live users. Local fixture tests and supervised disposable lab only. Require the offline VM proof before hosted testing. No new bot, no self-hiring, no fabricated offers/awards/accepts or payment. Avoid modifying the conventional seller flow.
