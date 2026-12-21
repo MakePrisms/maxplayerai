@@ -241,14 +241,19 @@ async fn scenario(case: Case, owner_pilot: bool) {
             }
             tokio::task::yield_now().await;
         };
-        let msg = |who: &Keys, text: &str| {
-            signed(
-                who,
-                9,
-                &format!("@expert {text}"),
-                &[&["h", ROOM], &["p", &agent]],
-            )
+        let desktop = |who: &Keys, text: &str, tags: Vec<&[&str]>| {
+            if owner_pilot {
+                let id = Uuid::new_v4().to_string();
+                let client = ["client-id", &id];
+                let ms = ["ms", "137"];
+                let mut all = tags.clone();
+                all.extend([client.as_slice(), ms.as_slice()]);
+                signed(who, 9, &format!("@expert {text}"), &all)
+            } else {
+                signed(who, 9, &format!("@expert {text}"), &tags)
+            }
         };
+        let msg = |who: &Keys, text: &str| desktop(who, text, vec![&["h", ROOM], &["p", &agent]]);
         macro_rules! post {
             ($event:expr) => {
                 send(&mut b, json!(["EVENT", "mentions", $event]))
@@ -309,17 +314,17 @@ async fn scenario(case: Case, owner_pilot: bool) {
                 break;
             }
             let task = if i == 0 { "two" } else { "three" };
-            event = signed(
-                &user,
-                9,
-                &format!("@expert job {challenge} {task}"),
-                &[
-                    &["h", ROOM],
-                    &["p", &agent],
-                    &["e", &first.id.to_hex(), "", "root"],
-                    &["e", &reply.id.to_hex(), "", "reply"],
-                ],
-            );
+            let root = first.id.to_hex();
+            let parent = reply.id.to_hex();
+            let root_tag = ["e", root.as_str(), "", "root"];
+            let parent_tag = ["e", parent.as_str(), "", "reply"];
+            let target = ["p", agent.as_str()];
+            let mut tags: Vec<&[&str]> = vec![&["h", ROOM], &root_tag, &parent_tag, &target];
+            let intent = ["buzz:invocation-intent", "1", &agent];
+            if owner_pilot && i == 1 {
+                tags.push(&intent);
+            }
+            event = desktop(&user, &format!("job {challenge} {task}"), tags);
         }
         if matches!(case, Case::BlockInput | Case::BlockOutput | Case::Pass) {
             b.close(None).await.unwrap();
@@ -393,4 +398,54 @@ async fn owner_pilot_three_signed_turns_and_no_hook() {
     timeout(Duration::from_secs(10), scenario(Case::Pass, true))
         .await
         .unwrap()
+}
+
+#[test]
+fn desktop_metadata_cannot_retarget_or_replace_thread_authority() {
+    let user = Keys::generate();
+    let recipient = Keys::generate().public_key().to_hex();
+    let root = "ab".repeat(32);
+    let reply = "cd".repeat(32);
+    let id = Uuid::new_v4().to_string();
+    let client = ["client-id", id.as_str()];
+    let ms = ["ms", "0"];
+    let intent = ["buzz:invocation-intent", "1", recipient.as_str()];
+    let check = |thread: bool, extra: &[&[&str]]| {
+        let target = ["p", recipient.as_str()];
+        let root_tag = ["e", root.as_str(), "", "root"];
+        let reply_tag = ["e", reply.as_str(), "", "reply"];
+        let mut tags: Vec<&[&str]> = vec![&["h", ROOM], &target];
+        if thread {
+            tags.push(&root_tag);
+            tags.push(&reply_tag);
+        }
+        tags.extend_from_slice(extra);
+        let event = signed(&user, 9, "@expert job challenge", &tags);
+        event.verify().unwrap();
+        trial::route(&event)
+    };
+    assert_eq!(check(false, &[&client, &ms]), Some(None));
+    assert_eq!(
+        check(true, &[&intent, &client, &ms]),
+        Some(Some(reply.clone()))
+    );
+    assert_eq!(check(false, &[&intent, &client, &ms]), None);
+    for invalid in [
+        &["client-id", "invalid"][..],
+        &["client-id", &Uuid::new_v4().to_string()],
+        &["ms", "1000"],
+        &["ms", "3"],
+        &["p", &root],
+        &["model", "unexpected"],
+        &["buzz:invocation-intent", "1", &root],
+        &["buzz:invocation-intent", "2", &recipient],
+    ] {
+        assert_eq!(check(true, &[&client, &ms, invalid]), None);
+    }
+    for bad in ["-1", "00", "1000", "+1", ""] {
+        assert_eq!(check(false, &[&client, &["ms", bad]]), None);
+    }
+    assert_eq!(check(false, &[&["client-id", "bad"], &ms]), None);
+    assert_eq!(check(false, &[&client]), None);
+    assert_eq!(check(false, &[&ms]), None);
 }

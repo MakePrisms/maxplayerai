@@ -428,15 +428,39 @@ impl Backend for Live {
 }
 
 // Never accept a second target, an implicit root, or an ambiguous reply marker.
-fn route(event: &Event) -> Option<Option<String>> {
-    let mut target = false;
+pub(super) fn route(event: &Event) -> Option<Option<String>> {
+    let mut target = None;
+    let mut intent = None;
+    let mut client = false;
+    let mut millis = false;
     let mut root = false;
     let mut previous = None;
     for tag in event.tags.iter() {
         let t = tag.as_slice();
         match t.first()?.as_str() {
             "h" if t.len() == 2 => (),
-            "p" if t.len() == 2 && !target => target = true,
+            "p" if t.len() == 2 && target.is_none() => target = Some(&t[1]),
+            // Desktop outbox metadata is signed but never authority, time or a replay key.
+            "client-id" if t.len() == 2 && !client => {
+                let id = Uuid::parse_str(&t[1]).ok()?;
+                if id.get_version_num() != 4
+                    || id.get_variant() != uuid::Variant::RFC4122
+                    || id.to_string() != t[1]
+                {
+                    return None;
+                }
+                client = true;
+            }
+            "ms" if t.len() == 2 && !millis => {
+                let value = t[1].parse::<u16>().ok()?;
+                if value > 999 || value.to_string() != t[1] {
+                    return None;
+                }
+                millis = true;
+            }
+            "buzz:invocation-intent" if t.len() == 3 && t[1] == "1" && intent.is_none() => {
+                intent = Some(&t[2]);
+            }
             "e" if t.len() == 4 && t[2].is_empty() => match t[3].as_str() {
                 "root" if !root => root = true,
                 "reply" if previous.is_none() => {
@@ -448,7 +472,12 @@ fn route(event: &Event) -> Option<Option<String>> {
             _ => return None,
         }
     }
-    (target && root == previous.is_some()).then_some(previous)
+    // Only nested replies to the same explicit recipient can carry Desktop intent.
+    let target = target?;
+    (client == millis
+        && root == previous.is_some()
+        && intent.is_none_or(|key| root && key == target))
+    .then_some(previous)
 }
 
 async fn access<S: AsyncRead + AsyncWrite + Unpin>(s: &mut Session<S>, g: &Grant) -> Result<()> {

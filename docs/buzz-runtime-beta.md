@@ -186,6 +186,17 @@ for a fresh seat. Only the pinned principals can activate it.
    nothing; ordinary text hooks never act as a fallback. These are deliberately
    explicit lab controls, not the intended public UX.
 
+For Desktop, use an explicit single mention in plain text, and choose **Reply**
+on the latest seller answer, not just the thread root. Do not broadcast to
+channel or attach media, chips, model/effort picks or additional mentions.
+Desktop [outbox](https://github.com/block/buzz-app/blob/53bd33f02af410907147a257536efb5e953b6ff5/src/features/relay/outbox.ts#L1407)
+and [reply templates](https://github.com/block/buzz-app/blob/53bd33f02af410907147a257536efb5e953b6ff5/src/features/relay/messages.ts#L558)
+are covered by signed local fixtures, not a hosted pilot. Accept one optional
+pair of canonical UUIDv4 `client-id` and decimal `ms` (0–999); on a nested reply
+only, accept one v1 `buzz:invocation-intent` matching the sole recipient.
+These fields do not grant permission, establish time or identify a job.
+Original signed messages go to screening unchanged.
+
 If the connection resets, both approvals must be repeated with the new nonce
 and work must start in a new thread. The operator can revoke by removing the
 trial file. Stop/drain the disposable seller before cleanup; inspect containers
