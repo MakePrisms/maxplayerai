@@ -54,11 +54,26 @@ impl Runner {
         }
     }
 
-    pub(super) fn run(&mut self, scope: &str, prompt: &str) -> Option<String> {
-        let dir = self
-            .dirs
-            .entry(scope.to_owned())
-            .or_insert_with(|| tempfile::tempdir_in("/tmp").unwrap());
+    pub(super) fn scopes(&self) -> Vec<String> {
+        self.dirs.keys().cloned().collect()
+    }
+
+    pub(super) fn purge(&mut self, scope: &str) {
+        self.dirs.remove(scope);
+    }
+
+    pub(super) fn run(&mut self, scope: &str, prompt: &str, turn: u32) -> Option<String> {
+        if turn == 1 {
+            if self.dirs.len() >= 2 || self.dirs.contains_key(scope) {
+                return None;
+            }
+            self.dirs
+                .insert(scope.to_owned(), tempfile::tempdir_in("/tmp").ok()?);
+        }
+        let dir = self.dirs.get(scope)?;
+        if !fs::symlink_metadata(dir.path()).ok()?.is_dir() {
+            return None;
+        }
         let report = self
             .runtime
             .block_on(seller_exec::run_agent_job_with_env(
@@ -74,7 +89,7 @@ impl Runner {
                     ("HOME".into(), self.bin.path().to_str().unwrap().into()),
                 ]),
             ))
-            .expect("offline Docker/ACP turn failed");
+            .ok()?;
         marked_inline_answer(report.last_agent_message.as_deref()?).map(str::to_owned)
     }
 }
@@ -85,7 +100,7 @@ fn opencode_workspace_roundtrip() {
     let mut lab = Lab::new();
     lab.seat.docker = Some(Runner::new(&lab.seller.public_key().to_hex()));
     let first = lab.mention(
-        "Run this bash command: cat /proc/sys/kernel/random/uuid > /work/proof.txt
+        "Run this bash command: cat /proc/sys/kernel/random/uuid > /work/proof.txt && echo 'print(open(\"proof.txt\").read().strip())' > /work/proof.py
 Then reply exactly MAXPLAYER-ANSWER-V1 saved",
         None,
     );
@@ -111,16 +126,37 @@ Then reply exactly MAXPLAYER-ANSWER-V1 saved",
     let nonce = uuid::Uuid::parse_str(nonce.trim()).unwrap().to_string();
 
     let read = "Use bash to read /work/proof.txt. Reply exactly MAXPLAYER-ANSWER-V1 followed by a space and the file contents or MISSING if absent.";
+    let bind = |lab: &mut Lab, key| {
+        lab.buyer = key;
+        lab.access = super::super::access::fixture(
+            lab.buyer.public_key(),
+            lab.stream.agent,
+            lab.community,
+            lab.stream.channel,
+            u64::MAX,
+        );
+    };
+    let original = lab.buyer.clone();
+    bind(&mut lab, nostr_sdk::prelude::Keys::generate());
+    let copied = lab.mention(read, Some((first.id, saved.reply.id)));
+    assert!(lab.run(&copied).is_none());
     let other = lab.mention(read, None);
     let isolated = lab.run(&other).unwrap();
     assert_eq!(isolated.reply.content, "MISSING");
     assert!(lab.ack(&isolated));
+    bind(&mut lab, original);
 
-    let follow = lab.mention(read, Some((first.id, saved.reply.id)));
-    let resumed = lab.run(&follow).unwrap();
-    assert_eq!(resumed.turn, 2);
-    assert_eq!(resumed.reply.content, nonce);
-    resumed.reply.verify().unwrap();
-    assert!(lab.ack(&resumed));
-    assert_eq!(lab.seat.docker.as_ref().unwrap().dirs.len(), 2);
+    let follow = lab.mention("Append one line to /work/proof.py: print(17*23). Reply exactly MAXPLAYER-ANSWER-V1 updated", Some((first.id, saved.reply.id)));
+    let updated = lab.run(&follow).unwrap();
+    assert_eq!(updated.turn, 2);
+    assert_eq!(updated.reply.content, "updated");
+    updated.reply.verify().unwrap();
+    assert!(lab.ack(&updated));
+    let again = lab.mention("In /work run python3 proof.py. Reply exactly MAXPLAYER-ANSWER-V1 followed by a space and both output lines joined by a colon, no other text.",Some((first.id,updated.reply.id)));
+    let result = lab.run(&again).unwrap();
+    assert_eq!(result.turn, 3);
+    assert_eq!(result.reply.content, format!("{nonce}:391"));
+    result.reply.verify().unwrap();
+    assert!(lab.ack(&result));
+    assert_eq!(lab.seat.docker.as_ref().unwrap().dirs.len(), 1);
 }

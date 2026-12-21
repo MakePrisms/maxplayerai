@@ -15084,6 +15084,10 @@ impl SellerNodeRunner {
     }
 }
 
+#[cfg(test)]
+#[path = "connector_slots.rs"]
+pub(crate) mod connector_slots;
+
 #[path = "session_run.rs"]
 mod session_run;
 #[path = "hook_run.rs"]
@@ -28626,6 +28630,32 @@ esac"#,
         home.config.seller_heartbeat.interval_secs = 3600;
         let runner = SellerNodeRunner::boot(home).await.expect("boot runner");
         (runner, root)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_buzz_connector_shares_an_ordinary_sellers_capacity_and_drain() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let (runner, root) = drain_runner("connector-capacity", &fixture).await;
+        let seller = Keys::parse(&crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap();
+        assert_eq!(seller.public_key(), runner.seller_pubkey);
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Reserved);
+        crate::direct_buzz::connector::exercise_capacity(
+            seller, super::connector_slots::Slots::for_runner(&runner), runner.drain_handle(),
+            |busy| {
+                if !busy {
+                    assert_eq!(runner.slots.executions(), 0);
+                    runner.slots.release("native");
+                } else {
+                    assert_eq!(runner.slots.try_reserve("other"), Reserve::Full);
+                    assert_eq!(runner.drain_remaining(false, 0).executions, 1);
+                    assert!(runner.drain_handle().request("test"));
+                }
+            },
+        );
+        assert_eq!(runner.slots.available(), 1);
+        assert_eq!(runner.slots.executions(), 0);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and

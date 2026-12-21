@@ -5,6 +5,10 @@ Run from the workspace with `cargo test -p maxplayer-core --features wallet,acp 
 
 ## Contract
 
+See [fixed limits and recovery](connector-free-targeted.md) for the isolated experiment.
+The test owns a temporary SQLite database, not the seller's production store.
+The private history view has one row per turn; no chat content or buyer acceptance.
+
 A connector presents evidence; it cannot authorize work. The first adapter checks a signed
 Buzz kind 9 with the [RC3 parser](../crates/maxplayer-core/src/direct_buzz.rs), a unique
 seller p tag, exact stream h, a fresh independently observed event ID and a prelinked,
@@ -63,9 +67,12 @@ Keep credentials between user and registration service. No handoff means no link
   verify hosted community, stream membership, seller and buyer permissions and policy version
   at admission and publication; deny if the only evidence is the seller's assertion.
 - **Screening:** the real review request validator runs on both signed events. Verdict callbacks
-  are fixtures. Require live encrypted review against the configured service and deny missing,
+  are fixtures except the encrypted loopback test (scripted classifier, three
+  successful turns plus denied input and output). Require live encrypted review against the configured service and deny missing,
   unsafe or mismatched verdicts. Do not send an unregistered user's task for review.
-- **Execution:** the default lab uses a semaphore, seller drain signal and in-memory strings.
+- **Execution:** the default lab uses a test-only adapter to the seller slot gate and
+  drain signal, with in-memory strings as the workload. One test boots a real seller
+  on a local relay and borrows its key and gate; no daemon ingestion is installed.
   The [manual gate](#manual-offline-seat-gate) below substitutes the real Docker/ACP runner.
   Prove actual shared scheduling, workspace continuity and separation, no hook fallback, and
   ordinary marketplace jobs during a Buzz outage before enabling any stream.
@@ -76,15 +83,16 @@ Keep credentials between user and registration service. No handoff means no link
 ## Manual offline seat gate
 
 Ignored Linux test only, **not run by the command above**. Use a disposable, disconnected
-VM as non-root with local Docker at `/usr/bin/docker`, registered `runsc`, executable
-`/tmp`, and cached Rust dependencies. No seller home, credentials or network needed.
+VM with external 30-minute teardown watchdog as non-root with local Docker at `/usr/bin/docker`, registered `runsc`, executable
+`/tmp`, and cached Rust dependencies. Limit the disposable workspace filesystem
+mounted at `/tmp` to 256 MiB. Prepare dependencies outside it before the test. No seller home, credentials or network needed.
 The test refuses seller-forwarded environment values. It calls the seller's
 `run_agent_job_with_env` (Docker policy, ACP driver, probe timeout and cleanup).
 A child-only Docker shim adds `--pull=never --network=none`; there is no hook, host
 agent or in-memory fallback. Only use a trusted, locally built image.
 
 Example image recipe (not prebuilt): start with a local `seat-tools:offline` image
-with bash, cat, curl, llama-server and OpenCode with its OpenAI-compatible adapter
+with Python 3, bash, cat, curl, llama-server and OpenCode with its OpenAI-compatible adapter
 already installed, no credentials, volumes or login state. In an **empty** build
 directory put this Dockerfile and a local tool-capable GGUF as `model.gguf`:
 
@@ -117,9 +125,11 @@ BUZZ_OFFLINE_SEAT=1 DOCKER_HOST=unix:///var/run/docker.sock \
 ```
 
 Require **one passed**, not zero matched. Disposable signed mentions go through the
-lab ledger. OpenCode writes a random UUID inside the sandbox, a different thread
-must report the file missing, then a fresh container for the original thread must
-return the UUID read independently from disk. A model/tool or format failure fails
+lab ledger. OpenCode creates a random UUID and Python script. A second linked buyer
+cannot continue that thread and must report the file missing in a separate workspace.
+Two further mentions by the original author must modify the script and run it in a
+fresh container, returning the independently checked UUID plus the computed result.
+ACKs and screening in this manual gate are simulated. A model/tool or format failure fails
 the gate. This proves file continuity only on a passing run, not ACP session resume,
 shared scheduler capacity, production egress policy, live review or relay delivery.
 The image recipe and manual gate still need validation on that VM.

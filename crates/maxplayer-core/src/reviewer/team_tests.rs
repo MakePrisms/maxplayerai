@@ -275,19 +275,30 @@ fn team_bundle_with_job_shaped_offer_is_refused() {
 #[cfg(feature = "acp")]
 #[tokio::test]
 async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
+    buzz_reviewer_lab(false).await;
+}
+
+#[cfg(feature = "acp")]
+#[tokio::test]
+async fn direct_buzz_connector_screens_three_turns_and_denies_unsafe_messages() {
+    buzz_reviewer_lab(true).await;
+}
+
+#[cfg(feature = "acp")]
+async fn buzz_reviewer_lab(connector: bool) {
     tokio::task::LocalSet::new().run_until(async {
         let relay = crate::test_relay::start_default().await;
         let url = relay.url().await.to_string();
-        let (provider, calls, http) = super::tests::http_provider(vec![
-            (200, None, super::tests::response(0.01)),
-            (200, None, super::tests::response(0.99)),
-            // Connector: denied request; allowed request / denied answer; both pass.
-            (200, None, super::tests::response(0.99)),
-            (200, None, super::tests::response(0.01)),
-            (200, None, super::tests::response(0.99)),
-            (200, None, super::tests::response(0.01)),
-            (200, None, super::tests::response(0.01)),
-        ]).await;
+        // Each independent scenario fits the normal reviewer's per-sender budget.
+        let scores: &[f64] = if connector {
+            // Denied request, allowed request/denied answer, then three full turns.
+            &[0.99, 0.01, 0.99, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01]
+        } else {
+            &[0.01, 0.99]
+        };
+        let (provider, calls, http) = super::tests::http_provider(
+            scores.iter().map(|&score| (200, None, super::tests::response(score))).collect()
+        ).await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         let reviewer = Keys::generate();
@@ -312,21 +323,23 @@ async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
         client.add_relay(&url).await.unwrap();
         client.connect().await;
         tokio::time::sleep(Duration::from_millis(150)).await;
-        let author = Keys::generate();
-        let check = |text: &'static str| {
-            let event = EventBuilder::new(Kind::Custom(9), text).tag(Tag::parse(["h", CHANNEL]).unwrap())
-                .sign_with_keys(&author).unwrap();
-            crate::review::team::buzz_pass(&cfg, &client, &seller, event)
-        };
-        check("@expert question").await.unwrap();
-        let refusal = check("proposed answer").await.unwrap_err();
-        assert!(refusal.starts_with(crate::review::VERDICT_REFUSED_PREFIX), "{refusal}");
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
-        let actor = Keys::parse(&crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap();
-        crate::direct_buzz::connector::exercise_screening(actor, |event| {
-            crate::review::team::buzz_pass(&cfg, &client, &seller, event)
-        }).await;
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 7);
+        if connector {
+            let actor = Keys::parse(&crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap();
+            crate::direct_buzz::connector::exercise_screening(actor, |event| {
+                crate::review::team::buzz_pass(&cfg, &client, &seller, event)
+            }).await;
+        } else {
+            let author = Keys::generate();
+            let check = |text: &'static str| {
+                let event = EventBuilder::new(Kind::Custom(9), text).tag(Tag::parse(["h", CHANNEL]).unwrap())
+                    .sign_with_keys(&author).unwrap();
+                crate::review::team::buzz_pass(&cfg, &client, &seller, event)
+            };
+            check("@expert question").await.unwrap();
+            let refusal = check("proposed answer").await.unwrap_err();
+            assert!(refusal.starts_with(crate::review::VERDICT_REFUSED_PREFIX), "{refusal}");
+        }
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), scores.len());
         worker.abort();
         http.abort();
         client.disconnect().await;
