@@ -55,7 +55,7 @@ pub(super) async fn notice<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut Session<S>,
     seller: &Seller,
     g: &Grant,
-    gate: &dyn Screening,
+    gate: &impl Screening,
     q: &Question,
     text: &str,
 ) -> Result<Option<String>> {
@@ -91,7 +91,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut Session<S>,
     seller: &Seller,
     g: &Grant,
-    gate: &dyn Screening,
+    gate: &impl Screening,
     claims: &mut Connection,
     pending: &mut Option<Pending>,
     working: bool,
