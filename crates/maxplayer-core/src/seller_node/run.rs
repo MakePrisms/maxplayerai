@@ -6084,8 +6084,6 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
-    #[cfg(all(feature = "acp", unix))]
-    buzz: std::cell::OnceCell<crate::direct_buzz::join::Queue>,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6720,8 +6718,6 @@ impl SellerNodeRunner {
         log_runsc_gate(&runsc_gate);
 
         Ok(Self {
-            #[cfg(all(feature = "acp", unix))]
-            buzz: std::cell::OnceCell::new(),
             node,
             client,
             publisher,
@@ -7622,13 +7618,11 @@ impl SellerNodeRunner {
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
         #[cfg(all(feature = "acp", unix))]
-        if let Some(queue) = crate::direct_buzz::join::start(self.node.home(), self.node.signer().clone(), self.client.clone()) {
-            let _ = self.buzz.set(queue);
-        }
+        let chat = chat_run::start(&self);
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
         #[cfg(all(feature = "acp", unix))]
-        if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
+        chat.abort();
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -8072,8 +8066,6 @@ impl SellerNodeRunner {
                 // an unlistened SIGTERM used to be.
                 reason = shutdown::next_request(&mut shutdown_rx) => {
                     opline!("seller node: shutdown requested ({reason}); retracting the seat and ending the loop");
-                    #[cfg(all(feature = "acp", unix))]
-                    if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
                     // hook-agents §5.1: running hook groups get SIGTERM, the grace, then SIGKILL.
                     // Their journal entries stay, so a boot after an unclean exit still reaps.
                     // The latch is process-wide and never unlatches, so in the test binary one
@@ -9787,24 +9779,9 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
-        #[cfg(all(feature = "acp", unix))]
-        let buzz_ready = self.buzz.get().is_some_and(|queue| queue.accepting_invites());
-        #[cfg(all(feature = "acp", unix))]
-        let draft = {
-            let mut draft = draft;
-            if roster.serving && !self.drain.is_requested() && buzz_ready {
-                draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
-            }
-            draft
-        };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        let published = self.publish_seat_announcement(draft, "heartbeat").await;
-        #[cfg(all(feature = "acp", unix))]
-        if published && let Some(queue) = self.buzz.get() {
-            queue.mark_announced(buzz_ready);
-        }
-        published
+        self.publish_seat_announcement(draft, "heartbeat").await
     }
 
     /// Has the slot gate's free count moved since the last beat was built? `false` before the first
@@ -9812,11 +9789,6 @@ impl SellerNodeRunner {
     /// redundant beat AND start the debounce window, delaying the first real change by up to
     /// [`SEAT_CHANGE_BEAT_DEBOUNCE`].
     fn seats_changed_since_last_beat(&self) -> bool {
-        // Reuse the debounced seat-change lane for availability and retraction.
-        #[cfg(all(feature = "acp", unix))]
-        if self.buzz.get().is_some_and(|queue| queue.listing_changed()) {
-            return true;
-        }
         let announced = self
             .announced_free_slots
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -14393,15 +14365,6 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
-                // Only non-payments; never wait here for Buzz or its signer request.
-                #[cfg(all(feature = "acp", unix))]
-                if let Some(queue) = self.buzz.get() {
-                    if event.content.len() <= 16384 && event.tags.len() == 1 {
-                        if let Ok(slot) = queue.tx.try_reserve() {
-                            slot.send(event.clone());
-                        }
-                    }
-                }
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");
@@ -15243,6 +15206,9 @@ impl SellerNodeRunner {
 mod session_run;
 #[path = "hook_run.rs"]
 mod hook_run;
+#[cfg(all(feature = "acp", unix))]
+#[path = "chat_run.rs"]
+mod chat_run;
 
 /// The relay event kinds the lane has a handler for; anything else is never queued.
 fn handled_event_kind(kind: Kind) -> bool {
@@ -28819,6 +28785,34 @@ esac"#,
         home.config.seller_heartbeat.interval_secs = 3600;
         let runner = SellerNodeRunner::boot(home).await.expect("boot runner");
         (runner, root)
+    }
+
+    /// Chat and marketplace jobs share one set of slots, and a drain waits for either.
+    #[cfg(all(feature = "acp", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_work_takes_an_ordinary_slot_and_holds_a_drain() {
+        use crate::buzz::service::{Desk as _, Failure};
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let (runner, root) = drain_runner("chat-slot", &fixture).await;
+        let runner = Arc::new(runner);
+        let chat = chat_run::Chat::new(&runner);
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Reserved);
+        assert!(chat.slot().is_none(), "a job holds the only slot");
+        runner.slots.release("native");
+        let slot = chat.slot().expect("free again");
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Full);
+        assert!(!chat.draining());
+        assert!(runner.drain_handle().request("test"));
+        assert!(chat.draining());
+        assert_eq!(runner.drain_remaining(false, 0).executions, 1);
+        drop(slot);
+        assert_eq!(runner.drain_remaining(false, 0).executions, 0);
+        assert_eq!(runner.slots.available(), 1);
+        // This home has no container sandbox, so chat work is refused before anything starts.
+        assert_eq!(chat.run("buzz-test", "hi").await, Err(Failure::NoAgent));
+        assert!(!root.join("seller-jobs").join("buzz-test").exists());
+        drop((chat, runner));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and

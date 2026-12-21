@@ -1,12 +1,14 @@
-//! Hosted Buzz only. Never follow a redirect with a grant or a relay assertion.
-use super::Question;
-use super::runtime::{Result, receive, send};
+//! Signing requests and relay login. Never follow a redirect with a grant or a relay assertion.
+use super::{
+    Address, Result,
+    link::{receive, send},
+};
 use crate::seller_node::signer::SignerHandle;
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
 };
-use nostr_sdk::prelude::{Event, EventBuilder, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -38,20 +40,6 @@ pub(super) struct Grant {
     pub(super) owner: String,
     pub(super) issuer: String,
     pub(super) token: String,
-}
-
-pub(super) fn host(slug: &str) -> Result<String> {
-    if slug.is_empty()
-        || slug.len() > 63
-        || slug.starts_with('-')
-        || slug.ends_with('-')
-        || !slug
-            .bytes()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-    {
-        return Err("expected a hosted Buzz community slug");
-    }
-    Ok(format!("{slug}.communities.buzz.xyz"))
 }
 
 fn decode(part: &str) -> Result<Value> {
@@ -121,23 +109,17 @@ enum Operation {
     Enroll(Enrollment),
     #[cfg(unix)]
     Profile(String),
-    #[cfg(unix)]
-    Leave,
-    Assertion(String),
-    #[cfg(unix)]
-    Claim {
-        slug: String,
-        body: String,
-    },
+    Assertion(Address),
     Challenge {
-        slug: String,
+        relay: Address,
         value: String,
     },
     Reply {
         channel: uuid::Uuid,
-        question: Question,
+        root: EventId,
         text: String,
     },
+    React(EventId),
 }
 
 fn assertion_body(seller: &str, name: &str) -> String {
@@ -148,13 +130,8 @@ impl Request {
     pub(crate) fn sign(self, keys: &Keys) -> Result<Event> {
         match self.0 {
             #[cfg(unix)]
-            Operation::Leave => EventBuilder::new(Kind::from(28936u16), "")
-                .tag(Tag::parse(["-"]).map_err(|_| AUTH)?)
-                .sign_with_keys(keys)
-                .map_err(|_| AUTH),
-            #[cfg(unix)]
             Operation::Profile(handle) => {
-                if !super::valid_handle(&handle) {
+                if handle.is_empty() || handle.len() > 64 {
                     return Err("invalid Buzz handle");
                 }
                 let metadata = json!({"name":handle,"display_name":handle,"is_agent":true});
@@ -168,27 +145,16 @@ impl Request {
                 GRANT_ENDPOINT,
                 &request.body(&keys.public_key().to_hex())?,
             ),
-            Operation::Assertion(slug) => proof(
+            Operation::Assertion(relay) => proof(
                 keys,
                 ENDPOINT,
-                &assertion_body(&keys.public_key().to_hex(), &host(&slug)?),
+                &assertion_body(&keys.public_key().to_hex(), relay.host()),
             ),
-            #[cfg(unix)]
-            Operation::Claim { slug, body } => {
-                if body.len() > 65536 {
-                    return Err(HTTP);
-                }
-                proof(
-                    keys,
-                    &format!("https://{}/api/invites/claim", host(&slug)?),
-                    &body,
-                )
-            }
-            Operation::Challenge { slug, value } => {
+            Operation::Challenge { relay, value } => {
                 if value.is_empty() || value.len() > 4096 {
                     return Err(AUTH);
                 }
-                let relay = format!("wss://{}", host(&slug)?);
+                let relay = relay.url();
                 EventBuilder::new(Kind::from(22242u16), "")
                     .tags([
                         Tag::parse(["relay", &relay]).map_err(|_| AUTH)?,
@@ -199,21 +165,25 @@ impl Request {
             }
             Operation::Reply {
                 channel,
-                question,
+                root,
                 text,
             } => {
-                if channel != question.channel {
-                    return Err("wrong Buzz channel");
-                }
-                question.reply(keys, &text).ok_or("invalid hook reply")
+                // Always at the thread root, so the conversation stays one flat thread.
+                let root = root.to_hex();
+                EventBuilder::new(Kind::from(9u16), text)
+                    .tags([
+                        Tag::parse(["h", &channel.to_string()]).map_err(|_| AUTH)?,
+                        Tag::parse(["e", &root, "", "reply"]).map_err(|_| AUTH)?,
+                    ])
+                    .sign_with_keys(keys)
+                    .map_err(|_| "could not sign the reply")
             }
+            Operation::React(target) => EventBuilder::new(Kind::Reaction, "👀")
+                .tags([Tag::parse(["e", &target.to_hex()]).map_err(|_| AUTH)?])
+                .sign_with_keys(keys)
+                .map_err(|_| "could not sign the reaction"),
         }
     }
-}
-
-#[cfg(unix)]
-pub(super) async fn leave(signer: &SignerHandle) -> Result<Event> {
-    signer.buzz_sign(Request(Operation::Leave)).await
 }
 
 #[cfg(unix)]
@@ -226,28 +196,20 @@ pub(super) async fn profile(signer: &SignerHandle, handle: &str) -> Result<Event
 pub(super) async fn reply(
     signer: &SignerHandle,
     channel: uuid::Uuid,
-    question: &Question,
+    root: EventId,
     text: &str,
 ) -> Result<Event> {
     signer
         .buzz_sign(Request(Operation::Reply {
             channel,
-            question: question.clone(),
+            root,
             text: text.into(),
         }))
         .await
 }
 
-#[cfg(unix)]
-pub(super) async fn claim(signer: &SignerHandle, slug: &str, body: &str) -> Result<String> {
-    encode(
-        signer
-            .buzz_sign(Request(Operation::Claim {
-                slug: slug.into(),
-                body: body.into(),
-            }))
-            .await?,
-    )
+pub(super) async fn react(signer: &SignerHandle, target: EventId) -> Result<Event> {
+    signer.buzz_sign(Request(Operation::React(target))).await
 }
 
 fn proof(keys: &Keys, url: &str, body: &str) -> Result<Event> {
@@ -289,7 +251,7 @@ const ENROLL: &str = "Buzz enrollment unconfirmed; check grant state before retr
 #[serde(deny_unknown_fields)]
 pub(super) struct Enrollment {
     session_token: String,
-    owner_signature: super::join::OwnerProof,
+    owner_signature: super::enroll::OwnerProof,
     owner: String,
     seller: String,
 }
@@ -414,13 +376,13 @@ impl PreparedEnrollment {
     }
 }
 
-pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Result<String> {
-    let host = host(slug)?;
+pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, relay: &Address) -> Result<String> {
+    let host = relay.host();
     let agent = signer.public_key_hex();
-    let body = assertion_body(agent, &host);
+    let body = assertion_body(agent, host);
     let authorization = encode(
         signer
-            .buzz_sign(Request(Operation::Assertion(slug.into())))
+            .buzz_sign(Request(Operation::Assertion(relay.clone())))
             .await?,
     )?;
     let request = client()?
@@ -433,7 +395,7 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, slug: &str) -> Re
         &read_response(request.send().await.map_err(|_| HTTP)?).await?,
         grant,
         agent,
-        &host,
+        host,
         Timestamp::now().as_secs(),
     )
 }
@@ -465,7 +427,7 @@ pub(super) async fn read_response(mut response: reqwest::Response) -> Result<Val
 pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     ws: &mut WebSocketStream<S>,
     signer: &SignerHandle,
-    slug: &str,
+    relay: &Address,
 ) -> Result<()> {
     let mut pending = None;
     loop {
@@ -478,7 +440,7 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
                     .ok_or(AUTH)?;
                 let event = signer
                     .buzz_sign(Request(Operation::Challenge {
-                        slug: slug.into(),
+                        relay: relay.clone(),
                         value: challenge.into(),
                     }))
                     .await?;
@@ -494,27 +456,33 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
+/// Sign in as the seller. The owner grant is minted into an assertion only for a
+/// community that asks for one, and only for a hosted address it was issued for.
 pub(super) async fn connect(
-    slug: &str,
+    relay: &Address,
     signer: &SignerHandle,
-    creds: &Credentials,
+    grant: Option<&Credentials>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
-    let host = host(slug)?;
-    creds.validate(PublicKey::from_hex(signer.public_key_hex()).map_err(|_| AUTH)?)?;
-    let jwt = mint(signer, &creds.grant, slug).await?;
-    let relay = format!("wss://{host}");
-    let mut request = relay.as_str().into_client_request().map_err(|_| AUTH)?;
-    let mut header = HeaderValue::from_str(&format!("Bearer {jwt}")).map_err(|_| INVALID)?;
-    header.set_sensitive(true);
-    request
-        .headers_mut()
-        .insert("nostr-federated-identity", header);
+    let mut request = relay
+        .url()
+        .as_str()
+        .into_client_request()
+        .map_err(|_| AUTH)?;
+    if let Some(creds) = grant {
+        creds.validate(PublicKey::from_hex(signer.public_key_hex()).map_err(|_| AUTH)?)?;
+        let jwt = mint(signer, &creds.grant, relay).await?;
+        let mut header = HeaderValue::from_str(&format!("Bearer {jwt}")).map_err(|_| INVALID)?;
+        header.set_sensitive(true);
+        request
+            .headers_mut()
+            .insert("nostr-federated-identity", header);
+    }
     let config = WebSocketConfig::default()
         .max_frame_size(Some(2 << 20))
         .max_message_size(Some(2 << 20));
     timeout(Duration::from_secs(25), async {
         let mut ws = crate::relay_transport::authenticated_socket(request, config).await?;
-        authenticate(&mut ws, signer, slug).await?;
+        authenticate(&mut ws, signer, relay).await?;
         Ok(ws)
     })
     .await
@@ -594,6 +562,7 @@ mod tests {
                     .is_err()
             );
         }
+        let trial = Address::parse("trial.communities.buzz.xyz").unwrap();
         let wire = prepared.request;
         assert_eq!(wire.method(), reqwest::Method::POST);
         assert_eq!(wire.url().as_str(), GRANT_ENDPOINT);
@@ -633,29 +602,16 @@ mod tests {
         );
         check(
             signer
-                .buzz_sign(Request(Operation::Assertion("trial".into())))
+                .buzz_sign(Request(Operation::Assertion(trial.clone())))
                 .await
                 .unwrap(),
             ENDPOINT,
             &assertion_body(seller, "trial.communities.buzz.xyz"),
         );
-        let claim_body = r#"{"code":"test","policy_receipt":"receipt"}"#;
-        let header = claim(&signer, "trial", claim_body).await.unwrap();
-        check(
-            serde_json::from_slice(
-                &STANDARD
-                    .decode(header.strip_prefix("Nostr ").unwrap())
-                    .unwrap(),
-            )
-            .unwrap(),
-            "https://trial.communities.buzz.xyz/api/invites/claim",
-            claim_body,
-        );
-        assert!(claim(&signer, "evil.example", claim_body).await.is_err());
         assert!(
             signer
                 .buzz_sign(Request(Operation::Challenge {
-                    slug: "trial".into(),
+                    relay: trial.clone(),
                     value: "".into()
                 }))
                 .await
@@ -674,10 +630,7 @@ mod tests {
 
     #[test]
     fn bind_origin_owner_agent_and_expiry() {
-        for bad in ["", "a.b", "b/c", "a:80", "user@host", "a-", "-a", "a?", "A"] {
-            assert!(host(bad).is_err())
-        }
-        let name = host("example-1").unwrap();
+        let name = "example-1.communities.buzz.xyz";
         let grant = Grant {
             owner: "owner".into(),
             issuer: "issuer".into(),
@@ -687,12 +640,12 @@ mod tests {
         let payload = json!({"aud":format!("https://{name}"),"nostr_pubkey":"agent","nostr_owner_pubkey":"owner","iss":"issuer","iat":90,"exp":100});
         let wrap = |c: Value| json!({"assertion":format!("{h}.{}.sig",URL_SAFE_NO_PAD.encode(c.to_string())),"expires_at":100,"nostr_pubkey":"agent"});
         let data = wrap(payload.clone());
-        assert!(check(&data, &grant, "agent", &name, 95).is_ok());
-        assert!(check(&data, &grant, "agent", &name, 100).is_err());
+        assert!(check(&data, &grant, "agent", name, 95).is_ok());
+        assert!(check(&data, &grant, "agent", name, 100).is_err());
         for field in ["aud", "nostr_owner_pubkey", "iss", "nostr_pubkey"] {
             let mut other = payload.clone();
             other[field] = json!("other");
-            assert!(check(&wrap(other), &grant, "agent", &name, 95).is_err());
+            assert!(check(&wrap(other), &grant, "agent", name, 95).is_err());
         }
     }
 }

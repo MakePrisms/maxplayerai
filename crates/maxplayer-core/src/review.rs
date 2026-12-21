@@ -42,8 +42,8 @@ pub struct ReviewConfig {
     /// Provisional mock-stage default; calibration is required before release.
     pub reject_at_or_above_ppm: u32,
     pub timeout_seconds: u64,
-    /// Explicitly authorize encrypted screening of direct Buzz mentions and replies.
-    /// False disables direct Buzz execution, never just the check.
+    /// Ignored. Kept so homes that set it for the first Buzz releases still parse: Buzz messages
+    /// are always checked.
     pub buzz_messages: bool,
     /// Team chat messages and followed posts (docs/specs/maxplayer-team.md §7).
     pub team_message: bool,

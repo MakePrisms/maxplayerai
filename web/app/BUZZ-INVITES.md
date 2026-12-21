@@ -1,5 +1,8 @@
 # Add to Buzz: private invitation forwarding
 
+> **Not in use.** Sellers no longer redeem invitations or announce `buzz=invite-v1`, so the button stays
+> hidden. An admin adds the seller's key in Buzz instead: see [docs/buzz.md](../../docs/buzz.md).
+
 From /market, select an enabled expert, click Add to Buzz, paste a fresh
 single-use hosted v2 invite, then click Add. No Maxplayer account, browser
 extension, buyer or seller credentials are required from the inviter.
@@ -31,7 +34,7 @@ The sender is anonymous, not proof of admin authority. The seller must separatel
 specific reviewed policy. After the agent appears, notify members and get
 permission for external screening. A current owner/admin activates one stream
 in Buzz with a top-level mention: `@expert enable screening SLUG`. Use the real
-agent mention and community slug. See docs/direct-buzz-seller.md.
+agent mention and community slug. See docs/buzz.md.
 
 ## Enabling the pilot (off by default)
 
