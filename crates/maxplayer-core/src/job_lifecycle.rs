@@ -765,6 +765,11 @@ pub async fn post_job_async(
 ) -> Result<PostJobOutcome, JobLifecycleError> {
     let visibility = crate::private_content::runtime::requested_visibility(home,request.visibility)
         .map_err(|error|JobLifecycleError::Input(error.to_string()))?;
+    crate::review::enrollment::preflight(home, visibility == crate::private_content::wire::Visibility::Private)
+        .map_err(JobLifecycleError::Input)?;
+    if home.config.review.require_delivery_malware {
+        crate::opline!("buyer: delivery evidence and file access go to the reviewer even for trusted sellers and prompt skips; malware-only reviews do not use TypeSafe. Unsupported archives require an explicit decision.");
+    }
     if visibility == crate::private_content::wire::Visibility::Private {
         if request.output_category.is_none() {
             return Err(JobLifecycleError::Input("private jobs require an explicit output_category".into()));
@@ -910,6 +915,7 @@ pub async fn post_job_async(
         .map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
     crate::private_content::public_v2::Context::open(home).and_then(|mut ctx|ctx.remember(&event,&event))
         .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
+    crate::review::enrollment::enroll(home, &event.id.to_hex(),false).map_err(JobLifecycleError::Input)?;
     note_offer_before_publication(&event.id.to_hex())?;
     // Publish exactly the signed event retained locally (no second signing timestamp).
     publish_signed_event_async(home, &keys, &event).await?;
@@ -1908,17 +1914,37 @@ pub async fn accept_claim_async(
         offer: request.job_id.clone(), event: result.result_id.clone(),
         kind: crate::kinds::JOB_RESULT_KIND, commit: result.commit_oid.clone(),
     };
+    let mut scan_ticket = None;
     let review_id = if load_accepted_bind(home, &request.job_id)?.is_none() {
-        crate::review::check_buyer_detailed(
-            home,
-            &keys,
-            &review_subject,
-            &claim.seller_pubkey,
-            result.private_evidence.as_ref(),
-            request.accept_review_verdict.as_deref(),
-        )
-        .await
-        .map_err(JobLifecycleError::Input)?
+        if let Some(pin) = crate::review::enrollment::load(home, &request.job_id)
+            .map_err(JobLifecycleError::Input)?
+        {
+            let ticket = crate::review::protected::check(
+                home,
+                &keys,
+                &pin,
+                &review_subject,
+                offer,
+                result,
+                request.accept_review_verdict.as_deref(),
+            )
+            .await
+            .map_err(JobLifecycleError::Input)?;
+            let pass = ticket.pass.clone();
+            scan_ticket = Some(ticket);
+            Some(pass)
+        } else {
+            crate::review::check_buyer_detailed(
+                home,
+                &keys,
+                &review_subject,
+                &claim.seller_pubkey,
+                result.private_evidence.as_ref(),
+                request.accept_review_verdict.as_deref(),
+            )
+            .await
+            .map_err(JobLifecycleError::Input)?
+        }
     } else {
         None
     };
@@ -1949,6 +1975,9 @@ pub async fn accept_claim_async(
     // THIS job releases. Held until the function returns (past the pending + finalized bind writes),
     // so the loser re-reads the winner's bind and refuses at `assert_single_settlement`.
     let _job_lock = acquire_job_lock(home, &request.job_id)?;
+    if let Some(ticket) = &scan_ticket {
+        ticket.recheck(home,&keys).map_err(JobLifecycleError::Input)?;
+    }
     if let Some(pass) = review_id {
         let id = &pass.event_id;
         let cfg = home.config.review.reject_at_or_above_ppm;

@@ -67,16 +67,39 @@ pub async fn accept_turn_async(
         kind: crate::kinds::JOB_RESULT_KIND,
         commit: result.commit_oid.clone(),
     };
-    let review_id = crate::review::check_buyer(
-        home,
-        &keys,
-        &review_subject,
-        &first.seller_pubkey,
-        result.private_evidence.as_ref(),
-        None,
-    )
-    .await
-    .map_err(JobLifecycleError::Input)?;
+    let scan_ticket = if let Some(pin) =
+        crate::review::enrollment::load(home, job_id).map_err(JobLifecycleError::Input)?
+    {
+        Some(
+            crate::review::protected::check(
+                home,
+                &keys,
+                &pin,
+                &review_subject,
+                offer,
+                result,
+                None,
+            )
+            .await
+            .map_err(JobLifecycleError::Input)?,
+        )
+    } else {
+        None
+    };
+    let review_id = if let Some(ticket) = &scan_ticket {
+        Some(ticket.pass.event_id.clone())
+    } else {
+        crate::review::check_buyer(
+            home,
+            &keys,
+            &review_subject,
+            &first.seller_pubkey,
+            result.private_evidence.as_ref(),
+            None,
+        )
+        .await
+        .map_err(JobLifecycleError::Input)?
+    };
     let private_verified = result
         .private_evidence
         .as_ref()
@@ -101,6 +124,11 @@ pub async fn accept_turn_async(
     let _turn_lock = acquire_job_lock(home, followup_id)?;
     if let Some(bind) = load_accepted_bind(home, followup_id)? {
         return finish_existing(home, &keys, bind, job_id, followup_id).await;
+    }
+    if let Some(ticket) = &scan_ticket {
+        ticket
+            .recheck(home, &keys)
+            .map_err(JobLifecycleError::Input)?;
     }
     if let Some(id) = review_id {
         crate::review::record_pass(home, &review_subject, &id, None)

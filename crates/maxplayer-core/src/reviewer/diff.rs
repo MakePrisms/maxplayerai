@@ -248,6 +248,9 @@ struct GitAssets {
 impl GitAssets {
     fn add(&mut self, file: &git2::DiffFile<'_>, bytes: &[u8], side: &str, requests: &Requests) -> Result<Value, String> {
         let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
+        self.add_bytes(path,file.mode()==git2::FileMode::BlobExecutable,file.id(),bytes,side,requests)
+    }
+    fn add_bytes(&mut self, path:&str, executable:bool, oid:git2::Oid, bytes:&[u8], side:&str, requests:&Requests)->Result<Value,String>{
         let side = if side == "old" { FileSide::Old } else { FileSide::New };
         let failure = |code: String, reason| match code.as_str() {
             "unsupported_input" => FileIssue::snapshot(path, side, reason),
@@ -255,8 +258,7 @@ impl GitAssets {
             "input_too_large" => FileIssue::snapshot(path, side, FileReason::ReviewLimit),
             _ => code, // Never turn infrastructure failures into permanent input errors.
         };
-        let mut info = json!({"oid":file.id().to_string()});
-        let executable = file.mode() == git2::FileMode::BlobExecutable;
+        let mut info = json!({"oid":oid.to_string()});
         let paths = if let Some(mime) = assets::git_mime(bytes) {
             let context = json!({"git":requests.context, "path":path, "side":side, "mime":mime});
             let media = assets::Media::git(bytes, &mime, context, requests.deadline)
@@ -495,6 +497,18 @@ pub(super) fn relay_plan(
     keys: &Keys,
     deadline: std::time::Instant,
 ) -> Result<Plan, String> {
+    let scratch=fetch_delivery(relay,url,branch,commit,keys,deadline)?;
+    plan_with_inputs(&scratch.0, commit, base, inputs, task, subject, model, deadline)
+}
+
+pub(super) fn fetch_delivery(
+    relay: &str,
+    url: &str,
+    branch: &str,
+    commit: &str,
+    keys: &Keys,
+    deadline: std::time::Instant,
+) -> Result<ReviewScratch, String> {
     validate_git_destination(relay, url)?;
     let source = review_source_ref(branch)?;
     let scratch = ReviewScratch::new()?;
@@ -511,9 +525,60 @@ pub(super) fn relay_plan(
     )
     .map_err(|_| "input_unavailable")?;
     verify_fetched_tip(&repo, commit)?;
-    plan_with_inputs(&scratch.0, commit, base, inputs, task, subject, model, deadline)
+    Ok(scratch)
 }
 
+// Never re-read a mutable repository after scanning. Only the retained,
+// scanned new-side payloads can enter format decoding or provider input.
+pub(super) fn scanned_plan<'a>(
+    files: impl Iterator<Item = (&'a str, i32, &'a [u8])>,
+    task: &str,
+    subject: &Subject,
+    model: &str,
+    deadline: std::time::Instant,
+) -> Result<Plan, String> {
+    let mut requests = Requests {
+        context: json!({"task":task,"subject":subject,"scope":"complete scanned new-side files only"}),
+        changes: vec![],
+        file: private_spool()?,
+        ranges: vec![],
+        offset: 0,
+        model: model.into(),
+        deadline,
+    };
+    if requests.state(&[])?.len() > 24 * 1024 {
+        return Err("input_too_large".into());
+    }
+    let mut assets = GitAssets::default();
+    for (path, mode, bytes) in files {
+        if std::time::Instant::now() >= deadline {
+            return Err("input_unavailable".into());
+        }
+        let mut entry = json!({"new_path":path,"new_mode":mode});
+        if subject.commit.is_some()
+            && (assets::git_mime(bytes).is_some()
+                || fonts::recognized(bytes)
+                || bytes.contains(&0)
+                || std::str::from_utf8(bytes).is_err())
+        {
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, bytes)
+                .map_err(|_| "input_integrity")?;
+            entry["new"] =
+                assets.add_bytes(path, mode == 0o100755, oid, bytes, "new", &requests)?;
+        } else {
+            entry["patch"] = json!(std::str::from_utf8(bytes).map_err(|_| "unsupported_input")?);
+        }
+        requests.add(entry)?;
+    }
+    requests.flush_rest()?;
+    let mut plan = Plan::prepared(requests.file, requests.ranges, model, deadline)?;
+    if subject.commit.is_some() {
+        plan.coverage = Some(assets.coverage);
+    }
+    plan.media = assets.media;
+    plan.unscreened_paths = assets.paths;
+    Ok(plan)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

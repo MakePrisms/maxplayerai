@@ -59,6 +59,45 @@ Without a configured key, default-enabled reviews stop new claims/acceptances wi
 an explicit error. Distribute keys and deploy the reviewer before enabling clients.
 Changing configuration still requires restarting the client/daemon.
 
+### Delivery malware scanning (experimental, off by default)
+
+This draft is for isolated testing, **not production enrollment**. Both switches
+default to false; upgrading or adding a socket does not opt anyone in.
+
+- Buyer `config.toml`, under `[review]`: `require_delivery_malware = false`.
+  Setting it to true shares delivery evidence and access to the files with the
+  trusted reviewer even when `buyer_delivery` is off or the seller is on a skip
+  list. Those skips still suppress TypeSafe. Unsupported archives can hold
+  settlement. Review this disclosure before opting in.
+- Reviewer JSON, alongside the existing fields:
+  `"delivery_malware": {"enabled": false, "socket": "/run/clamav/clamd.sock", "generation_file": "/run/clamav/loaded.json"}`.
+  Ordinary execution-safety, seller and team requests do not enter the scanner.
+  A protected request to a disabled reviewer is blocked, never silently downgraded.
+
+**Order matters.** Test the reviewer first. Restart the relevant process after
+each config change. To roll back, set the buyer flag to false and restart the
+buyer daemon. New jobs then use the ordinary path. Existing protected jobs and
+their session turns retain their original policy, relay and reviewer. Keep the
+reviewer available until those jobs drain. For an emergency stop, disable the
+reviewer flag and restart it as well; protected jobs without valid proof will
+hold. Never delete policy records, use an older buyer binary, or move a protected
+job to another buyer home to get around a hold. Back up the entire home together.
+Previously accepted obligations remain payable.
+
+Use an isolated local clamd, an owner-controlled socket and updater, no public
+uploads, `StreamMaxLength` and `MaxFileSize` at least 32 MiB, and alerts on limits
+and encryption. The operator must atomically publish the loaded generation after
+verification, with engine version string, numeric definition version and Unix
+timestamps, e.g. `{"engine":"1.5.5","definitions":12345,"database_at":1700000000,"checked_at":1700000100}`
+(example timestamps are deliberately expired). The worker compares the record to
+the live VERSION reply before and after a scan. The updater and scanner isolation
+are not provisioned by the reviewer.
+
+Pilot limitations: no human release path for unscanned deliveries yet, no
+automatic recovery of failed scans, and no managed scanner supervisor. A held
+delivery does not authorize payment. See the [design](specs/delivery-malware-scanning.md)
+for the remaining rollout gates.
+
 The default reviewer and `privacy.service_pubkey` are one service identity.
 The worker must hold that service's private key; matching public defaults do not
 provision it or prove a live private review. Self-hosted deployments must set both

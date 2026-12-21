@@ -1,0 +1,454 @@
+//! Protected buyer lane. Never invoke the legacy gate on failure.
+use super::{
+    Pass, Subject,
+    enrollment::{self, Pin},
+    private,
+    scan::{Profile, ResultStatus, Verdict},
+    wire::{self, Transport},
+};
+use crate::{
+    home::MaxplayerHome,
+    job_lifecycle::{OfferView, ResultView},
+    reviewer::malware::Inventory,
+};
+use nostr_sdk::{
+    nostr::nips::nip44,
+    prelude::{Client, Event, JsonUtil, Keys, PublicKey, Timestamp},
+};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use tokio::time::{Instant, timeout_at};
+
+const INVALID: &str = "review: malware incomplete; missing or invalid evidence; delivery held";
+const PENDING: &str = "review: malware pending; delivery held; check this request again";
+const BLOCK: &str = "review: malware detected; delivery blocked; no override";
+
+fn dir(home: &MaxplayerHome, s: &Subject) -> PathBuf {
+    home.root
+        .join("delivery-scans")
+        .join(&s.offer)
+        .join(&s.event)
+}
+fn write(path: &Path, keys: &Keys, event: &Event) -> Result<(), String> {
+    let cipher = nip44::encrypt(
+        keys.secret_key(),
+        &keys.public_key(),
+        event.as_json(),
+        nip44::Version::V2,
+    )
+    .map_err(|_| INVALID)?;
+    enrollment::create_once(path, cipher.as_bytes()).map_err(|_| INVALID.into())
+}
+fn read(path: &Path, keys: &Keys) -> Result<Event, String> {
+    let cipher = std::fs::read_to_string(path).map_err(|_| INVALID)?;
+    let json =
+        nip44::decrypt(keys.secret_key(), &keys.public_key(), cipher).map_err(|_| INVALID)?;
+    Event::from_json(json).map_err(|_| INVALID.into())
+}
+
+fn authenticate(
+    keys: &Keys,
+    pin: &Pin,
+    subject: &Subject,
+    profile: Profile,
+    request: &Event,
+    event: &Event,
+) -> Result<Verdict, String> {
+    if request.pubkey != keys.public_key()
+        || private::is_private(request) != pin.private
+        || subject.offer != pin.job
+    {
+        return Err(INVALID.into());
+    }
+    let reviewer = PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?;
+    Verdict::verify(event, request, &reviewer, subject, profile).map_err(|_| INVALID.into())
+}
+
+fn decision(
+    v: &Verdict,
+    inv: &Inventory,
+    id: &str,
+    pin: &Pin,
+    accept: Option<&str>,
+    now: u64,
+) -> Result<Pass, String> {
+    match v.malware {
+        ResultStatus::Detected => return Err(BLOCK.into()),
+        ResultStatus::Incomplete { ref reason } => {
+            return Err(format!(
+                "review: malware incomplete ({reason:?}); delivery held; no override"
+            ));
+        }
+        _ => (),
+    }
+    let count = v.check_inventory(inv, now).map_err(|_| INVALID)?;
+    if matches!(v.malware, ResultStatus::Unscanned { .. }) {
+        return Err(format!(
+            "review: malware unscanned; {count}/{} files scanned; verdict {id}; delivery held pending trusted human confirmation",
+            inv.files()
+        ));
+    }
+    let mut accepted = None;
+    if let Some(p) = &v.prompt {
+        if p.partial
+            || p.unsafe_probability >= pin.review.reject_at_or_above_ppm as f64 / 1_000_000.0
+        {
+            if accept != Some(id) {
+                return Err(format!(
+                    "{}: protected prompt verdict {id}; malware clean; delivery held",
+                    super::VERDICT_REFUSED_PREFIX
+                ));
+            }
+            accepted = Some((p.unsafe_probability * 1_000_000.0).round() as u32);
+        }
+    }
+    if accept.is_some() && accepted.is_none() {
+        return Err(INVALID.into());
+    }
+    Ok(Pass {
+        event_id: id.into(),
+        accepted_unsafe_ppm: accepted,
+        unscreened_paths: vec![],
+    })
+}
+
+pub(crate) struct Ticket {
+    pub pass: Pass,
+    subject: Subject,
+    profile: Profile,
+    inventory: Inventory,
+}
+impl Ticket {
+    pub fn recheck(&self, home: &MaxplayerHome, keys: &Keys) -> Result<(), String> {
+        let pin = enrollment::load(home, &self.subject.offer)?.ok_or(INVALID)?;
+        let root = dir(home, &self.subject);
+        let req = read(&root.join("request"), keys)?;
+        let event = read(&root.join("response"), keys)?;
+        if event.id.to_hex() != self.pass.event_id {
+            return Err(INVALID.into());
+        }
+        let v = authenticate(keys, &pin, &self.subject, self.profile, &req, &event)?;
+        let accept = self
+            .pass
+            .accepted_unsafe_ppm
+            .map(|_| self.pass.event_id.as_str());
+        decision(
+            &v,
+            &self.inventory,
+            &self.pass.event_id,
+            &pin,
+            accept,
+            Timestamp::now().as_secs(),
+        )?;
+        Ok(())
+    }
+}
+
+async fn exchange(
+    client: &Client,
+    keys: &Keys,
+    pin: &Pin,
+    subject: &Subject,
+    profile: Profile,
+    req: &Event,
+    send: bool,
+) -> Result<Event, String> {
+    let reviewer = PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?;
+    if send {
+        let outer = if pin.private {
+            private::wrap(keys, reviewer, req)
+                .await
+                .map_err(|_| INVALID)?
+        } else {
+            req.clone()
+        };
+        let out = client
+            .send_event_to([pin.relay.as_str()], &outer)
+            .await
+            .map_err(|_| PENDING)?;
+        wire::request_refused(&out).map_err(|_| PENDING)?;
+    }
+    let mut lookup = subject.clone();
+    lookup.event = req.id.to_hex();
+    loop {
+        let events = if pin.private {
+            let transport = private::Transport {
+                client,
+                relay: &pin.relay,
+                identity: private::Identity::Buyer(keys),
+                draft: &|_| Err(INVALID.into()),
+                reviewer,
+            };
+            transport.fetch(&lookup, &reviewer).await
+        } else {
+            wire::RelayTransport {
+                client,
+                relay: &pin.relay,
+            }
+            .fetch(&lookup, &reviewer)
+            .await
+        }
+        .map_err(|_| PENDING)?;
+        let mut answer: Option<Event> = None;
+        for event in events {
+            authenticate(keys, pin, subject, profile, req, &event)?;
+            if answer.as_ref().is_some_and(|old| old.id != event.id) {
+                return Err(INVALID.into());
+            }
+            answer = Some(event);
+        }
+        if let Some(event) = answer {
+            return Ok(event);
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+}
+
+pub(crate) async fn check(
+    home: &MaxplayerHome,
+    keys: &Keys,
+    pin: &Pin,
+    subject: &Subject,
+    offer: &OfferView,
+    result: &ResultView,
+    accept: Option<&str>,
+) -> Result<Ticket, String> {
+    subject.validate()?;
+    if offer.author_pubkey != keys.public_key().to_hex()
+        || offer.event_id != pin.job
+        || subject.offer != pin.job
+        || subject.event != result.result_id
+        || subject.commit != result.commit_oid
+    {
+        return Err(INVALID.into());
+    }
+    let profile = if pin.review.enabled(subject.kind, &result.seller_pubkey)? {
+        Profile::Both
+    } else {
+        Profile::Only
+    };
+    let evidence = result.private_evidence.as_ref().ok_or(INVALID)?;
+    if private::is_private(&evidence.offer) != pin.private
+        || evidence.offer.id.to_hex() != pin.job
+        || evidence.result.id.to_hex() != subject.event
+        || evidence.result.pubkey.to_hex() != result.seller_pubkey
+    {
+        return Err(INVALID.into());
+    }
+    let policy = crate::private_content::runtime::Policy::for_evidence(home, evidence)
+        .map_err(|_| INVALID)?;
+    if pin.private && policy.service != pin.reviewer {
+        return Err(INVALID.into());
+    }
+    evidence
+        .validate(&keys.public_key().to_hex(), &policy)
+        .map_err(|_| INVALID)?;
+    let path = dir(home, subject);
+    let request_file = path.join("request");
+    let response_file = path.join("response");
+    let send = !request_file.try_exists().map_err(|_| INVALID)?;
+    if send {
+        if response_file.try_exists().map_err(|_| INVALID)? {
+            return Err(INVALID.into());
+        }
+        let mut draft = if pin.private {
+            private::Request {
+                subject: subject.clone(),
+                offer: evidence.offer.clone(),
+                task_envelope: evidence.task_envelope.clone(),
+                delivery: Some(evidence.clone()),
+                followup: None,
+            }
+            .draft(&pin.reviewer)
+        } else {
+            super::request_draft(subject, &pin.reviewer)
+        }
+        .map_err(|_| INVALID)?;
+        profile.apply(&mut draft)?;
+        let request = crate::gateway::nostr::event_builder(&draft)
+            .map_err(|_| INVALID)?
+            .sign_with_keys(keys)
+            .map_err(|_| INVALID)?;
+        write(&request_file, keys, &request)?;
+    }
+    let req = read(&request_file, keys)?;
+    if req.pubkey != keys.public_key()
+        || private::is_private(&req) != pin.private
+        || Profile::from_request(&req) != Some(profile)
+        || crate::reviewer::validate_request_content(
+            &req,
+            &PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?,
+        )
+        .map_err(|_| INVALID)?
+            != *subject
+    {
+        return Err(INVALID.into());
+    }
+    let deadline = Instant::now() + Duration::from_secs(pin.review.timeout_seconds);
+    let event = if response_file.try_exists().map_err(|_| INVALID)? {
+        read(&response_file, keys)?
+    } else {
+        let client = crate::relay_transport::client(keys.clone());
+        client.automatic_authentication(true);
+        client.add_relay(&pin.relay).await.map_err(|_| PENDING)?;
+        client.connect().await;
+        let answer = timeout_at(
+            deadline,
+            exchange(&client, keys, pin, subject, profile, &req, send),
+        )
+        .await;
+        client.disconnect().await;
+        let event = answer.map_err(|_| PENDING)??;
+        write(&response_file, keys, &event)?;
+        event
+    };
+    let v = authenticate(keys, pin, subject, profile, &req, &event)?;
+    match v.malware {
+        ResultStatus::Detected => return Err(BLOCK.into()),
+        ResultStatus::Incomplete { ref reason } => {
+            return Err(format!(
+                "review: malware incomplete ({reason:?}); delivery held; no override"
+            ));
+        }
+        _ => (),
+    }
+    let inventory =
+        crate::reviewer::malware::buyer_inventory(home, keys, subject, offer, result, deadline)
+            .await
+            .map_err(|_| INVALID)?;
+    let pass = decision(
+        &v,
+        &inventory,
+        &event.id.to_hex(),
+        pin,
+        accept,
+        Timestamp::now().as_secs(),
+    )?;
+    Ok(Ticket {
+        pass,
+        subject: subject.clone(),
+        profile,
+        inventory,
+    })
+}
+
+pub(crate) fn held_status(home: &MaxplayerHome, s: &Subject) -> String {
+    fn get(home: &MaxplayerHome, s: &Subject) -> Result<String, String> {
+        s.validate()?;
+        let pin = enrollment::load(home, &s.offer)?.ok_or(INVALID)?;
+        let keys = Keys::parse(&crate::home::read_secret_key_hex(home).map_err(|_| INVALID)?)
+            .map_err(|_| INVALID)?;
+        let root = dir(home, s);
+        if !root.join("response").try_exists().map_err(|_| INVALID)? {
+            return Ok(PENDING.into());
+        }
+        let req = read(&root.join("request"), &keys)?;
+        let event = read(&root.join("response"), &keys)?;
+        let v = authenticate(
+            &keys,
+            &pin,
+            s,
+            Profile::from_request(&req).ok_or(INVALID)?,
+            &req,
+            &event,
+        )?;
+        Ok(match v.malware {
+            ResultStatus::Detected => BLOCK.into(),
+            ResultStatus::Incomplete { reason } => {
+                format!("review: malware incomplete ({reason:?}); no override")
+            }
+            ResultStatus::Clean { .. } => format!(
+                "review: malware clean; verdict {}; use settlement status for release",
+                event.id
+            ),
+            ResultStatus::Unscanned { coverage } => format!(
+                "review: malware unscanned; {}/{} files scanned; verdict {}; delivery held pending trusted human confirmation",
+                coverage.bytes().filter(|&b| b == b'0').count(),
+                coverage.len(),
+                event.id
+            ),
+        })
+    }
+    get(home, s).unwrap_or_else(|_| INVALID.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::review::{
+        ReviewConfig,
+        scan::{Generation, Prompt, Proof, Reason},
+    };
+
+    #[test]
+    fn prompt_acceptance_cannot_override_malware_or_stale_proof() {
+        let pin = Pin {
+            job: "11".repeat(32),
+            relay: "wss://relay.invalid".into(),
+            reviewer: "22".repeat(32),
+            review: ReviewConfig {
+                require_delivery_malware: true,
+                ..Default::default()
+            },
+            private: false,
+        };
+        let subject = Subject {
+            kind: crate::kinds::JOB_RESULT_KIND,
+            offer: pin.job.clone(),
+            event: "33".repeat(32),
+            commit: None,
+        };
+        let inv = Inventory::inline(&subject, None, "answer").unwrap();
+        let id = "44".repeat(32);
+        let mut v = Verdict {
+            schema: "delivery-scan/1".into(),
+            request: "55".repeat(32),
+            buyer: "66".repeat(32),
+            subject,
+            profile: Profile::Both,
+            malware: ResultStatus::Clean {
+                coverage: "0".into(),
+            },
+            proof: Some(Proof {
+                generation: Generation {
+                    engine: "1.5.5".into(),
+                    definitions: 1,
+                    database_at: 997,
+                    checked_at: 999,
+                },
+                scanned_at: 1000,
+                manifest: inv.digest().into(),
+                files: 1,
+                bytes: inv.bytes(),
+            }),
+            prompt: Some(Prompt {
+                partial: false,
+                unsafe_probability: 0.9,
+            }),
+        };
+        assert!(decision(&v, &inv, &id, &pin, None, 1000).is_err());
+        assert!(decision(&v, &inv, &id, &pin, Some(&id), 1000).is_ok());
+        assert!(decision(&v, &inv, &id, &pin, Some(&id), 1901).is_err());
+        v.prompt = Some(Prompt {
+            partial: true,
+            unsafe_probability: 0.0,
+        });
+        for status in [
+            ResultStatus::Unscanned {
+                coverage: "3".into(),
+            },
+            ResultStatus::Detected,
+            ResultStatus::Incomplete {
+                reason: Reason::Unavailable,
+            },
+            ResultStatus::Clean {
+                coverage: "".into(),
+            },
+        ] {
+            v.malware = status;
+            assert!(decision(&v, &inv, &id, &pin, Some(&id), 1000).is_err());
+        }
+    }
+}

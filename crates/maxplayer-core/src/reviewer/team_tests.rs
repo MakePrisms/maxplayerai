@@ -47,6 +47,7 @@ async fn scenario() {
     let root = dir.path().canonicalize().unwrap();
     let reviewer = Keys::generate();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -186,6 +187,7 @@ async fn attachment_scenario() {
     let root = dir.path().canonicalize().unwrap();
     let reviewer = Keys::generate();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),

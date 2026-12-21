@@ -2,6 +2,12 @@
 //! Relay service and client gates share the signed immutable review contract.
 #[cfg(feature = "wallet")]
 pub mod private;
+#[cfg(feature = "wallet")]
+pub mod scan;
+#[cfg(feature = "wallet")]
+pub(crate) mod enrollment;
+#[cfg(feature = "wallet")]
+pub(crate) mod protected;
 pub mod files;
 pub use files::{FileIssue, FileReason, FileSide};
 #[cfg(feature = "wallet")]
@@ -32,6 +38,8 @@ pub const DEFAULT_REVIEWER_PUBKEY: &str = crate::home::DEFAULT_PRIVACY_SERVICE_P
 pub struct ReviewConfig {
     pub seller_offer: bool,
     pub buyer_delivery: bool,
+    /// Opt in at posting time. Changes never downgrade an existing job.
+    pub require_delivery_malware: bool,
     pub skip_buyer_pubkeys: Vec<String>,
     pub skip_seller_pubkeys: Vec<String>,
     /// Permit only the opaque-file gap, never skip a provider check.
@@ -53,6 +61,7 @@ impl Default for ReviewConfig {
         Self {
             seller_offer: true,
             buyer_delivery: true,
+            require_delivery_malware: false,
             skip_buyer_pubkeys: vec![],
             skip_seller_pubkeys: vec![],
             trust_binary_seller_pubkeys: vec![],
@@ -788,6 +797,9 @@ pub async fn check_buyer_detailed(
     accept_review_verdict: Option<&str>,
 ) -> Result<Option<Pass>, String> {
     validate_accept_review_verdict(accept_review_verdict)?;
+    if enrollment::load(home, &subject.offer)?.is_some(){
+        return Err("review: protected delivery requires acceptance-time verification".into());
+    }
     let recorded = recorded_acceptance(home, subject)?;
     let accepted_verdict = accept_review_verdict.or(recorded.as_deref());
     if !home.config.review.enabled(subject.kind, counterparty)? {
@@ -1931,6 +1943,7 @@ pub async fn protect_job_view(
     let keys = crate::home::read_secret_key_hex(home)
         .ok()
         .and_then(|s| nostr_sdk::Keys::parse(&s).ok());
+    let protected = !matches!(enrollment::load(home, &view.job_id),Ok(None));
     let mut attempted = false;
     for result in &mut view.results {
         let subject = Subject {
@@ -1943,11 +1956,14 @@ pub async fn protect_job_view(
             .config
             .review
             .enabled(JOB_RESULT_KIND, &result.seller_pubkey);
-        if enabled == Ok(false) {
+        if !protected && enabled == Ok(false) {
             states.insert(result.result_id.clone(), "disabled".into());
             continue;
         }
-        let decision = if !attempted && awarded_seller == Some(result.seller_pubkey.as_str()) {
+        let decision = if protected {
+            // Status reads must not launch reviews or release unaccepted seller data.
+            Err(protected::held_status(home, &subject))
+        } else if !attempted && awarded_seller == Some(result.seller_pubkey.as_str()) {
             attempted = true;
             // A non-passing check that just ran (another get_job poll, or one still in
             // flight) is reused instead of re-run: a fresh request per poll burned the
