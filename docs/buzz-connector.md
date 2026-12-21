@@ -82,6 +82,9 @@ Keep credentials between user and registration service. No handoff means no link
 
 ## Manual offline seat gate
 
+This is an isolated engineering lab, not an installation or activation step
+for [existing CLI-managed sellers](buzz-sandbox.md).
+
 Ignored Linux test only, **not run by the command above**. Use a disposable, disconnected
 VM with external 30-minute teardown watchdog as non-root with local Docker at `/usr/bin/docker`, registered `runsc`, executable
 `/tmp`, and cached Rust dependencies. Limit the disposable workspace filesystem

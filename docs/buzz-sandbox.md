@@ -20,8 +20,32 @@ Use a restricted, rate-limited provider with an operator-approved spend cap.
 Three turns is not a dollar cap. The CLI verifies the local descriptor, not
 the provider account limit. Confirm permission for the content service to
 read signed messages and for the model provider to process workspace context.
-Do not put secrets in the stream. Existing [deployment requirements](buzz-runtime-beta.md#existing-owner-pilot-branch-only-not-cleared-for-live-use)
-still apply. A successful build does not establish live containment.
+Do not put secrets in the stream.
+
+## Existing seller only
+
+Use the installed seller, existing Docker/runsc network, provider proxy and
+Buzz enrollment. Do not provision a VM, install a local model, change host
+networking or start another seller. The manual lab in buzz-connector.md and
+the hand-written grants in buzz-runtime-beta.md are not steps in this flow.
+
+Before switching, verify owner eligibility, membership, disclosures, operator
+consent, provider restrictions and spend cap, and a working rollback. Verify
+the configured endpoint, credential containment and network isolation on
+this seller. Confirm the existing runner can cancel work and release its
+container, workspace, proxy access and capacity. Reuse applicable evidence;
+a successful ordinary job alone does not demonstrate cancellation. If a
+control is missing, leave the route off and report that control.
+
+For supervised owner validation only, use non-sensitive tasks. Check the
+hosted mention, consent reply and thread targeting below. Verify in-flight
+revocation separately during an authorized window: revoke during a harmless
+task, check that no answer is published after cancellation, and verify
+cleanup and normal seller availability. Do not open access to other users.
+Stop and restore the original route if any check fails. CI alone does not
+establish live containment.
+
+## Enable
 
 Drain and stop this seller and its foreground listeners before switching.
 Set SELLER_HOME to its existing private directory and COMMUNITY to the slug.

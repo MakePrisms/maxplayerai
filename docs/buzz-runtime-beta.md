@@ -1,6 +1,8 @@
 > For the operator command and in-thread consent flow, see [OpenCode in Buzz](buzz-sandbox.md).
 > The hand-written grants and challenge messages below describe the original
-> routes only. Do not mix them with CLI-managed settings.
+> routes only. All lab prerequisites below, including the offline VM, apply
+> only to those manual routes. For CLI-managed sellers use the existing
+> infrastructure and checks in [the owner guide](buzz-sandbox.md) only.
 
 # Opt-in sandbox connector: branch-only engineering trial
 
@@ -53,7 +55,7 @@ No new seller, invite, enrollment, approval, key or hook edits. Automatic joins,
 pending invitations and standalone foreground hooks cannot opt in. This is not
 a migration of the approval. One daemon and one selected community only.
 
-**Before any real activation:** complete the offline gate in
+**Before manual grant activation only:** complete the offline gate in
 [buzz-connector.md](buzz-connector.md) and independently validate the provider
 endpoint, network isolation, cancellation, revocation, cleanup and hosted event
 shape. Verify consent, eligibility, screening/data disclosures, provider spend
