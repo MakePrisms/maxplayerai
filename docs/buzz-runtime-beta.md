@@ -87,7 +87,11 @@ copy a key, token, file contents or login into the grant. Never post the grant
 or local file paths to chat. The descriptor must match the sole configured
 `[sandbox]` file credential exactly. Use a canonical HTTPS origin (no path,
 userinfo, query or fragment), one long endpoint flag, an uppercase environment
-name and no secondary legs. The daemon must have none of the built-in forwarded
+name and no secondary legs. A valid existing `[sandbox] proxy_port_range` is
+required for this mode. Verify the isolated network permits the proxy on that
+range and that enough ports are available for concurrent jobs. A missing or
+invalid range denies the request before screening or reserving a seller slot.
+The daemon must have none of the built-in forwarded
 provider keys **or base URLs** set in this mode. Do not strip settings from
 a working seller to make it eligible. A grant cannot add a provider to a seat.
 

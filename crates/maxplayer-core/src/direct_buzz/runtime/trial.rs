@@ -198,6 +198,11 @@ fn policy(
     let p = SandboxPolicy::from_config(Some(sandbox)).ok()?;
     p.docker_image()?;
     let network = p.sandbox_network()?;
+    // The network holder only opens the configured proxy range. Without it the
+    // runner would fail after screening and reserving capacity for a file-backed job.
+    if approved.is_some() {
+        p.proxy_ports()?;
+    }
     if matches!(network, "none" | "host" | "bridge" | "default")
         || !network
             .as_bytes()
@@ -573,6 +578,11 @@ network = "isolated-lab"
         .push(file.clone());
     assert!(policy(&pinned, &buyer, None).is_none());
     assert!(policy(&cfg, &buyer, Some(&file)).is_none());
+    for ports in [None, Some("  "), Some("49300-49200")] {
+        pinned.sandbox.as_mut().unwrap().proxy_port_range = ports.map(str::to_owned);
+        assert!(policy(&pinned, &buyer, Some(&file)).is_none());
+    }
+    pinned.sandbox.as_mut().unwrap().proxy_port_range = Some("49200-49299".into());
     // Never mutate the test process environment: ambient credentials deliberately block this mode.
     let clean = seller_exec::FORWARDED_AGENT_ENV
         .iter()
