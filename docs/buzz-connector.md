@@ -28,6 +28,30 @@ Native [offers and awards](protocol-v1.md), [session settlement](specs/session-j
 and [direct hook replies](direct-buzz-seller.md) are not modified. No 3401, 3405, 3406
 or buyer key is fabricated. This experiment does not produce a real marketplace job.
 
+## Signup notice (offline only)
+
+[Signup fixture](../crates/maxplayer-core/src/direct_buzz/connector/signup.rs) uses disposable
+keys. It signs an empty 41010 with one peer and a unique client tag. Only an accepted
+`/events` receipt for that command with a canonical `response:` channel ID, plus pinned
+relay-signed private DM metadata (39000) and roster (39002) agreeing on the exact pair,
+allows signing a fixed kind 9 to that channel. The static https://maxplayer.ai/ URL conveys
+no identity or credentials. This is channel chat, not end-to-end encrypted signup. Nothing
+is sent. No task, public fallback, account lookup, account link or work authorization.
+
+Before even opening a DM (which can create or unhide a conversation), independently verify
+the source, current hosted community/stream access and permission to contact that user.
+Require opt-in, deduplication and rate limits. The successful HTTP transport and latest
+snapshots from that same community are fixtures; verify them and recheck permission before
+sending, then require an exact delivery receipt.
+
+Reuse [registration](../crates/maxplayer-registration/README.md) for verified email and
+legal versions. Its NIP-98 request and confirmation authenticate the signing key, **not**
+a separate Buzz identity. Buzz app’s credential service (`policy.rs::nip98`) restricts
+HTTP signing to the community origin. Do not export keys or relax that restriction.
+First prove a trusted, user-approved handoff binding the exact Buzz key, community and
+verified account to a one-use expiring challenge with explicit purpose and audience.
+Keep credentials between user and registration service. No handoff means no link.
+
 ## What must be proved next
 
 - **Registration:** test accounts only. No account link from a forwarded phrase, DM link,

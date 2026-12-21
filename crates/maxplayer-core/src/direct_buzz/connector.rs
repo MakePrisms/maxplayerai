@@ -5,6 +5,7 @@ use rusqlite::Connection;
 mod access;
 mod execution;
 mod ledger;
+mod signup;
 
 const CAP: u32 = 3;
 const ROOM: &str = "cb981fa2-a6db-4970-a9a0-9d5c5528c61b";
