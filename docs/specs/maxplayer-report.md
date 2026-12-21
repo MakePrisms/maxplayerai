@@ -353,6 +353,16 @@ The §3 v1 payload, with:
   same way §10 groups by signature: one thread per fingerprint, repeats posted into it, a burst
   flag at ≥ 5 per hour. Reports from `team_keys` are not counted separately here: they are the
   point of this feature.
+- **One thread per job across sources.** A single failed job can arrive three ways: the seller's
+  auto report, the buyer's report (§9) and the relay alert (§10). They have different
+  fingerprints (the seller sees `execution_failed` in `serve`; the buyer sees, say,
+  `relay_timeout` in `get_job`), so fingerprint grouping alone would open separate threads. Triage keeps
+  one index from the **full** job id (offer event id) to thread, shared by the report fetch and
+  the alert job, kept 14 days. The first source to name a job opens the thread; later reports or
+  incidents for that job are posted into it and queued for the investigator only as extra
+  evidence on the same item, not as a new item. Lookup order: job id, then fingerprint, then the
+  §10 signature. Different jobs hitting the same bug still meet at the investigator's duplicate
+  check (open issue or PR), as today.
 - The same untrusted-input rule applies (§7). Log lines can carry text that a buyer or an agent
   wrote, so they can start an investigation but never a merge, deploy, spend or config change.
 
