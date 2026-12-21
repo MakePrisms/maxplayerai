@@ -421,16 +421,32 @@ impl Backend for Live {
             "Answer this free Buzz task in the current isolated workspace. Do not expose secrets. Reply only with MAXPLAYER-ANSWER-V1 followed by a space and at most 4076 UTF-8 bytes. User task:\n{task}"
         );
         let identity = DeliveryAgentIdentity::for_seller(&self.seller);
-        let report = timeout(
+        let outcome = timeout(
             Duration::from_secs(duration),
             seller_exec::run_agent_job_with_env(
                 &argv, &sandbox, &prompt, dir, &identity, deadline, None,
             ),
         )
-        .await
-        .ok()?
-        .ok()?;
-        marked_inline_answer(report.last_agent_message.as_deref()?).map(str::to_owned)
+        .await;
+        // Keep error categories for the operator, never provider text or prompts.
+        use seller_exec::ExecError;
+        let reason = match outcome {
+            Err(_) | Ok(Err(ExecError::DeadlineExceeded)) => "timeout",
+            Ok(Err(ExecError::Agent(_))) => "agent_or_launch",
+            Ok(Err(ExecError::Policy(_))) => "policy",
+            Ok(Err(ExecError::Config(_))) => "configuration",
+            Ok(Err(ExecError::ProbeIdle { .. })) => "idle",
+            Ok(Err(ExecError::AcpRequired)) => "acp_required",
+            Ok(Ok(report)) => match report.last_agent_message.as_deref() {
+                None => "missing_answer",
+                Some(message) => match marked_inline_answer(message) {
+                    Some(answer) => return Some(answer.to_owned()),
+                    None => "invalid_answer_marker",
+                },
+            },
+        };
+        eprintln!("Buzz OpenCode: run_failed={reason}");
+        None
     }
 }
 
@@ -518,6 +534,33 @@ struct Workspace {
     // At most two previously acknowledged user/answer pairs. Never reopen on reconnect.
     history: Vec<(String, String)>,
     last: Instant,
+}
+
+impl Workspace {
+    fn new(home: &Path, scope: String) -> Result<Self> {
+        // With systemd PrivateTmp the daemon's /tmp is invisible to dockerd.
+        // Keep the runner layout inside one private, disposable session root.
+        // Only the leaf is mounted read-write; resolver and capture stay outside.
+        let home = home.canonicalize().map_err(|_| STORAGE)?;
+        let root = tempfile::Builder::new()
+            .prefix(".buzz-session-")
+            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .tempdir_in(home)
+            .map_err(|_| STORAGE)?;
+        let jobs = root.path().join("seller-jobs");
+        std::fs::create_dir(&jobs).map_err(|_| STORAGE)?;
+        let dir = tempfile::Builder::new()
+            .prefix("buzz-")
+            .tempdir_in(jobs)
+            .map_err(|_| STORAGE)?;
+        Ok(Self {
+            scope,
+            history: Vec::new(),
+            last: Instant::now(),
+            dir,
+            _parent: root,
+        })
+    }
 }
 
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
@@ -748,18 +791,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             continue;
         };
         if turn == 1 {
-            let root = tempfile::tempdir().map_err(|_| STORAGE)?;
-            let dir = tempfile::Builder::new()
-                .prefix("buzz-")
-                .tempdir_in(root.path())
-                .map_err(|_| STORAGE)?;
-            workspace = Some(Workspace {
-                scope,
-                history: Vec::new(),
-                last: Instant::now(),
-                dir,
-                _parent: root,
-            });
+            workspace = Some(Workspace::new(&seller.home, scope)?);
         }
         let w = workspace.as_mut().ok_or(STORAGE)?;
         let dir = w.dir.path();

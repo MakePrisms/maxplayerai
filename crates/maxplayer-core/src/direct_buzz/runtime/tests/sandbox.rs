@@ -358,6 +358,14 @@ async fn scenario(case: Case, owner_pilot: bool) {
             _ => 2,
         }
     );
+    if gate.calls.get() > 0 {
+        let path = gate.path.borrow();
+        let jobs = path.parent().unwrap();
+        assert_eq!(jobs.file_name().unwrap(), "seller-jobs");
+        let root = jobs.parent().unwrap();
+        assert_eq!(root.parent().unwrap(), home.path().canonicalize().unwrap());
+        assert!(!root.exists(), "session files survived teardown");
+    }
     assert!(!gate.path.borrow().exists());
     let db = Connection::open(home.path().join("buzz-connector.sqlite3")).unwrap();
     let (total, delivered): (u32, u32) = db
