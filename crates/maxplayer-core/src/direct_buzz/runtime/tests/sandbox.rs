@@ -79,6 +79,15 @@ impl trial::Backend for Fixture {
             return std::future::pending().await;
         }
         let f = dir.join("example");
+        let task = if let Some((history, current)) = task.split_once("\nCurrent user request: ") {
+            assert!(history.contains(r#"["one","saved"]"#));
+            if self.calls.get() >= 3 {
+                assert!(history.contains(r#"["two","updated"]"#));
+            }
+            current
+        } else {
+            task
+        };
         match task {
             "one" => {
                 std::fs::write(&f, "a").unwrap();
@@ -384,7 +393,12 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             if owner_pilot && i == 1 {
                 tags.push(&intent);
             }
-            event = desktop(&user, &format!("job {challenge} {task}"), tags);
+            let prompt = if continuous {
+                task.to_owned()
+            } else {
+                format!("job {challenge} {task}")
+            };
+            event = desktop(&user, &prompt, tags);
         }
         if matches!(case, Case::BlockInput | Case::BlockOutput | Case::Pass) {
             b.close(None).await.unwrap();
