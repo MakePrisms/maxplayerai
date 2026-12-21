@@ -364,8 +364,14 @@ if (!/cmp "dist\/\$ASSET" "dist-recheck\/\$ASSET"/.test(mintCode)) {
 if (/continue-on-error|\|\|\s*true/.test(mintCode) || /^\s+if:\s*(false|\$\{\{\s*false)/m.test(mintCode)) {
   fail("job 'build-mint' can swallow a failed step (continue-on-error, '|| true' or a disabled step)");
 }
-if (!/apt-get install[^\n]*\bprotobuf-compiler\b/.test(mintCode) || !/brew install[^\n]*\bprotobuf\b/.test(mintCode)) {
+// darwin: the pinned official release zip (Homebrew builds protobuf from source on Intel macs), and
+// it must be checked against its sha256 before it runs.
+if (!/apt-get install[^\n]*\bprotobuf-compiler\b/.test(mintCode) ||
+    !/github\.com\/protocolbuffers\/protobuf\/releases\/download\//.test(mintCode)) {
   fail("job 'build-mint' does not install protoc on both linux and darwin — cdk's mint signatory cannot build without it");
+}
+if (!/shasum -a 256 -c -/.test(mintCode)) {
+  fail("job 'build-mint' downloads protoc for darwin without checking its sha256");
 }
 // protoc belongs to the mint build only. Anywhere else it would be a sign the root graph (which builds
 // `maxplayer`) started needing it — the very leak the mint's own workspace exists to prevent.

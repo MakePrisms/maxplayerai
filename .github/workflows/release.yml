@@ -152,8 +152,15 @@ jobs:
       # contents. Installing GNU tar keeps ONE archive format across every platform; the alternative —
       # per-platform tar flags — would leave each platform with its own archive semantics, which looks
       # like a fix while reducing the determinism guarantee to same-platform-only.
+      #
+      # HOMEBREW_NO_INSTALL_UPGRADE: the macOS images ship gnu-tar 1.35 already, and without this brew
+      # "upgrades" it to formula revision 1.35_1 (same tar) — which on macos-15-intel, with no bottles
+      # (Homebrew Tier 3), is a ./configure && make from source on every release (~2.5 min on rc3).
+      # An image without gnu-tar still gets it installed.
       - name: Install GNU tar (darwin)
         if: matrix.kind == 'darwin'
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
           brew install gnu-tar
           command -v gtar >/dev/null || { echo "gnu-tar installed but gtar is not on PATH" >&2; exit 1; }
@@ -305,12 +312,39 @@ jobs:
         if: matrix.kind == 'linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools protobuf-compiler
 
-      # GNU tar for the same deterministic-archive reason as the `maxplayer` build above.
-      - name: Install protoc and GNU tar (darwin)
+      # protoc from the official protobuf release, not Homebrew. Homebrew ships no Intel-mac bottles
+      # (Tier 3), so `brew install protobuf` on macos-15-intel compiled cmake, abseil and protobuf from
+      # source: 34 of the 0.8.7-rc3 release's 72 minutes, with every later job waiting on it. The
+      # release zip is a self-contained protoc (its well-known-type .protos ride along in include/,
+      # which protoc finds next to its own bin/), pinned by version AND sha256. 37.0 is the version
+      # Homebrew installed for rc3, so the generated code is the same. protoc is a build tool only;
+      # the otool check below still holds the mint to base-OS dylibs.
+      - name: Install protoc (darwin)
         if: matrix.kind == 'darwin'
+        env:
+          PROTOC_VERSION: '37.0'
+          TARGET: ${{ matrix.target }}
         run: |
-          brew install protobuf gnu-tar
-          command -v protoc >/dev/null || { echo "protobuf installed but protoc is not on PATH" >&2; exit 1; }
+          case "$TARGET" in
+            x86_64-apple-darwin)  zip="protoc-$PROTOC_VERSION-osx-x86_64.zip";  sha=2ae4e1a0ca71e5739b744671869cce9fde774191d49da2fe88a945c2f8429cea ;;
+            aarch64-apple-darwin) zip="protoc-$PROTOC_VERSION-osx-aarch_64.zip"; sha=72926acc267c6da43ae81b8d1ba099c700a6a453d517e44ee12980f05cd59be5 ;;
+            *) echo "no pinned protoc for $TARGET — add its release zip and sha256 here" >&2; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$zip"
+          echo "$sha  $RUNNER_TEMP/$zip" | shasum -a 256 -c -
+          unzip -q -o "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
+
+      # GNU tar for the same deterministic-archive reason as the `maxplayer` build above (see there for
+      # HOMEBREW_NO_INSTALL_UPGRADE).
+      - name: Install GNU tar (darwin)
+        if: matrix.kind == 'darwin'
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        run: |
+          brew install gnu-tar
           command -v gtar >/dev/null || { echo "gnu-tar installed but gtar is not on PATH" >&2; exit 1; }
           echo "TAR=gtar" >> "$GITHUB_ENV"
 
