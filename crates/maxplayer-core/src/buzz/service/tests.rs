@@ -492,6 +492,33 @@ async fn an_answer_survives_a_dropped_connection_and_is_posted_once() {
 }
 
 #[tokio::test]
+async fn a_message_seen_again_after_a_reconnect_is_not_answered_again() {
+    local(async {
+        let mut w = World::new().await;
+        let empty = w.say(&w.known(), "@maxie", None);
+        assert_eq!(w.reply(&empty, 1).await, EMPTY);
+        let stranger = w.say(&Keys::generate(), "@maxie hello", None);
+        w.reply(&stranger, 1).await;
+        w.session = Task(spawn_local(async {}));
+        until(|| {
+            w.relay
+                .inbox
+                .borrow()
+                .as_ref()
+                .is_none_or(|tx| tx.is_closed())
+        })
+        .await;
+        w.room.link.send_replace(None);
+        w.session = connect(&w.relay, &w.room, w.authority.public_key());
+        w.ready().await;
+        quiet().await;
+        assert_eq!(w.replies(&empty).len(), 1);
+        assert_eq!(w.replies(&stranger).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn nothing_is_posted_after_removal() {
     local(async {
         let w = World::new().await;
