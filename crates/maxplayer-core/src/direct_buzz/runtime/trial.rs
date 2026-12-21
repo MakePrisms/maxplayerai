@@ -33,6 +33,8 @@ pub(super) struct Grant {
     issued: u64,
     expires: u64,
     allow_free_sandbox_and_screening: bool,
+    // Operator-approved metadata only. Never read a key or construct a policy from the grant.
+    opencode_file_credential: Option<crate::home::FileCredential>,
     #[serde(skip)]
     bytes: Vec<u8>,
 }
@@ -99,9 +101,9 @@ impl Seller {
 
 #[async_trait::async_trait(?Send)]
 pub(super) trait Backend {
-    fn admits(&self, buyer: &str) -> bool;
-    fn acquire(&self, buyer: &str) -> Option<Lease>;
-    async fn run(&self, dir: &Path, task: &str) -> Option<String>;
+    fn admits(&self, grant: &Grant) -> bool;
+    fn acquire(&self, grant: &Grant) -> Option<Lease>;
+    async fn run(&self, grant: &Grant, dir: &Path, task: &str) -> Option<String>;
 }
 
 pub(super) struct Live {
@@ -127,7 +129,45 @@ impl Gate {
     }
 }
 
-fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPolicy> {
+// Existing no-file trials retain their built-in provider policy. File mode is exclusive:
+// the runner must not silently add built-in provider variables or another proxy route.
+fn approved_provider(
+    files: &[crate::home::FileCredential],
+    approved: Option<&crate::home::FileCredential>,
+    ambient: impl Fn(&str) -> bool,
+) -> bool {
+    let ([file], Some(pin)) = (files, approved) else {
+        return files.is_empty() && approved.is_none();
+    };
+    if file != pin
+        || !file.legs.is_empty()
+        || seller_exec::FORWARDED_AGENT_ENV
+            .iter()
+            .any(|name| ambient(name))
+        || !file.env.starts_with(|c: char| c.is_ascii_uppercase())
+        || !file
+            .env
+            .bytes()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
+        || !matches!(file.endpoint_args.as_slice(), [flag] if flag.starts_with("--")
+            && flag.len() > 2 && flag[2..].bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+    {
+        return false;
+    }
+    // Require an HTTPS origin, not an arbitrary URL, userinfo, query or secondary leg.
+    reqwest::Url::parse(&file.upstream).is_ok_and(|u| {
+        u.scheme() == "https"
+            && u.host_str().is_some()
+            && file.upstream.strip_suffix('/').unwrap_or(&file.upstream)
+                == u.origin().ascii_serialization()
+    })
+}
+
+fn policy(
+    cfg: &crate::home::MaxplayerConfig,
+    buyer: &str,
+    approved: Option<&crate::home::FileCredential>,
+) -> Option<SandboxPolicy> {
     let seller = cfg.seller.as_ref()?;
     let sandbox = cfg.sandbox.as_ref()?;
     if !cfg.review.buzz_messages
@@ -142,7 +182,9 @@ fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPoli
         || sandbox.runtime.as_deref() != Some("runsc")
         || !sandbox.held_tools.is_empty()
         || !sandbox.mcp_tools.is_empty()
-        || !sandbox.file_credentials.is_empty()
+        || !approved_provider(&sandbox.file_credentials, approved, |name| {
+            std::env::var_os(name).is_some()
+        })
         || sandbox.codex_chatgpt.is_some()
         || !sandbox.forward_env.is_empty()
     {
@@ -167,21 +209,26 @@ fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPoli
 
 #[async_trait::async_trait(?Send)]
 impl Backend for Live {
-    fn admits(&self, buyer: &str) -> bool {
+    fn admits(&self, grant: &Grant) -> bool {
         !self.drain.is_requested()
             && seller_exec::job_identity().0 != 0
-            && buyer != self.seller
-            && policy(&self.config, buyer).is_some()
+            && grant.buyer != self.seller
+            && policy(
+                &self.config,
+                &grant.buyer,
+                grant.opencode_file_credential.as_ref(),
+            )
+            .is_some()
             && self.roster.dispatch_acp(Some("opencode")).is_some()
     }
-    fn acquire(&self, buyer: &str) -> Option<Lease> {
-        if !self.admits(buyer) {
+    fn acquire(&self, grant: &Grant) -> Option<Lease> {
+        if !self.admits(grant) {
             return None;
         }
         self.slots.enter(&self.drain)
     }
 
-    async fn run(&self, dir: &Path, task: &str) -> Option<String> {
+    async fn run(&self, grant: &Grant, dir: &Path, task: &str) -> Option<String> {
         if self.drain.is_requested() {
             return None;
         }
@@ -191,7 +238,11 @@ impl Backend for Live {
             .agent
             .argv
             .clone();
-        let sandbox = SandboxPolicy::from_config(self.config.sandbox.as_ref()).ok()?;
+        let sandbox = policy(
+            &self.config,
+            &grant.buyer,
+            grant.opencode_file_credential.as_ref(),
+        )?;
         let duration = self
             .config
             .seller
@@ -289,7 +340,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     if g.seller != s.signer.public_key_hex()
         || g.relay_key != s.authority.to_hex()
         || !g.current(&seller.home)
-        || !backend.admits(&g.buyer)
+        || !backend.admits(g)
         || !seller.hook.is_empty()
     {
         return Err(REFUSED);
@@ -381,7 +432,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             }
             continue;
         }
-        if !admin || !buyer || author != g.buyer || !backend.admits(&author) {
+        if !admin || !buyer || author != g.buyer || !backend.admits(g) {
             continue;
         }
         let Some(task) = command
@@ -436,7 +487,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         {
             return Err(REFUSED);
         }
-        let Some(_lease) = backend.acquire(&author) else {
+        let Some(_lease) = backend.acquire(g) else {
             workspace = None;
             continue;
         };
@@ -458,7 +509,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             return Err(STORAGE);
         }
-        let Some(text) = pump(s, backend.run(dir, task)).await? else {
+        let Some(text) = pump(s, backend.run(g, dir, task)).await? else {
             workspace = None;
             continue;
         };
@@ -506,13 +557,36 @@ network = "isolated-lab"
 "#
     ))
     .unwrap();
-    assert!(policy(&cfg, &buyer).is_some());
-    assert!(policy(&cfg, "foreign").is_none());
+    assert!(policy(&cfg, &buyer, None).is_some());
+    let mut pinned = cfg.clone();
+    let file = example_provider();
+    pinned
+        .sandbox
+        .as_mut()
+        .unwrap()
+        .file_credentials
+        .push(file.clone());
+    assert!(policy(&pinned, &buyer, None).is_none());
+    assert!(policy(&cfg, &buyer, Some(&file)).is_none());
+    // Never mutate the test process environment: ambient credentials deliberately block this mode.
+    let clean = seller_exec::FORWARDED_AGENT_ENV
+        .iter()
+        .all(|k| std::env::var_os(k).is_none());
+    assert_eq!(policy(&pinned, &buyer, Some(&file)).is_some(), clean);
+    assert!(policy(&pinned, "foreign", Some(&file)).is_none());
+    pinned
+        .sandbox
+        .as_mut()
+        .unwrap()
+        .forward_env
+        .push("OTHER_KEY".into());
+    assert!(policy(&pinned, &buyer, Some(&file)).is_none());
+    assert!(policy(&cfg, "foreign", None).is_none());
     macro_rules! reject {
         ($field:ident.$key:ident=$value:expr) => {{
             let mut c = cfg.clone();
             c.$field.as_mut().unwrap().$key = $value;
-            assert!(policy(&c, &buyer).is_none());
+            assert!(policy(&c, &buyer, None).is_none());
         }};
     }
     reject!(seller.rate_sats = 1);
@@ -523,8 +597,62 @@ network = "isolated-lab"
     reject!(sandbox.forward_env = vec!["TEST".into()]);
     let mut c = cfg.clone();
     c.sandbox = None;
-    assert!(policy(&c, &buyer).is_none());
+    assert!(policy(&c, &buyer, None).is_none());
     let mut c = cfg;
     c.review.buzz_messages = false;
-    assert!(policy(&c, &buyer).is_none());
+    assert!(policy(&c, &buyer, None).is_none());
+}
+
+#[test]
+fn file_credential_requires_an_exact_exclusive_provider_grant() {
+    let file = example_provider();
+    let allows =
+        |files: &[crate::home::FileCredential], pin| approved_provider(files, pin, |_| false);
+    let one = std::slice::from_ref(&file);
+    assert!(allows(one, Some(&file)));
+    assert!(!allows(one, None));
+    assert!(!allows(&[], Some(&file)));
+    assert!(!allows(&[file.clone(), file.clone()], Some(&file)));
+    assert!(!approved_provider(one, Some(&file), |n| n == "OPENAI_API_KEY"));
+    for (k, v) in [
+        ("path", json!("/lab/other.json")),
+        ("field", json!("refresh_token")),
+        ("env", json!("OTHER_KEY")),
+        ("upstream", json!("https://other.example")),
+        ("endpoint_args", json!(["--other"])),
+    ] {
+        let mut changed = serde_json::to_value(&file).unwrap();
+        changed[k] = v;
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(!approved_provider(one, Some(&changed), |_| false));
+    }
+    for (k, v) in [
+        (
+            "legs",
+            json!([{"upstream":"https://other.example","endpoint_args":["--other"]}]),
+        ),
+        ("upstream", json!("http://provider.example")),
+        ("upstream", json!("https://name@provider.example")),
+        ("upstream", json!("https://provider.example/?q=1")),
+        ("env", json!("NAME=value")),
+        ("endpoint_args", json!(["--endpoint", "--extra"])),
+    ] {
+        let mut changed = serde_json::to_value(&file).unwrap();
+        changed[k] = v;
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(!approved_provider(
+            std::slice::from_ref(&changed),
+            Some(&changed),
+            |_| false
+        ));
+    }
+}
+
+#[cfg(test)]
+fn example_provider() -> crate::home::FileCredential {
+    serde_json::from_value(json!({
+        "path":"/lab/provider.json","field":"api_key","env":"LAB_KEY",
+        "upstream":"https://provider.example","endpoint_args":["--endpoint"]
+    }))
+    .unwrap()
 }

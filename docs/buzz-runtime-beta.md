@@ -4,7 +4,7 @@ Design for a regular Linux wallet+ACP daemon binary. Not a release or permission
 
 - Explicit manual daemon approval selector sandbox:opencode only, never automatic onboarding or foreground hooks. One private operator grant file pins seller, relay key, slug, policy, stream, one admin, one disposable allowlisted buyer, random one-time trial identifier and <=1h validity. No fallback on missing or invalid grant. Never upgrade existing hooks. Do not turn a chat message into registration: both participants pre-vetted and opted in out of band; only test accounts. File deletion or change revokes.
 - After connect, require explicit fresh signed stream commands from pinned current admin and buyer authorizing free sandbox execution and external screening for this exact trial; reset on reconnect. Re-query pinned community and stream rosters before admission and release. Trust local authenticated relay for origin in this trial only, not independent proof. Require signed single-target mention with trial ID prefix on each request for replay/domain separation. No bare requests in this trial.
-- Use existing seller free-job and targeted buyer policy, healthy configured opencode ACP seat and real shared slot/drain gate. Only Docker runsc with configured isolated seller network and existing credential containment. Reject host/extra tools/file credentials or private memory; no wallet or home in workspace. No new provider setup. One workspace cap, tempdir scoped to buyer, seller, thread, community and stream. No workspace recovery on reconnect. 300s max compute, three turns, 900s idle. Prevent work displacing a held slot.
+- Use existing seller free-job and targeted buyer policy, healthy configured opencode ACP seat and real shared slot/drain gate. Only Docker runsc with configured isolated seller network and existing credential containment. Reject host execution, extra tools, unapproved credentials or private memory; no wallet or home in workspace. No new provider setup. One workspace cap, tempdir scoped to buyer, seller, thread, community and stream. No workspace recovery on reconnect. 300s max compute, three turns, 900s idle. Prevent work displacing a held slot.
 - Keep RC3 hourly budget/replay and mandatory encrypted input and exact signed output screening. One durable SQLite connector ledger across communities, strict parent and root, no retry if uncertain. Stage before publish, mark seller-reported only on exact positive ACK; no reputation/statistics. Only this route can execute a connector mention. Test with synthetic events, local relay and injected runner; actual sandbox proof remains a separate prerequisite. No production rollout.
 
 ## Narrowed safety contract (takes precedence)
@@ -32,9 +32,9 @@ to make a host pass.
   explicitly enabled and pinned. The disposable trial has its own three-turn and
   900-second idle ceilings. The configured shorter job deadline still applies.
 - Docker mode, explicit runtime `runsc`, dedicated configured seller network
-  (not host/bridge/default/none). No extra environment forwarding, file
-  credentials, held tools, MCP tools or host account login. Existing built-in
-  provider credentials use the standard seller containment path. No seller
+  (not host/bridge/default/none). No extra environment forwarding,
+  held tools, MCP tools or host account login. Without file credentials, existing
+  built-in provider credentials use the standard seller containment path. No seller
   memory injection. The workload is **not** the disconnected #1705 proof image.
 - A separate disposable home and seller enrollment for any hosted trial. Bind only
   test accounts already verified and consented outside this flow. Check applicable
@@ -65,6 +65,41 @@ operator's test-only allowlist, not evidence of marketplace account registration
   "allow_free_sandbox_and_screening": true
 }
 ```
+
+### Optional: one contained OpenCode provider
+
+Omitting `opencode_file_credential` still rejects **all** file entries. For a
+dedicated test seat with exactly one model-provider file entry, the operator
+may add this member to the private grant (illustrative metadata only):
+
+```json
+"opencode_file_credential": {
+  "path": "/lab/provider.json",
+  "field": "api_key",
+  "env": "LAB_KEY",
+  "upstream": "https://provider.example",
+  "endpoint_args": ["--endpoint"]
+}
+```
+
+Review the trusted OpenCode launch command and provider locally first. Never
+copy a key, token, file contents or login into the grant. Never post the grant
+or local file paths to chat. The descriptor must match the sole configured
+`[sandbox]` file credential exactly. Use a canonical HTTPS origin (no path,
+userinfo, query or fragment), one long endpoint flag, an uppercase environment
+name and no secondary legs. The daemon must have none of the built-in forwarded
+provider keys **or base URLs** set in this mode. Do not strip settings from
+a working seller to make it eligible. A grant cannot add a provider to a seat.
+
+The pin identifies a configuration, not the file contents: normal key rotation
+at that path still works. The existing seller runner reads the host file and
+starts a per-job proxy; only its placeholder and endpoint go to the container.
+This authorizes provider usage, potentially billable even for a free job.
+Use a disposable, restricted test credential and verify provider limits, network
+isolation, endpoint handling, cancellation and revocation before hosted use.
+Revoke by removing the private grant; changing it also requires fresh activation.
+
+### Activate the trial
 
 Use the [manual approval flow](direct-buzz-seller.md) for this fresh home and
 scope only, with `--agent sandbox:opencode` instead of a hook, no

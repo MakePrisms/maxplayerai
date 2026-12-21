@@ -7733,6 +7733,40 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "acp")]
+    #[tokio::test]
+    async fn one_file_credential_is_scoped_to_a_single_proxy_launch() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cred = file_cred();
+        cred.path = dir.path().join("provider.json");
+        const SENTINEL: &str = "disposable-test-value-not-a-key";
+        std::fs::write(&cred.path, serde_json::json!({"accessToken": SENTINEL}).to_string()).unwrap();
+        let start = || start_credential_containment(
+            &[], std::slice::from_ref(&cred), &[], None, std::time::Duration::from_secs(60),
+            None, crate::credential_proxy::PROXY_HOST_ALIAS,
+        );
+        let mut last = String::new();
+        for _ in 0..2 {
+            let c = start().await.unwrap().unwrap();
+            assert_eq!(c.env.len(), 1);
+            let (name, placeholder) = &c.env[0];
+            assert_eq!(name, &cred.env);
+            assert!(!placeholder.is_empty() && !placeholder.contains(SENTINEL) && placeholder != &last);
+            assert!(c.argv_extra.iter().all(|s| !s.contains(SENTINEL)));
+            let port = c.proxy.local_addr().port();
+            assert_eq!(c.argv_extra, vec![
+                "--endpoint".to_owned(),
+                format!("http://{}:{port}", crate::credential_proxy::PROXY_HOST_ALIAS),
+            ]);
+            last.clone_from(placeholder);
+            drop(c);
+            tokio::task::yield_now().await;
+            assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
+        }
+        std::fs::remove_file(&cred.path).unwrap();
+        assert!(start().await.is_err());
+    }
+
     fn docker_with(file_credentials: Vec<crate::home::FileCredential>) -> crate::home::SandboxConfig {
         crate::home::SandboxConfig {
             mode: crate::home::SandboxMode::Docker,

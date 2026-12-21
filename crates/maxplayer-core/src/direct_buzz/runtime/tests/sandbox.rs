@@ -57,13 +57,13 @@ impl Screening for Fixture {
 }
 #[async_trait::async_trait(?Send)]
 impl trial::Backend for Fixture {
-    fn admits(&self, _: &str) -> bool {
+    fn admits(&self, _: &trial::Grant) -> bool {
         true
     }
-    fn acquire(&self, _: &str) -> Option<Lease> {
+    fn acquire(&self, _: &trial::Grant) -> Option<Lease> {
         self.slots.enter(&DrainSignal::new())
     }
-    async fn run(&self, dir: &Path, task: &str) -> Option<String> {
+    async fn run(&self, _: &trial::Grant, dir: &Path, task: &str) -> Option<String> {
         assert_eq!(self.slots.running(), 1);
         self.calls.set(self.calls.get() + 1);
         *self.path.borrow_mut() = dir.to_owned();
