@@ -272,10 +272,7 @@ async fn post(
     let client = CLIENT.get().expect("initialized above");
     let response = client
         .post(url)
-        .header(header::AUTHORIZATION, authorization)
-        .header(header::CONTENT_ENCODING, "aes128gcm")
-        .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header("ttl", ttl.to_string())
+        .headers(push_headers(authorization, ttl))
         .body(body)
         .send()
         .await;
@@ -283,6 +280,23 @@ async fn post(
         Ok(r) => Ok(classify(r.status(), r.headers().get(header::RETRY_AFTER))),
         Err(_) => Ok(Outcome::Retry(0)),
     }
+}
+
+/// Every chat push ends in a visible notification (the worker falls back to a neutral one), so ask
+/// for `Urgency: high` (RFC 8030 §5.3). Without it the provider uses `normal`, which FCM delivers as
+/// a normal-priority message: an idle Android phone in Doze holds it until the next maintenance
+/// window or until the user wakes the device, so the banner shows up only when the app is opened.
+fn push_headers(authorization: header::HeaderValue, ttl: u32) -> header::HeaderMap {
+    let mut headers = header::HeaderMap::with_capacity(5);
+    headers.insert(header::AUTHORIZATION, authorization);
+    headers.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("aes128gcm"));
+    headers.insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("application/octet-stream"),
+    );
+    headers.insert("ttl", header::HeaderValue::from(ttl));
+    headers.insert("urgency", header::HeaderValue::from_static("high"));
+    headers
 }
 
 fn classify(status: StatusCode, retry_after: Option<&header::HeaderValue>) -> Outcome {
@@ -464,6 +478,18 @@ mod tests {
         assert!(public_destination(
             &"[2606:4700:4700::1111]:443".parse().unwrap()
         ));
+    }
+
+    #[test]
+    fn pushes_are_high_urgency() {
+        let auth = header::HeaderValue::from_static("vapid t=x, k=y");
+        let h = push_headers(auth.clone(), 600);
+        assert_eq!(h.get("urgency").unwrap(), "high");
+        assert_eq!(h.get("ttl").unwrap(), "600");
+        assert_eq!(h.get(header::AUTHORIZATION).unwrap(), auth);
+        assert_eq!(h.get(header::CONTENT_ENCODING).unwrap(), "aes128gcm");
+        assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+        assert_eq!(h.len(), 5);
     }
 
     #[test]
