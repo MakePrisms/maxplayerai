@@ -117,20 +117,25 @@ Build with `docker build --network=none --pull=false -t buzz-seat:offline .` in 
 directory, then from the repo in a clean shell:
 
 ```sh
-BUZZ_OFFLINE_SEAT=1 DOCKER_HOST=unix:///var/run/docker.sock \
-  CARGO_TARGET_DIR="$PWD/target/buzz-seat" cargo test --offline --locked \
-  -p maxplayer-core --features wallet,acp --lib \
-  direct_buzz::connector::execution::docker::opencode_workspace_roundtrip \
-  -- --exact --ignored --nocapture --test-threads=1
+scripts/buzz-seat-proof.sh --check
+# Only on the disposable VM, offline, after the external teardown watchdog is armed:
+BUZZ_OFFLINE_SEAT=1 scripts/buzz-seat-proof.sh --run
 ```
 
-Require **one passed**, not zero matched. Disposable signed mentions go through the
-lab ledger. OpenCode creates a random UUID and Python script. A second linked buyer
-cannot continue that thread and must report the file missing in a separate workspace.
-Two further mentions by the original author must modify the script and run it in a
-fresh container, returning the independently checked UUID plus the computed result.
-ACKs and screening in this manual gate are simulated. A model/tool or format failure fails
-the gate. This proves file continuity only on a passing run, not ACP session resume,
+Use a clean checkout, no other containers, and a **dedicated executable /tmp mount
+of at most 256 MiB**. Cache and precompile the Rust dependencies before starting the
+watchdog; keep the build directory outside /tmp. The check does not launch any jobs
+and is not proof. The run uses an empty environment for the test except for the
+temporary home, minimal path, local Docker socket and test flag. It requires the named
+ignored test to actually pass once and the daemon to be empty afterwards. Record the
+PASS line with revision and image ID. Discard the VM on any failure or timeout.
+
+The test independently reads the bounded files without following links. It checks the
+original Python source and nonce, absence of those files for a second buyer, the exact
+edit, then a new receipt file matching the final answer alongside the original nonce
+and computed result. It never runs workspace code on the host. This checks observable
+file effects, not an attestation of the interpreter or agent's tool calls. ACKs and
+screening are simulated in this manual test. It does not prove ACP session resume,
 shared scheduler capacity, production egress policy, live review or relay delivery.
 The image recipe and manual gate still need validation on that VM.
 
