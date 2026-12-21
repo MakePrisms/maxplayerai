@@ -5867,8 +5867,21 @@ pub async fn boot_advertising_only_proven(
     Ok(runner)
 }
 
-/// How long boot waits for the relay connection and the NIP-42 challenge.
+/// How long boot and recovery wait for the relay connection and the NIP-42 challenge.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// Boot's window: [`CONNECT_WAIT`] in every real build.
+#[cfg(not(test))]
+const BOOT_CONNECT_WAIT: Duration = CONNECT_WAIT;
+/// Unit tests only: the in-tree relay (`test_relay`, nostr-relay-builder's default builder) never
+/// sends a NIP-42 challenge, so every node boot in these tests sat out the full production window
+/// before taking the `NoChallenge` path: ~20 s per boot for 80+ tests, ~11 of the ~14 minutes the
+/// maxplayer-core lib suite took in CI (2026-12-21 measurement). A loopback relay that does
+/// challenge answers a fresh connection within milliseconds, so 2 s still separates the two paths.
+/// Recovery keeps the full [`CONNECT_WAIT`] in tests too: the reconnect fixtures (`PGateRelay`, the
+/// ten-reconnects test) need longer than 2 s to bring the new socket up and challenge it, and
+/// shortening that window turned them red. The shipped binary is built without `cfg(test)`.
+#[cfg(test)]
+const BOOT_CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// Ceiling on the #747 terminal `accepting=n` publish, which runs on the EXIT path.
 ///
 /// Bounded because an unbounded one would be self-defeating: a stop that never returns gets a
@@ -6666,16 +6679,16 @@ impl SellerNodeRunner {
             )
         });
         client.connect().await;
-        client.wait_for_connection(CONNECT_WAIT).await;
+        client.wait_for_connection(BOOT_CONNECT_WAIT).await;
         let boot_auth =
-            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, CONNECT_WAIT).await {
+            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, BOOT_CONNECT_WAIT).await {
                 Ok(AuthWait::Authenticated) => {
                     opline!("seller node relay authenticated (NIP-42)");
                     AuthWait::Authenticated
                 }
                 Ok(AuthWait::NoChallenge) => {
                     opline!(
-                        "seller node WARN: no NIP-42 challenge within {CONNECT_WAIT:?}; proceeding \
+                        "seller node WARN: no NIP-42 challenge within {BOOT_CONNECT_WAIT:?}; proceeding \
                      (auto-auth stays ON — a challenge on the REQ still authenticates). p-gated \
                      kind-1059 receive may be degraded until auth completes."
                     );
