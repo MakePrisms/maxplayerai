@@ -10,9 +10,11 @@ use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Ta
 use uuid::Uuid;
 
 #[cfg(feature = "acp")]
-mod identity;
+pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
 pub mod join;
+#[cfg(all(feature = "acp", unix))]
+mod login;
 #[cfg(feature = "acp")]
 pub mod runtime;
 
@@ -25,6 +27,7 @@ pub struct Stream {
 }
 
 /// Routing fields are private and derived from the original signed message.
+#[derive(Clone)]
 pub struct Question {
     agent: PublicKey,
     channel: Uuid,
@@ -33,16 +36,18 @@ pub struct Question {
     prompt: String,
 }
 
+fn valid_handle(handle: &str) -> bool {
+    !handle.is_empty()
+        && handle.len() <= 64
+        && handle
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+
 impl Stream {
     /// The first version supports a single ASCII handle, not a display-name search.
     pub fn new(agent: PublicKey, channel: Uuid, handle: &str) -> Option<Self> {
-        if channel.is_nil()
-            || handle.is_empty()
-            || handle.len() > 64
-            || !handle
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-        {
+        if channel.is_nil() || !valid_handle(handle) {
             return None;
         }
         Some(Self {

@@ -666,7 +666,7 @@ test("Open Chat goes straight to the newest opened team's history without flashi
   } finally { w.page.stop(); }
 });
 
-test("sidebar: pending invites first, then teams by newest message, with a dot for unread", async () => {
+test("sidebar: a fixed order by name that neither opening a team nor new messages change, with a dot for unread", async () => {
   const w = await world({
     setup: ({ h, me, relaySk, alice }) => {
       h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)]));
@@ -678,14 +678,24 @@ test("sidebar: pending invites first, then teams by newest message, with a dot f
   });
   const h = w.h;
   await h.until(() => teamsShown(h).length === 3, "teams");
-  assert.deepEqual(teamsShown(h), ["Invite", "Busy", "Quiet"]);
+  const order = ["Busy", "Invite", "Quiet"];
+  assert.deepEqual(teamsShown(h), order, "by name, the pending invite included");
   await h.until(() => texts(h).includes("b"), "newest opened conversation");
   assert.equal(h.window.location.hash, "#" + OTHER);
   assert.equal(h.qa(".team .dot").length, 1, "only the other opened team is unread");
   assert.equal(h.qa(".team.pending").length, 1, "no automatic invite opening");
   h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
-  await h.until(() => teamsShown(h)[1] === "Quiet", "reordered by the new message");
+  // Delivered after q2 on the same subscription, so once it shows, q2 has been seen too.
+  h.relay.inject(msg(w.alice, OTHER, "b2", T + 101));
+  await h.until(() => texts(h).includes("b2"), "new messages arrived");
+  assert.deepEqual(teamsShown(h), order, "a new message does not move a team");
   assert.equal(h.window.location.hash, "#" + OTHER, "new activity never steals the room");
+  h.q<HTMLAnchorElement>('.team a[data-channel="dddddddd-0000-4000-8000-000000000000"]')!.click();
+  await h.until(() => h.qa(".team.pending").length === 0, "invite opened");
+  assert.deepEqual(teamsShown(h), order, "opening an invite does not move it");
+  h.q<HTMLAnchorElement>('.team a[data-channel="' + TEAM + '"]')!.click();
+  await h.until(() => h.window.location.hash === "#" + TEAM, "unread team opened");
+  assert.deepEqual(teamsShown(h), order, "reading a team does not move it");
   w.page.stop();
 });
 

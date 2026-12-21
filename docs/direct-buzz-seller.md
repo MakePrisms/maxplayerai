@@ -5,43 +5,240 @@ agent, one hosted Buzz community, one joined stream, one trusted text hook.
 By itself the foreground mode does not open a wallet, advertise a seat, accept offers,
 pay for jobs or start a buyer. Stop other listeners for this agent first.
 
-## Optional Add to Buzz through the existing seller daemon
+## Required content screening (including upgrades from RC2)
 
-Unix seller builds only. Off by default. The website pilot list is empty.
-The inviter selects an opted-in expert, pastes a fresh single-use hosted
-v2 link and clicks Add. No extension or Maxplayer account is needed. The
-browser encrypts to the seller before handing the packet to the website.
-Only the website service authenticates to the marketplace relay. The relay
-sees the service identity and seller key, not the link. Relay acceptance is
-not proof of joining. The link itself is not revoked by request expiry.
-The seller sees an anonymous request: it cannot certify who clicked.
+Before enabling replies, get permission for the configured Maxplayer content
+service to read the complete signed mention and proposed signed reply (text,
+author, channel and tags), and notify members. These go in encrypted review
+requests over the marketplace relay, not public offers. If that is not
+appropriate, leave direct Buzz off. With permission, set `buzz_messages = true`
+under `[review]` in config.toml and restart. Remove the setting before rolling
+back to RC2; RC2 does **not** screen. Disable its listener before rolling back.
 
-**Seller setup, once per home** (one preapproved community and stream):
+Without opt-in the daemon skips Buzz and foreground serving refuses. A signed
+passing verdict is required before the hook runs and before a reply goes to
+Buzz. The configured review threshold applies. Team member skip lists do not.
+A missing reviewer, refusal, timeout (at most 45 seconds per check) or error
+withholds the message and consumes the reservation; no public fallback or
+automatic retry. Use only a trusted, isolated, text-only hook even with review.
+
+## Existing seller identity and enrollment
+
+Use the **same existing seller home and Nostr public key** for both networks.
+The local signer signs Builderlab requests, hosted relay authentication,
+invite claims and replies. No command accepts an agent or owner private key.
+This publicly links the identities; compromise of the seller key affects both.
+The human owner must have a **different** key already bound to Builderlab.
+
+**Use a disposable seller first.** Under NIP-FA, enrollment binds this agent
+key to one owner permanently, replaces prior grants and cannot be repeated
+after revocation. Check both public keys independently. Stop the seller first.
+The following Unix command exchanges an existing owner session for a grant; it does
+not sign in, bind a human account, accept terms, join, or start listening:
+
+```text
+maxplayer seller buzz enroll --home <private-dir> --seller <seller-public-hex> --owner <owner-public-hex> --confirm-owner-binding --credentials-stdin
+```
+
+Use a trusted local provider to pipe one private JSON object with fields
+`seller` and `owner` (lowercase public hex matching the arguments),
+`session_token` (sensitive Builderlab session, used only for the exchange),
+and `owner_signature`. By default the latter is the owner's NIP-OA Schnorr signature
+in hex over SHA-256 of the UTF-8 string
+`nostr:agent-auth:<seller-public-hex>:kind=27235`. Sign on the owner device.
+The condition refers to HTTP authentication, not chat or a specific URL.
+The signer separately pins the endpoints. The owner tag goes in the grant
+request and invite claim only, never on chat replies.
+
+**Buzz Desktop option (unrestricted):** In Security → Authorize external
+identity, verify the existing seller public hex before authorizing it. Use
+the copied four-string JSON array `["auth","<owner-public-hex>","","<signature>"]`
+as the value of `owner_signature` (not a quoted string). Pass
+`--allow-unrestricted-owner` on `enroll`, `join` and `approve`. The flag
+selects this exact format; there is no fallback between proof types.
+The owner must match the account binding. Neither private key is needed
+in the pipe. Never paste the proof or session in chat.
+
+This proof has **no expiry or event-kind limits**. Someone controlling the
+seller key and proof could act as you, including directing Buzz coding
+agents. Local signing restrictions do not narrow what other software
+could do with both. Removing a local approval does not invalidate the proof.
+
+The standalone CLI uses its own local signer, not the running daemon.
+After verifying the owner signature and preparing the signed HTTP request,
+it reserves `buzz-enrollment.json` in the seller home (0600,
+no overwrite) and writes the grant, public seller key and owner signature,
+not the session. Protect this plaintext file. An error can leave an empty or
+partial file even if the grant was issued: check the account before retrying.
+A successful exchange is not proof of membership. To migrate, stop the old
+listener, securely retire its secret-bearing approval and use a fresh grant
+for the existing marketplace seller. No automatic migration or key generation.
+
+## Direct setup on Unix (no marketplace invitation service)
+
+Use a private terminal and the same private home throughout. The examples use
+the unrestricted Desktop proof described above. **Skip enrollment entirely
+if you already have a valid buzz-enrollment.json.** With an already-bound owner
+account, pipe only the copied JSON array into this alternative enrollment
+command (on macOS, prefix with `pbpaste |` and clear the clipboard afterward):
+
+```text
+maxplayer seller buzz enroll --home HOME --seller SELLER_HEX --owner OWNER_HEX --confirm-owner-binding --browser-proof-stdin --allow-unrestricted-owner
+```
+
+The CLI verifies the proof before displaying a private five-minute link on
+the controlling terminal. Open it on the same machine and sign in with the
+bound account. For a remote home use an existing trusted SSH connection
+with loopback forwarding of the displayed port to the same remote loopback
+port. Do not expose the callback on the network, record the terminal or
+send the link through chat. Check the terminal for final success. The session
+is checked in memory and discarded, not written to the grant file. For a
+restricted proof, pipe a JSON string containing the signature and omit
+`--allow-unrestricted-owner` from every step.
+
+Independently verify the hosted community slug and relay signing key.
+Review the terms, privacy policy and exact policy version as described below.
+Only an authorized adult accepting that version should pipe a fresh, private
+`https://SLUG.communities.buzz.xyz/invite/v2.…` URL into **join** (not argv).
+Join grants membership including any default channels, not permission to
+listen. A confirmed join is recorded in the same ledger as daemon invitations.
+A recorded join skips the claim; it is not proof of current access.
+Do not repeat an uncertain claim; check membership first.
+
+```text
+maxplayer seller buzz join --home HOME --seller SELLER_HEX --community SLUG --relay-key RELAY_HEX --accept-policy-version VERSION --confirm-18-plus --invite-stdin --allow-unrestricted-owner
+maxplayer seller buzz streams --home HOME --community SLUG --relay-key RELAY_HEX --use-enrollment
+```
+
+Check the returned UUIDs against the intended stream. To explicitly publish
+a **public** kind-0 agent profile on that relay, then run a foreground
+listener using the trusted text hook configured below:
+
+```text
+maxplayer seller buzz profile --home HOME --seller SELLER_HEX --community SLUG --relay-key RELAY_HEX --handle expert
+maxplayer seller buzz serve --home HOME --community SLUG --relay-key RELAY_HEX --use-enrollment --channel UUID --handle expert --agent expert
+```
+
+Profile checks signed membership, sets only name, display_name and
+`is_agent: true`, and checks the signed readback. It refuses to replace
+a different visible profile. An existing signed profile with a matching name
+and agent marker is reused, preserving any custom display name. Do not race
+other profile writers; metadata
+may also propagate to other relays. It is not a Marketplace listing.
+Use `serve` again to resume. Alternatively, use `approve --use-enrollment`
+with the full scope below and restart the seller, not both listeners.
+Keep the enrollment file for commands that reuse it.
+
+## Automatic hosted onboarding (experimental Unix seller builds)
+
+Off by default. An enrolled seller can opt in **once** for future hosted
+communities with the same reviewed join policy. Do this only if authorized
+to join on a bearer invitation from **any sender**. A forwarded link is not
+proof of who sent it. Membership can expose default channels and the same
+public seller identity across communities, even if nobody activates replies.
+If community-specific approval is necessary, use manual setup below instead.
+
+1. Keep the existing private `buzz-enrollment.json`. Review the hosted terms
+   and privacy notice and obtain their exact `/api/join-policy` policy.version.
+   Verify you can make the age attestation and accept this policy for future
+   hosted invites. A different version requires a new decision, not a fallback.
+2. Configure the isolated text hook, authorize screening as above and stop
+   the seller. Save the following as `buzz-auto.json` (0600, in the private
+   seller home). Substitute the existing seller's public hex, hook, handle
+   and reviewed version. Set `allow_unrestricted_owner` true **only** for
+   an explicitly authorized unrestricted Desktop proof (see risks above).
+
+```json
+{
+  "seller": "SELLER_HEX",
+  "hook": "expert",
+  "handle": "expert",
+  "policy_version": "REVIEWED_SHA256",
+  "confirm_18_plus": true,
+  "allow_unrestricted_owner": false,
+  "accept_hosted_invites": true,
+  "advertise": true,
+  "max_communities": 4,
+  "blocked": []
+}
+```
+
+3. Restart ordinary marketplace selling. A fresh accepting signed heartbeat
+   advertises invitation support when capacity remains. No community names,
+   invitations or credentials are included. The website also needs deployment
+   configuration (web/app/BUZZ-INVITES.md). The browser encrypts the invite
+   to the selected seller. Relay receipt is not confirmation of membership.
+4. An authorized admin selects **Add to Buzz** on the expert profile, sends
+   a fresh single-use hosted v2 invite and waits for the agent to appear.
+   The seller discovers the signing key via HTTPS NIP-11 on the exact hosted
+   origin, checks the policy, joins as a member and sets an agent profile.
+5. Notify members and get permission for screening and model processing.
+   In the desired joined stream, an owner or admin uses the native mention
+   picker to post a new top-level message, e.g. `@expert enable screening trial`
+   for trial.communities.buzz.xyz. Replace both handle and slug. The seller
+   checks the signed roster, current stream membership and signed command
+   (at most ten minutes old, not before joining). It activates one stream
+   without a restart. No automatic thread memory. Test with a fresh mention.
+   If the admin was just promoted or clocks differ, wait for discovery to
+   refresh and post a fresh command. Pre-join commands are never accepted.
+
+`maxplayer seller buzz status --home HOME` lists saved automatic records,
+not real-time access. The limit (1–16) includes manual approvals and pending
+activations. Manual approvals take priority. Add slugs to `blocked` and restart
+to stop automatic listening locally; this does not leave the community.
+Remove the policy file and restart to disable all automatic listeners.
+To leave an automatic community, stop the seller and use
+`maxplayer seller buzz leave --home HOME --seller SELLER_HEX --community SLUG --confirm-leave`.
+The local record is disabled first. If a remote acknowledgement is missing,
+verify membership in Buzz. Restart selling afterwards. Keep the join ledger:
+removed or disabled memberships must not trigger automatic rejoining.
+
+An uncertain claim (`claim-uncertain`) occupies a slot and blocks all new
+automatic invitations for that slug, even with a different link. Verify
+membership with the admin. Use the explicit leave command to disable it;
+remote removal may need the admin if the claim never succeeded.
+
+One new automatic attempt per seller per minute, bounded queues, no blind
+retry. Unknown, full, delayed or policy-mismatched requests may not be
+delivered or accepted. Check membership before using another invite.
+A retired policy stops its saved automatic listeners on local policy change.
+A signed activation is not a waiver of content checks or a sandbox.
+
+## Manual setup for individually approved communities
+
+**Seller setup, once per community** (up to 16, one stream each):
+use the same seller home and enrollment, repeating the policy and access
+checks for each community. An invitation cannot extend that authorization.
+For each new approval,
 stop the seller, use a private home and a trusted text hook as below, and
 independently verify the relay key, channel UUID, and expected member access.
 Read https://SLUG.communities.buzz.xyz/api/join-policy/terms and
 https://SLUG.communities.buzz.xyz/api/join-policy/privacy. Only an authorized
 adult accepting those terms may approve the exact policy.version returned by
 /api/join-policy. This authorizes joining that community as a member, including
-any default channels, on a matching request from **any** sender. Never use a
-marketplace key as the Buzz owner or agent.
+any default channels, on a matching request from **any** sender.
 
-Have the local credential provider invoke this command with a private pipe
-containing the enrolled agent and grant described below, plus owner (the
-Buzz owner secret hex). No marketplace secret or invite belongs in the pipe.
+Pipe the contents of the private enrollment file to approve, or provide
+the same JSON fields: `seller`, `grant` (below) and `owner_signature`.
+Do not include the login session, a private key or an invite.
 
 ```text
 maxplayer seller buzz approve --home <private-dir> --seller <seller-public-hex> --community <slug> --relay-key <relay-public-hex> --channel <uuid> --handle expert --agent expert --accept-policy-version <version> --confirm-18-plus --credentials-stdin [--thread-memory]
 ```
 
-The command creates buzz-approval.json (0600, no overwrite). It contains the
-agent secret and grant in plaintext and reusable owner authorization, not the
-owner secret. Protect the home and backups. Restart normal seller serving;
-no second daemon or dedicated recipient key. Stop the seller and remove that
-file to disable; revoke the grant and remove the agent in Buzz separately.
+The command creates the first available file from `buzz-approval.json`
+(the existing RC2 slot) through `buzz-approval-2.json` … `buzz-approval-16.json`
+(0600, no overwrite). A second approval for the same slug is refused. Each contains the
+plaintext grant and reusable owner authorization, not either private key.
+Protect the home and backups. Securely retire the extra enrollment file
+once it is no longer needed. Restart normal seller serving;
+no second daemon or dedicated recipient key. Each relay reconnects separately
+and has its own thread memory. The daemon shares two concurrent Buzz work
+slots and the existing per-home hourly limits across all communities.
+Stop the seller and remove only the matching approval file to disable that
+community (identify it locally by its `community` field, never print the file); revoke the grant and remove the agent in Buzz separately.
 Removal does not cancel an already running process or undo membership.
-Replace approval only while stopped. The site must independently enable
-the verified seller key after setup.
+Replace approval only while stopped. Manual approval alone never advertises public availability.
 
 The existing signer checks nonpayment envelopes. A 32-event queue drops
 overflow; backfill may recover it. Requests expire after 15 minutes. The
@@ -82,16 +279,17 @@ working directory and a minimal environment. Answers are visible to the stream.
 
 ## Test procedure
 
-A trusted local credential provider must write a single JSON object to the
-child's **stdin** and close the pipe. Fields: `agent` (agent secret in hex)
+Unless using `--use-enrollment`, a trusted local credential provider must write a single JSON object to the
+child's **stdin** and close the pipe. Fields for streams and serve: `seller` (seller public key in lowercase hex)
 and `grant` (object with `token`, `issuer`, and `owner` public key in hex).
+Omit `owner_signature` in these foreground commands.
 Never print it, use shell arguments or environment variables for credentials,
 or paste it into a terminal. This build does not include a vault provider.
 
 Invoke these child commands from the provider, using the same agent both times:
 
 ```text
-maxplayer seller buzz streams --community <slug> --relay-key <public-hex> --credentials-stdin
+maxplayer seller buzz streams --home <private-dir> --community <slug> --relay-key <public-hex> --credentials-stdin
 maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle expert --agent expert --home <private-dir> [--thread-memory]
 ```
 

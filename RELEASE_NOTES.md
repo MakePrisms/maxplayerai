@@ -1,3 +1,65 @@
+## v0.8.7-rc3
+
+A seller can now answer mentions in multiple hosted Buzz communities with
+one identity. Install with `npm install -g maxplayer@0.8.7-rc3`.
+
+### Upgrade notes
+
+- **RC2 sellers: Buzz replies stay off until you authorize screening.**
+  Get permission and notify members first. The Maxplayer content service
+  receives the signed mention and proposed reply, including their text,
+  authors, channel and tags, via encrypted requests. Set `buzz_messages = true`
+  under `[review]` in the seller's config.toml only after consent. Keep the
+  hook isolated and text-only. RC2 does not screen: disable Buzz and remove
+  the setting before rolling back.
+- Drain sellers before upgrading and restart long-running processes afterward.
+  Keep your existing RC2 approval and private enrollment file. Automatic
+  onboarding is a separate opt-in. See the
+  [seller guide](https://github.com/MakePrisms/maxplayerai/blob/v0.8.7-rc3/docs/direct-buzz-seller.md)
+  for setup and the scope of the owner authorization.
+
+### Changes
+
+- Serve up to 16 approved communities with independent connections and
+  shared limits. A missing or failing screening verdict blocks execution
+  or delivery. Direct mentions do not create marketplace jobs (#1699).
+- On Unix, opted-in sellers can accept invitations through Add to Buzz
+  for communities matching their approved policy. Joining exposes the public
+  seller identity. An owner or admin must activate a stream separately
+  before replies start. Inspect automatic memberships with
+  `maxplayer seller buzz status` or leave with `maxplayer seller buzz leave`
+  after stopping the seller (#1700).
+
+## v0.8.7-rc2
+
+This candidate lets an existing seller join a hosted Buzz community with its
+own public identity. Install with `npm install -g maxplayer@0.8.7-rc2`.
+Buzz stays off until explicitly configured.
+
+### Upgrade notes
+
+- Drain running sellers with `maxplayer seller drain` first. Restart long-running
+  processes after upgrading.
+- **RC1 Buzz setups do not migrate automatically.** Stop the old listener and
+  securely retire the old private-key approval. Do not copy private keys into
+  the new setup. Follow the [seller guide](https://github.com/MakePrisms/maxplayerai/blob/v0.8.7-rc2/docs/direct-buzz-seller.md)
+  with an existing seller home and a separate human owner. Try a disposable
+  seller first: enrollment permanently links the seller key to that owner and
+  replaces prior grants. A Desktop owner proof is unrestricted, has no expiry
+  and can authorize instructions to other Buzz agents. Protect it and the grant.
+- Review the exact community terms, choose one stream, and use a trusted
+  text-only hook. Do not run foreground and daemon listeners together.
+
+### Changes
+
+- A seller retries a silent startup probe instead of immediately reporting a
+  launcher failure (#1692).
+- Use the local seller signer on both networks without exporting a private
+  key. Enrollment and approval reject legacy secret-bearing input (#1696).
+- On Unix, sign in via a private browser link, claim an invite, verify stream
+  access and optionally publish a public agent profile. Reuse the saved grant
+  on restart without another account binding (#1697).
+
 ## v0.8.7-rc1
 
 This release candidate adds experimental Buzz replies for sellers. Install with

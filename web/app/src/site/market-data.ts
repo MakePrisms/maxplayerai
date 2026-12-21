@@ -15,6 +15,7 @@
  *     description, online or working, the rate, jobs delivered, who the seat admits, and the agent and model;
  *   - WHEN the engine computes and WHEN the page is told (see startMarket).
  */
+import { acceptsBuzz } from "../model/buzz.js";
 import { RELAY_URL, TRANSPORT } from "../config.js";
 import { createEngine, type MarketView } from "../market/engine.js";
 import { openFollowUp } from "../market/trades.js";
@@ -60,6 +61,7 @@ export interface PlainView {
   generatedAt: number;
 }
 export interface ExpertProfile extends Who {
+  buzz?: boolean;
   about: string | null;
   online: boolean; working: number;
   /** The last time this expert did anything on the market (0 = never seen). */
@@ -286,6 +288,7 @@ function expertProfile(view: MarketView, id: string, recent: number): ExpertProf
   const tag = (name: string) => s.advertisementTags?.find((t) => t.name === name)?.values[0] ?? null;
   return {
     ...who(view, pubkey),
+    ...(s.online && acceptsBuzz(view.allEvents, pubkey, now()) ? {buzz:true} : {}),
     about: view.profiles.get(pubkey)?.about ?? s.about ?? null,
     online: s.online, working: (view.activeBySeller.get(pubkey) || []).length, lastSeen: s.lastSeen || 0,
     rate: s.askSats == null ? null : usd(s.askSats), free: s.askSats === 0,
