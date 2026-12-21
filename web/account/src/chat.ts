@@ -504,8 +504,8 @@ export class ChatPage {
       this.open(target);
       if (complete) await this.onboard(target);
     } else if (!this.room && !this.roomWhy) {
-      // Only choose on entry. Unopened invites sort first but require an explicit open.
-      const opened = this.sidebarOrder().filter(row => !row.pending);
+      // Only choose on entry: the most recently active opened team. Invites require an explicit open.
+      const opened = this.sidebarOrder().filter(row => !row.pending).sort((a, b) => b.newest - a.newest);
       const last = this.lastTeam();
       const recent = opened.find(row => row.team.channel === last) ?? opened[0];
       if (recent) this.open(recent.team.channel);
@@ -743,16 +743,17 @@ export class ChatPage {
     this.env.local.setItem(READ_KEY, JSON.stringify(r));
   }
 
-  /** Pending invites first, then by newest message (spec §5.2). */
-  sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean }> {
+  /** A fixed order, by team name (spec §5.2): opening a team or a new message never moves a row. */
+  sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean; newest: number }> {
     const opened = this.opened();
     const reads = this.reads();
     const rows = this.teams.map((team) => {
       const newest = this.newestMsg.get(team.channel) ?? -1;
       return { team, pending: !opened.has(team.channel), unread: newest > (reads[team.channel] ?? -1) && opened.has(team.channel), newest };
     });
-    rows.sort((a, b) => Number(b.pending) - Number(a.pending) || b.newest - a.newest || a.team.channel.localeCompare(b.team.channel));
-    return rows.map(({ team, pending, unread }) => ({ team, pending, unread }));
+    const label = (t: TeamEntry) => this.teamLabel(t, t.channel);
+    rows.sort((a, b) => label(a.team).localeCompare(label(b.team), undefined, { sensitivity: "base", numeric: true }) || a.team.channel.localeCompare(b.team.channel));
+    return rows;
   }
 
   private teamLabel(t: TeamEntry | undefined, channel: string): string {
