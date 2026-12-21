@@ -252,7 +252,7 @@ async fn seed_teams(
 ) -> sqlx::Result<()> {
     sqlx::query("INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
         SELECT $1,$2,$3,m.channel_id,$5 FROM channel_members m JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
-        WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=ANY($4) AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL")
+        WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=ANY($4) AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL AND ch.ttl_seconds IS NULL")
         .bind(c).bind(g).bind(owner.as_slice()).bind(teams).bind(if all_messages { "all" } else { "mentions" })
         .execute(conn).await?;
     Ok(())
@@ -366,7 +366,7 @@ async fn signed(
         }
         let changed=sqlx::query("INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
             SELECT $1,$2,$3,$4,$5 FROM channel_members m JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
-            WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=$4 AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL
+            WHERE m.community_id=$1 AND m.pubkey=$3 AND m.channel_id=$4 AND m.removed_at IS NULL AND ch.channel_type='stream' AND ch.visibility='private' AND ch.deleted_at IS NULL AND ch.archived_at IS NULL AND ch.ttl_seconds IS NULL
             ON CONFLICT (community_id,generation,team) DO UPDATE SET mode=excluded.mode,updated_at=clock_timestamp()")
             .bind(c).bind(g).bind(owner.as_slice()).bind(team).bind(mode).execute(tx.conn()).await.map_err(internal)?;
         if changed.rows_affected() != 1 {
@@ -444,6 +444,32 @@ mod postgres_tests {
         let other = settings(json!({"generation":laptop})).await.unwrap();
         assert_eq!(other["modes"][first.to_string()], "all");
         assert_eq!(other["modes"][next.to_string()], "all");
+
+        for invalid in [
+            json!({"generation":phone,"revision":4,"default_mode":"all","apply_all":true}),
+            json!({"generation":phone,"revision":4,"default_mode":"muted","team":first,"mode":"all"}),
+            json!({"generation":phone,"revision":4,"default_mode":"unknown"}),
+        ] {
+            assert_eq!(settings(invalid).await, Err(BAD));
+        }
+
+        use buzz_core::channel::MemberRole;
+        let inviter = nostr::Keys::generate();
+        let invited = create_channel(&state, &tenant, &inviter, &[&["visibility", "private"]]).await;
+        let actor = inviter.public_key();
+        let community = tenant.community();
+        state.db.add_member(community, invited, &owner, MemberRole::Member, Some(actor.as_bytes())).await?;
+        let joined = settings(json!({"generation":phone})).await.unwrap();
+        assert_eq!(joined["revision"], 5);
+        assert_eq!(joined["modes"][invited.to_string()], "mentions");
+        let muted = settings(json!({"generation":phone,"revision":5,"team":invited,"mode":"muted"})).await.unwrap();
+        state.db.add_member(community, invited, &owner, MemberRole::Admin, Some(actor.as_bytes())).await?;
+        assert_eq!(settings(json!({"generation":phone})).await.unwrap(), muted);
+        state.db.remove_member(community, invited, &owner, &owner).await?;
+        state.db.add_member(community, invited, &owner, MemberRole::Member, Some(actor.as_bytes())).await?;
+        let rejoined = settings(json!({"generation":phone})).await.unwrap();
+        assert_eq!(rejoined["revision"], 7);
+        assert_eq!(rejoined["modes"][invited.to_string()], "mentions");
         Ok(())
     }
 

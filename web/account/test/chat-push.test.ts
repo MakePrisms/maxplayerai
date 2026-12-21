@@ -288,7 +288,13 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     const legacy = globalThis.fetch;
     const edits: unknown[] = [];
     let accept = false;
-    Object.assign(win, { confirm: () => accept });
+    let prompt = "";
+    Object.assign(win, { confirm: (message: string) => { prompt = message; return accept; } });
+    let revision = 1;
+    let defaultMode = "all";
+    const modes: Record<string, string> = { [team]: "muted" };
+    let reads = 0;
+    let dropResponse = false;
     globalThis.fetch = async (url, opts) => {
       if (String(url).endsWith("/confirm")) {
         const data = await (await legacy(url, opts)).json();
@@ -296,9 +302,15 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
       }
       if (!String(url).endsWith("/settings")) return legacy(url, opts);
       const data = JSON.parse(String(opts!.body));
-      if (data.revision !== undefined) edits.push(data);
-      return Response.json({ revision: 1 + edits.length, default_mode: "mentions",
-        modes: { [team]: data.apply_all ? "mentions" : "muted", [second]: "mentions" } });
+      if (data.revision !== undefined) {
+        if (data.revision !== revision) return new Response(null, { status: 409 });
+        edits.push(data);
+        revision++;
+        if (data.default_mode) defaultMode = data.default_mode;
+        if (data.apply_all) for (const id of Object.keys(modes)) modes[id] = defaultMode;
+        if (dropResponse) return new Response(null, { status: 503 });
+      } else reads++;
+      return Response.json({ revision, default_mode: defaultMode, modes });
     };
     (await wait("Enable notifications")).click();
     const bulk = "Apply default to all teams";
@@ -309,13 +321,19 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     picker.dispatchEvent(new win.Event("change") as unknown as Event);
     (await wait(bulk)).click();
     await wait(bulk);
+    assert.match(prompt, /Mentions & replies/);
+    assert.match(document.body.textContent!, /Default saved/);
     assert.deepEqual(edits, [{ generation, revision: 1, default_mode: "mentions" }]);
     assert.equal(document.querySelector("select")?.value, "muted");
+    // A join on a different device advances the server revision.
+    modes[second] = defaultMode;
+    revision++;
     current = second;
     ui.opened();
     ui.show();
     await wait(bulk);
     assert.equal(document.querySelector("select")?.value, "mentions");
+    assert.equal(reads, 1);
     assert.equal(edits.length, 1);
     current = team;
     ui.opened();
@@ -323,8 +341,22 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     accept = true;
     (await wait(bulk)).click();
     await wait(bulk);
-    assert.deepEqual(edits[1], { generation, revision: 2, apply_all: true });
+    assert.deepEqual(edits[1], { generation, revision: 3, apply_all: true });
     assert.equal(document.querySelector("select")?.value, "mentions");
+    defaultMode = "muted";
+    revision++;
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.match(document.body.textContent!, /Settings refreshed/);
+    assert.equal(edits.length, 2);
+    assert.equal(document.querySelectorAll("select")[1]?.value, "muted");
+    dropResponse = true;
+    (await wait(bulk)).click();
+    (await wait("Retry")).click();
+    await wait(bulk);
+    assert.equal(reads, 3);
+    assert.equal(edits.length, 3);
+    assert.equal(document.querySelector("select")?.value, "muted");
     globalThis.fetch = legacy;
     (await wait("Disable notifications")).click();
     await wait("Enable notifications");
