@@ -123,3 +123,60 @@ return the UUID read independently from disk. A model/tool or format failure fai
 the gate. This proves file continuity only on a passing run, not ACP session resume,
 shared scheduler capacity, production egress policy, live review or relay delivery.
 The image recipe and manual gate still need validation on that VM.
+
+## One invite: permission proof boundary (offline)
+
+**Not enough for independent admission.** An invited seller can carry back signed
+evidence without being trusted to state the answer. But a valid buyer signature
+proves authorship, not that this host accepted this message, and a membership
+row does not establish current permission to post. Do not replace the lab's
+trusted observation or access fixture with the following partial proof.
+
+Source audit (local checkouts, not claims about deployed capabilities):
+
+- Buzz relay `ef57fec4d`, `crates/buzz-relay/src/api/invites.rs`,
+  `claim_invite_authed`: v2 claims admit the signing key (optionally linked
+  to an owner) as a community member, subject to use limits. No separate
+  verifier credential or stream grant. Multiple uses are not delegation.
+- Buzz app `a9dbd0573`, `crates/agent-controller/src/app_agent.rs::http_auth`
+  signs requests for the agent's community. In `src-tauri/src/`,
+  `federated_identity/agent/mod.rs` exchanges the bearer grant plus agent
+  proof for an assertion for the key and relay; `app_agents.rs::attach`
+  supplies it alongside request-specific NIP-98. The grant and assertion
+  are not single-event capabilities. Keep both local. Maxplayer's
+  `direct_buzz/identity.rs::mint` has the same separation; its production
+  signer does not expose arbitrary query signing.
+- Relay `src/api/bridge.rs::query_events` (under `crates/buzz-relay`)
+  binds the host, requires matching NIP-FI and payload-bound NIP-98 in
+  enforce mode, checks replay and caller membership, and filters by reader
+  access. A verifier with its **own** authorized session could directly
+  POST `/query` with a strong exact-ID, kind, author and h filter. A forwarded
+  normal response is just an event array, not a signed receipt. A public
+  event can be copied across hosts; even a direct read checks the reader,
+  not both parties' present write permissions.
+
+[Test-only verifier](../crates/maxplayer-core/src/direct_buzz/connector/permission.rs):
+if host-bound NIP-11 advertises `membership_public` v1 (off unless enabled),
+the relay's `src/api/bridge/membership_snapshot.rs` signs kind 39009 for
+a specific NIP-98 request. The verifier checks the signed buyer mention and
+builds an unsigned request with fresh challenge and source ID. The seller
+would have to reconstruct that fixed template locally, sign and query Buzz.
+No such signer or network path was added. The verifier consumes the pending
+lookup once, checks relay signature, request, host, community, requester,
+subject, scope, bounds and snapshot hash, and looks for the exact unarchived
+listed open stream. The source ID is **local correlation only**: Buzz does
+not check that event in this lookup. Discard results on session change and
+never persist the projection. It contains all listed open stream memberships
+for that subject; no private stream support. Per Buzz `docs/nips/NIP-CL.md`
+§Discovery authority, this is discovery only, not even proof of the subject's
+current community membership. Keep the global event replay ledger.
+
+**Next gate:** extend the relay's existing request-bound signed projection
+pattern with a minimal single-event check. From authoritative state verify
+the exact stored kind 9 (ID, author, stream, target), current community and
+stream access and moderation restrictions for both keys. Bind the result to
+host, community, stream, both keys, event ID, verifier challenge/request ID,
+policy revision and short expiry. Return no history. Pin trust independently,
+consume once and recheck with a new challenge before publish; still require
+local consent and screening. Until then deny admission. No second account,
+token forwarding or changes to ordinary sellers in this experiment.

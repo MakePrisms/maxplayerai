@@ -5,6 +5,8 @@ use rusqlite::Connection;
 mod access;
 mod execution;
 mod ledger;
+#[cfg(feature = "acp")]
+mod permission;
 mod signup;
 
 const CAP: u32 = 3;
