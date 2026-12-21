@@ -10,7 +10,7 @@ use nostr_sdk::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Ta
 use uuid::Uuid;
 
 #[cfg(test)]
-mod connector;
+pub(crate) mod connector;
 
 #[cfg(feature = "acp")]
 pub(crate) mod identity;

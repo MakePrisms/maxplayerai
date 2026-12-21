@@ -38,7 +38,9 @@ struct Pending {
 }
 impl Lab {
     fn new() -> Self {
-        let seller = Keys::generate();
+        Self::with_seller(Keys::generate())
+    }
+    fn with_seller(seller: Keys) -> Self {
         let buyer = Keys::generate();
         let community = "test.buzz";
         let stream = Stream::new(seller.public_key(), ROOM.parse().unwrap(), "astra").unwrap();
@@ -98,6 +100,18 @@ impl Lab {
         mut pass: impl FnMut(&Event) -> Option<EventId>,
         refresh: impl FnOnce(&mut access::Access),
     ) -> Option<Pending> {
+        use futures_util::FutureExt;
+        self.prepare_async(e, obs, |event| std::future::ready(pass(&event)), refresh)
+            .now_or_never()
+            .expect("synchronous verdict fixture")
+    }
+    async fn prepare_async<F: std::future::Future<Output = Option<EventId>>>(
+        &mut self,
+        e: &Event,
+        obs: Observation,
+        mut pass: impl FnMut(Event) -> F,
+        refresh: impl FnOnce(&mut access::Access),
+    ) -> Option<Pending> {
         let q = self.stream.question(e)?;
         let eligible = |access: &access::Access| {
             access.permits(e.pubkey, q.agent, obs.community, q.channel, obs.now)
@@ -130,14 +144,14 @@ impl Lab {
                 _ => {}
             }
         }
-        let reviewed = |event: &Event, pass: &mut dyn FnMut(&Event) -> Option<EventId>| {
+        let valid = |event: &Event| {
             crate::review::team::Request::message(event.clone())
                 .ok()?
                 .validate(&q.agent)
                 .ok()?;
-            (pass(event)? == event.id).then_some(())
+            Some(())
         };
-        if targets != 1 || reviewed(e, &mut pass).is_none() {
+        if targets != 1 || valid(e).is_none() || pass(e.clone()).await? != e.id {
             return None;
         }
         let scope = serde_json::to_string(&(
@@ -158,7 +172,10 @@ impl Lab {
         };
         let result = self.seat.run(&job.scope, job.input)?;
         let reply = q.reply(&self.seller, &result)?;
-        reviewed(&reply, &mut pass)?;
+        valid(&reply)?;
+        if pass(reply.clone()).await? != reply.id {
+            return None;
+        }
         refresh(&mut self.access);
         if !eligible(&self.access) || !ledger::stage(&self.db, &source, &reply.id.to_hex()) {
             return None;
@@ -318,4 +335,45 @@ fn duplicate_thread_or_stream_rejected_before_screening() {
             .prepare(&forged, lab.observed(&forged), |_| panic!())
             .is_none());
     }
+}
+
+/// Called by the real local reviewer worker fixture (classifier responses scripted).
+#[cfg(feature = "acp")]
+pub(crate) async fn exercise_screening<F: std::future::Future<Output = Result<(), String>>>(
+    seller: Keys,
+    mut review: impl FnMut(Event) -> F,
+) {
+    let mut lab = Lab::with_seller(seller);
+    let mut verdicts = Vec::new();
+    for (i, text) in ["write alpha", "append beta", "read"]
+        .into_iter()
+        .enumerate()
+    {
+        let e = lab.mention(text, None);
+        let mut seen = Vec::new();
+        let pending = lab
+            .prepare_async(
+                &e,
+                lab.observed(&e),
+                |event| {
+                    seen.push(event.pubkey);
+                    let id = event.id;
+                    let result = review(event);
+                    async move { result.await.ok().map(|_| id) }
+                },
+                |_| {},
+            )
+            .await;
+        assert_eq!(seen[0], lab.buyer.public_key());
+        if i == 0 {
+            assert_eq!(seen.len(), 1);
+        } else {
+            assert_eq!(seen, [lab.buyer.public_key(), lab.seller.public_key()]);
+        }
+        verdicts.push(pending.is_some());
+        if let Some(p) = pending {
+            assert!(lab.ack(&p));
+        }
+    }
+    assert_eq!(verdicts, [false, false, true]);
 }

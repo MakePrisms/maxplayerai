@@ -281,6 +281,12 @@ async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
         let (provider, calls, http) = super::tests::http_provider(vec![
             (200, None, super::tests::response(0.01)),
             (200, None, super::tests::response(0.99)),
+            // Connector: denied request; allowed request / denied answer; both pass.
+            (200, None, super::tests::response(0.99)),
+            (200, None, super::tests::response(0.01)),
+            (200, None, super::tests::response(0.99)),
+            (200, None, super::tests::response(0.01)),
+            (200, None, super::tests::response(0.01)),
         ]).await;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -316,6 +322,11 @@ async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
         let refusal = check("proposed answer").await.unwrap_err();
         assert!(refusal.starts_with(crate::review::VERDICT_REFUSED_PREFIX), "{refusal}");
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let actor = Keys::parse(&crate::home::read_key_file_hex(&root.join("key")).unwrap()).unwrap();
+        crate::direct_buzz::connector::exercise_screening(actor, |event| {
+            crate::review::team::buzz_pass(&cfg, &client, &seller, event)
+        }).await;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 7);
         worker.abort();
         http.abort();
         client.disconnect().await;
