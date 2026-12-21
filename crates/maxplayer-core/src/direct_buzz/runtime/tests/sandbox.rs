@@ -57,6 +57,9 @@ impl Screening for Fixture {
 }
 #[async_trait::async_trait(?Send)]
 impl trial::Backend for Fixture {
+    fn admits(&self, _: &str) -> bool {
+        true
+    }
     fn acquire(&self, _: &str) -> Option<Lease> {
         self.slots.enter(&DrainSignal::new())
     }

@@ -99,6 +99,7 @@ impl Seller {
 
 #[async_trait::async_trait(?Send)]
 pub(super) trait Backend {
+    fn admits(&self, buyer: &str) -> bool;
     fn acquire(&self, buyer: &str) -> Option<Lease>;
     async fn run(&self, dir: &Path, task: &str) -> Option<String>;
 }
@@ -137,6 +138,7 @@ fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPoli
         || !(seller.accept_open_targeted
             || seller.accept_offers_only_from.iter().any(|s| s == buyer))
         || !seller.agents.iter().any(|s| s == "opencode")
+        || cfg.agents.get("opencode").is_some_and(|a| a.hook.is_some())
         || sandbox.runtime.as_deref() != Some("runsc")
         || !sandbox.held_tools.is_empty()
         || !sandbox.mcp_tools.is_empty()
@@ -165,12 +167,17 @@ fn policy(cfg: &crate::home::MaxplayerConfig, buyer: &str) -> Option<SandboxPoli
 
 #[async_trait::async_trait(?Send)]
 impl Backend for Live {
+    fn admits(&self, buyer: &str) -> bool {
+        !self.drain.is_requested()
+            && seller_exec::job_identity().0 != 0
+            && buyer != self.seller
+            && policy(&self.config, buyer).is_some()
+            && self.roster.dispatch_acp(Some("opencode")).is_some()
+    }
     fn acquire(&self, buyer: &str) -> Option<Lease> {
-        if seller_exec::job_identity().0 == 0 || buyer == self.seller {
+        if !self.admits(buyer) {
             return None;
         }
-        policy(&self.config, buyer)?;
-        self.roster.dispatch_acp(Some("opencode"))?;
         self.slots.enter(&self.drain)
     }
 
@@ -282,6 +289,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin>(
     if g.seller != s.signer.public_key_hex()
         || g.relay_key != s.authority.to_hex()
         || !g.current(&seller.home)
+        || !backend.admits(&g.buyer)
         || !seller.hook.is_empty()
     {
         return Err(REFUSED);
@@ -373,7 +381,7 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             }
             continue;
         }
-        if !admin || !buyer || author != g.buyer {
+        if !admin || !buyer || author != g.buyer || !backend.admits(&author) {
             continue;
         }
         let Some(task) = command
@@ -422,7 +430,10 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             continue;
         }
         access(s, g).await?;
-        if !fresh(&event) || !g.current(&seller.home) {
+        if !fresh(&event)
+            || !g.current(&seller.home)
+            || (turn > 1 && ledger::resumable_previous(&db, &scope, turn, now()) != Some(true))
+        {
             return Err(REFUSED);
         }
         let Some(_lease) = backend.acquire(&author) else {
@@ -472,4 +483,48 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         }
         let _ = writeln!(out, "Sandbox turn {turn}: relay acknowledged reply.");
     }
+}
+
+#[test]
+fn free_targeted_admission_requires_a_safe_seat() {
+    let buyer = nostr_sdk::prelude::Keys::generate().public_key().to_hex();
+    let cfg = crate::home::parse_config_toml(&format!(
+        r#"
+[review]
+buzz_messages = true
+[seller]
+rate_sats = 0
+takes_no_payment = true
+git_remote = "origin"
+agents = ["opencode"]
+accept_offers_only_from = ["{buyer}"]
+[sandbox]
+mode = "docker"
+runtime = "runsc"
+image = "sandbox:lab"
+network = "isolated-lab"
+"#
+    ))
+    .unwrap();
+    assert!(policy(&cfg, &buyer).is_some());
+    assert!(policy(&cfg, "foreign").is_none());
+    macro_rules! reject {
+        ($field:ident.$key:ident=$value:expr) => {{
+            let mut c = cfg.clone();
+            c.$field.as_mut().unwrap().$key = $value;
+            assert!(policy(&c, &buyer).is_none());
+        }};
+    }
+    reject!(seller.rate_sats = 1);
+    reject!(seller.takes_no_payment = false);
+    reject!(sandbox.network = Some("host".into()));
+    reject!(sandbox.network = None);
+    reject!(sandbox.runtime = Some("runc".into()));
+    reject!(sandbox.forward_env = vec!["TEST".into()]);
+    let mut c = cfg.clone();
+    c.sandbox = None;
+    assert!(policy(&c, &buyer).is_none());
+    let mut c = cfg;
+    c.review.buzz_messages = false;
+    assert!(policy(&c, &buyer).is_none());
 }

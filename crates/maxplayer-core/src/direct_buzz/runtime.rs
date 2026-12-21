@@ -737,6 +737,10 @@ impl Seller {
     }
 
     pub fn from_home(home: PathBuf, name: &str, channel: String, handle: String) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if name == "sandbox:opencode" {
+            return Err("sandbox approval requires a manual daemon trial");
+        }
         let raw =
             std::fs::read_to_string(home.join("config.toml")).map_err(|_| "missing config.toml")?;
         let mut config = crate::home::parse_config_toml(&raw).map_err(|_| "invalid config.toml")?;

@@ -35,6 +35,18 @@ pub(super) fn resumable(db: &Connection, scope: &str, now: u64) -> Option<bool> 
     )
 }
 
+#[cfg(all(feature = "acp", target_os = "linux"))]
+pub(super) fn resumable_previous(
+    db: &Connection,
+    scope: &str,
+    turn: u32,
+    now: u64,
+) -> Option<bool> {
+    let at:u64=db.query_row("SELECT delivered_at FROM buzz_connector_turns WHERE scope=?1 AND turn=?2 AND state='delivered'",
+        params![scope,turn.checked_sub(1)?], |row|row.get(0)).ok()?;
+    Some(now.checked_sub(at)? < 900)
+}
+
 /// Never reclaim an unfinished turn, including after a crash. All DB errors deny.
 pub(super) fn reserve(
     db: &mut Connection,
