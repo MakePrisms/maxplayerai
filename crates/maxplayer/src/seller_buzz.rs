@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 #[cfg(unix)]
 const USAGE:&str="Usage:
-  maxplayer seller buzz sandbox enable --home <dir> --community <slug> --accept-provider-costs
+  maxplayer seller buzz sandbox enable --home <dir> --community <slug> --accept-provider-costs [--allow-members]
   maxplayer seller buzz sandbox status|revoke|disable --home <dir> --community <slug>
   maxplayer seller buzz status --home <dir>  (automatic membership records, not live health)
   maxplayer seller buzz leave --home <dir> --seller <public-hex> --community <slug> --confirm-leave
@@ -20,8 +20,8 @@ const USAGE:&str="Usage:
   maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --credentials-stdin --channel <uuid> --handle <handle> --agent <hook> --home <dir> [--thread-memory]
 
 Linux sandbox: stop the seller before enable or disable; restart to apply.
-Enable selects the joined stream's enrolled owner for 30 minutes, three OpenCode
-turns total. Tasks and replies are externally screened. Provider usage may be
+Enable stays on until revoked or disabled. Owner only by default. --allow-members
+also admits stream members permitted by the seller's targeted buyer policy. Tasks and replies are externally screened. Provider usage may be
 billable to the seller. Revoke while running to pause without restoring the hook.
 Status reports local configuration, not connection health.
 
@@ -116,6 +116,8 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
     } else {
         None
     };
+    #[cfg(target_os = "linux")]
+    let mut members = false;
     let mut flags = std::collections::BTreeMap::new();
     let mut source = None;
     let mut memory = false;
@@ -126,6 +128,8 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
     let mut unrestricted = false;
     while let Some(flag) = args.next() {
         match flag.as_str() {
+            #[cfg(target_os = "linux")]
+            "--allow-members" if sandbox == Some("enable") && !members => members = true,
             #[cfg(unix)]
             "--accept-provider-costs" if cmd == "sandbox" && source.is_none() => {
                 source = Some("costs")
@@ -195,7 +199,7 @@ fn parse(args: &[String]) -> Result<Command, &'static str> {
             home,
             slug,
             match (action, source) {
-                ("enable", Some("costs")) => Enable,
+                ("enable", Some("costs")) => Enable { members },
                 ("enable", _) => return Err("enable requires --accept-provider-costs"),
                 ("disable", None) => Disable,
                 ("revoke", None) => Revoke,

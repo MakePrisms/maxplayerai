@@ -145,11 +145,16 @@ pub fn rate_gate_allows(
 
 /// Job deadline: config override, else offer deadline, else now+DEFAULT.
 pub fn job_deadline_unix(offer: &ParsedOffer, seller: &SellerConfig, now_unix: u64) -> u64 {
+    execution_deadline(Some(offer.deadline_unix), seller, now_unix)
+}
+
+/// Connector requests have no marketplace offer deadline.
+pub(crate) fn execution_deadline(deadline: Option<u64>, seller: &SellerConfig, now_unix: u64) -> u64 {
     if let Some(secs) = seller.job_timeout_secs {
         return now_unix.saturating_add(secs);
     }
-    if offer.deadline_unix > now_unix {
-        return offer.deadline_unix;
+    if let Some(deadline) = deadline.filter(|d| *d > now_unix) {
+        return deadline;
     }
     now_unix.saturating_add(DEFAULT_JOB_TIMEOUT_SECS)
 }

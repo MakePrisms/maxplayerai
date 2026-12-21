@@ -21,7 +21,7 @@ pub(super) use thread::reserved_thread;
 
 const FILE: &str = "buzz-runtime.json";
 const REFUSED: &str = "sandbox trial not authorized";
-const MAX_TURNS: u32 = 3;
+const LEGACY_TURNS: u32 = 3;
 const LIMIT_SECS: u64 = 300;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -37,6 +37,10 @@ pub(super) struct Grant {
     trial: String,
     issued: u64,
     expires: u64,
+    #[serde(default)]
+    continuous: bool,
+    #[serde(default)]
+    members: bool,
     allow_free_sandbox_and_screening: bool,
     // Operator-approved metadata only. Never read a key or construct a policy from the grant.
     opencode_file_credential: Option<crate::home::FileCredential>,
@@ -56,6 +60,8 @@ struct Pilot {
     allow_owner_pilot: bool,
     #[serde(default)]
     thread_consent: bool,
+    #[serde(default)]
+    scoped: bool,
     #[serde(skip)]
     slot: String,
     #[serde(skip)]
@@ -67,6 +73,11 @@ struct Pilot {
 fn digest(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex::encode(Sha256::digest(bytes))
+}
+
+fn settings_name(slug: &str) -> Result<String> {
+    identity::host(slug)?;
+    Ok(format!("buzz-sandbox-{slug}.json"))
 }
 
 fn marker(slug: &str) -> Result<String> {
@@ -151,13 +162,24 @@ impl Grant {
         self.opencode_file_credential.as_ref()
     }
 
+    fn audience(&self) -> &'static str {
+        if self.members {
+            "seller-approved stream members"
+        } else {
+            "owner only"
+        }
+    }
+
     fn valid(&self, t: u64) -> bool {
         self.allow_free_sandbox_and_screening
             && self.buyer != self.seller
             && self.admin != self.seller
             && self.issued <= t
-            && t < self.expires
-            && self.expires - self.issued <= 3600
+            && (if self.continuous {
+                self.expires == 0
+            } else {
+                !self.members && t < self.expires && self.expires - self.issued <= 3600
+            })
             && self.trial.len() == 32
             && self.trial.bytes().all(|b| b.is_ascii_hexdigit())
             && [&self.seller, &self.buyer, &self.admin, &self.relay_key]
@@ -165,8 +187,23 @@ impl Grant {
                 .all(|s| PublicKey::from_hex(s).is_ok_and(|k| k.to_hex() == *s))
     }
     fn current(&self, home: &Path) -> bool {
+        let name = if self.continuous {
+            let Ok(name) = settings_name(&self.community) else {
+                return false;
+            };
+            if !self
+                .pilot
+                .as_ref()
+                .is_some_and(|p| p.scoped && p.thread_consent)
+            {
+                return false;
+            }
+            name
+        } else {
+            FILE.to_owned()
+        };
         self.valid(now())
-            && private_file(home, FILE).is_ok_and(|v| v == self.bytes)
+            && private_file(home, &name).is_ok_and(|v| v == self.bytes)
             && self
                 .pilot
                 .as_ref()
@@ -189,7 +226,9 @@ impl Seller {
         let g = self.trial.as_mut().ok_or(REFUSED)?;
         let bytes = private_file(&self.home, &marker(&g.community)?)?;
         let mut pin: Pilot = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
-        if !pin.allow_owner_pilot
+        if pin.thread_consent != g.continuous
+            || pin.scoped != g.continuous
+            || !pin.allow_owner_pilot
             || g.admin != owner
             || g.buyer != owner
             || g.opencode_file_credential.is_none()
@@ -228,9 +267,19 @@ impl Seller {
         channel: &str,
         handle: &str,
     ) -> Result<Self> {
-        let bytes = private_file(home, FILE)?;
+        let scoped = selected(home, community)?
+            && serde_json::from_slice::<Pilot>(&private_file(home, &marker(community)?)?)
+                .map_err(|_| REFUSED)?
+                .scoped;
+        let name = if scoped {
+            settings_name(community)?
+        } else {
+            FILE.to_owned()
+        };
+        let bytes = private_file(home, &name)?;
         let mut g: Grant = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
-        if !g.valid(now())
+        if g.continuous != scoped
+            || !g.valid(now())
             || g.seller != seller
             || g.community != community
             || g.relay_key != relay
@@ -256,6 +305,7 @@ impl Seller {
 
 #[async_trait::async_trait(?Send)]
 pub(super) trait Backend {
+    fn sessions(&self) -> crate::home::SessionsConfig;
     fn admits(&self, grant: &Grant) -> bool;
     fn acquire(&self, grant: &Grant) -> Option<Lease>;
     async fn run(&self, grant: &Grant, dir: &Path, task: &str) -> Option<String>;
@@ -369,6 +419,9 @@ fn policy(
 
 #[async_trait::async_trait(?Send)]
 impl Backend for Live {
+    fn sessions(&self) -> crate::home::SessionsConfig {
+        self.config.sessions.clone()
+    }
     fn admits(&self, grant: &Grant) -> bool {
         !self.drain.is_requested()
             && seller_exec::job_identity().0 != 0
@@ -403,19 +456,19 @@ impl Backend for Live {
             &grant.buyer,
             grant.opencode_file_credential.as_ref(),
         )?;
-        let duration = self
-            .config
-            .seller
-            .as_ref()?
-            .job_timeout_secs
-            .unwrap_or(LIMIT_SECS)
-            .min(LIMIT_SECS);
+        let seller = self.config.seller.as_ref()?;
+        let start = now();
+        let mut end = crate::seller::execution_deadline(None, seller, start);
+        if !grant.continuous {
+            end = end.min(start.saturating_add(LIMIT_SECS));
+        }
+        let duration = end.checked_sub(start)?;
         if duration == 0 {
             return None;
         }
         let deadline = AgentRunTimeout::JobDeadline {
             remaining: Duration::from_secs(duration),
-            deadline_unix: now() + duration,
+            deadline_unix: end,
         };
         let prompt = format!(
             "Answer this free Buzz task in the current isolated workspace. Do not expose secrets. Reply only with MAXPLAYER-ANSWER-V1 followed by a space and at most 4076 UTF-8 bytes. User task:\n{task}"
@@ -530,7 +583,8 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin, T>(
 struct Workspace {
     dir: seller_exec::EphemeralJob,
     scope: String,
-    // At most two previously acknowledged user/answer pairs. Never reopen on reconnect.
+    bytes: u64,
+    // Bound context independently of session length. Never reopen on reconnect.
     history: Vec<(String, String)>,
     last: Instant,
 }
@@ -539,6 +593,7 @@ impl Workspace {
     fn new(home: &Path, scope: String) -> Result<Self> {
         Ok(Self {
             scope,
+            bytes: 0,
             history: Vec::new(),
             dir: seller_exec::EphemeralJob::create(home).map_err(|_| STORAGE)?,
             last: Instant::now(),
@@ -589,14 +644,21 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
     let challenge = format!("{} {} {}", g.community, g.trial, nonce);
     let mut admin = false;
     let mut buyer = false;
-    let mut workspace: Option<Workspace> = None;
+    let sessions = backend.sessions();
+    let idle = if g.continuous {
+        sessions.lifetime_secs
+    } else {
+        900
+    };
+    let mut workspaces = std::collections::BTreeMap::<(String, EventId), Workspace>::new();
     let threaded = g.pilot.as_ref().is_some_and(|pin| pin.thread_consent);
-    let mut pending = None;
+    let mut waiting = std::collections::BTreeMap::<(String, EventId), thread::Pending>::new();
     if threaded {
         thread::init(&claims)?;
         let _ = writeln!(
             out,
-            "Buzz OpenCode ready: enrolled owner only, awaiting in-thread confirmation."
+            "Buzz OpenCode ready: {}, awaiting in-thread confirmation.",
+            g.audience()
         );
     } else {
         let _ = writeln!(out, "Sandbox trial challenge (not active): {challenge}");
@@ -608,12 +670,8 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             .is_some_and(|age| age <= 120)
     };
     loop {
-        if workspace
-            .as_ref()
-            .is_some_and(|w| w.last.elapsed() >= Duration::from_secs(900))
-        {
-            workspace = None;
-        }
+        workspaces.retain(|_, w| w.last.elapsed() < Duration::from_secs(idle));
+        waiting.retain(|_, p| p.fresh());
         let Some((q, event)) = s.pending.pop_front() else {
             match timeout(
                 Duration::from_secs(30),
@@ -638,27 +696,40 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !fresh(&event) || !g.current(&seller.home) {
             continue;
         }
+        let key = (author.clone(), q.root);
+        let mut requested;
+        let g = if threaded && g.members && author != g.buyer {
+            if author == g.seller {
+                continue;
+            }
+            requested = g.clone();
+            requested.buyer.clone_from(&author);
+            &requested
+        } else {
+            g
+        };
         let (q, event, previous, task, claimed) = if threaded {
             if author != g.buyer || !backend.admits(g) {
                 continue;
             }
-            let Some(request) = thread::admit(
+            let mut pending = waiting.remove(&key);
+            let request = thread::admit(
                 s,
                 seller,
                 g,
                 gate,
                 &mut claims,
                 &mut pending,
-                workspace.is_some(),
-                thread::remaining(&db, g)?,
+                workspaces.contains_key(&key),
                 q,
                 event,
                 previous,
             )
-            .await?
-            else {
-                continue;
-            };
+            .await?;
+            if let Some(p) = pending {
+                waiting.insert(key.clone(), p);
+            }
+            let Some(request) = request else { continue };
             let task = request.question.prompt().to_owned();
             (
                 request.question,
@@ -711,10 +782,11 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             &g.trial,
         ))
         .map_err(|_| STORAGE)?;
-        match (&workspace, &previous) {
-            (None, None) => (),
+        match (workspaces.get(&key), &previous) {
+            (None, None) if threaded || workspaces.is_empty() => (),
             (Some(w), Some(_))
-                if w.scope == scope && ledger::resumable(&db, &scope, now()) == Some(true) =>
+                if w.scope == scope
+                    && ledger::resumable_for(&db, &scope, now(), idle) == Some(true) =>
             {
                 ()
             }
@@ -726,35 +798,27 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !claimed && !reserve(&mut claims, &source, &author, now())? {
             continue;
         }
-        // Only the holder of the exclusive community lease can use this grant.
-        // Count reservations (including uncertain sends) across roots and reconnects.
-        let remaining = if threaded {
-            thread::remaining(&db, g)?
-        } else {
-            MAX_TURNS
-        };
-        if remaining == 0 {
-            continue;
-        }
-        let Some(turn) = ledger::reserve(
+        let Some(turn) = ledger::reserve_for(
             &mut db,
             &source,
             &scope,
             previous.as_deref(),
-            MAX_TURNS,
+            (!threaded).then_some(LEGACY_TURNS),
             now(),
+            idle,
         ) else {
             continue;
         };
         access(s, g).await?;
         if !pump(s, gate.allow(&signer, event.clone())).await? {
-            workspace = None;
+            workspaces.remove(&key);
             continue;
         }
         access(s, g).await?;
         if !fresh(&event)
             || !g.current(&seller.home)
-            || (turn > 1 && ledger::resumable_previous(&db, &scope, turn, now()) != Some(true))
+            || (turn > 1
+                && ledger::resumable_previous(&db, &scope, turn, now(), idle) != Some(true))
         {
             return Err(REFUSED);
         }
@@ -770,13 +834,13 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
                 )
                 .await?;
             }
-            workspace = None;
+            workspaces.remove(&key);
             continue;
         };
         if turn == 1 {
-            workspace = Some(Workspace::new(&seller.home, scope)?);
+            workspaces.insert(key.clone(), Workspace::new(&seller.home, scope)?);
         }
-        let w = workspace.as_mut().ok_or(STORAGE)?;
+        let w = workspaces.get_mut(&key).ok_or(STORAGE)?;
         let dir = w.dir.path();
         if !std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
             return Err(STORAGE);
@@ -794,28 +858,26 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
             if threaded {
                 thread::notice(s,seller,g,gate,&q,"OpenCode did not return a usable answer. The workspace is closed. I won’t retry automatically.").await?;
             }
-            workspace = None;
+            workspaces.remove(&key);
             continue;
         };
 
-        let text = if threaded {
-            let suffix = match remaining {
-                1 => "\n\nSession complete · workspace closed.",
-                2 => "\n\n1 turn left · reply here to continue.",
-                _ => "\n\n2 turns left · reply here to continue.",
-            };
-            if text.len() + suffix.len() > LIMIT {
-                let end = text.floor_char_boundary(LIMIT - suffix.len() - "…".len());
-                format!("{}…{suffix}", &text[..end])
-            } else {
-                format!("{text}{suffix}")
-            }
-        } else {
-            text
-        };
+        let mut text = text;
+        if text.len() > LIMIT {
+            text.truncate(text.floor_char_boundary(LIMIT - "…".len()));
+            text.push('…');
+        }
+        if threaded {
+            let path = dir.to_owned();
+            w.bytes = tokio::task::spawn_blocking(move || {
+                crate::seller_node::session_gc::du_bytes(&path)
+            })
+            .await
+            .map_err(|_| STORAGE)?;
+        }
         let reply = identity::reply(&signer, q.channel, &q, &text).await?;
         if !pump(s, gate.allow(&signer, reply.clone())).await? {
-            workspace = None;
+            workspaces.remove(&key);
             continue;
         }
         access(s, g).await?;
@@ -828,12 +890,29 @@ async fn listen<S: AsyncRead + AsyncWrite + Unpin>(
         if !ledger::ack(&db, &source, &id, now()) {
             return Err(STORAGE);
         }
-        if threaded && remaining > 1 {
+        if threaded {
+            if w.history.len() >= 8 {
+                w.history.remove(0);
+            }
             w.history.push((task, text));
         }
         w.last = Instant::now();
-        if turn == MAX_TURNS || remaining == 1 {
-            workspace = None;
+        if !threaded && turn == LEGACY_TURNS {
+            workspaces.remove(&key);
+        }
+        while workspaces
+            .values()
+            .fold(0u64, |sum, w| sum.saturating_add(w.bytes))
+            > sessions.disk_budget()
+        {
+            let Some(oldest) = workspaces
+                .iter()
+                .min_by_key(|(_, w)| w.last)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            workspaces.remove(&oldest);
         }
         let _ = writeln!(out, "Sandbox turn {turn}: relay acknowledged reply.");
     }

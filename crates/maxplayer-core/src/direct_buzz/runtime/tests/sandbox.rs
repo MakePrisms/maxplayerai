@@ -57,6 +57,9 @@ impl Screening for Fixture {
 }
 #[async_trait::async_trait(?Send)]
 impl trial::Backend for Fixture {
+    fn sessions(&self) -> crate::home::SessionsConfig {
+        Default::default()
+    }
     fn admits(&self, grant: &trial::Grant) -> bool {
         grant.test_provider()
             == (self.case == Case::Pass)
@@ -135,6 +138,10 @@ async fn snapshot(
 }
 
 async fn scenario(case: Case, owner_pilot: bool) {
+    conversation(case, owner_pilot, false).await
+}
+
+async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
     let (a, mut b) = pair().await;
     let (signer, key) = local_signer();
     let relay = Keys::generate();
@@ -160,13 +167,45 @@ async fn scenario(case: Case, owner_pilot: bool) {
         serial: 0,
     };
     let home = tempfile::tempdir().unwrap();
-    let grant = home.path().join("buzz-runtime.json");
+    let grant = home.path().join(if continuous {
+        "buzz-sandbox-example.json"
+    } else {
+        "buzz-runtime.json"
+    });
     let mut data = json!({"community":"example","seller":agent,"channel":ROOM,"buyer":buyer,"admin":admin,"relay_key":authority,"policy_version":"ab".repeat(32),"trial":"ca".repeat(16),"issued":now(),"expires":now()+300,"allow_free_sandbox_and_screening":true});
     if case == Case::Pass {
         data["opencode_file_credential"] = json!(trial::example_provider());
     }
+    if continuous {
+        data["buyer"] = json!(admin);
+        data["members"] = json!(!owner_pilot);
+        data["continuous"] = json!(true);
+        data["issued"] = json!(now() - 7200);
+        data["expires"] = json!(0);
+    }
     std::fs::write(&grant, data.to_string()).unwrap();
     std::fs::set_permissions(&grant, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let slot = "buzz-approval.json";
+    let approval = b"fixture";
+    if owner_pilot || continuous {
+        use sha2::{Digest, Sha256};
+        // The join tests cover validation of the saved approval. Exercise
+        // the pinned lease and both signatures through a real local socket.
+
+        let marker = json!({
+            "allow_owner_pilot":true, "thread_consent":continuous, "scoped":continuous,
+            "approval_sha256":hex::encode(Sha256::digest(approval)),
+            "grant_sha256":hex::encode(Sha256::digest(data.to_string().as_bytes())),
+        });
+        for (name, bytes) in [
+            (slot, approval.as_slice()),
+            ("buzz-pilot-example.json", marker.to_string().as_bytes()),
+        ] {
+            let path = home.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
     let seller = Seller::sandbox(
         home.path(),
         &agent,
@@ -189,25 +228,7 @@ async fn scenario(case: Case, owner_pilot: bool) {
         )
         .is_err()
     );
-    let seller = if owner_pilot {
-        use sha2::{Digest, Sha256};
-        // The join tests cover validation of the saved approval. Exercise
-        // the pinned lease and both signatures through a real local socket.
-        let slot = "buzz-approval.json";
-        let approval = b"fixture";
-        let marker = json!({
-            "allow_owner_pilot":true,
-            "approval_sha256":hex::encode(Sha256::digest(approval)),
-            "grant_sha256":hex::encode(Sha256::digest(data.to_string().as_bytes())),
-        });
-        for (name, bytes) in [
-            (slot, approval.as_slice()),
-            ("buzz-pilot-example.json", marker.to_string().as_bytes()),
-        ] {
-            let path = home.path().join(name);
-            std::fs::write(&path, bytes).unwrap();
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
-        }
+    let seller = if owner_pilot || continuous {
         let pinned = seller.pin_pilot(slot, approval, &admin).unwrap();
         assert!(trial::hook_lease(home.path(), "example").is_err());
         pinned
@@ -234,12 +255,16 @@ async fn scenario(case: Case, owner_pilot: bool) {
             };
         }
         check!(true);
-        let challenge = loop {
-            let log = String::from_utf8(console.borrow().clone()).unwrap();
-            if let Some((_, value)) = log.split_once("not active): ") {
-                break value.trim().to_owned();
+        let challenge = if continuous {
+            String::new()
+        } else {
+            loop {
+                let log = String::from_utf8(console.borrow().clone()).unwrap();
+                if let Some((_, value)) = log.split_once("not active): ") {
+                    break value.trim().to_owned();
+                }
+                tokio::task::yield_now().await;
             }
-            tokio::task::yield_now().await;
         };
         let desktop = |who: &Keys, text: &str, tags: Vec<&[&str]>| {
             if owner_pilot {
@@ -261,26 +286,60 @@ async fn scenario(case: Case, owner_pilot: bool) {
                     .unwrap()
             };
         }
-        post!(msg(&user, &format!("job {challenge} before")));
-        post!(msg(
-            &owner,
-            &format!("enable free sandbox screening {challenge}")
-        ));
-        check!(true);
-        post!(msg(&user, "consent free sandbox screening old-connection"));
-        post!(msg(&user, &format!("job {challenge} not-authorized")));
-        post!(msg(
-            &user,
-            &format!("consent free sandbox screening {challenge}")
-        ));
-        check!(true);
-        post!(msg(&Keys::generate(), &format!("job {challenge} impostor")));
-        post!(msg(&user, "job old-connection replay"));
-        let first = msg(&user, &format!("job {challenge} one"));
+        let first = if continuous {
+            let first = msg(&user, "one");
+            post!(first.clone());
+            check!(true);
+            check!(true);
+            let notice: Event =
+                serde_json::from_value(receive(&mut b).await.unwrap()[1].clone()).unwrap();
+            notice.verify().unwrap();
+            assert!(notice.content.contains("@expert confirm"));
+            assert!(!notice.content.contains("turn(s)"));
+            send(&mut b, json!(["OK", notice.id, true, ""]))
+                .await
+                .unwrap();
+            let root = first.id.to_hex();
+            let parent = notice.id.to_hex();
+            let tags: Vec<&[&str]> = vec![
+                &["h", ROOM],
+                &["e", &root, "", "root"],
+                &["e", &parent, "", "reply"],
+                &["p", &agent],
+            ];
+            post!(desktop(&Keys::generate(), "confirm", tags.clone()));
+            post!(desktop(&user, "confirm", tags));
+            check!(true);
+            first
+        } else {
+            post!(msg(&user, &format!("job {challenge} before")));
+            post!(msg(
+                &owner,
+                &format!("enable free sandbox screening {challenge}")
+            ));
+            check!(true);
+            post!(msg(&user, "consent free sandbox screening old-connection"));
+            post!(msg(&user, &format!("job {challenge} not-authorized")));
+            post!(msg(
+                &user,
+                &format!("consent free sandbox screening {challenge}")
+            ));
+            check!(true);
+            post!(msg(&Keys::generate(), &format!("job {challenge} impostor")));
+            post!(msg(&user, "job old-connection replay"));
+            let first = msg(&user, &format!("job {challenge} one"));
+            first
+        };
         let mut event = first.clone();
-        for (i, answer) in ["saved", "updated", "ab"].into_iter().enumerate() {
-            post!(event.clone());
-            post!(event.clone());
+        for (i, answer) in ["saved", "updated", "ab", "ab"]
+            .into_iter()
+            .take(if continuous { 4 } else { 3 })
+            .enumerate()
+        {
+            if i > 0 || !continuous {
+                post!(event.clone());
+                post!(event.clone());
+            }
             check!(true);
             if case == Case::BlockInput {
                 break;
@@ -345,6 +404,7 @@ async fn scenario(case: Case, owner_pilot: bool) {
     assert_eq!(
         gate.calls.get(),
         match case {
+            Case::Pass if continuous => 4,
             Case::Pass => 3,
             Case::BlockInput => 0,
             _ => 1,
@@ -353,6 +413,7 @@ async fn scenario(case: Case, owner_pilot: bool) {
     assert_eq!(
         gate.reviews.get(),
         match case {
+            Case::Pass if continuous => 9,
             Case::Pass => 6,
             Case::BlockInput | Case::Revoked => 1,
             _ => 2,
@@ -375,7 +436,13 @@ async fn scenario(case: Case, owner_pilot: bool) {
         .unwrap();
     assert_eq!(
         (total, delivered),
-        if case == Case::Pass { (3, 3) } else { (1, 0) }
+        if continuous {
+            (4, 4)
+        } else if case == Case::Pass {
+            (3, 3)
+        } else {
+            (1, 0)
+        }
     );
 }
 #[tokio::test]
@@ -454,4 +521,16 @@ fn desktop_metadata_cannot_retarget_or_replace_thread_authority() {
     assert_eq!(check(false, &[&["client-id", "bad"], &ms]), None);
     assert_eq!(check(false, &[&client]), None);
     assert_eq!(check(false, &[&ms]), None);
+}
+
+#[tokio::test]
+async fn persistent_owner_and_approved_member_pass_three_turn_boundary() {
+    for owner in [true, false] {
+        timeout(
+            Duration::from_secs(10),
+            conversation(Case::Pass, owner, true),
+        )
+        .await
+        .unwrap();
+    }
 }

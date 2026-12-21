@@ -4,7 +4,7 @@ use std::fs;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum SandboxAction {
-    Enable,
+    Enable { members: bool },
     Status,
     Revoke,
     Disable,
@@ -48,7 +48,7 @@ pub(in crate::direct_buzz) fn configure(
 ) -> Result<()> {
     use SandboxAction::*;
     let name = marker(slug)?;
-    let switch = matches!(action, Enable | Disable);
+    let switch = matches!(action, Enable { .. } | Disable);
     let _home = if switch {
         Some(
             HomeLock::acquire(home.join(LOCK_FILE))
@@ -75,8 +75,9 @@ pub(in crate::direct_buzz) fn configure(
         None
     };
     let latched = selected(home, slug)?;
-    if action == Enable {
-        if latched || home.join(FILE).try_exists().map_err(|_| STORAGE)? {
+    let settings = settings_name(slug)?;
+    if let Enable { members } = action {
+        if latched || home.join(&settings).try_exists().map_err(|_| STORAGE)? {
             return Err("sandbox settings exist; disable the previous route first");
         }
         let b = binding()?;
@@ -109,7 +110,9 @@ pub(in crate::direct_buzz) fn configure(
             admin: b.owner,
             trial: hex::encode(id),
             issued,
-            expires: issued + 1800,
+            expires: 0,
+            continuous: true,
+            members,
             allow_free_sandbox_and_screening: true,
             opencode_file_credential: Some(provider.clone()),
             bytes: vec![],
@@ -124,28 +127,32 @@ pub(in crate::direct_buzz) fn configure(
             grant_sha256: digest(&grant),
             allow_owner_pilot: true,
             thread_consent: true,
+            scoped: true,
             slot: String::new(),
             marker: vec![],
             lease: None,
         };
         // Latch first: a crash between writes pauses this community, never falls back.
         install(home, &name, &serde_json::to_vec(&pin).map_err(|_| STORAGE)?)?;
-        install(home, FILE, &grant)?;
-        writeln!(out,"Owner-only sandbox configured for 30 minutes, three turns total. Start the seller, then mention @{} in the approved stream.",b.handle).map_err(|_|STORAGE)?;
+        install(home, &settings, &grant)?;
+        writeln!(out,"Sandbox enabled until revoked ({}). Start the seller, then mention @{} in the approved stream.",g.audience(),b.handle).map_err(|_|STORAGE)?;
         return Ok(());
     }
     if !latched {
         if action != Status {
-            return Err("no owner sandbox selected for this community");
+            return Err("no sandbox selected for this community");
         }
-        return writeln!(out, "Owner sandbox not selected.").map_err(|_| STORAGE);
+        return writeln!(out, "Sandbox not selected.").map_err(|_| STORAGE);
     }
     let pin: Pilot = serde_json::from_slice(&private_file(home, &name)?).map_err(|_| REFUSED)?;
     if !pin.allow_owner_pilot || !pin.thread_consent {
         return Err(REFUSED);
     }
-    let grant = if home.join(FILE).try_exists().map_err(|_| STORAGE)? {
-        let bytes = private_file(home, FILE)?;
+    // A revoked route may no longer have a grant. Never touch another
+    // community's global legacy grant when disabling a scoped route.
+    let settings = if pin.scoped { settings.as_str() } else { FILE };
+    let grant = if home.join(settings).try_exists().map_err(|_| STORAGE)? {
+        let bytes = private_file(home, settings)?;
         let g: Grant = serde_json::from_slice(&bytes).map_err(|_| REFUSED)?;
         if g.community != slug || digest(&bytes) != pin.grant_sha256 {
             return Err("sandbox configuration mismatch; refusing to change files");
@@ -157,19 +164,18 @@ pub(in crate::direct_buzz) fn configure(
     if action == Status {
         if let Some(g)=grant.filter(|g|g.valid(now())) {
             if digest(&binding()?.approval)!=pin.approval_sha256 {return Err("original approval changed; sandbox paused");}
-            let path=home.join("buzz-connector.sqlite3");
-            let left=if path.try_exists().map_err(|_|STORAGE)? {
-                let db=Connection::open_with_flags(path,rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).map_err(|_|STORAGE)?;
-                thread::remaining(&db,&g)?
-            }else{MAX_TURNS};
-            writeln!(out,"Owner sandbox selected; {} seconds left, {left} turns remaining. Local settings only; connection and consent not verified.",g.expires.saturating_sub(now()))
+            if g.continuous && pin.scoped {
+                writeln!(out,"Sandbox selected until revoked ({}). Local settings only; connection and consent not verified.",g.audience())
+            } else {
+                writeln!(out,"Legacy configuration paused. Disable and enable to select persistent access.")
+            }
         } else {
             writeln!(out,"Paused: revoked or expired. No hook fallback.")
         }.map_err(|_|STORAGE)?;
         return Ok(());
     }
     if grant.is_some() {
-        fs::remove_file(home.join(FILE)).map_err(|_| STORAGE)?;
+        fs::remove_file(home.join(settings)).map_err(|_| STORAGE)?;
         sync(home)?;
     }
     if action == Disable {

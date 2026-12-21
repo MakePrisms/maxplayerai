@@ -513,7 +513,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             };
             #[cfg(target_os = "linux")]
             if trial::envelope(q.prompt())
-                || q.prompt() == "confirm sandbox"
+                || matches!(q.prompt(), "confirm" | "confirm sandbox")
                 || (q.root != q.source && trial::reserved_thread(&serve.home, &q.root.to_hex())?)
             {
                 continue;

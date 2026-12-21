@@ -1,4 +1,4 @@
-//! Owner-only activation in the actual stream. A signed reply to a fresh seller
+//! Requester activation in the actual stream. A signed reply to a fresh seller
 //! notice binds consent to the original task without passing server logs to users.
 use super::*;
 
@@ -75,15 +75,10 @@ pub(super) async fn notice<S: AsyncRead + AsyncWrite + Unpin>(
     Ok(Some(id))
 }
 
-pub(super) fn remaining(db: &Connection, g: &Grant) -> Result<u32> {
-    let used: u32 = db
-        .query_row(
-            "SELECT count(*) FROM buzz_connector_turns WHERE json_extract(scope,'$[5]')=?1",
-            [&g.trial],
-            |r| r.get(0),
-        )
-        .map_err(|_| STORAGE)?;
-    Ok(MAX_TURNS.saturating_sub(used))
+impl Pending {
+    pub(super) fn fresh(&self) -> bool {
+        self.since.elapsed() < Duration::from_secs(120)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -95,40 +90,20 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     claims: &mut Connection,
     pending: &mut Option<Pending>,
     working: bool,
-    remaining: u32,
     q: Question,
     event: Event,
     previous: Option<String>,
 ) -> Result<Option<Request>> {
-    const CONFIRM: &str = "confirm sandbox";
-    if g.admin != g.buyer || event.pubkey.to_hex() != g.buyer || envelope(q.prompt()) {
-        return Ok(None);
-    }
-    if pending
-        .as_ref()
-        .is_some_and(|p| p.since.elapsed() >= Duration::from_secs(120))
+    let confirmation = matches!(q.prompt(), "confirm" | "confirm sandbox");
+    if (!g.members && g.admin != g.buyer)
+        || event.pubkey.to_hex() != g.buyer
+        || envelope(q.prompt())
     {
-        *pending = None;
-    }
-    if remaining == 0 {
-        if let Ok(_review) = gate.capacity().try_acquire_owned()
-            && reserve(claims, &q.source.to_hex(), &g.buyer, now())?
-        {
-            notice(
-                s,
-                seller,
-                g,
-                gate,
-                &q,
-                "This sandbox session has used all three turns. No task was started.",
-            )
-            .await?;
-        }
         return Ok(None);
     }
     if let Some(parent) = previous {
         if working {
-            if q.prompt() == CONFIRM {
+            if confirmation {
                 return Ok(None);
             }
             // The workspace scope and durable ledger enforce exact root and latest parent.
@@ -142,9 +117,10 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(p) = pending.as_ref() else {
             return Ok(None);
         };
-        if parent != p.notice
+        if !p.fresh()
+            || parent != p.notice
             || q.root != p.request.question.source
-            || q.prompt() != CONFIRM
+            || !confirmation
             || !reserve(claims, &q.source.to_hex(), &g.buyer, now())?
         {
             return Ok(None);
@@ -160,7 +136,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         }
         return Ok(Some(p.request));
     }
-    if q.prompt() == CONFIRM {
+    if confirmation {
         return Ok(None);
     }
     let Some(_review) = gate.capacity().try_acquire_owned().ok() else {
@@ -194,7 +170,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     let mut nonce = [0u8; 16];
     getrandom::fill(&mut nonce).map_err(|_| STORAGE)?;
     let text = format!(
-        "Reply directly with @{} confirm sandbox to run this task and follow-ups in OpenCode. Tasks and replies go to external screening; the model provider receives tasks and workspace context. Free to you; provider costs apply to the seller. Replies are visible in this thread. No secrets. {remaining} turn(s) left. Confirm within two minutes of your request. Session {}",
+        "Reply here with @{} confirm within two minutes to run this task and follow-ups. Tasks and replies are screened externally. The model provider sees tasks and workspace context. Replies are visible here. No secrets. Free to you; the seller pays. Ref: {}",
         seller.handle,
         hex::encode(nonce)
     );

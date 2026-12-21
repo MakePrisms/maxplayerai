@@ -25,13 +25,18 @@ pub(super) fn init(db: &Connection) -> rusqlite::Result<()> {
     )
 }
 
+#[cfg(test)]
 pub(super) fn resumable(db: &Connection, scope: &str, now: u64) -> Option<bool> {
+    resumable_for(db, scope, now, 900)
+}
+
+pub(super) fn resumable_for(db: &Connection, scope: &str, now: u64, idle: u64) -> Option<bool> {
     let at:Option<u64>=db.query_row(
         "SELECT delivered_at FROM buzz_connector_turns WHERE scope=?1 ORDER BY turn DESC LIMIT 1",
         [scope],|r| r.get(0)).optional().ok()?.flatten();
     Some(
         at.and_then(|at| now.checked_sub(at))
-            .is_some_and(|age| age < 900),
+            .is_some_and(|age| age < idle),
     )
 }
 
@@ -41,13 +46,15 @@ pub(super) fn resumable_previous(
     scope: &str,
     turn: u32,
     now: u64,
+    idle: u64,
 ) -> Option<bool> {
     let at:u64=db.query_row("SELECT delivered_at FROM buzz_connector_turns WHERE scope=?1 AND turn=?2 AND state='delivered'",
         params![scope,turn.checked_sub(1)?], |row|row.get(0)).ok()?;
-    Some(now.checked_sub(at)? < 900)
+    Some(now.checked_sub(at)? < idle)
 }
 
 /// Never reclaim an unfinished turn, including after a crash. All DB errors deny.
+#[cfg(test)]
 pub(super) fn reserve(
     db: &mut Connection,
     id: &str,
@@ -55,6 +62,18 @@ pub(super) fn reserve(
     previous: Option<&str>,
     cap: u32,
     now: u64,
+) -> Option<u32> {
+    reserve_for(db, id, scope, previous, Some(cap), now, 900)
+}
+
+pub(super) fn reserve_for(
+    db: &mut Connection,
+    id: &str,
+    scope: &str,
+    previous: Option<&str>,
+    cap: Option<u32>,
+    now: u64,
+    idle: u64,
 ) -> Option<u32> {
     if id.is_empty() || scope.is_empty() {
         return None;
@@ -81,13 +100,13 @@ pub(super) fn reserve(
     let turn = match (last, previous) {
         (None, None) => 1,
         (Some((n, state, Some(reply), Some(at))), Some(parent))
-            if state == "delivered" && reply == parent && now.checked_sub(at)? < 900 =>
+            if state == "delivered" && reply == parent && now.checked_sub(at)? < idle =>
         {
             n.checked_add(1)?
         }
         _ => return None,
     };
-    if turn > cap {
+    if cap.is_some_and(|limit| turn > limit) {
         return None;
     }
     let inserted = tx
