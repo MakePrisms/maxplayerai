@@ -528,8 +528,7 @@ async fn pump<S: AsyncRead + AsyncWrite + Unpin, T>(
 }
 
 struct Workspace {
-    dir: tempfile::TempDir,
-    _parent: tempfile::TempDir,
+    dir: seller_exec::EphemeralJob,
     scope: String,
     // At most two previously acknowledged user/answer pairs. Never reopen on reconnect.
     history: Vec<(String, String)>,
@@ -538,27 +537,11 @@ struct Workspace {
 
 impl Workspace {
     fn new(home: &Path, scope: String) -> Result<Self> {
-        // With systemd PrivateTmp the daemon's /tmp is invisible to dockerd.
-        // Keep the runner layout inside one private, disposable session root.
-        // Only the leaf is mounted read-write; resolver and capture stay outside.
-        let home = home.canonicalize().map_err(|_| STORAGE)?;
-        let root = tempfile::Builder::new()
-            .prefix(".buzz-session-")
-            .permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700))
-            .tempdir_in(home)
-            .map_err(|_| STORAGE)?;
-        let jobs = root.path().join("seller-jobs");
-        std::fs::create_dir(&jobs).map_err(|_| STORAGE)?;
-        let dir = tempfile::Builder::new()
-            .prefix("buzz-")
-            .tempdir_in(jobs)
-            .map_err(|_| STORAGE)?;
         Ok(Self {
             scope,
             history: Vec::new(),
+            dir: seller_exec::EphemeralJob::create(home).map_err(|_| STORAGE)?,
             last: Instant::now(),
-            dir,
-            _parent: root,
         })
     }
 }

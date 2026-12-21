@@ -1688,7 +1688,61 @@ pub fn probe_container_name(policy: &SandboxPolicy, workdir: &Path) -> Option<St
 
 /// The per-job working directory under the home (`$MAXPLAYER_HOME/seller-jobs/<job_id>`).
 pub fn job_workdir(home: &MaxplayerHome, job_id: &str) -> PathBuf {
-    home.root.join("seller-jobs").join(job_id)
+    job_workdir_at(&home.root, job_id)
+}
+
+fn job_workdir_at(root: &Path, job_id: &str) -> PathBuf {
+    root.join("seller-jobs").join(job_id)
+}
+
+/// An unpersisted session uses the same Docker-visible tree as awarded jobs.
+/// Never take a job id from a connector or reuse an existing directory. The
+/// runner mounts only this leaf, not the seller home or the diagnostic bundle.
+#[cfg(target_os = "linux")]
+pub(crate) struct EphemeralJob {
+    path: PathBuf,
+}
+
+#[cfg(target_os = "linux")]
+impl EphemeralJob {
+    pub(crate) fn create(home: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::DirBuilderExt;
+        let id = format!("session-{}", uuid::Uuid::new_v4().simple());
+        let path = job_workdir_at(&home.canonicalize()?, &id);
+        let jobs = path.parent().expect("job path has a parent");
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        if let Err(e) = builder.create(jobs)
+            && e.kind() != std::io::ErrorKind::AlreadyExists
+        {
+            return Err(e);
+        }
+        if !std::fs::symlink_metadata(jobs)?.is_dir() {
+            return Err(std::io::Error::other("invalid seller job directory"));
+        }
+        builder.create(&path)?;
+        Ok(Self { path })
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for EphemeralJob {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+        let _ = std::fs::remove_file(job_resolver_path(&self.path));
+        if let Some(dir) = job_diagnostics_dir(&self.path) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+#[cfg(any(feature = "acp", target_os = "linux"))]
+fn job_resolver_path(workdir: &Path) -> PathBuf {
+    workdir.parent().unwrap_or(workdir).join(format!("resolv-{}.conf", job_id_of(workdir)))
 }
 
 /// An owned throwaway workdir for the boot capability probe, removed when this value drops (#784).
@@ -1718,7 +1772,7 @@ impl ProbeWorkdir {
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let leaf = format!("capability-probe-{}-{}", std::process::id(), nanos);
-        let path = home.root.join("seller-jobs").join(leaf);
+        let path = job_workdir(home, &leaf);
         std::fs::create_dir_all(&path)?;
         Ok(Self { path })
     }
@@ -3198,10 +3252,7 @@ pub(crate) async fn prepare_launch(
                 crate::sandbox_dns::host_resolvectl,
             )
             .map_err(|error| ExecError::Policy(format!("[sandbox] {error}")))?;
-            let resolv_path = workdir
-                .parent()
-                .unwrap_or(workdir)
-                .join(format!("resolv-{}.conf", job_id_of(workdir)));
+            let resolv_path = job_resolver_path(workdir);
             std::fs::write(&resolv_path, resolvers.render_resolv_conf()).map_err(|error| {
                 ExecError::Policy(format!(
                     "[sandbox] could not write the job's resolver file {}: {error}",
