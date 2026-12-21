@@ -289,7 +289,10 @@ async fn post(
 fn push_headers(authorization: header::HeaderValue, ttl: u32) -> header::HeaderMap {
     let mut headers = header::HeaderMap::with_capacity(5);
     headers.insert(header::AUTHORIZATION, authorization);
-    headers.insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("aes128gcm"));
+    headers.insert(
+        header::CONTENT_ENCODING,
+        header::HeaderValue::from_static("aes128gcm"),
+    );
     headers.insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static("application/octet-stream"),
@@ -488,7 +491,10 @@ mod tests {
         assert_eq!(h.get("ttl").unwrap(), "600");
         assert_eq!(h.get(header::AUTHORIZATION).unwrap(), auth);
         assert_eq!(h.get(header::CONTENT_ENCODING).unwrap(), "aes128gcm");
-        assert_eq!(h.get(header::CONTENT_TYPE).unwrap(), "application/octet-stream");
+        assert_eq!(
+            h.get(header::CONTENT_TYPE).unwrap(),
+            "application/octet-stream"
+        );
         assert_eq!(h.len(), 5);
     }
 
