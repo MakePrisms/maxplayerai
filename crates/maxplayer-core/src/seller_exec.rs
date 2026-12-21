@@ -7767,9 +7767,12 @@ mod tests {
                 loop {
                     match tokio::net::TcpStream::connect(addr).await {
                         Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                        // A connect racing task cancellation can reset before the listener closes.
+                        Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => (),
                         Err(e) => panic!("unexpected socket error: {e}"),
-                        Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+                        Ok(_) => (),
                     }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             }).await.expect("proxy listener survived job teardown");
         }
