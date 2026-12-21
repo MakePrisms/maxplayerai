@@ -301,14 +301,16 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
                 .unwrap();
             let root = first.id.to_hex();
             let parent = notice.id.to_hex();
-            let tags: Vec<&[&str]> = vec![
-                &["h", ROOM],
-                &["e", &root, "", "root"],
-                &["e", &parent, "", "reply"],
-                &["p", &agent],
-            ];
+            let root_tag = ["e", root.as_str(), "", "root"];
+            let parent_tag = ["e", parent.as_str(), "", "reply"];
+            let target = ["p", agent.as_str()];
+            let tags: Vec<&[&str]> = vec![&["h", ROOM], &root_tag, &parent_tag, &target];
             post!(desktop(&Keys::generate(), "confirm", tags.clone()));
-            post!(desktop(&user, "confirm", tags));
+            if owner_pilot {
+                post!(signed(&user, 9, "confirm", &tags));
+            } else {
+                post!(desktop(&user, "confirm", tags));
+            }
             check!(true);
             first
         } else {
@@ -327,8 +329,7 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             check!(true);
             post!(msg(&Keys::generate(), &format!("job {challenge} impostor")));
             post!(msg(&user, "job old-connection replay"));
-            let first = msg(&user, &format!("job {challenge} one"));
-            first
+            msg(&user, &format!("job {challenge} one"))
         };
         let mut event = first.clone();
         for (i, answer) in ["saved", "updated", "ab", "ab"]

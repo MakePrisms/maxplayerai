@@ -1,6 +1,6 @@
 //! One foreground seller, one pinned community and one operator-selected stream.
 //! No wallet or implicit opt-in from marketplace settings. The Linux daemon alone
-//! supports a separately approved, targeted sandbox trial.
+//! supports opt-in seller sandbox execution.
 #[cfg(target_os = "linux")]
 pub(super) mod trial;
 use super::{Question, Stream, identity};
@@ -225,7 +225,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         // Reject unscreenable tag shapes and oversized signed events before
         // they can occupy a pending slot or consume the shared hourly budget.
-        if let Some(q) = stream.question(&e)
+        if let Some(q) = stream.parse_question(&e, cfg!(target_os = "linux"))
             && !q.prompt().starts_with("enable screening ")
             && crate::review::team::message_repo(&e).is_ok()
         {

@@ -157,12 +157,6 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     if working || pending.is_some() {
-        let msg = if working {
-            "A workspace is already open. Reply directly to my latest answer to continue."
-        } else {
-            "I’m waiting for confirmation on your earlier request. Reply there or start again after two minutes."
-        };
-        notice(s, seller, g, gate, &q, msg).await?;
         return Ok(None);
     }
     // Unpredictable per connection/request even if the relay replays a root.

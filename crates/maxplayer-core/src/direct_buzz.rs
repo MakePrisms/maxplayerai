@@ -69,6 +69,12 @@ impl Stream {
     /// A p tag alone can be a notification; a visible name alone can be ambiguous.
     /// Fail closed on copied broadcasts and ambiguous routes. Caller owns freshness.
     pub fn question(&self, event: &Event) -> Option<Question> {
+        self.parse_question(event, false)
+    }
+
+    // Only the signed listener may queue a bare confirmation candidate. The
+    // sandbox binds it to the exact notice, buyer and root; hooks discard it.
+    fn parse_question(&self, event: &Event, allow_confirm: bool) -> Option<Question> {
         if event.kind != Kind::from(9u16)
             || event.pubkey == self.agent
             || event.content.len() > 8192
@@ -110,12 +116,20 @@ impl Stream {
         if !addressed || (root.is_some() && parent.is_none()) {
             return None;
         }
-        let (target, rest) = event.content.trim().split_once(char::is_whitespace)?;
-        let target = target.trim_end_matches([',', ':']);
-        if !target.eq_ignore_ascii_case(&self.handle) && target != self.uri {
-            return None;
-        }
-        let prompt = rest.trim();
+        let prompt = if allow_confirm
+            && parent.is_some()
+            && root.is_some()
+            && event.content.trim() == "confirm"
+        {
+            "confirm"
+        } else {
+            let (target, rest) = event.content.trim().split_once(char::is_whitespace)?;
+            let target = target.trim_end_matches([',', ':']);
+            if !target.eq_ignore_ascii_case(&self.handle) && target != self.uri {
+                return None;
+            }
+            rest.trim()
+        };
         if prompt.is_empty() || prompt.chars().count() > 2000 {
             return None;
         }
