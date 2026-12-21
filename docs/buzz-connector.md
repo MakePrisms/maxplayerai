@@ -180,3 +180,31 @@ policy revision and short expiry. Return no history. Pin trust independently,
 consume once and recheck with a new challenge before publish; still require
 local consent and screening. Until then deny admission. No second account,
 token forwarding or changes to ordinary sellers in this experiment.
+
+## Buyer linking: browser and DM controls
+
+Run `cd web/account && npm test`. The [account controls](../web/account/test/buzz-signup.test.ts)
+use disposable keys, the real web client and a simulated NIP-98 service. They do not use
+Builderlab, send mail, or create accounts. A browser signer already holding the Buzz key
+works; a key switch fails. A linked email is not yet a relay admission.
+
+A DM is a notification channel, not a trusted account approval screen. Consider two people:
+
+1. An operator verifies **their own** email and starts a link for a buyer's public key.
+2. They forward the statement from that session to the buyer as signup instructions.
+3. The buyer genuinely signs it in Buzz. The operator sees the DM and still controls the
+   original web session. A one-use nonce, a short TTL and a last click in that session
+   would all succeed. Neither proof was forged. They identify different people.
+
+The control verifies the signed statement and confirms that the existing HTTP service
+fixture rejects it. This does not test a new registration endpoint. **Do not** teach the
+HTTP verifier to accept kind 9 as NIP-98. Do not ask for keys, email or codes in chat.
+
+For native-only users, require a trusted approval independent of the seller. A candidate
+is a Buzz sign-in action that opens the Maxplayer origin **on the approving device**.
+The browser must already hold the initiating session there; reject forwarded requests
+without that session. Show the verified account and Buzz key together, bind a one-use
+approval to that audience, account, key, purpose and expiry, and require final confirmation
+in that same session. Return the proof directly, never to a seller-controlled callback.
+Do not request permission to act as the user. This is a requirement, not a shipped Buzz
+feature. Registration must not automatically run the original mention or opt into jobs.
