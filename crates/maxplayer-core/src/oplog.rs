@@ -213,6 +213,16 @@ pub fn mark() -> u64 {
     with_buffer(|buffer| buffer.mark())
 }
 
+/// [`mark`] without waiting, for a panic hook: a panic raised while this thread holds the buffer
+/// lock would deadlock on [`mark`]. When the lock is busy, `u64::MAX` (every buffered line).
+pub fn mark_without_waiting() -> u64 {
+    match BUFFER.try_lock() {
+        Ok(buffer) => buffer.mark(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().mark(),
+        Err(std::sync::TryLockError::WouldBlock) => u64::MAX,
+    }
+}
+
 /// Print one composed line to stderr, and keep it in the memory tail when that is on. What the
 /// macros call.
 pub fn emit(message: std::fmt::Arguments<'_>) {
@@ -245,6 +255,17 @@ macro_rules! opline_verbose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic hook must never wait on the buffer lock: a panic raised while this thread holds it
+    /// would otherwise deadlock the daemon instead of crashing it.
+    #[test]
+    fn mark_without_waiting_does_not_block_on_a_held_lock() {
+        let held = BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+        let expected_free = held.mark();
+        assert_eq!(mark_without_waiting(), u64::MAX);
+        drop(held);
+        assert!(mark_without_waiting() >= expected_free);
+    }
 
     #[test]
     fn stamp_is_a_utc_date_time() {

@@ -67,6 +67,21 @@ pub struct Trigger {
 impl Trigger {
     /// A trigger stamped now, with the current log mark.
     pub fn now(code: &str, message: impl Into<String>, job_id: Option<&str>) -> Self {
+        Self::now_marked(code, message, job_id, crate::oplog::mark())
+    }
+
+    /// [`Self::now`] for a panic hook: never waits on the log buffer's lock
+    /// ([`crate::oplog::mark_without_waiting`]).
+    pub fn now_in_panic_hook(code: &str, message: impl Into<String>) -> Self {
+        Self::now_marked(code, message, None, crate::oplog::mark_without_waiting())
+    }
+
+    fn now_marked(
+        code: &str,
+        message: impl Into<String>,
+        job_id: Option<&str>,
+        log_mark: u64,
+    ) -> Self {
         Self {
             code: code.to_owned(),
             message: message.into(),
@@ -76,7 +91,7 @@ impl Trigger {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs())
                 .unwrap_or(0),
-            log_mark: crate::oplog::mark(),
+            log_mark,
         }
     }
 }

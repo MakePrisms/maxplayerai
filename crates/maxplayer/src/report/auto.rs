@@ -498,10 +498,9 @@ fn install_panic_hook(reports: AutoReports) {
             .location()
             .map(|l| format!(" at {}:{}", l.file(), l.line()))
             .unwrap_or_default();
-        reports.push(Trigger::now(
+        reports.push(Trigger::now_in_panic_hook(
             code::DAEMON_PANIC,
             format!("a seller daemon task panicked{at}: {what}"),
-            None,
         ));
     }));
 }
