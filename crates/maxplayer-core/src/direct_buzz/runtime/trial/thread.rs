@@ -12,6 +12,7 @@ pub(super) struct Request {
 pub(super) struct Pending {
     request: Request,
     notice: String,
+    phrase: String,
     since: Instant,
 }
 
@@ -94,7 +95,11 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
     event: Event,
     previous: Option<String>,
 ) -> Result<Option<Request>> {
-    let confirmation = matches!(q.prompt(), "confirm" | "confirm sandbox");
+    let direct = matches!(q.prompt(), "confirm" | "confirm sandbox");
+    let confirmation = direct
+        || q.prompt()
+            .strip_prefix("confirm ")
+            .is_some_and(|v| v.len() == 10 && v.bytes().all(|c| c.is_ascii_hexdigit()));
     if (!g.members && g.admin != g.buyer)
         || event.pubkey.to_hex() != g.buyer
         || envelope(q.prompt())
@@ -119,10 +124,13 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         let Some(p) = pending.as_ref() else {
             return Ok(None);
         };
+        // A flat message signs only the thread root. Bind it to the live
+        // notice with its random phrase; bare consent requires the notice ID.
+        let bound = (parent == p.notice && (direct || q.prompt() == p.phrase))
+            || (parent == q.root.to_hex() && q.prompt() == p.phrase);
         if !p.fresh()
-            || parent != p.notice
+            || !bound
             || q.root != p.request.question.source
-            || !confirmation
             || !reserve(claims, &q.source.to_hex(), &g.buyer, now())?
         {
             return Ok(None);
@@ -162,13 +170,11 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
         return Ok(None);
     }
     // Unpredictable per connection/request even if the relay replays a root.
-    // The client signs the notice's event id as parent, never types a token.
-    let mut nonce = [0u8; 16];
+    let mut nonce = [0u8; 5];
     getrandom::fill(&mut nonce).map_err(|_| STORAGE)?;
+    let phrase = format!("confirm {}", hex::encode(nonce));
     let text = format!(
-        "Reply here with @{} confirm within two minutes to run this task. After that, your messages in this thread continue the task without a mention. Tasks and replies are screened externally. The model provider sees tasks and workspace context. Replies are visible here. No secrets. Free to you; the seller pays. Ref: {}",
-        seller.handle,
-        hex::encode(nonce)
+        "To start, type {phrase} in this thread within two minutes, or reply directly to this message with confirm. Then just type here to continue without a mention. Tasks and replies are screened externally. The model provider sees tasks and workspace context. Replies are visible here. No secrets. Free to you; the seller pays."
     );
     let Some(id) = notice(s, seller, g, gate, &q, &text).await? else {
         return Ok(None);
@@ -181,6 +187,7 @@ pub(super) async fn admit<S: AsyncRead + AsyncWrite + Unpin>(
             claimed: true,
         },
         notice: id,
+        phrase,
         since: Instant::now(),
     });
     Ok(None)

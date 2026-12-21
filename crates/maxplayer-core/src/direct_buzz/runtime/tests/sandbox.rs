@@ -99,7 +99,7 @@ impl trial::Backend for Fixture {
                 Some("updated".into())
             }
             "three" => std::fs::read_to_string(f).ok(),
-            _ => panic!("unapproved request"),
+            _ => panic!("unexpected fixture request: {task:?}"),
         }
     }
 }
@@ -303,7 +303,14 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             let notice: Event =
                 serde_json::from_value(receive(&mut b).await.unwrap()[1].clone()).unwrap();
             notice.verify().unwrap();
-            assert!(notice.content.contains("@expert confirm"));
+            let phrase = notice
+                .content
+                .strip_prefix("To start, type ")
+                .unwrap()
+                .split_once(" in this thread")
+                .unwrap()
+                .0;
+            assert_eq!(phrase.strip_prefix("confirm ").unwrap().len(), 10);
             assert!(!notice.content.contains("turn(s)"));
             send(&mut b, json!(["OK", notice.id, true, ""]))
                 .await
@@ -322,14 +329,25 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
             let target = ["p", agent.as_str()];
             let tags: Vec<&[&str]> = vec![&["h", ROOM], &root_tag, &parent_tag, &target];
             post!(desktop(&Keys::generate(), "confirm", tags.clone()));
-            if owner_pilot {
-                let consent = signed(&user, 9, "confirm", &tags[..3]);
-                send(&mut b, json!(["EVENT", "threads", consent]))
+            let flat = ["e", root.as_str(), "", "reply"];
+            let flat_tags: &[&[&str]] = &[&["h", ROOM], &flat];
+            for bad in [
+                signed(&user, 9, "confirm", flat_tags),
+                signed(&user, 9, "confirm not-a-code", flat_tags),
+                signed(&Keys::generate(), 9, phrase, flat_tags),
+            ] {
+                send(&mut b, json!(["EVENT", "threads", bad]))
                     .await
                     .unwrap();
-            } else {
-                post!(desktop(&user, "confirm", tags));
             }
+            let consent = if owner_pilot {
+                signed(&user, 9, "confirm", &tags[..3])
+            } else {
+                signed(&user, 9, phrase, flat_tags)
+            };
+            send(&mut b, json!(["EVENT", "threads", consent]))
+                .await
+                .unwrap();
             check!(true);
             first
         } else {
@@ -360,12 +378,15 @@ async fn conversation(case: Case, owner_pilot: bool, continuous: bool) {
                 let root = first.id.to_hex();
                 let flat = ["e", root.as_str(), "", "reply"];
                 let h = ["h", ROOM];
-                let other = ["p", &admin];
+                let unrelated = Keys::generate().public_key().to_hex();
+                let other = ["p", unrelated.as_str()];
+                let addressed = signed(&user, 9, "foreign", &[&h, &flat, &other]);
+                assert!(has(&addressed, "p", &unrelated));
                 let wrong = ["e", &"cd".repeat(32), "", "reply"];
                 for bad in [
                     signed(&Keys::generate(), 9, "foreign", &[&h, &flat]),
                     signed(&user, 9, "foreign", &[&h, &wrong]),
-                    signed(&user, 9, "foreign", &[&h, &flat, &other]),
+                    addressed,
                     signed(&user, 9, "@someone-else foreign", &[&h, &flat]),
                     signed(&user, 9, "unrelated", &[&h]),
                 ] {

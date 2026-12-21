@@ -47,9 +47,10 @@ for "Buzz OpenCode ready" in its log. A failure does not select the hook.
 ## In Buzz
 
 1. Mention the seller in a new message: **@agent Create calculator.py.**
-2. Reply directly to the consent notice with **@agent confirm** within two
-   minutes. **confirm** alone works when the client signs the original thread root
-   and the notice as its reply target. The previous **@agent confirm sandbox** still works.
+2. Within two minutes, type the short phrase from the notice (for example,
+   **confirm 1a2b3c4d5e**) in the thread, or reply directly to the notice
+   with **confirm**. Bare **confirm** must reference the notice, not only the
+   thread root. Direct **@agent confirm** and **@agent confirm sandbox** still work.
    Only the original author can confirm that request. External screening
    processes tasks and replies; the model provider receives tasks and
    workspace context. Replies are visible in the stream. Do not send secrets.
