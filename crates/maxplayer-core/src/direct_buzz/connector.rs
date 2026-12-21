@@ -87,7 +87,16 @@ impl Lab {
         &mut self,
         e: &Event,
         obs: Observation,
+        pass: impl FnMut(&Event) -> Option<EventId>,
+    ) -> Option<Pending> {
+        self.prepare_with_refresh(e, obs, pass, |_| {})
+    }
+    fn prepare_with_refresh(
+        &mut self,
+        e: &Event,
+        obs: Observation,
         mut pass: impl FnMut(&Event) -> Option<EventId>,
+        refresh: impl FnOnce(&mut access::Access),
     ) -> Option<Pending> {
         let q = self.stream.question(e)?;
         let eligible = |access: &access::Access| {
@@ -149,10 +158,9 @@ impl Lab {
         };
         let result = self.seat.run(&job.scope, job.input)?;
         let reply = q.reply(&self.seller, &result)?;
-        if reviewed(&reply, &mut pass).is_none()
-            || !eligible(&self.access)
-            || !ledger::stage(&self.db, &source, &reply.id.to_hex())
-        {
+        reviewed(&reply, &mut pass)?;
+        refresh(&mut self.access);
+        if !eligible(&self.access) || !ledger::stage(&self.db, &source, &reply.id.to_hex()) {
             return None;
         }
         Some(Pending {
@@ -266,4 +274,48 @@ fn separately_linked_buyer_cannot_resume_another_workspace() {
     assert!(lab.run(&copied).is_none());
     let fresh = lab.mention("read", None);
     assert_eq!(lab.run(&fresh).unwrap().reply.content, "empty");
+}
+
+#[test]
+fn revoked_after_execution_holds_reply_and_future_events_are_not_admitted() {
+    let mut lab = Lab::new();
+    let e = lab.mention("write alpha", None);
+    let mut early = lab.observed(&e);
+    early.now -= 1;
+    assert!(lab.prepare(&e, early, |_| panic!()).is_none());
+    let mut reviewed = Vec::new();
+    let outcome = lab.prepare_with_refresh(
+        &e,
+        lab.observed(&e),
+        |event| {
+            reviewed.push(event.pubkey);
+            Some(event.id)
+        },
+        access::Access::revoke,
+    );
+    assert_eq!(reviewed, [lab.buyer.public_key(), lab.seller.public_key()]);
+    assert!(outcome.is_none());
+}
+
+#[test]
+fn duplicate_thread_or_stream_rejected_before_screening() {
+    let mut lab = Lab::new();
+    let first = lab.mention("read", None);
+    let reply = lab.run(&first).unwrap();
+    assert!(lab.ack(&reply));
+    let e = lab.mention("read", Some((first.id, reply.reply.id)));
+    for extra in [
+        Tag::parse(["h", "b563ee33-9097-463d-929b-ce2b1745abcb"]).unwrap(),
+        Tag::parse(["e", &"12".repeat(32), "", "reply"]).unwrap(),
+        Tag::parse(["e", &"12".repeat(32), "", "root"]).unwrap(),
+    ] {
+        let forged = EventBuilder::new(e.kind, e.content.clone())
+            .tag(extra)
+            .tags(e.tags.iter().cloned())
+            .sign_with_keys(&lab.buyer)
+            .unwrap();
+        assert!(lab
+            .prepare(&forged, lab.observed(&forged), |_| panic!())
+            .is_none());
+    }
 }

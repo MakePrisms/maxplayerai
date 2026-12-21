@@ -99,7 +99,6 @@ pub(super) fn ack(db: &Connection, id: &str, reply: &str) -> bool {
         )
 }
 
-#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Barrier;

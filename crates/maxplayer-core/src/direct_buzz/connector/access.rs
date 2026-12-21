@@ -1,6 +1,5 @@
 //! Offline test authority only. Account links are independently pre-established;
 //! no runtime signup, kind 9, email or DM credential can establish a link.
-#![cfg(test)]
 
 use nostr_sdk::prelude::PublicKey;
 use uuid::Uuid;
