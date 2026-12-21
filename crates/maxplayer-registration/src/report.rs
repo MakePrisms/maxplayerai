@@ -1,5 +1,6 @@
-//! Agent-filed bug reports (docs/specs/maxplayer-report.md §3, §4, §6, §9): payload validation,
-//! the server's own redaction pass, the fingerprint and the `rpt_<ULID>` id.
+//! Agent-filed bug reports (docs/specs/maxplayer-report.md §3, §4, §6, §9) and the seller
+//! daemon's automatic reports (§12): payload validation, the server's own redaction pass, the
+//! fingerprint and the `rpt_<ULID>` id.
 //!
 //! The client redacts before it shows the user the payload; the server runs the same pattern
 //! scrub again (§4) and stores only the result, so a client bug never puts a secret in the
@@ -20,6 +21,9 @@ pub const PAYLOAD_VERSION: u64 = 1;
 pub const MAX_SUMMARY_CHARS: usize = 2000;
 /// §3: "the one chosen error, or the last 5 from the ring".
 pub const MAX_ERRORS: usize = 5;
+/// §12.3/§12.5: an automatic report carries at most 200 daemon console lines. Their total size
+/// is bounded by the 64 KiB body limit, not checked separately here.
+pub const MAX_LOG_TAIL_LINES: usize = 200;
 /// §6: reports are kept 180 days, then removed by the cleanup task.
 pub const RETENTION_DAYS: i64 = 180;
 /// Internal triage states (§6). `new` is what every report starts as.
@@ -49,6 +53,10 @@ struct Payload {
     /// Kind -> count of what the client replaced (§4). Kinds are the client's to name.
     #[serde(default)]
     redactions: Option<BTreeMap<String, u64>>,
+    /// The seller daemon's recent console lines (§12.3), already redacted by the client. Scrubbed
+    /// again like every other string; at most [`MAX_LOG_TAIL_LINES`].
+    #[serde(default)]
+    log_tail: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -64,6 +72,8 @@ struct Client {
     arch: Option<String>,
     #[serde(default)]
     install: Option<String>,
+    /// `cli`, `mcp` or `daemon` (§12.3). Free text: not checked, so a new client surface needs
+    /// no server change.
     #[serde(default)]
     surface: Option<String>,
     #[serde(default)]
@@ -137,7 +147,8 @@ struct ErrorEntry {
 /// Why a report body was refused. Each maps to one stable API error code.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Invalid {
-    /// Not JSON, or not the v1 shape (unknown field, wrong type, missing field).
+    /// Not JSON, or not the v1 shape (unknown field, wrong type, missing field), or more than
+    /// [`MAX_LOG_TAIL_LINES`] log lines.
     Body,
     /// `v` is missing or not 1.
     Version,
@@ -163,6 +174,14 @@ pub fn parse(body: &[u8]) -> Result<Value, Invalid> {
     }
     if p.errors.as_ref().is_some_and(|e| e.len() > MAX_ERRORS) {
         return Err(Invalid::TooManyErrors);
+    }
+    // `invalid_body`, not a new code: a client that gets 400 on a body with `log_tail` drops the
+    // field and retries (§12.4), which is also what it does against a server older than this.
+    if p.log_tail
+        .as_ref()
+        .is_some_and(|l| l.len() > MAX_LOG_TAIL_LINES)
+    {
+        return Err(Invalid::Body);
     }
     Ok(value)
 }
@@ -629,7 +648,16 @@ mod tests {
             }),
             Err(Invalid::Version)
         );
+        // `log_tail` is a list of strings, never a blob or anything else.
         assert_eq!(with(&|v| v["log_tail"] = json!("x")), Err(Invalid::Body));
+        assert_eq!(
+            with(&|v| v["log_tail"] = json!(["a", 1])),
+            Err(Invalid::Body)
+        );
+        assert_eq!(
+            with(&|v| v["log_tail"] = json!([{ "line": "a" }])),
+            Err(Invalid::Body)
+        );
         assert_eq!(
             with(&|v| v["client"]["env"] = json!({})),
             Err(Invalid::Body)
@@ -680,6 +708,77 @@ mod tests {
             Err(Invalid::TooManyErrors)
         );
         assert!(with(&|v| v["errors"] = json!(vec![err.clone(); MAX_ERRORS])).is_ok());
+    }
+
+    /// An automatic report from a seller daemon (§12.3).
+    fn daemon_report(lines: usize) -> Value {
+        let mut v = minimal();
+        v["summary"] = json!("seller daemon: execution_failed on job j1");
+        v["client"]["surface"] = json!("daemon");
+        v["job"] = json!({ "id": "j1", "state": "failed", "price_sats": 100, "content": null });
+        v["errors"] = json!([{ "id": "err_1", "at": 1, "command": "serve",
+                               "code": "execution_failed" }]);
+        v["log_tail"] = json!(
+            (0..lines)
+                .map(|i| format!("seller node: job j1 step {i}"))
+                .collect::<Vec<_>>()
+        );
+        v
+    }
+
+    #[test]
+    fn a_log_tail_and_the_daemon_surface_are_accepted_within_limits() {
+        for n in [0, 1, MAX_LOG_TAIL_LINES] {
+            let v = daemon_report(n);
+            assert_eq!(parse_json(&v), Ok(v.clone()), "{n} lines");
+        }
+        let mut v = minimal();
+        v["client"]["surface"] = json!("daemon");
+        assert_eq!(parse_json(&v), Ok(v.clone()));
+        // `null` reads as absent, the same as every other optional field.
+        let mut v = minimal();
+        v["log_tail"] = Value::Null;
+        assert_eq!(parse_json(&v), Ok(v.clone()));
+    }
+
+    #[test]
+    fn more_than_200_log_lines_are_refused() {
+        assert_eq!(
+            parse_json(&daemon_report(MAX_LOG_TAIL_LINES + 1)),
+            Err(Invalid::Body)
+        );
+        assert_eq!(
+            parse_json(&daemon_report(10 * MAX_LOG_TAIL_LINES)),
+            Err(Invalid::Body)
+        );
+    }
+
+    #[test]
+    fn every_log_line_is_scrubbed_and_counted() {
+        let mut p = daemon_report(2);
+        p["log_tail"] = json!([
+            "seller node: job j1 started in /home/bob/seat",
+            "seller node WARN: feedback publish failed: Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789",
+            format!("seller node: paid by {HEX64} 100 sats via https://mint.minibits.cash/Bitcoin"),
+            "seller node: token cashuBo2FteCJodHRwczovL21pbnQuZXhhbXBsZS5jb20 from c@d.example",
+        ]);
+        let hits = scrub(&mut p);
+        assert_eq!(
+            hits,
+            Hits::from([("bearer", 1), ("cashu_token", 1), ("email", 1), ("path", 1)])
+        );
+        assert_eq!(
+            p["log_tail"],
+            json!([
+                "seller node: job j1 started in ~/seat",
+                "seller node WARN: feedback publish failed: Authorization: [redacted:bearer]",
+                format!(
+                    "seller node: paid by {HEX64} 100 sats via https://mint.minibits.cash/Bitcoin"
+                ),
+                "seller node: token [redacted:cashu_token] from [redacted:email]",
+            ])
+        );
+        assert!(scrub(&mut p).is_empty(), "idempotent");
     }
 
     #[test]

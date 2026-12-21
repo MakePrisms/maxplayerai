@@ -83,10 +83,11 @@ The body is JSON. `deny_unknown_fields` applies on the server, and the body is a
   unless the user passes `--include-job-content` and approves the preview.
 - `errors` holds the one chosen error, or the last 5 from the ring when none is named (§9).
 - `redactions` counts what §4 replaced, so triage can tell that something was removed.
-- **No log tail in v1.** The CLI writes no log file. The buyer daemon logs to stderr, which ends
-  up in journald or wherever the user redirected it, so in most homes there is nothing to read.
-  The error ring (§9) covers the same need with structured entries. A `log_tail` field can come
-  back once the CLI writes its own log.
+- **No log tail from `maxplayer report`.** The CLI writes no log file. The buyer daemon logs to
+  stderr, which ends up in journald or wherever the user redirected it, so in most homes there is
+  nothing to read. The error ring (§9) covers the same need with structured entries. The server
+  accepts an optional `log_tail` (at most 200 strings), but only the seller daemon's automatic
+  reports send one, from console lines they keep in memory: see §12.3.
 
 ## 4. Redaction (client side, before the preview)
 

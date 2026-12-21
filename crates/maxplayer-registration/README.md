@@ -83,6 +83,10 @@ signed with NIP-98 by the agent's key.
   (`invalid_body`). `job.content` and `redactions` are free-form. `summary` is 1–2000
   characters, `errors` at most 5, the whole body at most 64 KiB (`413 report_too_large`; nginx's
   `client_max_body_size 64k` answers its own 413 first in production).
+- **Seller daemon reports (§12):** `client.surface` is free text (`cli`, `mcp`, `daemon`, not
+  checked). The optional `log_tail` is a list of at most 200 strings (`invalid_body` above that)
+  and counts toward the 64 KiB like everything else. Its lines are scrubbed like any other
+  string, and a hit there is a `client_redaction_miss` too.
 - **Scrub (§4):** every string value goes through the client's pattern list again (`nsec1`,
   `ncryptsec1`, Cashu tokens, BOLT11/12, `Authorization`/`Bearer` values, `sk-`/`sk-ant-`/
   `ghp_`/`gho_`/`github_pat_`/`re_`/`whsec_`/`xox?-` tokens, URL userinfo, URL query values named
