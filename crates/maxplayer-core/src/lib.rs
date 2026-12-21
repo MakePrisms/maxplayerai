@@ -248,6 +248,9 @@ pub mod seller_roster;
 /// here (that is #133's job).
 #[cfg(feature = "wallet")]
 pub mod seller_node;
+/// Automatic error reports from the seller daemon: triggers and their queue (report spec §12).
+#[cfg(feature = "wallet")]
+pub mod auto_report;
 pub mod seller_memory;
 pub mod telemetry;
 #[cfg(feature = "git-delivery")]

@@ -3206,7 +3206,32 @@ fn build_report_checks(
     // Report-only, local: a buyer or seller daemon on this home still running an older binary.
     let root = home.root.clone();
     checks.push(Box::new(move || checks::check_running_daemons(&root)));
+    // Report-only, seller homes: whether the daemon sends error reports on its own (report spec
+    // §12.1). Information, never a finding: off is the default.
+    if home.config.seller.is_some() {
+        let reports = home.config.reports.clone();
+        checks.push(Box::new(move || auto_reports_row(&reports)));
+    }
     checks
+}
+
+/// The `auto reports: on|off` row of a seller home's `maxplayer doctor` (report spec §12.1).
+#[cfg(feature = "wallet")]
+fn auto_reports_row(reports: &maxplayer_core::home::ReportsConfig) -> Check {
+    let state = crate::report::auto_state_line(reports);
+    if reports.sends_on_error() {
+        Check::pass(
+            "auto reports",
+            format!("{state} (job failures and daemon errors are reported to the maxplayer team)"),
+        )
+    } else {
+        Check::pass(
+            "auto reports",
+            format!(
+                "{state} (`maxplayer report auto on` reports job failures to the maxplayer team)"
+            ),
+        )
+    }
 }
 
 /// [`build_checks`] with the environment head supplied by the caller — the one place the rest of
@@ -3619,6 +3644,35 @@ pub fn sell_readiness_gate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Report spec §12.1: a seller home's doctor shows `auto reports: on|off`, and `never` wins.
+    #[cfg(feature = "wallet")]
+    #[test]
+    fn the_auto_reports_row_says_on_or_off() {
+        let mut reports = maxplayer_core::home::ReportsConfig::default();
+        let off = auto_reports_row(&reports);
+        assert_eq!(
+            (off.name.as_str(), off.status),
+            ("auto reports", Status::Pass)
+        );
+        assert!(
+            off.render().starts_with("PASS auto reports — off ("),
+            "{}",
+            off.render()
+        );
+        reports.send_on_error = true;
+        assert!(
+            auto_reports_row(&reports)
+                .render()
+                .starts_with("PASS auto reports — on (")
+        );
+        reports.auto = maxplayer_core::home::ReportsAuto::Never;
+        assert!(
+            auto_reports_row(&reports)
+                .detail
+                .starts_with("off (reports.auto = \"never\" wins")
+        );
+    }
 
     // The docs pointer on the doctor path. Before this, `maxplayer doctor` — the command an operator
     // runs when something is wrong — carried no route to https://www.maxplayer.ai/skill.md; only the

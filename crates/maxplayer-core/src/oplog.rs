@@ -10,7 +10,18 @@
 //! This is the console channel. It is NOT [`crate::log`] (the durable event envelope log), NOT
 //! [`crate::telemetry`] (the episode/brain stream), and NOT [`crate::announce`] (lifecycle signals).
 //! Nothing here is durable and nothing here is money-path; it is what a human reads.
+//!
+//! # The memory tail
+//!
+//! A seller daemon with automatic error reports on (docs/specs/maxplayer-report.md §12.3) keeps the
+//! last [`BUFFER_LINES`] printed lines in memory ([`start_buffer`], [`buffered`]), so a report can
+//! carry the lines around a failure. Only lines that were printed go in (a verbose line only when
+//! verbose output is on), nothing is written to disk, and the lock is held only to push or copy:
+//! never across an `await`, because the macros are synchronous.
 
+use std::collections::VecDeque;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Env var that opts into the verbose console lines. Any non-empty value other than `0` enables.
@@ -112,11 +123,121 @@ pub fn line(message: std::fmt::Arguments<'_>) -> String {
     format!("{} {message}", stamp())
 }
 
+/// How many printed lines the memory tail keeps (spec §12.3).
+pub const BUFFER_LINES: usize = 500;
+/// A longer line is cut to this many bytes in the memory tail (the printed line is untouched), so
+/// the tail stays bounded. A report cuts its lines much shorter, after redaction.
+const BUFFER_LINE_MAX_BYTES: usize = 8 * 1024;
+
+/// The last `cap` lines, each with a sequence number that only grows, so a reader can name "every
+/// line up to here" ([`Self::mark`]) and still find them after newer lines arrived.
+#[derive(Debug)]
+pub struct LineBuffer {
+    cap: usize,
+    next: u64,
+    lines: VecDeque<(u64, String)>,
+}
+
+impl LineBuffer {
+    pub const fn new(cap: usize) -> Self {
+        Self {
+            cap,
+            next: 1,
+            lines: VecDeque::new(),
+        }
+    }
+
+    /// Keep `line` (cut to [`BUFFER_LINE_MAX_BYTES`]), dropping the oldest past the cap. Returns its
+    /// sequence number.
+    pub fn push(&mut self, line: &str) -> u64 {
+        let seq = self.next;
+        self.next += 1;
+        if self.cap == 0 {
+            return seq;
+        }
+        while self.lines.len() >= self.cap {
+            self.lines.pop_front();
+        }
+        self.lines
+            .push_back((seq, cut_at_boundary(line, BUFFER_LINE_MAX_BYTES)));
+        seq
+    }
+
+    /// The sequence number of the newest line pushed so far (0 before the first).
+    pub fn mark(&self) -> u64 {
+        self.next - 1
+    }
+
+    /// Every kept line, oldest first.
+    pub fn snapshot(&self) -> Vec<(u64, String)> {
+        self.lines.iter().cloned().collect()
+    }
+}
+
+fn cut_at_boundary(line: &str, max_bytes: usize) -> String {
+    if line.len() <= max_bytes {
+        return line.to_owned();
+    }
+    let mut end = max_bytes;
+    while !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    line[..end].to_owned()
+}
+
+static BUFFER_ON: AtomicBool = AtomicBool::new(false);
+static BUFFER: Mutex<LineBuffer> = Mutex::new(LineBuffer::new(BUFFER_LINES));
+
+/// Start keeping printed lines in memory (the seller daemon does, when automatic error reports are
+/// on). Off by default, so every other process pays nothing for it.
+pub fn start_buffer() {
+    BUFFER_ON.store(true, Ordering::Relaxed);
+}
+
+fn with_buffer<T>(f: impl FnOnce(&mut LineBuffer) -> T) -> T {
+    // A poisoned lock still holds plain lines; keep using them.
+    let mut buffer = BUFFER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    f(&mut buffer)
+}
+
+/// The memory tail, oldest first (empty unless [`start_buffer`] ran).
+pub fn buffered() -> Vec<(u64, String)> {
+    with_buffer(|buffer| buffer.snapshot())
+}
+
+/// The sequence number of the newest buffered line: a trigger records it, so its report can pick
+/// the lines printed before it even when it is built later.
+pub fn mark() -> u64 {
+    with_buffer(|buffer| buffer.mark())
+}
+
+/// [`mark`] without waiting, for a panic hook: a panic raised while this thread holds the buffer
+/// lock would deadlock on [`mark`]. When the lock is busy, `u64::MAX` (every buffered line).
+pub fn mark_without_waiting() -> u64 {
+    match BUFFER.try_lock() {
+        Ok(buffer) => buffer.mark(),
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner().mark(),
+        Err(std::sync::TryLockError::WouldBlock) => u64::MAX,
+    }
+}
+
+/// Print one composed line to stderr, and keep it in the memory tail when that is on. What the
+/// macros call.
+pub fn emit(message: std::fmt::Arguments<'_>) {
+    let line = line(message);
+    if BUFFER_ON.load(Ordering::Relaxed) {
+        with_buffer(|buffer| buffer.push(&line));
+    }
+    eprintln!("{line}");
+}
+
 /// One operator-facing line, timestamped, to stderr. Same argument shape as `eprintln!`.
 #[macro_export]
 macro_rules! opline {
     ($($arg:tt)*) => {
-        eprintln!("{}", $crate::oplog::line(format_args!($($arg)*)))
+        $crate::oplog::emit(format_args!($($arg)*))
     };
 }
 
@@ -126,7 +247,7 @@ macro_rules! opline {
 macro_rules! opline_verbose {
     ($($arg:tt)*) => {
         if $crate::oplog::verbose_enabled() {
-            eprintln!("{}", $crate::oplog::line(format_args!($($arg)*)));
+            $crate::oplog::emit(format_args!($($arg)*));
         }
     };
 }
@@ -134,6 +255,17 @@ macro_rules! opline_verbose {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic hook must never wait on the buffer lock: a panic raised while this thread holds it
+    /// would otherwise deadlock the daemon instead of crashing it.
+    #[test]
+    fn mark_without_waiting_does_not_block_on_a_held_lock() {
+        let held = BUFFER.lock().unwrap_or_else(|p| p.into_inner());
+        let expected_free = held.mark();
+        assert_eq!(mark_without_waiting(), u64::MAX);
+        drop(held);
+        assert!(mark_without_waiting() >= expected_free);
+    }
 
     #[test]
     fn stamp_is_a_utc_date_time() {
@@ -198,6 +330,54 @@ mod tests {
             split_stamp("2026-12-01T11:01:55Z lost the relay connection"),
             Some(("2026-12-01T11:01:55Z", "lost the relay connection"))
         );
+    }
+
+    /// The memory tail keeps the newest `cap` lines in order, numbers them so a mark taken earlier
+    /// still names the same lines, and cuts an oversized line on a char boundary.
+    #[test]
+    fn the_line_buffer_keeps_the_newest_lines_in_order() {
+        let mut buffer = LineBuffer::new(3);
+        assert_eq!(buffer.mark(), 0);
+        assert!(buffer.snapshot().is_empty());
+        for n in 1..=5 {
+            assert_eq!(buffer.push(&format!("line {n}")), n);
+        }
+        assert_eq!(buffer.mark(), 5);
+        assert_eq!(
+            buffer.snapshot(),
+            vec![
+                (3, "line 3".to_owned()),
+                (4, "line 4".to_owned()),
+                (5, "line 5".to_owned())
+            ]
+        );
+        let long = "é".repeat(BUFFER_LINE_MAX_BYTES);
+        buffer.push(&long);
+        let kept = &buffer.snapshot()[2].1;
+        assert!(kept.len() <= BUFFER_LINE_MAX_BYTES && long.starts_with(kept.as_str()));
+        let mut none = LineBuffer::new(0);
+        none.push("x");
+        assert!(none.snapshot().is_empty());
+        assert_eq!(none.mark(), 1);
+    }
+
+    /// The process-wide tail: off until started, then every printed line goes in with its stamp,
+    /// and [`mark`] names the newest one. Other tests print concurrently, so this looks for its own
+    /// lines rather than counting.
+    #[test]
+    fn emitted_lines_reach_the_memory_tail_once_it_is_on() {
+        let tag = format!("oplog-buffer-test-{}", std::process::id());
+        start_buffer();
+        crate::opline!("{tag} first");
+        let mark_after_first = mark();
+        crate::opline!("{tag} second");
+        let lines = buffered();
+        let mine: Vec<&(u64, String)> = lines.iter().filter(|(_, l)| l.contains(&tag)).collect();
+        assert_eq!(mine.len(), 2, "{lines:?}");
+        assert!(mine[0].0 <= mark_after_first && mine[1].0 > mark_after_first);
+        let (_, message) = split_stamp(&mine[0].1).expect("stamped");
+        assert_eq!(message, format!("{tag} first"));
+        assert!(lines.len() <= BUFFER_LINES);
     }
 
     /// The knob's parsing, without mutating process-global env (which races parallel tests).
