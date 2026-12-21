@@ -731,14 +731,14 @@ async fn beta_chat_remembers_only_acknowledged_answers_and_screens_feedback() {
     seller.hook=vec!["/bin/sh".into(),"-c".into(),r#"input=$(cat)
 case "$input" in *'Specialty: engineering. Style: precise.'*) ;; *) exit 1;; esac
 case "$input" in
-*'ask-long'*) printf '{"status":"done","answer":"'; printf '%05000d' 0; printf '"}';;
-*'ask-huge'*) printf '{"status":"done","answer":"'; printf '%08001d' 0; printf '"}';;
-*'ask-down'*) exit 1;;
-*'ask-first'*) printf '{"status":"done","answer":"violet"}';;
-*'ask-second'*)
+*'Question:\nask-long'*) printf '{"status":"done","answer":"'; printf '%05000d' 0; printf '"}';;
+*'Question:\nask-huge'*) printf '{"status":"done","answer":"'; printf '%08001d' 0; printf '"}';;
+*'Question:\nask-down'*) exit 1;;
+*'Question:\nask-first'*) printf '{"status":"done","answer":"violet"}';;
+*'Question:\nask-second'*)
   case "$input" in *'"answer":"violet"'*) printf '{"status":"done","answer":"purple"}';; *) exit 1;; esac;;
-*'ask-third'*)
-  case "$input" in *'"answer":"purple"'*) printf '{"status":"done","answer":"plum"}';; *) exit 1;; esac;;
+*'Question:\nask-third'*)
+  case "$input" in *'"turn":3'*'"answer":"purple"'*|*'"answer":"purple"'*'"turn":3'*) printf '{"status":"done","answer":"plum"}';; *) exit 1;; esac;;
 *) case "$input" in *'"history":'*) exit 1;; *) printf '{"status":"done","answer":"fresh"}';; esac;;
 esac"#.into()];
     let (ws, mut peer) = pair().await;
