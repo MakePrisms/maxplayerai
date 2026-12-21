@@ -1,5 +1,9 @@
 //! Offline connector fixture only. Policy flags model local configuration, not
-//! sandbox attestation. A workspace is one string; no agent, hook or host I/O.
+//! sandbox attestation. The default seat is in memory. Only the ignored Docker
+//! gate installs the real runner; its failures never fall through to the fixture.
+
+#[cfg(all(feature = "acp", target_os = "linux"))]
+mod docker;
 
 use crate::seller_node::shutdown::DrainSignal;
 use std::{collections::HashMap, sync::Arc};
@@ -11,6 +15,8 @@ pub(super) struct Seat {
     isolated: bool,
     slots: Arc<Semaphore>,
     drain: DrainSignal,
+    #[cfg(all(feature = "acp", target_os = "linux"))]
+    docker: Option<docker::Runner>,
     workspaces: HashMap<String, String>,
 }
 
@@ -21,6 +27,8 @@ pub(super) fn fixture() -> Seat {
         isolated: true,
         slots: Arc::new(Semaphore::new(1)),
         drain: DrainSignal::new(),
+        #[cfg(all(feature = "acp", target_os = "linux"))]
+        docker: None,
         workspaces: HashMap::new(),
     }
 }
@@ -35,6 +43,11 @@ impl Seat {
         let _permit = self.slots.try_acquire().ok()?;
         if self.drain.is_requested() {
             return None;
+        }
+
+        #[cfg(all(feature = "acp", target_os = "linux"))]
+        if let Some(runner) = &mut self.docker {
+            return runner.run(scope, prompt);
         }
 
         match prompt {

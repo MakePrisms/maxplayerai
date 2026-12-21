@@ -65,9 +65,61 @@ Keep credentials between user and registration service. No handoff means no link
 - **Screening:** the real review request validator runs on both signed events. Verdict callbacks
   are fixtures. Require live encrypted review against the configured service and deny missing,
   unsafe or mismatched verdicts. Do not send an unregistered user's task for review.
-- **Execution:** the lab uses a semaphore, seller drain signal and in-memory strings, not Docker.
+- **Execution:** the default lab uses a semaphore, seller drain signal and in-memory strings.
+  The [manual gate](#manual-offline-seat-gate) below substitutes the real Docker/ACP runner.
   Prove actual shared scheduling, workspace continuity and separation, no hook fallback, and
   ordinary marketplace jobs during a Buzz outage before enabling any stream.
 - **Delivery:** the ACK is simulated. Bind the exact reply and relay connection to a positive
   acknowledgement. Test durable recovery, changed permissions during execution, oversized
   replies and moderation failures. Keep history private. Do not publish chat or count unverified work.
+
+## Manual offline seat gate
+
+Ignored Linux test only, **not run by the command above**. Use a disposable, disconnected
+VM as non-root with local Docker at `/usr/bin/docker`, registered `runsc`, executable
+`/tmp`, and cached Rust dependencies. No seller home, credentials or network needed.
+The test refuses seller-forwarded environment values. It calls the seller's
+`run_agent_job_with_env` (Docker policy, ACP driver, probe timeout and cleanup).
+A child-only Docker shim adds `--pull=never --network=none`; there is no hook, host
+agent or in-memory fallback. Only use a trusted, locally built image.
+
+Example image recipe (not prebuilt): start with a local `seat-tools:offline` image
+with bash, cat, curl, llama-server and OpenCode with its OpenAI-compatible adapter
+already installed, no credentials, volumes or login state. In an **empty** build
+directory put this Dockerfile and a local tool-capable GGUF as `model.gguf`:
+
+```dockerfile
+FROM seat-tools:offline
+ENTRYPOINT []
+COPY --chmod=0444 model.gguf /opt/buzz-seat/model.gguf
+COPY --chmod=0555 <<'EOF' /opt/buzz-seat/acp
+#!/bin/sh
+set -eu
+export HOME=/tmp/seat OPENCODE_DISABLE_MODELS_FETCH=true OPENCODE_DISABLE_AUTOUPDATE=true
+mkdir -p "$HOME"
+export OPENCODE_CONFIG_CONTENT='{"model":"offline/lab","small_model":"offline/lab","enabled_providers":["offline"],"provider":{"offline":{"npm":"@ai-sdk/openai-compatible","options":{"baseURL":"http://127.0.0.1:8080/v1"},"models":{"lab":{"name":"lab"}}}}}'
+llama-server -m /opt/buzz-seat/model.gguf --alias lab --jinja -c 32768 --host 127.0.0.1 --port 8080 </dev/null >&2 &
+pid=$!
+until curl -fs http://127.0.0.1:8080/health >/dev/null; do kill -0 "$pid"; sleep 1; done
+exec opencode acp
+EOF
+```
+
+Build with `docker build --network=none --pull=false -t buzz-seat:offline .` in that
+directory, then from the repo in a clean shell:
+
+```sh
+BUZZ_OFFLINE_SEAT=1 DOCKER_HOST=unix:///var/run/docker.sock \
+  CARGO_TARGET_DIR="$PWD/target/buzz-seat" cargo test --offline --locked \
+  -p maxplayer-core --features wallet,acp --lib \
+  direct_buzz::connector::execution::docker::opencode_workspace_roundtrip \
+  -- --exact --ignored --nocapture --test-threads=1
+```
+
+Require **one passed**, not zero matched. Disposable signed mentions go through the
+lab ledger. OpenCode writes a random UUID inside the sandbox, a different thread
+must report the file missing, then a fresh container for the original thread must
+return the UUID read independently from disk. A model/tool or format failure fails
+the gate. This proves file continuity only on a passing run, not ACP session resume,
+shared scheduler capacity, production egress policy, live review or relay delivery.
+The image recipe and manual gate still need validation on that VM.
