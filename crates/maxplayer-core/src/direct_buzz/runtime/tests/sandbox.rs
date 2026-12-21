@@ -134,12 +134,12 @@ async fn snapshot(
     }
 }
 
-async fn scenario(case: Case) {
+async fn scenario(case: Case, owner_pilot: bool) {
     let (a, mut b) = pair().await;
     let (signer, key) = local_signer();
     let relay = Keys::generate();
     let user = Keys::generate();
-    let owner = if case == Case::Pass {
+    let owner = if owner_pilot {
         user.clone()
     } else {
         Keys::generate()
@@ -189,6 +189,32 @@ async fn scenario(case: Case) {
         )
         .is_err()
     );
+    let seller = if owner_pilot {
+        use sha2::{Digest, Sha256};
+        // The join tests cover validation of the saved approval. Exercise
+        // the pinned lease and both signatures through a real local socket.
+        let slot = "buzz-approval.json";
+        let approval = b"fixture";
+        let marker = json!({
+            "allow_owner_pilot":true,
+            "approval_sha256":hex::encode(Sha256::digest(approval)),
+            "grant_sha256":hex::encode(Sha256::digest(data.to_string().as_bytes())),
+        });
+        for (name, bytes) in [
+            (slot, approval.as_slice()),
+            ("buzz-pilot-example.json", marker.to_string().as_bytes()),
+        ] {
+            let path = home.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let pinned = seller.pin_pilot(slot, approval, &admin).unwrap();
+        assert!(trial::hook_lease(home.path(), "example").is_err());
+        pinned
+    } else {
+        assert_ne!(buyer, admin);
+        seller
+    };
     let gate = Fixture {
         case,
         slots: Slots::single(),
@@ -343,7 +369,7 @@ async fn scenario(case: Case) {
 }
 #[tokio::test]
 async fn runtime_three_signed_turns_and_no_hook() {
-    timeout(Duration::from_secs(10), scenario(Case::Pass))
+    timeout(Duration::from_secs(10), scenario(Case::Pass, false))
         .await
         .unwrap()
 }
@@ -356,6 +382,15 @@ async fn runtime_withholds_on_review_access_or_ack_failure() {
         Case::Refused,
         Case::Revoked,
     ] {
-        timeout(Duration::from_secs(10), scenario(c)).await.unwrap()
+        timeout(Duration::from_secs(10), scenario(c, false))
+            .await
+            .unwrap()
     }
+}
+
+#[tokio::test]
+async fn owner_pilot_three_signed_turns_and_no_hook() {
+    timeout(Duration::from_secs(10), scenario(Case::Pass, true))
+        .await
+        .unwrap()
 }

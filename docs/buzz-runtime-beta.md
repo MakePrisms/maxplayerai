@@ -173,8 +173,8 @@ invitations cannot select it. Existing approvals are never overwritten. Restart
 the test daemon.
 
 **Both routes:** The operator passes the entire locally printed challenge
-(`slug trial nonce`) to the two testers. It is not a credential; only the
-pinned principals can activate it.
+(`slug trial nonce`) to the enrolled owner for a pilot, or the two testers
+for a fresh seat. Only the pinned principals can activate it.
 
 1. Admin in the approved stream: `@handle enable free sandbox screening <challenge>`.
 2. Buyer there: `@handle consent free sandbox screening <challenge>`.
