@@ -194,6 +194,8 @@ pub async fn create_channel(
     .execute(tx.conn())
     .await?;
 
+    super::channel_members::seed_push_defaults(&mut tx, id, &[created_by.to_vec()]).await?;
+
     let row = sqlx::query(
         r#"
         SELECT id, name, channel_type::text AS channel_type, visibility::text AS visibility,
@@ -472,6 +474,9 @@ async fn insert_channel_rows(
             .execute(tx.conn())
             .await?;
         }
+        let mut owners = members.to_vec();
+        owners.push(created_by.to_vec());
+        super::channel_members::seed_push_defaults(tx, channel_id, &owners).await?;
     }
 
     Ok(was_created)

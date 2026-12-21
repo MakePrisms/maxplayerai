@@ -47,6 +47,9 @@ struct Device {
     challenge: Option<String>,
     team: Option<Uuid>,
     mode: Option<String>,
+    default_mode: Option<String>,
+    #[serde(default)]
+    apply_all: bool,
     revision: Option<i64>,
     token: Option<String>,
 }
@@ -223,8 +226,9 @@ async fn register(pool: &PgPool, c: Uuid, owner: [u8; 32], body: &[u8]) -> ApiRe
     if count >= 10 {
         return Err(BUSY);
     }
-    let inserted=sqlx::query("INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed,challenge_hash) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT DO NOTHING")
+    let inserted=sqlx::query("INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed,challenge_hash,default_mode) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING")
         .bind(c).bind(g).bind(r.installation).bind(owner.as_slice()).bind(hash).bind(sealed).bind(digest(&challenge))
+        .bind(if r.all_messages { "all" } else { "mentions" })
         .execute(tx.conn()).await.map_err(internal)?;
     if inserted.rows_affected() != 1 {
         return Err(STALE);
@@ -277,10 +281,11 @@ async fn signed(
     let d: Device = serde_json::from_slice(body).map_err(|_| BAD)?;
     let g = d.generation;
     let mut tx = buzz_db::begin_web_push(pool, c).await.map_err(internal)?;
-    let row=sqlx::query("SELECT active,revision,sealed,last_test>now()-interval '30 seconds' AS recent FROM web_push_devices WHERE community_id=$1 AND generation=$2 AND owner=$3 FOR UPDATE")
+    let row=sqlx::query("SELECT active,revision,default_mode,sealed,last_test>now()-interval '30 seconds' AS recent FROM web_push_devices WHERE community_id=$1 AND generation=$2 AND owner=$3 FOR UPDATE")
         .bind(c).bind(g).bind(owner.as_slice()).fetch_optional(tx.conn()).await.map_err(internal)?.ok_or(GONE)?;
     let active = row.get::<bool, _>("active");
     let mut revision = row.get::<i64, _>("revision");
+    let mut default_mode: String = row.get("default_mode");
     let mut response = json!({"generation":g});
     if op == "confirm" {
         let token = secret();
@@ -318,6 +323,39 @@ async fn signed(
             }
             _ => Err(StatusCode::BAD_GATEWAY),
         };
+    } else if d.default_mode.is_some() || d.apply_all {
+        if d.revision != Some(revision) {
+            return Err(STALE);
+        }
+        if d.team.is_some() || d.mode.is_some() {
+            return Err(BAD);
+        }
+        if let Some(mode) = d.default_mode {
+            if d.apply_all || !matches!(mode.as_str(), "all" | "mentions" | "muted") {
+                return Err(BAD);
+            }
+            default_mode = mode;
+        } else {
+            // Apply the stored value, not a potentially stale client copy.
+            sqlx::query(
+                "INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
+                 SELECT $1,$2,$3,m.channel_id,$4 FROM channel_members m
+                 JOIN channels ch ON ch.community_id=m.community_id AND ch.id=m.channel_id
+                 WHERE m.community_id=$1 AND m.pubkey=$3 AND m.removed_at IS NULL
+                   AND ch.channel_type='stream' AND ch.visibility='private'
+                   AND ch.deleted_at IS NULL AND ch.archived_at IS NULL
+                 ON CONFLICT (community_id,generation,team) DO UPDATE
+                 SET mode=excluded.mode,updated_at=clock_timestamp()",
+            )
+            .bind(c).bind(g).bind(owner.as_slice()).bind(&default_mode)
+            .execute(tx.conn()).await.map_err(internal)?;
+        }
+        revision = sqlx::query_scalar(
+            "UPDATE web_push_devices SET default_mode=$3,revision=revision+1
+             WHERE community_id=$1 AND generation=$2 RETURNING revision",
+        )
+        .bind(c).bind(g).bind(&default_mode)
+        .fetch_one(tx.conn()).await.map_err(internal)?;
     } else if let Some(team) = d.team {
         if d.revision != Some(revision) {
             return Err(STALE);
@@ -341,6 +379,7 @@ async fn signed(
         WHERE t.community_id=$1 AND t.generation=$2 AND m.removed_at IS NULL AND (m.last_rejoined_at IS NULL OR m.last_rejoined_at<=t.updated_at) AND m.joined_at<=t.updated_at")
         .bind(c).bind(g).fetch_all(tx.conn()).await.map_err(internal)?.into_iter().collect();
     tx.commit().await.map_err(internal)?;
+    response["default_mode"] = json!(default_mode);
     response["modes"] = json!(modes);
     response["revision"] = json!(revision);
     Ok(response)
@@ -369,6 +408,43 @@ mod postgres_tests {
         assert!(permit(k.clone(), 1));
         assert!(!permit(k.clone(), 1));
         assert!(permit(format!("other:{k}"), 1));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires Postgres"]
+    async fn device_defaults_snapshot_on_join_and_apply_only_on_request() -> anyhow::Result<()> {
+        let state = state().await;
+        let tenant = community(&state, "push-defaults").await;
+        let keys = nostr::Keys::generate();
+        let owner = keys.public_key().to_bytes();
+        let pool = state.db.pool();
+        let c = *tenant.community().as_uuid();
+        let phone = Uuid::new_v4();
+        let laptop = Uuid::new_v4();
+        let mut tx = buzz_db::begin_web_push(pool, c).await?;
+        for g in [phone, laptop] {
+            sqlx::query("INSERT INTO web_push_devices(community_id,generation,installation,owner,endpoint_digest,sealed,active) VALUES($1,$2,gen_random_uuid(),$3,$4,'test',true)")
+                .bind(c).bind(g).bind(owner.as_slice()).bind(g.as_bytes().as_slice()).execute(tx.conn()).await?;
+        }
+        tx.commit().await?;
+        let settings = |data: Value| async move {
+            signed(pool, c, owner, "settings", data.to_string().as_bytes()).await
+        };
+        let first = create_channel(&state, &tenant, &keys, &[&["visibility", "private"]]).await;
+        let saved = settings(json!({"generation":phone,"revision":1,"default_mode":"mentions"})).await.unwrap();
+        assert_eq!(saved["modes"][first.to_string()], "all");
+        assert_eq!(saved["default_mode"], "mentions");
+        let next = create_channel(&state, &tenant, &keys, &[&["visibility", "private"]]).await;
+        assert_eq!(settings(json!({"generation":phone,"revision":2,"team":next,"mode":"all"})).await, Err(STALE));
+        let snapshot = settings(json!({"generation":phone})).await.unwrap();
+        assert_eq!(snapshot["modes"][next.to_string()], "mentions");
+        assert_eq!(snapshot["modes"][first.to_string()], "all");
+        let applied = settings(json!({"generation":phone,"revision":3,"apply_all":true})).await.unwrap();
+        assert_eq!(applied["modes"][first.to_string()], "mentions");
+        let other = settings(json!({"generation":laptop})).await.unwrap();
+        assert_eq!(other["modes"][first.to_string()], "all");
+        assert_eq!(other["modes"][next.to_string()], "all");
+        Ok(())
     }
 
     #[tokio::test]

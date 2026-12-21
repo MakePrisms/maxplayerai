@@ -1094,6 +1094,16 @@ async fn put_members_on(
         }
     }
 
+    if private && channel.channel_type == "stream" {
+        let joined: Vec<_> = targets.iter().zip(&decided)
+            .filter(|(_, decision)| matches!(decision, Ok((None, _))))
+            .map(|(target, _)| target.pubkey.to_vec())
+            .collect();
+        if !joined.is_empty() {
+            seed_push_defaults(tx, channel_id, &joined).await?;
+        }
+    }
+
     Ok(targets
         .iter()
         .zip(decided)
@@ -1105,6 +1115,44 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+/// Snapshot the device preference in the membership transaction. Lock in
+/// generation order against settings edits and invalidate stale client writes
+/// (including an older tab trying to initialize a new team to "all").
+pub(super) async fn seed_push_defaults(
+    tx: &mut AdmittedTx,
+    channel_id: Uuid,
+    owners: &[Vec<u8>],
+) -> Result<()> {
+    let community_id = tx.community();
+    sqlx::query(
+        r#"
+        WITH devices AS MATERIALIZED (
+            SELECT d.generation, d.owner, d.default_mode
+            FROM web_push_devices d
+            JOIN channels ch ON ch.community_id=d.community_id AND ch.id=$2
+            WHERE d.community_id=$1 AND d.owner=ANY($3::bytea[]) AND d.active
+              AND ch.channel_type='stream' AND ch.visibility='private'
+              AND ch.deleted_at IS NULL AND ch.archived_at IS NULL
+            ORDER BY d.generation FOR UPDATE OF d
+        ), seeded AS (
+            INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
+            SELECT $1,generation,owner,$2,default_mode FROM devices
+            ON CONFLICT (community_id,generation,team) DO UPDATE
+                SET mode=excluded.mode, updated_at=clock_timestamp()
+            RETURNING generation
+        )
+        UPDATE web_push_devices d SET revision=d.revision+1
+        FROM seeded WHERE d.community_id=$1 AND d.generation=seeded.generation
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(owners)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].
