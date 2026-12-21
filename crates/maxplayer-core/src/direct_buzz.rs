@@ -18,6 +18,8 @@ mod login;
 #[cfg(feature = "acp")]
 pub mod runtime;
 
+const CHAT_LIMIT: usize = 8000;
+
 /// A single, explicitly enabled chat stream. Never construct from incoming message tags.
 pub struct Stream {
     agent: PublicKey,
@@ -137,7 +139,8 @@ impl Question {
     /// Sign with the enrolled agent only. Direct replies carry a single reply
     /// marker; nested replies retain the original root and name the new parent.
     pub fn reply(&self, agent: &Keys, answer: &str) -> Option<Event> {
-        if agent.public_key() != self.agent || answer.trim().is_empty() || answer.len() > 4076 {
+        if agent.public_key() != self.agent || answer.trim().is_empty() || answer.len() > CHAT_LIMIT
+        {
             return None;
         }
         let mut tags = vec![Tag::parse(["h", &self.channel.to_string()]).ok()?];
@@ -181,8 +184,8 @@ mod tests {
         let ask = |n| message(&user, &format!("@maxie {}", "é".repeat(n)), &[&h, &p]);
         let q = stream.question(&ask(2000)).unwrap();
         assert!(stream.question(&ask(2001)).is_none());
-        assert!(q.reply(&agent, &"é".repeat(2038)).is_some());
-        assert!(q.reply(&agent, &"é".repeat(2039)).is_none());
+        assert!(q.reply(&agent, &"é".repeat(CHAT_LIMIT / 2)).is_some());
+        assert!(q.reply(&agent, &"é".repeat(CHAT_LIMIT / 2 + 1)).is_none());
         let ambiguous = message(
             &user,
             "@maxie question",

@@ -27,6 +27,8 @@ pub(super) type Result<T> = std::result::Result<T, &'static str>;
 const LOST: &str = "relay disconnected; restart to reauthenticate";
 const DENIED: &str = "could not confirm current community and stream membership";
 const STORAGE: &str = "could not reserve message id and budget";
+mod chat;
+use chat::{Admission, Profile, Response};
 const LIMIT: usize = 4076;
 const WAIT: Duration = Duration::from_secs(15);
 fn now() -> u64 {
@@ -199,12 +201,16 @@ struct Session<S> {
     authority: PublicKey,
     since: u64,
     stream: Option<Stream>,
-    pending: VecDeque<(Question, Event)>,
+    pending: VecDeque<(Question, Event, bool)>,
+    feedback: bool,
     serial: u64,
 }
 impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     fn enqueue(&mut self, msg: &Value) {
-        if msg[0] != "EVENT" || msg[1] != "mentions" || self.pending.len() >= 5 {
+        if msg[0] != "EVENT"
+            || msg[1] != "mentions"
+            || self.pending.len() >= 5 + usize::from(self.feedback)
+        {
             return;
         }
         let Some(stream) = &self.stream else { return };
@@ -217,7 +223,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
         }
         // Only verified questions enter the queue, so a replay cannot use
         // more than one pending slot. SQLite also covers in-flight/restarted jobs.
-        if self.pending.iter().any(|(q, _)| q.source() == e.id) {
+        if self.pending.iter().any(|(q, _, _)| q.source() == e.id) {
             return;
         }
         // Reject unscreenable tag shapes and oversized signed events before
@@ -226,7 +232,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             && !q.prompt().starts_with("enable screening ")
             && crate::review::team::message_repo(&e).is_ok()
         {
-            self.pending.push_back((q, e));
+            // One extra slot for an overflow notice, never another model call.
+            let overflow = self.pending.len() >= 5;
+            self.pending.push_back((q, e, overflow));
         }
     }
 
@@ -458,6 +466,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
     ) -> Result<()> {
         self.access().await?;
         let channel = self.stream.as_ref().ok_or(DENIED)?.channel;
+        self.feedback = serve.profile.is_some();
         send(&mut self.ws,json!(["REQ","mentions",{"kinds":[9],"#h":[channel.to_string()],"#p":[self.signer.public_key_hex()],"since":self.since}])).await?;
         self.expect(None).await?;
         let mut memory = serve.thread_memory.then(|| ThreadMemory::new(serve.idle));
@@ -476,7 +485,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             if let Some(m) = &mut memory {
                 m.prune(Instant::now());
             }
-            let Some((q, event)) = self.pending.pop_front() else {
+            let Some((q, event, overflow)) = self.pending.pop_front() else {
                 let msg = match timeout(
                     Duration::from_secs(30),
                     receive_after_close(&mut self.ws, self.serial),
@@ -504,41 +513,60 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             let id = q.source().to_hex();
             let db = serve.home.join("buzz-claims.sqlite3");
             let argv = serve.hook.clone();
-            let prompt = q.prompt().to_owned();
+            let beta = serve.profile.is_some();
+            let cap = if beta { super::CHAT_LIMIT } else { LIMIT };
+            let prompt = serve.profile.as_ref().map_or_else(
+                || q.prompt().to_owned(),
+                |p| p.prompt(&serve.handle, q.prompt()),
+            );
             self.access().await?;
             let context = memory.as_mut().map(|m| m.next(&q, author, Instant::now()));
             let turn = context.clone();
             let signer = self.signer.clone();
             let work = async {
+                let waiting = Instant::now();
                 let permit = gate.capacity().acquire_owned().await.map_err(|_| STORAGE)?;
+                let busy = overflow || (beta && waiting.elapsed() >= Duration::from_secs(10));
                 if event.created_at.as_secs() + 120 < now() {
                     return Ok(None);
                 }
                 let claim = id.clone();
-                let fresh = tokio::task::spawn_blocking(move || {
+                let admission = tokio::task::spawn_blocking(move || {
                     reserve(
                         &mut Connection::open(db).map_err(|_| STORAGE)?,
                         &claim,
                         &author.to_hex(),
                         now(),
+                        beta,
+                        busy,
                     )
                 })
                 .await
                 .map_err(|_| STORAGE)??;
-                if !fresh || !gate.allow(&signer, event).await {
+                if admission == Admission::Skip || !gate.allow(&signer, event).await {
                     return Ok(None);
                 }
-                // Keep the permit with a blocking hook even if the socket goes away.
-                let (answer, permit) = tokio::task::spawn_blocking(move || {
-                    (answer(&argv, &id, &prompt, turn.as_ref()), permit)
-                })
-                .await
-                .map_err(|_| "hook worker failed")?;
-                let Some(text) = answer else { return Ok(None) };
-                let reply = identity::reply(&signer, channel, &q, &text).await?;
+                let (response, permit) = match admission {
+                    Admission::Skip => return Ok(None),
+                    Admission::Busy => (Response::Notice(chat::BUSY), permit),
+                    Admission::Limited => (Response::Notice(chat::LIMITED), permit),
+                    Admission::Run => {
+                        // A disconnected socket must not release capacity while a blocking hook still runs.
+                        let (result, permit) = tokio::task::spawn_blocking(move || {
+                            (answer(&argv, &id, &prompt, turn.as_ref(), cap), permit)
+                        })
+                        .await
+                        .map_err(|_| STORAGE)?;
+                        match result {
+                            Response::Notice(_) if !beta => return Ok(None),
+                            response => (response, permit),
+                        }
+                    }
+                };
+                let reply = identity::reply(&signer, channel, &q, response.text()).await?;
                 let passed = gate.allow(&signer, reply.clone()).await;
                 drop(permit);
-                Ok::<_, &'static str>(passed.then_some((text, reply)))
+                Ok::<_, &'static str>(passed.then_some((response, reply)))
             };
             tokio::pin!(work);
             let result = loop {
@@ -554,8 +582,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
             self.access().await?;
             send(&mut self.ws, json!(["EVENT", reply])).await?;
             self.expect(Some(reply.id.to_hex())).await?;
-            if let (Some(m), Some(current)) = (&mut memory, context) {
-                m.confirmed(current, q.prompt.clone(), text, Instant::now());
+            if let (Some(m), Some(current), Response::Answer(answer)) = (&mut memory, context, text)
+            {
+                m.confirmed(current, q.prompt.clone(), answer, Instant::now());
             }
             let _ = writeln!(out, "Thread reply accepted.");
         }
@@ -564,23 +593,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Session<S> {
 
 // At most once, including uncertain sends and hook failures. The same home
 // shares one rolling-hour cap across all processes, streams and agents.
-fn reserve(db: &mut Connection, id: &str, author: &str, time: u64) -> Result<bool> {
+fn reserve(
+    db: &mut Connection,
+    id: &str,
+    author: &str,
+    time: u64,
+    beta: bool,
+    busy: bool,
+) -> Result<Admission> {
     let tx = db
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|_| STORAGE)?;
-    tx.execute_batch("CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, author TEXT NOT NULL, ts INTEGER NOT NULL)").map_err(|_|STORAGE)?;
+    tx.execute_batch("CREATE TABLE IF NOT EXISTS claims(id TEXT PRIMARY KEY, author TEXT NOT NULL, ts INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS chat_notices(id TEXT PRIMARY KEY, author TEXT NOT NULL, ts INTEGER NOT NULL)").map_err(|_|STORAGE)?;
     let cutoff = time.saturating_sub(3600);
     tx.execute("DELETE FROM claims WHERE ts < ?1", [cutoff])
         .map_err(|_| STORAGE)?;
-    let changes = tx
-        .execute(
-            "INSERT OR IGNORE INTO claims SELECT ?1,?2,?3 WHERE
-        (SELECT count(*) FROM claims)<50 AND (SELECT count(*) FROM claims WHERE author=?2)<10",
-            params![id, author, time],
-        )
+    tx.execute("DELETE FROM chat_notices WHERE ts < ?1", [cutoff])
         .map_err(|_| STORAGE)?;
+    let seen: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM claims WHERE id=?1 UNION ALL SELECT 1 FROM chat_notices WHERE id=?1)",[id],|r|r.get(0)).map_err(|_|STORAGE)?;
+    let admission = if seen {
+        Admission::Skip
+    } else if !busy
+        && tx
+            .execute(
+                "INSERT INTO claims SELECT ?1,?2,?3 WHERE
+        (SELECT count(*) FROM claims)<50 AND (SELECT count(*) FROM claims WHERE author=?2)<10",
+                params![id, author, time],
+            )
+            .map_err(|_| STORAGE)?
+            == 1
+    {
+        Admission::Run
+    } else if beta
+        && tx
+            .execute(
+                "INSERT INTO chat_notices SELECT ?1,?2,?3 WHERE
+         (SELECT count(*) FROM chat_notices)<50 AND NOT EXISTS
+         (SELECT 1 FROM chat_notices WHERE author=?2 AND ts>?4)",
+                params![id, author, time, time.saturating_sub(60)],
+            )
+            .map_err(|_| STORAGE)?
+            == 1
+    {
+        if busy {
+            Admission::Busy
+        } else {
+            Admission::Limited
+        }
+    } else {
+        Admission::Skip
+    };
     tx.commit().map_err(|_| STORAGE)?;
-    Ok(changes == 1)
+    Ok(admission)
 }
 
 fn answer(
@@ -588,12 +653,15 @@ fn answer(
     id: &str,
     prompt: &str,
     context: Option<&Conversation>,
-) -> Option<String> {
-    let dir = tempfile::tempdir().ok()?;
+    cap: usize,
+) -> Response {
+    let Ok(dir) = tempfile::tempdir() else {
+        return Response::Notice(chat::UNAVAILABLE);
+    };
     let input = hook::job_event(
         id,
         1,
-        LIMIT,
+        cap,
         context.map_or(id, |s| s.job.as_str()),
         context.map_or(1, |s| s.turn),
         context.is_some(),
@@ -610,9 +678,12 @@ fn answer(
         Instant::now() + Duration::from_secs(60),
         std::env::vars_os().filter(|(k, _)| k == "PATH" || k == "LANG"),
     );
-    match hook::classify_job(&report, LIMIT) {
-        hook::JobOutcome::Answer(a) if a.status == hook::HookStatus::Done => Some(a.answer),
-        _ => None,
+    match hook::classify_job(&report, cap) {
+        hook::JobOutcome::Answer(a) if a.status == hook::HookStatus::Done => {
+            Response::Answer(a.answer)
+        }
+        hook::JobOutcome::TooLarge { .. } => Response::Notice(chat::TOO_LONG),
+        _ => Response::Notice(chat::UNAVAILABLE),
     }
 }
 
@@ -693,6 +764,7 @@ impl Screening for Gate {
 }
 
 pub struct Seller {
+    profile: Option<Profile>,
     pub(super) gate: Option<Gate>,
     thread_memory: bool,
     idle: Duration,
@@ -703,6 +775,15 @@ pub struct Seller {
 }
 
 impl Seller {
+    #[cfg(unix)]
+    pub(super) fn manual_memory(self, community: &str, approved: bool) -> Self {
+        let opted_in = self
+            .profile
+            .as_ref()
+            .is_some_and(|p| p.remember.get(community) == Some(&self.channel));
+        self.with_thread_memory(approved || opted_in)
+    }
+
     pub fn with_thread_memory(mut self, enabled: bool) -> Self {
         self.thread_memory = enabled && !self.idle.is_zero();
         self
@@ -722,6 +803,7 @@ impl Seller {
             })
             .ok_or("expected an explicitly configured hook with absolute executable path")?;
         Ok(Self {
+            profile: Profile::load(&home, &handle)?,
             gate: None,
             thread_memory: false,
             idle: if config.sessions.enabled() {
@@ -878,6 +960,7 @@ async fn connected(
         since: now(),
         stream: None,
         pending: VecDeque::new(),
+        feedback: false,
         serial: 0,
     })
 }

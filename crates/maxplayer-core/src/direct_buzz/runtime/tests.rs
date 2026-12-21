@@ -60,8 +60,11 @@ fn replay_survives_reopen_and_budgets_are_rolling() {
             &i.to_string(),
             &(i / 10).to_string(),
             t,
+            false,
+            false,
         )
         .unwrap()
+            == Admission::Run
     };
     assert!(claim(0, 5000));
     assert!(!claim(0, 5001));
@@ -72,10 +75,19 @@ fn replay_survives_reopen_and_budgets_are_rolling() {
     assert!(claim(50, 8601));
     let mut db = Connection::open_in_memory().unwrap();
     for i in 0..10 {
-        assert!(reserve(&mut db, &i.to_string(), "a", 5000).unwrap())
+        assert_eq!(
+            reserve(&mut db, &i.to_string(), "a", 5000, false, false).unwrap(),
+            Admission::Run
+        )
     }
-    assert!(!reserve(&mut db, "last", "a", 5001).unwrap());
-    assert!(reserve(&mut db, "last", "b", 5001).unwrap());
+    assert_eq!(
+        reserve(&mut db, "last", "a", 5001, false, false).unwrap(),
+        Admission::Skip
+    );
+    assert_eq!(
+        reserve(&mut db, "last", "b", 5001, false, false).unwrap(),
+        Admission::Run
+    );
 }
 async fn roster(ws: &mut Socket, signer: &Keys, agent: &str, allowed: bool) {
     roster_for(ws, signer, agent, allowed, true).await;
@@ -141,6 +153,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
         authority: relay.public_key(),
         stream: Some(stream),
         pending: VecDeque::new(),
+        feedback: false,
         serial: 0,
         since: now(),
     };
@@ -161,6 +174,7 @@ async fn exercise_relay(hook: Option<String>, memory: bool) {
     };
     let seller = Seller {
         gate: None,
+        profile: None,
         thread_memory: memory,
         idle: Duration::from_secs(crate::home::DEFAULT_SESSION_LIFETIME_SECS),
         home: home.path().into(),
@@ -300,6 +314,7 @@ async fn roster_requires_pinned_authority() {
         authority: Keys::generate().public_key(),
         stream: Some(stream),
         pending: VecDeque::new(),
+        feedback: false,
         serial: 0,
         since: now(),
     };
@@ -424,6 +439,7 @@ async fn agent_profile_needs_roster_ack_and_signed_readback() {
         authority: relay.public_key(),
         stream: None,
         pending: VecDeque::new(),
+        feedback: false,
         since: now(),
         serial: 0,
     };
@@ -513,12 +529,14 @@ async fn two_relays_one_signer_screen_both_directions_and_isolate_failures() {
                 authority: relay.public_key(),
                 stream: Stream::new(key, ROOM.parse().unwrap(), "expert"),
                 pending: VecDeque::new(),
+                feedback: false,
                 serial: 0,
                 since: now(),
             };
             let capture = home.join(name);
             let seller = Seller {
                 gate: None,
+                profile: None,
                 thread_memory: true,
                 idle: Duration::from_secs(600),
                 home: home.into(),
@@ -648,4 +666,274 @@ fn only_a_current_admin_can_activate_the_named_community_and_stream() {
     let mut forged = event;
     forged.content.push(' ');
     assert!(check(&forged, &r, &streams, "trial", 0).is_none());
+}
+
+#[test]
+fn chat_notices_are_bounded_and_cannot_trigger_execution_on_replay() {
+    let dir = tempfile::tempdir().unwrap();
+    let claim = |id: &str, author: &str, t, busy| {
+        reserve(
+            &mut Connection::open(dir.path().join("db")).unwrap(),
+            id,
+            author,
+            t,
+            true,
+            busy,
+        )
+        .unwrap()
+    };
+    assert_eq!(claim("busy", "a", 5000, true), Admission::Busy);
+    assert_eq!(claim("busy", "a", 5001, false), Admission::Skip);
+    assert_eq!(claim("again", "a", 5010, true), Admission::Skip);
+    for i in 0..10 {
+        assert_eq!(claim(&i.to_string(), "a", 5060, false), Admission::Run);
+    }
+    assert_eq!(claim("1", "a", 5062, true), Admission::Skip);
+    assert_eq!(claim("limit", "a", 5063, false), Admission::Limited);
+    assert_eq!(claim("limit", "a", 5125, false), Admission::Skip);
+    assert_eq!(claim("next", "a", 5065, false), Admission::Skip);
+    assert_eq!(claim("other", "b", 5065, false), Admission::Run);
+    for n in 0..48 {
+        let who = format!("user-{n}");
+        assert_eq!(claim(&who, &who, 5200, true), Admission::Busy);
+    }
+    assert_eq!(claim("full", "another", 5201, true), Admission::Skip);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn beta_chat_remembers_only_acknowledged_answers_and_screens_feedback() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    std::fs::write(
+        home.join("config.toml"),
+        "[agents.test]\nhook = ['/bin/false']\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("buzz-chat.json"),
+        json!({
+            "expert":{"style":"precise","specialty":"engineering","remember":{"pilot":ROOM}},
+            "editor":{"style":"warm","specialty":"editing"}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let load =
+        |handle: &str| Seller::from_home(home.into(), "test", ROOM.into(), handle.into()).unwrap();
+    assert!(load("missing").profile.is_none());
+    assert!(!load("expert").manual_memory("other", false).thread_memory);
+    assert!(!load("editor").manual_memory("pilot", false).thread_memory);
+    let other = load("editor").profile.unwrap().prompt("editor", "test");
+    assert!(other.contains("warm") && !other.contains("engineering"));
+    let mut seller = load("expert").manual_memory("pilot", false);
+    assert!(seller.thread_memory);
+    seller.hook=vec!["/bin/sh".into(),"-c".into(),r#"input=$(cat)
+case "$input" in *'Specialty: engineering. Style: precise.'*) ;; *) exit 1;; esac
+case "$input" in
+*'ask-long'*) printf '{"status":"done","answer":"'; printf '%05000d' 0; printf '"}';;
+*'ask-huge'*) printf '{"status":"done","answer":"'; printf '%08001d' 0; printf '"}';;
+*'ask-down'*) exit 1;;
+*'ask-first'*) printf '{"status":"done","answer":"violet"}';;
+*'ask-second'*)
+  case "$input" in *'"answer":"violet"'*) printf '{"status":"done","answer":"purple"}';; *) exit 1;; esac;;
+*'ask-third'*)
+  case "$input" in *'"answer":"purple"'*) printf '{"status":"done","answer":"plum"}';; *) exit 1;; esac;;
+*) case "$input" in *'"history":'*) exit 1;; *) printf '{"status":"done","answer":"fresh"}';; esac;;
+esac"#.into()];
+    let (ws, mut peer) = pair().await;
+    let (signer, key) = local_signer();
+    let agent = key.to_hex();
+    let relay = Keys::generate();
+    let user = Keys::generate();
+    let stranger = Keys::generate();
+    let mut session = Session {
+        ws,
+        signer,
+        authority: relay.public_key(),
+        since: now(),
+        stream: Stream::new(key, ROOM.parse().unwrap(), "expert"),
+        pending: VecDeque::new(),
+        feedback: false,
+        serial: 0,
+    };
+    let first = signed(
+        &user,
+        9,
+        "@expert ask-first",
+        &[&["h", ROOM], &["p", &agent]],
+    );
+    let root = first.id.to_hex();
+    let server = async {
+        roster(&mut peer, &relay, &agent, true).await;
+        let req = receive(&mut peer).await.unwrap();
+        assert_eq!(req[1], "mentions");
+        send(&mut peer, json!(["EOSE", "mentions"])).await.unwrap();
+        let long = "0".repeat(5000);
+        for (who, ask, expected) in [
+            (&user, "first", "violet"),
+            (&user, "down", chat::UNAVAILABLE),
+            (&stranger, "isolated", "fresh"),
+            (&user, "second", "purple"),
+            (&user, "third", "plum"),
+            (&user, "long", long.as_str()),
+            (&user, "huge", chat::TOO_LONG),
+        ] {
+            let event = if ask == "first" {
+                first.clone()
+            } else {
+                signed(
+                    who,
+                    9,
+                    &format!("@expert ask-{ask}"),
+                    &[&["h", ROOM], &["p", &agent], &["e", &root, "", "reply"]],
+                )
+            };
+            send(&mut peer, json!(["EVENT", "mentions", event]))
+                .await
+                .unwrap();
+            roster(&mut peer, &relay, &agent, true).await;
+            roster(&mut peer, &relay, &agent, true).await;
+            let msg = receive(&mut peer).await.unwrap();
+            let reply: Event = serde_json::from_value(msg[1].clone()).unwrap();
+            reply.verify().unwrap();
+            assert_eq!(reply.pubkey, key);
+            assert!(has(&reply, "e", &event.id.to_hex()));
+            assert_eq!(reply.content, expected, "{ask}");
+            send(&mut peer, json!(["OK", reply.id, true, ""]))
+                .await
+                .unwrap();
+        }
+        peer.close(None).await.unwrap();
+    };
+    struct Record(std::sync::Mutex<Vec<Event>>);
+    impl Screening for Record {
+        fn capacity(&self) -> Arc<tokio::sync::Semaphore> {
+            Pass.capacity()
+        }
+        async fn allow(&self, signer: &SignerHandle, event: Event) -> bool {
+            self.0.lock().unwrap().push(event.clone());
+            Pass.allow(signer, event).await
+        }
+    }
+    let gate = Record(Default::default());
+    let mut log = Vec::new();
+    let (result, ()) = timeout(Duration::from_secs(20), async {
+        tokio::join!(session.listen(seller, &mut log, &gate), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(LOST));
+    let events = gate.0.into_inner().unwrap();
+    assert_eq!(events.len(), 14);
+    assert_eq!(events[3].content, chat::UNAVAILABLE);
+    assert_eq!(events[13].content, chat::TOO_LONG);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn full_queue_and_rate_limit_reply_in_thread_without_running_the_hook() {
+    let home = tempfile::tempdir().unwrap();
+    let (ws, mut peer) = pair().await;
+    let (signer, key) = local_signer();
+    let agent = key.to_hex();
+    let relay = Keys::generate();
+    let user = Keys::generate();
+    let overflow = Keys::generate();
+    let mut session = Session {
+        ws,
+        signer,
+        authority: relay.public_key(),
+        since: now(),
+        stream: Stream::new(key, ROOM.parse().unwrap(), "expert"),
+        pending: VecDeque::new(),
+        feedback: false,
+        serial: 0,
+    };
+    let marker = home.path().join("hook-ran");
+    let seller = Seller {
+        profile: Some(Profile {
+            specialty: "test".into(),
+            style: "brief".into(),
+            remember: Default::default(),
+        }),
+        gate: None,
+        thread_memory: false,
+        idle: Duration::ZERO,
+        home: home.path().into(),
+        channel: ROOM.into(),
+        handle: "expert".into(),
+        hook: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            "cat >/dev/null; touch \"$1\"".into(),
+            "test".into(),
+            marker.to_str().unwrap().into(),
+        ],
+    };
+    {
+        let mut db = Connection::open(home.path().join("buzz-claims.sqlite3")).unwrap();
+        for i in 0..10 {
+            assert_eq!(
+                reserve(
+                    &mut db,
+                    &i.to_string(),
+                    &user.public_key().to_hex(),
+                    now(),
+                    true,
+                    false
+                )
+                .unwrap(),
+                Admission::Run
+            );
+        }
+    }
+    let server = async {
+        roster(&mut peer, &relay, &agent, true).await;
+        let req = receive(&mut peer).await.unwrap();
+        assert_eq!(req[1], "mentions");
+        let mut ids = Vec::new();
+        for i in 0..7 {
+            let author = if i >= 5 { &overflow } else { &user };
+            let question = signed(
+                author,
+                9,
+                &format!("@expert question {i}"),
+                &[&["h", ROOM], &["p", &agent]],
+            );
+            ids.push(question.id.to_hex());
+            send(&mut peer, json!(["EVENT", "mentions", question]))
+                .await
+                .unwrap();
+        }
+        send(&mut peer, json!(["EOSE", "mentions"])).await.unwrap();
+        for (i, id) in ids.iter().take(6).enumerate() {
+            roster(&mut peer, &relay, &agent, true).await;
+            if i != 0 && i != 5 {
+                continue;
+            }
+            roster(&mut peer, &relay, &agent, true).await;
+            let msg = receive(&mut peer).await.unwrap();
+            let event: Event = serde_json::from_value(msg[1].clone()).unwrap();
+            event.verify().unwrap();
+            assert_eq!(event.pubkey, key);
+            assert!(has(&event, "e", id));
+            assert_eq!(
+                event.content,
+                if i == 0 { chat::LIMITED } else { chat::BUSY }
+            );
+            send(&mut peer, json!(["OK", event.id, true, ""]))
+                .await
+                .unwrap();
+        }
+        peer.close(None).await.unwrap();
+    };
+    let mut log = Vec::new();
+    let (result, ()) = timeout(Duration::from_secs(10), async {
+        tokio::join!(session.listen(seller, &mut log, &Pass), server)
+    })
+    .await
+    .unwrap();
+    assert_eq!(result, Err(LOST));
+    assert!(!marker.exists());
 }

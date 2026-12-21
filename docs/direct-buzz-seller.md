@@ -274,7 +274,7 @@ Any member who can post in this stream can supply hostile input. Do not
 point this at a general coding agent. This mode uses the v1 job message
 as a local process protocol, not a marketplace order. The hook must accept
 an invocation without ping, files or close and return
-a done answer within 60 seconds and 4,076 bytes. It gets a fresh temporary
+a done answer within 60 seconds and the supplied `answer_max_bytes` (default 4,076 bytes). It gets a fresh temporary
 working directory and a minimal environment. Answers are visible to the stream.
 
 ## Test procedure
@@ -307,6 +307,54 @@ maxplayer seller buzz serve --community <slug> --relay-key <public-hex> --creden
    in a private test stream after adding the agent. Remove it while a reply
    is pending and verify no new answer. Test Desktop, iPhone and Android
    separately, closing Desktop for mobile. Never share credentials or chat logs.
+
+## Optional conversation profiles (not in stock RC3)
+
+The seller operator can put a [buzz-chat.json](../examples/buzz/buzz-chat.json)
+in the private seller home. Keep the entry matching the exact Buzz handle without
+the leading @. These are example voices, not claims about a seller's real skills.
+The profile affects that handle in all its approved streams, not marketplace jobs.
+Both fields are plain, non-secret, single-line text (1–512 UTF-8 bytes each).
+They are prepended to each hook prompt; they are guidance, not a security boundary.
+
+To also enable **in-memory** follow-ups in a manually approved stream, notify
+members first, obtain permission and replace the empty `remember` map for that
+handle with the exact community slug and approved stream UUID. Example:
+
+```json
+{
+  "expert": {
+    "specialty": "Technical writing and editing",
+    "style": "Friendly editor. Start with a rewrite, then explain one change.",
+    "remember": {"trial": "ecba5f2b-0300-4399-8f84-12143aade419"}
+  }
+}
+```
+
+Use the normal graceful drain and restart. Check for both `Thread sessions on`
+and `READY`. This adds an opt-in; it does not cancel an existing
+`--thread-memory` approval, override disabled sessions, or enable memory on
+automatic joins. Hooks must use the v1 `history` array. No history is fetched.
+Use only the isolated text hook described above. Test with a harmless made-up
+word, ask for it in two more mentions in the same thread, then verify a different
+author and a fresh thread do not receive prior context. The thread itself is
+visible to its members. For rollback remove the profile and restart; the original
+approval, including its memory flag, still applies. No new enrollment is needed.
+
+With a matching profile the hook receives an 8,000-byte answer budget instead of
+4,076. A valid longer answer within that budget is screened and posted as one
+reply. Larger answers get a request to narrow the question, not a partial excerpt.
+A failed or timed-out hook gets a generic unavailable message, never raw errors.
+A full queue has one extra notice-only slot. A wait of at least ten seconds for
+shared capacity also yields a busy notice instead of starting a late model call.
+Hourly limits still apply. Busy and rate notices together are limited to one per
+author per minute and 50 per home per rolling hour. They do not consume model
+starts. Failed model starts still count.
+
+All notices require both input and output screening, current access and a relay
+acknowledgment. They never enter history or advance a turn. Feedback is best
+effort: a disconnected seller cannot reply. Stale requests, further overflow,
+replays, unavailable or negative screening, and lost permission may cause silence.
 
 ## Optional thread sessions
 

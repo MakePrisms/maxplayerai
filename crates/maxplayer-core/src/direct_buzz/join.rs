@@ -234,7 +234,7 @@ impl Approval {
             self.channel.clone(),
             self.handle.clone(),
         )?
-        .with_thread_memory(self.thread_memory);
+        .manual_memory(&self.community, self.thread_memory);
         Ok(seller)
     }
 }
