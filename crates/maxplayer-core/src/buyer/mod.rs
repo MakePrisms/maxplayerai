@@ -1717,18 +1717,16 @@ async fn collect(context: &BuyerContext, id: Value, params: Value) -> Response {
         confirmation::scope(ctx, collect_selected(context, id, params, target)).await;
     if let Some(body) = response.result.as_mut() {
         let home = context.home.clone();
-        let key = turn.unwrap_or(job);
         if let Ok(Some((status, gap))) = tokio::task::spawn_blocking(move || {
+            // Skip the potentially large acceptance file for ordinary jobs.
+            if matches!(crate::review::enrollment::load(&home, &job), Ok(None)) {
+                return None;
+            }
+            let key = turn.unwrap_or(job);
             if !crate::delivery_read::is_event_id(&key) {
                 return None;
             }
             let bind = job_lifecycle::load_accepted_bind(&home, &key).ok()??;
-            if matches!(
-                crate::review::enrollment::load(&home, &bind.job_id),
-                Ok(None)
-            ) {
-                return None;
-            }
             let subject = crate::review::Subject {
                 offer: bind.job_id.clone(),
                 event: bind.result_id.clone(),
