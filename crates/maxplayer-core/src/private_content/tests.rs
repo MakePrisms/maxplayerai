@@ -1542,6 +1542,44 @@ fn unbound_inbox_conflicts_and_sender_quota_do_not_abort_other_authors() {
     assert_eq!(db.staged(&p.body().author, &p.body().job_id, &p.body().message_id, 100).unwrap().unwrap().envelope(), p.envelope());
 }
 
+/// User reports, 2026-12-22: `get_job` failed with "job lifecycle relay: content database failure".
+/// The daemon's content worker and each `get_job` backfill the same recipient on their own
+/// connections, so two of them can start a scan at the same moment. Both must get a window.
+#[cfg(all(unix, feature = "wallet"))]
+#[test]
+fn concurrent_backfills_can_start_a_scan_for_the_same_recipient() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("content.sqlite");
+    drop(store::ContentStore::open(&path).unwrap());
+    let recipient = "a".repeat(64);
+    let rounds = 50;
+    let barrier = std::sync::Barrier::new(2);
+    let failures: Vec<_> = std::thread::scope(|scope| {
+        let scans: Vec<_> = (0..2)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut db = store::ContentStore::open(&path).unwrap();
+                    let mut failures = Vec::new();
+                    for now in 1..=rounds {
+                        barrier.wait();
+                        let window = db.scan_window(&recipient, now);
+                        barrier.wait();
+                        match window {
+                            Ok((_, through)) => db.scan_progress(&recipient, through).unwrap(),
+                            Err(error) => failures.push(error),
+                        }
+                        barrier.wait();
+                        db.scan_finished(&recipient).unwrap();
+                    }
+                    failures
+                })
+            })
+            .collect();
+        scans.into_iter().flat_map(|scan| scan.join().unwrap()).collect()
+    });
+    assert!(failures.is_empty(), "{} of {rounds} rounds failed: {:?}", failures.len(), failures[0]);
+}
+
 #[cfg(feature = "wallet")]
 #[tokio::test(start_paused = true)]
 async fn actor_copy_timeouts_do_not_consume_lifecycle_publication_budget() {
