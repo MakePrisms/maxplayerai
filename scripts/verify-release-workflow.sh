@@ -364,8 +364,16 @@ if (!/cmp "dist\/\$ASSET" "dist-recheck\/\$ASSET"/.test(mintCode)) {
 if (/continue-on-error|\|\|\s*true/.test(mintCode) || /^\s+if:\s*(false|\$\{\{\s*false)/m.test(mintCode)) {
   fail("job 'build-mint' can swallow a failed step (continue-on-error, '|| true' or a disabled step)");
 }
-if (!/apt-get install[^\n]*\bprotobuf-compiler\b/.test(mintCode) || !/brew install[^\n]*\bprotobuf\b/.test(mintCode)) {
+// darwin: the pinned official release zip (Homebrew builds protobuf from source on Intel macs). Order
+// matters: download, check that same zip against its pinned sha256, and only then unpack it. Trailing
+// comments are stripped so a commented-out command cannot satisfy this.
+const mintCmds = mintCode.split("\n").map((l) => l.replace(/\s#.*$/, "")).join("\n");
+if (!/apt-get install[^\n]*\bprotobuf-compiler\b/.test(mintCmds) ||
+    !/curl [^\n]*-o "\$RUNNER_TEMP\/\$zip" \\\n[^\n]*github\.com\/protocolbuffers\/protobuf\/releases\/download\//.test(mintCmds)) {
   fail("job 'build-mint' does not install protoc on both linux and darwin — cdk's mint signatory cannot build without it");
+}
+if (!/github\.com\/protocolbuffers\/protobuf\/releases\/download\/[^\n]*\n\s*echo "\$sha  \$RUNNER_TEMP\/\$zip" \| shasum -a 256 -c -\s*\n\s*unzip [^\n]*"\$RUNNER_TEMP\/\$zip"/.test(mintCmds)) {
+  fail("job 'build-mint' does not check the darwin protoc zip against its sha256 between downloading and unpacking it");
 }
 // protoc belongs to the mint build only. Anywhere else it would be a sign the root graph (which builds
 // `maxplayer`) started needing it — the very leak the mint's own workspace exists to prevent.
