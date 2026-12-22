@@ -325,6 +325,7 @@ jobs:
           PROTOC_VERSION: '37.0'
           TARGET: ${{ matrix.target }}
         run: |
+          set -euo pipefail
           case "$TARGET" in
             x86_64-apple-darwin)  zip="protoc-$PROTOC_VERSION-osx-x86_64.zip";  sha=2ae4e1a0ca71e5739b744671869cce9fde774191d49da2fe88a945c2f8429cea ;;
             aarch64-apple-darwin) zip="protoc-$PROTOC_VERSION-osx-aarch_64.zip"; sha=72926acc267c6da43ae81b8d1ba099c700a6a453d517e44ee12980f05cd59be5 ;;
