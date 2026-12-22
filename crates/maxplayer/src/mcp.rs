@@ -575,6 +575,7 @@ fn tools() -> Value {
                 "properties": {
                     "job_id": { "type": "string", "description": "Offer event id (hex)" },
                     "out": { "type": "string", "description": "Inline answers only: optional folder NAME (no path separators) under <home>/results. Refused for a git delivery, which stays in the buyer store (read it with read_delivery, or copy it out with extract_delivery)." },
+                    "accept_unscanned_verdict": { "type":"string", "pattern":"^[0-9a-f]{64}$", "description":"Only after an offline human signature for this exact unscanned verdict. Specify turn explicitly, including 1. Never retry automatically. Does not waive prompt review or authorize detected or incomplete results." },
                     "accept_review_verdict": { "type": "string", "pattern": "^[0-9a-f]{64}$", "description": "Explicit buyer decision: I have seen this exact signed verdict and accept this delivery anyway. Pass the verdict event id from the refusal. Recorded only for this exact result; a different verdict or re-delivery fails closed. Never rewrites config or affects other jobs; an operator decision, not a retry." }
                 },
                 "required": ["job_id"],

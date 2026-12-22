@@ -72,6 +72,7 @@ fn decision(
     id: &str,
     pin: &Pin,
     accept: Option<&str>,
+    authorized: bool,
     now: u64,
 ) -> Result<Pass, String> {
     match v.malware {
@@ -84,7 +85,7 @@ fn decision(
         _ => (),
     }
     let count = v.check_inventory(inv, now).map_err(|_| INVALID)?;
-    if matches!(v.malware, ResultStatus::Unscanned { .. }) {
+    if matches!(v.malware, ResultStatus::Unscanned { .. }) != authorized {
         return Err(format!(
             "review: malware unscanned; {count}/{} files scanned; verdict {id}; delivery held pending trusted human confirmation",
             inv.files()
@@ -97,7 +98,7 @@ fn decision(
         {
             if accept != Some(id) {
                 return Err(format!(
-                    "{}: protected prompt verdict {id}; malware clean; delivery held",
+                    "{}: protected prompt verdict {id}; delivery held",
                     super::VERDICT_REFUSED_PREFIX
                 ));
             }
@@ -172,6 +173,9 @@ fn current(
 
 pub(crate) struct Ticket {
     pub pass: Pass,
+    pub signature: Option<String>,
+    turn: Option<String>,
+    amount: u64,
     subject: Subject,
     profile: Profile,
     inventory: Inventory,
@@ -190,12 +194,23 @@ impl Ticket {
             .pass
             .accepted_unsafe_ppm
             .map(|_| self.pass.event_id.as_str());
+        if let Some(sig) = &self.signature {
+            super::confirmation::verify(
+                &pin,
+                &v,
+                &self.pass.event_id,
+                self.turn.as_deref(),
+                self.amount,
+                sig,
+            )?;
+        }
         decision(
             &v,
             &self.inventory,
             &self.pass.event_id,
             &pin,
             accept,
+            self.signature.is_some(),
             Timestamp::now().as_secs(),
         )?;
         Ok(())
@@ -275,6 +290,9 @@ pub(crate) async fn check(
     result: &ResultView,
     accept: Option<&str>,
 ) -> Result<Ticket, String> {
+    super::confirmation::report(
+        json!({"status":"incomplete","prompt":"not_run","reason":"invalid_evidence","next_action":"hold"}),
+    );
     subject.validate()?;
     if offer.author_pubkey != keys.public_key().to_hex()
         || offer.event_id != pin.job
@@ -361,6 +379,9 @@ pub(crate) async fn check(
         let event = if response_file.try_exists().map_err(|_| INVALID)? {
             read(&response_file, keys)?
         } else {
+            super::confirmation::report(
+                json!({"status":"pending","prompt":"not_run","next_action":"check_again"}),
+            );
             let client = crate::relay_transport::client(keys.clone());
             client.automatic_authentication(true);
             client.add_relay(&pin.relay).await.map_err(|_| PENDING)?;
@@ -380,6 +401,8 @@ pub(crate) async fn check(
             break (event, v);
         }
     };
+    let id = event.id.to_hex();
+    super::confirmation::report(summary(&v, &id, pin.review.reject_at_or_above_ppm)?);
     match v.malware {
         ResultStatus::Detected => return Err(BLOCK.into()),
         ResultStatus::Incomplete { ref reason } => {
@@ -389,20 +412,33 @@ pub(crate) async fn check(
         }
         _ => (),
     }
+    super::confirmation::report(
+        json!({"status":"incomplete","reason":"invalid_evidence","prompt":"not_run","next_action":"hold"}),
+    );
     let inventory =
         crate::reviewer::malware::buyer_inventory(home, keys, subject, offer, result, deadline)
             .await
             .map_err(|_| INVALID)?;
+    v.check_inventory(&inventory, Timestamp::now().as_secs())
+        .map_err(|_| INVALID)?;
+    super::confirmation::report(summary(&v, &id, pin.review.reject_at_or_above_ppm)?);
+    let turn = result.session.reply.clone();
+    let amount = offer.amount_sats;
+    let signature = super::confirmation::authorize(home, pin, &v, &id, turn.as_deref(), amount)?;
     let pass = decision(
         &v,
         &inventory,
         &event.id.to_hex(),
         pin,
         accept,
+        signature.is_some(),
         Timestamp::now().as_secs(),
     )?;
     Ok(Ticket {
         pass,
+        signature,
+        turn,
+        amount,
         subject: subject.clone(),
         profile,
         inventory,
@@ -464,6 +500,9 @@ pub(crate) fn release(
         return Err(INVALID.into());
     }
     let Some(pin) = enrollment::load(home, &bind.job_id)? else {
+        if bind.unscanned_signature.is_some() {
+            return Err(INVALID.into());
+        }
         return Ok(());
     };
     verify_release(home, bind, &pin)
@@ -497,13 +536,17 @@ fn verify_release(
             .map_err(|_| INVALID)?,
     )
     .map_err(|_| INVALID)?;
-    if evidence["subject"] != json!(s)
-        || evidence["review_event"] != event.id.to_hex()
-        || !matches!(v.malware, ResultStatus::Clean { .. })
-    {
+    if evidence["subject"] != json!(s) || evidence["review_event"] != event.id.to_hex() {
         return Err(INVALID.into());
     }
     let turn = bind.followup_id.as_deref();
+    match (&v.malware, &bind.unscanned_signature) {
+        (ResultStatus::Clean { .. }, None) => (),
+        (ResultStatus::Unscanned { .. }, Some(sig)) => {
+            super::confirmation::verify(pin, &v, &event.id.to_hex(), turn, bind.amount_sats, sig)?
+        }
+        _ => return Err(INVALID.into()),
+    }
     let inventory = if inline {
         Inventory::inline(&s, turn, bind.inline_answer.as_deref().ok_or(INVALID)?)
     } else {
@@ -634,7 +677,9 @@ pub(crate) async fn snapshot(
         })
         .collect();
     tokio::task::spawn_blocking(move || {
-        if matches!(enrollment::load(&home, &job), Ok(None)) {
+        if matches!(enrollment::load(&home, &job), Ok(None))
+            && !enrollment::pending_adoption(&home, &job)
+        {
             return None;
         }
         Some(Value::Object(
@@ -674,6 +719,126 @@ mod tests {
         ReviewConfig,
         scan::{Generation, Prompt, Proof, Reason},
     };
+
+    #[tokio::test]
+    async fn protected_unscanned_recovery_rechecks_signature_and_manifest() {
+        use crate::review::confirmation;
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let temp = tempfile::tempdir().unwrap();
+        let mut home = crate::home::bootstrap(temp.path()).unwrap();
+        let buyer = Keys::parse(&crate::home::read_secret_key_hex(&home).unwrap()).unwrap();
+        let reviewer = Keys::generate();
+        let operator = Ed25519KeyPair::from_seed_unchecked(&[20; 32]).unwrap();
+        home.config.review.require_delivery_malware = true;
+        home.config.review.buyer_delivery = false;
+        home.config.review.unscanned_operator_ed25519 = Some(hex::encode(operator.public_key()));
+        home.config.review.reviewers.insert(
+            home.config.relay_url.clone(),
+            reviewer.public_key().to_hex(),
+        );
+        for (turn, amount) in [(None, 0), (Some("33".repeat(32)), 12)] {
+            let s = Subject {
+                offer: "12".repeat(32),
+                event: Keys::generate().public_key().to_hex(),
+                kind: crate::kinds::JOB_RESULT_KIND,
+                commit: None,
+            };
+            enrollment::enroll(&home, &s.offer, false).unwrap();
+            let pin = enrollment::load(&home, &s.offer).unwrap().unwrap();
+            let mut draft = super::super::request_draft(&s, &pin.reviewer).unwrap();
+            Profile::Only.apply(&mut draft).unwrap();
+            let req = crate::gateway::nostr::event_builder(&draft)
+                .unwrap()
+                .sign_with_keys(&buyer)
+                .unwrap();
+            let answer = "PK\x03\x04unsupported";
+            let inv = Inventory::inline(&s, turn.as_deref(), answer).unwrap();
+            let now = Timestamp::now().as_secs();
+            let mut v = Verdict::blocked(&req, &s, Profile::Only, "scanner_disabled");
+            v.proof = Some(Proof {
+                generation: Generation {
+                    engine: "1.4.7".into(),
+                    definitions: 1,
+                    database_at: now - 60,
+                    checked_at: now - 5,
+                },
+                scanned_at: now,
+                manifest: inv.digest().into(),
+                files: 1,
+                bytes: inv.bytes(),
+            });
+            v.malware = ResultStatus::Unscanned {
+                coverage: "1".into(),
+            };
+            let event = v.sign(&reviewer, &req).unwrap();
+            let id = event.id.to_hex();
+            let root = dir(&home, &s);
+            write(&root.join("request"), &buyer, &req).unwrap();
+            write(&root.join("response"), &buyer, &event).unwrap();
+            assert!(decision(&v, &inv, &id, &pin, None, false, now).is_err());
+            let auth = || confirmation::authorize(&home, &pin, &v, &id, turn.as_deref(), amount);
+            assert!(auth().unwrap().is_none());
+            let approvals = home.root.join("delivery-scans/approvals");
+            let msg = std::fs::read(approvals.join(format!("{id}.txt"))).unwrap();
+            let path = approvals.join(format!("{id}.sig"));
+            std::fs::write(&path, operator.sign(&msg).as_ref()).unwrap();
+            let ctx = || confirmation::Context {
+                job: s.offer.clone(),
+                turn: turn.clone(),
+                selected: Some(id.clone()),
+                status: Default::default(),
+            };
+            let signature = confirmation::scope(ctx(), async { auth() })
+                .await
+                .0
+                .unwrap()
+                .unwrap();
+            let pass = decision(&v, &inv, &id, &pin, None, true, now).unwrap();
+            assert!(decision(&v, &inv, &id, &pin, None, true, now + 901).is_err());
+            let t = Ticket {
+                pass,
+                signature: Some(signature.clone()),
+                turn: turn.clone(),
+                amount,
+                subject: s.clone(),
+                profile: Profile::Only,
+                inventory: inv,
+            };
+            t.recheck(&home, &buyer).unwrap();
+            super::super::record_pass(&home, &s, &id, None).unwrap();
+            let bind: crate::job_lifecycle::AcceptedBind = serde_json::from_value(json!({
+                "job_id":s.offer,"result_id":s.event,"claim_id":"ab".repeat(32),
+                "seller_pubkey":"aa".repeat(32),"delivery_kind":"inline","inline_answer":answer,
+                "repo":"","branch":"","commit_oid":"00".repeat(32),"job_hash":"33".repeat(32),
+                "amount_sats":amount,"accept_event_id":"","accepted_at":0,"followup_id":turn,
+                "unscanned_signature":signature
+            }))
+            .unwrap();
+            let key = turn.as_ref().unwrap_or(&s.offer);
+            crate::job_lifecycle::write_accepted_bind(&home, &bind).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let mut saved = crate::job_lifecycle::load_accepted_bind(&home, key)
+                .unwrap()
+                .unwrap();
+            release(&home, &saved).unwrap();
+            assert!(
+                confirmation::scope(ctx(), async {
+                    confirmation::require_new(&home, &s.offer, turn.as_deref())
+                })
+                .await
+                .0
+                .is_err()
+            );
+            assert_eq!(status(&home, &s)["status"], "unscanned");
+            saved.amount_sats += 1;
+            assert!(release(&home, &saved).is_err());
+            saved.amount_sats -= 1;
+            saved.unscanned_signature = None;
+            assert!(release(&home, &saved).is_err());
+            std::fs::create_dir_all(root.join("retry-1")).unwrap();
+            assert!(release(&home, &bind).is_err());
+        }
+    }
 
     #[test]
     fn prompt_acceptance_cannot_override_malware_or_stale_proof() {
@@ -721,9 +886,9 @@ mod tests {
                 unsafe_probability: 0.9,
             }),
         };
-        assert!(decision(&v, &inv, &id, &pin, None, 1000).is_err());
-        assert!(decision(&v, &inv, &id, &pin, Some(&id), 1000).is_ok());
-        assert!(decision(&v, &inv, &id, &pin, Some(&id), 1901).is_err());
+        assert!(decision(&v, &inv, &id, &pin, None, false, 1000).is_err());
+        assert!(decision(&v, &inv, &id, &pin, Some(&id), false, 1000).is_ok());
+        assert!(decision(&v, &inv, &id, &pin, Some(&id), false, 1901).is_err());
         v.prompt = Some(Prompt {
             partial: true,
             unsafe_probability: 0.0,
@@ -755,7 +920,7 @@ mod tests {
             },
         ] {
             v.malware = status;
-            assert!(decision(&v, &inv, &id, &pin, Some(&id), 1000).is_err());
+            assert!(decision(&v, &inv, &id, &pin, Some(&id), false, 1000).is_err());
         }
     }
 }

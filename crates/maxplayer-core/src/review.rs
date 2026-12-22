@@ -5,6 +5,8 @@ pub mod private;
 #[cfg(feature = "wallet")]
 pub mod scan;
 #[cfg(feature = "wallet")]
+pub(crate) mod confirmation;
+#[cfg(feature = "wallet")]
 pub(crate) mod enrollment;
 #[cfg(feature = "wallet")]
 pub(crate) mod protected;
@@ -40,6 +42,9 @@ pub struct ReviewConfig {
     pub buyer_delivery: bool,
     /// Opt in at posting time. Changes never downgrade an existing job.
     pub require_delivery_malware: bool,
+    /// Optional raw offline operator verification key, never a signing key.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unscanned_operator_ed25519: Option<String>,
     pub skip_buyer_pubkeys: Vec<String>,
     pub skip_seller_pubkeys: Vec<String>,
     /// Permit only the opaque-file gap, never skip a provider check.
@@ -65,6 +70,7 @@ impl Default for ReviewConfig {
             seller_offer: true,
             buyer_delivery: true,
             require_delivery_malware: false,
+            unscanned_operator_ed25519: None,
             skip_buyer_pubkeys: vec![],
             skip_seller_pubkeys: vec![],
             trust_binary_seller_pubkeys: vec![],
@@ -99,6 +105,7 @@ impl ReviewConfig {
             .chain(&self.trust_binary_seller_pubkeys)
             .chain(&self.skip_member_pubkeys)
             .chain(self.reviewers.values())
+            .chain(self.unscanned_operator_ed25519.iter())
             .any(|s| !hex_id(s))
         {
             return Err("review: public keys must be lowercase 64-character hex".into());

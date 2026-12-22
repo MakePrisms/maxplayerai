@@ -1,6 +1,7 @@
 { config, lib, pkgs, ... }:
 let
   cfg = config.services.maxplayer.reviewer;
+  scanner = pkgs.callPackage ./reviewer-clamav.nix {};
   supervisor = "${pkgs.python3}/bin/python3 -I ${./reviewer-scanner.py}";
   fresh = pkgs.writeText "mp-freshclam.conf" ''
     DatabaseDirectory /var/lib/mp-av-update
@@ -63,7 +64,7 @@ in {
         StateDirectoryMode = "0750";
         Type = "oneshot";
         TimeoutStartSec = "15min";
-        ExecStart = "${pkgs.clamav}/bin/freshclam --config-file=${fresh}";
+        ExecStart = "${scanner}/bin/freshclam --config-file=${fresh}";
         ExecStartPost = "${supervisor} stamp";
       };
     };
@@ -76,7 +77,7 @@ in {
         User = "mp-av";
         RuntimeDirectory = "mp-av";
         RuntimeDirectoryMode = "0750";
-        ExecStart = "${supervisor} ${pkgs.clamav}/bin/clamd --config-file=${clamd}";
+        ExecStart = "${supervisor} ${scanner}/bin/clamd --config-file=${clamd}";
         Restart = "always";
         RestartSec = "10s";
         PrivateNetwork = true;

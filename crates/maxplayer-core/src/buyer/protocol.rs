@@ -34,6 +34,8 @@ pub struct Response {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 /// Unknown method name.
@@ -59,6 +61,7 @@ impl Response {
             error: Some(RpcError {
                 code,
                 message: message.into(),
+                data: None,
             }),
         }
     }

@@ -240,6 +240,7 @@ pub async fn accept_turn_async(
         )
     };
     let mut bind = AcceptedBind {
+        unscanned_signature: scan_ticket.as_ref().and_then(|t| t.signature.clone()),
         private_evidence: result.private_evidence.clone(),
         job_id: job_id.to_owned(),
         claim_id: first.claim_id.clone(),
@@ -369,6 +370,7 @@ mod tests {
 
     fn bind(job: &str, followup: Option<&str>, commit: &str, inline: bool) -> AcceptedBind {
         AcceptedBind {
+            unscanned_signature: None,
             private_evidence: None,
             job_id: job.into(),
             claim_id: "c".into(),

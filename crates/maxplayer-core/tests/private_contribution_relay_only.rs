@@ -292,6 +292,7 @@ impl<'a> Trade<'a> {
             })
             .unwrap_or_default();
         jl::AcceptedBind {
+            unscanned_signature: None,
             private_evidence: Some(pc::evidence::PrivateEvidence {
                 offer: self.offer.clone(),
                 claim: self.claim.clone(),

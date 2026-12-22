@@ -747,6 +747,9 @@ pub(crate) mod tests {
     /// the result stating `result_output`. Built with the seller's real draft builder
     /// (`git_result_draft`) so the fixture carries exactly the tags a seat publishes.
     pub(crate) fn git_fixture(offer_output: &str, result_output: &str) -> (PrivateEvidence, Keys) {
+        git_fixture_with_commit(offer_output,result_output,"2864a68fafe6c0e04ee86ec17f79a44f93ea15b0")
+    }
+    pub(crate) fn git_fixture_with_commit(offer_output:&str,result_output:&str,commit:&str)->(PrivateEvidence,Keys){
         let amount = 10;
         let buyer = keys(1);
         let seller = keys(2);
@@ -807,7 +810,7 @@ pub(crate) mod tests {
             .unwrap(),
         )
         .unwrap();
-        let commit = "2864a68fafe6c0e04ee86ec17f79a44f93ea15b0";
+
         let p = crate::receipt::ReceiptPreimage {
             protocol: crate::receipt::ReceiptProtocol::V2,
             job_hash: super::super::job_hash(&offer.id.to_hex()).unwrap(),

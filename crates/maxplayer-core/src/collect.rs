@@ -1858,6 +1858,7 @@ mod tests {
     // Helper: a from-scratch accept-bind pinning `commit_oid` (used by refuse-path tests).
     fn bind_for(job_id: &str, seller_hex: &str, commit_oid: &str) -> AcceptedBind {
         AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
