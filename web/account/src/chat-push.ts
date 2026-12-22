@@ -214,7 +214,7 @@ export class ChatPush {
   private interval?: ReturnType<typeof setInterval>;
   private stopped = false;
   private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title" });
-  readonly button = h(document, "button", { type: "button", class: "btn sm push-button", hidden: true, onclick: () => this.show() }, "Notifications");
+  readonly button = h(document, "button", { type: "button", class: "push-button", hidden: true, onclick: () => this.show() }, "Notifications");
 
   constructor(private ctx: PushContext) {
     document.body.appendChild(this.dialog);
@@ -288,7 +288,10 @@ export class ChatPush {
     }
     if (this.binding && (this.binding.owner !== this.ctx.signer.pubkey ||
         typeof Notification === "undefined" || Notification.permission !== "granted")) await this.disable();
-    const key = await request<PublicKey>("key");
+    const key = await request<PublicKey>("key").catch(error => {
+      this.button.hidden = false; // The only way to the dialog's Retry.
+      throw error;
+    });
     this.button.hidden = !key.enabled && !this.binding;
     if (!key.enabled) {
       this.note = "Notifications are unavailable right now.";

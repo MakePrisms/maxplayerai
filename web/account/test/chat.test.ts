@@ -1727,9 +1727,9 @@ test("a push during discovery waits for opened member teams before resuming with
     await started;
     assert.deepEqual(seeded, [[TEAM, TEAM2]]);
     await h.until(() => h.qa(".push-target").length > 0, "early push target");
-    assert.ok(h.q("#team-panel").contains(bell));
+    assert.ok(!h.q("#team-panel").contains(bell));
     h.button("More options").click();
-    assert.doesNotMatch(h.q("#more-panel").textContent!, /Notifications/);
+    assert.equal(h.q("#more-panel").firstElementChild, bell);
     assert.match(h.q(".push-target").textContent!, /Early click/);
     assert.equal(await pushState(h.idb, s => s.target), undefined);
   } finally { release(); page.stop(); }

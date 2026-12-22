@@ -178,6 +178,28 @@ test("a mismatched challenge and a refusing extension both leave the installatio
   assert.equal(await b.reg.pushManager.getSubscription(), undefined);
 });
 
+test("a failed key lookup still shows the menu item, so its Retry can be reached", async () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  let reply = () => new Response(null, { status: 503 });
+  globalThis.fetch = async () => reply();
+  const ui = new ChatPush(ctx);
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 200 && !ok(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(ok(), document.body.textContent!);
+  };
+  const retry = () => [...document.querySelectorAll("button")].find(el => el.textContent === "Retry");
+  try {
+    assert.equal(ui.button.hidden, true);
+    await until(() => !!retry());
+    assert.equal(ui.button.hidden, false);
+    reply = () => Response.json({ enabled: false });
+    retry()!.click();
+    await until(() => ui.button.hidden);
+  } finally { ui.stop(); }
+});
+
 test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {
   const b = browser();
   const win = new TestWindow();
