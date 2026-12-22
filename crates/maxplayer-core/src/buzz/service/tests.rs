@@ -698,6 +698,36 @@ fn invites_are_off_until_turned_on_and_never_undo_a_removal() {
     assert_eq!(store.communities().unwrap().len(), 1);
 }
 
+#[test]
+fn only_the_operator_can_open_the_way_to_a_private_network() {
+    let dir = tempfile::tempdir().unwrap();
+    // A home from before invites reached beyond Buzz's own hosting.
+    rusqlite::Connection::open(dir.path().join("buzz.sqlite3"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE communities(host TEXT PRIMARY KEY, added_at INTEGER NOT NULL);
+             INSERT INTO communities VALUES('old.example',1);",
+        )
+        .unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    store.set_invites(true).unwrap();
+    let own = |host: &str| Address::parse(host).unwrap();
+    let (old, new) = (own("old.example"), own("new.example"));
+    assert_eq!(store.reach(&old), Reach::Any);
+    assert_eq!(store.reach(&new), Reach::Public);
+    assert_eq!(store.reach(&at()), Reach::Any);
+    // An invite does not change what the operator set up; the operator can vouch for an invited one.
+    assert!(store.add_invited(&old, 2).unwrap());
+    assert_eq!(store.reach(&old), Reach::Any);
+    assert!(store.add_invited(&new, 2).unwrap());
+    assert_eq!(store.reach(&new), Reach::Public);
+    let store = Store::open(dir.path()).unwrap();
+    assert_eq!(store.reach(&new), Reach::Public);
+    assert!(!store.add(&new, 3).unwrap());
+    assert_eq!(store.reach(&new), Reach::Any);
+    assert_eq!(store.communities().unwrap().len(), 2);
+}
+
 /// The two ends of the path: a private message reaches the service only as a valid invite, and a
 /// community the operator removed is not contacted at all.
 #[tokio::test]

@@ -17,9 +17,9 @@ export function receiveInvite(raw:string, sellerKey:Uint8Array, seen:Set<string>
     const request=JSON.parse(rumor.content);
     if (request.type!=="maxplayer.buzz.invite.v1" || request.seller!==recipient || typeof request.link!=="string"
         || request.expires!==rumor.created_at+900 || request.expires<=now) return null;
-    const slug=community(request.link);
-    if (!slug) return null;
+    const host=community(request.link);
+    if (!host) return null;
     seen.add(rumor.id);
-    return {link:request.link as string,community:slug,expires:request.expires as number};
+    return {link:request.link as string,community:host,expires:request.expires as number};
   } catch { return null; }
 }

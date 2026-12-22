@@ -25,8 +25,8 @@ the seller's key to that owner permanently.
 
 ## Let admins add it from the website
 
-Off by default. An operator who is 18 or older and accepts Buzz's terms and privacy policy for the
-seller can turn it on:
+Off by default. An operator who is 18 or older and accepts each community's terms and privacy policy
+for the seller can turn it on:
 
 ```sh
 maxplayer seller buzz invites on --accept-terms
@@ -41,6 +41,11 @@ Anyone with a valid invite can do this, so turn it on only for a seller you want
 community. `seller buzz invites off` stops it; communities already joined stay. A community removed
 with `seller buzz remove` is not joined again from an invite. Communities that require an owner
 sign-in also need the one-time `enroll`.
+
+This works for communities hosted by Buzz and for self-hosted ones with a domain name, TLS on the
+default port and v2 invite links. An invite never leads the seller to a private network address or
+through a proxy; add such a community yourself with `seller buzz add`. A self-hosted community that
+requires an owner sign-in is not supported.
 
 ## What people see
 

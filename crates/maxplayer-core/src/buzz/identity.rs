@@ -2,6 +2,7 @@
 use super::{
     Address, Result,
     link::{receive, send},
+    reach::Reach,
 };
 use crate::seller_node::signer::SignerHandle;
 use base64::{
@@ -421,13 +422,15 @@ pub(super) async fn mint(signer: &SignerHandle, grant: &Grant, relay: &Address) 
 }
 
 pub(super) fn client() -> Result<reqwest::Client> {
+    builder().build().map_err(|_| HTTP)
+}
+
+pub(super) fn builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(concat!("Maxplayer/", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .timeout(Duration::from_secs(15))
-        .build()
-        .map_err(|_| HTTP)
 }
 
 pub(super) async fn read_response(mut response: reqwest::Response) -> Result<Value> {
@@ -480,6 +483,7 @@ pub(super) async fn authenticate<S: AsyncRead + AsyncWrite + Unpin>(
 /// community that asks for one, and only for a hosted address it was issued for.
 pub(super) async fn connect(
     relay: &Address,
+    reach: Reach,
     signer: &SignerHandle,
     grant: Option<&Credentials>,
 ) -> Result<WebSocketStream<MaybeTlsStream<TcpStream>>> {
@@ -501,7 +505,8 @@ pub(super) async fn connect(
         .max_frame_size(Some(2 << 20))
         .max_message_size(Some(2 << 20));
     timeout(Duration::from_secs(25), async {
-        let mut ws = crate::relay_transport::authenticated_socket(request, config).await?;
+        let dialled = reach.dial(relay).await?;
+        let mut ws = crate::relay_transport::authenticated_socket(request, config, dialled).await?;
         authenticate(&mut ws, signer, relay).await?;
         Ok(ws)
     })

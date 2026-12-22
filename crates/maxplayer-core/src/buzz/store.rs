@@ -1,6 +1,6 @@
 //! What the connector remembers: communities, who confirmed, and one row per message.
 //! Message text is never stored. The Buzz thread holds the conversation.
-use super::{Address, Incoming, Result};
+use super::{Address, Incoming, Result, reach::Reach};
 use rusqlite::{Connection, OptionalExtension, params};
 use std::{path::Path, time::Duration};
 
@@ -58,7 +58,8 @@ impl Store {
         let db = Connection::open(&path).map_err(|_| FAIL)?;
         db.busy_timeout(Duration::from_secs(5)).map_err(|_| FAIL)?;
         db.execute_batch(
-            "CREATE TABLE IF NOT EXISTS communities(host TEXT PRIMARY KEY, added_at INTEGER NOT NULL);
+            "CREATE TABLE IF NOT EXISTS communities(host TEXT PRIMARY KEY, added_at INTEGER NOT NULL,
+                invited INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS removed(host TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS people(host TEXT NOT NULL, author TEXT NOT NULL, at INTEGER NOT NULL,
@@ -70,6 +71,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS turns_at ON turns(at);",
         )
         .map_err(|_| FAIL)?;
+        // Homes from earlier builds. Fails when the column is already there, so look for it after.
+        let _ = db.execute(
+            "ALTER TABLE communities ADD COLUMN invited INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        db.prepare("SELECT invited FROM communities")
+            .map_err(|_| FAIL)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -94,26 +102,45 @@ impl Store {
         rows.collect::<rusqlite::Result<_>>().map_err(|_| FAIL)
     }
 
-    /// False when it was already there.
+    /// The operator adds a community. False when it was already there.
     pub fn add(&self, address: &Address, now: u64) -> Result<bool> {
         self.run("DELETE FROM removed WHERE host=?1", [address.host()])?;
-        self.run(
-            "INSERT OR IGNORE INTO communities VALUES(?1,?2)",
+        let new = self.run(
+            "INSERT OR IGNORE INTO communities(host, added_at) VALUES(?1,?2)",
             params![address.host(), now],
-        )
-        .map(|n| n == 1)
+        )?;
+        // One that came from an invite is the operator's own from here on.
+        self.run(
+            "UPDATE communities SET invited=0 WHERE host=?1",
+            [address.host()],
+        )?;
+        Ok(new == 1)
     }
 
     /// Joined from an invite. False when the operator meanwhile turned invites off or removed the
     /// community: joining takes a while, and what they said last counts.
     pub(super) fn add_invited(&self, address: &Address, now: u64) -> Result<bool> {
         self.run(
-            "INSERT OR IGNORE INTO communities(host, added_at) SELECT ?1,?2
+            "INSERT OR IGNORE INTO communities(host, added_at, invited) SELECT ?1,?2,1
              WHERE EXISTS (SELECT 1 FROM settings WHERE name='invites' AND value=1)
              AND NOT EXISTS (SELECT 1 FROM removed WHERE host=?1)",
             params![address.host(), now],
         )?;
         Ok(self.has(address))
+    }
+
+    /// Only a community the operator added may be on a private network.
+    pub(super) fn reach(&self, address: &Address) -> Reach {
+        let own = self.0.query_row(
+            "SELECT invited=0 FROM communities WHERE host=?1",
+            [address.host()],
+            |r| r.get(0),
+        );
+        if address.hosted() || own.unwrap_or(false) {
+            Reach::Any
+        } else {
+            Reach::Public
+        }
     }
 
     /// Whether invites from the website are accepted without asking the operator.

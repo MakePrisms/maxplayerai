@@ -32,9 +32,13 @@ test("only the latest fresh signed heartbeat can advertise Buzz",()=>{
   for(const bad of [heartbeat(now-751),heartbeat(now+31),{...on,sig:"0".repeat(128)}])
     assert.ok(!acceptsBuzz([bad],seller,now));
 });
-test("only canonical hosted Buzz v2 invites", () => {
-  assert.equal(community(link),"trial");
-  for (const bad of [link+"#x",link+"?k=v",link+"/",link.replace("https:","http:"),link.replace("trial","a@trial"),link.replace("trial","a.b"),link.replace("xyz","xyz.example"),link.slice(0,-1)]) {
+test("only canonical Buzz v2 invites on a public name", () => {
+  const on=(host:string)=>link.replace("trial.communities.buzz.xyz",host);
+  for (const host of ["trial.communities.buzz.xyz","buzz.example.com","example.org","chat.xn--p1ai"])
+    assert.equal(community(on(host)),host);
+  for (const host of ["localhost","buzz.local","db.internal","10.0.0.1","[::1]","buzz.example.com:8443","Buzz.example.com","-a.example.com","a..example.com","a.".repeat(126)+"com"])
+    assert.equal(community(on(host)),null,host);
+  for (const bad of [link+"#x",link+"?k=v",link+"/",link.replace("https:","http:"),link.replace("trial","a@trial"),link.slice(0,-1)]) {
     assert.equal(community(bad),null);
     assert.throws(()=>sealInvite(seller,bad));
   }
@@ -53,7 +57,7 @@ test("round trip without relay plaintext; wrong keys, expired and replayed reque
   assert.equal(open(now-120),null);
   assert.equal(receiveInvite(JSON.stringify(wrapped),otherKey,seen,now),null);
   assert.equal(receiveInvite(JSON.stringify({...wrapped,sig:"0".repeat(128)}),sellerKey,seen,now),null);
-  assert.deepEqual(open(now),{link,community:"trial",expires:now+900});
+  assert.deepEqual(open(now),{link,community:"trial.communities.buzz.xyz",expires:now+900});
   assert.equal(open(now),null);
   const sk=generateSecretKey();
   const other=createRumor({kind:14,created_at:now,content:link,tags:[["p",seller]]},sk);

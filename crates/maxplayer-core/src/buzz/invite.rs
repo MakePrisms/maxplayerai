@@ -1,10 +1,11 @@
 //! Joining a community from an invite link that a community admin pasted on the Maxplayer website.
 //! The website encrypts the link to the seller. Anyone can send one, so this runs only when the
-//! operator turned it on, and it can do nothing but join a hosted community as a member.
+//! operator turned it on, and it can do nothing but join a community as a member.
 use super::{
     Address, Result,
     enroll::{self, Owner},
     identity,
+    reach::Reach,
 };
 use crate::seller_node::signer::SignerHandle;
 use nostr_sdk::prelude::{Event, Keys};
@@ -71,9 +72,7 @@ pub(crate) fn decode(keys: &Keys, event: &Event, now: u64) -> Option<Invite> {
 
 fn parse_link(link: &str) -> Option<Invite> {
     let (host, code) = link.strip_prefix("https://")?.split_once("/invite/")?;
-    let at = Address::parse(host)
-        .ok()
-        .filter(|at| at.hosted() && at.host() == host)?;
+    let at = Address::parse(host).ok().filter(|at| at.host() == host)?;
     let token = code.strip_prefix("v2.")?;
     (token.len() == 43
         && token
@@ -96,14 +95,14 @@ trait Api {
     async fn request(&self, step: Step, body: Option<Value>) -> Result<Value>;
 }
 
-struct Hosted<'a> {
+struct Relay<'a> {
     client: reqwest::Client,
     at: &'a Address,
     signer: &'a SignerHandle,
     owner: Option<Owner>,
 }
 
-impl Api for Hosted<'_> {
+impl Api for Relay<'_> {
     async fn request(&self, step: Step, body: Option<Value>) -> Result<Value> {
         // The policy answer carries the full terms and privacy texts.
         let (path, limit) = match step {
@@ -146,32 +145,37 @@ impl Api for Hosted<'_> {
 }
 
 /// Accept the community's current terms and join as a member.
-pub(super) async fn redeem(home: &Path, signer: &SignerHandle, invite: &Invite) -> Result<()> {
-    let api = Hosted {
-        client: identity::client()?,
-        at: &invite.at,
+pub(super) async fn redeem(
+    home: &Path,
+    signer: &SignerHandle,
+    invite: &Invite,
+    reach: Reach,
+) -> Result<()> {
+    let at = &invite.at;
+    let api = Relay {
+        client: reach.client(at).await?,
+        at,
         signer,
-        owner: enroll::owner(home).ok(),
+        // The owner's proof can act for the owner elsewhere, so only Buzz's own servers see it.
+        owner: at.hosted().then(|| enroll::owner(home).ok()).flatten(),
     };
     claim(&api, invite).await
 }
 
 async fn claim(api: &impl Api, invite: &Invite) -> Result<()> {
-    let policy = api.request(Step::Policy, None).await?;
-    let version = policy["policy"]["version"].as_str().ok_or(FAILED)?;
-    let accepted = api
-        .request(
-            Step::Accept,
-            Some(json!({"code":invite.code,"policy_version":version,"age_confirmed":true})),
-        )
-        .await?;
-    let receipt = accepted["receipt"].as_str().ok_or(FAILED)?;
-    let joined = api
-        .request(
-            Step::Claim,
-            Some(json!({"code":invite.code,"policy_receipt":receipt})),
-        )
-        .await?;
+    let mut request = json!({"code":invite.code});
+    // A self-hosted community may have no terms to accept.
+    if let Some(policy) = api.request(Step::Policy, None).await?.get("policy") {
+        let version = policy["version"].as_str().ok_or(FAILED)?;
+        let accepted = api
+            .request(
+                Step::Accept,
+                Some(json!({"code":invite.code,"policy_version":version,"age_confirmed":true})),
+            )
+            .await?;
+        request["policy_receipt"] = json!(accepted["receipt"].as_str().ok_or(FAILED)?);
+    }
+    let joined = api.request(Step::Claim, Some(request)).await?;
     // Never more than an ordinary member, and only where the link said.
     if joined["host"] != invite.at.host()
         || joined["role"] != "member"
@@ -237,7 +241,19 @@ mod tests {
             (
                 "maxplayer.buzz.invite.v1",
                 &seller,
-                link().replace("communities.buzz.xyz", "example.com"),
+                link().replace("trial.communities.buzz.xyz", "buzz.example.com"),
+                true,
+            ),
+            (
+                "maxplayer.buzz.invite.v1",
+                &seller,
+                link().replace("trial.communities.buzz.xyz", "10.0.0.1"),
+                false,
+            ),
+            (
+                "maxplayer.buzz.invite.v1",
+                &seller,
+                link().replace("communities.buzz.xyz", "internal"),
                 false,
             ),
         ] {
@@ -261,6 +277,7 @@ mod tests {
     }
 
     struct Fake {
+        policy: Value,
         joined: Value,
         steps: RefCell<Vec<Value>>,
     }
@@ -268,7 +285,7 @@ mod tests {
         async fn request(&self, step: Step, body: Option<Value>) -> Result<Value> {
             self.steps.borrow_mut().push(body.unwrap_or_default());
             Ok(match step {
-                Step::Policy => json!({"policy":{"version":"current"}}),
+                Step::Policy => self.policy.clone(),
                 Step::Accept => json!({"receipt":"r"}),
                 Step::Claim => self.joined.clone(),
             })
@@ -283,6 +300,7 @@ mod tests {
             let mut joined = good.clone();
             joined[field] = json!(value);
             let api = Fake {
+                policy: json!({"policy":{"version":"current"}}),
                 joined,
                 steps: RefCell::default(),
             };
@@ -301,6 +319,22 @@ mod tests {
             ("status", "pending"),
         ] {
             assert!(!try_claim(field, value).await.0, "{field}");
+        }
+        for (policy, ok) in [
+            (json!({}), true),
+            (json!({"policy":null}), false),
+            (json!({"policy":{"version":1}}), false),
+        ] {
+            let api = Fake {
+                policy,
+                joined: good.clone(),
+                steps: RefCell::default(),
+            };
+            assert_eq!(claim(&api, &invite).await.is_ok(), ok);
+            // Without terms the claim follows directly and says nothing about them.
+            if ok {
+                assert_eq!(api.steps.into_inner()[1..], [json!({"code":invite.code})]);
+            }
         }
     }
 }

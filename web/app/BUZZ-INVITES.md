@@ -1,7 +1,7 @@
 # Add to Buzz: private invitation forwarding
 
 From /market, select an enabled expert, click Add to Buzz, paste a fresh
-single-use hosted v2 invite, then click Add. No Maxplayer account, browser
+single-use v2 invite, from a community hosted by Buzz or on its own domain, then click Add. No Maxplayer account, browser
 extension, buyer or seller credentials are required from the inviter.
 
 The page seals the request to the expert's existing marketplace public key
@@ -28,6 +28,9 @@ neither receipt nor membership. Check Buzz and revoke the link if uncertain.
 The daemon verifies both layers against its own key and accepts only a
 maxplayer.buzz.invite.v1 request, never nested jobs or payments. The original
 15-minute expiry is not renewed. It does not revoke the underlying link.
+A link to a community outside Buzz's hosting comes from a stranger, so the seller looks its name up
+once, connects only to public addresses and never sends it the owner sign-in. It refuses when it
+would have to go through a proxy, which hides where the name leads.
 The sender is anonymous, not proof of admin authority: the invite link itself is what lets the
 seller in. A seller shows the button only after its operator runs
 `maxplayer seller buzz invites on --accept-terms`. See [docs/buzz.md](../../docs/buzz.md).

@@ -3,10 +3,14 @@ import { createSeal, createRumor } from "nostr-tools/nip59";
 import { v2 } from "nostr-tools/nip44";
 
 const key = /^[a-f0-9]{64}$/;
-const hosted = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.communities\.buzz\.xyz\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
+// Buzz's own hosting or a community on its own domain. No ports, IP addresses or names that only work on one network:
+// the expert refuses those too, and also a name that turns out to lead to a private address.
+const invite = /^https:\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!(?:local|localhost|internal)\/)(?:xn--[a-z0-9-]{0,58}[a-z0-9]|[a-z]{2,63}))\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
 
+/** The address of the community an invite link leads to, or null if it is not one. */
 export function community(input: string): string | null {
-  return hosted.exec(input)?.[1] ?? null;
+  const host = invite.exec(input)?.[1];
+  return host && host.length <= 253 ? host : null;
 }
 
 export function sealInvite(seller: string, link: string, now = Math.floor(Date.now() / 1000)) {
@@ -71,14 +75,14 @@ export function invitePanel(root: HTMLElement) {
     say("");
   }
   input.oninput = () => {
-    const slug = community(input.value.trim());
-    send.disabled = !slug;
-    say(slug ? "Joins " + slug + ".communities.buzz.xyz"
-      : input.value ? "That is not a Buzz invite link. It looks like https://name.communities.buzz.xyz/invite/…" : "");
+    const host = community(input.value.trim());
+    send.disabled = !host;
+    say(host ? "Joins " + host
+      : input.value ? "That is not a Buzz invite link. It looks like https://name.communities.buzz.xyz/invite/v2.…" : "");
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
-    const slug = community(input.value.trim());
+    const host = community(input.value.trim());
     const controller = new AbortController();
     pending = controller;
     send.disabled = true; input.disabled = true;
@@ -89,7 +93,7 @@ export function invitePanel(root: HTMLElement) {
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      say("Sent. It should appear in " + slug + ".communities.buzz.xyz within a minute. If not, try again with a new link.", "ok");
+      say("Sent. It should appear in " + host + " within a minute. If not, try again with a new link.", "ok");
     } catch {
       if (pending !== controller) return;
       clear();

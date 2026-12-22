@@ -32,10 +32,10 @@ use nostr_sdk::{
     prelude::*,
 };
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "wallet", feature = "acp"))]
-pub(crate) use tunnel::authenticated_socket;
 #[cfg(not(target_arch = "wasm32"))]
 pub use tunnel::{HttpProxy, ProxySettings};
+#[cfg(all(not(target_arch = "wasm32"), feature = "wallet", feature = "acp"))]
+pub(crate) use tunnel::{authenticated_socket, proxied};
 
 /// A relay client for `keys` whose websockets go through the HTTP proxy when one is configured.
 /// Use this instead of `Client::new`.
@@ -326,12 +326,20 @@ mod tunnel {
         Ok(tcp)
     }
 
+    /// Whether a relay is reached through a proxy, which then looks its name up instead of us.
+    #[cfg(all(feature = "wallet", feature = "acp"))]
+    pub(crate) fn proxied(url: &str) -> bool {
+        Url::parse(url).is_ok_and(|url| ProxySettings::from_env().proxy_for(&url).is_some())
+    }
+
     /// Hosted Buzz requires an assertion in the TLS-protected upgrade, never in CONNECT.
+    /// `dialled` is a connection the caller already opened to an address it chose.
     /// The caller bounds the whole dial, upgrade and relay login with one deadline.
     #[cfg(all(feature = "wallet", feature = "acp"))]
     pub(crate) async fn authenticated_socket(
         request: tokio_tungstenite::tungstenite::http::Request<()>,
         config: tokio_tungstenite::tungstenite::protocol::WebSocketConfig,
+        dialled: Option<TcpStream>,
     ) -> Result<
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>,
         &'static str,
@@ -342,9 +350,10 @@ mod tunnel {
             return Err(fail);
         }
         let host = url.host_str().ok_or(fail)?;
-        let stream = match ProxySettings::from_env().proxy_for(&url) {
-            Some(proxy) => open_tunnel(&proxy, &format!("{host}:443")).await,
-            None => TcpStream::connect((host, 443)).await,
+        let stream = match (dialled, ProxySettings::from_env().proxy_for(&url)) {
+            (Some(stream), _) => Ok(stream),
+            (None, Some(proxy)) => open_tunnel(&proxy, &format!("{host}:443")).await,
+            (None, None) => TcpStream::connect((host, 443)).await,
         }
         .map_err(|_| fail)?;
         let (ws, _) = Box::pin(tokio_tungstenite::client_async_tls_with_config(
