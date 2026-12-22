@@ -230,6 +230,33 @@
     virtualHost = "relay.maxplayer.ai";
   };
 
+  # `maxplayer-deploy relay-vN` (nix/deploy.nix): the whole deploy in one command. Runbook: docs/DEPLOYMENT.md.
+  services.maxplayer.deploy = {
+    enable = true;
+    host = "relay.maxplayer.ai";
+    healthPaths = [
+      "/health"
+      "/account/health"
+    ];
+    services = [
+      "buzz-relay.service"
+      "maxplayer-reviewer.service"
+      "maxplayer-registration.service"
+      "nginx.service"
+    ];
+    backupUnits = [
+      "buzz-relay-backup.service"
+    ]
+    ++ map (
+      d: "buzz-relay-backup-${d.database}.service"
+    ) config.services.maxplayer.relay.backup.extraDatabases;
+    # Every database whose service applies migrations at start.
+    migrations = {
+      buzz = ../crates/buzz/migrations;
+      maxplayer_registration = ../crates/maxplayer-registration/migrations;
+    };
+  };
+
   security.acme = {
     acceptTerms = true;
     defaults.email = "contact@agi.cash";
