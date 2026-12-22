@@ -61,6 +61,12 @@ name: Publish sandbox image
 #   missing for a release that names it. An image published for a release that then fails is
 #   discardable; a release published without its images is not, because npm refuses to reuse a
 #   version. The ordering follows the failure that cannot be undone.
+#   It calls it TWICE, split by the `stage` input: `build` runs next to the release's own binary
+#   builds and pushes both images by digest only, so nothing a seat can ask for exists yet; `tag` runs
+#   after the release's build and surface checks and applies the version tags to those digests. The
+#   image builds compile their own binary, so they never needed the release's builds to finish — run
+#   50982108833 (v0.8.7-rc4) waited 57 min for them and then spent 15 more here. Both calls belong to
+#   one workflow run, which is how `tag` finds the digest artifacts `build` uploaded.
 #   The other two triggers stay for the cases where they do work: `release: published` covers a
 #   release a PERSON publishes (a human actor is not the GITHUB_TOKEN), and `workflow_dispatch` is
 #   the manual escape hatch.
@@ -81,6 +87,20 @@ on:
         description: 'Image version tag to build and publish, exactly as the git tag spells it (e.g. v0.4.2).'
         required: true
         type: string
+      stage:
+        description: '`build`: push both images by digest, write no tag. `tag`: tag the digests an earlier `build` call in the same run pushed. `all`: both, in order.'
+        required: false
+        default: all
+        type: string
+    outputs:
+      # Empty unless the merge job ran and succeeded. release.yml refuses to create the Release
+      # without them, so a `tag` call that skipped its work cannot pass for a published image.
+      digest:
+        description: 'Manifest-list digest of the tagged sandbox image.'
+        value: ${{ jobs.merge.outputs.digest }}
+      netfilter_digest:
+        description: 'Manifest-list digest of the tagged netfilter image.'
+        value: ${{ jobs.merge.outputs.netfilter_digest }}
   release:
     types: [published]
   workflow_dispatch:
@@ -119,6 +139,17 @@ jobs:
       # but bricks the seat. Publishing them together is what makes that pair impossible to break.
       NETFILTER_IMAGE_NAME: makeprisms/maxplayer-netfilter
     steps:
+      # `inputs.stage` is empty for the `release` and `workflow_dispatch` triggers, which do both. Any
+      # other unknown value would fall through the job conditions below as if it meant `all`.
+      - name: Check the stage
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          case "$STAGE" in
+            ''|all|build|tag) ;;
+            *) echo "unknown stage '$STAGE' (expected all, build or tag)" >&2; exit 1 ;;
+          esac
+
       # Check out the commit being released so the Dockerfile (and its pinned adapters) is exactly the
       # one that release names — not whatever main happens to be at publish time.
       # - release / workflow_call: the event's own commit (`github.sha`: the tagged release's commit,
@@ -221,13 +252,16 @@ jobs:
   # request; this covers a publish of a commit whose CI was skipped or red, and workflow_dispatch.
   check-adapters:
     name: ACP initialize against the pinned adapters
+    needs: plan
+    if: inputs.stage != 'tag'
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          # The commit the build legs compile, not the tag: a tag can move between this check and them.
+          ref: ${{ needs.plan.outputs.commit }}
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - uses: actions/setup-node@v4
@@ -238,6 +272,7 @@ jobs:
   build:
     name: Build ${{ matrix.platform }}
     needs: [plan, check-adapters]
+    if: inputs.stage != 'tag'
     runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
@@ -344,15 +379,17 @@ jobs:
           echo "sandbox $PLATFORM -> $SANDBOX_DIGEST"
           echo "netfilter $PLATFORM -> $NETFILTER_DIGEST"
 
-      # `retention-days: 1`: these are a handoff between two jobs of one run, not an artifact anyone
-      # downloads later. The durable handles are the manifest-list digests in the run summary.
+      # `retention-days: 7`: these are a handoff between two jobs of one run, not an artifact anyone
+      # downloads later. The durable handles are the manifest-list digests in the run summary. A week
+      # rather than a day because a release can fail in a binary build after these are uploaded, and
+      # "re-run failed jobs" the next day still has to find them.
       - name: Upload the sandbox digest
         uses: actions/upload-artifact@v4
         with:
           name: digests-sandbox-${{ steps.arch.outputs.arch }}
           path: /tmp/digests/sandbox/digest
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
       - name: Upload the netfilter digest
         uses: actions/upload-artifact@v4
@@ -360,14 +397,20 @@ jobs:
           name: digests-netfilter-${{ steps.arch.outputs.arch }}
           path: /tmp/digests/netfilter/digest
           if-no-files-found: error
-          retention-days: 1
+          retention-days: 7
 
   # ── 3. Merge the per-architecture digests into one manifest list per image ────────────────────
   # This is the job that makes the version tag mean "both architectures", and the only job that
   # writes a tag at all.
+  #
+  # The `if:` replaces the implicit success() because in a `tag` call the build job is skipped, and a
+  # skipped dependency would skip this job too — green, with no tag written. It runs when the build
+  # succeeded in this call, or when this is a `tag` call, whose digests an earlier call uploaded (a
+  # missing one is a hard error below). verify-release-workflow.sh holds this expression in place.
   merge:
     name: Merge manifests and record digests
     needs: [plan, build]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.stage != 'build' && (needs.build.result == 'success' || inputs.stage == 'tag') }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
