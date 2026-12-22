@@ -82,6 +82,25 @@ fn content_store_preserves_locks_on_an_existing_wal_database() {
     child(&path, "content_offers", 1);
 }
 
+/// One daemon opens the store many times at once. Opening it again must not drop the locks of the
+/// connection that is already there: another process would then take itself for the last user and
+/// delete the live WAL on close.
+#[test]
+fn a_second_open_in_this_process_keeps_the_first_connections_locks() {
+    use crate::private_content::store::ContentStore;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("content.sqlite");
+    let mut store = ContentStore::open(&path).unwrap();
+    drop(ContentStore::open(&path).unwrap());
+    child(&path, "content_offers", 0);
+    store
+        .reserve_offer(&"a".repeat(64), &"b".repeat(64), &"c".repeat(64))
+        .unwrap();
+    child(&path, "content_offers", 1);
+    drop(store);
+    child(&path, "content_offers", 1);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn reviewer_holds_a_posix_lock_on_the_database_inode() {

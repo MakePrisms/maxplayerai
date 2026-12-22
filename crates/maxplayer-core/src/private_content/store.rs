@@ -16,36 +16,82 @@ pub struct ContentStore {
 /// here. Debug carries the extended result code; it never includes row values.
 fn db_error(error: rusqlite::Error) -> Error {
     crate::opline!("content database error: {error:?}");
-    Error("content database failure")
+    // "local": callers wrap this as a relay error, and a buyer read it as a fault of the relay.
+    Error("local content database failure")
+}
+
+/// Establish owner-only mode BEFORE SQLite writes plaintext; the `-journal`, `-wal` and `-shm`
+/// files take their mode from this one.
+///
+/// Closing ANY descriptor of a database file drops every POSIX lock this process holds on it, and
+/// one daemon has several connections to the same store. So an existing file is only inspected and
+/// chmod'ed by path; a descriptor is opened (and closed) only to create it, under a lock so that
+/// no other thread can have the new file open in SQLite before that descriptor is closed.
+fn secure_file(path: &Path) -> Result<()> {
+    static CREATING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _creating = CREATING.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let missing = match std::fs::symlink_metadata(path) {
+        Ok(_) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(_) => return Err(Error("cannot open private content database")),
+    };
+    if missing {
+        match options.open(path) {
+            Ok(_) => {}
+            // Another process created it first.
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err(Error("cannot open private content database")),
+        }
+    }
+    let metadata = std::fs::symlink_metadata(path)
+        .map_err(|_| Error("cannot open private content database"))?;
+    if !metadata.is_file() {
+        return Err(Error("cannot open private content database"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o7777 != 0o600 {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .map_err(|_| Error("cannot secure content database"))?;
+        }
+    }
+    Ok(())
+}
+
+/// With a rollback journal every commit locks readers out while it syncs. A backfill that stages
+/// messages one commit at a time then starves a reader past the 5 s busy timeout, and `get_job`,
+/// `collect` and auto-award fail with "database is locked". In WAL mode a writer never blocks a
+/// reader. The mode is stored in the file. Converting an older file needs a moment with no other
+/// connection. This never waits for one: it runs with no busy timeout, and when the file is in use
+/// this connection works in the old mode and a later open tries again.
+fn use_wal(db: &Connection) {
+    if db.busy_timeout(std::time::Duration::ZERO).is_err() {
+        return;
+    }
+    let mode = |sql: &str| db.query_row(sql, [], |row| row.get::<_, String>(0));
+    if mode("PRAGMA journal_mode").is_ok_and(|mode| mode.eq_ignore_ascii_case("wal")) {
+        return;
+    }
+    if let Err(error) = mode("PRAGMA journal_mode=WAL") {
+        crate::opline!("content database stays in rollback-journal mode for now: {error:?}");
+    }
 }
 impl ContentStore {
     pub fn open(path: &Path) -> Result<Self> {
-        // Establish restrictive mode BEFORE sqlite writes plaintext (including rollback journals).
-        use std::fs::OpenOptions;
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        // Close before SQLite opens: closing any descriptor drops this process's POSIX locks on the file.
-        {
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create(true);
-            #[cfg(unix)]
-            {
-                options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-            }
-            let file = options
-                .open(path)
-                .map_err(|_| Error("cannot open private content database"))?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))
-                    .map_err(|_| Error("cannot secure content database"))?;
-            }
-        }
+        secure_file(path)?;
         let db = Connection::open_with_flags(
             path,
             rusqlite::OpenFlags::default() | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         ).map_err(db_error)?;
+        use_wal(&db);
         Self::initialize(db)
     }
     #[cfg(test)]
