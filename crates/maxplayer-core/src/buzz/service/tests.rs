@@ -743,18 +743,28 @@ async fn the_maxplayer_picture_is_added_to_the_profile_but_never_over_one_set_in
         w.session = connect(&w.relay, &w.room, w.authority.public_key());
         quiet().await;
         assert_eq!(profiles(&w).len(), 3);
-        let chosen = json!({"name":"maxie","picture":"https://trial.communities.buzz.xyz/a.png"});
-        let later = EventBuilder::new(Kind::Metadata, chosen.to_string())
-            .custom_created_at(Timestamp::now() + 100u64)
-            .sign_with_keys(&keys)
-            .unwrap();
-        w.relay.post(later);
         w.seller
             .picture
             .replace(Some("data:image/jpeg;base64,CCCC".into()));
-        w.session = connect(&w.relay, &w.room, w.authority.public_key());
-        quiet().await;
-        assert_eq!(profiles(&w).len(), 4);
+        let tags = profiles(&w)[2].tags.clone();
+        for (n, chosen) in [
+            "https://trial.communities.buzz.xyz/a.png",
+            "data:image/jpeg;base64,DDDD",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let chosen = json!({"name":"maxie","picture":chosen});
+            let later = EventBuilder::new(Kind::Metadata, chosen.to_string())
+                .tags(tags.clone())
+                .custom_created_at(Timestamp::now() + 100 * (n as u64 + 1))
+                .sign_with_keys(&keys)
+                .unwrap();
+            w.relay.post(later);
+            w.session = connect(&w.relay, &w.room, w.authority.public_key());
+            quiet().await;
+            assert_eq!(profiles(&w).len(), n + 4);
+        }
     })
     .await;
 }

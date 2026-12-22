@@ -28,6 +28,12 @@ const ENDPOINT: &str = "https://app.builderlab.xyz/api/goose/v1/nip-fi/agent-ass
 const INVALID: &str = "unexpected agent assertion";
 const HTTP: &str = "could not obtain agent assertion";
 const AUTH: &str = "relay authentication failed";
+/// The largest profile the seller signs with a picture in it.
+const PROFILE_MAX: usize = 96 * 1024;
+/// How far ahead, in seconds, the clock of a profile may be.
+const PROFILE_SKEW: u64 = 15 * 60;
+/// Holds the SHA-256 of the picture the seller put in its profile.
+const PICTURE_TAG: &str = "maxplayer-picture";
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -148,20 +154,29 @@ impl Request {
             }
             Operation::Picture(profile, picture) => {
                 let bad = "cannot add a picture to this Buzz profile";
+                let now = Timestamp::now();
                 if profile.kind != Kind::Metadata
                     || profile.pubkey != keys.public_key()
                     || profile.verify().is_err()
+                    || profile.content.len() > PROFILE_MAX
+                    || profile.created_at > now + PROFILE_SKEW
                     || !crate::profile::is_inline_picture(&picture)
                 {
                     return Err(bad);
                 }
                 let mut data: serde_json::Map<String, Value> =
                     serde_json::from_str(&profile.content).map_err(|_| bad)?;
+                let mark = Tag::parse([PICTURE_TAG, &digest(&picture)]).map_err(|_| bad)?;
                 data.insert("picture".into(), picture.into());
+                let content = Value::Object(data).to_string();
+                if content.len() > PROFILE_MAX {
+                    return Err(bad);
+                }
+                let kept = profile.tags.iter().filter(|t| !is_mark(t)).cloned();
                 // Newer than the one it replaces, even within the same second.
-                let time = Timestamp::now().max(profile.created_at + 1u64);
-                EventBuilder::new(Kind::Metadata, Value::Object(data).to_string())
-                    .tags(profile.tags)
+                let time = now.max(profile.created_at + 1u64);
+                EventBuilder::new(Kind::Metadata, content)
+                    .tags(kept.chain([mark]))
                     .custom_created_at(time)
                     .sign_with_keys(keys)
                     .map_err(|_| bad)
@@ -223,6 +238,24 @@ pub(super) async fn profile(signer: &SignerHandle, handle: &str) -> Result<Event
     signer
         .buzz_sign(Request(Operation::Profile(handle.into())))
         .await
+}
+
+/// Whether the seller put this picture in the profile itself. One set in Buzz has no such mark, or
+/// the mark of the picture it replaced.
+pub(super) fn is_own_picture(profile: &Event, picture: &str) -> bool {
+    let digest = digest(picture);
+    let mut marks = profile.tags.iter().filter(|t| is_mark(t));
+    marks.any(|t| t.as_slice().get(1) == Some(&digest))
+}
+
+fn is_mark(tag: &Tag) -> bool {
+    tag.as_slice()
+        .first()
+        .is_some_and(|name| name == PICTURE_TAG)
+}
+
+fn digest(picture: &str) -> String {
+    hex::encode(Sha256::digest(picture))
 }
 
 pub(super) async fn picture(
@@ -549,6 +582,45 @@ pub(super) async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_goes_only_into_the_sellers_own_current_profile() {
+        let keys = Keys::generate();
+        let picture = "data:image/jpeg;base64,AAAA";
+        let profile = |keys: &Keys, kind, content: &str, ahead: u64| {
+            EventBuilder::new(kind, content)
+                .tags([Tag::parse(["auth", "kept"]).unwrap()])
+                .custom_created_at(Timestamp::now() + ahead)
+                .sign_with_keys(keys)
+                .unwrap()
+        };
+        let sign = |profile: Event, picture: &str| {
+            Request(Operation::Picture(Box::new(profile), picture.into())).sign(&keys)
+        };
+        let good = profile(&keys, Kind::Metadata, r#"{"name":"a"}"#, 0);
+        let first = sign(good.clone(), picture).unwrap();
+        assert!(is_own_picture(&first, picture));
+        let second = sign(first, "data:image/jpeg;base64,BBBB").unwrap();
+        assert!(!is_own_picture(&second, picture));
+        assert_eq!(second.tags.len(), 2);
+        assert_eq!(second.tags.iter().next().unwrap().as_slice()[1], "kept");
+
+        let mut forged = good.clone();
+        forged.content = r#"{"name":"b"}"#.into();
+        let large = json!({"name":"a","about":"x".repeat(PROFILE_MAX)}).to_string();
+        for bad in [
+            forged,
+            profile(&Keys::generate(), Kind::Metadata, "{}", 0),
+            profile(&keys, Kind::TextNote, "{}", 0),
+            profile(&keys, Kind::Metadata, "[]", 0),
+            profile(&keys, Kind::Metadata, &large, 0),
+            profile(&keys, Kind::Metadata, "{}", PROFILE_SKEW + 60),
+        ] {
+            assert!(sign(bad, picture).is_err());
+        }
+        assert!(sign(good, "https://example.com/a.png").is_err());
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn local_signer_pins_grant_assertion_and_claim_without_private_keys() {

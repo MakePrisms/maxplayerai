@@ -430,6 +430,13 @@ async fn publish_metadata_merged_async(
     merge_name_about(&mut fields, name, about, None);
     if let Some(picture) = picture {
         fields.insert("picture".into(), picture.into());
+        // Readers skip a larger profile, and would show no name.
+        if serde_json::Value::Object(fields.clone()).to_string().len() > PROFILE_CONTENT_MAX {
+            session.client.disconnect().await;
+            return Err(ProfileError::Input(
+                "the profile is too large with this picture".into(),
+            ));
+        }
     }
     let event_id = send_metadata(session, home, keys, fields).await?;
     Ok(MergedPublish { event_id })

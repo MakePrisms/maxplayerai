@@ -663,7 +663,7 @@ impl Room {
             .await?;
         let newest = found
             .into_iter()
-            .filter(|e| e.pubkey == me)
+            .filter(|e| e.kind.as_u16() == 0 && e.pubkey == me)
             .max_by_key(|e| e.created_at);
         let Some(profile) = newest else {
             return Ok(());
@@ -673,7 +673,7 @@ impl Room {
             .iter()
             .filter_map(|key| data[key].as_str())
             .find(|p| !p.is_empty());
-        if shown.is_some_and(|p| p == picture || !crate::profile::is_inline_picture(p)) {
+        if shown.is_some_and(|p| p == picture || !identity::is_own_picture(&profile, p)) {
             return Ok(());
         }
         let event = identity::picture(&self.shared.settings.signer, profile, picture).await?;

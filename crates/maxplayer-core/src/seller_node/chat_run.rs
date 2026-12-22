@@ -128,8 +128,8 @@ impl Desk for Chat {
             static TOLD: std::sync::Once = std::sync::Once::new();
             TOLD.call_once(|| {
                 opline!(
-                    "seller chat: the profile picture is a link, which Buzz does not show; set it \
-                     with maxplayer profile set --picture <image file>"
+                    "seller chat: the profile picture cannot be copied to Buzz; set it with maxplayer \
+                     profile set --picture <image file>"
                 )
             });
             return None;
