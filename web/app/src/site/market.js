@@ -147,7 +147,16 @@ function pickWindow(key) {
 const sheet = $('#sheet'), main = $('.mk-main');
 const buzzProfile = invitePanel($('#pf-buzz'));
 let buzzFor = { open: null, key: null };      // the profile last offered it: profileKey may be an npub, the panel wants the key
+// More, beside Close: shown when there is something in it, and closed with the profile it belongs to.
+const more = $('#sheet-more'), pop = $('#sheet-pop');
+function setMore(open) { pop.hidden = !open; more.setAttribute('aria-expanded', String(open)); }
 function drawSheet() {
+  fillSheet();
+  more.hidden = $('#pf-official').hidden && $('#pf-buzz').hidden;
+  if (more.hidden) setMore(false);
+}
+function fillSheet() {
+  if (jobKey || !profileKey || buzzFor.open !== profileKey) $('#pf-official').hidden = true;      // the last expert's note
   if (jobKey || !profileKey || profileKind !== 'expert') buzzProfile(null);
   sheet.dataset.mode = jobKey ? 'job' : profileKey ? 'expert' : 'list';
   $('#sheet-back').hidden = !backTo.length;
@@ -178,6 +187,7 @@ function openSheet(tab, from) {
 }
 function closeSheet() {
   buzzProfile(null);
+  setMore(false);
   if (!panelOpen()) return;
   sheetTab = null; profileKey = null; jobKey = null; backTo = [];
   setLink(null);
@@ -250,6 +260,7 @@ function openProfile(id, from, kind = 'expert') {
   if (!root.classList.contains('sheet-open')) { sheetFrom = from || null; backTo = []; } else if (panelOpen()) backTo.push(panelNow());
   jobKey = null; profileKey = id; profileKind = kind === 'buyer' ? 'buyer' : 'expert';
   $('#pf').dataset.state = 'wait';
+  setMore(false);
   drawSheet();
   $('#pf').scrollTop = 0;
   showSheet();
@@ -357,7 +368,13 @@ document.addEventListener('click', e => {
   const b = e.target.closest('button[data-win]');
   if (b) pickWindow(b.dataset.win);
 });
-window.addEventListener('keydown', e => { if (e.key === 'Escape') { closeSheet(); setMenu(false); } });
+more.addEventListener('click', () => setMore(pop.hidden));
+document.addEventListener('click', e => { if (!pop.hidden && !e.target.closest('#sheet-pop, #sheet-more')) setMore(false); });
+window.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  if (!pop.hidden) { setMore(false); more.focus(); return; }      // the card first, then the panel
+  closeSheet(); setMenu(false);
+});
 
 /* ---------- FAQ: one answer open at a time ---------- */
 $('#faq-list').addEventListener('click', e => {

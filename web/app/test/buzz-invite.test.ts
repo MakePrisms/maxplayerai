@@ -69,7 +69,7 @@ test("even a valid wrap cannot name a different seller in the request", () => {
   assert.equal(receiveInvite(JSON.stringify(event),sellerKey,new Set(),now),null);
 });
 test("a link being pasted survives a dropped connection, never a change of expert", () => {
-  const part = () => ({hidden:false, value:"", disabled:false, textContent:"", focus(){}}) as any;
+  const part = () => ({hidden:false, value:"", disabled:false, textContent:"", dataset:{}, focus(){}}) as any;
   const parts: Record<string, any> = Object.fromEntries([".buzz-add",".buzz-box","input",".buzz-send","[role=status]",".buzz-cancel"].map(name => [name, part()]));
   const root = {hidden:true, querySelector:(name:string) => parts[name]} as any;
   (globalThis as any).window ??= {addEventListener(){}};

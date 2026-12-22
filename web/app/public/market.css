@@ -336,11 +336,40 @@ html.mk .sheet .scrollable{overscroll-behavior:contain;-webkit-overflow-scrollin
 .pf-off-t{margin-top:7px;font-size:14.5px;line-height:1.5;color:var(--ink2)}
 .pf-off-t a{color:#fff;text-decoration:underline;text-decoration-color:rgba(255,255,255,.4);text-underline-offset:3px;white-space:nowrap}
 
-#pf-buzz{margin:16px 0;color:var(--ink2);font-size:14px;line-height:1.45}
-#pf-buzz [hidden],#pf-buzz[hidden]{display:none}
-#pf-buzz button{font:inherit;font-weight:650;background:#ffdf00;color:#141414;padding:10px 15px;border-radius:22px;cursor:pointer}
-#pf-buzz button:disabled{opacity:.5;cursor:default}
-#pf-buzz .buzz-cancel{background:transparent;color:inherit}
-#pf-buzz input{display:block;width:100%;background:transparent;color:inherit;border:1px solid currentColor;border-radius:8px;padding:12px;margin:12px 0;font:inherit}
-#pf-buzz label{font-weight:650;font-size:16px}
-#pf-buzz p:not(:empty){margin-top:8px;overflow-wrap:anywhere}
+/* More, beside Close: who runs the expert, and adding it to a Buzz community (src/site/buzz-invite.ts) */
+.sheet-more{flex:none;padding-right:11px}
+.sheet-more::after{content:"";display:inline-block;width:6px;height:6px;margin:0 2px 3px 8px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:rotate(45deg);transition:transform .15s}
+.sheet-more[aria-expanded="true"]{background:rgba(255,255,255,.18)}
+.sheet-more[aria-expanded="true"]::after{transform:translateY(3px) rotate(-135deg)}
+.sheet-pop{position:absolute;z-index:2;top:60px;right:20px;width:min(372px,calc(100% - 40px));padding:6px;border-radius:18px;background:#212121;box-shadow:inset 0 0 0 1px rgba(255,255,255,.1),0 18px 50px rgba(0,0,0,.55);color:var(--ink2);font-size:14px;line-height:1.45}
+.sheet-more[hidden],.sheet-pop[hidden],.sheet-pop [hidden]{display:none}
+.sheet-pop .pf-official{margin:0;padding:12px 12px 13px;border:0;border-radius:0;background:none}
+.sheet-pop .pf-off-h{color:#fff;font-size:15px}
+.sheet-pop .pf-off-t{margin-top:5px;font-size:14px;line-height:1.45;color:var(--mut)}
+.sheet-pop .pf-official:not([hidden])+#pf-buzz:not([hidden]){margin-top:6px;padding-top:6px;border-top:1px solid rgba(255,255,255,.08)}
+.buzz-add{display:flex;align-items:center;gap:12px;width:100%;padding:9px 12px 9px 9px;border-radius:12px;text-align:left;color:#fff;transition:background-color .15s}
+.buzz-add:hover{background:rgba(255,255,255,.07)}
+.buzz-add i{flex:none;display:grid;place-items:center;width:36px;height:36px;border-radius:10px;background:var(--giallo);color:#141414}
+.buzz-add svg{width:20px;height:20px}
+.buzz-add span{flex:1;min-width:0}
+.buzz-add b{display:block;font-size:15px;font-weight:500;letter-spacing:-.01em}
+.buzz-add small{display:block;margin-top:1px;font-size:13px;color:var(--mut)}
+.buzz-add::after{content:"";flex:none;width:7px;height:7px;border:solid var(--dim);border-width:1.5px 1.5px 0 0;transform:rotate(45deg)}
+.buzz-box{padding:6px 12px 10px}
+.buzz-h{display:flex;align-items:center;gap:6px;margin-left:-8px}
+.buzz-h label{font-size:15px;font-weight:500;color:#fff}
+.buzz-cancel{display:grid;place-items:center;width:30px;height:30px;border-radius:15px}
+.buzz-cancel::before{content:"";width:7px;height:7px;margin-left:3px;border:solid var(--ink2);border-width:0 0 1.5px 1.5px;transform:rotate(45deg)}
+.buzz-cancel:hover{background:rgba(255,255,255,.09)}
+.buzz-box>p{margin-top:4px}
+.buzz-in{display:flex;gap:4px;margin-top:12px;padding:4px;border-radius:14px;background:rgba(0,0,0,.32);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.buzz-in:focus-within{box-shadow:inset 0 0 0 1.5px var(--giallo)}
+html.mk .buzz-in input{flex:1;min-width:0;height:36px;padding:0 10px;border:0;background:none;color:#fff;font:inherit;font-size:16px;outline:none}
+.buzz-in input::placeholder{color:var(--dim)}
+.buzz-send{flex:none;height:36px;padding:0 16px;border-radius:10px;background:var(--giallo);color:#141414;font-size:14.5px;font-weight:500;transition:background-color .15s,color .15s}
+.buzz-send:disabled{background:rgba(255,255,255,.08);color:var(--dim);cursor:default}
+.buzz-box>.buzz-note{margin-top:10px;font-size:12.5px;line-height:1.45;color:var(--dim)}
+#buzz-status:empty{display:none}
+#buzz-status{margin:0 6px 6px;padding:9px 12px;border-radius:10px;background:rgba(255,255,255,.05);font-size:13.5px;overflow-wrap:anywhere}
+#buzz-status[data-tone="ok"]{color:var(--green)}
+@media (max-width:760px){.sheet-pop{top:58px;left:var(--px);right:var(--px);width:auto}}
