@@ -1982,6 +1982,7 @@ mod live_tests {
                 },
                 None,
                 attachments,
+                None,
             )
             .await
             .expect("the agent turn completes");

@@ -12819,6 +12819,21 @@ impl SellerNodeRunner {
             let attachments = crate::seller_exec::JobAttachments::merge(
                 tool_endpoints.iter().map(crate::held_tool::JobToolEndpoint::attachments),
             );
+            // The agent is asked once to shorten an inline answer that is too long, under the same
+            // conditions the inline arm below delivers one.
+            let answer_check = (private_execution
+                .as_ref()
+                .map(|p| !p.contribution)
+                .unwrap_or(base_oid.is_none())
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE))
+            .then(|| crate::seller_exec::InlineAnswerCheck {
+                rule: crate::seller_exec::InlineAnswerRule::Answer,
+                base_oid: base_oid.clone(),
+                message_cut_at: None,
+            });
             let run_started = std::time::Instant::now();
             let run_result = run_agent_with_retry(
                 deadline,
@@ -12838,6 +12853,7 @@ impl SellerNodeRunner {
                         },
                         None,
                         attachments.clone(),
+                        answer_check.clone(),
                     )
                 },
             )
@@ -13490,6 +13506,11 @@ impl SellerNodeRunner {
             push_token,
             handoff_nonce: nonce.clone(),
             session: session_inputs,
+            accepts_inline: base_is_none
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE),
         };
         orch::write_phase1_inputs(&io_dir.join(orch::PHASE1_INPUTS_FILE), &inputs)
             .map_err(|error| Fail::Setup(error.to_string()))?;
