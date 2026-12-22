@@ -1,6 +1,6 @@
 //! One-shot NIP-FA login. Only the random challenge and callback URL reach
 //! the browser; the handoff secret and adapter session stay in this process.
-use super::{identity, runtime::Result};
+use super::{Result, identity};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, FixedOffset};
 use serde_json::{Value, json};
