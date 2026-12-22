@@ -114,6 +114,62 @@ fn decision(
     })
 }
 
+// A new nonce is permitted only after an authenticated, terminal infrastructure
+// refusal. Keep every attempt, including encrypted replies, across restarts.
+// A buyer wait timeout is not a refusal and never advances the chain.
+const RETRIES: usize = 2;
+fn retryable(v: &Verdict) -> bool {
+    use super::scan::Reason;
+    matches!(
+        v.malware,
+        ResultStatus::Incomplete {
+            reason: Reason::QueueFull | Reason::Unavailable
+        }
+    ) && v.proof.is_none()
+        && v.prompt.is_none()
+}
+
+fn current(
+    home: &MaxplayerHome,
+    keys: &Keys,
+    pin: &Pin,
+    subject: &Subject,
+    profile: Profile,
+) -> Result<(PathBuf, usize), String> {
+    let root = dir(home, subject);
+    let mut path = root.clone();
+    let mut seen = std::collections::HashSet::new();
+    for n in 0..=RETRIES {
+        if path.join("request").try_exists().map_err(|_| INVALID)? {
+            let req = read(&path.join("request"), keys)?;
+            if !seen.insert(req.id) {
+                return Err(INVALID.into());
+            }
+            if path.join("response").try_exists().map_err(|_| INVALID)? {
+                let answer = read(&path.join("response"), keys)?;
+                let v = authenticate(keys, pin, subject, profile, &req, &answer)?;
+                if retryable(&v) && n < RETRIES {
+                    path = root.join(format!("retry-{}", n + 1));
+                    continue;
+                }
+            }
+        } else if path.join("response").try_exists().map_err(|_| INVALID)? {
+            return Err(INVALID.into());
+        }
+        for later in n + 1..=RETRIES {
+            if root
+                .join(format!("retry-{later}"))
+                .try_exists()
+                .map_err(|_| INVALID)?
+            {
+                return Err(INVALID.into());
+            }
+        }
+        return Ok((path, n));
+    }
+    Err(INVALID.into())
+}
+
 pub(crate) struct Ticket {
     pub pass: Pass,
     subject: Subject,
@@ -123,7 +179,7 @@ pub(crate) struct Ticket {
 impl Ticket {
     pub fn recheck(&self, home: &MaxplayerHome, keys: &Keys) -> Result<(), String> {
         let pin = enrollment::load(home, &self.subject.offer)?.ok_or(INVALID)?;
-        let root = dir(home, &self.subject);
+        let (root, _) = current(home, keys, &pin, &self.subject, self.profile)?;
         let req = read(&root.join("request"), keys)?;
         let event = read(&root.join("response"), keys)?;
         if event.id.to_hex() != self.pass.event_id {
@@ -153,10 +209,13 @@ async fn exchange(
     subject: &Subject,
     profile: Profile,
     req: &Event,
-    send: bool,
+    attempt: &Path,
 ) -> Result<Event, String> {
     let reviewer = PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?;
-    if send {
+    let ack = attempt.join("published");
+    // After an ambiguous send reuse the exact signed inner request, not a
+    // fresh scan. Once acknowledged, reconnects are lookup-only.
+    if !ack.try_exists().map_err(|_| INVALID)? {
         let outer = if pin.private {
             private::wrap(keys, reviewer, req)
                 .await
@@ -169,6 +228,7 @@ async fn exchange(
             .await
             .map_err(|_| PENDING)?;
         wire::request_refused(&out).map_err(|_| PENDING)?;
+        enrollment::create_once(&ack, req.id.to_hex().as_bytes()).map_err(|_| INVALID)?;
     }
     let mut lookup = subject.clone();
     lookup.event = req.id.to_hex();
@@ -245,66 +305,81 @@ pub(crate) async fn check(
     evidence
         .validate(&keys.public_key().to_hex(), &policy)
         .map_err(|_| INVALID)?;
-    let path = dir(home, subject);
-    let request_file = path.join("request");
-    let response_file = path.join("response");
-    let send = !request_file.try_exists().map_err(|_| INVALID)?;
-    if send {
-        if response_file.try_exists().map_err(|_| INVALID)? {
+    let deadline = Instant::now() + Duration::from_secs(pin.review.timeout_seconds);
+    let (event, v) = loop {
+        let (path, n) = current(home, keys, pin, subject, profile)?;
+        if n > 0 && !path.join("request").try_exists().map_err(|_| INVALID)? {
+            if accept.is_some() {
+                return Err(INVALID.into());
+            }
+            let wait = Duration::from_millis(250 << n);
+            if Instant::now() + wait >= deadline {
+                return Err(PENDING.into());
+            }
+            tokio::time::sleep(wait).await;
+        }
+        let request_file = path.join("request");
+        let response_file = path.join("response");
+        let send = !request_file.try_exists().map_err(|_| INVALID)?;
+        if send {
+            if response_file.try_exists().map_err(|_| INVALID)? {
+                return Err(INVALID.into());
+            }
+            let mut draft = if pin.private {
+                private::Request {
+                    subject: subject.clone(),
+                    offer: evidence.offer.clone(),
+                    task_envelope: evidence.task_envelope.clone(),
+                    delivery: Some(evidence.clone()),
+                    followup: None,
+                }
+                .draft(&pin.reviewer)
+            } else {
+                super::request_draft(subject, &pin.reviewer)
+            }
+            .map_err(|_| INVALID)?;
+            profile.apply(&mut draft)?;
+            let request = crate::gateway::nostr::event_builder(&draft)
+                .map_err(|_| INVALID)?
+                .sign_with_keys(keys)
+                .map_err(|_| INVALID)?;
+            write(&request_file, keys, &request)?;
+        }
+        let req = read(&request_file, keys)?;
+        if req.pubkey != keys.public_key()
+            || private::is_private(&req) != pin.private
+            || Profile::from_request(&req) != Some(profile)
+            || crate::reviewer::validate_request_content(
+                &req,
+                &PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?,
+            )
+            .map_err(|_| INVALID)?
+                != *subject
+        {
             return Err(INVALID.into());
         }
-        let mut draft = if pin.private {
-            private::Request {
-                subject: subject.clone(),
-                offer: evidence.offer.clone(),
-                task_envelope: evidence.task_envelope.clone(),
-                delivery: Some(evidence.clone()),
-                followup: None,
-            }
-            .draft(&pin.reviewer)
+        let event = if response_file.try_exists().map_err(|_| INVALID)? {
+            read(&response_file, keys)?
         } else {
-            super::request_draft(subject, &pin.reviewer)
+            let client = crate::relay_transport::client(keys.clone());
+            client.automatic_authentication(true);
+            client.add_relay(&pin.relay).await.map_err(|_| PENDING)?;
+            client.connect().await;
+            let answer = timeout_at(
+                deadline,
+                exchange(&client, keys, pin, subject, profile, &req, &path),
+            )
+            .await;
+            client.disconnect().await;
+            let event = answer.map_err(|_| PENDING)??;
+            write(&response_file, keys, &event)?;
+            event
+        };
+        let v = authenticate(keys, pin, subject, profile, &req, &event)?;
+        if n == RETRIES || !retryable(&v) {
+            break (event, v);
         }
-        .map_err(|_| INVALID)?;
-        profile.apply(&mut draft)?;
-        let request = crate::gateway::nostr::event_builder(&draft)
-            .map_err(|_| INVALID)?
-            .sign_with_keys(keys)
-            .map_err(|_| INVALID)?;
-        write(&request_file, keys, &request)?;
-    }
-    let req = read(&request_file, keys)?;
-    if req.pubkey != keys.public_key()
-        || private::is_private(&req) != pin.private
-        || Profile::from_request(&req) != Some(profile)
-        || crate::reviewer::validate_request_content(
-            &req,
-            &PublicKey::from_hex(&pin.reviewer).map_err(|_| INVALID)?,
-        )
-        .map_err(|_| INVALID)?
-            != *subject
-    {
-        return Err(INVALID.into());
-    }
-    let deadline = Instant::now() + Duration::from_secs(pin.review.timeout_seconds);
-    let event = if response_file.try_exists().map_err(|_| INVALID)? {
-        read(&response_file, keys)?
-    } else {
-        let client = crate::relay_transport::client(keys.clone());
-        client.automatic_authentication(true);
-        client.add_relay(&pin.relay).await.map_err(|_| PENDING)?;
-        client.connect().await;
-        let answer = timeout_at(
-            deadline,
-            exchange(&client, keys, pin, subject, profile, &req, send),
-        )
-        .await;
-        client.disconnect().await;
-        let event = answer.map_err(|_| PENDING)??;
-        write(&response_file, keys, &event)?;
-        event
     };
-    let v = authenticate(keys, pin, subject, profile, &req, &event)?;
     match v.malware {
         ResultStatus::Detected => return Err(BLOCK.into()),
         ResultStatus::Incomplete { ref reason } => {
@@ -340,7 +415,18 @@ pub(crate) fn held_status(home: &MaxplayerHome, s: &Subject) -> String {
         let pin = enrollment::load(home, &s.offer)?.ok_or(INVALID)?;
         let keys = Keys::parse(&crate::home::read_secret_key_hex(home).map_err(|_| INVALID)?)
             .map_err(|_| INVALID)?;
-        let root = dir(home, s);
+        let original = dir(home, s);
+        if !original.join("request").try_exists().map_err(|_| INVALID)? {
+            return Ok(PENDING.into());
+        }
+        let first = read(&original.join("request"), &keys)?;
+        let (root, _) = current(
+            home,
+            &keys,
+            &pin,
+            s,
+            Profile::from_request(&first).ok_or(INVALID)?,
+        )?;
         if !root.join("response").try_exists().map_err(|_| INVALID)? {
             return Ok(PENDING.into());
         }
