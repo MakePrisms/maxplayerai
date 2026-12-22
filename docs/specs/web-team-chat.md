@@ -113,7 +113,10 @@ so the key is stored once and nothing is handed between them.
 - **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, most
   recently active first (§5.2). The header opens Members, Experts and More (Files, Invite members,
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
-  navigation. History and team lists scroll independently, keeping the composer in view.
+  navigation. History and team lists scroll independently, keeping the composer in view. The header
+  controls and the composer are translucent and float over the messages, which scroll and blur under
+  them; the feed's padding follows the composer's height, so the last message always clears it.
+  Browsers without backdrop blur, and people who ask for reduced transparency, get solid controls.
   Without a team link, open the most recently active previously opened team (newest message,
   skipping pending invites). In standalone mode prefer this key’s last selected team if
   it is still an opened membership. Incoming messages can reorder teams but never switch rooms.

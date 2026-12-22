@@ -938,11 +938,14 @@ export class ChatPage {
     let width = this.list.clientWidth, height = this.list.clientHeight;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
+        // The composer floats over the feed: the feed's bottom padding follows its height (account.css).
+        this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
         width = this.list.clientWidth;
         height = this.list.clientHeight;
         if (this.pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
       });
-      this.feedResize.observe(this.list);
+      // Border box: the padding set above must not notify again.
+      this.feedResize.observe(this.list, { box: "border-box" });
     }
     this.list.addEventListener("scroll", () => {
       // Scroll anchoring can fire before the resize observer.
@@ -954,6 +957,7 @@ export class ChatPage {
     });
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.feedResize?.observe(this.composer, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
     const hasFiles = (ev: globalThis.Event) => [...((ev as DragEvent).dataTransfer?.types ?? [])].includes("Files");
     this.roomEl.addEventListener("dragover", (ev) => {
