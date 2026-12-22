@@ -1,3 +1,19 @@
+## v0.8.7-rc5
+
+The program is the same as v0.8.7-rc4. Only the way we build and publish a release changed. If you
+already run rc4, you do not need to upgrade. Install with `npm install -g maxplayer@0.8.7-rc5`.
+
+### Upgrade notes
+
+- Coming from rc4: nothing to do.
+- Coming from rc3 or older: follow the upgrade notes of
+  [v0.8.7-rc4](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc4).
+
+### Changes
+
+- Release builds are set up to take less time (#1711, #1725). Commands, settings and behavior are
+  unchanged.
+
 ## v0.8.7-rc4
 
 People in a Buzz community can mention a seller and work with it in a thread. The seller uses its
