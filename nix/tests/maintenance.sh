@@ -5,49 +5,25 @@
 #   nix build .#checks.x86_64-linux.relay-maintenance
 #
 # It runs the relay box's REAL generated nginx.conf (from nixosConfigurations.relay), rewritten only
-# where a sandbox must differ (loopback ports instead of 80/443 and the relay/registration ports, no TLS
-# certificates, a private pid/temp/state dir, and a 2 s instead of 60 s http-level proxy_read_timeout so
-# the 504 cases finish quickly), against a stopped and a running stand-in upstream, and drives the real
+# where a sandbox must differ (nix/tests/nginx-sandbox.sh; its 2 s proxy_read_timeout makes the 504
+# cases finish quickly), against a stopped and a running stand-in upstream, and drives the real
 # maxplayer-maintenance CLI.
 #
 # usage: maintenance.sh '<nginx ExecStart from the relay config>'
 # needs on PATH: nginx, curl, jq, python3, maxplayer-maintenance
 set -euo pipefail
 
-exec_start="$1"
-conf_in="$(sed -n "s/.* -c '\([^']*\)'.*/\1/p" <<<"$exec_start")"
-[ -f "$conf_in" ] || {
-  echo "no nginx.conf in: $exec_start" >&2
-  exit 1
-}
-
 work="$(mktemp -d)"
 port="${TEST_PORT:-47381}"
 port80="${TEST_PORT80:-47382}"
 upstream="${TEST_UPSTREAM_PORT:-47399}"
-mkdir -p "$work/state"
 export MAXPLAYER_MAINTENANCE_DIR="$work/state"
 flag="$work/state/active.json"
-
-# Each rewrite must apply exactly where expected, or the test would silently run a different config.
-for pattern in '/var/lib/maxplayer-maintenance' 'listen 0.0.0.0:443 ssl ;' 'listen 0.0.0.0:80 ;' \
-  'proxy_read_timeout      60s;' '127.0.0.1:3000;' '127.0.0.1:3100;'; do
-  grep -qF "$pattern" "$conf_in" || {
-    echo "generated nginx.conf no longer contains: $pattern (update this test)" >&2
-    exit 1
-  }
-done
-sed \
-  -e "s#/var/lib/maxplayer-maintenance#$work/state#g" \
-  -e "s#^pid .*#pid $work/nginx.pid;#" \
-  -e "s#listen 0.0.0.0:443 ssl ;#listen 127.0.0.1:$port ;#" \
-  -e "s#listen 0.0.0.0:80 ;#listen 127.0.0.1:$port80 ;#" \
-  -e '/listen \[::0\]/d' \
-  -e '/ssl_certificate/d' -e '/ssl_trusted_certificate/d' \
-  -e 's#proxy_read_timeout      60s;#proxy_read_timeout      2s;#' \
-  -e "s#127.0.0.1:3000;#127.0.0.1:$upstream;#g" -e "s#127.0.0.1:3100;#127.0.0.1:$upstream;#g" \
-  -e "s#^http {#http {\n\tclient_body_temp_path $work/t1; proxy_temp_path $work/t2; fastcgi_temp_path $work/t3; uwsgi_temp_path $work/t4; scgi_temp_path $work/t5;#" \
-  "$conf_in" >"$work/nginx.conf"
+# shellcheck source=nix/tests/nginx-sandbox.sh
+source "$(dirname "${BASH_SOURCE[0]}")/nginx-sandbox.sh"
+nginx_sandbox_conf "$1" "$work" "$port" "$port80" "$upstream"
+# Every request names the relay's vhost: any other Host lands on the catch-all, which closes it (444).
+relay_host=relay.maxplayer.ai
 
 # Stand-in upstream: 200 for anything, except /status/<code> (that status, with "Retry-After: 5" on
 # 503, like the relay's own "git service busy") and /slow (answers after 5 s, past the 2 s timeout).
@@ -92,7 +68,7 @@ cleanup() {
 }
 trap cleanup EXIT
 for _ in $(seq 50); do
-  curl -s -o /dev/null "http://127.0.0.1:$port/maintenance.json" && break
+  curl -s -o /dev/null -H "Host: $relay_host" "http://127.0.0.1:$port/maintenance.json" && break
   sleep 0.1
 done
 kill -0 "$nginx_pid" 2>/dev/null || {
@@ -115,7 +91,7 @@ check() { # <name> <expected> <actual>
 probe() {
   local path="$1"
   shift
-  curl -s -o "$work/body" -D "$work/headers" "$@" "http://127.0.0.1:$port$path" >/dev/null || true
+  curl -s -o "$work/body" -D "$work/headers" -H "Host: $relay_host" "$@" "http://127.0.0.1:$port$path" >/dev/null || true
   local status retry ctype
   status="$(awk '/^HTTP\//{s=$2} END{print s}' "$work/headers")"
   retry="$(grep -i '^retry-after:' "$work/headers" | tail -1 | cut -d' ' -f2 | tr -d '\r' || true)"

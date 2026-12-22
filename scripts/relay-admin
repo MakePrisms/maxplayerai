@@ -1,0 +1,157 @@
+#!/usr/bin/env bash
+# relay-admin: ban, unban and list restrictions through the relay's loopback-only deployment-admin API
+# (services.maxplayer.relay.adminHost; runbook: docs/DEPLOYMENT.md "Banning a key").
+#
+# Run it on YOUR machine, where your operator key or its signer lives, with an SSH tunnel to the relay box
+# open in another terminal:
+#
+#   ssh -N -L 3000:127.0.0.1:3000 <user>@<relay box>
+#   RELAY_ADMIN_SIGNER='bunker://...' scripts/relay-admin ban npub1... "leaked key"
+#
+# Every request is a NIP-98 event (kind 27235) signed here by nak and sent through the tunnel, so no
+# operator secret ever reaches the relay box. The event commits to the exact URL, the method and, for a
+# request with a body, the body's sha256; the relay accepts it once, within +-120 s.
+#
+# Commands:
+#   ban <npub|hex> [reason...]   ban the key (closes its connections, refuses its sign-ins)
+#   unban <npub|hex>             lift the ban
+#   restrictions                 list active bans and timeouts
+#
+# Environment:
+#   RELAY_ADMIN_SIGNER       required: what `nak --sec` accepts (bunker://... URL, nsec or hex). Passed to
+#                            nak through its environment, never on a command line.
+#   RELAY_ADMIN_URL          admin origin, default http://admin.localhost:3000 (= adminHost in
+#                            nix/relay-host.nix; the relay checks the Host header against it exactly)
+#   RELAY_ADMIN_TUNNEL_PORT  local port your tunnel listens on, default the port in RELAY_ADMIN_URL
+#   RELAY_ADMIN_COMMUNITY    community host, default relay.maxplayer.ai
+#   RELAY_ADMIN_REQUEST_ID   reuse a ban's requestId to retry that same ban safely
+#
+# Needs on PATH: nak, curl, jq, and sha256sum or shasum.
+# Exit codes: 0 done, 1 refused or failed (the relay's answer is printed), 2 usage.
+set -euo pipefail
+
+die() {
+  echo "relay-admin: $*" >&2
+  exit 1
+}
+usage() {
+  sed -n '2,/^set -euo/p' "$0" | sed -e '/^set -euo/d' -e 's/^# \{0,1\}//' >&2
+  exit 2
+}
+[ $# -ge 1 ] || usage
+case "$1" in -h | --help | help) usage ;; esac
+
+for tool in nak curl jq; do
+  command -v "$tool" >/dev/null || die "needs $tool on PATH"
+done
+[ -n "${RELAY_ADMIN_SIGNER:-}" ] || die "set RELAY_ADMIN_SIGNER to your operator key's bunker:// URL (or nsec)"
+
+base="${RELAY_ADMIN_URL:-http://admin.localhost:3000}"
+base="${base%/}"
+authority="${base#http://}"
+[[ "$base" == http://* && "$authority" =~ ^[a-z0-9.-]+:[0-9]+$ ]] ||
+  die "RELAY_ADMIN_URL must be http://<adminHost> with its port and no path, got $base"
+host="${authority%:*}"
+port="${authority##*:}"
+tunnel="${RELAY_ADMIN_TUNNEL_PORT:-$port}"
+community="${RELAY_ADMIN_COMMUNITY:-relay.maxplayer.ai}"
+[[ "$community" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || die "RELAY_ADMIN_COMMUNITY must be a host name, got $community"
+
+hexkey() {
+  local key="$1"
+  if [[ "$key" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "$key"
+  elif [[ "$key" == npub1* ]]; then
+    key="$(nak decode "$key" </dev/null 2>/dev/null)" || die "not a valid npub: $1"
+    [[ "$key" =~ ^[0-9a-f]{64}$ ]] || die "not a valid npub: $1"
+    echo "$key"
+  else
+    die "expected an npub or 64 lowercase hex characters, got: $1"
+  fi
+}
+sha256() {
+  if command -v sha256sum >/dev/null; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi
+}
+new_uuid() {
+  if [ -r /proc/sys/kernel/random/uuid ]; then
+    cat /proc/sys/kernel/random/uuid
+  elif command -v uuidgen >/dev/null; then
+    uuidgen | tr '[:upper:]' '[:lower:]'
+  else
+    die "needs uuidgen on PATH"
+  fi
+}
+
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+
+# request <method> <path under /api/admin/v1> [json body] -> sets $status, body in $work/body
+request() {
+  local method="$1" path="$2" body="${3-}" url event
+  url="$base/api/admin/v1$path"
+  # The relay accepts each event id once, and two identical requests signed in the same second would
+  # share one, so every event carries a fresh nonce.
+  local tags=(-t "u=$url" -t "method=$method" -t "nonce=$(new_uuid)")
+  [ -z "$body" ] || tags+=(-t "payload=$(printf %s "$body" | sha256)")
+  event="$(NOSTR_SECRET_KEY="$RELAY_ADMIN_SIGNER" nak event -k 27235 -c '' "${tags[@]}" </dev/null)" ||
+    die "signing failed (is your signer reachable and did you approve the request?)"
+  local args=(-sS -X "$method" --connect-to "$host:$port:127.0.0.1:$tunnel"
+    -H "Authorization: Nostr $(printf %s "$event" | base64 | tr -d '\n')"
+    -o "$work/body" -w '%{http_code}')
+  [ -z "$body" ] || args+=(-H 'Content-Type: application/json' --data-raw "$body")
+  status="$(curl "${args[@]}" "$url")" ||
+    die "could not reach $base through 127.0.0.1:$tunnel; open the tunnel first: ssh -N -L $tunnel:127.0.0.1:3000 <user>@<relay box>"
+}
+refused() {
+  echo "relay-admin: $1 refused: HTTP $status" >&2
+  cat "$work/body" >&2
+  echo >&2
+  case "$status" in
+  401) echo "relay-admin: the signature was not accepted (clock skew over 120 s, or a wrong RELAY_ADMIN_URL)" >&2 ;;
+  403) echo "relay-admin: this key is not relay staff, or the Host did not match adminHost" >&2 ;;
+  esac
+  exit 1
+}
+
+cmd="$1"
+shift
+case "$cmd" in
+ban)
+  [ $# -ge 1 ] || usage
+  key="$(hexkey "$1")"
+  shift
+  reason="$*"
+  id="${RELAY_ADMIN_REQUEST_ID:-$(new_uuid)}"
+  body="$(jq -cn --arg id "$id" --arg r "$reason" '{requestId: $id} + (if $r == "" then {} else {reason: $r} end)')"
+  request POST "/members/$key/ban?communityHost=$community" "$body"
+  case "$status" in
+  200) echo "banned $key on $community (requestId $id)" ;;
+  202)
+    echo "ban of $key accepted and still being applied (requestId $id)."
+    echo "Check with: scripts/relay-admin restrictions"
+    retry=(scripts/relay-admin ban "$key")
+    [ -z "$reason" ] || retry+=("$reason")
+    printf 'Retry the same ban with: RELAY_ADMIN_REQUEST_ID=%s' "$id"
+    printf ' %q' "${retry[@]}"
+    echo
+    ;;
+  *) refused ban ;;
+  esac
+  ;;
+unban)
+  [ $# -eq 1 ] || usage
+  key="$(hexkey "$1")"
+  request DELETE "/members/$key/ban?communityHost=$community"
+  case "$status" in
+  204) echo "unbanned $key on $community" ;;
+  *) refused unban ;;
+  esac
+  ;;
+restrictions)
+  [ $# -eq 0 ] || usage
+  request GET "/members/restrictions?communityHost=$community"
+  [ "$status" = 200 ] || refused restrictions
+  jq . "$work/body"
+  ;;
+*) usage ;;
+esac

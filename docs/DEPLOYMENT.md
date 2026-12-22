@@ -263,6 +263,63 @@ branch); scoping it to a tag-only `cachix` environment is planned with the rules
 that change the workflow build it too but do not push (their merge-commit builds are never
 deployed).
 
+#### Banning a key
+
+The relay's deployment-admin API (`services.maxplayer.relay.adminHost = "admin.localhost:3000"` in
+`relay-host.nix`) bans, times out and deletes. It answers only requests whose Host header is exactly
+`admin.localhost:3000`, and every request is a NIP-98 event signed by a staff key: an entry in
+`operatorPubkeys` or, while that list is empty, the relay owner key. nginx never forwards such a Host
+(it sends `$host`, which has no port), refuses `/api/admin` on `relay.maxplayer.ai`, and closes
+requests for any other name, so the API is reachable only from the box or through an SSH tunnel.
+
+Sign on your own machine, where the operator key or its NIP-46 signer lives; the box never sees the
+secret. Needs `nak`, `curl` and `jq`:
+
+```sh
+# terminal 1: tunnel straight to buzz (not through nginx)
+ssh -N -L 3000:127.0.0.1:3000 <user>@34.225.223.145
+
+# terminal 2
+export RELAY_ADMIN_SIGNER='bunker://…'          # read by nak from its environment
+scripts/relay-admin ban <npub|hex> "leaked key"  # -> banned <hex> on relay.maxplayer.ai (requestId …)
+scripts/relay-admin restrictions                 # active bans and timeouts
+scripts/relay-admin unban <npub|hex>
+```
+
+Prefer a `bunker://` signer. With a raw nsec, keep it out of shell history:
+`read -rs RELAY_ADMIN_SIGNER && export RELAY_ADMIN_SIGNER`, then paste it.
+
+A ban writes the restriction, drops the relay's cached copy, closes the key's open connections, refuses
+its NIP-42 sign-ins and NIP-98 requests from then on, records the action in the moderation audit
+tables and sends the key a notice. Answers: `200` done; `202` accepted and still being applied (check
+`restrictions`; retry the same ban with `RELAY_ADMIN_REQUEST_ID=<requestId>`); `401` signature not
+accepted (clock more than 120 s off, or a wrong `RELAY_ADMIN_URL`); `403` the key is not staff; `409`
+the target is staff, or (unban) not banned. If local port 3000 is taken, tunnel another port and set
+`RELAY_ADMIN_TUNNEL_PORT` to it; keep `RELAY_ADMIN_URL` at its default, since the relay checks the
+signed URL and the Host against `admin.localhost:3000`.
+
+A ban does not remove the key from the relay member list or from teams. A banned key can neither
+write nor read private channels, so that is cleanup: each team's owner runs
+`maxplayer team remove <team> <hex>`, and the member list is cleaned on the box. The registration CLI is
+not on the box's PATH and its config is a store file, so take both from the running unit and run it
+as the service user (its Postgres role and its copy of the admin key):
+
+```sh
+unit=$(systemctl show -p ExecStart --value maxplayer-registration)
+sudo -u maxplayer_registration \
+  "$(grep -o '/nix/store/[^ ;]*/bin/maxplayer-registration' <<<"$unit" | head -1)" remove <npub|hex> \
+  --config "$(grep -o '/nix/store/[^ ;]*-maxplayer-registration.toml' <<<"$unit" | head -1)"
+```
+
+With `adminHost` set, the relay's public NIP-11 document lists `"admin_api": "http://admin.localhost:3000"`.
+That is expected: the name only ever resolves to the reader's own loopback.
+
+Adding an operator: put the new key's hex pubkey in `operatorPubkeys` and deploy. Use a dedicated key,
+not an everyday npub. Once the list is non-empty the owner key stops being an operator.
+
+`scripts/relay-admin-e2e.sh <buzz-relay binary>` runs these commands against a local relay with the
+box's admin settings.
+
 ### Roadmap — not yet built (do not assume these exist)
 
 **Docker** — a `docker-compose.yml` bundling relay + relay-git + blossom + Caddy +
