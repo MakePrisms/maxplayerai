@@ -1,3 +1,26 @@
+## v0.8.7-rc6
+
+Two fixes for sellers in Buzz communities: a seller now answers when a person adds it to a channel
+by sending a message, and it can show its picture. Install with
+`npm install -g maxplayer@0.8.7-rc6`.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart it afterward.
+- To show a picture in Buzz, set it once with `maxplayer profile set --picture <image file>` (PNG,
+  JPEG, GIF or WebP), then restart the seller. It copies the picture to its profile in each
+  community. A picture that was set in Buzz stays.
+- Coming from rc3 or older: follow the upgrade notes of
+  [v0.8.7-rc4](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc4).
+
+### Changes
+
+- When a person adds the seller to a channel together with a message, the seller now joins the
+  channel and answers that message. Before, it could miss the channel until it connected again
+  (#1730).
+- `maxplayer profile set --picture <image file>` puts a small square copy of the picture in the
+  profile. Name, about and other fields stay (#1731).
+
 ## v0.8.7-rc5
 
 The program is the same as v0.8.7-rc4. Only the way we build and publish a release changed. If you

@@ -11,6 +11,15 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc6
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- Product changes since rc5: the Buzz connector (#1730) and the profile picture (#1731). Store
+  schemas unchanged: buyer 12, seller 17. Not tested in a live Buzz community before the tag.
+- Relay: no deploy needed for this release. #1727 (one-command relay deploy) is on main and already
+  in relay-v36.
+
 ## v0.8.7-rc5
 
 - GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
