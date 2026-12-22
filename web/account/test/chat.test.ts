@@ -666,12 +666,13 @@ test("Open Chat goes straight to the newest opened team's history without flashi
   } finally { w.page.stop(); }
 });
 
-test("sidebar: a fixed order by name that neither opening a team nor new messages change, with a dot for unread", async () => {
+test("sidebar: most recent activity first; a new message moves a team up, opening one never moves it", async () => {
   const w = await world({
     setup: ({ h, me, relaySk, alice }) => {
-      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)], T - 1000));
+      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)], T - 1000));
+      // No messages yet: placed by when I was added, between the other two.
+      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)], T - 75));
       h.relay.events.push(msg(alice, TEAM, "q", T - 100), msg(alice, OTHER, "b", T - 50));
       h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
     },
@@ -679,24 +680,89 @@ test("sidebar: a fixed order by name that neither opening a team nor new message
   const h = w.h;
   await h.until(() => teamsShown(h).length === 3, "teams");
   const order = ["Busy", "Invite", "Quiet"];
-  assert.deepEqual(teamsShown(h), order, "by name, the pending invite included");
+  assert.deepEqual(teamsShown(h), order, "by latest activity, the pending invite not pinned to the top");
   await h.until(() => texts(h).includes("b"), "newest opened conversation");
   assert.equal(h.window.location.hash, "#" + OTHER);
   assert.equal(h.qa(".team .dot").length, 1, "only the other opened team is unread");
   assert.equal(h.qa(".team.pending").length, 1, "no automatic invite opening");
   h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
-  // Delivered after q2 on the same subscription, so once it shows, q2 has been seen too.
-  h.relay.inject(msg(w.alice, OTHER, "b2", T + 101));
-  await h.until(() => texts(h).includes("b2"), "new messages arrived");
-  assert.deepEqual(teamsShown(h), order, "a new message does not move a team");
+  await h.until(() => teamsShown(h)[0] === "Quiet", "a new message moves its team to the top");
+  const after = ["Quiet", "Busy", "Invite"];
+  assert.deepEqual(teamsShown(h), after);
   assert.equal(h.window.location.hash, "#" + OTHER, "new activity never steals the room");
   h.q<HTMLAnchorElement>('.team a[data-channel="dddddddd-0000-4000-8000-000000000000"]')!.click();
   await h.until(() => h.qa(".team.pending").length === 0, "invite opened");
-  assert.deepEqual(teamsShown(h), order, "opening an invite does not move it");
+  assert.deepEqual(teamsShown(h), after, "opening an invite does not move it");
   h.q<HTMLAnchorElement>('.team a[data-channel="' + TEAM + '"]')!.click();
   await h.until(() => h.window.location.hash === "#" + TEAM, "unread team opened");
-  assert.deepEqual(teamsShown(h), order, "reading a team does not move it");
+  assert.deepEqual(teamsShown(h), after, "reading a team does not move it");
   w.page.stop();
+});
+
+test("sidebar: a team with no messages is placed by when I created it or was last added; the team id breaks ties", async () => {
+  const at = (n: number) => n + "0000000-0000-4000-8000-000000000000";
+  const w = await world({
+    setup: ({ h, me, relaySk, sk, alice }) => {
+      const mine = [me, getPublicKey(alice)];
+      h.relay.events.push(...team(relaySk, at(1), "Added", mine, T - 300));
+      h.relay.events.push(...team(relaySk, at(2), "Created", mine, T - 900).filter((e) => e.kind !== 9000));
+      h.relay.events.push(finalizeEvent({ kind: 9007, created_at: T - 200, tags: [["h", at(2)], ["name", "Created"]], content: "" }, sk));
+      // Its last message is older than my second add.
+      h.relay.events.push(...team(relaySk, at(3), "Added again", mine, T - 900), msg(alice, at(3), "old", T - 800));
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 100, tags: [["h", at(3)], ["p", me]], content: "" }, relaySk));
+      // Someone else's add is not my activity.
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 10, tags: [["h", at(1)], ["p", getPublicKey(alice)]], content: "" }, relaySk));
+      h.relay.events.push(...team(relaySk, at(5), "Tie B", mine, T - 400), ...team(relaySk, at(4), "Tie A", mine, T - 400));
+    },
+  });
+  try {
+    await w.h.until(() => teamsShown(w.h).length === 5, "teams");
+    assert.deepEqual(teamsShown(w.h), ["Added again", "Created", "Added", "Tie A", "Tie B"]);
+  } finally { w.page.stop(); }
+});
+
+test("the feed's padding follows the composer and the disconnected banner without moving a reader", async () => {
+  let resized = () => {};
+  const seen: unknown[] = [];
+  const before = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { constructor(f: () => void) { resized = f; } observe(e: unknown) { seen.push(e); } unobserve() {} disconnect() {} } as never;
+  try {
+    const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]), msg(alice, TEAM, "hello", T));
+    } });
+    try {
+      await h.until(() => texts(h).includes("hello"), "message");
+      const list = h.q<HTMLElement>(".messages"), room = h.q<HTMLElement>(".room");
+      const size = (sel: string, px: number) => {
+        Object.defineProperty(h.q(sel), "offsetHeight", { value: px, configurable: true });
+        resized();
+      };
+      for (const sel of [".messages", ".composer", ".conn"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      Object.defineProperty(list, "scrollHeight", { value: 1000 });
+      Object.defineProperty(list, "clientHeight", { value: 400 });
+      const scroll = (top: number) => { list.scrollTop = top; list.dispatchEvent(new h.window.Event("scroll") as never); };
+
+      scroll(600);
+      list.scrollTop = 550;
+      size(".composer", 159);
+      assert.equal(room.style.getPropertyValue("--composer-h"), "159px");
+      assert.equal(list.scrollTop, 1000, "at the end: stays at the end");
+
+      scroll(200);
+      size(".composer", 82);
+      assert.equal(list.scrollTop, 200, "the composer never moves a reader");
+      size(".conn", 38);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "38px");
+      assert.equal(list.scrollTop, 238, "the banner's padding above is made up for");
+      size(".conn", 0);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
+      assert.equal(list.scrollTop, 200);
+
+      scroll(0);
+      size(".conn", 38);
+      assert.equal(list.scrollTop, 0, "at the very top: the first message moves below the banner");
+    } finally { page.stop(); }
+  } finally { globalThis.ResizeObserver = before; }
 });
 
 test("rendering: only text nodes and https links with noopener noreferrer nofollow", () => {
