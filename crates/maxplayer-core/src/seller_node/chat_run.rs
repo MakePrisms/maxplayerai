@@ -110,6 +110,32 @@ impl Desk for Chat {
     async fn run(&self, id: &str, prompt: &str) -> Result<String, Failure> {
         self.0.chat_turn(id, prompt).await
     }
+
+    async fn picture(&self) -> Option<String> {
+        let relay = self.0.own_relay().await.ok()?;
+        let filter = Filter::new()
+            .author(self.0.seller_pubkey)
+            .kind(Kind::Metadata)
+            .limit(1);
+        let read = read_stored(&relay, vec![filter], Duration::from_secs(20)).await;
+        let profile = read
+            .into_events()
+            .into_iter()
+            .max_by_key(|e| e.created_at)?;
+        let data: serde_json::Value = serde_json::from_str(&profile.content).ok()?;
+        let picture = data["picture"].as_str().filter(|p| !p.is_empty())?;
+        if !crate::profile::is_inline_picture(picture) {
+            static TOLD: std::sync::Once = std::sync::Once::new();
+            TOLD.call_once(|| {
+                opline!(
+                    "seller chat: the profile picture cannot be copied to Buzz; set it with maxplayer \
+                     profile set --picture <image file>"
+                )
+            });
+            return None;
+        }
+        Some(picture.to_owned())
+    }
 }
 
 impl SellerNodeRunner {
