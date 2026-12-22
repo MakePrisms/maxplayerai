@@ -109,7 +109,7 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
       assert.equal(init?.redirect,"error");
       assert.ok(!String(init?.body).includes("trial"));
       const req=new Request(request(JSON.parse(String(init?.body))),{signal:init?.signal});
-      return forward(req,{secret,allow:async target=>target===seller,connect:()=>ws as unknown as WebSocket});
+      return forward(req,{secret,connect:()=>ws as unknown as WebSocket});
     };
     const result=publishInvite(packet,controller.signal,post);
     const done=mode==="ok"?result:assert.rejects(result);
@@ -157,20 +157,22 @@ test("browser -> backend AUTH -> seller; never publish a caller's raw EVENT",asy
     await done;
   }
 });
-test("reject forged, stale, cross-origin and throttled requests before connecting",async()=>{
+test("reject forged, stale and cross-origin requests before connecting",async()=>{
   const packet=sealInvite(seller,link);
-  const opts={secret,allow:async()=>true,connect:()=>assert.fail("unexpected connection")};
+  let connections=0;
+  const opts={secret,connect:()=>{connections++;throw Error()}};
   assert.equal((await endpoint.fetch(request(packet))).status,503);
   assert.equal((await forward(request(packet),{...opts,secret:undefined})).status,503);
   assert.equal((await forward(request(packet,"https://not.example"),opts)).status,403);
-  assert.equal((await forward(request(packet),{...opts,allow:async()=>false})).status,429);
-  assert.equal((await forward(request(packet),{...opts,allow:async()=>{throw Error()}})).status,503);
   const unsized=(body:string)=>new Request(origin+"/api/buzz-invite",{method:"POST",headers:{origin,"content-type":"application/json"},body});
-  assert.equal((await forward(unsized(JSON.stringify(packet)),{...opts,allow:async()=>false})).status,429);
   assert.equal((await forward(unsized(" ".repeat(4097)),opts)).status,413);
   assert.equal((await forward(request(" ".repeat(4097)),opts)).status,413);
   assert.equal((await forward(unsized(""),opts)).status,400);
   for(const bad of [sealInvite(seller,link,now),{...packet,sig:"0".repeat(128)},
     {...packet,kind:3401},{...packet,link}, {link}])assert.equal((await forward(request(bad),opts)).status,400);
+  assert.equal(connections,0);
+  // A platform may leave out the length. The request is good, so it gets as far as the relay.
+  assert.equal((await forward(unsized(JSON.stringify(packet)),opts)).status,503);
+  assert.equal(connections,1);
   await assert.rejects(publishInvite(packet,new AbortController().signal,async()=>Response.json({id:"wrong"},{status:202})));
 });

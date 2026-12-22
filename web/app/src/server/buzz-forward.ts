@@ -8,7 +8,6 @@ const reply = (status:number, id?:string) => Response.json(id ? {id} : {ok:false
   {status,headers:{"Cache-Control":"no-store"}});
 type Options = {
   secret?:string;
-  allow:(seller:string)=>Promise<boolean>;
   connect?:()=>WebSocket;
 };
 
@@ -43,7 +42,6 @@ export async function forward(request:Request, options:Options):Promise<Response
         || !verifyEvent(packet)) return reply(400);
   } catch {return reply(400)}
   try {
-    if (!await options.allow(packet.tags[0]![1]!)) return reply(429);
     if (request.signal.aborted) return reply(503);
     const envelope=forwardEnvelope(packet,now);
     const secret=Buffer.from(options.secret,"hex");
