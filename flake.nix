@@ -206,6 +206,7 @@
       nixosModules.reviewer = import ./nix/reviewer.nix;
       nixosModules.registration = import ./nix/registration.nix;
       nixosModules.maintenance = import ./nix/maintenance.nix;
+      nixosModules.deploy = import ./nix/deploy.nix;
 
       # The launch relay as a deployable box: EC2 t3.small (x86_64) built from `nixosModules.relay`.
       # Deploy from a CI-built tag (.github/workflows/relay-build.yml pushes it to maxplayer.cachix.org,
@@ -228,11 +229,13 @@
           self.nixosModules.reviewer
           self.nixosModules.registration
           self.nixosModules.maintenance
+          self.nixosModules.deploy
           ./nix/relay-host.nix
           {
             services.maxplayer.relay.package = self.packages.x86_64-linux.maxplayer-relay;
             services.maxplayer.reviewer.package = self.packages.x86_64-linux.default;
             services.maxplayer.registration.package = self.packages.x86_64-linux.maxplayer-registration;
+            services.maxplayer.deploy.revision = self.rev or null;
           }
         ];
       };
@@ -257,6 +260,28 @@
           }
           ''
             bash ${./nix/tests/maintenance.sh} ${pkgs.lib.escapeShellArg relay.systemd.services.nginx.serviceConfig.ExecStart}
+            touch $out
+          '';
+
+      # The relay box's maxplayer-deploy command (nix/deploy.nix) against stand-ins for nix, systemctl and
+      # GitHub (nix/tests/deploy.sh). CI: the relay-maintenance job.
+      checks.x86_64-linux.relay-deploy =
+        let
+          pkgs = nixpkgs.legacyPackages.x86_64-linux;
+          relay = self.nixosConfigurations.relay.config;
+        in
+        pkgs.runCommand "relay-deploy-check"
+          {
+            nativeBuildInputs = [
+              relay.services.maxplayer.deploy.package
+              relay.services.maxplayer.maintenance.package
+              pkgs.jq
+              pkgs.util-linux
+            ];
+          }
+          ''
+            export EXPECTED_MIGRATIONS=$(ls ${./crates/buzz/migrations}/*.sql ${./crates/maxplayer-registration/migrations}/*.sql | wc -l)
+            bash ${./nix/tests/deploy.sh} ${relay.environment.etc."maxplayer/release.json".source}
             touch $out
           '';
 

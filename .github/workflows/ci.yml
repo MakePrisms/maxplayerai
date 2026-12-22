@@ -379,6 +379,8 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-maintenance'
+      # The maxplayer-deploy command (nix/deploy.nix), against stand-ins (nix/tests/deploy.sh).
+      - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-deploy'
 
   # The email registration service (crates/maxplayer-registration; spec: email signup v2.12). Its
   # OWN cargo workspace with its own Cargo.lock, like the mint sidecar, so axum/sqlx

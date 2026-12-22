@@ -150,23 +150,46 @@ only downloads and activates.
 2. Wait for the **Relay build** run on that tag to go green (Actions tab, or
    `gh run list -R MakePrisms/maxplayerai --workflow relay-build.yml --limit 1`). It can also be
    started from "Run workflow" on a tag.
-3. Check that the tag names a commit on `main` (anyone with write access can create a
+3. Deploy it, as root on the relay (or `ssh root@<relay> maxplayer-deploy relay-vN`):
+   ```sh
+   maxplayer-deploy relay-vN
+   ```
+
+`maxplayer-deploy` (`nix/deploy.nix`) stops before any outage if the tag is not on `main`, is not in
+the binary cache, adds or lacks database migrations, or if a backup fails. Then it announces a
+20-minute maintenance window, switches, waits until the services and their health endpoints are good,
+and ends the window. If the checks fail, it leaves the window on and prints the undo command.
+
+```sh
+maxplayer-deploy relay-vN --check                    # check and download only, change nothing
+maxplayer-deploy relay-vN --migrations-rehearsed     # the tag adds migrations and you rehearsed them
+maxplayer-deploy status                              # the deployed tag and the newest tag
+```
+
+If the SSH session drops during a deploy, run the same command again: for a tag that is already
+deployed it only repeats the checks and ends the window.
+
+#### Deploying by hand
+
+For a tag older than the command, or if the command itself is broken:
+
+1. Check that the tag names a commit on `main` (anyone with write access can create a
    `relay-v*` tag, and CI builds and caches whatever it points at):
    ```sh
    git fetch origin --tags && git merge-base --is-ancestor relay-vN origin/main && echo on-main
    ```
    No `on-main`, no deploy.
-4. On the relay, as root, announce the outage, then back up and switch to the tag:
+2. On the relay, as root, announce the outage, then back up and switch to the tag:
    ```sh
    maxplayer-maintenance on 20 "relay upgrade"   # minutes, reason
-   systemctl start buzz-relay-backup.service
+   systemctl start buzz-relay-backup.service buzz-relay-backup-maxplayer_registration.service
    export NIX_CONFIG="experimental-features = nix-command flakes"
    nixos-rebuild switch --flake "github:MakePrisms/maxplayerai/relay-vN#relay"
    ```
    The output should show `copying path … from 'https://maxplayer.cachix.org'` for the
    maxplayer packages and no `building` lines for them. If it starts compiling Rust, stop
    (Ctrl-C): the build for that commit is missing or failed.
-5. Verify the switch took, by comparison rather than exit code (see the header of
+3. Verify the switch took, by comparison rather than exit code (see the header of
    `nix/relay-host.nix`):
    ```sh
    readlink -f /run/current-system; readlink -f /nix/var/nix/profiles/system   # must match
@@ -193,6 +216,8 @@ enough. Rehearse the new migrations against production's own schema:
    newest migration (`SELECT max(version), count(*) FROM _sqlx_migrations`) with no
    `Failed to run database migrations` in its log.
 3. Any migration that fails there needs a repair script, run before the switch.
+4. Deploy with `maxplayer-deploy relay-vN --migrations-rehearsed`. Without the option the command
+   lists the new migrations and stops.
 
 This checks schema only: it does not exercise data volume, lock timeouts or data-dependent checks,
 so keep the upgrade's own prechecks and prebuilds (listed in its PR) as well.
