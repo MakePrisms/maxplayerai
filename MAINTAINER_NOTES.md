@@ -11,6 +11,19 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc5
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- No product change since rc4: release workflow (#1711, #1725) and seller tests (#1713) only. Store
+  schemas unchanged: buyer 12, seller 17.
+- First full run of the new release order. The sandbox images build next to the binaries, without a
+  tag, and get their version tag only after every build and the surface check pass. Compare the
+  duration with rc4 (79 min). If an image job fails, no GitHub Release and no npm package is made.
+- Relay: `relay-v35` is cut from the same commit. The service change since relay-v34 is #1712: the
+  registration service accepts `log_tail` in automatic error reports. The Buzz relay code and the
+  `nix` modules are unchanged. The reviewer is rebuilt from the same commit.
+
 ## v0.8.7-rc4
 
 - GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
