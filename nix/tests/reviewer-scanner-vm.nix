@@ -15,6 +15,8 @@ in (nixpkgs.lib.nixosSystem {
     ../reviewer.nix
     ({ pkgs, lib, ... }: {
       system.stateVersion = "26.05";
+      networking.useDHCP = lib.mkForce false;
+      networking.dhcpcd.enable = lib.mkForce false;
       networking.hostName = "scan-smoke";
       virtualisation = {
         graphics = false;
@@ -38,6 +40,13 @@ in (nixpkgs.lib.nixosSystem {
         (pkgs.writeShellScript "stage-database" ''
           ${pkgs.coreutils}/bin/install -m 0640 ${db}/* /var/lib/mp-av-update/
         '');
+      # This disposable VM receives only public definitions and two
+      # synthetic controls. Keep production scanner output disabled.
+      systemd.services.mp-av.serviceConfig = {
+        StandardOutput = lib.mkForce "journal+console";
+        StandardError = lib.mkForce "journal+console";
+      };
+      systemd.services.mp-av-update.serviceConfig.StandardError = "journal+console";
       systemd.services.scan-probe = {
         wantedBy = [ "multi-user.target" ];
         after = [ "mp-av.service" ];
@@ -45,7 +54,7 @@ in (nixpkgs.lib.nixosSystem {
           User = "nobody";
           SupplementaryGroups = [ "mp-av" ];
           Type = "oneshot";
-          TimeoutStartSec = 300;
+          TimeoutStartSec = 740;
           StandardOutput = "journal+console";
           StandardError = "journal+console";
         };
@@ -58,7 +67,7 @@ in (nixpkgs.lib.nixosSystem {
           import json, socket, time, struct
           from pathlib import Path
           path = "/run/mp-av/scanner.sock"
-          for _ in range(200):
+          for _ in range(680):
               if Path(path).is_socket():
                   break
               time.sleep(1)

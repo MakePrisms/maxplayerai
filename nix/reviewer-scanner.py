@@ -152,7 +152,10 @@ def run(args):
     RECORD.unlink(missing_ok=True)
     initial = checked()
     with child(args) as proc, socket.socket(socket.AF_UNIX) as listener:
-        for _ in range(900):
+        # Cold definition loads can exceed 90s on an emulated or slow host.
+        # No public socket or ready record until clamd reports the right DB.
+        # This does not extend the 120s review scan deadline.
+        for _ in range(6000):
             if proc.poll() is not None:
                 raise RuntimeError("scanner stopped")
             try:
