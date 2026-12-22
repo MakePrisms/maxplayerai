@@ -757,6 +757,10 @@ test("the feed's padding follows the composer and the disconnected banner withou
       size(".conn", 0);
       assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
       assert.equal(list.scrollTop, 200);
+
+      scroll(0);
+      size(".conn", 38);
+      assert.equal(list.scrollTop, 0, "at the very top: the first message moves below the banner");
     } finally { page.stop(); }
   } finally { globalThis.ResizeObserver = before; }
 });
