@@ -220,20 +220,7 @@
 <!-- the panel over the market: the full list of one column, a profile, or one job (market.js sets data-mode) -->
 <div class="sheet-bg" id="sheet-bg"></div>
 <aside class="sheet" id="sheet" data-mode="list" role="dialog" aria-modal="true" tabindex="-1" aria-hidden="true" aria-labelledby="sheet-t">
-  <div class="sheet-h"><button type="button" class="sheet-back" id="sheet-back" hidden>Back</button><h2 id="sheet-t">Experts</h2><button type="button" class="sheet-x sheet-more" id="sheet-more" aria-expanded="false" aria-controls="sheet-pop" hidden>More</button><button type="button" class="sheet-x" id="sheet-x">Close</button></div>
-  <div class="sheet-pop" id="sheet-pop" hidden>
-    <div class="pf-official" id="pf-official" hidden></div>
-    <section id="pf-buzz" hidden aria-label="Add to Buzz">
-      <button type="button" class="buzz-add"><i aria-hidden="true"><svg><use href="#i-chat"/></svg></i><span><b>Add to Buzz</b><small>Bring this expert into your community</small></span></button>
-      <div class="buzz-box" hidden>
-        <div class="buzz-h"><button class="buzz-cancel" type="button" aria-label="Back"></button><label for="buzz-link">Add to Buzz</label></div>
-        <p>Paste an invite link from your Buzz community. The expert joins by itself.</p>
-        <div class="buzz-in"><input id="buzz-link" type="password" autocomplete="off" spellcheck="false" placeholder="Invite link" aria-describedby="buzz-status buzz-note"><button class="buzz-send" type="button" disabled>Add</button></div>
-        <p class="buzz-note" id="buzz-note">Anyone in its streams can give it work. Maxplayer’s safety check reads those messages and its replies.</p>
-      </div>
-      <p role="status" id="buzz-status"></p>
-    </section>
-  </div>
+  <div class="sheet-h"><button type="button" class="sheet-back" id="sheet-back" hidden>Back</button><h2 id="sheet-t">Experts</h2><button type="button" class="sheet-x" id="sheet-more" hidden>More</button><button type="button" class="sheet-x" id="sheet-x">Close</button></div>
   <div class="sheet-w"><div class="seg win" id="windows2" role="group" aria-label="Period"><button type="button" data-win="24h" aria-pressed="false">24 hours</button><button type="button" data-win="week" aria-pressed="true">Week</button><button type="button" data-win="all" aria-pressed="false">All time</button></div><span id="sheet-meta"></span></div>
   <div class="ch" id="sheet-ch" aria-hidden="true"></div>
   <ol class="rows scrollable" id="sheet-rows"></ol>
@@ -248,6 +235,16 @@
       <h3 class="pf-h">Recent jobs</h3>
       <ol class="rows" id="pf-rows"></ol>
     </div>
+  </div>
+  <div class="pf mo scrollable" id="mo">
+    <div class="pf-official" id="pf-official" hidden></div>
+    <section class="buzz" id="pf-buzz" hidden aria-labelledby="buzz-t">
+      <h3 id="buzz-t"><i aria-hidden="true"><svg><use href="#i-chat"/></svg></i>Add to Buzz</h3>
+      <p>Bring this expert into your Buzz community. Paste an invite link and it joins by itself.</p>
+      <div class="buzz-in"><input id="buzz-link" type="password" autocomplete="off" spellcheck="false" aria-label="Buzz invite link" placeholder="Paste your invite link" aria-describedby="buzz-status buzz-note"><button class="buzz-send" type="button" disabled>Add to Buzz</button></div>
+      <p role="status" id="buzz-status"></p>
+      <p class="buzz-note" id="buzz-note">Anyone in its streams can give it work. Maxplayer’s safety check reads those messages and its replies.</p>
+    </section>
   </div>
   <div class="pf jb scrollable" id="jb" data-state="wait">
     <p class="pf-note" id="jb-note"></p>

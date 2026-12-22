@@ -147,18 +147,19 @@ function pickWindow(key) {
 const sheet = $('#sheet'), main = $('.mk-main');
 const buzzProfile = invitePanel($('#pf-buzz'));
 let buzzFor = { open: null, key: null };      // the profile last offered it: profileKey may be an npub, the panel wants the key
-// More, beside Close: shown when there is something in it, and closed with the profile it belongs to.
-const more = $('#sheet-more'), pop = $('#sheet-pop');
-function setMore(open) { pop.hidden = !open; more.setAttribute('aria-expanded', String(open)); }
+// More, beside Close, is a view of its own with Back, like a job: who runs the expert, and adding it to Buzz.
+let moreOpen = false;
+const hasMore = () => !$('#pf-official').hidden || !$('#pf-buzz').hidden;
+function openMore() { backTo.push(panelNow()); moreOpen = true; drawSheet(); $('#mo').scrollTop = 0; sheet.focus({ preventScroll: true }); }
 function drawSheet() {
   fillSheet();
-  more.hidden = $('#pf-official').hidden && $('#pf-buzz').hidden;
-  if (more.hidden) setMore(false);
+  if (moreOpen && !hasMore()) { moreOpen = false; backTo.pop(); fillSheet(); }      // nothing left to show: the profile again
+  $('#sheet-more').hidden = moreOpen || !hasMore();
 }
 function fillSheet() {
   if (jobKey || !profileKey || buzzFor.open !== profileKey) $('#pf-official').hidden = true;      // the last expert's note
   if (jobKey || !profileKey || profileKind !== 'expert') buzzProfile(null);
-  sheet.dataset.mode = jobKey ? 'job' : profileKey ? 'expert' : 'list';
+  sheet.dataset.mode = jobKey ? 'job' : moreOpen ? 'more' : profileKey ? 'expert' : 'list';
   $('#sheet-back').hidden = !backTo.length;
   if (jobKey) { drawJob(); return; }
   if (profileKey) { drawProfile(); return; }
@@ -180,14 +181,14 @@ function showSheet() {
   sheet.focus({ preventScroll: true });
 }
 function openSheet(tab, from) {
-  sheetTab = tab; profileKey = null; jobKey = null; backTo = []; sheetFrom = from || null;
+  sheetTab = tab; profileKey = null; jobKey = null; moreOpen = false; backTo = []; sheetFrom = from || null;
   drawSheet();
   $('#sheet-rows').scrollTop = 0;
   showSheet();
 }
 function closeSheet() {
   buzzProfile(null);
-  setMore(false);
+  moreOpen = false;
   if (!panelOpen()) return;
   sheetTab = null; profileKey = null; jobKey = null; backTo = [];
   setLink(null);
@@ -258,9 +259,8 @@ function drawBuyer() {
 }
 function openProfile(id, from, kind = 'expert') {
   if (!root.classList.contains('sheet-open')) { sheetFrom = from || null; backTo = []; } else if (panelOpen()) backTo.push(panelNow());
-  jobKey = null; profileKey = id; profileKind = kind === 'buyer' ? 'buyer' : 'expert';
+  jobKey = null; moreOpen = false; profileKey = id; profileKind = kind === 'buyer' ? 'buyer' : 'expert';
   $('#pf').dataset.state = 'wait';
-  setMore(false);
   drawSheet();
   $('#pf').scrollTop = 0;
   showSheet();
@@ -326,7 +326,7 @@ function drawJob() {
 }
 function openJob(id, from) {
   if (!root.classList.contains('sheet-open')) { sheetFrom = from || null; backTo = []; } else if (panelOpen()) backTo.push(panelNow());
-  jobKey = String(id).toLowerCase();
+  jobKey = String(id).toLowerCase(); moreOpen = false;
   $('#jb').dataset.state = 'wait';
   drawSheet();
   $('#jb').scrollTop = 0;
@@ -335,7 +335,7 @@ function openJob(id, from) {
 $('#sheet-back').addEventListener('click', () => {      // back to the list, profile or job this panel was opened from
   const p = backTo.pop();
   if (!p) return;
-  sheetTab = p.tab; profileKey = p.pk; profileKind = p.kind; jobKey = p.job;
+  sheetTab = p.tab; profileKey = p.pk; profileKind = p.kind; jobKey = p.job; moreOpen = false;
   if (!profileKey && !jobKey) setLink(null);
   drawSheet();
   sheet.focus({ preventScroll: true });
@@ -368,13 +368,8 @@ document.addEventListener('click', e => {
   const b = e.target.closest('button[data-win]');
   if (b) pickWindow(b.dataset.win);
 });
-more.addEventListener('click', () => setMore(pop.hidden));
-document.addEventListener('click', e => { if (!pop.hidden && !e.target.closest('#sheet-pop, #sheet-more')) setMore(false); });
-window.addEventListener('keydown', e => {
-  if (e.key !== 'Escape') return;
-  if (!pop.hidden) { setMore(false); more.focus(); return; }      // the card first, then the panel
-  closeSheet(); setMenu(false);
-});
+$('#sheet-more').addEventListener('click', openMore);
+window.addEventListener('keydown', e => { if (e.key === 'Escape') { closeSheet(); setMenu(false); } });
 
 /* ---------- FAQ: one answer open at a time ---------- */
 $('#faq-list').addEventListener('click', e => {

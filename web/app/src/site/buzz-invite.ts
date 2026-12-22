@@ -58,12 +58,9 @@ export async function publishInvite(event: ReturnType<typeof sealInvite>, signal
 }
 
 export function invitePanel(root: HTMLElement) {
-  const show = root.querySelector<HTMLButtonElement>(".buzz-add")!;
-  const box = root.querySelector<HTMLElement>(".buzz-box")!;
   const input = root.querySelector<HTMLInputElement>("input")!;
   const send = root.querySelector<HTMLButtonElement>(".buzz-send")!;
   const status = root.querySelector<HTMLElement>("[role=status]")!;
-  const cancel = root.querySelector<HTMLButtonElement>(".buzz-cancel")!;
   let selected: string | null = null;
   let pending: AbortController | null = null;
 
@@ -71,13 +68,8 @@ export function invitePanel(root: HTMLElement) {
   function clear() {
     pending?.abort(); pending = null;
     input.value = ""; input.disabled = false; send.disabled = true;
-    box.hidden = true; show.hidden = false; say("");
+    say("");
   }
-  show.onclick = () => {
-    if (!selected) return;
-    clear(); box.hidden = false; show.hidden = true; input.focus();
-  };
-  cancel.onclick = () => { clear(); show.focus(); };
   input.oninput = () => {
     const slug = community(input.value.trim());
     send.disabled = !slug;

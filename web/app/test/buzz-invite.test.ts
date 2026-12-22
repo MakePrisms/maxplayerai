@@ -70,16 +70,15 @@ test("even a valid wrap cannot name a different seller in the request", () => {
 });
 test("a link being pasted survives a dropped connection, never a change of expert", () => {
   const part = () => ({hidden:false, value:"", disabled:false, textContent:"", dataset:{}, focus(){}}) as any;
-  const parts: Record<string, any> = Object.fromEntries([".buzz-add",".buzz-box","input",".buzz-send","[role=status]",".buzz-cancel"].map(name => [name, part()]));
+  const parts: Record<string, any> = Object.fromEntries(["input",".buzz-send","[role=status]"].map(name => [name, part()]));
   const root = {hidden:true, querySelector:(name:string) => parts[name]} as any;
   (globalThis as any).window ??= {addEventListener(){}};
   const show = invitePanel(root);
   show(seller);
-  parts[".buzz-add"].onclick();
   parts.input.value = link;
   show(seller, false);
   assert.equal(parts.input.value, link);
-  assert.equal(parts[".buzz-box"].hidden, false);
+  assert.equal(root.hidden, false);
   show(otherSeller, false);
   assert.equal(parts.input.value, "");
   assert.equal(root.hidden, true);
