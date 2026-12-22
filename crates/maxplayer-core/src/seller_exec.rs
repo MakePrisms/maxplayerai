@@ -2364,15 +2364,8 @@ fn shorten_answer_prompt(message: &str, size: usize) -> String {
     )
 }
 
-/// Kept back from the deadline when a run asks for a shorter answer: the snapshot, the push and the
-/// result still have to happen after it.
-#[cfg_attr(not(feature = "acp"), allow(dead_code))]
-const SHORTEN_ANSWER_RESERVE: Duration = Duration::from_secs(30);
-/// The least time worth asking with. Below it the job fails as it would have without the question.
-#[cfg_attr(not(feature = "acp"), allow(dead_code))]
-const SHORTEN_ANSWER_MIN_TIME: Duration = Duration::from_secs(60);
-
-/// How long the agent may take to shorten its answer, or `None` when too little time is left. A
+/// How long the agent may take to shorten its answer: all the time its run has left, or `None` when
+/// that is over. Without the question the job fails, so even a few seconds are worth asking with. A
 /// session turn also stops at its wrap-up instant.
 #[cfg_attr(not(feature = "acp"), allow(dead_code))]
 fn shorten_answer_time(
@@ -2381,11 +2374,8 @@ fn shorten_answer_time(
     now: std::time::SystemTime,
 ) -> Option<Duration> {
     let deadline = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(deadline_unix))?;
-    let end = deadline.checked_sub(SHORTEN_ANSWER_RESERVE)?;
-    let end = wrap_up_at.map_or(end, |wrap_up| wrap_up.min(end));
-    end.duration_since(now)
-        .ok()
-        .filter(|left| *left >= SHORTEN_ANSWER_MIN_TIME)
+    let end = wrap_up_at.map_or(deadline, |wrap_up| wrap_up.min(deadline));
+    end.duration_since(now).ok().filter(|left| !left.is_zero())
 }
 
 /// The [`crate::engine::AfterTurn`] of a seller run: asks for a shorter answer when
@@ -2421,8 +2411,8 @@ impl crate::engine::AfterTurn for ShortenAnswer<'_> {
             std::time::SystemTime::now(),
         ) else {
             eprintln!(
-                "seller: inline answer is {size} bytes, over the {limit}-byte limit; too little \
-                 time left to ask for a shorter one"
+                "seller: inline answer is {size} bytes, over the {limit}-byte limit; no time \
+                 left to ask for a shorter one"
             );
             return None;
         };
@@ -2524,8 +2514,7 @@ where
         attempt += 1;
         match run(attempt).await {
             Ok(report) => return Ok(report),
-            // Out of time, by the run's own account. A run that asked for a shorter answer says so
-            // a little before the deadline itself, and a fresh run cannot fit in what is left.
+            // Out of time, by the run's own account: a fresh run has no time either.
             Err(error @ ExecError::DeadlineExceeded) => return Err(error),
             // Retry only while BOTH an attempt and the deadline remain; otherwise surface the error
             // so the caller publishes feedback-kind exactly once (past deadline / exhausted).
@@ -11208,16 +11197,13 @@ done
         let git_only = Agent::new().turn(&[], &long);
         // Not marked, so it is not an answer.
         let unmarked = Agent::new().turn(&[], &"x".repeat(LIMIT + 10));
-        // Under SHORTEN_ANSWER_RESERVE + SHORTEN_ANSWER_MIN_TIME.
-        let late = Agent::new().turn(&[], &long);
         let answer_rule = check(InlineAnswerRule::Answer);
-        for (agent, check, seconds_left) in [
-            (&files, answer_rule.clone(), 600),
-            (&git_only, None, 600),
-            (&unmarked, answer_rule.clone(), 600),
-            (&late, answer_rule, 80),
+        for (agent, check) in [
+            (&files, answer_rule.clone()),
+            (&git_only, None),
+            (&unmarked, answer_rule),
         ] {
-            let report = agent.run(check, seconds_left).await.expect("runs");
+            let report = agent.run(check, 600).await.expect("runs");
             assert!(
                 report
                     .last_agent_message
@@ -11282,13 +11268,33 @@ done
             "a question is no file: {}",
             prompts[1]
         );
+    }
 
-        // The wrap-up is nearer than the least time worth asking with.
-        let late = Agent::new().turn(&[], &answer(LIMIT + 10));
-        late.run_session(check(InlineAnswerRule::SessionFollowUp), 50)
+    /// Without the question the job fails anyway, so little time is no reason not to ask. An agent
+    /// that does not answer in time leaves the job where it was: failed for the first answer's size.
+    #[tokio::test]
+    async fn the_agent_is_asked_with_little_time_left_and_may_run_out_of_it() {
+        let quick = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&[], &answer(100));
+        let report = quick
+            .run(check(InlineAnswerRule::Answer), 20)
             .await
             .expect("runs");
-        assert_eq!(late.prompts().len(), 1);
+        assert_eq!(report.last_agent_message, Some(answer(100)));
+
+        let slow = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&[], &answer(100));
+        std::fs::write(slow.root.path().join("turn-2.sh"), "exec sleep 60\n").expect("turn");
+        let started = std::time::Instant::now();
+        let report = slow
+            .run(check(InlineAnswerRule::Answer), 5)
+            .await
+            .expect("the first turn completed");
+        assert_eq!(report.last_agent_message, Some(answer(LIMIT + 10)));
+        assert_eq!(slow.prompts().len(), 2);
+        assert!(started.elapsed() < Duration::from_secs(30));
     }
 
     #[test]
@@ -11309,17 +11315,17 @@ done
     }
 
     #[test]
-    fn the_time_to_shorten_ends_before_the_deadline_and_at_the_wrap_up() {
+    fn the_time_to_shorten_ends_at_the_deadline_or_the_wrap_up() {
         let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
         let left = |deadline, wrap_up: Option<u64>| {
             shorten_answer_time(deadline, wrap_up.map(at), at(1_000))
         };
-        assert_eq!(left(1_300, None), Some(Duration::from_secs(270)));
+        assert_eq!(left(1_300, None), Some(Duration::from_secs(300)));
         assert_eq!(left(1_300, Some(1_100)), Some(Duration::from_secs(100)));
-        assert_eq!(left(1_300, Some(1_290)), Some(Duration::from_secs(270)));
-        assert_eq!(left(1_090, None), Some(Duration::from_secs(60)));
-        assert_eq!(left(1_089, None), None);
-        assert_eq!(left(1_300, Some(1_059)), None);
+        assert_eq!(left(1_300, Some(1_400)), Some(Duration::from_secs(300)));
+        assert_eq!(left(1_001, None), Some(Duration::from_secs(1)));
+        assert_eq!(left(1_000, None), None);
+        assert_eq!(left(1_300, Some(1_000)), None);
         assert_eq!(left(900, None), None);
     }
 
