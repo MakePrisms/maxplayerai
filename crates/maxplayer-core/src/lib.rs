@@ -45,10 +45,10 @@ mod store_maint;
 #[cfg(feature = "git-delivery")]
 pub(crate) mod store_seed;
 #[cfg(feature = "wallet")]
+pub mod buzz;
+#[cfg(feature = "wallet")]
 pub mod doctor;
 pub mod delivery_transport;
-#[cfg(feature = "wallet")]
-pub mod direct_buzz;
 pub mod driver;
 pub mod durable;
 pub mod engine;
@@ -248,6 +248,9 @@ pub mod seller_roster;
 /// here (that is #133's job).
 #[cfg(feature = "wallet")]
 pub mod seller_node;
+/// Automatic error reports from the seller daemon: triggers and their queue (report spec §12).
+#[cfg(feature = "wallet")]
+pub mod auto_report;
 pub mod seller_memory;
 pub mod telemetry;
 #[cfg(feature = "git-delivery")]

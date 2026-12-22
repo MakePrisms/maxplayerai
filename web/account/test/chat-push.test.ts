@@ -14,7 +14,7 @@ const team = crypto.randomUUID();
 const signer = localSigner(generateSecretKey());
 const ctx = {
   epoch: 0, signer, relay: "https://relay.maxplayer.ai", standalone: false,
-  current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {},
+  current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {}, opening() {}, closed() {},
 };
 
 const globals = ["navigator", "indexedDB", "Notification", "fetch", "window", "document", "PushManager", "ServiceWorkerRegistration"];
@@ -178,6 +178,43 @@ test("a mismatched challenge and a refusing extension both leave the installatio
   assert.equal(await b.reg.pushManager.getSubscription(), undefined);
 });
 
+test("a failed key lookup still shows the menu item, so its Retry can be reached", async () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  let reply = () => new Response(null, { status: 503 });
+  globalThis.fetch = async () => reply();
+  const ui = new ChatPush(ctx);
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 200 && !ok(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(ok(), document.body.textContent!);
+  };
+  const retry = () => [...document.querySelectorAll("button")].find(el => el.textContent === "Retry");
+  try {
+    assert.equal(ui.button.hidden, true);
+    await until(() => !!retry());
+    assert.equal(ui.button.hidden, false);
+    reply = () => Response.json({ enabled: false });
+    retry()!.click();
+    await until(() => ui.button.hidden);
+  } finally { ui.stop(); }
+});
+
+test("the menu closes before the dialog opens, and hears when it closes", () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  const seen: string[] = [];
+  const open = () => !!document.querySelector("dialog")!.open;
+  const ui = new ChatPush({ ...ctx, opening: () => seen.push("opening " + open()), closed: () => seen.push("closed " + open()) });
+  try {
+    ui.button.click();
+    assert.ok(open());
+    document.querySelector<HTMLElement>(".push-close")!.click();
+    assert.deepEqual(seen, ["opening false", "closed false"]);
+  } finally { ui.stop(); }
+});
+
 test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {
   const b = browser();
   const win = new TestWindow();
@@ -256,6 +293,7 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     ui.show();
     assert.equal(prompts, 2);
     assert.equal(document.querySelector("strong")?.textContent, "On");
+    assert.equal(button("Apply default to all teams"), undefined); // Legacy relay
     current = second;
     ui.opened();
     await wait("Retry");
@@ -282,6 +320,81 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.equal(writes, 1);
     assert.equal(document.querySelector("select")?.value, "muted");
     assert.match(document.body.textContent!, /not saved/i);
+    (await wait("Disable notifications")).click();
+    await wait("Enable notifications");
+    const legacy = globalThis.fetch;
+    const edits: unknown[] = [];
+    let accept = false;
+    let prompt = "";
+    Object.assign(win, { confirm: (message: string) => { prompt = message; return accept; } });
+    let revision = 1;
+    let defaultMode = "all";
+    const modes: Record<string, string> = { [team]: "muted" };
+    let reads = 0;
+    let dropResponse = false;
+    globalThis.fetch = async (url, opts) => {
+      if (String(url).endsWith("/confirm")) {
+        const data = await (await legacy(url, opts)).json();
+        return Response.json({ ...data, default_mode: "all" });
+      }
+      if (!String(url).endsWith("/settings")) return legacy(url, opts);
+      const data = JSON.parse(String(opts!.body));
+      if (data.revision !== undefined) {
+        if (data.revision !== revision) return new Response(null, { status: 409 });
+        edits.push(data);
+        revision++;
+        if (data.default_mode) defaultMode = data.default_mode;
+        if (data.apply_all) for (const id of Object.keys(modes)) modes[id] = defaultMode;
+        if (dropResponse) return new Response(null, { status: 503 });
+      } else reads++;
+      return Response.json({ revision, default_mode: defaultMode, modes });
+    };
+    (await wait("Enable notifications")).click();
+    const bulk = "Apply default to all teams";
+    await wait(bulk);
+    const picker = document.querySelectorAll("select")[1]!;
+    assert.equal(picker.value, "all");
+    picker.value = "mentions";
+    picker.dispatchEvent(new win.Event("change") as unknown as Event);
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.match(prompt, /Mentions & replies/);
+    assert.match(document.body.textContent!, /Default saved/);
+    assert.deepEqual(edits, [{ generation, revision: 1, default_mode: "mentions" }]);
+    assert.equal(document.querySelector("select")?.value, "muted");
+    // A join on a different device advances the server revision.
+    modes[second] = defaultMode;
+    revision++;
+    current = second;
+    ui.opened();
+    ui.show();
+    await wait(bulk);
+    assert.equal(document.querySelector("select")?.value, "mentions");
+    assert.equal(reads, 1);
+    assert.equal(edits.length, 1);
+    current = team;
+    ui.opened();
+    ui.show();
+    accept = true;
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.deepEqual(edits[1], { generation, revision: 3, apply_all: true });
+    assert.equal(document.querySelector("select")?.value, "mentions");
+    defaultMode = "muted";
+    revision++;
+    (await wait(bulk)).click();
+    await wait(bulk);
+    assert.match(document.body.textContent!, /Settings refreshed/);
+    assert.equal(edits.length, 2);
+    assert.equal(document.querySelectorAll("select")[1]?.value, "muted");
+    dropResponse = true;
+    (await wait(bulk)).click();
+    (await wait("Retry")).click();
+    await wait(bulk);
+    assert.equal(reads, 3);
+    assert.equal(edits.length, 3);
+    assert.equal(document.querySelector("select")?.value, "muted");
+    globalThis.fetch = legacy;
     (await wait("Disable notifications")).click();
     await wait("Enable notifications");
     outcome = "denied";

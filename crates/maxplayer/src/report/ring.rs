@@ -14,6 +14,8 @@
 //!   is an operator's stop more often than a failure, nor `doctor` (a FAIL row is a finding about
 //!   the box), nor `report` itself.
 //! - **MCP:** a tool call that ended in an error result, except the `report` tool.
+//! - **Seller daemon:** only with `[reports] send_on_error` on, each automatic-report trigger
+//!   (spec §12.2) as `command = "serve"` with its own code ([`record_coded`]).
 //! - **Both:** a message that reads as a user error ([`is_user_error`]) is skipped: bad or missing
 //!   arguments, an unknown or moved tool, an unfunded wallet or a spend over the budget, and an
 //!   unlinked key (anything the relay-refusal hint would tell the user to fix with
@@ -91,6 +93,8 @@ impl ErrorEntry {
 pub enum Surface {
     Cli,
     Mcp,
+    /// The seller daemon's automatic reports (spec §12). Never hinted: it reports on its own.
+    Daemon,
 }
 
 /// `hash(code, command, version)` (spec §9): `sha256("<code>\n<command>\n<version>")` in lowercase
@@ -219,7 +223,7 @@ pub fn find(root: &Path, id: &str) -> Option<ErrorEntry> {
 
 /// Write `text` to `path` through a temp file and a rename, owner-only: the ring holds error text
 /// from this home, redacted or not.
-fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
+pub(super) fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     {
         let mut options = std::fs::OpenOptions::new();
@@ -244,6 +248,30 @@ pub fn record(
     redactor: &Redactor,
     now: u64,
 ) -> std::io::Result<ErrorEntry> {
+    record_with(root, command, None, message, redactor, now)
+}
+
+/// [`record`] with a stable `code` given by the caller instead of one derived from the message: the
+/// seller daemon's trigger codes (spec §12.2).
+pub fn record_coded(
+    root: &Path,
+    command: &str,
+    code: &str,
+    message: &str,
+    redactor: &Redactor,
+    now: u64,
+) -> std::io::Result<ErrorEntry> {
+    record_with(root, command, Some(code), message, redactor, now)
+}
+
+fn record_with(
+    root: &Path,
+    command: &str,
+    code: Option<&str>,
+    message: &str,
+    redactor: &Redactor,
+    now: u64,
+) -> std::io::Result<ErrorEntry> {
     let mut counts = Counts::default();
     let mut message = redactor.scrub(message.trim(), &mut counts);
     if message.chars().count() > MESSAGE_MAX_CHARS {
@@ -257,7 +285,9 @@ pub fn record(
         id: new_error_id(now),
         at: now,
         command: command.to_owned(),
-        code: code_for(&message),
+        code: code
+            .map(str::to_owned)
+            .unwrap_or_else(|| code_for(&message)),
         message,
         version: maxplayer_core::version().to_owned(),
         redactions: counts.nonzero(),
@@ -348,7 +378,7 @@ pub fn hint_line(surface: Surface, id: &str) -> String {
             "If this looks like a maxplayer bug, you can offer the user to report it: `report` \
              with error_id {id}"
         ),
-        Surface::Cli => format!(
+        Surface::Cli | Surface::Daemon => format!(
             "If this looks like a maxplayer bug, you can offer the user to report it: `maxplayer \
              report --error {id} \"<what went wrong>\"`"
         ),

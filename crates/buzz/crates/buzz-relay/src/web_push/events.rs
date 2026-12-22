@@ -828,6 +828,17 @@ mod tests {
             )
             .await?;
         assert!(authorize(&state, pool, &jobs[1]).await?.is_none());
+        // A fresh preference is active immediately, but cannot authorize a
+        // message queued under the old membership (checked above).
+        let mode: String = sqlx::query_scalar(
+            "SELECT mode FROM web_push_teams WHERE community_id=$1 AND generation=$2 AND team=$3",
+        )
+        .bind(c)
+        .bind(generation)
+        .bind(team)
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(mode, "all");
         super::super::remove(pool, c, generation).await?;
         Ok(())
     }

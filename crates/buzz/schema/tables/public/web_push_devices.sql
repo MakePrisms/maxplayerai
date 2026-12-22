@@ -14,6 +14,7 @@ CREATE TABLE web_push_devices (
     revision BIGINT NOT NULL DEFAULT 0,
     focus_team UUID,
     focus_until TIMESTAMPTZ,
+    default_mode TEXT NOT NULL DEFAULT 'all' CHECK (default_mode IN ('mentions','all','muted')),
     PRIMARY KEY (community_id,generation),
     UNIQUE (community_id,endpoint_digest),
     UNIQUE (community_id,owner,installation)

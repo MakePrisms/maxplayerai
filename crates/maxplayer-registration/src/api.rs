@@ -1036,7 +1036,11 @@ async fn file_report(
     let mut payload = report::parse(&body).map_err(|e| match e {
         report::Invalid::Body => ApiError::bad(
             "invalid_body",
-            "request body is not a v1 report (unknown or missing field?)",
+            format!(
+                "request body is not a v1 report (unknown or missing field, or more than {} \
+                 log_tail lines?)",
+                report::MAX_LOG_TAIL_LINES
+            ),
         ),
         report::Invalid::Version => ApiError::bad(
             "unsupported_report_version",

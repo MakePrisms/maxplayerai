@@ -11,6 +11,37 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc5
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- No product change since rc4: release workflow (#1711, #1725) and seller tests (#1713) only. Store
+  schemas unchanged: buyer 12, seller 17.
+- First full run of the new release order. The sandbox images build next to the binaries, without a
+  tag, and get their version tag only after every build and the surface check pass. Compare the
+  duration with rc4 (79 min). If an image job fails, no GitHub Release and no npm package is made.
+- Relay: `relay-v35` is cut from the same commit. The service change since relay-v34 is #1712: the
+  registration service accepts `log_tail` in automatic error reports. The Buzz relay code and the
+  `nix` modules are unchanged. The reviewer is rebuilt from the same commit.
+
+## v0.8.7-rc4
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- Store schemas unchanged since rc3: buyer 12, seller 17. New seller home file `buzz.sqlite3`
+  (message ids, keys and states, no text). New config key `[reports] send_on_error`; rc3 refuses it.
+- Relay: nothing is required for Buzz. Automatic error reports send `log_tail`, which the
+  registration service accepts from #1712. That is not in relay-v34, so it needs a later relay tag.
+  Until then the client gets `invalid_body` and retries once without the log lines.
+- **Add to Buzz** on the website is separate from this release. It stays hidden until the Vercel
+  production settings in `web/app/BUZZ-INVITES.md` exist and the site is redeployed. Test one seller
+  with a real single-use invite before other sellers turn invites on.
+- Needs #1723 (review fixes) and #1724 (self-hosted invites) on main before the tag. Deploy the
+  website with both before the first button test: #1723 changes the invite forwarder and #1724 the
+  links the page accepts.
+- Not yet tested against a live community: a second person mentioning the seller, removal by an
+  admin, a join through the website button, and an invite to a self-hosted community.
+
 ## v0.8.7-rc3
 
 - GitHub prerelease and npm `rc` on all five packages. Publish matching

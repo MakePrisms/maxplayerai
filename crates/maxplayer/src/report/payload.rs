@@ -31,6 +31,12 @@ const CONTENT_MAX_CHARS: usize = 16 * 1024;
 /// With no error named, the newest this many ring entries go along (spec §3).
 const RECENT_ERRORS: usize = MAX_ERRORS;
 const MAX_EVENT_IDS: usize = 20;
+/// Spec §12.3 (client-side limits): a daemon report's `log_tail` holds at most this many lines…
+pub const LOG_TAIL_MAX_LINES: usize = 200;
+/// …of at most this many UTF-8 bytes in total, counted before JSON escaping…
+pub const LOG_TAIL_MAX_BYTES: usize = 32 * 1024;
+/// …each cut to this many characters after redaction.
+pub const LOG_LINE_MAX_CHARS: usize = 500;
 
 /// Which ring entries a report carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -182,6 +188,62 @@ pub fn build(
             }
         },
     };
+    let job = match &request.job_id {
+        None => Value::Null,
+        Some(id) => sources
+            .job(home, id, request.include_job_content)
+            .unwrap_or_else(|error| unreadable_job(id, &error)),
+    };
+    assemble(
+        home,
+        summary,
+        request.surface,
+        request.mcp_client.clone(),
+        job,
+        errors,
+        None,
+        sources,
+    )
+}
+
+/// A seller daemon's automatic report (spec §12.3): the generated `summary`, `surface = "daemon"`,
+/// the seller's view of the job (`content` always null), the one triggering ring entry and, unless
+/// the server refused it this run, the raw `log_tail` lines (redacted and cut here).
+pub fn build_daemon(
+    home: &MaxplayerHome,
+    summary: &str,
+    entry: &ErrorEntry,
+    mut job: Value,
+    log_tail: Option<Vec<String>>,
+    sources: &dyn Sources,
+) -> Result<Built, String> {
+    if job.is_object() {
+        job["content"] = Value::Null;
+    }
+    assemble(
+        home,
+        cut(summary, SUMMARY_MAX_CHARS),
+        Surface::Daemon,
+        None,
+        job,
+        vec![entry.clone()],
+        log_tail,
+        sources,
+    )
+}
+
+/// The payload from its parts: collected, redacted, capped at [`MAX_BODY_BYTES`].
+#[allow(clippy::too_many_arguments)]
+fn assemble(
+    home: &MaxplayerHome,
+    summary: String,
+    surface: Surface,
+    mcp_client: Option<String>,
+    job: Value,
+    errors: Vec<ErrorEntry>,
+    log_tail: Option<Vec<String>>,
+    sources: &dyn Sources,
+) -> Result<Built, String> {
     let role = role(home);
     // Spec §3: doctor does not apply to a buyer-only home.
     let doctor: Vec<Value> = if role == "buyer" {
@@ -201,12 +263,6 @@ pub fn build(
             })
             .collect()
     };
-    let job = match &request.job_id {
-        None => Value::Null,
-        Some(id) => sources
-            .job(home, id, request.include_job_content)
-            .unwrap_or_else(|error| unreadable_job(id, &error)),
-    };
     let mut payload = json!({
         "v": 1,
         "summary": summary,
@@ -216,8 +272,12 @@ pub fn build(
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
             "install": sources.install(),
-            "surface": match request.surface { Surface::Cli => "cli", Surface::Mcp => "mcp" },
-            "mcp_client": request.mcp_client,
+            "surface": match surface {
+                Surface::Cli => "cli",
+                Surface::Mcp => "mcp",
+                Surface::Daemon => "daemon",
+            },
+            "mcp_client": mcp_client,
         },
         "home": {
             "role": role,
@@ -230,15 +290,43 @@ pub fn build(
         "job": job,
         "errors": errors.iter().map(ErrorEntry::to_payload).collect::<Vec<_>>(),
     });
+    if let Some(lines) = log_tail {
+        payload["log_tail"] = json!(lines);
+    }
     let mut counts = Counts::default();
+    // Every string, log lines included, goes through the redactor before any line is cut: a cut
+    // first could split a secret into a piece the patterns no longer match.
     sources.redactor().scrub_json(&mut payload, &mut counts);
     // Ring messages were redacted when they were recorded; count what that replaced too.
     for entry in &errors {
         counts.merge(&entry.redactions);
     }
     payload["redactions"] = counts.to_json();
+    if let Some(Value::Array(lines)) = payload.get_mut("log_tail") {
+        limit_log_tail(lines);
+    }
     fit(&mut payload)?;
     Ok(Built { payload, errors })
+}
+
+/// Spec §12.3: each (already redacted) line cut to [`LOG_LINE_MAX_CHARS`], then the oldest lines
+/// dropped until at most [`LOG_TAIL_MAX_LINES`] lines of at most [`LOG_TAIL_MAX_BYTES`] remain.
+pub fn limit_log_tail(lines: &mut Vec<Value>) {
+    let mut kept: Vec<String> = lines
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|line| cut(line, LOG_LINE_MAX_CHARS))
+        .collect();
+    let mut total: usize = kept.iter().map(String::len).sum();
+    let mut skip = 0;
+    while skip < kept.len()
+        && (kept.len() - skip > LOG_TAIL_MAX_LINES || total > LOG_TAIL_MAX_BYTES)
+    {
+        total -= kept[skip].len();
+        skip += 1;
+    }
+    kept.drain(..skip);
+    *lines = kept.into_iter().map(Value::String).collect();
 }
 
 fn unreadable_job(job_id: &str, error: &str) -> Value {
@@ -254,9 +342,47 @@ fn body_len(payload: &Value) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-/// Cut the payload under [`MAX_BODY_BYTES`], largest and least needed parts first: job content,
-/// then doctor details, then error messages, then the summary.
+/// Cut the payload under [`MAX_BODY_BYTES`], largest and least needed parts first: a daemon
+/// report's oldest log lines, then its oldest errors beyond the first (spec §12.3), then job content,
+/// doctor details, error messages and the summary.
 pub fn fit(payload: &mut Value) -> Result<(), String> {
+    if let Some(Value::Array(lines)) = payload.get("log_tail") {
+        let mut drop = 0;
+        let total = lines.len();
+        // Halve the search instead of re-serializing once per line: the body shrinks monotonically
+        // with each dropped line, so the smallest drop that fits is found in log2(lines) passes.
+        let fits_after = |payload: &Value, drop: usize| {
+            let mut trial = payload.clone();
+            if let Some(Value::Array(lines)) = trial.get_mut("log_tail") {
+                lines.drain(..drop);
+            }
+            body_len(&trial) <= MAX_BODY_BYTES
+        };
+        if !fits_after(payload, 0) {
+            let (mut low, mut high) = (1, total);
+            while low < high {
+                let mid = (low + high) / 2;
+                if fits_after(payload, mid) {
+                    high = mid;
+                } else {
+                    low = mid + 1;
+                }
+            }
+            drop = low;
+        }
+        if let Some(Value::Array(lines)) = payload.get_mut("log_tail") {
+            lines.drain(..drop.min(lines.len()));
+        }
+        // Then the oldest errors beyond the first (the triggering one stays).
+        while body_len(payload) > MAX_BODY_BYTES {
+            match payload.get_mut("errors") {
+                Some(Value::Array(errors)) if errors.len() > 1 => {
+                    errors.pop();
+                }
+                _ => break,
+            }
+        }
+    }
     let steps: [(&str, usize); 4] = [
         ("content", 2_000),
         ("doctor", 200),
@@ -528,10 +654,12 @@ impl Sources for LiveSources {
 }
 
 /// A refused or failed send: a stable code and the message to show.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SendError {
     pub code: String,
     pub message: String,
+    /// The service's `Retry-After` on a 429 (spec §12.4 waits for it once).
+    pub retry_after_secs: Option<u64>,
 }
 
 /// Where an approved payload goes.
@@ -552,6 +680,7 @@ impl Sink for RegistrationSink<'_> {
         let local = |message: String| SendError {
             code: "home".to_owned(),
             message,
+            retry_after_secs: None,
         };
         let secret = maxplayer_core::home::read_secret_key_hex(self.home)
             .map_err(|e| local(e.to_string()))?;
@@ -560,6 +689,10 @@ impl Sink for RegistrationSink<'_> {
         let failed = |error: maxplayer_core::registration::RegistrationError| SendError {
             code: error.json_code().to_owned(),
             message: error.message_for(LINK_COMMAND),
+            retry_after_secs: match &error {
+                maxplayer_core::registration::RegistrationError::Api(api) => api.retry_after_secs,
+                _ => None,
+            },
         };
         let client = RegistrationClient::with_timeout(
             &self.home.config.registration_url,
@@ -651,9 +784,10 @@ pub(crate) mod tests {
     }
 
     /// The registration service's validation of a report body (`report::parse` in
-    /// crates/maxplayer-registration, commit a2d50cdf), restated: that crate is its own workspace,
-    /// so its types cannot be deserialized into here. `deny_unknown_fields` on every fixed object,
-    /// `v` = 1, a 1-2000 character summary, `client.version` required, at most 5 errors.
+    /// crates/maxplayer-registration, commit a2d50cdf, plus `log_tail` from #1712 / spec §12.5),
+    /// restated: that crate is its own workspace, so its types cannot be deserialized into here.
+    /// `deny_unknown_fields` on every fixed object, `v` = 1, a 1-2000 character summary,
+    /// `client.version` required, at most 5 errors, at most 200 `log_tail` strings.
     pub(crate) fn server_rules_v1(p: &Value) -> Result<(), String> {
         fn fields(
             v: &Value,
@@ -686,9 +820,16 @@ pub(crate) mod tests {
                 "job",
                 "errors",
                 "redactions",
+                "log_tail",
             ],
             &["v", "summary", "client"],
         )?;
+        if !p["log_tail"].is_null() {
+            let lines = p["log_tail"].as_array().ok_or("log_tail is not a list")?;
+            if lines.len() > 200 || !lines.iter().all(Value::is_string) {
+                return Err("log_tail".into());
+            }
+        }
         if p["v"] != 1 {
             return Err("v is not 1".into());
         }

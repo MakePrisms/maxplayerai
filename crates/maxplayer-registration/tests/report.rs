@@ -156,7 +156,15 @@ async fn bad_reports_are_refused_and_use_none_of_the_quota() {
         (
             {
                 let mut b = body("x");
-                b["log_tail"] = json!("…");
+                b["log_tail"] = json!(vec!["line"; report::MAX_LOG_TAIL_LINES + 1]);
+                b
+            },
+            "invalid_body",
+        ),
+        (
+            {
+                let mut b = body("x");
+                b["log_tail"] = json!("one blob instead of lines");
                 b
             },
             "invalid_body",
@@ -252,6 +260,80 @@ async fn a_report_is_at_most_64_kib() {
     assert_eq!(r.status, 413, "{:?}", r.body);
     assert_eq!(r.body["error"], "report_too_large");
     assert_eq!(app.count(REPORTS).await, 1);
+}
+
+#[tokio::test]
+async fn a_daemon_report_with_a_log_tail_is_stored_scrubbed() {
+    let app = TestApp::start().await;
+    let seat = linked(&app, "seat@example.com").await;
+    // §12.3: generated summary, `daemon` surface, no job content, the triggering ring entry.
+    let mut b = json!({
+        "v": 1,
+        "summary": "seller daemon: execution_failed on job job-9",
+        "client": { "version": "0.9.0", "os": "linux", "surface": "daemon" },
+        "job": { "id": "job-9", "event_ids": [HEX64], "state": "failed", "price_sats": 100,
+                 "content": null },
+        "errors": [{ "id": "err_9", "at": 1797577200_i64, "command": "serve",
+                     "code": "execution_failed", "message": "agent exited 1" }],
+        "redactions": { "path": 1 }
+    });
+    let mut tail: Vec<String> = (0..report::MAX_LOG_TAIL_LINES - 3)
+        .map(|i| format!("seller node: offer job-9 step {i}"))
+        .collect();
+    // What the client's redactor missed (§4): the server catches it in the log lines too.
+    tail.push("seller node: workdir /home/seat/jobs/job-9".into());
+    tail.push("seller node WARN: result publish failed: Authorization: Nostr eyJpZCI6IjEy".into());
+    tail.push(format!(
+        "seller node: paid {HEX64} 100 sats; refund via ghp_16C7e42F292c6912E7710c838347Ae178B4a"
+    ));
+    b["log_tail"] = json!(tail);
+
+    let r = file(&app, &seat, b.clone()).await;
+    assert_eq!(r.status, 201, "{:?}", r.body);
+    let id = r.body["id"].as_str().unwrap().to_string();
+    let (payload, status, fingerprint, _) = stored(&app, &id).await;
+    assert_eq!(status, "new");
+    assert_eq!(payload["client"]["surface"], "daemon");
+    let lines = payload["log_tail"].as_array().unwrap();
+    assert_eq!(lines.len(), report::MAX_LOG_TAIL_LINES);
+    // Clean lines are stored as sent, in order.
+    assert_eq!(&lines[..197], &b["log_tail"].as_array().unwrap()[..197]);
+    assert_eq!(lines[197], "seller node: workdir ~/jobs/job-9");
+    assert_eq!(
+        lines[198],
+        "seller node WARN: result publish failed: Authorization: [redacted:bearer]"
+    );
+    assert_eq!(
+        lines[199],
+        format!("seller node: paid {HEX64} 100 sats; refund via [redacted:token]")
+    );
+    let raw: String = sqlx::query_scalar("SELECT payload::text FROM reports WHERE id = $1")
+        .bind(&id)
+        .fetch_one(&app.db)
+        .await
+        .unwrap();
+    assert!(!raw.contains("/home/seat") && !raw.contains("ghp_") && !raw.contains("eyJpZCI6"));
+    // Grouped like any other report (§9, §12.5).
+    let want = hex::encode(Sha256::digest(b"execution_failed\nserve\n0.9.0"));
+    assert_eq!(fingerprint.as_deref(), Some(want.as_str()));
+
+    // 200 lines or fewer is not a pass on size: the 64 KiB body limit still applies.
+    let sized = |n: usize| {
+        let mut b = b.clone();
+        b["log_tail"] = json!(vec![""; 100]);
+        let per = (n - b.to_string().len()) / 100;
+        let mut lines = vec!["a".repeat(per); 100];
+        lines[0].push_str(&"a".repeat(n - b.to_string().len() - per * 100));
+        b["log_tail"] = json!(lines);
+        assert_eq!(b.to_string().len(), n);
+        b
+    };
+    let r = file(&app, &seat, sized(api::MAX_BODY)).await;
+    assert_eq!(r.status, 201, "{:?}", r.body);
+    let r = file(&app, &seat, sized(api::MAX_BODY + 1)).await;
+    assert_eq!(r.status, 413, "{:?}", r.body);
+    assert_eq!(r.body["error"], "report_too_large");
+    assert_eq!(app.count(REPORTS).await, 2);
 }
 
 #[tokio::test]

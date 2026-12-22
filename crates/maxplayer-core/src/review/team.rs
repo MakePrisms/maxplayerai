@@ -171,7 +171,8 @@ fn reviewer(config: &crate::home::MaxplayerConfig, relay: &str) -> Result<Public
     PublicKey::from_hex(reviewer).map_err(|_| "review: invalid reviewer key".into())
 }
 
-/// Direct Buzz uses the encrypted kind-9 contract, not team trust exceptions.
+/// Buzz chat uses the encrypted kind-9 contract, not team trust exceptions. Always on: adding a
+/// community is what turns chat, and with it this check, on.
 /// No disabled, skipped, overridden or missing verdict may authorize execution.
 #[cfg(feature = "acp")]
 pub(crate) async fn buzz_pass(
@@ -180,9 +181,6 @@ pub(crate) async fn buzz_pass(
     signer: &crate::seller_node::signer::SignerHandle,
     event: Event,
 ) -> Result<(), String> {
-    if !config.review.buzz_messages {
-        return Err("Buzz screening not authorized".into());
-    }
     let relay = &config.relay_url;
     let request = Request::message(event)?;
     let reviewer = reviewer(config, relay)?;

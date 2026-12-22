@@ -4,6 +4,7 @@
 //! maxplayer report "<summary>" [--job <job id>] [--last-error | --error <error id>]
 //!                              [--include-job-content] [--yes] [--json] [--dry-run] [--home <dir>]
 //! maxplayer report errors [--json] [--home <dir>]
+//! maxplayer report auto [on|off] [--home <dir>]
 //! ```
 //!
 //! The report is collected and redacted here ([`payload`], [`redact`]), shown whole, and sent only
@@ -15,7 +16,13 @@
 //! (§8).
 //!
 //! `report errors` lists the local error ring ([`ring`]) newest first.
+//!
+//! `report auto` shows or sets `[reports] send_on_error`: the seller daemon's automatic error
+//! reports (§12, [`auto`]).
 
+// The sender is started only by `seller serve` (the acp build); its tests run in every build.
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+pub mod auto;
 pub mod payload;
 pub mod redact;
 pub mod ring;
@@ -37,6 +44,7 @@ fn write_usage(out: &mut dyn Write) {
          \x20 maxplayer report \"<what went wrong>\" [--job <job id>] [--last-error | --error <error id>]\n\
          \x20                  [--include-job-content] [--yes] [--json] [--dry-run] [--home <dir>]\n\
          \x20 maxplayer report errors [--json] [--home <dir>]\n\
+         \x20 maxplayer report auto [on|off] [--home <dir>]\n\
          \n\
          Sends a bug report to the maxplayer team: the summary, this maxplayer's version and OS, the\n\
          home's relay and mint, `maxplayer doctor` (seller homes), the job named by --job, and errors\n\
@@ -51,6 +59,10 @@ fn write_usage(out: &mut dyn Write) {
          --dry-run: print the payload and send nothing.  --json: machine-readable output.\n\
          reports.auto in config.toml: ask (default) | always (an error report without a summary or\n\
          job content is sent without asking) | never (no reports, no hints).\n\
+         report auto on|off: whether `maxplayer seller serve` sends a report on its own when a job\n\
+         \x20 fails or the daemon hits an unexpected error (default off; without on|off, prints it).\n\
+         \x20 It sends the error, job ids, state and price, doctor, and recent log lines, redacted;\n\
+         \x20 never job content. reports.auto = never turns it off too.\n\
          On success prints the report id (rpt_…); quote it to the team on Discord or in a GitHub\n\
          issue to follow up. No reply comes back through maxplayer.\n\
          Exit codes: 0 sent (or dry run), 1 usage error or nothing sent yet, 2 runtime error"
@@ -156,6 +168,89 @@ fn parse_errors_cmd(args: &[String]) -> Result<(bool, Option<PathBuf>), String> 
     Ok((json, home))
 }
 
+/// `report auto [on|off] [--home <dir>]`: `Some(true|false)` sets, `None` prints.
+fn parse_auto_cmd(args: &[String]) -> Result<(Option<bool>, Option<PathBuf>), String> {
+    let (mut set, mut home) = (None, None);
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "on" if set.is_none() => set = Some(true),
+            "off" if set.is_none() => set = Some(false),
+            "--home" => {
+                index += 1;
+                home = Some(PathBuf::from(
+                    args.get(index).ok_or("--home requires a value")?,
+                ));
+            }
+            other => {
+                return Err(format!("report auto takes on or off (once), not {other}"));
+            }
+        }
+        index += 1;
+    }
+    Ok((set, home))
+}
+
+/// The one line `report auto` and `doctor` show: `on`, `off`, or why it is off.
+pub fn auto_state_line(reports: &maxplayer_core::home::ReportsConfig) -> &'static str {
+    if reports.sends_on_error() {
+        "on"
+    } else if reports.send_on_error {
+        "off (reports.auto = \"never\" wins over send_on_error = true)"
+    } else {
+        "off"
+    }
+}
+
+fn auto_cmd(
+    set: Option<bool>,
+    explicit_home: Option<PathBuf>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let mut home = match open_home(explicit_home) {
+        Ok(home) => home,
+        Err(message) => {
+            let _ = writeln!(err, "{message}");
+            return RUNTIME_ERROR;
+        }
+    };
+    if let Some(on) = set
+        && let Err(error) = maxplayer_core::home::save_config(&mut home, |config| {
+            config.reports.send_on_error = on;
+        })
+    {
+        let _ = writeln!(err, "{error}");
+        return RUNTIME_ERROR;
+    }
+    let _ = writeln!(
+        out,
+        "auto reports: {}",
+        auto_state_line(&home.config.reports)
+    );
+    if set.is_some() {
+        let _ = writeln!(
+            out,
+            "{}",
+            if home.config.reports.sends_on_error() {
+                "The seller daemon now sends a report when a job fails or it hits an unexpected \
+                 error: the error, job ids, state and price, doctor and recent log lines, redacted, \
+                 never job content. Restart `maxplayer seller serve` for it to take effect."
+            } else {
+                "The seller daemon sends no reports on its own. Restart `maxplayer seller serve` \
+                 for it to take effect."
+            }
+        );
+        if home.config.seller.is_none() {
+            let _ = writeln!(
+                out,
+                "This home has no [seller] section yet; it applies once it serves as a seller."
+            );
+        }
+    }
+    SUCCESS
+}
+
 fn usage_error(err: &mut dyn Write, message: &str) -> i32 {
     let _ = writeln!(err, "{message}");
     write_usage(err);
@@ -172,6 +267,12 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if args.first().map(String::as_str) == Some("errors") {
         return match parse_errors_cmd(&args[1..]) {
             Ok((json, home)) => list_errors(json, home, out, err),
+            Err(message) => usage_error(err, &message),
+        };
+    }
+    if args.first().map(String::as_str) == Some("auto") {
+        return match parse_auto_cmd(&args[1..]) {
+            Ok((set, home)) => auto_cmd(set, home, out, err),
             Err(message) => usage_error(err, &message),
         };
     }
@@ -470,6 +571,61 @@ mod tests {
         assert_eq!(parse(&args(&["--last-error"])).unwrap().summary, None);
     }
 
+    /// `report auto` prints the value, `on`/`off` write `[reports] send_on_error` (and `off` leaves
+    /// no key behind), `never` wins, and a bad argument is a usage error.
+    #[test]
+    fn report_auto_shows_and_sets_send_on_error() {
+        let home = payload::tests::temp_home("cli-auto");
+        let dir = home.root.to_str().unwrap().to_owned();
+        let config = home.root.join("config.toml");
+        let drive = |list: &[&str]| {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut full = vec!["auto"];
+            full.extend_from_slice(list);
+            full.extend_from_slice(&["--home", &dir]);
+            let code = run(&args(&full), &mut out, &mut err);
+            (
+                code,
+                String::from_utf8(out).unwrap(),
+                String::from_utf8(err).unwrap(),
+            )
+        };
+        let (code, out, _) = drive(&[]);
+        assert_eq!(
+            (code, out.lines().next()),
+            (SUCCESS, Some("auto reports: off"))
+        );
+        let (code, out, _) = drive(&["on"]);
+        assert_eq!(code, SUCCESS);
+        assert!(out.starts_with("auto reports: on\n"), "{out}");
+        assert!(out.contains("never job content"), "{out}");
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(text.contains("send_on_error = true"), "{text}");
+        let (_, out, _) = drive(&[]);
+        assert_eq!(out.trim(), "auto reports: on");
+        let (code, _, _) = drive(&["off"]);
+        assert_eq!(code, SUCCESS);
+        let text = std::fs::read_to_string(&config).unwrap();
+        assert!(!text.contains("send_on_error"), "{text}");
+        for bad in [&["maybe"][..], &["on", "off"], &["--home"]] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut full = vec!["auto"];
+            full.extend_from_slice(bad);
+            assert_eq!(
+                run(&args(&full), &mut out, &mut err),
+                USAGE_ERROR,
+                "{bad:?}"
+            );
+        }
+        let mut reports = maxplayer_core::home::ReportsConfig {
+            send_on_error: true,
+            ..Default::default()
+        };
+        assert_eq!(auto_state_line(&reports), "on");
+        reports.auto = maxplayer_core::home::ReportsAuto::Never;
+        assert!(auto_state_line(&reports).starts_with("off (reports.auto"));
+    }
+
     #[test]
     fn report_errors_lists_newest_first() {
         let root =
@@ -695,6 +851,7 @@ mod consent_tests {
                 message:
                     "This key is not linked to an email yet. Run `maxplayer account link` first."
                         .into(),
+                ..Default::default()
             }),
             ..Default::default()
         };

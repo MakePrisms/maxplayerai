@@ -3415,6 +3415,9 @@ fn review_blocked_line(job_id: &str, error: &str) -> String {
     )
 }
 
+/// Report spec §12.2: jobs remembered per run as already auto-reported ([`SellerNodeRunner::auto_report_once`]).
+const AUTO_REPORTED_CAP: usize = 4096;
+
 /// #1057 review round 1: how often the drain tick may sweep review state of gone offers. The sweep
 /// reads the store; tickets of offers missing from a reconsider pass are dropped by the pass itself.
 const REVIEW_STATE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -5867,8 +5870,21 @@ pub async fn boot_advertising_only_proven(
     Ok(runner)
 }
 
-/// How long boot waits for the relay connection and the NIP-42 challenge.
+/// How long boot and recovery wait for the relay connection and the NIP-42 challenge.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// Boot's window: [`CONNECT_WAIT`] in every real build.
+#[cfg(not(test))]
+const BOOT_CONNECT_WAIT: Duration = CONNECT_WAIT;
+/// Unit tests only: the in-tree relay (`test_relay`, nostr-relay-builder's default builder) never
+/// sends a NIP-42 challenge, so every node boot in these tests sat out the full production window
+/// before taking the `NoChallenge` path: ~20 s per boot for 80+ tests, ~11 of the ~14 minutes the
+/// maxplayer-core lib suite took in CI (2026-12-21 measurement). A loopback relay that does
+/// challenge answers a fresh connection within milliseconds, so 2 s still separates the two paths.
+/// Recovery keeps the full [`CONNECT_WAIT`] in tests too: the reconnect fixtures (`PGateRelay`, the
+/// ten-reconnects test) need longer than 2 s to bring the new socket up and challenge it, and
+/// shortening that window turned them red. The shipped binary is built without `cfg(test)`.
+#[cfg(test)]
+const BOOT_CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// Ceiling on the #747 terminal `accepting=n` publish, which runs on the EXIT path.
 ///
 /// Bounded because an unbounded one would be self-defeating: a stop that never returns gets a
@@ -6082,7 +6098,7 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
     #[cfg(all(feature = "acp", unix))]
-    buzz: std::cell::OnceCell<crate::direct_buzz::join::Queue>,
+    chat_invites: chat_run::Invites,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6153,6 +6169,13 @@ pub struct SellerNodeRunner {
     /// ([`Self::log_offer_deferred`]). Cleared when the offer reaches its review; swept with the
     /// review state of gone offers ([`Self::prune_review_state`]).
     offer_deferred_logged: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Report spec §12: the queue of automatic error reports, set by the daemon when `[reports]
+    /// send_on_error` is on ([`Self::enable_auto_reports`]). Unset, no trigger does anything.
+    auto_reports: std::sync::OnceLock<crate::auto_report::AutoReports>,
+    /// Report spec §12.2: `<slot>:<job>` already queued this run, so a re-drive of the same failure
+    /// is not queued again. A failed pre-run review and the `execution_failed` it publishes share the
+    /// `failure` slot: one trigger, with the specific code.
+    auto_reported: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Test hook: how many times [`Self::claim_offer`] was entered (#1057 reconsider-skip tests).
     #[cfg(test)]
     claim_offer_entries: std::sync::atomic::AtomicUsize,
@@ -6666,16 +6689,16 @@ impl SellerNodeRunner {
             )
         });
         client.connect().await;
-        client.wait_for_connection(CONNECT_WAIT).await;
+        client.wait_for_connection(BOOT_CONNECT_WAIT).await;
         let boot_auth =
-            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, CONNECT_WAIT).await {
+            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, BOOT_CONNECT_WAIT).await {
                 Ok(AuthWait::Authenticated) => {
                     opline!("seller node relay authenticated (NIP-42)");
                     AuthWait::Authenticated
                 }
                 Ok(AuthWait::NoChallenge) => {
                     opline!(
-                        "seller node WARN: no NIP-42 challenge within {CONNECT_WAIT:?}; proceeding \
+                        "seller node WARN: no NIP-42 challenge within {BOOT_CONNECT_WAIT:?}; proceeding \
                      (auto-auth stays ON — a challenge on the REQ still authenticates). p-gated \
                      kind-1059 receive may be degraded until auth completes."
                     );
@@ -6711,7 +6734,7 @@ impl SellerNodeRunner {
 
         Ok(Self {
             #[cfg(all(feature = "acp", unix))]
-            buzz: std::cell::OnceCell::new(),
+            chat_invites: chat_run::Invites::new(),
             node,
             client,
             publisher,
@@ -6734,6 +6757,8 @@ impl SellerNodeRunner {
             review_raced_reconnect: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             review_state_swept_at: std::sync::Mutex::new(None),
             offer_deferred_logged: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            auto_reports: std::sync::OnceLock::new(),
+            auto_reported: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
             claim_offer_entries: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -7104,6 +7129,47 @@ impl SellerNodeRunner {
                  drain this seat with SIGUSR1 directly"
             );
         }
+    }
+
+    /// Report spec §12: queue automatic error reports on `reports`. The daemon calls this before
+    /// [`Self::run`] when `[reports] send_on_error` is on; a second call is ignored.
+    pub fn enable_auto_reports(&self, reports: crate::auto_report::AutoReports) {
+        let _ = self.auto_reports.set(reports);
+    }
+
+    /// Queue `trigger` when automatic reports are on. Never waits (a full queue drops it).
+    fn auto_report(&self, trigger: impl FnOnce() -> crate::auto_report::Trigger) {
+        if let Some(reports) = self.auto_reports.get() {
+            reports.push(trigger());
+        }
+    }
+
+    /// [`Self::auto_report`] at most once per `slot` and job in this run.
+    fn auto_report_once(
+        &self,
+        slot: &str,
+        job_id: &str,
+        trigger: impl FnOnce() -> crate::auto_report::Trigger,
+    ) {
+        let Some(reports) = self.auto_reports.get() else {
+            return;
+        };
+        {
+            let Ok(mut seen) = self.auto_reported.lock() else {
+                return;
+            };
+            let key = format!("{slot}:{job_id}");
+            if seen.contains(&key) {
+                return;
+            }
+            // Bounded: past the cap the oldest memory goes; a repeat after that is deduped by
+            // fingerprint in the sender anyway.
+            if seen.len() >= AUTO_REPORTED_CAP {
+                seen.clear();
+            }
+            seen.insert(key);
+        }
+        reports.push(trigger());
     }
 
     /// #1299: what a drain is still waiting for. Counts held slots (executing jobs, running
@@ -7569,13 +7635,11 @@ impl SellerNodeRunner {
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
         #[cfg(all(feature = "acp", unix))]
-        if let Some(queue) = crate::direct_buzz::join::start(self.node.home(), self.node.signer().clone(), self.client.clone()) {
-            let _ = self.buzz.set(queue);
-        }
+        let chat = chat_run::start(&self);
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
         #[cfg(all(feature = "acp", unix))]
-        if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
+        chat.abort();
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -8019,8 +8083,6 @@ impl SellerNodeRunner {
                 // an unlistened SIGTERM used to be.
                 reason = shutdown::next_request(&mut shutdown_rx) => {
                     opline!("seller node: shutdown requested ({reason}); retracting the seat and ending the loop");
-                    #[cfg(all(feature = "acp", unix))]
-                    if let Some(buzz) = self.buzz.get() { buzz.stop().await; }
                     // hook-agents §5.1: running hook groups get SIGTERM, the grace, then SIGKILL.
                     // Their journal entries stay, so a boot after an unclean exit still reaps.
                     // The latch is process-wide and never unlatches, so in the test binary one
@@ -8912,6 +8974,38 @@ impl SellerNodeRunner {
         extra_tags: Vec<gateway::TagSpec>,
         selection: Option<(&nostr_sdk::Event, &nostr_sdk::Event)>,
     ) -> bool {
+        // Report spec §12.2 trigger 1: a job failure this seat publishes (business declines send
+        // nothing). Queued first and never awaited, so the feedback below is unchanged by it.
+        if crate::auto_report::feedback_sends_report(reason_code) {
+            self.auto_report_once("failure", offer_id, || {
+                let mut trigger = crate::auto_report::Trigger::now(
+                    reason_code.as_str(),
+                    match reason_detail {
+                        Some(detail) => format!("{reason} ({detail})"),
+                        None => reason.to_owned(),
+                    },
+                    Some(offer_id),
+                );
+                trigger.reason_code = Some(reason_code.as_str().to_owned());
+                trigger
+            });
+        }
+        // Report spec §12.2 trigger 2: a feedback publish the relay did not confirm. A private copy
+        // is persisted and goes out again with the private flush, so only a public one counts.
+        let unconfirmed = |private: bool, detail: &str| {
+            if !private {
+                self.auto_report(|| {
+                    crate::auto_report::Trigger::now(
+                        crate::auto_report::code::FEEDBACK_PUBLISH_UNCONFIRMED,
+                        format!(
+                            "buyer feedback ({}) not confirmed by the relay: {detail}",
+                            reason_code.as_str()
+                        ),
+                        Some(offer_id),
+                    )
+                });
+            }
+        };
         let mut draft = error_draft(
             offer_id,
             buyer_pubkey,
@@ -8973,23 +9067,25 @@ impl SellerNodeRunner {
                             true
                         }
                         Ok(Ok(output)) => {
+                            let detail = if output.failed.is_empty() {
+                                "no acknowledgement".to_owned()
+                            } else {
+                                crate::relay_refusal::with_hint(crate::relay_auth::failed_reasons(
+                                    &output,
+                                    Some(&self.sign_in),
+                                ))
+                            };
                             opline!(
-                                "seller node WARN: buyer feedback not confirmed offer={offer_id} ({})",
-                                if output.failed.is_empty() {
-                                    "no acknowledgement".to_owned()
-                                } else {
-                                    crate::relay_refusal::with_hint(crate::relay_auth::failed_reasons(
-                                        &output,
-                                        Some(&self.sign_in),
-                                    ))
-                                }
+                                "seller node WARN: buyer feedback not confirmed offer={offer_id} ({detail})"
                             );
+                            unconfirmed(private, &detail);
                             private
                         }
                         Ok(Err(error)) => {
                             opline!(
                                 "seller node WARN: buyer feedback publish failed offer={offer_id} ({error})"
                             );
+                            unconfirmed(private, &error.to_string());
                             private
                         }
                         Err(_) => {
@@ -8997,6 +9093,10 @@ impl SellerNodeRunner {
                                 "seller node WARN: buyer feedback publish not acknowledged within {}s \
                                  offer={offer_id} (continuing)",
                                 FEEDBACK_PUBLISH_BUDGET.as_secs()
+                            );
+                            unconfirmed(
+                                private,
+                                &format!("no answer within {}s", FEEDBACK_PUBLISH_BUDGET.as_secs()),
                             );
                             private
                         }
@@ -9696,24 +9796,18 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
-        #[cfg(all(feature = "acp", unix))]
-        let buzz_ready = self.buzz.get().is_some_and(|queue| queue.accepting_invites());
+        // Tells the website to show Add to Buzz on this seller's profile.
         #[cfg(all(feature = "acp", unix))]
         let draft = {
             let mut draft = draft;
-            if roster.serving && !self.drain.is_requested() && buzz_ready {
+            if roster.serving && !self.drain.is_requested() && self.chat_invites.accepted() {
                 draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
             }
             draft
         };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
-        let published = self.publish_seat_announcement(draft, "heartbeat").await;
-        #[cfg(all(feature = "acp", unix))]
-        if published && let Some(queue) = self.buzz.get() {
-            queue.mark_announced(buzz_ready);
-        }
-        published
+        self.publish_seat_announcement(draft, "heartbeat").await
     }
 
     /// Has the slot gate's free count moved since the last beat was built? `false` before the first
@@ -9721,11 +9815,6 @@ impl SellerNodeRunner {
     /// redundant beat AND start the debounce window, delaying the first real change by up to
     /// [`SEAT_CHANGE_BEAT_DEBOUNCE`].
     fn seats_changed_since_last_beat(&self) -> bool {
-        // Reuse the debounced seat-change lane for availability and retraction.
-        #[cfg(all(feature = "acp", unix))]
-        if self.buzz.get().is_some_and(|queue| queue.listing_changed()) {
-            return true;
-        }
         let announced = self
             .announced_free_slots
             .load(std::sync::atomic::Ordering::SeqCst);
@@ -10397,6 +10486,16 @@ impl SellerNodeRunner {
         self.review_blocked_lines
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         opline!("{}", review_blocked_line(job_id, error));
+        drop(logged);
+        // Report spec §12.2 trigger 3: once per job (a new outcome for the same job logs again,
+        // but is not reported again).
+        self.auto_report_once("review_blocked", job_id, || {
+            crate::auto_report::Trigger::now(
+                crate::auto_report::code::REVIEW_BLOCKED,
+                format!("review blocked the claim: {error}"),
+                Some(job_id),
+            )
+        });
     }
 
     /// #1057 review round 2: log a decline before the review that can clear (awaiting-award backlog
@@ -11635,6 +11734,31 @@ impl SellerNodeRunner {
             return;
         }
         opline!("seller node reject observed job_id={job_id}: buyer rejected delivered result");
+        // Report spec §12.2 trigger 3, with the reject's public reason when it has one.
+        self.auto_report_once("buyer_rejected", &job_id, || {
+            let code = event.tags.iter().find_map(|tag| {
+                let fields = tag.as_slice();
+                (fields.first().map(String::as_str) == Some("reason_code"))
+                    .then(|| fields.get(1).cloned())
+                    .flatten()
+            });
+            let content = event.content.trim();
+            let mut message = "the buyer rejected the delivered result".to_owned();
+            if let Some(code) = code {
+                message.push_str(&format!(" (reason_code {code})"));
+            }
+            if !content.is_empty() {
+                message.push_str(&format!(
+                    ": {}",
+                    content.chars().take(500).collect::<String>()
+                ));
+            }
+            crate::auto_report::Trigger::now(
+                crate::auto_report::code::BUYER_REJECTED,
+                message,
+                Some(&job_id),
+            )
+        });
     }
 
     /// Start a self-probe for every dropped harness whose window has passed, each OFF the event loop.
@@ -12003,11 +12127,27 @@ impl SellerNodeRunner {
                     opline!(
                         "seller node review blocked job_id={job_id}: {error}; failing the awarded job ({why})"
                     );
-                    let feedback = if crate::review::state::terminal(&error) {
+                    let refused = crate::review::state::terminal(&error);
+                    let feedback = if refused {
                         PRE_RUN_REVIEW_REFUSED_FEEDBACK
                     } else {
                         PRE_RUN_REVIEW_FAILURE_FEEDBACK
                     };
+                    // Report spec §12.2 trigger 3: its own code, and it takes the job's `failure`
+                    // slot, so the `execution_failed` published next does not queue a second one.
+                    self.auto_report_once("failure", job_id, || {
+                        let mut trigger = crate::auto_report::Trigger::now(
+                            if refused {
+                                crate::auto_report::code::PRE_RUN_REVIEW_REFUSED
+                            } else {
+                                crate::auto_report::code::PRE_RUN_REVIEW_FAILED
+                            },
+                            format!("pre-run offer review: {error} ({why})"),
+                            Some(job_id),
+                        );
+                        trigger.reason_code = Some(ReasonCode::ExecutionFailed.as_str().to_owned());
+                        trigger
+                    });
                     self.fail_job_with_feedback(
                         job_id,
                         buyer,
@@ -14251,15 +14391,8 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
-                // Only non-payments; never wait here for Buzz or its signer request.
                 #[cfg(all(feature = "acp", unix))]
-                if let Some(queue) = self.buzz.get() {
-                    if event.content.len() <= 16384 && event.tags.len() == 1 {
-                        if let Ok(slot) = queue.tx.try_reserve() {
-                            slot.send(event.clone());
-                        }
-                    }
-                }
+                self.chat_invites.offer(&event);
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");
@@ -14861,6 +14994,19 @@ impl SellerNodeRunner {
                 }
                 counts.confirmed += report.confirmed;
                 counts.unconfirmed += report.failed + report.deferred;
+                // Report spec §12.2 trigger 2: publications the outbox retried until they expired.
+                if report.expired > 0 {
+                    self.auto_report(|| {
+                        crate::auto_report::Trigger::now(
+                            crate::auto_report::code::OUTBOX_PUBLISH_EXPIRED,
+                            format!(
+                                "{} outbox publication(s) expired without a relay confirmation",
+                                report.expired
+                            ),
+                            None,
+                        )
+                    });
+                }
             }
             Err(error) => opline!("seller node outbox drain error (continuing): {error}"),
         }
@@ -15088,6 +15234,9 @@ impl SellerNodeRunner {
 mod session_run;
 #[path = "hook_run.rs"]
 mod hook_run;
+#[cfg(all(feature = "acp", unix))]
+#[path = "chat_run.rs"]
+mod chat_run;
 
 /// The relay event kinds the lane has a handler for; anything else is never queued.
 fn handled_event_kind(kind: Kind) -> bool {
@@ -23810,6 +23959,44 @@ esac"#,
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Report spec §12.2: a pre-run review refusal is published to the buyer as `execution_failed`,
+    /// but queues ONE automatic-report trigger, with its own code, not a second one for the feedback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pre_run_review_refusal_queues_one_auto_report_with_its_own_code() {
+        let job_id = "c".repeat(64);
+        let refusal = format!("{}: 900000 ppm", crate::review::VERDICT_REFUSED_PREFIX);
+        let (relay, _url, runner, root, _buyer) = boot_pre_run_review_job(
+            "pre-run-review-auto-report",
+            &job_id,
+            3_600,
+            vec![(Duration::ZERO, Err(refusal.clone()))],
+        )
+        .await;
+        let (reports, mut queue) = crate::auto_report::AutoReports::channel();
+        runner.enable_auto_reports(reports);
+
+        runner.execute_job(&job_id, None, false).await;
+
+        assert_eq!(
+            runner.node.store().job_state(&job_id).unwrap(),
+            Some(crate::seller_node::store::JobState::Failed)
+        );
+        let trigger = queue.try_recv().expect("one trigger");
+        assert_eq!(
+            trigger.code,
+            crate::auto_report::code::PRE_RUN_REVIEW_REFUSED
+        );
+        assert_eq!(trigger.reason_code.as_deref(), Some("execution_failed"));
+        assert!(trigger.message.contains(&refusal), "{}", trigger.message);
+        assert!(
+            queue.try_recv().is_err(),
+            "not a second one for the published feedback"
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Advisor #1448 r1 finding 2: a drain requested while an awarded job waits to retry its review
     /// stops the wait within a poll, leaves the job `awarded` for the restarted seller, and tells
     /// the buyer nothing. Before, the loop held the execution slot until the offer deadline.
@@ -28628,6 +28815,34 @@ esac"#,
         (runner, root)
     }
 
+    /// Chat and marketplace jobs share one set of slots, and a drain waits for either.
+    #[cfg(all(feature = "acp", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_work_takes_an_ordinary_slot_and_holds_a_drain() {
+        use crate::buzz::service::{Desk as _, Failure};
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let (runner, root) = drain_runner("chat-slot", &fixture).await;
+        let runner = Arc::new(runner);
+        let chat = chat_run::Chat::new(&runner);
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Reserved);
+        assert!(chat.slot().is_none(), "a job holds the only slot");
+        runner.slots.release("native");
+        let slot = chat.slot().expect("free again");
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Full);
+        assert!(!chat.draining());
+        assert!(runner.drain_handle().request("test"));
+        assert!(chat.draining());
+        assert_eq!(runner.drain_remaining(false, 0).executions, 1);
+        drop(slot);
+        assert_eq!(runner.drain_remaining(false, 0).executions, 0);
+        assert_eq!(runner.slots.available(), 1);
+        // This home has no container sandbox, so chat work is refused before anything starts.
+        assert_eq!(chat.run("buzz-test", "hi").await, Err(Failure::NoAgent));
+        assert!(!root.join("seller-jobs").join("buzz-test").exists());
+        drop((chat, runner));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and
     /// queued events (a late award not yet handled), session turns in flight, and private copies;
     /// private copies alone are the only thing the grace bound may leave behind.
@@ -30295,6 +30510,103 @@ esac"#,
             fixture.events().await.iter().any(|event| event.kind == feedback_kind),
             "the feedback must have reached the relay (the bound cut the OK wait, not the send)"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Report spec §12.2/§12.4: a published `execution_failed` queues exactly one automatic-report
+    /// trigger (a second feedback for the same job queues none, a business decline none), and a
+    /// full queue drops the newest without holding the buyer's feedback up.
+    ///
+    /// RED ON REVERT: drop the `auto_report_once` call in `publish_buyer_feedback_selected` (no
+    /// trigger), or the once-per-job slot (two), or make the push wait for room (the last publish
+    /// blocks until the test's timeout).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_execution_failure_queues_one_auto_report_and_a_full_queue_never_blocks() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("auto-report-trigger");
+        let runner = SellerNodeRunner::boot(lane_home(&root, &fixture))
+            .await
+            .expect("boot runner");
+        let (reports, mut queue) = crate::auto_report::AutoReports::channel();
+        runner.enable_auto_reports(reports);
+        let buyer = "b".repeat(64);
+        let job = "e".repeat(64);
+
+        runner
+            .publish_buyer_feedback(
+                &job,
+                &buyer,
+                ReasonCode::ExecutionFailed,
+                "agent crashed",
+                Some("exit 1"),
+            )
+            .await;
+        runner
+            .publish_buyer_feedback(
+                &job,
+                &buyer,
+                ReasonCode::ExecutionFailed,
+                "agent crashed",
+                None,
+            )
+            .await;
+        runner
+            .publish_buyer_feedback(
+                &"f".repeat(64),
+                &buyer,
+                ReasonCode::BelowRate,
+                "below the rate",
+                None,
+            )
+            .await;
+        let trigger = queue.try_recv().expect("the failure queued a trigger");
+        assert_eq!(trigger.code, "execution_failed");
+        assert_eq!(trigger.job_id.as_deref(), Some(job.as_str()));
+        assert_eq!(trigger.reason_code.as_deref(), Some("execution_failed"));
+        assert_eq!(trigger.message, "agent crashed (exit 1)");
+        assert!(
+            queue.try_recv().is_err(),
+            "exactly one trigger: {:?}",
+            queue.try_recv()
+        );
+
+        // Fill the queue with other jobs' failures; the next one is dropped, not waited on.
+        for n in 0..crate::auto_report::QUEUE_CAP {
+            let other = format!("{n:02x}").repeat(32);
+            runner
+                .publish_buyer_feedback(
+                    &other,
+                    &buyer,
+                    ReasonCode::DeliveryFailed,
+                    "push failed",
+                    None,
+                )
+                .await;
+        }
+        let overflow = "9".repeat(64);
+        let published = tokio::time::timeout(
+            FEEDBACK_PUBLISH_BUDGET + Duration::from_secs(2),
+            runner.publish_buyer_feedback(
+                &overflow,
+                &buyer,
+                ReasonCode::NoSentinel,
+                "no sentinel",
+                None,
+            ),
+        )
+        .await
+        .expect("a full report queue must not hold the feedback publish");
+        assert!(published, "the buyer's feedback still went out");
+        let mut queued = 0;
+        while let Ok(trigger) = queue.try_recv() {
+            assert_ne!(
+                trigger.job_id.as_deref(),
+                Some(overflow.as_str()),
+                "the newest was dropped"
+            );
+            queued += 1;
+        }
+        assert_eq!(queued, crate::auto_report::QUEUE_CAP);
         let _ = std::fs::remove_dir_all(&root);
     }
 

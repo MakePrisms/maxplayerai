@@ -3,10 +3,14 @@ import { createSeal, createRumor } from "nostr-tools/nip59";
 import { v2 } from "nostr-tools/nip44";
 
 const key = /^[a-f0-9]{64}$/;
-const hosted = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.communities\.buzz\.xyz\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
+// Buzz's own hosting or a community on its own domain. No ports, IP addresses or names that only work on one network:
+// the expert refuses those too, and also a name that turns out to lead to a private address.
+const invite = /^https:\/\/((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?!(?:local|localhost|internal)\/)(?:xn--[a-z0-9-]{0,58}[a-z0-9]|[a-z]{2,63}))\/invite\/v2\.[a-zA-Z0-9_-]{43}$/;
 
+/** The address of the community an invite link leads to, or null if it is not one. */
 export function community(input: string): string | null {
-  return hosted.exec(input)?.[1] ?? null;
+  const host = invite.exec(input)?.[1];
+  return host && host.length <= 253 ? host : null;
 }
 
 export function sealInvite(seller: string, link: string, now = Math.floor(Date.now() / 1000)) {
@@ -58,54 +62,50 @@ export async function publishInvite(event: ReturnType<typeof sealInvite>, signal
 }
 
 export function invitePanel(root: HTMLElement) {
-  const show = root.querySelector<HTMLButtonElement>(".buzz-add")!;
-  const box = root.querySelector<HTMLElement>(".buzz-box")!;
   const input = root.querySelector<HTMLInputElement>("input")!;
   const send = root.querySelector<HTMLButtonElement>(".buzz-send")!;
   const status = root.querySelector<HTMLElement>("[role=status]")!;
-  const cancel = root.querySelector<HTMLButtonElement>(".buzz-cancel")!;
   let selected: string | null = null;
   let pending: AbortController | null = null;
 
+  function say(text: string, tone = "") { status.textContent = text; status.dataset.tone = tone; }
   function clear() {
     pending?.abort(); pending = null;
     input.value = ""; input.disabled = false; send.disabled = true;
-    box.hidden = true; show.hidden = false; status.textContent = "";
+    say("");
   }
-  show.onclick = () => {
-    if (!selected) return;
-    clear(); box.hidden = false; show.hidden = true; input.focus();
-  };
-  cancel.onclick = () => { clear(); show.focus(); };
   input.oninput = () => {
-    const slug = community(input.value.trim());
-    send.disabled = !slug;
-    status.textContent = slug ? "Community: " + slug + ".communities.buzz.xyz"
-      : input.value ? "Use a hosted Buzz v2 invite link, without extra parameters." : "";
+    const host = community(input.value.trim());
+    send.disabled = !host;
+    say(host ? "Joins " + host
+      : input.value ? "That is not a Buzz invite link. It looks like https://name.communities.buzz.xyz/invite/v2.…" : "");
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
-    const slug = community(input.value.trim());
+    const host = community(input.value.trim());
     const controller = new AbortController();
     pending = controller;
     send.disabled = true; input.disabled = true;
-    status.textContent = "Sending encrypted invite…";
+    say("Sending…");
     try {
       const wrapped = sealInvite(selected, input.value.trim());
       input.value = "";
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
+      say("Sent. It should appear in " + host + " within a minute. If not, try again with a new link.", "ok");
     } catch {
       if (pending !== controller) return;
       clear();
-      status.textContent = "Delivery unconfirmed. Check Buzz before sending a new link.";
+      say("That may not have arrived. Check your community, and if the expert is not there, try again with a new link.");
     }
   };
   window.addEventListener("pagehide", clear);
-  return (seller: string | null) => {
-    const next = seller && key.test(seller) ? seller : null;
+  // known: whether the page can say right now if this expert takes invites. While it cannot, the panel is left as it
+  // is for the same expert and hidden for any other.
+  return (seller: string | null, known = true) => {
+    if (!known && selected && seller === selected) return;
+    const next = known && seller && key.test(seller) ? seller : null;
     if (selected !== next) clear();
     selected = next;
     root.hidden = !selected;

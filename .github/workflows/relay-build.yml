@@ -6,7 +6,7 @@ name: Relay build
 # nix/relay-host.nix trusts this cache, so a deploy of a built commit only downloads and activates.
 #
 # Deploy runbook: push tag `relay-vN` -> wait for this workflow to go green on it -> on the relay:
-#   nixos-rebuild switch --flake github:MakePrisms/maxplayerai/relay-vN#relay
+#   maxplayer-deploy relay-vN
 # An untagged / unbuilt commit still deploys, it just compiles on the box again.
 # Full runbook: docs/DEPLOYMENT.md "Deploying the relay".
 #

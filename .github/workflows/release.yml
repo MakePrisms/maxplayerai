@@ -152,8 +152,15 @@ jobs:
       # contents. Installing GNU tar keeps ONE archive format across every platform; the alternative —
       # per-platform tar flags — would leave each platform with its own archive semantics, which looks
       # like a fix while reducing the determinism guarantee to same-platform-only.
+      #
+      # HOMEBREW_NO_INSTALL_UPGRADE: the macOS images ship gnu-tar 1.35 already, and without this brew
+      # "upgrades" it to formula revision 1.35_1 (same tar) — which on macos-15-intel, with no bottles
+      # (Homebrew Tier 3), is a ./configure && make from source on every release (~2.5 min on rc3).
+      # An image without gnu-tar still gets it installed.
       - name: Install GNU tar (darwin)
         if: matrix.kind == 'darwin'
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
         run: |
           brew install gnu-tar
           command -v gtar >/dev/null || { echo "gnu-tar installed but gtar is not on PATH" >&2; exit 1; }
@@ -305,12 +312,40 @@ jobs:
         if: matrix.kind == 'linux-musl'
         run: sudo apt-get update && sudo apt-get install -y musl-tools protobuf-compiler
 
-      # GNU tar for the same deterministic-archive reason as the `maxplayer` build above.
-      - name: Install protoc and GNU tar (darwin)
+      # protoc from the official protobuf release, not Homebrew. Homebrew ships no Intel-mac bottles
+      # (Tier 3), so `brew install protobuf` on macos-15-intel compiled cmake, abseil and protobuf from
+      # source: 34 of the 0.8.7-rc3 release's 72 minutes, with every later job waiting on it. The
+      # release zip is a self-contained protoc (its well-known-type .protos ride along in include/,
+      # which protoc finds next to its own bin/), pinned by version AND sha256. 37.0 is the version
+      # Homebrew installed for rc3, so the generated code is the same. protoc is a build tool only;
+      # the otool check below still holds the mint to base-OS dylibs.
+      - name: Install protoc (darwin)
         if: matrix.kind == 'darwin'
+        env:
+          PROTOC_VERSION: '37.0'
+          TARGET: ${{ matrix.target }}
         run: |
-          brew install protobuf gnu-tar
-          command -v protoc >/dev/null || { echo "protobuf installed but protoc is not on PATH" >&2; exit 1; }
+          set -euo pipefail
+          case "$TARGET" in
+            x86_64-apple-darwin)  zip="protoc-$PROTOC_VERSION-osx-x86_64.zip";  sha=2ae4e1a0ca71e5739b744671869cce9fde774191d49da2fe88a945c2f8429cea ;;
+            aarch64-apple-darwin) zip="protoc-$PROTOC_VERSION-osx-aarch_64.zip"; sha=72926acc267c6da43ae81b8d1ba099c700a6a453d517e44ee12980f05cd59be5 ;;
+            *) echo "no pinned protoc for $TARGET — add its release zip and sha256 here" >&2; exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$zip" \
+            "https://github.com/protocolbuffers/protobuf/releases/download/v$PROTOC_VERSION/$zip"
+          echo "$sha  $RUNNER_TEMP/$zip" | shasum -a 256 -c -
+          unzip -q -o "$RUNNER_TEMP/$zip" -d "$RUNNER_TEMP/protoc"
+          echo "$RUNNER_TEMP/protoc/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/protoc/bin/protoc" --version
+
+      # GNU tar for the same deterministic-archive reason as the `maxplayer` build above (see there for
+      # HOMEBREW_NO_INSTALL_UPGRADE).
+      - name: Install GNU tar (darwin)
+        if: matrix.kind == 'darwin'
+        env:
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        run: |
+          brew install gnu-tar
           command -v gtar >/dev/null || { echo "gnu-tar installed but gtar is not on PATH" >&2; exit 1; }
           echo "TAR=gtar" >> "$GITHUB_ENV"
 
@@ -427,6 +462,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      # `needs:` proves publish-images did not FAIL. A called workflow whose jobs were all skipped is
+      # green too, so the digests it reports are what proves the tags were written.
+      - name: Require the tagged sandbox images
+        env:
+          SANDBOX_DIGEST: ${{ needs.publish-images.outputs.digest }}
+          NETFILTER_DIGEST: ${{ needs.publish-images.outputs.netfilter_digest }}
+        run: |
+          set -euo pipefail
+          for digest in "$SANDBOX_DIGEST" "$NETFILTER_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "publish-images reported no digest for a sandbox image — seats on this version would have nothing to pull" >&2; exit 1; }
+          done
+          echo "ok: sandbox $SANDBOX_DIGEST, netfilter $NETFILTER_DIGEST"
+
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
@@ -512,6 +560,22 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS install.sh
 
+  build-images:
+    name: Build sandbox images
+    # Starts with the binary builds instead of after them: the image's builder stage compiles its own
+    # `maxplayer`, so it takes nothing from `build`, and waiting for the slowest darwin binary added
+    # ~15 min to every release. `stage: build` pushes by DIGEST only. No tag exists until
+    # `publish-images`, so a release that fails after this leaves untagged images no seat can ask for.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-sandbox-image.yml
+    with:
+      tag: ${{ github.ref_name }}
+      stage: build
+
   publish-images:
     name: Publish sandbox images
     # Called rather than left to the `release: published` trigger on that workflow. The Release above
@@ -537,7 +601,10 @@ jobs:
     # The version is compiled in (`seller_exec.rs`, `env!("CARGO_PKG_VERSION")`), so the binary cannot
     # be pointed at an older image after the fact. The only orderings that cannot produce that state
     # are the ones where the images exist first.
-    needs: [plan, build, verify-surface]
+    #
+    # This is the TAG half: the images were built by `build-images`, and what waits for the binaries
+    # and the surface check is the step that makes `:v<version>` (and `:latest`) resolve to them.
+    needs: [plan, build, verify-surface, build-images]
     permissions:
       contents: read
       packages: write
@@ -546,6 +613,7 @@ jobs:
       # The tag exactly as pushed, `v` included: a seat pulls `:v<CARGO_PKG_VERSION>`, while
       # plan.outputs.version has the `v` stripped for the crate-version cross-checks.
       tag: ${{ github.ref_name }}
+      stage: tag
 
   publish:
     name: npm publish

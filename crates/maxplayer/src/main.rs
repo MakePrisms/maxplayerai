@@ -46,7 +46,7 @@ mod seller_drain;
 mod seller_jobs;
 #[cfg(feature = "acp")]
 mod seller_hook;
-#[cfg(feature = "acp")]
+#[cfg(all(feature = "acp", unix))]
 mod seller_buzz;
 // The containment probe is compiled on every build, not only the seller one: the payload half runs
 // INSIDE the launcher, and a seat may reasonably run the probe from a binary it already trusts.
