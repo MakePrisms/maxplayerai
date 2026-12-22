@@ -50,6 +50,7 @@ STUB
 stub nixos-rebuild <<'STUB'
 maxplayer-maintenance status >"$work/flag-during-switch"
 [ ! -e "$work/fail/hangup" ] || kill -HUP "$PPID"
+if [ -e "$work/fail/linger" ]; then sleep 60 & echo $! >"$work/linger-pid"; fi
 [ -e "$work/fail/activate" ] || ln -sfn "${*: -1}" "$work/current"
 ln -sfn "${*: -1}" "$work/profile"
 [ ! -e "$work/fail/switch" ] || exit 4
@@ -145,6 +146,13 @@ reset; touch "$work/fail/hangup"
 maxplayer-deploy relay-v9 2>&1 | sed '/Switching to/q' >/dev/null || true
 check "the deploy still ends well" "yes off" "$(grep -q 'relay-v9 is deployed and healthy' "$work/run/maxplayer-deploy.log" && echo yes || echo no) $(flag)"
 
+echo "# the switch leaves a process behind that holds the output open"
+reset; touch "$work/fail/linger"; SECONDS=0
+maxplayer-deploy relay-v9 2>&1 | sed '/is deployed and healthy/q' >/dev/null || true
+check "the deploy still ends, and the lock is free" "yes 0" \
+  "$([ "$SECONDS" -lt 40 ] && echo yes || echo no) $(flock -n "$work/run/maxplayer-deploy.lock" true && echo 0 || echo 1)"
+kill "$(cat "$work/linger-pid")"
+
 echo "# --check"
 reset
 run relay-v9 --check
@@ -199,6 +207,12 @@ for f in "health 502" "health 302" "health 204" unit activate; do
   reset; echo "${2:-}" >"$work/fail/$1"; run relay-v9
   check "$f -> 1, window on, undo names the old system" "1 relay upgrade yes no" "$code $(flag) $(said "$undo") $(said 'restore the backup')"
 done
+reset; echo 502 >"$work/fail/health"; run relay-v9
+check "our window: says how to end it; logs name every service" "yes yes" \
+  "$(said 'healthy again:  maxplayer-maintenance off') $(said 'journalctl -u buzz-relay.service -u maxplayer-reviewer.service')"
+reset; echo 502 >"$work/fail/health"; maxplayer-maintenance on 60 planned reboot >/dev/null; run relay-v9
+check "somebody else's window: does not say to end it" "1 no yes planned reboot" \
+  "$code $(said 'maxplayer-maintenance off') $(said 'is not from this deploy') $(flag)"
 reset; echo 502 >"$work/fail/health"; manifest new "buzz/1.sql x" "buzz/2.sql y" "buzz/3.sql z"; run relay-v9 --migrations-rehearsed
 check "with new migrations the undo says to restore first" "1 yes" "$code $(said 'restore the backup')"
 reset; echo 502 >"$work/fail/health"; run relay-v9 --migrations-rehearsed

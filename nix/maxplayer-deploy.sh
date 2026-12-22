@@ -141,13 +141,23 @@ end_window() {
 
 # From the switch on, a dropped SSH session must not stop the deploy: ignore the hangup, and write
 # through a tee that keeps going (into the log) when the terminal is gone.
+tee_pid=""
 detach() {
-  local tee_pid
   trap '' HUP
-  exec > >(exec tee -i -p "$log") 2>&1
+  exec > >(exec 8>&-; exec tee -i -p "$log") 2>&1
   tee_pid=$!
-  # shellcheck disable=SC2064 # the pid is known now
-  trap "exec >&- 2>&-; wait $tee_pid || true" EXIT
+  trap flush_log EXIT
+}
+
+# Let tee print the last lines. Not a plain wait: a process that the switch left behind can keep the
+# pipe, and so tee, open for ever.
+flush_log() {
+  exec >/dev/null 2>&1
+  local _
+  for _ in $(seq 50); do
+    kill -0 "$tee_pid" || return 0
+    sleep 0.1
+  done
 }
 
 may_migrate=0 # 1 when the target adds migrations, or may
@@ -183,7 +193,6 @@ $gone"
 cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
   local tag="$1" sha relation system previous reason
   [ -w "$run_dir" ] || die "cannot write $run_dir (run as root)"
-  # nixos-rebuild inherits the lock on purpose: while a switch runs, no second deploy can start.
   exec 8>"$run_dir/maxplayer-deploy.lock"
   flock -n 8 || die "another maxplayer-deploy is still running"
 
@@ -239,7 +248,7 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
   fi
   # The downloaded system itself, not the flake: nothing is fetched or evaluated during the outage.
   local switched=1
-  nixos-rebuild switch --no-reexec --store-path "$system" || switched=0
+  nixos-rebuild switch --no-reexec --store-path "$system" 8>&- || switched=0
 
   say "Checking the services"
   if verify "$system"; then
@@ -256,7 +265,7 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
   systemctl --no-pager --lines=0 status "${services[@]}" >&2 || true
   cat >&2 <<HELP
 The maintenance window stays on until it expires.
-  logs:       journalctl -u ${services[0]} -n 100
+  logs:       journalctl ${services[*]/#/-u } -n 100
   recheck:    maxplayer-deploy $tag
 HELP
   if [ "$may_migrate" = 1 ]; then
@@ -264,8 +273,13 @@ HELP
   fi
   cat >&2 <<HELP
   undo:       nixos-rebuild switch --no-reexec --store-path $previous
-  then, when the relay is healthy again:  maxplayer-maintenance off
 HELP
+  reason="$(window)"
+  if [ "$reason" = "$window_reason" ]; then
+    echo "  then, when the relay is healthy again:  maxplayer-maintenance off" >&2
+  elif [ -n "$reason" ]; then
+    echo "The maintenance window \"$reason\" is not from this deploy; leave it to whoever announced it." >&2
+  fi
   exit 1
 }
 
