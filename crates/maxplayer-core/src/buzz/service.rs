@@ -26,13 +26,21 @@ use tokio::{
     io::{AsyncRead, AsyncWrite},
     sync::{mpsc, watch},
     task::{JoinHandle, spawn_local},
-    time::{Instant, sleep, timeout_at},
+    time::{Instant, sleep, sleep_until, timeout_at},
 };
 use tokio_tungstenite::WebSocketStream;
 use uuid::Uuid;
 
 /// Older messages are not picked up, so a seller coming back does not answer yesterday's chat.
 const FRESH: u64 = 600;
+/// A relay may announce an addition before its member list shows it, so look again after these.
+const RECHECK: [Duration; 5] = [
+    Duration::from_secs(1),
+    Duration::from_secs(1),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+    Duration::from_secs(30),
+];
 /// How long a finished answer waits for a dropped connection.
 const DELIVER: Duration = Duration::from_secs(600);
 const PART_CHARS: usize = 6000;
@@ -397,6 +405,18 @@ async fn streams(link: &Link, authority: &PublicKey, me: &PublicKey) -> Result<B
         .collect())
 }
 
+/// The stream a membership notice is about.
+fn announced(notice: &Event) -> Option<Uuid> {
+    let tag = |name: &str| {
+        let mut tags = notice.tags.iter().map(|t| t.as_slice());
+        tags.find(|t| t[0] == name)?.get(1).cloned()
+    };
+    if tag("t").is_some_and(|kind| kind != "stream") {
+        return None;
+    }
+    Uuid::parse_str(&tag("h")?).ok()
+}
+
 /// The names people can mention: the existing profile's, or a new one.
 async fn introduce(
     link: &Link,
@@ -579,17 +599,46 @@ impl Room {
                     room.log(&format!("profile picture not updated: {error}"));
                 }
             }));
-            while let Some(event) = live.recv().await {
-                match event.kind.as_u16() {
-                    44100 | 44101 if event.pubkey == authority => {
-                        self.refresh(&link, &authority).await?
-                    }
-                    9 => {
+            // Channels this seller was told it is in, that the member lists do not show yet.
+            let mut awaited = BTreeSet::new();
+            let mut rechecks = RECHECK.iter();
+            let mut recheck = None;
+            loop {
+                let event = tokio::select! {
+                    event = live.recv() => match event {
+                        Some(event) => Some(event),
+                        None => break,
+                    },
+                    _ = sleep_until(recheck.unwrap_or_else(Instant::now)), if recheck.is_some() => None,
+                };
+                if let Some(event) = event {
+                    let kind = event.kind.as_u16();
+                    if kind == 9 {
                         if let Err(error) = self.receive(event) {
                             self.log(error);
                         }
+                        continue;
                     }
-                    _ => {}
+                    if !matches!(kind, 44100 | 44101) || event.pubkey != authority {
+                        continue;
+                    }
+                    if let Some(channel) = announced(&event) {
+                        if kind == 44100 {
+                            awaited.insert(channel);
+                            rechecks = RECHECK.iter();
+                        } else {
+                            awaited.remove(&channel);
+                        }
+                    }
+                }
+                self.refresh(&link, &authority).await?;
+                awaited.retain(|channel| !self.streams.borrow().contains(channel));
+                recheck = (!awaited.is_empty())
+                    .then(|| rechecks.next())
+                    .flatten()
+                    .map(|wait| Instant::now() + *wait);
+                if recheck.is_none() {
+                    awaited.clear();
                 }
             }
             Err::<(), _>(link::LOST)
