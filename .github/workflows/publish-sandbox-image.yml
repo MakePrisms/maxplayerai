@@ -383,12 +383,14 @@ jobs:
       # downloads later. The durable handles are the manifest-list digests in the run summary. A week
       # rather than a day because a release can fail in a binary build after these are uploaded, and
       # "re-run failed jobs" the next day still has to find them.
+      # `overwrite`: a re-run of this leg replaces its earlier digest instead of failing on the name.
       - name: Upload the sandbox digest
         uses: actions/upload-artifact@v4
         with:
           name: digests-sandbox-${{ steps.arch.outputs.arch }}
           path: /tmp/digests/sandbox/digest
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
       - name: Upload the netfilter digest
@@ -397,6 +399,7 @@ jobs:
           name: digests-netfilter-${{ steps.arch.outputs.arch }}
           path: /tmp/digests/netfilter/digest
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   # ── 3. Merge the per-architecture digests into one manifest list per image ────────────────────

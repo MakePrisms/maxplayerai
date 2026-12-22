@@ -468,6 +468,14 @@ if (!/SANDBOX_DIGEST: \$\{\{ needs\.publish-images\.outputs\.digest \}\}/.test(r
   fail("the release job does not require both image digests from publish-images — a called workflow whose jobs were skipped is green, so the Release could go out with no images");
 }
 
+// The digest gate must be the release job's first step, unconditional, and its failure must stop the job.
+if (!/^ {4}steps:\n {6}- name: Require the tagged sandbox images\n {8}env:/m.test(releaseCode)) {
+  fail("the release job's first step is not an unconditional 'Require the tagged sandbox images' — the Release could be created before, or without, the image check");
+}
+if (/continue-on-error/.test(releaseCode)) {
+  fail("the release job uses 'continue-on-error' — a failed image or completeness check would not stop the Release");
+}
+
 const imagePath = nodePath.join(nodePath.dirname(path), "publish-sandbox-image.yml");
 const imageLines = fs.readFileSync(imagePath, "utf8").split("\n");
 const imageJobs = collectJobs(imageLines.slice(imageLines.findIndex((l) => /^jobs:\s*$/.test(l)) + 1));
@@ -486,6 +494,12 @@ if (imagePushes.length !== 2 || !imagePushes.every((l) => l.includes("push-by-di
 const MERGE_IF = "if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.stage != 'build' && (needs.build.result == 'success' || inputs.stage == 'tag') }}";
 if (!imageJobs.get("merge").includes(`    ${MERGE_IF}`)) {
   fail(`${imagePath}: the merge job's condition changed. It must skip 'stage: build' calls, run in 'stage: tag' calls although build is skipped there, and need a successful build otherwise. Expected: ${MERGE_IF}`);
+}
+
+for (const output of ["digest", "netfilter_digest"]) {
+  if (!imageLines.includes(`        value: \${{ jobs.merge.outputs.${output} }}`)) {
+    fail(`${imagePath}: the '${output}' output does not come from the merge job — the release gate would test something other than the tagged image`);
+  }
 }
 
 console.log("ok: sandbox images are built by digest next to the binaries, and tagged only after the release checks pass");
