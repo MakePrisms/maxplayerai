@@ -542,6 +542,42 @@ async fn a_message_seen_again_after_a_reconnect_is_not_answered_again() {
     .await;
 }
 
+/// Buzz sends the notice first and updates the member list after it.
+#[tokio::test]
+async fn an_addition_announced_before_the_member_list_shows_it_still_counts() {
+    local(async {
+        let w = World::new().await;
+        let user = w.known();
+        let me = w.room.shared.me.to_hex();
+        let new = "5d1c7f0e-3b7e-4c55-8a55-0f6f5a0a9b11";
+        let joined = || {
+            w.room
+                .streams
+                .borrow()
+                .contains(&Uuid::parse_str(new).unwrap())
+        };
+        w.relay.post(signed(
+            &w.authority,
+            44100,
+            "",
+            &[&["p", &me], &["h", new], &["t", "stream"]],
+        ));
+        // The first look finds nothing, and the message that added the seller is already there.
+        quiet().await;
+        assert!(!joined());
+        w.say_in(new, &user, "@maxie work", None);
+        w.relay.post(signed(
+            &w.authority,
+            39002,
+            "",
+            &[&["d", new], &["t", "stream"], &["p", &me]],
+        ));
+        until(|| w.runs() == 1).await;
+        assert!(joined());
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn nothing_is_posted_after_removal() {
     local(async {
