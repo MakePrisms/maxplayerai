@@ -666,12 +666,13 @@ test("Open Chat goes straight to the newest opened team's history without flashi
   } finally { w.page.stop(); }
 });
 
-test("sidebar: a fixed order by name that neither opening a team nor new messages change, with a dot for unread", async () => {
+test("sidebar: most recent activity first; a new message moves a team up, opening one never moves it", async () => {
   const w = await world({
     setup: ({ h, me, relaySk, alice }) => {
-      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)], T - 1000));
+      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)], T - 1000));
+      // No messages yet: placed by when I was added, between the other two.
+      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)], T - 75));
       h.relay.events.push(msg(alice, TEAM, "q", T - 100), msg(alice, OTHER, "b", T - 50));
       h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
     },
@@ -679,23 +680,22 @@ test("sidebar: a fixed order by name that neither opening a team nor new message
   const h = w.h;
   await h.until(() => teamsShown(h).length === 3, "teams");
   const order = ["Busy", "Invite", "Quiet"];
-  assert.deepEqual(teamsShown(h), order, "by name, the pending invite included");
+  assert.deepEqual(teamsShown(h), order, "by latest activity, the pending invite not pinned to the top");
   await h.until(() => texts(h).includes("b"), "newest opened conversation");
   assert.equal(h.window.location.hash, "#" + OTHER);
   assert.equal(h.qa(".team .dot").length, 1, "only the other opened team is unread");
   assert.equal(h.qa(".team.pending").length, 1, "no automatic invite opening");
   h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
-  // Delivered after q2 on the same subscription, so once it shows, q2 has been seen too.
-  h.relay.inject(msg(w.alice, OTHER, "b2", T + 101));
-  await h.until(() => texts(h).includes("b2"), "new messages arrived");
-  assert.deepEqual(teamsShown(h), order, "a new message does not move a team");
+  await h.until(() => teamsShown(h)[0] === "Quiet", "a new message moves its team to the top");
+  const after = ["Quiet", "Busy", "Invite"];
+  assert.deepEqual(teamsShown(h), after);
   assert.equal(h.window.location.hash, "#" + OTHER, "new activity never steals the room");
   h.q<HTMLAnchorElement>('.team a[data-channel="dddddddd-0000-4000-8000-000000000000"]')!.click();
   await h.until(() => h.qa(".team.pending").length === 0, "invite opened");
-  assert.deepEqual(teamsShown(h), order, "opening an invite does not move it");
+  assert.deepEqual(teamsShown(h), after, "opening an invite does not move it");
   h.q<HTMLAnchorElement>('.team a[data-channel="' + TEAM + '"]')!.click();
   await h.until(() => h.window.location.hash === "#" + TEAM, "unread team opened");
-  assert.deepEqual(teamsShown(h), order, "reading a team does not move it");
+  assert.deepEqual(teamsShown(h), after, "reading a team does not move it");
   w.page.stop();
 });
 

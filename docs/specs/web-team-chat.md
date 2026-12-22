@@ -110,13 +110,13 @@ so the key is stored once and nothing is handed between them.
   6-digit code (§4) and redeems a team invite link (§5.5). The **Open** panel at `/account` shows the username,
   Open web chat, the public key with a copy action, and Settings (back up the key, Show nsec,
   sign out). A returning visitor with a ready account goes directly from `/` to chat.
-- **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, in a
-  fixed order by name. The header opens Members, Experts and More (Files, Invite members,
+- **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, most
+  recently active first (§5.2). The header opens Members, Experts and More (Files, Invite members,
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
   navigation. History and team lists scroll independently, keeping the composer in view.
   Without a team link, open the most recently active previously opened team (newest message,
   skipping pending invites). In standalone mode prefer this key’s last selected team if
-  it is still an opened membership. Incoming messages never reorder teams or switch rooms.
+  it is still an opened membership. Incoming messages can reorder teams but never switch rooms.
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
   Without a key, or with a key that is not linked yet, `/chat` sends the person to `/` with a
   return to `/chat`. An installed app with no key first explains how to recover it, since
@@ -266,9 +266,10 @@ Escape or closing the list closes it.
   signature checks and its author is the relay key from the relay's NIP-11 `self`, read once per
   session (§1). A channel without the private tag, whose 39000 is gone (deleted team) or whose
   39002 does not list me, is not shown.
-- Sidebar order: by team name (case-insensitive, team id breaks ties), fixed so that opening a team
-  or a new message never moves a row. A pending invite (added, never opened here) shows "Open"; a
-  dot marks a team that has messages the person has not opened. Opening a
+- Sidebar order: most recent activity first, by the later of the team's newest message and when I
+  was added to it or created it (team id breaks ties). A new message moves its team up; opening a
+  team never moves a row. A pending invite (added, never opened here) sorts like any other team and
+  shows "Open"; a dot marks a team that has messages the person has not opened. Opening a
   pending invite is local, as in `team join`; nothing is sent.
 - Leave: kind 9001 on self, after a confirmation.
 - Names: each member's kind 0 `name`, shown only when it passes the account-label rule; otherwise

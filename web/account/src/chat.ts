@@ -743,7 +743,18 @@ export class ChatPage {
     this.env.local.setItem(READ_KEY, JSON.stringify(r));
   }
 
-  /** A fixed order, by team name (spec §5.2): opening a team or a new message never moves a row. */
+  /** Per team, when I was last added to it or created it: the activity of a team with no messages yet. */
+  private joinedAt(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const e of this.memberEvents.values()) {
+      const mine = e.kind === 9000 ? e.tags.some((t) => t[0] === "p" && t[1] === this.me) : e.kind === 9007 && e.pubkey === this.me;
+      const ch = mine ? e.tags.find((t) => t[0] === "h")?.[1] : undefined;
+      if (ch && (out.get(ch) ?? -1) < e.created_at) out.set(ch, e.created_at);
+    }
+    return out;
+  }
+
+  /** Most recent activity first (spec §5.2), pending invites included: opening a team never moves a row. */
   sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean; newest: number }> {
     const opened = this.opened();
     const reads = this.reads();
@@ -751,8 +762,9 @@ export class ChatPage {
       const newest = this.newestMsg.get(team.channel) ?? -1;
       return { team, pending: !opened.has(team.channel), unread: newest > (reads[team.channel] ?? -1) && opened.has(team.channel), newest };
     });
-    const label = (t: TeamEntry) => this.teamLabel(t, t.channel);
-    rows.sort((a, b) => label(a.team).localeCompare(label(b.team), undefined, { sensitivity: "base", numeric: true }) || a.team.channel.localeCompare(b.team.channel));
+    const joined = this.joinedAt();
+    const active = (r: { team: TeamEntry; newest: number }) => Math.max(r.newest, joined.get(r.team.channel) ?? -1);
+    rows.sort((a, b) => active(b) - active(a) || a.team.channel.localeCompare(b.team.channel));
     return rows;
   }
 
