@@ -158,10 +158,11 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .badge { font-size: 12px; font-weight: 500; color: #111; background: var(--giallo); border-radius: 999px; padding: 2px 8px; white-space: nowrap; }
 .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--rosso); flex: none; }
 /* The header and composer float over the messages, which scroll under them. chat.ts keeps --composer-h
-   at the composer's real height (a long draft, waiting files), so the last message always clears it. */
-.room { --head-h: 76px; --composer-h: 82px; position: relative; display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
+   at the composer's real height (a long draft, waiting files), so the last message always clears it,
+   and --conn-h at the disconnected banner's, so the first one clears that. */
+.room { --head-h: 76px; --composer-h: 82px; --conn-h: 0px; --room-h: calc(var(--chat-height, 100dvh) - var(--nav) - 32px); position: relative; display: flex; flex-direction: column; min-height: 0; border-radius: 22px; background: var(--well); box-shadow: inset 0 0 0 1px var(--edge); overflow: hidden; }
 .room::before, .room::after { content: ""; position: absolute; z-index: 1; left: 0; right: 0; pointer-events: none; -webkit-backdrop-filter: blur(6px); backdrop-filter: blur(6px); }
-.room::before { top: 0; height: calc(var(--head-h) + 14px); background: linear-gradient(rgba(16, 16, 16, 0.85), rgba(16, 16, 16, 0.35)); -webkit-mask-image: linear-gradient(#000 55%, transparent); mask-image: linear-gradient(#000 55%, transparent); }
+.room::before { top: 0; height: calc(var(--head-h) + 14px); background: linear-gradient(rgba(16, 16, 16, 0.85), rgba(16, 16, 16, 0.6)); -webkit-mask-image: linear-gradient(#000 calc(100% - 32px), transparent); mask-image: linear-gradient(#000 calc(100% - 32px), transparent); }
 .room::after { bottom: 0; height: calc(var(--composer-h) + 14px); background: linear-gradient(rgba(16, 16, 16, 0.35), rgba(16, 16, 16, 0.85)); -webkit-mask-image: linear-gradient(transparent, #000 45%); mask-image: linear-gradient(transparent, #000 45%); }
 .room:has(> .composer:empty)::after { display: none; }
 .room-head { position: absolute; inset: 0 0 auto; z-index: 3; display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 16px 22px; }
@@ -212,7 +213,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .invite-members-box .connect-card .row { display: flex; flex-wrap: wrap; gap: 8px; }
 .members-list li { padding: 5px 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.06); box-shadow: inset 0 0 0 1px var(--edge); color: var(--ink2); font-size: 14px; }
 .conn { position: absolute; z-index: 2; top: var(--head-h); left: 18px; right: 18px; margin: 0; padding: 8px 12px; border-radius: 12px; background: rgba(51, 41, 24, 0.94); box-shadow: inset 0 0 0 1px rgba(255, 176, 32, 0.3); color: #ffd9a0; font-size: 14px; }
-.messages { flex: 1; overflow-y: auto; padding: calc(var(--head-h) + 8px) 18px calc(var(--composer-h) + 6px); scroll-padding: var(--head-h) 0 var(--composer-h); display: flex; flex-direction: column; gap: 14px; min-height: 0; }
+.messages { flex: 1; overflow-y: auto; padding: calc(var(--head-h) + var(--conn-h) + 8px) 18px calc(var(--composer-h) + 6px); scroll-padding: calc(var(--head-h) + var(--conn-h) + 14px) 0 calc(var(--composer-h) + 14px); display: flex; flex-direction: column; gap: 14px; min-height: 0; }
 .messages .older { align-self: center; }
 .empty { margin: auto; text-align: center; color: var(--mut); }
 .msg { display: flex; flex-direction: column; gap: 3px; max-width: 100%; }
@@ -255,9 +256,13 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 /* Solid controls where the blur is missing or the person asked for less transparency. */
 @supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
   :root { --glass: #292929; --glass-panel: #222; }
+  .room::before, .room::after { background: var(--well); }
 }
 @media (prefers-reduced-transparency: reduce) {
   :root { --glass: #292929; --glass-panel: #222; }
+  .room::before, .room::after { background: var(--well); -webkit-mask-image: none; mask-image: none; -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .room::before { height: var(--head-h); }
+  .room::after { height: var(--composer-h); }
 }
 
 /* ---------- phone-size pages (site.css, max-width 899px) ---------- */
@@ -302,7 +307,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
   .chat:has(.show-teams) .messages { opacity: .45; }
   .side.show-teams { display: flex; position: absolute; z-index: 4; background: var(--glass-panel); -webkit-backdrop-filter: blur(20px) saturate(1.8); backdrop-filter: blur(20px) saturate(1.8); box-shadow: 0 16px 52px #0009; border: 1px solid var(--edge2); top: calc(62px + env(safe-area-inset-top)); left: 14px; width: min(290px, 100% - 28px); padding: 10px; }
   .side.show-teams, .room-head > :is(.more-panel, .members-panel, .experts-panel, .files-panel) { max-height: calc(var(--chat-height, 100dvh) - 82px - env(safe-area-inset-top) - var(--chat-bottom)); }
-  .room { --head-h: calc(64px + env(safe-area-inset-top)); --composer-h: calc(71px + var(--chat-bottom)); border-radius: 0; box-shadow: none; }
+  .room { --head-h: calc(64px + env(safe-area-inset-top)); --composer-h: calc(71px + var(--chat-bottom)); --room-h: var(--chat-height, 100dvh); border-radius: 0; box-shadow: none; }
   .room-head { padding: calc(10px + env(safe-area-inset-top)) 14px 10px; }
   .chat:has(.room-head > .teams-toggle) .picker-account { display: flex; }
   .side.show-teams .team a { min-height: 44px; }
@@ -403,7 +408,7 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .msg.roster .expert-name { color: var(--giallo); font-weight: 500; }
 .msg.roster.failed .text { color: var(--err); }
 /* "@" in the box: team members and experts, just above it. */
-.mention-list { position: absolute; left: 12px; right: 12px; bottom: 100%; z-index: 5; margin: 0 0 6px; padding: 6px; list-style: none; max-height: min(280px, 45dvh); overflow-y: auto; scroll-padding: 6px; border-radius: 14px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge2), 0 8px 24px rgba(0, 0, 0, 0.45); }
+.mention-list { position: absolute; left: 12px; right: 12px; bottom: 100%; z-index: 5; margin: 0 0 6px; padding: 6px; list-style: none; max-height: min(280px, 45dvh, var(--room-h) - var(--head-h) - var(--composer-h) - 12px); overflow-y: auto; scroll-padding: 6px; border-radius: 14px; background: var(--panel); box-shadow: inset 0 0 0 1px var(--edge2), 0 8px 24px rgba(0, 0, 0, 0.45); }
 .mention-list[hidden] { display: none; }
 .mention { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; padding: 8px 10px; border-radius: 10px; color: var(--ink); font-size: 15px; cursor: pointer; }
 .mention :is(.member-handle, .expert-handle) { overflow-wrap: anywhere; min-width: 0; font: inherit; }

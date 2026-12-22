@@ -921,7 +921,7 @@ export class ChatPage {
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
-    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    const bar = this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -935,14 +935,19 @@ export class ChatPage {
     viewport?.addEventListener("scroll", this.fitViewport);
     this.fitViewport();
     this.feedResize?.disconnect();
-    let width = this.list.clientWidth, height = this.list.clientHeight;
+    let width = this.list.clientWidth, height = this.list.clientHeight, banner = 0;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
-        // The composer floats over the feed: the feed's bottom padding follows its height (account.css).
+        // The composer and the disconnected banner float over the feed: its padding follows their heights (account.css).
         this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
+        const grown = bar.offsetHeight - banner;
+        banner += grown;
+        this.roomEl.style.setProperty("--conn-h", banner + "px");
         width = this.list.clientWidth;
         height = this.list.clientHeight;
         if (this.pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
+        // The padding above the messages changed: keep what is being read where it was.
+        else if (grown) this.list.scrollTop += grown;
       });
       // Border box: the padding set above must not notify again.
       this.feedResize.observe(this.list, { box: "border-box" });
@@ -958,6 +963,7 @@ export class ChatPage {
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
     this.feedResize?.observe(this.composer, { box: "border-box" });
+    this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
     const hasFiles = (ev: globalThis.Event) => [...((ev as DragEvent).dataTransfer?.types ?? [])].includes("Files");
     this.roomEl.addEventListener("dragover", (ev) => {

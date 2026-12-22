@@ -115,7 +115,8 @@ so the key is stored once and nothing is handed between them.
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
   navigation. History and team lists scroll independently, keeping the composer in view. The header
   controls and the composer are translucent and float over the messages, which scroll and blur under
-  them; the feed's padding follows the composer's height, so the last message always clears it.
+  them; the feed's padding follows the composer's height, so the last message always clears it, and the
+  disconnected banner's, so the first one does. Neither moves someone reading older messages.
   Browsers without backdrop blur, and people who ask for reduced transparency, get solid controls.
   Without a team link, open the most recently active previously opened team (newest message,
   skipping pending invites). In standalone mode prefer this key’s last selected team if

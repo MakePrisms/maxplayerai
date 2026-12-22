@@ -699,6 +699,68 @@ test("sidebar: most recent activity first; a new message moves a team up, openin
   w.page.stop();
 });
 
+test("sidebar: a team with no messages is placed by when I created it or was last added; the team id breaks ties", async () => {
+  const at = (n: number) => n + "0000000-0000-4000-8000-000000000000";
+  const w = await world({
+    setup: ({ h, me, relaySk, sk, alice }) => {
+      const mine = [me, getPublicKey(alice)];
+      h.relay.events.push(...team(relaySk, at(1), "Added", mine, T - 300));
+      h.relay.events.push(...team(relaySk, at(2), "Created", mine, T - 900).filter((e) => e.kind !== 9000));
+      h.relay.events.push(finalizeEvent({ kind: 9007, created_at: T - 200, tags: [["h", at(2)], ["name", "Created"]], content: "" }, sk));
+      // Its last message is older than my second add.
+      h.relay.events.push(...team(relaySk, at(3), "Added again", mine, T - 900), msg(alice, at(3), "old", T - 800));
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 100, tags: [["h", at(3)], ["p", me]], content: "" }, relaySk));
+      // Someone else's add is not my activity.
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 10, tags: [["h", at(1)], ["p", getPublicKey(alice)]], content: "" }, relaySk));
+      h.relay.events.push(...team(relaySk, at(5), "Tie B", mine, T - 400), ...team(relaySk, at(4), "Tie A", mine, T - 400));
+    },
+  });
+  try {
+    await w.h.until(() => teamsShown(w.h).length === 5, "teams");
+    assert.deepEqual(teamsShown(w.h), ["Added again", "Created", "Added", "Tie A", "Tie B"]);
+  } finally { w.page.stop(); }
+});
+
+test("the feed's padding follows the composer and the disconnected banner without moving a reader", async () => {
+  let resized = () => {};
+  const seen: unknown[] = [];
+  const before = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { constructor(f: () => void) { resized = f; } observe(e: unknown) { seen.push(e); } unobserve() {} disconnect() {} } as never;
+  try {
+    const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]), msg(alice, TEAM, "hello", T));
+    } });
+    try {
+      await h.until(() => texts(h).includes("hello"), "message");
+      const list = h.q<HTMLElement>(".messages"), room = h.q<HTMLElement>(".room");
+      const size = (sel: string, px: number) => {
+        Object.defineProperty(h.q(sel), "offsetHeight", { value: px, configurable: true });
+        resized();
+      };
+      for (const sel of [".messages", ".composer", ".conn"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      Object.defineProperty(list, "scrollHeight", { value: 1000 });
+      Object.defineProperty(list, "clientHeight", { value: 400 });
+      const scroll = (top: number) => { list.scrollTop = top; list.dispatchEvent(new h.window.Event("scroll") as never); };
+
+      scroll(600);
+      list.scrollTop = 550;
+      size(".composer", 159);
+      assert.equal(room.style.getPropertyValue("--composer-h"), "159px");
+      assert.equal(list.scrollTop, 1000, "at the end: stays at the end");
+
+      scroll(200);
+      size(".composer", 82);
+      assert.equal(list.scrollTop, 200, "the composer never moves a reader");
+      size(".conn", 38);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "38px");
+      assert.equal(list.scrollTop, 238, "the banner's padding above is made up for");
+      size(".conn", 0);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
+      assert.equal(list.scrollTop, 200);
+    } finally { page.stop(); }
+  } finally { globalThis.ResizeObserver = before; }
+});
+
 test("rendering: only text nodes and https links with noopener noreferrer nofollow", () => {
   const h = harness();
   const doc = h.env.doc;
