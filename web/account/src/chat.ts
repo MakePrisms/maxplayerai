@@ -348,6 +348,9 @@ export class ChatPage {
     }
     this.relayKey = self;
     this.push = this.env.push?.({
+      // Closed first, or a click or Escape in the dialog would close it and lose the focus.
+      opening: () => { if (this.panel === "more") this.togglePanel("more"); },
+      closed: () => this.header?.querySelector<HTMLElement>("#more-toggle")?.focus(),
       signer: this.signer, relay: this.env.relayUrl.replace(/^ws/, "http").replace(/\/$/, ""),
       epoch: this.pushEpoch, standalone: !!this.env.standalone,
       current: () => this.room?.channel,

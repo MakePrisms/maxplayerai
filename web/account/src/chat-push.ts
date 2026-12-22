@@ -22,6 +22,10 @@ export interface PushContext {
   teams(): string[];
   current(): string | undefined;
   atLatest(): boolean;
+  /** The dialog is about to open: close the menu it opens from. */
+  opening(): void;
+  /** The dialog closed: put the focus back. */
+  closed(): void;
   navigate(team: string, generation: string): void;
   signedOut(): void;
 }
@@ -213,8 +217,8 @@ export class ChatPush {
   private last: string | null = null;
   private interval?: ReturnType<typeof setInterval>;
   private stopped = false;
-  private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title" });
-  readonly button = h(document, "button", { type: "button", class: "push-button", hidden: true, onclick: () => this.show() }, "Notifications");
+  private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title", onclose: () => this.ctx.closed() });
+  readonly button = h(document, "button", { type: "button", id: "push-toggle", class: "push-button", hidden: true, onclick: () => this.show() }, "Notifications");
 
   constructor(private ctx: PushContext) {
     document.body.appendChild(this.dialog);
@@ -289,7 +293,7 @@ export class ChatPush {
     if (this.binding && (this.binding.owner !== this.ctx.signer.pubkey ||
         typeof Notification === "undefined" || Notification.permission !== "granted")) await this.disable();
     const key = await request<PublicKey>("key").catch(error => {
-      this.button.hidden = false; // The only way to the dialog's Retry.
+      if (!this.stopped) this.button.hidden = false; // The only way to the dialog's Retry.
       throw error;
     });
     this.button.hidden = !key.enabled && !this.binding;
@@ -462,6 +466,7 @@ export class ChatPush {
 
   show(): void {
     this.render();
+    this.ctx.opening();
     this.dialog.showModal();
   }
 
