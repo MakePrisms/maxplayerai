@@ -10,6 +10,7 @@
 current="${MAXPLAYER_DEPLOY_CURRENT:-/run/current-system}"
 profile="${MAXPLAYER_DEPLOY_PROFILE:-/nix/var/nix/profiles/system}"
 run_dir="${MAXPLAYER_DEPLOY_RUN_DIR:-/run}"
+log="$run_dir/maxplayer-deploy.log"
 tries="${MAXPLAYER_DEPLOY_TRIES:-60}"
 interval="${MAXPLAYER_DEPLOY_INTERVAL:-2}"
 window_minutes=20
@@ -27,7 +28,7 @@ usage: maxplayer-deploy relay-vN [--migrations-rehearsed]   deploy a tag
 Run as root. Running it again for the deployed tag only repeats the health checks.
 --migrations-rehearsed: needed when the tag adds database migrations. Rehearse them first
 (docs/DEPLOYMENT.md, "Before an upgrade that adds migrations").
-Exit codes: 0 ok, 1 stopped or failed, 2 usage error.
+Exit codes: 0 ok, 1 stopped, failed, or nixos-rebuild reported an error, 2 usage error.
 USAGE
 }
 
@@ -46,19 +47,32 @@ usage_error() {
 
 github() { curl -fsS --max-time 20 --retry 2 "$api/$1"; }
 
+# "tags/": the bare name would also match a branch. GitHub resolves an annotated tag to its commit.
+commit_of() { github "commits/tags/$1" | jq -r .sha; }
+
 path_of() { readlink -f "$1" || true; }
 
 # <system> -> its migrations, one "database/file sha256" per line, sorted for comm
 migrations_of() { jq -r '.migrations[]' "$1/etc/maxplayer/release.json" | LC_ALL=C sort; }
 
 cmd_status() {
-  local rev="" tags tag="" newest=""
+  local rev="" tags tag="" newest="" name
   if [ -f "$current/etc/maxplayer/release.json" ]; then
     rev="$(jq -r '.revision // empty' "$current/etc/maxplayer/release.json")"
   fi
-  if tags="$(github git/matching-refs/tags/relay-v | jq -r '.[] | "\(.object.sha) \(.ref | ltrimstr("refs/tags/"))"' | sort -k2V)"; then
-    newest="$(tail -n 1 <<<"$tags" | cut -d' ' -f2)"
-    [ -z "$rev" ] || tag="$(awk -v rev="$rev" '$1 == rev { t = $2 } END { print t }' <<<"$tags")"
+  # "<tag> <object type> <object sha>" per line. An annotated tag names a tag object, not the commit.
+  if tags="$(github git/matching-refs/tags/relay-v |
+    jq -r '.[] | (.ref | ltrimstr("refs/tags/")) + " \(.object.type) \(.object.sha)" | select(test("^relay-v[1-9][0-9]* "))' |
+    sort -V)"; then
+    newest="$(tail -n 1 <<<"$tags" | cut -d' ' -f1)"
+    if [ -n "$rev" ]; then
+      tag="$(awk -v rev="$rev" '$3 == rev { t = $1 } END { print t }' <<<"$tags")"
+      if [ -z "$tag" ]; then
+        for name in $(awk '$2 == "tag" { print $1 }' <<<"$tags" | tail -n 5); do
+          [ "$(commit_of "$name" || true)" != "$rev" ] || tag="$name"
+        done
+      fi
+    fi
   fi
   echo "deployed: ${tag:-no known tag} (commit ${rev:-unknown})"
   echo "newest:   ${newest:-unknown (GitHub did not answer)}"
@@ -71,7 +85,7 @@ cmd_status() {
 # One round of checks. Sets $problem and returns 1 at the first one that fails.
 problem=""
 healthy() {
-  local unit path
+  local unit path code
   if [ "$(path_of "$current")" != "$1" ]; then
     problem="the running system is $(path_of "$current"), not $1"
     return 1
@@ -87,10 +101,11 @@ healthy() {
     }
   done
   for path in "${health_paths[@]}"; do
-    curl -fsS -o /dev/null --max-time 6 --resolve "$host:443:127.0.0.1" "https://$host$path" 2>/dev/null || {
-      problem="https://$host$path does not answer 200"
+    code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 6 --resolve "$host:443:127.0.0.1" "https://$host$path" 2>/dev/null || true)"
+    if [ "$code" != 200 ]; then
+      problem="https://$host$path answers ${code:-nothing}, not 200"
       return 1
-    }
+    fi
   done
 }
 
@@ -110,28 +125,55 @@ verify() {
   return 1
 }
 
-flag_is_ours() {
-  [ "$(maxplayer-maintenance status | jq -r '.reason? // empty' 2>/dev/null || true)" = "$window_reason" ]
+# The reason of the active maintenance window, empty when none is on.
+window() { maxplayer-maintenance status | jq -r '.reason? // empty' 2>/dev/null || true; }
+
+# End our own window. One that somebody else announced (a reboot, an incident) is theirs to end.
+end_window() {
+  local reason
+  reason="$(window)"
+  if [ -z "$reason" ] || [ "$reason" = "$window_reason" ]; then
+    maxplayer-maintenance off
+  else
+    say "The maintenance window \"$reason\" is still on; end it with: maxplayer-maintenance off"
+  fi
 }
 
+# From the switch on, a dropped SSH session must not stop the deploy: ignore the hangup, and write
+# through a tee that keeps going (into the log) when the terminal is gone.
+detach() {
+  local tee_pid
+  trap '' HUP
+  exec > >(exec tee -i -p "$log") 2>&1
+  tee_pid=$!
+  # shellcheck disable=SC2064 # the pid is known now
+  trap "exec >&- 2>&-; wait $tee_pid || true" EXIT
+}
+
+may_migrate=0 # 1 when the target adds migrations, or may
 check_migrations() { # <target system> <rehearsed 0|1>
-  local new gone
+  local new gone have want
   [ -f "$1/etc/maxplayer/release.json" ] ||
     die "$tag is older than this command, so its migrations are unknown. Deploy it by hand (docs/DEPLOYMENT.md)."
   if [ ! -f "$current/etc/maxplayer/release.json" ]; then
     [ "$2" = 1 ] ||
       die "the running system does not list its migrations. Check by hand that $tag adds none, or rehearse them, then add --migrations-rehearsed."
+    may_migrate=1
     return 0
   fi
-  gone="$(LC_ALL=C comm -23 <(migrations_of "$current") <(migrations_of "$1") | cut -d' ' -f1)"
+  # Read both first: a failure inside <(...) would look like an empty list.
+  have="$(migrations_of "$current")" || die "cannot read the migrations of the running system"
+  want="$(migrations_of "$1")" || die "cannot read the migrations of $tag"
+  gone="$(LC_ALL=C comm -23 <(echo "$have") <(echo "$want") | cut -d' ' -f1)"
   [ -z "$gone" ] ||
     die "$tag lacks or changes migrations that the running system has, so its services would refuse the database:
 $gone"
-  new="$(LC_ALL=C comm -13 <(migrations_of "$current") <(migrations_of "$1") | cut -d' ' -f1)"
+  new="$(LC_ALL=C comm -13 <(echo "$have") <(echo "$want") | cut -d' ' -f1)"
   if [ -z "$new" ]; then
     say "No new migrations"
     return 0
   fi
+  may_migrate=1
   say "New migrations:"
   echo "$new"
   [ "$2" = 1 ] ||
@@ -139,13 +181,15 @@ $gone"
 }
 
 cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
-  local tag="$1" sha relation flake system unit
+  local tag="$1" sha relation system previous reason
   [ -w "$run_dir" ] || die "cannot write $run_dir (run as root)"
+  # nixos-rebuild inherits the lock on purpose: while a switch runs, no second deploy can start.
   exec 8>"$run_dir/maxplayer-deploy.lock"
   flock -n 8 || die "another maxplayer-deploy is still running"
 
   say "Checking $tag"
-  sha="$(github "commits/$tag" | jq -r .sha)" || die "cannot read $tag from GitHub (does the tag exist?)"
+  sha="$(commit_of "$tag")" ||
+    die "cannot read $tag from GitHub (error above: 404 or 422 = no such tag, 403 or 429 = rate limit, try later)"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "GitHub gave no commit for $tag"
   relation="$(github "compare/main...$sha" | jq -r .status)" || die "cannot compare $tag with main on GitHub"
   case "$relation" in
@@ -154,7 +198,6 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
   esac
 
   # From here on the commit is used, not the tag, so a moved tag cannot change what is deployed.
-  flake="github:$repo/$sha#relay"
   system="$(nix eval --raw "github:$repo/$sha#nixosConfigurations.relay.config.system.build.toplevel.outPath")" ||
     die "cannot evaluate $tag"
 
@@ -165,7 +208,7 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
     fi
     say "$tag is already deployed; checking it"
     verify "$system" || die "$tag is deployed but not healthy: $problem"
-    if flag_is_ours; then maxplayer-maintenance off; fi
+    end_window
     say "$tag is deployed and healthy"
     return 0
   fi
@@ -185,15 +228,27 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
   # Every unit by name: starting only the main one does not wait for, or report, the others.
   systemctl start "${backups[@]}" || die "a backup failed; nothing was deployed. See: journalctl -u 'buzz-relay-backup*' -n 50"
 
-  say "Switching to $tag"
-  maxplayer-maintenance on "$window_minutes" "$window_reason"
+  previous="$(path_of "$current")"
+  detach
+  say "Switching to $tag (log: $log)"
+  reason="$(window)"
+  if [ -z "$reason" ] || [ "$reason" = "$window_reason" ]; then
+    maxplayer-maintenance on "$window_minutes" "$window_reason"
+  else
+    say "Keeping the maintenance window that is already on: $(maxplayer-maintenance status)"
+  fi
+  # The downloaded system itself, not the flake: nothing is fetched or evaluated during the outage.
   local switched=1
-  nixos-rebuild switch --flake "$flake" || switched=0
+  nixos-rebuild switch --no-reexec --store-path "$system" || switched=0
 
   say "Checking the services"
   if verify "$system"; then
-    [ "$switched" = 1 ] || echo "note: nixos-rebuild reported an error (above), but every check passes" >&2
-    maxplayer-maintenance off
+    end_window
+    if [ "$switched" = 0 ]; then
+      echo "maxplayer-deploy: $tag is deployed and the relay is healthy, but nixos-rebuild reported an error (above). Failed units:" >&2
+      systemctl --no-pager --no-legend --failed >&2 || true
+      exit 1
+    fi
     say "$tag is deployed and healthy"
     return 0
   fi
@@ -203,11 +258,14 @@ cmd_deploy() { # <tag> <check only 0|1> <rehearsed 0|1>
 The maintenance window stays on until it expires.
   logs:       journalctl -u ${services[0]} -n 100
   recheck:    maxplayer-deploy $tag
-  undo:       nixos-rebuild switch --rollback && maxplayer-maintenance off
 HELP
-  if [ "$3" = 1 ]; then
-    echo "This deploy may have applied migrations. The old version then needs the backup restored too." >&2
+  if [ "$may_migrate" = 1 ]; then
+    echo "This deploy may have applied migrations. Before you undo it, restore the backup: the old version refuses the new schema." >&2
   fi
+  cat >&2 <<HELP
+  undo:       nixos-rebuild switch --no-reexec --store-path $previous
+  then, when the relay is healthy again:  maxplayer-maintenance off
+HELP
   exit 1
 }
 

@@ -7,6 +7,7 @@
 # usage: deploy.sh <release.json of the relay config>
 # needs on PATH: jq, maxplayer-deploy, maxplayer-maintenance
 set -euo pipefail
+relay_release="$1"
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -24,11 +25,19 @@ stub() { # <name>, body on stdin
 stub curl <<'STUB'
 url="${*: -1}"
 case "$url" in
-  */commits/relay-v9) echo "{\"sha\":\"$sha\"}" ;;
+  */commits/tags/relay-v9) echo "{\"sha\":\"$sha\"}" ;;
   */commits/*) exit 22 ;;
   */compare/main...*) echo "{\"status\":\"$(cat "$work/relation")\"}" ;;
-  */git/matching-refs/*) echo "[{\"ref\":\"refs/tags/relay-v10\",\"object\":{\"sha\":\"b\"}},{\"ref\":\"refs/tags/relay-v9\",\"object\":{\"sha\":\"$sha\"}}]" ;;
-  https://relay.maxplayer.ai/*) [ ! -e "$work/fail/health" ] || exit 22 ;;
+  */git/matching-refs/*) cat "$work/tags" ;;
+  https://relay.maxplayer.ai/*)
+    # fail/health: the HTTP codes to answer first, one per line; the last one repeats
+    code=200
+    if [ -s "$work/fail/health" ]; then
+      code="$(head -n 1 "$work/fail/health")"
+      [ "$(wc -l <"$work/fail/health")" = 1 ] || sed -i 1d "$work/fail/health"
+    fi
+    printf %s "$code"
+    ;;
   *) echo "unexpected url $url" >&2; exit 99 ;;
 esac
 STUB
@@ -40,14 +49,16 @@ stub nix-store <<'STUB'
 STUB
 stub nixos-rebuild <<'STUB'
 maxplayer-maintenance status >"$work/flag-during-switch"
-[ -e "$work/fail/activate" ] || ln -sfn "$work/new" "$work/current"
-ln -sfn "$work/new" "$work/profile"
+[ ! -e "$work/fail/hangup" ] || kill -HUP "$PPID"
+[ -e "$work/fail/activate" ] || ln -sfn "${*: -1}" "$work/current"
+ln -sfn "${*: -1}" "$work/profile"
 [ ! -e "$work/fail/switch" ] || exit 4
 STUB
 stub systemctl <<'STUB'
 case "$1" in
   start) [ ! -e "$work/fail/backup" ] || exit 1 ;;
   is-active) [ ! -e "$work/fail/unit" ] || exit 3 ;;
+  --no-pager) [ "${*: -1}" != --failed ] || echo "some-timer.service failed" ;;
 esac
 STUB
 export PATH="$work/bin:$PATH"
@@ -66,11 +77,15 @@ manifest() { # <system> <migration>...
   shift
   printf '%s\n' "$@" | jq -Rn --arg sha "$sha" '{revision: $sha, migrations: [inputs]}' >"$work/$system/etc/maxplayer/release.json"
 }
+tags() { # "<tag> <object type> <sha>"...
+  printf '%s\n' "$@" | jq -Rn '[inputs | split(" ") | {ref: "refs/tags/\(.[0])", object: {type: .[1], sha: .[2]}}]' >"$work/tags"
+}
 reset() {
   rm -rf "$work/fail" "$work/log" "$work/state/active.json" "$work/flag-during-switch"
   mkdir "$work/fail"
   touch "$work/log"
   echo behind >"$work/relation"
+  tags "relay-v10 commit b" "relay-v9 commit $sha"
   ln -sfn "$work/old" "$work/current"
   ln -sfn "$work/old" "$work/profile"
   manifest old "buzz/1.sql x" "buzz/2.sql y"
@@ -80,6 +95,7 @@ run() { # <args> -> exit code in $code, output in $work/out
   code=0
   maxplayer-deploy "$@" >"$work/out" 2>&1 || code=$?
 }
+logged() { grep -qE -- "$1" "$work/log" && echo yes || echo no; }
 said() { grep -qF -- "$1" "$work/out" && echo yes || echo no; }
 called() { grep -cE -- "$1" "$work/log" || true; }
 flag() { maxplayer-maintenance status | jq -r '.reason? // empty' 2>/dev/null || echo off; }
@@ -92,16 +108,19 @@ reset
 run relay-v9
 check "exit 0" 0 "$code"
 check "says it is healthy" yes "$(said 'relay-v9 is deployed and healthy')"
-check "switches to the commit, not the tag" 1 "$(called "^nixos-rebuild switch --flake github:MakePrisms/maxplayerai/$sha#relay\$")"
+check "evaluates the commit, not the tag" 1 "$(called "^nix eval --raw github:MakePrisms/maxplayerai/$sha#")"
+check "switches to the downloaded system" 1 "$(called "^nixos-rebuild switch --no-reexec --store-path $work/new\$")"
+check "no GitHub or nix call once the backups run" no \
+  "$(sed '1,/^systemctl start/d' "$work/log" | grep -qE 'api.github.com|^nix ' && echo yes || echo no)"
 check "waits for both backups by name" 1 "$(called '^systemctl start buzz-relay-backup.service buzz-relay-backup-maxplayer_registration.service$')"
 check "order: download, backup, switch" "nix-store systemctl nixos-rebuild" \
   "$(grep -E '^(nix-store|systemctl start|nixos-rebuild)' "$work/log" | cut -d' ' -f1 | xargs)"
 check "the window is on during the switch" "relay upgrade" "$(jq -r .reason "$work/flag-during-switch")"
 check "the window is off after it" off "$(flag)"
-check "asks this box, not DNS" yes "$(grep -q -- '--resolve relay.maxplayer.ai:443:127.0.0.1 https://relay.maxplayer.ai/health' "$work/log" && echo yes)"
-check "checks the registration service" yes "$(grep -q 'https://relay.maxplayer.ai/account/health' "$work/log" && echo yes)"
+check "asks this box, not DNS" yes "$(logged '--resolve relay.maxplayer.ai:443:127.0.0.1 https://relay.maxplayer.ai/health')"
+check "checks the registration service" yes "$(logged 'https://relay.maxplayer.ai/account/health')"
 for unit in buzz-relay maxplayer-reviewer maxplayer-registration nginx; do
-  check "checks $unit" yes "$(grep -q "^systemctl is-active --quiet $unit.service" "$work/log" && echo yes)"
+  check "checks $unit" yes "$(logged "^systemctl is-active --quiet $unit.service")"
 done
 
 echo "# again: only the checks, and our leftover window ends"
@@ -114,6 +133,17 @@ check "our window is off" off "$(flag)"
 maxplayer-maintenance on 20 planned reboot >/dev/null
 run relay-v9
 check "someone else's window stays" "planned reboot" "$(flag)"
+
+echo "# somebody else's window is kept during a deploy"
+reset; maxplayer-maintenance on 60 planned reboot >/dev/null; before="$(maxplayer-maintenance status)"; run relay-v9
+check "deploys, says so, and leaves it unchanged" "0 yes" "$code $(said 'window "planned reboot" is still on')"
+check "same window during the switch" "$before" "$(cat "$work/flag-during-switch")"
+check "same window after it" "$before" "$(maxplayer-maintenance status)"
+
+echo "# the SSH session drops during the switch"
+reset; touch "$work/fail/hangup"
+maxplayer-deploy relay-v9 2>&1 | sed '/Switching to/q' >/dev/null || true
+check "the deploy still ends well" "yes off" "$(grep -q 'relay-v9 is deployed and healthy' "$work/run/maxplayer-deploy.log" && echo yes || echo no) $(flag)"
 
 echo "# --check"
 reset
@@ -128,7 +158,7 @@ check "tag not on main -> 1" "1 yes" "$code $(said 'is not on main')"; untouched
 reset; echo ahead >"$work/relation"; run relay-v9
 check "tag ahead of main -> 1" "1 yes" "$code $(said 'is not on main')"; untouched "ahead of main"
 reset; run relay-v8
-check "unknown tag -> 1" "1 yes" "$code $(said 'does the tag exist')"; untouched "unknown tag"
+check "unknown tag -> 1" "1 yes" "$code $(said 'no such tag')"; untouched "unknown tag"
 reset; touch "$work/fail/cache"; run relay-v9
 check "not in the cache -> 1" "1 yes" "$code $(said 'not in the binary cache')"; untouched "not cached"
 reset; touch "$work/fail/backup"; run relay-v9
@@ -154,18 +184,40 @@ check "and deploys with the flag" 0 "$code"
 reset; rm "$work/new/etc/maxplayer/release.json"; run relay-v9 --migrations-rehearsed
 check "target older than the command -> 1" "1 yes" "$code $(said 'older than this command')"; untouched "old target"
 
-echo "# failures after the switch keep the window on"
-for f in health unit activate; do
-  reset; touch "$work/fail/$f"; run relay-v9
-  check "$f fails -> 1, window on, rollback shown" "1 relay upgrade yes" "$code $(flag) $(said 'nixos-rebuild switch --rollback')"
+for bad in old new; do
+  for text in '{"migrations":[' '{}'; do
+    reset; echo "$text" >"$work/$bad/etc/maxplayer/release.json"; run relay-v9 --migrations-rehearsed
+    check "unreadable list ($bad, $text) -> 1" "1 yes" "$code $(said 'cannot read the migrations')"; untouched "unreadable list"
+  done
 done
+
+echo "# failures after the switch keep the window on"
+undo="undo:       nixos-rebuild switch --no-reexec --store-path $work/old"
+for f in "health 502" "health 302" "health 204" unit activate; do
+  # shellcheck disable=SC2086
+  set -- $f
+  reset; echo "${2:-}" >"$work/fail/$1"; run relay-v9
+  check "$f -> 1, window on, undo names the old system" "1 relay upgrade yes no" "$code $(flag) $(said "$undo") $(said 'restore the backup')"
+done
+reset; echo 502 >"$work/fail/health"; manifest new "buzz/1.sql x" "buzz/2.sql y" "buzz/3.sql z"; run relay-v9 --migrations-rehearsed
+check "with new migrations the undo says to restore first" "1 yes" "$code $(said 'restore the backup')"
+reset; echo 502 >"$work/fail/health"; run relay-v9 --migrations-rehearsed
+check "without new migrations it does not" "1 no" "$code $(said 'restore the backup')"
+reset; printf '%s\n' 502 502 200 >"$work/fail/health"; run relay-v9
+check "a service that needs a moment is fine" "0 off" "$code $(flag)"
+# two endpoints a round: two good rounds, one bad one, then only two more good ones
+reset; printf '%s\n' 200 200 200 200 502 200 >"$work/fail/health"; run relay-v9
+check "good rounds must be in a row" "1 relay upgrade" "$code $(flag)"
 reset; touch "$work/fail/switch"; run relay-v9
-check "nixos-rebuild error but healthy -> 0 with a note" "0 yes off" "$code $(said 'reported an error') $(flag)"
+check "nixos-rebuild error but healthy -> 1, failed units named, window off" "1 yes yes off" \
+  "$code $(said 'reported an error') $(said 'some-timer.service failed') $(flag)"
 
 echo "# status and usage"
 reset; run status
 check "status names the deployed tag" yes "$(said "deployed: relay-v9 (commit $sha)")"
 check "status sorts v10 after v9" yes "$(said 'newest:   relay-v10')"
+tags "relay-v10 commit b" "relay-v9 tag c" "relay-v11-test commit $sha" "relay-vfoo commit $sha"; run status
+check "status resolves an annotated tag, ignores other names" "yes yes" "$(said "deployed: relay-v9 (commit $sha)") $(said 'newest:   relay-v10')"
 rm "$work/old/etc/maxplayer/release.json"; run status
 check "status without a list" "0 yes" "$code $(said 'no known tag (commit unknown)')"
 for args in "" "v9" "relay-v" "relay-v09" "relay-v9;id" "relay-v9 --force" "status x"; do
@@ -175,8 +227,8 @@ for args in "" "v9" "relay-v" "relay-v09" "relay-v9;id" "relay-v9 --force" "stat
 done
 
 echo "# the relay config's own release.json"
-check "lists every migration of both databases" "$EXPECTED_MIGRATIONS" "$(jq '.migrations | length' "$1")"
-check "both databases" "buzz maxplayer_registration" "$(jq -r '.migrations[] | split("/")[0]' "$1" | sort -u | xargs)"
+check "lists every migration of both databases" "$EXPECTED_MIGRATIONS" "$(jq '.migrations | length' "$relay_release")"
+check "both databases" "buzz maxplayer_registration" "$(jq -r '.migrations[] | split("/")[0]' "$relay_release" | sort -u | xargs)"
 
 if [ "$fails" -ne 0 ]; then
   echo "$fails check(s) failed; last output:" >&2

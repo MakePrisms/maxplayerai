@@ -166,8 +166,10 @@ maxplayer-deploy relay-vN --migrations-rehearsed     # the tag adds migrations a
 maxplayer-deploy status                              # the deployed tag and the newest tag
 ```
 
-If the SSH session drops during a deploy, run the same command again: for a tag that is already
-deployed it only repeats the checks and ends the window.
+A dropped SSH session does not stop the switch and its checks; the output is also in
+`/run/maxplayer-deploy.log`. Running the same command again is safe: for a tag that is already
+deployed it only repeats the checks and ends the window. A maintenance window that somebody else
+announced stays as it is.
 
 #### Deploying by hand
 
