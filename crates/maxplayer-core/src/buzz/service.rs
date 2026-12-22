@@ -3,6 +3,7 @@ use super::{
     Address, Incoming, Result, Store, enroll, identity, incoming,
     invite::{self, Invite},
     link::{self, Link, Sent},
+    reach::Reach,
     store::{PER_PERSON, Place, State},
 };
 use crate::{opline, seller_node::signer::SignerHandle};
@@ -246,14 +247,13 @@ async fn accept_invite(shared: &Shared, invite: &Invite) -> Result<usize> {
     if !shared.store.has(at) && shared.store.communities()?.len() >= MAX_COMMUNITIES {
         return Err("too many communities");
     }
-    if info(at).await?.needs_owner {
-        enroll::credentials(&settings.home).map_err(|_| NEEDS_OWNER)?;
-    }
-    let mut check = visit(&settings.home, &settings.signer, at, &settings.name).await;
+    let reach = shared.store.reach(at);
+    grant(at, &info(at, reach).await?, &settings.home)?;
+    let mut check = visit(&settings.home, &settings.signer, at, reach, &settings.name).await;
     if check.is_err() {
         // A lost answer may still have joined, so being let in decides, not the reply.
-        let claimed = invite::redeem(&settings.home, &settings.signer, invite).await;
-        check = visit(&settings.home, &settings.signer, at, &settings.name).await;
+        let claimed = invite::redeem(&settings.home, &settings.signer, invite, reach).await;
+        check = visit(&settings.home, &settings.signer, at, reach, &settings.name).await;
         if check.is_err() {
             claimed?;
         }
@@ -321,8 +321,10 @@ struct Info {
     needs_owner: bool,
 }
 
-async fn info(at: &Address) -> Result<Info> {
-    let response = identity::client()?
+async fn info(at: &Address, reach: Reach) -> Result<Info> {
+    let response = reach
+        .client(at)
+        .await?
         .get(format!("https://{}/", at.host()))
         .header("Accept", "application/nostr+json")
         .send()
@@ -340,25 +342,29 @@ async fn info(at: &Address) -> Result<Info> {
     })
 }
 
+/// The owner sign-in to use there, if the community asks for one.
+fn grant(at: &Address, info: &Info, home: &Path) -> Result<Option<identity::Credentials>> {
+    match info.needs_owner {
+        false => Ok(None),
+        // The sign-in service only vouches for communities Buzz hosts.
+        true if !at.hosted() => Err("this community needs a sign-in Maxplayer does not support"),
+        true => enroll::credentials(home).map(Some).map_err(|_| NEEDS_OWNER),
+    }
+}
+
 async fn dial(
     at: &Address,
+    reach: Reach,
     home: &Path,
     signer: &SignerHandle,
 ) -> Result<(
     WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
     PublicKey,
 )> {
-    let info = info(at).await?;
-    let grant = match info.needs_owner {
-        false => None,
-        // The sign-in service only vouches for communities Buzz hosts.
-        true if !at.hosted() => {
-            return Err("this community needs a sign-in Maxplayer does not support");
-        }
-        true => Some(enroll::credentials(home).map_err(|_| NEEDS_OWNER)?),
-    };
+    let info = info(at, reach).await?;
+    let grant = grant(at, &info, home)?;
     Ok((
-        identity::connect(at, signer, grant.as_ref()).await?,
+        identity::connect(at, reach, signer, grant.as_ref()).await?,
         info.authority,
     ))
 }
@@ -427,12 +433,18 @@ pub async fn check(home: &Path, at: &Address, name: Option<&str>) -> Result<Chec
     let signer =
         crate::seller_node::signer::existing(home).map_err(|_| "no seller key in this home")?;
     let name = handle(name, signer.public_key_hex());
-    visit(home, &signer, at, &name).await
+    visit(home, &signer, at, Reach::Any, &name).await
 }
 
-async fn visit(home: &Path, signer: &SignerHandle, at: &Address, name: &str) -> Result<Check> {
+async fn visit(
+    home: &Path,
+    signer: &SignerHandle,
+    at: &Address,
+    reach: Reach,
+    name: &str,
+) -> Result<Check> {
     let me = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller key")?;
-    let (ws, authority) = dial(at, home, signer).await?;
+    let (ws, authority) = dial(at, reach, home, signer).await?;
     let (link, commands) = Link::new();
     let (tx, _rx) = mpsc::channel(1);
     tokio::select! {
@@ -499,8 +511,10 @@ impl Room {
         let mut last = "";
         loop {
             let started = Instant::now();
+            // Read each time: the operator may since have added an invited community by hand.
             let reason = match dial(
                 &self.at,
+                self.shared.store.reach(&self.at),
                 &self.shared.settings.home,
                 &self.shared.settings.signer,
             )

@@ -15,6 +15,8 @@ mod link;
 #[cfg(all(feature = "acp", unix))]
 mod login;
 #[cfg(all(feature = "acp", unix))]
+mod reach;
+#[cfg(all(feature = "acp", unix))]
 pub(crate) mod service;
 #[cfg(all(feature = "acp", unix))]
 mod store;
