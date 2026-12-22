@@ -250,6 +250,7 @@ fn run_sell(
                 SetProfileRequest {
                     name: Some(name.clone()),
                     about: None,
+                    picture: None,
                 },
             ))
             .map_err(|error| {

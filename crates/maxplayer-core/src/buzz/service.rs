@@ -95,6 +95,8 @@ pub(crate) trait Desk {
     async fn screen(&self, event: Event) -> Screen;
     /// Run the seller's agent once in the workspace named id, keeping its files.
     async fn run(&self, id: &str, prompt: &str) -> std::result::Result<String, Failure>;
+    /// The picture in the seller's Maxplayer profile, when it can be shown elsewhere.
+    async fn picture(&self) -> Option<String>;
 }
 
 pub(crate) struct Settings {
@@ -571,6 +573,12 @@ impl Room {
                 self.streams.borrow().len()
             ));
             self.link.send_replace(Some(link.clone()));
+            let (room, to) = (self.clone(), link.clone());
+            let _picture = Task(spawn_local(async move {
+                if let Err(error) = room.show_picture(&to).await {
+                    room.log(&format!("profile picture not updated: {error}"));
+                }
+            }));
             while let Some(event) = live.recv().await {
                 match event.kind.as_u16() {
                     44100 | 44101 if event.pubkey == authority => {
@@ -592,6 +600,39 @@ impl Room {
         };
         self.link.send_replace(None);
         reason
+    }
+
+    /// Put the seller's Maxplayer picture in its profile here. Each community keeps its own
+    /// profiles, and a picture that was set in Buzz stays.
+    async fn show_picture(&self, link: &Link) -> Result<()> {
+        let Some(picture) = self.shared.desk.picture().await else {
+            return Ok(());
+        };
+        let me = self.shared.me;
+        let found = link
+            .fetch(json!({"kinds":[0],"authors":[me],"limit":1}))
+            .await?;
+        let newest = found
+            .into_iter()
+            .filter(|e| e.pubkey == me)
+            .max_by_key(|e| e.created_at);
+        let Some(profile) = newest else {
+            return Ok(());
+        };
+        let data: Value = serde_json::from_str(&profile.content).unwrap_or_default();
+        let shown = ["picture", "image"]
+            .iter()
+            .filter_map(|key| data[key].as_str())
+            .find(|p| !p.is_empty());
+        if shown.is_some_and(|p| p == picture || !crate::profile::is_inline_picture(p)) {
+            return Ok(());
+        }
+        let event = identity::picture(&self.shared.settings.signer, profile, picture).await?;
+        match link.publish(event).await {
+            Sent::Accepted => Ok(()),
+            Sent::Rejected => Err("the relay refused it"),
+            Sent::Lost => Err(link::LOST),
+        }
     }
 
     async fn refresh(&self, link: &Link, authority: &PublicKey) -> Result<()> {

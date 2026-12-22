@@ -110,6 +110,8 @@ enum Operation {
     Enroll(Enrollment),
     #[cfg(unix)]
     Profile(String),
+    /// Our own profile there, as published, and the picture to put in it.
+    Picture(Box<Event>, String),
     Assertion(Address),
     Challenge {
         relay: Address,
@@ -143,6 +145,26 @@ impl Request {
                 EventBuilder::new(Kind::Metadata, metadata.to_string())
                     .sign_with_keys(keys)
                     .map_err(|_| AUTH)
+            }
+            Operation::Picture(profile, picture) => {
+                let bad = "cannot add a picture to this Buzz profile";
+                if profile.kind != Kind::Metadata
+                    || profile.pubkey != keys.public_key()
+                    || profile.verify().is_err()
+                    || !crate::profile::is_inline_picture(&picture)
+                {
+                    return Err(bad);
+                }
+                let mut data: serde_json::Map<String, Value> =
+                    serde_json::from_str(&profile.content).map_err(|_| bad)?;
+                data.insert("picture".into(), picture.into());
+                // Newer than the one it replaces, even within the same second.
+                let time = Timestamp::now().max(profile.created_at + 1u64);
+                EventBuilder::new(Kind::Metadata, Value::Object(data).to_string())
+                    .tags(profile.tags)
+                    .custom_created_at(time)
+                    .sign_with_keys(keys)
+                    .map_err(|_| bad)
             }
             #[cfg(unix)]
             Operation::Enroll(request) => proof(
@@ -200,6 +222,16 @@ impl Request {
 pub(super) async fn profile(signer: &SignerHandle, handle: &str) -> Result<Event> {
     signer
         .buzz_sign(Request(Operation::Profile(handle.into())))
+        .await
+}
+
+pub(super) async fn picture(
+    signer: &SignerHandle,
+    profile: Event,
+    picture: String,
+) -> Result<Event> {
+    signer
+        .buzz_sign(Request(Operation::Picture(Box::new(profile), picture)))
         .await
 }
 

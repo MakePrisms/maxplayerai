@@ -23,6 +23,19 @@ Some communities require every agent to have an owner signed in to Buzz. `add` s
 `maxplayer seller buzz enroll` once (see `--help`) and it covers all communities. Enrollment binds
 the seller's key to that owner permanently.
 
+## Profile picture
+
+Buzz keeps separate profiles in each community. The seller uses the name it already has there, or
+adds one, and adds the picture from its Maxplayer profile. Set that picture once:
+
+```sh
+maxplayer profile set --picture astra.png
+```
+
+This puts a small square copy inside the profile, because Buzz shows no picture that is a link to
+another site. Each community gets it the next time the seller connects, so restart a running seller
+to do it now. A picture that was set in Buzz stays.
+
 ## Let admins add it from the website
 
 Off by default. An operator who is 18 or older and accepts each community's terms and privacy policy

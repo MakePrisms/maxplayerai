@@ -18,13 +18,19 @@ const DEFAULT_FETCH_TIMEOUT_SECS: u64 = 8;
 const PROFILE_CONTENT_MAX: usize = 64 * 1024;
 const PROFILE_NAME_MAX: usize = 128;
 const PROFILE_ABOUT_MAX: usize = 512;
+/// Pictures are kept inside the profile, so they stay well below [`PROFILE_CONTENT_MAX`].
+const PICTURE_SIDE: u32 = 192;
+const PICTURE_MAX: usize = 48 * 1024;
+const PICTURE_PREFIX: &str = "data:image/jpeg;base64,";
 
 /// Inputs for [`set_profile`]. Omitted fields leave existing config values alone;
-/// call with both `None` to re-publish from config as-is.
+/// call with all `None` to re-publish from config as-is.
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct SetProfileRequest {
     pub name: Option<String>,
     pub about: Option<String>,
+    /// An image file's bytes. Published in kind-0 only; the relay's copy is the one kept.
+    pub picture: Option<Vec<u8>>,
 }
 
 /// Outcome of a successful `set_profile` (never includes the secret key).
@@ -107,6 +113,7 @@ pub async fn set_profile_async(
         })?),
         None => None,
     };
+    let picture = request.picture.as_deref().map(inline_picture).transpose()?;
 
     // What `[profile]` becomes, saved only once the relay accepted it: a read or send that failed
     // leaves config.toml as it was, so the next seller start or label fill sees the old state.
@@ -119,6 +126,7 @@ pub async fn set_profile_async(
         &keys,
         profile.name.as_deref(),
         profile.about.as_deref(),
+        picture,
     )
     .await?
     .event_id;
@@ -276,6 +284,57 @@ fn clamp_field(raw: &str, max: usize) -> Option<String> {
     Some(cut)
 }
 
+/// A small square copy of an image file, as a `data:` URL. A link would depend on another host, and
+/// Buzz shows no picture from outside the community.
+fn inline_picture(file: &[u8]) -> Result<String, ProfileError> {
+    use base64::Engine as _;
+    use image::{DynamicImage, ImageDecoder as _, ImageReader, Rgba, RgbaImage, imageops};
+
+    let bad = |error: &dyn fmt::Display| {
+        ProfileError::Input(format!(
+            "picture must be a PNG, JPEG, GIF or WebP image ({error})"
+        ))
+    };
+    let mut reader = ImageReader::new(std::io::Cursor::new(file))
+        .with_guessed_format()
+        .map_err(|e| bad(&e))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    reader.limits(limits);
+    let mut decoder = reader.into_decoder().map_err(|e| bad(&e))?;
+    let turned = decoder.orientation().map_err(|e| bad(&e))?;
+    let mut picture = DynamicImage::from_decoder(decoder).map_err(|e| bad(&e))?;
+    picture.apply_orientation(turned);
+    let small = picture.resize_to_fill(PICTURE_SIDE, PICTURE_SIDE, imageops::FilterType::Lanczos3);
+    // JPEG has no transparency.
+    let mut flat = RgbaImage::from_pixel(PICTURE_SIDE, PICTURE_SIDE, Rgba([255; 4]));
+    imageops::overlay(&mut flat, &small.to_rgba8(), 0, 0);
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+        .encode_image(&DynamicImage::ImageRgba8(flat).to_rgb8())
+        .map_err(|e| bad(&e))?;
+    let url = format!(
+        "{PICTURE_PREFIX}{}",
+        base64::engine::general_purpose::STANDARD.encode(jpeg)
+    );
+    match is_inline_picture(&url) {
+        true => Ok(url),
+        false => Err(ProfileError::Input("picture has too much detail".into())),
+    }
+}
+
+/// Whether a kind-0 `picture` is one [`inline_picture`] made.
+pub(crate) fn is_inline_picture(picture: &str) -> bool {
+    picture.len() <= PICTURE_MAX
+        && picture.strip_prefix(PICTURE_PREFIX).is_some_and(|data| {
+            !data.is_empty()
+                && data
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
+        })
+}
+
 fn buyer_keys(home: &MaxplayerHome) -> Result<nostr_sdk::Keys, ProfileError> {
     let secret = home::read_secret_key_hex(home)?;
     nostr_sdk::Keys::parse(&secret)
@@ -359,15 +418,19 @@ fn not_an_object() -> ProfileError {
 
 /// Fail-closed read-merge-write for replaceable kind-0 (never blind-overwrite), for `profile set`.
 /// Reads this key's kind-0 to the relay's EOSE and republishes every field it holds as published,
-/// with the given name and about set. A read that did not end in EOSE publishes nothing.
+/// with the given name, about and picture set. A read that did not end in EOSE publishes nothing.
 async fn publish_metadata_merged_async(
     home: &MaxplayerHome,
     keys: &nostr_sdk::Keys,
     name: Option<&str>,
     about: Option<&str>,
+    picture: Option<String>,
 ) -> Result<MergedPublish, ProfileError> {
     let (session, mut fields) = open_merge_base(home, keys).await?;
     merge_name_about(&mut fields, name, about, None);
+    if let Some(picture) = picture {
+        fields.insert("picture".into(), picture.into());
+    }
     let event_id = send_metadata(session, home, keys, fields).await?;
     Ok(MergedPublish { event_id })
 }
@@ -1996,6 +2059,7 @@ mod name_fill_tests {
             SetProfileRequest {
                 name: Some("operator-name".into()),
                 about: None,
+                picture: None,
             },
         )
         .await
@@ -2007,6 +2071,48 @@ mod name_fill_tests {
             vec!["not json at all".to_owned()]
         );
         assert_eq!(std::fs::read(&config_path).unwrap(), config_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_picture_is_kept_small_inside_the_profile_and_survives_other_updates() {
+        let mut fx = fixture("picture", None).await;
+        seed_raw_kind0(&fx, r#"{"name":"astra","website":"https://example.com"}"#).await;
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_fn(900, 600, |x, y| image::Rgba([x as u8, y as u8, 90, 200]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let set = |name: Option<&str>, picture: Option<Vec<u8>>| SetProfileRequest {
+            name: name.map(str::to_owned),
+            about: None,
+            picture,
+        };
+        let error = set_profile_async(&mut fx.home, set(None, Some(b"<svg/>".to_vec())))
+            .await
+            .expect_err("not an image");
+        assert!(matches!(error, ProfileError::Input(_)), "{error:?}");
+        assert!(!kind0_contents(&fx).await[0].contains("picture"));
+
+        // The relay keeps the newest by the second.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        set_profile_async(&mut fx.home, set(None, Some(png.into_inner())))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        set_profile_async(&mut fx.home, set(Some("astra-mp"), None))
+            .await
+            .unwrap();
+        let profile: serde_json::Value =
+            serde_json::from_str(&kind0_contents(&fx).await[0]).unwrap();
+        assert_eq!(profile["name"], "astra-mp");
+        assert_eq!(profile["website"], "https://example.com");
+        let picture = profile["picture"].as_str().unwrap();
+        assert!(is_inline_picture(picture), "{} bytes", picture.len());
+        use base64::Engine as _;
+        let jpeg = base64::engine::general_purpose::STANDARD
+            .decode(picture.strip_prefix(PICTURE_PREFIX).unwrap())
+            .unwrap();
+        let shown = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((shown.width(), shown.height()), (PICTURE_SIDE, PICTURE_SIDE));
     }
 
     /// A send the relay refuses leaves config.toml as it was: no generated `about`, no default name
@@ -2033,6 +2139,7 @@ mod name_fill_tests {
             SetProfileRequest {
                 name: Some("operator-name".into()),
                 about: Some("operator".into()),
+                picture: None,
             },
         )
         .await
@@ -2135,6 +2242,7 @@ mod name_fill_tests {
             SetProfileRequest {
                 name: Some("operator-name".into()),
                 about: Some("operator".into()),
+                picture: None,
             },
         )
         .await

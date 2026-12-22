@@ -104,6 +104,7 @@ struct Seller {
     outcome: RefCell<VecDeque<std::result::Result<String, Failure>>>,
     /// When set, a run waits for a permit.
     gate: tokio::sync::Semaphore,
+    picture: RefCell<Option<String>>,
 }
 
 struct Slot(Rc<Cell<usize>>);
@@ -139,6 +140,9 @@ impl Desk for Seller {
             .borrow_mut()
             .pop_front()
             .unwrap_or_else(|| Ok(format!("answer {n}")))
+    }
+    async fn picture(&self) -> Option<String> {
+        self.picture.borrow().clone()
     }
 }
 
@@ -199,6 +203,7 @@ impl World {
             runs: RefCell::default(),
             outcome: RefCell::default(),
             gate: tokio::sync::Semaphore::new(1000),
+            picture: RefCell::default(),
         });
         let room = open(dir.path(), &seller);
         let (authority, relay) = (Keys::generate(), Rc::new(Relay::default()));
@@ -667,6 +672,53 @@ async fn an_existing_profile_is_used_and_never_replaced() {
         let _session = connect(&w.relay, &again, w.authority.public_key());
         until(|| again.link.borrow().is_some()).await;
         assert_eq!(profiles(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_maxplayer_picture_is_added_to_the_profile_but_never_over_one_set_in_buzz() {
+    local(async {
+        let mut w = World::new().await;
+        let keys = Keys::parse(
+            &crate::home::read_secret_key_hex(&crate::home::bootstrap(w.dir.path()).unwrap())
+                .unwrap(),
+        )
+        .unwrap();
+        let profiles = |w: &World| -> Vec<Event> {
+            let events = w.relay.events.borrow();
+            let mine = events.iter().filter(|e| e.kind == Kind::Metadata);
+            mine.cloned().collect()
+        };
+        let data = |e: &Event| serde_json::from_str::<Value>(&e.content).unwrap();
+        let first = profiles(&w).remove(0);
+        for (n, picture) in ["AAAA", "BBBB"].iter().enumerate() {
+            let picture = format!("data:image/jpeg;base64,{picture}");
+            w.seller.picture.replace(Some(picture.clone()));
+            w.session = connect(&w.relay, &w.room, w.authority.public_key());
+            until(|| profiles(&w).len() == n + 2).await;
+            let all = profiles(&w);
+            assert!(all[n + 1].created_at > all[n].created_at);
+            let mut expected = data(&first);
+            expected["picture"] = json!(picture);
+            assert_eq!(data(&all[n + 1]), expected);
+        }
+        // Nothing to do, or a picture someone chose in Buzz.
+        w.session = connect(&w.relay, &w.room, w.authority.public_key());
+        quiet().await;
+        assert_eq!(profiles(&w).len(), 3);
+        let chosen = json!({"name":"maxie","picture":"https://trial.communities.buzz.xyz/a.png"});
+        let later = EventBuilder::new(Kind::Metadata, chosen.to_string())
+            .custom_created_at(Timestamp::now() + 100u64)
+            .sign_with_keys(&keys)
+            .unwrap();
+        w.relay.post(later);
+        w.seller
+            .picture
+            .replace(Some("data:image/jpeg;base64,CCCC".into()));
+        w.session = connect(&w.relay, &w.room, w.authority.public_key());
+        quiet().await;
+        assert_eq!(profiles(&w).len(), 4);
     })
     .await;
 }
