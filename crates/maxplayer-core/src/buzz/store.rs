@@ -71,11 +71,13 @@ impl Store {
              CREATE INDEX IF NOT EXISTS turns_at ON turns(at);",
         )
         .map_err(|_| FAIL)?;
-        // Homes from the first release candidates. Fails when the column is already there.
+        // Homes from earlier builds. Fails when the column is already there, so look for it after.
         let _ = db.execute(
             "ALTER TABLE communities ADD COLUMN invited INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        db.prepare("SELECT invited FROM communities")
+            .map_err(|_| FAIL)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
