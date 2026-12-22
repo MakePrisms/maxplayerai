@@ -62,7 +62,7 @@ async fn profile_names(
     per_page: u32,
 ) -> Vec<[u8; 32]> {
     SearchService::new(pool.clone())
-        .search_profile_names(community, q, None, page, per_page)
+        .search_profile_names(community, q, None, None, page, per_page)
         .await
         .expect("profile name search")
         .hits
@@ -296,7 +296,7 @@ async fn people(
     per_page: u32,
 ) -> Vec<[u8; 32]> {
     SearchService::new(pool.clone())
-        .search_profile_names(community, q, verified_by, page, per_page)
+        .search_profile_names(community, q, verified_by, None, page, per_page)
         .await
         .expect("profile name search")
         .hits
@@ -543,7 +543,7 @@ async fn profile_names_use_verified_name_index() {
     };
     let before = scans().await;
     let found = SearchService::new(pool.clone())
-        .search_profile_names(c, "name1234", Some(relay), 1, 10)
+        .search_profile_names(c, "name1234", Some(relay), None, 1, 10)
         .await
         .expect("profile name search")
         .hits;
@@ -677,7 +677,7 @@ async fn abandoned_search_cancels_its_statement() {
     };
     abandon_under_lock(&pool, "search", || svc.search(&message_query)).await;
     abandon_under_lock(&pool, "search_profile_names", || {
-        svc.search_profile_names(c, "proj", None, 1, 10)
+        svc.search_profile_names(c, "proj", None, None, 1, 10)
     })
     .await;
     teardown(pool, &schema).await;
@@ -755,5 +755,159 @@ async fn cancel_signals_only_the_named_backend() {
         err.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("57014")
     );
+    teardown(pool, &schema).await;
+}
+
+/// Insert a channel holding `members`; returns its id.
+async fn put_channel(
+    pool: &PgPool,
+    community: CommunityId,
+    channel_type: &str,
+    visibility: &str,
+    members: &[[u8; 32]],
+) -> uuid::Uuid {
+    let id = uuid::Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO channels (id, community_id, name, channel_type, visibility, created_by) \
+         VALUES ($1, $2, 'c', $3::channel_type, $4::channel_visibility, $5)",
+    )
+    .bind(id)
+    .bind(community.as_uuid())
+    .bind(channel_type)
+    .bind(visibility)
+    .bind(&members[0][..])
+    .execute(pool)
+    .await
+    .expect("insert channel");
+    for member in members {
+        sqlx::query(
+            "INSERT INTO channel_members (community_id, channel_id, pubkey) VALUES ($1, $2, $3)",
+        )
+        .bind(community.as_uuid())
+        .bind(id)
+        .bind(&member[..])
+        .execute(pool)
+        .await
+        .expect("insert channel member");
+    }
+    id
+}
+
+/// MAXPLAYER: with a reader, name search finds only the reader, sellers with a
+/// heartbeat in the last 7 days, and people who share a private channel or DM
+/// with the reader now. The limit applies before paging.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn profile_names_scoped_to_reader() {
+    let (pool, schema) = setup().await;
+    let c = mk_community(&pool, "profile-names-scoped.example").await;
+    let other = mk_community(&pool, "profile-names-scoped-other.example").await;
+    let now: i64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM now())::bigint")
+        .fetch_one(&pool)
+        .await
+        .expect("database time");
+    let day = 86_400;
+
+    // Each person's profile, newest last, all matching "as".
+    let names = [
+        "reader",
+        "seller",
+        "teammate",
+        "dm",
+        "stale seller",
+        "retracted seller",
+        "other community seller",
+        "stranger",
+        "open channel",
+        "left",
+        "deleted channel",
+        "reader left",
+    ];
+    let mut keys = std::collections::HashMap::new();
+    let mut profiles = std::collections::HashMap::new();
+    for (i, name) in names.into_iter().enumerate() {
+        let key = rand_bytes32();
+        let content = format!(r#"{{"name":"As {name}"}}"#);
+        let id = put_profile_for(&pool, c, key, &content, 1_700_000_000 + i as i64).await;
+        keys.insert(name, key);
+        profiles.insert(name, id);
+    }
+    let reader = keys["reader"];
+
+    for (community, name, at) in [
+        (c, "seller", now - 6 * day),
+        (c, "stale seller", now - 8 * day),
+        (c, "retracted seller", now - 60),
+        (other, "other community seller", now - 60),
+    ] {
+        let id = rand_bytes32();
+        insert_event(&pool, community, id, keys[name], 30340, "", None, at).await;
+        if name == "retracted seller" {
+            sqlx::query("UPDATE events SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+                .bind(c.as_uuid())
+                .bind(&id[..])
+                .execute(&pool)
+                .await
+                .expect("retract heartbeat");
+        }
+    }
+
+    put_channel(&pool, c, "stream", "private", &[reader, keys["teammate"]]).await;
+    put_channel(&pool, c, "dm", "private", &[reader, keys["dm"]]).await;
+    put_channel(&pool, c, "stream", "open", &[reader, keys["open channel"]]).await;
+    let deleted = put_channel(
+        &pool,
+        c,
+        "stream",
+        "private",
+        &[reader, keys["deleted channel"]],
+    )
+    .await;
+    sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(c.as_uuid())
+        .bind(deleted)
+        .execute(&pool)
+        .await
+        .expect("delete channel");
+    for (name, leaver) in [("left", keys["left"]), ("reader left", reader)] {
+        let channel = put_channel(&pool, c, "stream", "private", &[reader, keys[name]]).await;
+        sqlx::query(
+            "UPDATE channel_members SET removed_at = now() \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3",
+        )
+        .bind(c.as_uuid())
+        .bind(channel)
+        .bind(&leaver[..])
+        .execute(&pool)
+        .await
+        .expect("leave channel");
+    }
+
+    let service = SearchService::new(pool.clone());
+    let found = |reader, page, per_page| {
+        let service = &service;
+        async move {
+            service
+                .search_profile_names(c, "as", None, reader, page, per_page)
+                .await
+                .expect("profile name search")
+                .hits
+                .into_iter()
+                .map(|hit| hit.event_id)
+                .collect::<Vec<_>>()
+        }
+    };
+    let expected = ["dm", "teammate", "seller", "reader"].map(|name| profiles[name]);
+    assert_eq!(found(Some(reader), 1, 100).await, expected);
+    assert_eq!(found(Some(reader), 1, 3).await, expected[..3]);
+    assert_eq!(found(Some(reader), 2, 3).await, expected[3..]);
+    // Someone who shares nothing sees sellers and themselves.
+    assert_eq!(
+        found(Some(keys["stranger"]), 1, 100).await,
+        ["stranger", "seller"].map(|name| profiles[name])
+    );
+    // Without a reader, everyone is found.
+    assert_eq!(found(None, 1, 100).await.len(), names.len());
+
     teardown(pool, &schema).await;
 }
