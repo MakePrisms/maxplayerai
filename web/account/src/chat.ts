@@ -947,7 +947,8 @@ export class ChatPage {
         height = this.list.clientHeight;
         if (this.pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
         // The padding above the messages changed: keep what is being read where it was.
-        else if (grown) this.list.scrollTop += grown;
+        // At the very top nothing is above it, so the padding moves it clear of the banner.
+        else if (grown && this.list.scrollTop > 0) this.list.scrollTop += grown;
       });
       // Border box: the padding set above must not notify again.
       this.feedResize.observe(this.list, { box: "border-box" });
