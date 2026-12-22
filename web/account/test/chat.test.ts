@@ -1706,8 +1706,10 @@ test("a push during discovery waits for opened member teams before resuming with
   });
   const seeded: string[][] = [];
   const bell = h.env.doc.createElement("button");
+  let dialog!: { opening(): void; closed(): void };
   bell.textContent = "Notifications";
   const page = new ChatPage({ ...chatEnv(h), push(ctx) {
+    dialog = ctx;
     ctx.navigate(TEAM2, generation);
     return {
       button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
@@ -1727,9 +1729,16 @@ test("a push during discovery waits for opened member teams before resuming with
     await started;
     assert.deepEqual(seeded, [[TEAM, TEAM2]]);
     await h.until(() => h.qa(".push-target").length > 0, "early push target");
-    assert.ok(h.q("#team-panel").contains(bell));
+    assert.ok(!h.q("#team-panel").contains(bell));
     h.button("More options").click();
-    assert.doesNotMatch(h.q("#more-panel").textContent!, /Notifications/);
+    assert.equal(h.q("#more-panel").firstElementChild, bell);
+    dialog.opening();
+    assert.equal(h.qa("#more-panel").length, 0, "the menu closes before the dialog opens");
+    assert.equal(h.env.doc.activeElement, h.q("#more-toggle"));
+    (page as any).renderHeaderQuietly(); // A name loads behind the dialog and replaces the toggle.
+    h.env.doc.body.focus();
+    dialog.closed();
+    assert.equal(h.env.doc.activeElement, h.q("#more-toggle"));
     assert.match(h.q(".push-target").textContent!, /Early click/);
     assert.equal(await pushState(h.idb, s => s.target), undefined);
   } finally { release(); page.stop(); }

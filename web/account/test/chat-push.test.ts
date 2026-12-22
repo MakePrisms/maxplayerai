@@ -14,7 +14,7 @@ const team = crypto.randomUUID();
 const signer = localSigner(generateSecretKey());
 const ctx = {
   epoch: 0, signer, relay: "https://relay.maxplayer.ai", standalone: false,
-  current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {},
+  current: () => team, teams: () => [team], atLatest: () => true, navigate() {}, signedOut() {}, opening() {}, closed() {},
 };
 
 const globals = ["navigator", "indexedDB", "Notification", "fetch", "window", "document", "PushManager", "ServiceWorkerRegistration"];
@@ -176,6 +176,43 @@ test("a mismatched challenge and a refusing extension both leave the installatio
   await drainPush(b.db);
   assert.equal(await pushState(b.db, s => s.active ?? s.pending), undefined);
   assert.equal(await b.reg.pushManager.getSubscription(), undefined);
+});
+
+test("a failed key lookup still shows the menu item, so its Retry can be reached", async () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  let reply = () => new Response(null, { status: 503 });
+  globalThis.fetch = async () => reply();
+  const ui = new ChatPush(ctx);
+  const until = async (ok: () => boolean) => {
+    for (let i = 0; i < 200 && !ok(); i++) await new Promise(r => setTimeout(r, 5));
+    assert.ok(ok(), document.body.textContent!);
+  };
+  const retry = () => [...document.querySelectorAll("button")].find(el => el.textContent === "Retry");
+  try {
+    assert.equal(ui.button.hidden, true);
+    await until(() => !!retry());
+    assert.equal(ui.button.hidden, false);
+    reply = () => Response.json({ enabled: false });
+    retry()!.click();
+    await until(() => ui.button.hidden);
+  } finally { ui.stop(); }
+});
+
+test("the menu closes before the dialog opens, and hears when it closes", () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  const seen: string[] = [];
+  const open = () => !!document.querySelector("dialog")!.open;
+  const ui = new ChatPush({ ...ctx, opening: () => seen.push("opening " + open()), closed: () => seen.push("closed " + open()) });
+  try {
+    ui.button.click();
+    assert.ok(open());
+    document.querySelector<HTMLElement>(".push-close")!.click();
+    assert.deepEqual(seen, ["opening false", "closed false"]);
+  } finally { ui.stop(); }
 });
 
 test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {

@@ -348,6 +348,9 @@ export class ChatPage {
     }
     this.relayKey = self;
     this.push = this.env.push?.({
+      // Closed first, or a click or Escape in the dialog would close it and lose the focus.
+      opening: () => { if (this.panel === "more") this.togglePanel("more"); },
+      closed: () => this.header?.querySelector<HTMLElement>("#more-toggle")?.focus(),
       signer: this.signer, relay: this.env.relayUrl.replace(/^ws/, "http").replace(/\/$/, ""),
       epoch: this.pushEpoch, standalone: !!this.env.standalone,
       current: () => this.room?.channel,
@@ -988,7 +991,7 @@ export class ChatPage {
     this.roomEl.addEventListener("pointerdown", acknowledge);
     this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.push?.button, this.env.install,
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
@@ -1424,6 +1427,7 @@ export class ChatPage {
         tool("more", "More options", this.panel === "files" ? "files-panel" : "more-panel")));
     if (this.panel === "more") {
       this.header.append(this.el("div", { class: "more-panel", id: "more-panel" },
+        this.push?.button,
         this.el("button", { type: "button", id: "files-toggle", onclick: () => {
           this.filesWant = [];
           this.togglePanel("files");
