@@ -191,6 +191,7 @@ impl SellerNodeRunner {
             },
             None,
             attachments,
+            None,
         )
         .await;
         for tool in tools {

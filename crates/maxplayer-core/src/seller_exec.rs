@@ -2273,6 +2273,231 @@ pub fn unified_job_timeout(deadline_unix: u64, now_unix: u64) -> Duration {
     Duration::from_secs(deadline_unix.saturating_sub(now_unix))
 }
 
+/// Lets a run ask its agent, ONCE and in the same conversation, to shorten an inline answer that is
+/// too long to deliver. The caller passes it only when this job may settle inline at all (the buyer
+/// reads inline answers and it is not a contribution); without it a run is one turn, as before.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineAnswerCheck {
+    pub rule: InlineAnswerRule,
+    /// What the workdir is compared with to tell whether the agent left files
+    /// ([`crate::seller_git::has_deliverable_tree`]).
+    pub base_oid: Option<String>,
+    /// The size at which the agent's WHOLE message is cut on its way to the size check: the
+    /// container's outcome file. `None` on the host, which hands the message over whole.
+    pub message_cut_at: Option<usize>,
+}
+
+/// Which final messages are delivered inline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InlineAnswerRule {
+    /// Turn 1 of any job: a marked answer ([`crate::engine::marked_inline_answer`]).
+    Answer,
+    /// A session follow-up, which may also ask the buyer something
+    /// ([`crate::session::session_delivery_content`]).
+    SessionFollowUp,
+}
+
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+impl InlineAnswerCheck {
+    /// How many bytes count against [`INLINE_ANSWER_MAX_BYTES`] if `message` is delivered inline;
+    /// `None` when it would not be.
+    ///
+    /// [`INLINE_ANSWER_MAX_BYTES`]: crate::seller_node::run::INLINE_ANSWER_MAX_BYTES
+    fn inline_size(&self, message: &str) -> Option<usize> {
+        let answer = match (crate::engine::marked_inline_answer(message), self.rule) {
+            (Some(answer), _) => answer,
+            (None, InlineAnswerRule::Answer) => return None,
+            (None, InlineAnswerRule::SessionFollowUp) => {
+                crate::session::session_delivery_content(
+                    false,
+                    crate::session::TurnStatus::Done,
+                    message,
+                )?;
+                message
+            }
+        };
+        // A cut message is refused whatever its answer weighs, so it is over by what was cut. The
+        // cap allows for the marker line, which the stated limit does not count.
+        let whole = match self.message_cut_at {
+            Some(cut) if message.len() > cut => {
+                message.len() - (crate::engine::INLINE_ANSWER_MARKER.len() + 1)
+            }
+            _ => 0,
+        };
+        Some(answer.len().max(whole))
+    }
+
+    /// [`Self::inline_size`], when it is over the limit.
+    fn over_limit(&self, message: &str) -> Option<usize> {
+        self.inline_size(message)
+            .filter(|size| *size > crate::seller_node::run::INLINE_ANSWER_MAX_BYTES)
+    }
+}
+
+/// What the agent is told when its answer was too long: the size it really had, which it cannot
+/// measure well itself, and both ways to deliver.
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+fn shorten_answer_prompt(message: &str, size: usize) -> String {
+    let limit = crate::seller_node::run::INLINE_ANSWER_MAX_BYTES;
+    let question = crate::session::NEEDS_INPUT_MARKER;
+    if message.trim_start().starts_with(question) {
+        return format!(
+            "Your question to the buyer was NOT delivered: it is {size} bytes, and the limit is \
+             {limit} bytes. Ask it again now, shorter, in one message of less than {limit} bytes. \
+             Put this exact line first, alone on its line:\n\
+             {question}\n\
+             This is the only retry. Do not repeat the work."
+        );
+    }
+    format!(
+        "Your answer was NOT delivered: it is {size} bytes, and the limit for an answer in a \
+         message is {limit} bytes. Do ONE of these now:\n\
+         1. Send the answer again, shortened to less than {limit} bytes. Put this exact line first, \
+         alone on its line:\n\
+         {marker}\n\
+         and put the answer on the lines after it, as plain text.\n\
+         2. If it does not fit without losing something the buyer needs, write the full answer to a \
+         file in your working directory (for example ANSWER.md) and leave it on disk. The daemon \
+         delivers the file.\n\
+         This is the only retry. Do not repeat the work.",
+        marker = crate::engine::INLINE_ANSWER_MARKER,
+    )
+}
+
+/// Kept back from the deadline when a run asks for a shorter answer: the snapshot, the push and the
+/// result still have to happen after it.
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+const SHORTEN_ANSWER_RESERVE: Duration = Duration::from_secs(30);
+/// The least time worth asking with. Below it the job fails as it would have without the question.
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+const SHORTEN_ANSWER_MIN_TIME: Duration = Duration::from_secs(60);
+
+/// How long the agent may take to shorten its answer, or `None` when too little time is left. A
+/// session turn also stops at its wrap-up instant.
+#[cfg_attr(not(feature = "acp"), allow(dead_code))]
+fn shorten_answer_time(
+    deadline_unix: u64,
+    wrap_up_at: Option<std::time::SystemTime>,
+    now: std::time::SystemTime,
+) -> Option<Duration> {
+    let deadline = std::time::UNIX_EPOCH.checked_add(Duration::from_secs(deadline_unix))?;
+    let end = deadline.checked_sub(SHORTEN_ANSWER_RESERVE)?;
+    let end = wrap_up_at.map_or(end, |wrap_up| wrap_up.min(end));
+    end.duration_since(now)
+        .ok()
+        .filter(|left| *left >= SHORTEN_ANSWER_MIN_TIME)
+}
+
+/// The [`crate::engine::AfterTurn`] of a seller run: asks for a shorter answer when
+/// [`InlineAnswerCheck`] says the one just given cannot be delivered.
+#[cfg(feature = "acp")]
+struct ShortenAnswer<'a> {
+    check: Option<InlineAnswerCheck>,
+    /// Shared with the sink that fills it.
+    capture: &'a std::cell::RefCell<crate::engine::AgentMessageCapture>,
+    workdir: &'a Path,
+    timeout: AgentRunTimeout,
+    wrap_up_at: Option<std::time::SystemTime>,
+    /// The over-long message, once the agent was asked to shorten it.
+    too_long: Option<String>,
+}
+
+#[cfg(feature = "acp")]
+impl crate::engine::AfterTurn for ShortenAnswer<'_> {
+    async fn follow_up(&mut self) -> Option<crate::engine::FollowUp> {
+        let check = self.check.as_ref()?;
+        // A clone, so that no borrow is held across the await below.
+        let message = self.capture.borrow().clone().into_last_message()?;
+        let size = check.over_limit(&message)?;
+        let limit = crate::seller_node::run::INLINE_ANSWER_MAX_BYTES;
+        // Files are delivered whatever the message says, so there is nothing to repair. An
+        // unreadable tree is left to the snapshot, which reports it.
+        if self.has_files(check).await.unwrap_or(true) {
+            return None;
+        }
+        let Some(time_limit) = shorten_answer_time(
+            self.timeout.deadline_unix()?,
+            self.wrap_up_at,
+            std::time::SystemTime::now(),
+        ) else {
+            eprintln!(
+                "seller: inline answer is {size} bytes, over the {limit}-byte limit; too little \
+                 time left to ask for a shorter one"
+            );
+            return None;
+        };
+        eprintln!(
+            "seller: inline answer is {size} bytes, over the {limit}-byte limit; asking the agent \
+             once for a shorter one"
+        );
+        let text = shorten_answer_prompt(&message, size);
+        self.too_long = Some(message);
+        Some(crate::engine::FollowUp {
+            prompt: crate::driver::PromptTurn {
+                input: vec![crate::driver::ContentBlock::Text { text }],
+            },
+            time_limit,
+        })
+    }
+}
+
+#[cfg(feature = "acp")]
+impl ShortenAnswer<'_> {
+    async fn has_files(
+        &self,
+        check: &InlineAnswerCheck,
+    ) -> Result<bool, crate::seller_git::SellerGitError> {
+        crate::seller_git::has_deliverable_tree_off_runtime(
+            self.workdir.to_path_buf(),
+            check.base_oid.clone(),
+        )
+        .await
+    }
+
+    /// The message this run reports, after the driver has shut down.
+    ///
+    /// When the second turn produced nothing deliverable, the FIRST message stands: the agent did
+    /// answer, so the job must fail for the length of that answer and not as a harness that did
+    /// nothing. When the second turn broke off and files exist, the run fails instead: a file it
+    /// was still writing would otherwise be delivered, and paid for, as the whole answer.
+    async fn last_message(
+        mut self,
+        follow_up: crate::engine::FollowUpEnd,
+    ) -> Result<Option<String>, ExecError> {
+        use crate::engine::FollowUpEnd;
+        let last = self.capture.take().into_last_message();
+        let (Some(check), Some(too_long)) = (self.check.take(), self.too_long.take()) else {
+            return Ok(last);
+        };
+        match follow_up {
+            FollowUpEnd::NotAsked => Ok(last),
+            FollowUpEnd::Completed => {
+                if let Some(size) = last.as_deref().and_then(|text| check.inline_size(text)) {
+                    eprintln!("seller: inline answer after the retry is {size} bytes");
+                    return Ok(last);
+                }
+                // An unreadable tree is left to the snapshot here too.
+                if self.has_files(&check).await.unwrap_or(true) {
+                    return Ok(last);
+                }
+                eprintln!("seller: the retry left no answer and no files");
+                Ok(Some(too_long))
+            }
+            FollowUpEnd::Failed { timed_out, detail } => {
+                eprintln!("seller: the retry for a shorter answer failed: {detail}");
+                if !self.has_files(&check).await.unwrap_or(true) {
+                    return Ok(Some(too_long));
+                }
+                Err(if timed_out {
+                    ExecError::DeadlineExceeded
+                } else {
+                    ExecError::Agent(format!("shortening the answer failed: {detail}"))
+                })
+            }
+        }
+    }
+}
+
 /// Run the agent with bounded retries that stay WITHIN the job deadline.
 ///
 /// A transient agent error is retried until either the attempt budget (`max_attempts`) is spent OR
@@ -2296,6 +2521,9 @@ where
         attempt += 1;
         match run(attempt).await {
             Ok(report) => return Ok(report),
+            // Out of time, by the run's own account. A run that asked for a shorter answer says so
+            // a little before the deadline itself, and a fresh run cannot fit in what is left.
+            Err(error @ ExecError::DeadlineExceeded) => return Err(error),
             // Retry only while BOTH an attempt and the deadline remain; otherwise surface the error
             // so the caller publishes feedback-kind exactly once (past deadline / exhausted).
             Err(_) if attempt < max_attempts && now() < deadline_unix => continue,
@@ -2794,6 +3022,7 @@ pub async fn run_agent_job_with_env(
         timeout,
         agent_env,
         JobAttachments::default(),
+        None,
     )
     .await
 }
@@ -2807,6 +3036,8 @@ pub async fn run_agent_job_with_env(
 /// tool (the bridge entry, with the job's socket directory in `extra_mounts`), and the container-side
 /// delivery orchestrator, which hands back the list the HOST minted, because inside the container the
 /// policy is pass-through and mints nothing.
+///
+/// `answer_check` lets the run ask once for a shorter inline answer ([`InlineAnswerCheck`]).
 #[cfg(feature = "acp")]
 #[allow(clippy::too_many_arguments)]
 pub async fn run_agent_job_in_env(
@@ -2818,9 +3049,10 @@ pub async fn run_agent_job_in_env(
     timeout: AgentRunTimeout,
     agent_env: Option<Vec<(String, String)>>,
     attachments: JobAttachments,
+    answer_check: Option<InlineAnswerCheck>,
 ) -> Result<AgentRunReport, ExecError> {
     use crate::driver::{AcpDriver, AgentCommand, ContentBlock, PromptTurn, SessionConfig};
-    use crate::engine::{run_job, RunParams};
+    use crate::engine::{RunParams, run_job_then};
     use crate::event::JobId;
     use crate::log::EventLog;
 
@@ -2880,19 +3112,28 @@ pub async fn run_agent_job_in_env(
     // update. A turn can complete having done nothing and say WHY in its last message — a blocked
     // host, an exhausted plan — and that text was previously dropped here, leaving the caller to
     // guess a cause from the turn's shape alone.
-    let mut capture = crate::engine::AgentMessageCapture::default();
+    let capture = std::cell::RefCell::new(crate::engine::AgentMessageCapture::default());
+    let mut shorten = ShortenAnswer {
+        check: answer_check,
+        capture: &capture,
+        workdir,
+        timeout,
+        wrap_up_at: None,
+        too_long: None,
+    };
     // The job container is addressable by a name derived from the job, so adopt the guard BEFORE the
     // run: from here on every exit — return, `?`, panic, runtime shutdown — has something that will
     // remove it. Only a docker policy has a container at all; a host executor has nothing to guard.
     let mut container = policy
         .docker_image()
         .map(|_| JobContainer::adopt(job_container_name(&job_id_of(workdir))));
-    let outcome = run_job(
+    let outcome = run_job_then(
         &mut driver,
         &mut log,
         &JobId(format!("seller-{}", short_hash(prompt))),
         params,
-        &mut |event| capture.observe(event),
+        &mut shorten,
+        &mut |event| capture.borrow_mut().observe(event),
     )
     .await;
     // ⛔ The cleanup sits HERE, above the `?`, and moving it below would restore the bug. A timeout or
@@ -2916,7 +3157,7 @@ pub async fn run_agent_job_in_env(
     match outcome.terminal {
         crate::event::JobExecutionStatus::Completed => Ok(AgentRunReport {
             usage: outcome.usage,
-            last_agent_message: capture.into_last_message(),
+            last_agent_message: shorten.last_message(outcome.follow_up).await?,
         }),
         other => Err(ExecError::Agent(format!("agent terminal {other:?}"))),
     }
@@ -2951,9 +3192,10 @@ pub async fn run_session_agent_in_env(
     wrap_up_at: Option<std::time::SystemTime>,
     reset_on_empty_reload: bool,
     release: Box<dyn FnOnce(bool) -> Option<String> + '_>,
+    answer_check: Option<InlineAnswerCheck>,
 ) -> Result<SessionAgentReport, ExecError> {
     use crate::driver::{AcpDriver, AgentCommand, ContentBlock, PromptTurn, SessionConfig};
-    use crate::engine::{SessionTurnEnd, SessionTurnParams, run_session_job};
+    use crate::engine::{SessionTurnEnd, SessionTurnParams, run_session_job_then};
     use crate::event::JobId;
     use crate::log::EventLog;
 
@@ -3003,8 +3245,16 @@ pub async fn run_session_agent_in_env(
         wrap_up_at,
         reset_on_empty_reload,
     };
-    let mut capture = crate::engine::AgentMessageCapture::default();
-    let ended = run_session_job(
+    let capture = std::cell::RefCell::new(crate::engine::AgentMessageCapture::default());
+    let mut shorten = ShortenAnswer {
+        check: answer_check,
+        capture: &capture,
+        workdir,
+        timeout,
+        wrap_up_at,
+        too_long: None,
+    };
+    let ended = run_session_job_then(
         &mut driver,
         &mut log,
         &JobId(format!(
@@ -3017,7 +3267,8 @@ pub async fn run_session_agent_in_env(
                 input: vec![ContentBlock::Text { text }],
             }))
         }),
-        &mut |event| capture.observe(event),
+        &mut shorten,
+        &mut |event| capture.borrow_mut().observe(event),
     )
     .await
     .map_err(|error| classify_run_error(error, timeout))?;
@@ -3048,7 +3299,7 @@ pub async fn run_session_agent_in_env(
             Ok(SessionAgentReport {
                 report: AgentRunReport {
                     usage: outcome.run.usage,
-                    last_agent_message: capture.into_last_message(),
+                    last_agent_message: shorten.last_message(outcome.run.follow_up).await?,
                 },
                 acp_session_id: Some(outcome.session_id),
                 context_reset: outcome.context_reset,
@@ -4448,6 +4699,7 @@ pub async fn run_session_agent_in_env(
     _wrap_up_at: Option<std::time::SystemTime>,
     _reset_on_empty_reload: bool,
     _release: Box<dyn FnOnce(bool) -> Option<String> + '_>,
+    _answer_check: Option<InlineAnswerCheck>,
 ) -> Result<SessionAgentReport, ExecError> {
     Err(ExecError::AcpRequired)
 }
@@ -4464,6 +4716,7 @@ pub async fn run_agent_job_in_env(
     _timeout: AgentRunTimeout,
     _agent_env: Option<Vec<(String, String)>>,
     _attachments: JobAttachments,
+    _answer_check: Option<InlineAnswerCheck>,
 ) -> Result<AgentRunReport, ExecError> {
     Err(ExecError::AcpRequired)
 }
@@ -10613,5 +10866,463 @@ mod mcp_tool_tests {
             "the agent must report the vendor's answer, got: {reply:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// Asking once for a shorter inline answer: every case runs [`run_agent_job_in_env`] or
+/// [`run_session_agent_in_env`] against a real child process speaking ACP over stdio.
+#[cfg(all(test, feature = "acp"))]
+mod shorten_answer_tests {
+    use super::*;
+    use crate::engine::INLINE_ANSWER_MARKER as MARKER;
+    use crate::seller_node::run::INLINE_ANSWER_MAX_BYTES as LIMIT;
+    use std::path::PathBuf;
+    use std::time::SystemTime;
+
+    /// A scripted agent. Prompt number `n` is saved as `prompt-<n>` and answered by sourcing
+    /// `turn-<n>.sh`; a prompt past the script fails the run, so an unexpected question is loud.
+    struct Agent {
+        root: tempfile::TempDir,
+        turns: usize,
+    }
+
+    impl Agent {
+        fn new() -> Self {
+            let root = tempfile::tempdir().expect("tempdir");
+            let workdir = root.path().join("work");
+            std::fs::create_dir(&workdir).expect("workdir");
+            crate::seller_git::init_empty_delivery_workdir(&workdir, &identity()).expect("init");
+            Self { root, turns: 0 }
+        }
+
+        fn workdir(&self) -> PathBuf {
+            self.root.path().join("work")
+        }
+
+        /// One turn: write `files` into the workdir, say `message`, then answer the prompt with
+        /// `reply` (the JSON after the id).
+        fn turn_with(mut self, files: &[&str], message: &str, reply: &str) -> Self {
+            self.turns += 1;
+            let n = self.turns;
+            let root = self.root.path().display().to_string();
+            let mut script = String::new();
+            for file in files {
+                script.push_str(&format!(
+                    "printf 'the full answer' > '{root}/work/{file}'\n"
+                ));
+            }
+            if !message.is_empty() {
+                let frame = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {"sessionId": "s1", "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": message},
+                    }},
+                });
+                std::fs::write(
+                    self.root.path().join(format!("say-{n}")),
+                    format!("{frame}\n"),
+                )
+                .expect("say");
+                script.push_str(&format!("cat '{root}/say-{n}'\n"));
+            }
+            script.push_str(&format!(
+                "printf '{{\"jsonrpc\":\"2.0\",\"id\":%s,{reply}}}\\n' \"$id\"\n"
+            ));
+            std::fs::write(self.root.path().join(format!("turn-{n}.sh")), script).expect("turn");
+            self
+        }
+
+        fn turn(self, files: &[&str], message: &str) -> Self {
+            self.turn_with(files, message, r#""result":{"stopReason":"end_turn"}"#)
+        }
+
+        fn command(&self) -> Vec<String> {
+            let script = format!(
+                r#"n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"authMethods":[]}}}}\n' "$id" ;;
+    *'"session/new"'*) printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s1"}}}}\n' "$id" ;;
+    *'"session/prompt"'*) n=$((n+1)); printf '%s' "$line" > '{root}/prompt-'$n; . '{root}/turn-'$n.sh ;;
+  esac
+done
+"#,
+                root = self.root.path().display()
+            );
+            vec!["/bin/sh".into(), "-c".into(), script]
+        }
+
+        /// The prompts the agent received, as text.
+        fn prompts(&self) -> Vec<String> {
+            (1..)
+                .map_while(|n| {
+                    std::fs::read_to_string(self.root.path().join(format!("prompt-{n}"))).ok()
+                })
+                .map(|line| {
+                    let request: serde_json::Value = serde_json::from_str(&line).expect("json");
+                    request["params"]["prompt"][0]["text"]
+                        .as_str()
+                        .expect("text prompt")
+                        .to_owned()
+                })
+                .collect()
+        }
+
+        async fn run(
+            &self,
+            check: Option<InlineAnswerCheck>,
+            seconds_left: u64,
+        ) -> Result<AgentRunReport, ExecError> {
+            run_agent_job_in_env(
+                &self.command(),
+                &SandboxPolicy::passthrough(),
+                "the task",
+                &self.workdir(),
+                &identity(),
+                job_deadline(seconds_left),
+                None,
+                JobAttachments::default(),
+                check,
+            )
+            .await
+        }
+
+        async fn run_session(
+            &self,
+            check: Option<InlineAnswerCheck>,
+            wrap_up_in: u64,
+        ) -> Result<SessionAgentReport, ExecError> {
+            run_session_agent_in_env(
+                &self.command(),
+                &SandboxPolicy::passthrough(),
+                &self.workdir(),
+                &identity(),
+                job_deadline(600),
+                None,
+                JobAttachments::default(),
+                None,
+                Some(SystemTime::now() + Duration::from_secs(wrap_up_in)),
+                false,
+                Box::new(|_| Some("the follow-up".to_owned())),
+                check,
+            )
+            .await
+        }
+    }
+
+    fn identity() -> DeliveryAgentIdentity {
+        DeliveryAgentIdentity::for_seller(&"e".repeat(64))
+    }
+
+    fn job_deadline(seconds_left: u64) -> AgentRunTimeout {
+        let now = SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_secs();
+        AgentRunTimeout::JobDeadline {
+            remaining: Duration::from_secs(seconds_left),
+            deadline_unix: now + seconds_left,
+        }
+    }
+
+    fn check(rule: InlineAnswerRule) -> Option<InlineAnswerCheck> {
+        Some(InlineAnswerCheck {
+            rule,
+            base_oid: None,
+            message_cut_at: None,
+        })
+    }
+
+    fn answer(bytes: usize) -> String {
+        format!("{MARKER}\n{}", "x".repeat(bytes))
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_limit_is_asked_for_once_more_and_the_shorter_one_is_reported() {
+        let agent = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&[], &answer(100));
+        let report = agent
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("runs");
+        assert_eq!(report.last_agent_message, Some(answer(100)));
+
+        let prompts = agent.prompts();
+        assert_eq!(prompts.len(), 2);
+        let size = LIMIT + 10;
+        assert!(
+            prompts[1].contains(&format!("it is {size} bytes")),
+            "{}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].contains(&format!("{LIMIT} bytes")),
+            "{}",
+            prompts[1]
+        );
+        assert!(
+            prompts[1].contains(&format!("\n{MARKER}\n")),
+            "{}",
+            prompts[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_at_the_limit_is_not_asked_for_again() {
+        let agent = Agent::new().turn(&[], &answer(LIMIT));
+        let report = agent
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("runs");
+        assert_eq!(report.last_agent_message, Some(answer(LIMIT)));
+        assert_eq!(agent.prompts().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_agent_may_write_the_long_answer_to_a_file_instead() {
+        let agent = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&["ANSWER.md"], "It is in ANSWER.md.");
+        let report = agent
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("runs");
+        assert_eq!(
+            report.last_agent_message.as_deref(),
+            Some("It is in ANSWER.md.")
+        );
+        assert!(crate::seller_git::has_deliverable_tree(&agent.workdir(), None).expect("tree"));
+    }
+
+    #[tokio::test]
+    async fn a_second_answer_over_the_limit_is_reported_as_it_is_and_not_asked_for_again() {
+        let agent = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&[], &answer(LIMIT + 5));
+        let report = agent
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("runs");
+        assert_eq!(report.last_agent_message, Some(answer(LIMIT + 5)));
+        assert_eq!(agent.prompts().len(), 2);
+    }
+
+    /// An unmarked reply over an empty tree is `no_sentinel`, which strikes the harness. This agent
+    /// did answer; the job must fail for the length of that answer.
+    #[tokio::test]
+    async fn a_retry_that_leaves_nothing_keeps_the_long_answer() {
+        for second in ["Sorry, I cannot shorten it.", ""] {
+            let agent = Agent::new()
+                .turn(&[], &answer(LIMIT + 10))
+                .turn(&[], second);
+            let report = agent
+                .run(check(InlineAnswerRule::Answer), 600)
+                .await
+                .expect("runs");
+            assert_eq!(
+                report.last_agent_message,
+                Some(answer(LIMIT + 10)),
+                "{second:?}"
+            );
+            assert_eq!(agent.prompts().len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_retry_that_breaks_off_keeps_the_long_answer_but_never_delivers_its_files() {
+        let error = r#""error":{"code":-32000,"message":"model unavailable"}"#;
+        let clean = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn_with(&[], &answer(100), error);
+        let report = clean
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("the first turn completed");
+        assert_eq!(report.last_agent_message, Some(answer(LIMIT + 10)));
+
+        let wrote =
+            Agent::new()
+                .turn(&[], &answer(LIMIT + 10))
+                .turn_with(&["ANSWER.md"], "", error);
+        let failed = wrote
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect_err("a file of a broken turn may be half written");
+        assert!(
+            matches!(&failed, ExecError::Agent(text) if text.contains("model unavailable")),
+            "{failed}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agent_is_not_asked_when_asking_cannot_help() {
+        let long = answer(LIMIT + 10);
+        // The files are the delivery, whatever the message says.
+        let files = Agent::new().turn(&["out.txt"], &long);
+        // This job cannot settle inline.
+        let git_only = Agent::new().turn(&[], &long);
+        // Not marked, so it is not an answer.
+        let unmarked = Agent::new().turn(&[], &"x".repeat(LIMIT + 10));
+        // Under SHORTEN_ANSWER_RESERVE + SHORTEN_ANSWER_MIN_TIME.
+        let late = Agent::new().turn(&[], &long);
+        let answer_rule = check(InlineAnswerRule::Answer);
+        for (agent, check, seconds_left) in [
+            (&files, answer_rule.clone(), 600),
+            (&git_only, None, 600),
+            (&unmarked, answer_rule.clone(), 600),
+            (&late, answer_rule, 80),
+        ] {
+            let report = agent.run(check, seconds_left).await.expect("runs");
+            assert!(
+                report
+                    .last_agent_message
+                    .is_some_and(|text| text.len() > LIMIT)
+            );
+            assert_eq!(agent.prompts().len(), 1);
+        }
+    }
+
+    /// A private job with input files starts from a commit of those files and still settles inline.
+    #[tokio::test]
+    async fn input_files_are_not_taken_for_the_agents_work() {
+        let agent = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&[], &answer(100));
+        std::fs::write(agent.workdir().join("input.txt"), "from the buyer").expect("input");
+        let base = crate::seller_git::snapshot_delivery(
+            &agent.workdir(),
+            &identity(),
+            None,
+            "work",
+            "inputs",
+            &"a".repeat(64),
+        )
+        .expect("base");
+        let check = InlineAnswerCheck {
+            rule: InlineAnswerRule::Answer,
+            base_oid: Some(base),
+            message_cut_at: None,
+        };
+        let report = agent.run(Some(check), 600).await.expect("runs");
+        assert_eq!(report.last_agent_message, Some(answer(100)));
+    }
+
+    #[tokio::test]
+    async fn a_session_follow_up_is_asked_once_and_keeps_its_question_form() {
+        let question = |bytes| {
+            format!(
+                "{}\n{}",
+                crate::session::NEEDS_INPUT_MARKER,
+                "q".repeat(bytes)
+            )
+        };
+        let agent = Agent::new()
+            .turn(&[], &question(LIMIT))
+            .turn(&[], &question(50));
+        let turn = agent
+            .run_session(check(InlineAnswerRule::SessionFollowUp), 500)
+            .await
+            .expect("runs");
+        assert_eq!(turn.report.last_agent_message, Some(question(50)));
+        assert!(!turn.cancelled_for_wrap_up);
+        let prompts = agent.prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(
+            prompts[1].contains(crate::session::NEEDS_INPUT_MARKER),
+            "{}",
+            prompts[1]
+        );
+        assert!(
+            !prompts[1].contains("file"),
+            "a question is no file: {}",
+            prompts[1]
+        );
+
+        // The wrap-up is nearer than the least time worth asking with.
+        let late = Agent::new().turn(&[], &answer(LIMIT + 10));
+        late.run_session(check(InlineAnswerRule::SessionFollowUp), 50)
+            .await
+            .expect("runs");
+        assert_eq!(late.prompts().len(), 1);
+    }
+
+    #[test]
+    fn the_size_is_the_one_the_delivery_is_refused_for() {
+        let host = check(InlineAnswerRule::Answer).expect("check");
+        let container = InlineAnswerCheck {
+            message_cut_at: Some(crate::delivery_orchestrator::OUTCOME_TEXT_MAX_BYTES),
+            ..host.clone()
+        };
+        assert_eq!(host.over_limit(&answer(LIMIT)), None);
+        assert_eq!(container.over_limit(&answer(LIMIT)), None);
+        assert_eq!(host.over_limit(&answer(LIMIT + 1)), Some(LIMIT + 1));
+        assert_eq!(container.over_limit(&answer(LIMIT + 1)), Some(LIMIT + 1));
+        // The container cuts the message, padding included; the host delivers this answer whole.
+        let padded = format!("{MARKER}\n\n\n{}", "x".repeat(LIMIT - 1));
+        assert_eq!(host.over_limit(&padded), None);
+        assert_eq!(container.over_limit(&padded), Some(LIMIT + 1));
+    }
+
+    #[test]
+    fn the_time_to_shorten_ends_before_the_deadline_and_at_the_wrap_up() {
+        let at = |secs| std::time::UNIX_EPOCH + Duration::from_secs(secs);
+        let left = |deadline, wrap_up: Option<u64>| {
+            shorten_answer_time(deadline, wrap_up.map(at), at(1_000))
+        };
+        assert_eq!(left(1_300, None), Some(Duration::from_secs(270)));
+        assert_eq!(left(1_300, Some(1_100)), Some(Duration::from_secs(100)));
+        assert_eq!(left(1_300, Some(1_290)), Some(Duration::from_secs(270)));
+        assert_eq!(left(1_090, None), Some(Duration::from_secs(60)));
+        assert_eq!(left(1_089, None), None);
+        assert_eq!(left(1_300, Some(1_059)), None);
+        assert_eq!(left(900, None), None);
+    }
+
+    /// A retry that ran out of time over a half-written file ends the job as out of time, and
+    /// `run_agent_with_retry` does not start the whole job again in the seconds that are left.
+    #[tokio::test]
+    async fn a_retry_that_runs_out_of_time_is_the_deadline_and_is_not_run_again() {
+        let agent = Agent::new();
+        let workdir = agent.workdir();
+        let settle = || {
+            let capture = std::cell::RefCell::new(crate::engine::AgentMessageCapture::default());
+            let workdir = workdir.clone();
+            async move {
+                ShortenAnswer {
+                    check: check(InlineAnswerRule::Answer),
+                    capture: &capture,
+                    workdir: &workdir,
+                    timeout: job_deadline(600),
+                    wrap_up_at: None,
+                    too_long: Some(answer(LIMIT + 10)),
+                }
+                .last_message(crate::engine::FollowUpEnd::Failed {
+                    timed_out: true,
+                    detail: "timed out".into(),
+                })
+                .await
+            }
+        };
+        assert_eq!(settle().await.expect("no files"), Some(answer(LIMIT + 10)));
+
+        std::fs::write(workdir.join("ANSWER.md"), "half").expect("file");
+        let runs = std::cell::Cell::new(0);
+        let result = run_agent_with_retry(
+            2_000,
+            3,
+            || 1_000,
+            |_| {
+                runs.set(runs.get() + 1);
+                let settled = settle();
+                async move { settled.await.map(|_| AgentRunReport::default()) }
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(ExecError::DeadlineExceeded)));
+        assert_eq!(runs.get(), 1);
     }
 }
