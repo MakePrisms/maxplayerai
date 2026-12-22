@@ -462,6 +462,19 @@ jobs:
     permissions:
       contents: write
     steps:
+      # `needs:` proves publish-images did not FAIL. A called workflow whose jobs were all skipped is
+      # green too, so the digests it reports are what proves the tags were written.
+      - name: Require the tagged sandbox images
+        env:
+          SANDBOX_DIGEST: ${{ needs.publish-images.outputs.digest }}
+          NETFILTER_DIGEST: ${{ needs.publish-images.outputs.netfilter_digest }}
+        run: |
+          set -euo pipefail
+          for digest in "$SANDBOX_DIGEST" "$NETFILTER_DIGEST"; do
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "publish-images reported no digest for a sandbox image — seats on this version would have nothing to pull" >&2; exit 1; }
+          done
+          echo "ok: sandbox $SANDBOX_DIGEST, netfilter $NETFILTER_DIGEST"
+
       - uses: actions/checkout@v4
 
       - uses: actions/download-artifact@v4
@@ -547,6 +560,22 @@ jobs:
           fi
           gh release create "$GITHUB_REF_NAME" "${flags[@]}" dist/*.tar.gz dist/SHA256SUMS install.sh
 
+  build-images:
+    name: Build sandbox images
+    # Starts with the binary builds instead of after them: the image's builder stage compiles its own
+    # `maxplayer`, so it takes nothing from `build`, and waiting for the slowest darwin binary added
+    # ~15 min to every release. `stage: build` pushes by DIGEST only. No tag exists until
+    # `publish-images`, so a release that fails after this leaves untagged images no seat can ask for.
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [plan]
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-sandbox-image.yml
+    with:
+      tag: ${{ github.ref_name }}
+      stage: build
+
   publish-images:
     name: Publish sandbox images
     # Called rather than left to the `release: published` trigger on that workflow. The Release above
@@ -572,7 +601,10 @@ jobs:
     # The version is compiled in (`seller_exec.rs`, `env!("CARGO_PKG_VERSION")`), so the binary cannot
     # be pointed at an older image after the fact. The only orderings that cannot produce that state
     # are the ones where the images exist first.
-    needs: [plan, build, verify-surface]
+    #
+    # This is the TAG half: the images were built by `build-images`, and what waits for the binaries
+    # and the surface check is the step that makes `:v<version>` (and `:latest`) resolve to them.
+    needs: [plan, build, verify-surface, build-images]
     permissions:
       contents: read
       packages: write
@@ -581,6 +613,7 @@ jobs:
       # The tag exactly as pushed, `v` included: a seat pulls `:v<CARGO_PKG_VERSION>`, while
       # plan.outputs.version has the `v` stripped for the crate-version cross-checks.
       tag: ${{ github.ref_name }}
+      stage: tag
 
   publish:
     name: npm publish

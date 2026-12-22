@@ -130,13 +130,17 @@ const jobsStart = lines.findIndex((l) => /^jobs:\s*$/.test(l));
 if (jobsStart < 0) { console.error("could not find the jobs: block"); process.exit(1); }
 
 // Collect each job's own lines, keyed by name.
-const jobs = new Map();
-let current = null;
-for (const line of lines.slice(jobsStart + 1)) {
-  const header = line.match(/^ {2}([A-Za-z][\w-]*):\s*$/);
-  if (header) { current = header[1]; jobs.set(current, []); continue; }
-  if (current) jobs.get(current).push(line);
-}
+const collectJobs = (jobLines) => {
+  const found = new Map();
+  let current = null;
+  for (const line of jobLines) {
+    const header = line.match(/^ {2}([A-Za-z][\w-]*):\s*$/);
+    if (header) { current = header[1]; found.set(current, []); continue; }
+    if (current) found.get(current).push(line);
+  }
+  return found;
+};
+const jobs = collectJobs(lines.slice(jobsStart + 1));
 if (jobs.size === 0) { console.error("no jobs found — the file's shape is not what this check understands"); process.exit(1); }
 
 const fail = (msg) => { console.error(msg); process.exit(1); };
@@ -148,7 +152,7 @@ const fail = (msg) => { console.error(msg); process.exit(1); };
 // it arrived after this list was written. A publish path the list does not name is a publish path
 // with no assertion that it is gated at all — which is the single edit this whole script exists to
 // catch. Add any future one here in the same commit that adds the job.
-for (const name of ["release", "publish", "publish-images"]) {
+for (const name of ["release", "publish", "build-images", "publish-images"]) {
   const body = jobs.get(name);
   if (!body) fail(`expected a '${name}' job — this check is out of date with the workflow`);
   const text = body.join("\n");
@@ -441,8 +445,66 @@ for (const name of ["release", "publish"]) {
   }
 }
 
+// The images are BUILT next to the binaries and TAGGED after the checks, through two calls of one
+// workflow. That split is only safe while three things hold: the early call writes no tag, the late
+// call waits for everything that can fail, and a late call that did nothing cannot look like success.
+const codeOf = (body) => body.filter((l) => !/^\s*#/.test(l)).join("\n");
+const stageOf = (name) => (codeOf(jobs.get(name)).match(/^ {6}stage:\s*(\S+)\s*$/m) || [])[1];
+if (stageOf("build-images") !== "build") {
+  fail("job 'build-images' does not pass 'stage: build' — it would tag images before the binaries and the surface check have passed");
+}
+if (stageOf("publish-images") !== "tag") {
+  fail("job 'publish-images' does not pass 'stage: tag' — it would rebuild the images, or tag nothing");
+}
+const imagesNeedsList = imagesNeeds ? imagesNeeds[1].replace(/[\[\]\s]/g, "").split(",") : [];
+for (const dep of ["build", "verify-surface", "build-images"]) {
+  if (!imagesNeedsList.includes(dep)) {
+    fail(`job 'publish-images' does not depend on ${dep} (needs:) — ':v<version>' and ':latest' could move for a release that then fails`);
+  }
+}
+if (!/SANDBOX_DIGEST: \$\{\{ needs\.publish-images\.outputs\.digest \}\}/.test(releaseCode) ||
+    !/NETFILTER_DIGEST: \$\{\{ needs\.publish-images\.outputs\.netfilter_digest \}\}/.test(releaseCode) ||
+    !/for digest in "\$SANDBOX_DIGEST" "\$NETFILTER_DIGEST"; do\n\s*\[\[ "\$digest" =~ \^sha256:\[0-9a-f\]\{64\}\$ \]\] \|\| \{[^\n]*exit 1; \}/.test(releaseCode)) {
+  fail("the release job does not require both image digests from publish-images — a called workflow whose jobs were skipped is green, so the Release could go out with no images");
+}
+
+// The digest gate must be the release job's first step, unconditional, and its failure must stop the job.
+if (!/^ {4}steps:\n {6}- name: Require the tagged sandbox images\n {8}env:/m.test(releaseCode)) {
+  fail("the release job's first step is not an unconditional 'Require the tagged sandbox images' — the Release could be created before, or without, the image check");
+}
+if (/continue-on-error/.test(releaseCode)) {
+  fail("the release job uses 'continue-on-error' — a failed image or completeness check would not stop the Release");
+}
+
+const imagePath = nodePath.join(nodePath.dirname(path), "publish-sandbox-image.yml");
+const imageLines = fs.readFileSync(imagePath, "utf8").split("\n");
+const imageJobs = collectJobs(imageLines.slice(imageLines.findIndex((l) => /^jobs:\s*$/.test(l)) + 1));
+for (const name of ["build", "merge"]) {
+  if (!imageJobs.has(name)) fail(`${imagePath} has no '${name}' job — this check is out of date with it`);
+}
+for (const [name, body] of imageJobs) {
+  if (name !== "merge" && /imagetools create|docker (?:image )?(?:tag|push)|^\s*tags:\s/m.test(codeOf(body).replace(/^ {6}tags: \$\{\{ steps\.meta\.outputs\.tags \}\}$/m, ""))) {
+    fail(`${imagePath}: job '${name}' writes an image tag — only 'merge' may, because 'build' runs before the release's checks`);
+  }
+}
+const imagePushes = codeOf(imageJobs.get("build")).match(/^\s*outputs: type=image.*$/gm) || [];
+if (imagePushes.length !== 2 || !imagePushes.every((l) => l.includes("push-by-digest=true"))) {
+  fail(`${imagePath}: the build job must push exactly two images, both with push-by-digest=true`);
+}
+const MERGE_IF = "if: ${{ !cancelled() && needs.plan.result == 'success' && inputs.stage != 'build' && (needs.build.result == 'success' || inputs.stage == 'tag') }}";
+if (!imageJobs.get("merge").includes(`    ${MERGE_IF}`)) {
+  fail(`${imagePath}: the merge job's condition changed. It must skip 'stage: build' calls, run in 'stage: tag' calls although build is skipped there, and need a successful build otherwise. Expected: ${MERGE_IF}`);
+}
+
+for (const output of ["digest", "netfilter_digest"]) {
+  if (!imageLines.includes(`        value: \${{ jobs.merge.outputs.${output} }}`)) {
+    fail(`${imagePath}: the '${output}' output does not come from the merge job — the release gate would test something other than the tagged image`);
+  }
+}
+
+console.log("ok: sandbox images are built by digest next to the binaries, and tagged only after the release checks pass");
 console.log("ok: sandbox images are published before the Release and before npm, and neither can proceed without them");
-console.log("ok: release, publish and publish-images are gated on a tag push");
+console.log("ok: release, publish, build-images and publish-images are gated on a tag push");
 console.log("ok: 'npm publish' appears only in the publish job and the fenced npm-probe job");
 console.log("ok: npm-probe is dispatch-only, needs a named package, and can publish 0.0.<n> of a payload package only");
 console.log("ok: no other workflow publishes to npm");
