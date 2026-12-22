@@ -501,6 +501,8 @@ impl Driver for AcpDriver {
             self.discard_stale_updates();
         }
         self.prompted = true;
+        // Usage is per prompt: when this one fails, the previous prompt's report is not its own.
+        self.last_usage = None;
         let id = self.send_request("session/prompt", prompt_params(session_id, turn))?;
         let result = self.wait_response(id).await?;
         // Capture ACP-native usage off the prompt result before we reduce it to a stop reason.

@@ -386,7 +386,10 @@ async fn run_session_turn<D: Driver, A: AfterTurn>(
         FollowUpEnd::NotAsked
     };
     let artifacts = driver.artifacts(&session_id).await?;
-    let usage = larger_usage(usage, driver.usage());
+    let usage = match follow_up {
+        FollowUpEnd::NotAsked => usage,
+        _ => combined_usage(usage, driver.usage()),
+    };
     Ok(SessionTurnEnd::Ran(Box::new(SessionTurnOutcome {
         run: RunOutcome {
             terminal,
@@ -454,7 +457,10 @@ async fn run_turn<D: Driver, A: AfterTurn>(
         })?;
     }
     // Lift whatever usage the driver captured (absent-stays-absent → None).
-    let usage = larger_usage(usage, driver.usage());
+    let usage = match follow_up {
+        FollowUpEnd::NotAsked => usage,
+        _ => combined_usage(usage, driver.usage()),
+    };
     Ok(RunOutcome {
         terminal,
         artifacts,
@@ -535,26 +541,30 @@ async fn ask_follow_up<D: Driver, A: AfterTurn>(
     })
 }
 
-/// Usage of a run that may have had two turns. ACP documents the counts of a prompt result as
-/// running totals of the session, so the later report already includes the earlier one and adding
-/// them would bill the first turn twice. Taking the larger of each keeps the first turn's numbers
-/// when the second reported none, or reported only its own.
-fn larger_usage(
+/// Usage of a run that may have had two turns. The Claude and Codex adapters count from zero at each
+/// prompt (`accumulatedUsage`, `PromptTokenUsage`), so the turns are added. A count only one turn
+/// reported is kept as it is: a lower bound, like any usage a harness reports in part. Two costs are
+/// free-form strings and cannot be added, so the total is unknown.
+fn combined_usage(
     first: Option<UsageMetadata>,
-    last: Option<UsageMetadata>,
+    second: Option<UsageMetadata>,
 ) -> Option<UsageMetadata> {
-    let (first, last) = match (first, last) {
-        (Some(first), Some(last)) => (first, last),
-        (first, last) => return last.or(first),
+    let (first, second) = match (first, second) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
     };
     Some(UsageMetadata {
-        model: last.model.or(first.model),
-        input_tokens: first.input_tokens.max(last.input_tokens),
-        output_tokens: first.output_tokens.max(last.output_tokens),
-        reasoning_tokens: first.reasoning_tokens.max(last.reasoning_tokens),
-        cache_read_tokens: first.cache_read_tokens.max(last.cache_read_tokens),
-        cache_write_tokens: first.cache_write_tokens.max(last.cache_write_tokens),
-        cost: last.cost.or(first.cost),
+        model: second.model.or(first.model),
+        input_tokens: add(first.input_tokens, second.input_tokens),
+        output_tokens: add(first.output_tokens, second.output_tokens),
+        reasoning_tokens: add(first.reasoning_tokens, second.reasoning_tokens),
+        cache_read_tokens: add(first.cache_read_tokens, second.cache_read_tokens),
+        cache_write_tokens: add(first.cache_write_tokens, second.cache_write_tokens),
+        cost: first.cost.xor(second.cost),
     })
 }
 
@@ -1911,34 +1921,32 @@ mod tests {
     unsafe fn noop_drop(_: *const ()) {}
 
     #[test]
-    fn usage_of_two_turns_is_the_larger_count_and_never_the_sum() {
+    fn usage_of_two_turns_is_their_sum_and_an_unknown_count_stays_unknown() {
         let usage = |input, output, cost: Option<&str>| UsageMetadata {
             input_tokens: input,
             output_tokens: output,
-            model: cost.map(|_| "m".to_owned()),
+            cost: cost.map(|amount| crate::driver::UsageCost {
+                amount: amount.into(),
+                basis: "usd".into(),
+            }),
             ..Default::default()
         };
-        // Running totals: the second report includes the first.
-        let both = super::larger_usage(
-            Some(usage(Some(100), Some(10), Some("x"))),
-            Some(usage(Some(150), Some(12), None)),
+        let first = usage(Some(100), Some(10), Some("0.5"));
+        let both = super::combined_usage(
+            Some(first.clone()),
+            Some(usage(Some(20), None, Some("0.1"))),
         )
         .expect("usage");
+        assert_eq!(both, usage(Some(120), Some(10), None));
+        assert_eq!(both.reasoning_tokens, None);
         assert_eq!(
-            (both.input_tokens, both.output_tokens),
-            (Some(150), Some(12))
+            super::combined_usage(Some(first.clone()), None),
+            Some(first.clone())
         );
-        assert_eq!(both.model.as_deref(), Some("m"));
-        // A second report of its own turn only, or with a count missing, does not lower the first.
-        let own = super::larger_usage(
-            Some(usage(Some(100), Some(10), None)),
-            Some(usage(Some(20), None, None)),
-        )
-        .expect("usage");
-        assert_eq!((own.input_tokens, own.output_tokens), (Some(100), Some(10)));
-        let only = Some(usage(Some(1), None, None));
-        assert_eq!(super::larger_usage(only.clone(), None), only);
-        assert_eq!(super::larger_usage(None, only.clone()), only);
-        assert_eq!(super::larger_usage(None, None), None);
+        assert_eq!(
+            super::combined_usage(None, Some(first.clone())),
+            Some(first)
+        );
+        assert_eq!(super::combined_usage(None, None), None);
     }
 }

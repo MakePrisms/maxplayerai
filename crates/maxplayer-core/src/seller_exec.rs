@@ -2432,6 +2432,9 @@ impl crate::engine::AfterTurn for ShortenAnswer<'_> {
         );
         let text = shorten_answer_prompt(&message, size);
         self.too_long = Some(message);
+        // From here on the capture holds the second turn only: a turn that says nothing must read
+        // as silent, not as having sent the first message again.
+        self.capture.take();
         Some(crate::engine::FollowUp {
             prompt: crate::driver::PromptTurn {
                 input: vec![crate::driver::ContentBlock::Text { text }],
@@ -11071,6 +11074,34 @@ done
         );
     }
 
+    /// The adapters report usage per prompt. A second prompt that failed reported none, and the
+    /// first report must not be counted again in its place.
+    #[tokio::test]
+    async fn the_tokens_of_both_turns_are_reported_and_none_twice() {
+        let used = |input: u64| {
+            format!(
+                r#""result":{{"stopReason":"end_turn","usage":{{"inputTokens":{input},"outputTokens":5}}}}"#
+            )
+        };
+        let error = r#""error":{"code":-32000,"message":"model unavailable"}"#.to_owned();
+        let long = answer(LIMIT + 10);
+        for (first_message, second, input) in [
+            (long.as_str(), Some(used(20)), 120),
+            (long.as_str(), Some(error), 100),
+            ("MAXPLAYER-ANSWER-V1\nshort", None, 100),
+        ] {
+            let mut agent = Agent::new().turn_with(&[], first_message, &used(100));
+            if let Some(reply) = second {
+                agent = agent.turn_with(&[], &answer(100), &reply);
+            }
+            let report = agent
+                .run(check(InlineAnswerRule::Answer), 600)
+                .await
+                .expect("runs");
+            assert_eq!(report.usage.expect("usage").input_tokens, Some(input));
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_at_the_limit_is_not_asked_for_again() {
         let agent = Agent::new().turn(&[], &answer(LIMIT));
@@ -11096,6 +11127,16 @@ done
             Some("It is in ANSWER.md.")
         );
         assert!(crate::seller_git::has_deliverable_tree(&agent.workdir(), None).expect("tree"));
+
+        // Without a word: the first message is not reported as this turn's.
+        let silent = Agent::new()
+            .turn(&[], &answer(LIMIT + 10))
+            .turn(&["ANSWER.md"], "");
+        let report = silent
+            .run(check(InlineAnswerRule::Answer), 600)
+            .await
+            .expect("runs");
+        assert_eq!(report.last_agent_message, None);
     }
 
     #[tokio::test]
