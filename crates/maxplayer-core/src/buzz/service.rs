@@ -53,6 +53,8 @@ const REPLY_UNCHECKED: &str = "I finished, but the safety check for my reply isn
 const TIMED_OUT: &str = "I ran out of time on this one. Try a smaller step, or send it again.";
 const FAILED: &str =
     "Something went wrong on my side and I have no answer to post. You can send it again.";
+const CUT_SHORT: &str =
+    "I couldn't post the rest of this answer. Ask me here and I'll send what is missing.";
 const NO_AGENT: &str = "My agent isn't available right now. Please try again later.";
 const UNREADABLE: &str =
     "I couldn't read this thread, so I haven't started this. Please send it again.";
@@ -217,6 +219,10 @@ async fn accept_invites(shared: Rc<Shared>, mut events: mpsc::Receiver<Event>) {
         let Ok(Some(invite)) = shared.settings.signer.buzz_invite(event).await else {
             continue;
         };
+        // Joining twice changes nothing; this only saves the trouble, so it may forget.
+        if seen.len() >= 1000 {
+            seen.clear();
+        }
         if !shared.store.invites().unwrap_or(false) || !seen.insert(invite.code.clone()) {
             continue;
         }
@@ -253,7 +259,9 @@ async fn accept_invite(shared: &Shared, invite: &Invite) -> Result<usize> {
         }
     }
     let streams = check?.streams;
-    shared.store.add(at, now())?;
+    if !shared.store.add_invited(at, now())? {
+        return Err("the operator turned invites off or removed this community");
+    }
     Ok(streams)
 }
 
@@ -772,7 +780,7 @@ impl Room {
     }
 
     /// Answer one message. The error is what to tell the person.
-    async fn turn(&self, m: &Incoming) -> std::result::Result<Vec<String>, &'static str> {
+    async fn turn(self: &Rc<Self>, m: &Incoming) -> std::result::Result<Vec<String>, &'static str> {
         let desk = &self.shared.desk;
         let signer = &self.shared.settings.signer;
         if desk.draining() {
@@ -822,14 +830,21 @@ impl Room {
         if replies.is_empty() {
             return Err(FAILED);
         }
-        let ids = replies.iter().map(|e| e.id.to_hex()).collect();
+        let mut posted = Vec::new();
         for reply in replies {
+            let id = reply.id.to_hex();
             if !self.deliver(m.channel, reply).await {
                 self.log("an answer could not be posted");
-                return Err(FAILED);
+                if posted.is_empty() {
+                    return Err(FAILED);
+                }
+                // What people can read stays part of the conversation.
+                self.say(m.channel, m.root, CUT_SHORT);
+                break;
             }
+            posted.push(id);
         }
-        Ok(ids)
+        Ok(posted)
     }
 
     /// Post an already signed event, across reconnects. The relay keeps one copy per id, so sending

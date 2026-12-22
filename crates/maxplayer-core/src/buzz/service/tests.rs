@@ -22,6 +22,8 @@ struct Relay {
     inbox: RefCell<Option<mpsc::UnboundedSender<Event>>>,
     /// Drop the connection when the seller posts, before storing (true) or acknowledging (false).
     drop_on_post: Cell<Option<bool>>,
+    /// Refuse posts that start with this.
+    refuse: Cell<Option<char>>,
 }
 
 impl Relay {
@@ -72,6 +74,10 @@ impl Relay {
                             let dropping = if e.kind.as_u16() == 9 { self.drop_on_post.take() } else { None };
                             if dropping == Some(true) {
                                 return;
+                            }
+                            if self.refuse.get().is_some_and(|c| e.content.starts_with(c)) {
+                                link::send(&mut ws, json!(["OK", e.id, false, ""])).await.unwrap();
+                                continue;
                             }
                             if !self.events.borrow().iter().any(|old| old.id == e.id) {
                                 self.events.borrow_mut().push(e.clone());
@@ -492,6 +498,24 @@ async fn an_answer_survives_a_dropped_connection_and_is_posted_once() {
 }
 
 #[tokio::test]
+async fn an_answer_cut_short_says_so_and_what_was_posted_stays_in_the_conversation() {
+    local(async {
+        let w = World::new().await;
+        let user = w.known();
+        let long = format!("{}\n{}", "a".repeat(PART_CHARS - 1), "b".repeat(9));
+        w.seller.outcome.borrow_mut().push_back(Ok(long));
+        w.relay.refuse.set(Some('b'));
+        let root = w.say(&user, "@maxie work", None);
+        assert_eq!(w.reply(&root, 2).await, CUT_SHORT);
+        assert!(w.replies(&root)[0].starts_with("aaa"));
+        w.say(&user, "go on", Some(&root));
+        until(|| w.runs() == 2).await;
+        assert!(w.seller.runs.borrow()[1].1.contains("aaa"));
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_message_seen_again_after_a_reconnect_is_not_answered_again() {
     local(async {
         let mut w = World::new().await;
@@ -661,8 +685,17 @@ fn invites_are_off_until_turned_on_and_never_undo_a_removal() {
     // Only the operator adding it by hand clears that.
     store.add(&at(), 2).unwrap();
     assert!(!store.was_removed(&at()).unwrap());
+    store.remove(&at()).unwrap();
+    // Neither does a join that was under way when the operator removed it or turned invites off.
+    assert!(!store.add_invited(&at(), 3).unwrap());
+    let other = Address::parse("other.communities.buzz.xyz").unwrap();
     store.set_invites(false).unwrap();
     assert!(!store.invites().unwrap());
+    assert!(!store.add_invited(&other, 3).unwrap());
+    store.set_invites(true).unwrap();
+    assert!(store.add_invited(&other, 3).unwrap());
+    assert!(store.add_invited(&other, 4).unwrap());
+    assert_eq!(store.communities().unwrap().len(), 1);
 }
 
 /// The two ends of the path: a private message reaches the service only as a valid invite, and a

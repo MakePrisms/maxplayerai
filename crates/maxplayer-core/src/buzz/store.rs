@@ -104,6 +104,18 @@ impl Store {
         .map(|n| n == 1)
     }
 
+    /// Joined from an invite. False when the operator meanwhile turned invites off or removed the
+    /// community: joining takes a while, and what they said last counts.
+    pub(super) fn add_invited(&self, address: &Address, now: u64) -> Result<bool> {
+        self.run(
+            "INSERT OR IGNORE INTO communities(host, added_at) SELECT ?1,?2
+             WHERE EXISTS (SELECT 1 FROM settings WHERE name='invites' AND value=1)
+             AND NOT EXISTS (SELECT 1 FROM removed WHERE host=?1)",
+            params![address.host(), now],
+        )?;
+        Ok(self.has(address))
+    }
+
     /// Whether invites from the website are accepted without asking the operator.
     pub fn invites(&self) -> Result<bool> {
         self.0

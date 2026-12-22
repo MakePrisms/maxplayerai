@@ -10,8 +10,9 @@ a query string or storage. The service sees ciphertext, recipient, timing
 and ordinary request metadata, not the invite. Only use a trusted website
 deployment; as with any web form, its client code handles the plaintext.
 
-The server checks the origin, size, time, signature, exact recipient and
-rate limits. After authentication it reads the latest signed kind-30340
+The server checks the origin, size, time, signature and exact recipient.
+It has no rate limit: a seller takes invites one at a time from a bounded
+queue. If the form is abused, limit /api/buzz-invite in the Vercel Firewall. After authentication it reads the latest signed kind-30340
 `d=maxplayer-seller` for the recipient from the fixed relay through EOSE.
 The profile and forwarder require `accepting=y` and `buzz=invite-v1` on that
 same beat, at most 750 seconds old and no more than 30 seconds ahead.
@@ -40,12 +41,9 @@ seller in. A seller shows the button only after its operator runs
    no funds or signing duties elsewhere. Set BUZZ_RELAY_SECRET to its hex
    secret in production-only sensitive environment settings. Do not reuse a
    seller, owner, buyer or Buzz identity. Never expose it to preview builds.
-3. Configure the Vercel Firewall SDK limits buzz-invite-ip and buzz-invite-seller
-   (suggested: 5/minute per platform client IP and 10/minute per seller).
-   No valid rate-limit response means no delivery. Keep request bodies and
-   credentials out of logs. The API is unavailable on static-only hosting.
-4. Only after checking both limits, set BUZZ_ENABLED=1 in production and
-   rebuild. The browser receives only a boolean, not the secret.
+   Keep request bodies and credentials out of logs. The API is unavailable on
+   static-only hosting.
+3. Set BUZZ_ENABLED=1 in production and rebuild. The browser receives only a boolean, not the secret.
    Verify relay acceptance and membership separately in a consenting test
    community before rollout. To disable, revoke the service member, remove
    the secret and unset BUZZ_ENABLED, then redeploy. Stop the seller separately.
