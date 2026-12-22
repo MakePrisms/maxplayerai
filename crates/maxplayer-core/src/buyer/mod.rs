@@ -988,7 +988,19 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             }).collect();
             // Session jobs (§10): absent unless `[sessions] enabled` (one-shot bytes unchanged).
             let session = session_reply::view(context, &view, delivered);
+            let scans = (!matches!(crate::review::enrollment::load(&context.home,&view.job_id),Ok(None))).then(|| {
+                view.results.iter().map(|result| {
+                    let subject = crate::review::Subject {
+                        offer: view.job_id.clone(), event: result.result_id.clone(),
+                        kind: crate::kinds::JOB_RESULT_KIND, commit: result.commit_oid.clone(),
+                    };
+                    (result.result_id.clone(),crate::review::protected::status(&context.home,&subject))
+                }).collect::<serde_json::Map<_,_>>()
+            });
             let mut response = json!(GetJobResponse { view, awarded, awarded_delivery_pending, review_status });
+            if let Some(scans) = scans {
+                response["delivery_scans"] = Value::Object(scans);
+            }
             response["award_read_confirmed"] = json!(award_read_confirmed);
             // Only the existing buyer reconciliation decides that held funds are released.
             // An unreadable ledger is unknown, never an empty reservation.

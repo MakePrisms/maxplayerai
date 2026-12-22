@@ -90,13 +90,43 @@ and encryption. The operator must atomically publish the loaded generation after
 verification, with engine version string, numeric definition version and Unix
 timestamps, e.g. `{"engine":"1.5.5","definitions":12345,"database_at":1700000000,"checked_at":1700000100}`
 (example timestamps are deliberately expired). The worker compares the record to
-the live VERSION reply before and after a scan. The updater and scanner isolation
-are not provisioned by the reviewer.
+the live VERSION reply before and after a scan. On NixOS, the optional service below manages this record instead.
 
-Pilot limitations: no human release path for unscanned deliveries yet, no
-automatic recovery of failed scans, and no managed scanner supervisor. A held
-delivery does not authorize payment. See the [design](specs/delivery-malware-scanning.md)
-for the remaining rollout gates.
+#### Isolated staging only
+
+Leave the production host unchanged. On a disposable relay using the same
+flake, set `services.maxplayer.reviewer.deliveryMalware = true;`. This
+configures the reviewer socket, not buyer enrollment. Check
+`mp-av-update.service`, `mp-av-update.timer`, `mp-av.service` and
+`maxplayer-reviewer.service` with systemctl. Do not enable buyers until
+`/run/mp-av/loaded.json` agrees with the local VERSION response. Check
+that the updater can reach the signature mirrors but the worker has only
+Unix sockets, no reviewer credentials, and a private bounded scratch mount.
+Use a supported, patched engine. Run `python3 -B nix/tests/reviewer-scanner.py`
+for the local supervisor tests.
+
+FreshClam checks hourly. A successful check stamps the daily database
+version and build time. A change of stamp restarts the isolated worker after
+the active stream. Expect a cold start; monitor memory and queue time. Stale
+or mismatched definitions must hold protected work. A disconnected reviewer
+forces the supervisor to reap its scanner before taking a new stream.
+The reviewer and relay do not depend on the daemon starting successfully.
+
+The buyer retries signed queue-full or unavailable replies at most twice,
+keeping each signed request and response encrypted under the result ID.
+A client timeout does not advance the attempt. An unacknowledged send reuses
+the same inner request. An acknowledged one is lookup-only. Inspect
+`get_job.delivery_scans[result_id]` for status, prompt outcome, verdict ID,
+coverage counts and next action when available. A clean scan alone is not
+permission to open a delivery. Reads and extraction check the accepted
+manifest against stored bytes; this check does not create a new payment.
+
+Before any pilot: test unit permissions and cold starts on the isolated OS,
+update races, outage and crash recovery, paid/free and private/public
+settlement, and the full queue-inclusive latency target. Human release of
+unscanned deliveries is not enabled: never treat a verdict ID as consent.
+Do not move jobs between homes or downgrade buyers. See the
+[design](specs/delivery-malware-scanning.md) for remaining rollout gates.
 
 The default reviewer and `privacy.service_pubkey` are one service identity.
 The worker must hold that service's private key; matching public defaults do not

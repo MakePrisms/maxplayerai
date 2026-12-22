@@ -409,55 +409,176 @@ pub(crate) async fn check(
     })
 }
 
-pub(crate) fn held_status(home: &MaxplayerHome, s: &Subject) -> String {
-    fn get(home: &MaxplayerHome, s: &Subject) -> Result<String, String> {
+/// Recheck the signed inventory against the local bytes, not the remote tip.
+/// An accepted result is not a new acceptance: verify generation freshness at
+/// scan time, never restart a review or reopen a payment on retrieval.
+pub(crate) fn release(
+    home: &MaxplayerHome,
+    bind: &crate::job_lifecycle::AcceptedBind,
+) -> Result<(), String> {
+    if !super::hex_id(&bind.job_id) {
+        return Err(INVALID.into());
+    }
+    let Some(pin) = enrollment::load(home, &bind.job_id)? else {
+        return Ok(());
+    };
+    let inline = crate::collect::bind_is_inline(bind);
+    let s = Subject {
+        offer: bind.job_id.clone(),
+        event: bind.result_id.clone(),
+        kind: crate::kinds::JOB_RESULT_KIND,
+        commit: (!inline).then(|| bind.commit_oid.clone()),
+    };
+    s.validate()?;
+    let keys = Keys::parse(&crate::home::read_secret_key_hex(home).map_err(|_| INVALID)?)
+        .map_err(|_| INVALID)?;
+    let profile = if pin.review.enabled(s.kind, &bind.seller_pubkey)? {
+        Profile::Both
+    } else {
+        Profile::Only
+    };
+    let (root, _) = current(home, &keys, &pin, &s, profile)?;
+    let req = read(&root.join("request"), &keys)?;
+    let event = read(&root.join("response"), &keys)?;
+    let v = authenticate(&keys, &pin, &s, profile, &req, &event)?;
+    let evidence: Value = serde_json::from_slice(
+        &std::fs::read(home.root.join("reviews").join(format!("{}.json", s.event)))
+            .map_err(|_| INVALID)?,
+    )
+    .map_err(|_| INVALID)?;
+    if evidence["subject"] != json!(s)
+        || evidence["review_event"] != event.id.to_hex()
+        || !matches!(v.malware, ResultStatus::Clean { .. })
+    {
+        return Err(INVALID.into());
+    }
+    let turn = bind.followup_id.as_deref();
+    let inventory = if inline {
+        Inventory::inline(&s, turn, bind.inline_answer.as_deref().ok_or(INVALID)?)
+    } else {
+        let repo = git2::Repository::open_bare(crate::collect::delivery_store_path(home))
+            .map_err(|_| INVALID)?;
+        let inputs = crate::reviewer::malware::buyer_inputs(home, bind.private_evidence.as_ref())
+            .map_err(|_| INVALID)?;
+        Inventory::git(
+            &repo,
+            &s,
+            turn,
+            bind.contribution.as_ref().map(|c| c.base_oid.as_str()),
+            &inputs,
+            std::time::Instant::now() + Duration::from_secs(30),
+        )
+    }
+    .map_err(|_| INVALID)?;
+    let at = v.proof.as_ref().ok_or(INVALID)?.scanned_at;
+    v.check_inventory(&inventory, at).map_err(|_| INVALID)?;
+    Ok(())
+}
+
+use serde_json::{Value, json};
+
+// Display only the reviewer's signed summary. No paths, samples, raw errors,
+// probabilities, or inferred acceptance. Only check() can authorize settlement.
+fn summary(v: &Verdict, id: &str, threshold: u32) -> Result<Value, String> {
+    let mut out = json!({"verdict_id":id,"prompt":"not_run","scanned":null,"total":null});
+    let (status, action) = match &v.malware {
+        ResultStatus::Detected => ("detected", "block"),
+        ResultStatus::Incomplete { reason } => {
+            out["reason"] = json!(reason);
+            ("incomplete", "hold")
+        }
+        ResultStatus::Clean { coverage } | ResultStatus::Unscanned { coverage } => {
+            let proof = v.proof.as_ref().ok_or(INVALID)?;
+            let gap = matches!(v.malware, ResultStatus::Unscanned { .. });
+            let n = coverage.bytes().filter(|&c| c == b'0').count();
+            if proof.files != coverage.len()
+                || proof.files > crate::reviewer::malware::MAX_PATHS
+                || !coverage.bytes().all(|c| matches!(c, b'0'..=b'3'))
+                || gap != (n != proof.files)
+            {
+                return Err(INVALID.into());
+            }
+            let prompt = match (&v.prompt, v.profile) {
+                (None, Profile::Only) => "skipped",
+                (Some(p), Profile::Both)
+                    if (0.0..=1.0).contains(&p.unsafe_probability) && (!gap || p.partial) =>
+                {
+                    if p.partial {
+                        "partial"
+                    } else if p.unsafe_probability >= threshold as f64 / 1e6 {
+                        "held"
+                    } else {
+                        "passed"
+                    }
+                }
+                _ => return Err(INVALID.into()),
+            };
+            out["scanned"] = json!(n);
+            out["total"] = json!(proof.files);
+            out["prompt"] = json!(prompt);
+            if gap {
+                let reasons: Vec<_> = [
+                    ('1', "unsupported_format"),
+                    ('2', "scan_size_limit"),
+                    ('3', "scan_timeout"),
+                ]
+                .into_iter()
+                .filter_map(|(c, r)| coverage.contains(c).then_some(r))
+                .collect();
+                out["reasons"] = json!(reasons);
+                ("unscanned", "hold")
+            } else if matches!(prompt, "partial" | "held") {
+                ("clean", "check_prompt_hold")
+            } else {
+                ("clean", "check_settlement")
+            }
+        }
+    };
+    out["status"] = json!(status);
+    out["next_action"] = json!(action);
+    Ok(out)
+}
+
+pub(crate) fn status(home: &MaxplayerHome, s: &Subject) -> Value {
+    fn get(home: &MaxplayerHome, s: &Subject) -> Result<Value, String> {
         s.validate()?;
         let pin = enrollment::load(home, &s.offer)?.ok_or(INVALID)?;
         let keys = Keys::parse(&crate::home::read_secret_key_hex(home).map_err(|_| INVALID)?)
             .map_err(|_| INVALID)?;
         let original = dir(home, s);
+        let pending = json!({"status":"pending","next_action":"check_again","prompt":"not_run"});
         if !original.join("request").try_exists().map_err(|_| INVALID)? {
-            return Ok(PENDING.into());
+            return Ok(pending);
         }
         let first = read(&original.join("request"), &keys)?;
-        let (root, _) = current(
-            home,
-            &keys,
-            &pin,
-            s,
-            Profile::from_request(&first).ok_or(INVALID)?,
-        )?;
+        let profile = Profile::from_request(&first).ok_or(INVALID)?;
+        let (root, _) = current(home, &keys, &pin, s, profile)?;
         if !root.join("response").try_exists().map_err(|_| INVALID)? {
-            return Ok(PENDING.into());
+            return Ok(pending);
         }
         let req = read(&root.join("request"), &keys)?;
         let event = read(&root.join("response"), &keys)?;
-        let v = authenticate(
-            &keys,
-            &pin,
-            s,
-            Profile::from_request(&req).ok_or(INVALID)?,
-            &req,
-            &event,
-        )?;
-        Ok(match v.malware {
-            ResultStatus::Detected => BLOCK.into(),
-            ResultStatus::Incomplete { reason } => {
-                format!("review: malware incomplete ({reason:?}); no override")
-            }
-            ResultStatus::Clean { .. } => format!(
-                "review: malware clean; verdict {}; use settlement status for release",
-                event.id
-            ),
-            ResultStatus::Unscanned { coverage } => format!(
-                "review: malware unscanned; {}/{} files scanned; verdict {}; delivery held pending trusted human confirmation",
-                coverage.bytes().filter(|&b| b == b'0').count(),
-                coverage.len(),
-                event.id
-            ),
-        })
+        let v = authenticate(&keys, &pin, s, profile, &req, &event)?;
+        summary(&v, &event.id.to_hex(), pin.review.reject_at_or_above_ppm)
     }
-    get(home, s).unwrap_or_else(|_| INVALID.into())
+    get(home,s).unwrap_or_else(|_|json!({"status":"incomplete","reason":"invalid_evidence","next_action":"hold","prompt":"not_run"}))
+}
+
+pub(crate) fn held_status(home: &MaxplayerHome, s: &Subject) -> String {
+    let info = status(home, s);
+    match info["status"].as_str() {
+        Some("pending") => PENDING.into(),
+        Some("detected") => BLOCK.into(),
+        Some("clean") => format!(
+            "review: malware clean; verdict {}; check prompt and settlement status for release",
+            info["verdict_id"].as_str().unwrap_or_default()
+        ),
+        Some("unscanned") => format!(
+            "review: malware unscanned; {}/{} files scanned; delivery held pending trusted human confirmation",
+            info["scanned"], info["total"]
+        ),
+        _ => INVALID.into(),
+    }
 }
 
 #[cfg(test)]
@@ -521,6 +642,20 @@ mod tests {
             partial: true,
             unsafe_probability: 0.0,
         });
+        v.malware = ResultStatus::Unscanned {
+            coverage: "3".into(),
+        };
+        let info = summary(&v, &id, 500000).unwrap();
+        assert_eq!(info["status"], "unscanned");
+        assert_eq!(info["reasons"], json!(["scan_timeout"]));
+        assert_eq!(info["scanned"], 0);
+        assert_eq!(info["prompt"], "partial");
+        assert_eq!(info["next_action"], "hold");
+        assert!(!info.to_string().contains(inv.digest()));
+        v.malware = ResultStatus::Clean {
+            coverage: "3".into(),
+        };
+        assert!(summary(&v, &id, 500000).is_err());
         for status in [
             ResultStatus::Unscanned {
                 coverage: "3".into(),
