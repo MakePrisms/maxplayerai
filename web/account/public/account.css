@@ -480,6 +480,14 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 .files-setting > .fine { margin: 0; }
 .check { display: inline-flex; align-items: center; gap: 6px; font-size: 14.5px; color: var(--ink2); }
 
+/* iOS 26+ blurs the top of an installed web app unless a fixed element there gives it a solid color.
+   This strip is that element. It paints nothing (background-clip: text), but iOS reads its color.
+   It must be over 10px tall, full width and on top. See docs/specs/web-team-chat.md §6. */
+.top-edge { display: none; }
+@media (display-mode: standalone) and (max-width: 899px) {
+  .top-edge { display: block; position: fixed; z-index: 100; inset: 0 0 auto; height: 11px; pointer-events: none; background-color: var(--well); -webkit-background-clip: text; background-clip: text; }
+}
+
 /* Installation and version changes are chat-only, outside the scrolling conversation. */
 .install-guide, .chat-update { background: var(--panel); color: var(--ink); border: 1px solid var(--edge2); border-radius: 20px; box-shadow: 0 12px 40px #0006; }
 .install-guide { width: min(400px, 92vw); padding: clamp(16px, 5vw, 24px); font-size: 15px; line-height: 1.45; }

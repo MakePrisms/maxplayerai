@@ -342,6 +342,12 @@ page shows the npub with a Copy button for that.
   wait for connectivity; live sessions use normal relay catch-up. Unsent text drafts use
   sessionStorage by key and team, cleared on send, leave or sign-out in this window. Standalone chat blocks new sends while disconnected; normal tabs retain their existing
   send retries. No attachment persistence or push notifications.
+- **Installed chat on iOS 26+: no blur under the status bar.** iOS blurs the top of an installed web app
+  unless it finds a fixed element there with a solid color. `.top-edge` in `chat.html` is that element: an
+  11px strip that iOS reads but that paints nothing. It must stay full width, over 10px tall and above
+  everything else, with no `backdrop-filter`. Don't add `apple-mobile-web-app-status-bar-style:
+  black-translucent`; it stops this from working. Only a real iPhone can show the blur, so check there
+  after changing the top of the page, on a fresh launch and after switching away and back.
 - **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
   an exact version, for the protocol parts: relay connection and subscriptions with automatic
   NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
