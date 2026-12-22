@@ -120,6 +120,10 @@ enum Operation {
         text: String,
     },
     React(EventId),
+    Claim {
+        relay: Address,
+        body: String,
+    },
 }
 
 fn assertion_body(seller: &str, name: &str) -> String {
@@ -178,6 +182,11 @@ impl Request {
                     .sign_with_keys(keys)
                     .map_err(|_| "could not sign the reply")
             }
+            Operation::Claim { relay, body } => proof(
+                keys,
+                &format!("https://{}/api/invites/claim", relay.host()),
+                &body,
+            ),
             Operation::React(target) => EventBuilder::new(Kind::Reaction, "👀")
                 .tags([Tag::parse(["e", &target.to_hex()]).map_err(|_| AUTH)?])
                 .sign_with_keys(keys)
@@ -206,6 +215,17 @@ pub(super) async fn reply(
             text: text.into(),
         }))
         .await
+}
+
+pub(super) async fn claim(signer: &SignerHandle, relay: &Address, body: &str) -> Result<String> {
+    encode(
+        signer
+            .buzz_sign(Request(Operation::Claim {
+                relay: relay.clone(),
+                body: body.into(),
+            }))
+            .await?,
+    )
 }
 
 pub(super) async fn react(signer: &SignerHandle, target: EventId) -> Result<Event> {

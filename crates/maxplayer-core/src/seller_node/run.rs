@@ -6084,6 +6084,8 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
+    #[cfg(all(feature = "acp", unix))]
+    chat_invites: chat_run::Invites,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6718,6 +6720,8 @@ impl SellerNodeRunner {
         log_runsc_gate(&runsc_gate);
 
         Ok(Self {
+            #[cfg(all(feature = "acp", unix))]
+            chat_invites: chat_run::Invites::new(),
             node,
             client,
             publisher,
@@ -9779,6 +9783,15 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
+        // Tells the website to show Add to Buzz on this seller's profile.
+        #[cfg(all(feature = "acp", unix))]
+        let draft = {
+            let mut draft = draft;
+            if roster.serving && !self.drain.is_requested() && self.chat_invites.accepted() {
+                draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
+            }
+            draft
+        };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
@@ -14365,6 +14378,8 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
+                #[cfg(all(feature = "acp", unix))]
+                self.chat_invites.offer(&event);
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");

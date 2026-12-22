@@ -10,6 +10,7 @@ const USAGE: &str = "Usage:
   maxplayer seller buzz add <community address> [--home <dir>]
   maxplayer seller buzz remove <community address> [--home <dir>]
   maxplayer seller buzz list [--home <dir>]
+  maxplayer seller buzz invites [on --accept-terms | off] [--home <dir>]
   maxplayer seller buzz enroll --owner <public-hex> --confirm-owner-binding (--browser-proof-stdin | --credentials-stdin) [--allow-unrestricted-owner] [--home <dir>]
 
 Lets people in a Buzz community mention this seller and work with it in a thread, using its own
@@ -21,6 +22,11 @@ Changes apply to a running seller within seconds.
 Everyone in those streams can use the seller. It is free for them and you pay your AI provider;
 each person can send 10 messages an hour and the seller takes 50 in total. Maxplayer's safety check
 reads their messages and your seller's replies. Needs [sandbox] mode = \"docker\".
+
+invites on lets any community admin add this seller from its page on maxplayer.ai by pasting an
+invite link; the seller then joins by itself. With --accept-terms you accept each community's
+terms and privacy policy in advance and confirm you are 18 or older. A community you remove is not
+joined again from an invite.
 
 enroll is only for communities that ask for an owner sign-in; add says so. It permanently binds this
 seller to the owner's Buzz account. Pipe in the JSON owner proof from Buzz Desktop (Security,
@@ -38,6 +44,7 @@ struct Options {
     bind: bool,
     unrestricted: bool,
     browser: Option<bool>,
+    invites: Option<bool>,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -45,9 +52,13 @@ fn parse(args: &[String]) -> Result<Options, String> {
     let command = args.next().cloned().unwrap_or_default();
     let (mut address, mut home_dir, mut owner) = (None, None, None);
     let (mut bind, mut unrestricted, mut browser) = (false, false, None);
+    let (mut invites, mut terms) = (None, false);
     let enroll = command == "enroll";
-    if !matches!(command.as_str(), "add" | "remove" | "list" | "enroll") {
-        return Err("expected add, remove, list or enroll".into());
+    if !matches!(
+        command.as_str(),
+        "add" | "remove" | "list" | "invites" | "enroll"
+    ) {
+        return Err("expected add, remove, list, invites or enroll".into());
     }
     while let Some(arg) = args.next() {
         let mut value = || {
@@ -62,6 +73,10 @@ fn parse(args: &[String]) -> Result<Options, String> {
             "--allow-unrestricted-owner" if enroll => unrestricted = true,
             "--browser-proof-stdin" if enroll && browser.is_none() => browser = Some(true),
             "--credentials-stdin" if enroll && browser.is_none() => browser = Some(false),
+            "on" | "off" if command == "invites" && invites.is_none() => {
+                invites = Some(arg == "on")
+            }
+            "--accept-terms" if command == "invites" => terms = true,
             text if matches!(command.as_str(), "add" | "remove")
                 && address.is_none()
                 && !text.starts_with("--") =>
@@ -73,6 +88,9 @@ fn parse(args: &[String]) -> Result<Options, String> {
     }
     if matches!(command.as_str(), "add" | "remove") && address.is_none() {
         return Err("missing the community address".into());
+    }
+    if invites == Some(true) && !terms {
+        return Err("invites on needs --accept-terms: the seller accepts each community's terms for you, and you confirm you are 18 or older".into());
     }
     if enroll && !(bind && owner.is_some() && browser.is_some()) {
         return Err("enroll needs --owner, --confirm-owner-binding and one input option".into());
@@ -92,6 +110,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
         bind,
         unrestricted,
         browser,
+        invites,
     })
 }
 
@@ -105,8 +124,9 @@ fn seller_key(home: &Path) -> Result<nostr_sdk::PublicKey, String> {
     Ok(keys.public_key())
 }
 
-fn add(options: &Options, address: &Address, out: &mut dyn Write) -> Outcome {
-    let config = config(&options.home)?;
+/// Anyone in a community can ask for work, so it never runs on the bare host.
+fn ready(home: &Path) -> Result<home::MaxplayerConfig, String> {
+    let config = config(home)?;
     if config.seller.is_none() {
         return Err("this home is not set up to sell yet; run maxplayer seller serve first".into());
     }
@@ -117,6 +137,31 @@ fn add(options: &Options, address: &Address, out: &mut dyn Write) -> Outcome {
     {
         return Err("anyone in the community can ask for work, so the seller needs [sandbox] mode = \"docker\" in config.toml".into());
     }
+    Ok(config)
+}
+
+fn invites(options: &Options, out: &mut dyn Write) -> Outcome {
+    if options.invites == Some(true) {
+        ready(&options.home)?;
+    }
+    let store = Store::open(&options.home)?;
+    if let Some(on) = options.invites {
+        store.set_invites(on)?;
+    }
+    let _ = writeln!(
+        out,
+        "{}",
+        if store.invites()? {
+            "Invites on. Add to Buzz appears on this seller's maxplayer.ai page within about five minutes while it is running, and it joins any community it is invited to."
+        } else {
+            "Invites off. Add communities with maxplayer seller buzz add <address>."
+        }
+    );
+    Ok(())
+}
+
+fn add(options: &Options, address: &Address, out: &mut dyn Write) -> Outcome {
+    let config = ready(&options.home)?;
     let key = seller_key(&options.home)?;
     let name = config.profile.as_ref().and_then(|p| p.name.as_deref());
     let check = runtime()?.block_on(buzz::check(&options.home, address, name));
@@ -260,6 +305,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             })
             .map_err(str::to_owned),
         ("list", _) => list(&options, out),
+        ("invites", _) => invites(&options, out),
         _ => enroll(&options, out),
     };
     match result {
@@ -337,6 +383,9 @@ mod tests {
                 root,
             ],
             &["add", "a.example", "--home", "/nonexistent"],
+            &["invites", "on", "--home", root],
+            &["invites", "on", "off", "--home", root],
+            &["add", "a.example", "--accept-terms", "--home", root],
         ] {
             assert_eq!(go(bad).0, 1, "{bad:?}");
         }

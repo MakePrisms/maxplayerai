@@ -81,7 +81,7 @@ export function invitePanel(root: HTMLElement) {
     const slug = community(input.value.trim());
     send.disabled = !slug;
     status.textContent = slug ? "Community: " + slug + ".communities.buzz.xyz"
-      : input.value ? "Use a hosted Buzz v2 invite link, without extra parameters." : "";
+      : input.value ? "That is not a Buzz invite link. It looks like https://name.communities.buzz.xyz/invite/…" : "";
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
@@ -96,11 +96,11 @@ export function invitePanel(root: HTMLElement) {
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
+      status.textContent = "Sent. The expert should appear in " + slug + ".communities.buzz.xyz within a minute or so. Add it to any other stream you want it in, then mention it there. If it does not appear, make a new invite link and try again.";
     } catch {
       if (pending !== controller) return;
       clear();
-      status.textContent = "Delivery unconfirmed. Check Buzz before sending a new link.";
+      status.textContent = "That may not have reached the expert. Check your community, and if it is not there, make a new invite link and try again.";
     }
   };
   window.addEventListener("pagehide", clear);

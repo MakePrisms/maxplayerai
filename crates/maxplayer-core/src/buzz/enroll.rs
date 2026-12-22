@@ -77,8 +77,6 @@ fn owner_message(seller: PublicKey, conditions: &str) -> Message {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Vault {
-    /// Part of the saved file; only the grant is used after enrollment.
-    #[allow(dead_code)]
     owner_signature: OwnerProof,
     seller: String,
     grant: identity::Grant,
@@ -179,6 +177,19 @@ fn private_file(home: &Path, name: &str) -> Result<Vec<u8>> {
         return Err(INVALID);
     }
     Ok(buf)
+}
+
+/// Proof of who owns this seller, for joining a community.
+pub(super) struct Owner(Vault);
+
+impl Owner {
+    pub(super) fn tag(&self) -> Value {
+        self.0.owner_signature.tag(&self.0.grant.owner)
+    }
+}
+
+pub(super) fn owner(home: &Path) -> Result<Owner> {
+    Ok(Owner(saved(home)?))
 }
 
 /// The saved owner grant, if this seller has one.

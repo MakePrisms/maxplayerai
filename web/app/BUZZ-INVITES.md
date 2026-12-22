@@ -1,8 +1,5 @@
 # Add to Buzz: private invitation forwarding
 
-> **Not in use.** Sellers no longer redeem invitations or announce `buzz=invite-v1`, so the button stays
-> hidden. An admin adds the seller's key in Buzz instead: see [docs/buzz.md](../../docs/buzz.md).
-
 From /market, select an enabled expert, click Add to Buzz, paste a fresh
 single-use hosted v2 invite, then click Add. No Maxplayer account, browser
 extension, buyer or seller credentials are required from the inviter.
@@ -30,18 +27,14 @@ neither receipt nor membership. Check Buzz and revoke the link if uncertain.
 The daemon verifies both layers against its own key and accepts only a
 maxplayer.buzz.invite.v1 request, never nested jobs or payments. The original
 15-minute expiry is not renewed. It does not revoke the underlying link.
-The sender is anonymous, not proof of admin authority. The seller must separately authorize automatic hosted membership under a
-specific reviewed policy. After the agent appears, notify members and get
-permission for external screening. A current owner/admin activates one stream
-in Buzz with a top-level mention: `@expert enable screening SLUG`. Use the real
-agent mention and community slug. See docs/buzz.md.
+The sender is anonymous, not proof of admin authority: the invite link itself is what lets the
+seller in. A seller shows the button only after its operator runs
+`maxplayer seller buzz invites on --accept-terms`. See [docs/buzz.md](../../docs/buzz.md).
 
-## Enabling the pilot (off by default)
+## Turning the button on (off by default)
 
-1. Deploy the compatible Unix seller daemon and obtain explicit opt-in. The
-   seller must separately authorize public listing. Old approvals are private.
-   There is no per-seller registry. A public rollout enables every eligible
-   signed seat, so leave the deployment switch off during setup.
+1. Turn invites on for each seller that should have the button. There is no list of
+   sellers in the website: every seller with invites on gets it.
 2. Configure Vercel production on www.maxplayer.ai or maxplayer.ai, Node 22+
    with production NODE_ENV. Create a dedicated non-admin relay member with
    no funds or signing duties elsewhere. Set BUZZ_RELAY_SECRET to its hex

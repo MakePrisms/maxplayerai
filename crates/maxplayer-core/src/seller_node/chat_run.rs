@@ -5,8 +5,45 @@ use crate::buzz::service::{Desk, Failure, Screen, Settings, handle, serve};
 
 pub(super) struct Chat(Arc<SellerNodeRunner>);
 
+/// Private messages on their way to the chat service, which looks for invites in them.
+pub(super) struct Invites {
+    on: Arc<std::sync::atomic::AtomicBool>,
+    tx: tokio::sync::mpsc::Sender<nostr_sdk::Event>,
+    rx: Mutex<Option<tokio::sync::mpsc::Receiver<nostr_sdk::Event>>>,
+}
+
+impl Invites {
+    pub(super) fn new() -> Self {
+        let (tx, rx) = tokio::sync::mpsc::channel(16);
+        Self {
+            on: Arc::default(),
+            tx,
+            rx: Mutex::new(Some(rx)),
+        }
+    }
+
+    pub(super) fn accepted(&self) -> bool {
+        self.on.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Never waits: payments are handled on the same path.
+    pub(super) fn offer(&self, event: &nostr_sdk::Event) {
+        if self.accepted() && event.content.len() <= 16384 && event.tags.len() == 1 {
+            let _ = self.tx.try_send(event.clone());
+        }
+    }
+}
+
 /// Serve the communities this seller was added to, until the task is aborted.
 pub(super) fn start(runner: &Arc<SellerNodeRunner>) -> tokio::task::JoinHandle<()> {
+    let invites = runner
+        .chat_invites
+        .rx
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take();
+    // A second start on one runner has nothing to receive; a closed channel says the same.
+    let invites = invites.unwrap_or_else(|| tokio::sync::mpsc::channel(1).1);
     let home = runner.node.home();
     let sessions = &home.config.sessions;
     let settings = Settings {
@@ -19,7 +56,12 @@ pub(super) fn start(runner: &Arc<SellerNodeRunner>) -> tokio::task::JoinHandle<(
         lifetime: sessions.lifetime_secs,
         disk_budget: sessions.disk_budget(),
     };
-    tokio::task::spawn_local(serve(settings, std::rc::Rc::new(Chat::new(runner))))
+    tokio::task::spawn_local(serve(
+        settings,
+        std::rc::Rc::new(Chat::new(runner)),
+        invites,
+        Arc::clone(&runner.chat_invites.on),
+    ))
 }
 
 impl Chat {
@@ -139,5 +181,34 @@ impl SellerNodeRunner {
         report
             .last_agent_message
             .ok_or_else(|| fail(&"the agent said nothing"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nostr_sdk::prelude::{EventBuilder, Tag};
+
+    #[test]
+    fn private_messages_are_passed_on_only_while_invites_are_on() {
+        let invites = Invites::new();
+        let mut rx = invites.rx.lock().unwrap().take().unwrap();
+        let keys = Keys::generate();
+        let message = |len: usize| {
+            EventBuilder::new(Kind::GiftWrap, "x".repeat(len))
+                .tag(Tag::public_key(Keys::generate().public_key()))
+                .sign_with_keys(&keys)
+                .unwrap()
+        };
+        invites.offer(&message(10));
+        assert!(rx.try_recv().is_err(), "off by default");
+        invites.on.store(true, std::sync::atomic::Ordering::Relaxed);
+        invites.offer(&message(20_000));
+        assert!(rx.try_recv().is_err(), "too large to be an invite");
+        // A flood is dropped instead of holding up payments.
+        for _ in 0..100 {
+            invites.offer(&message(10));
+        }
+        assert_eq!(std::iter::from_fn(|| rx.try_recv().ok()).count(), 16);
     }
 }
