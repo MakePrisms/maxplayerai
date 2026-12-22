@@ -104,8 +104,11 @@ export function invitePanel(root: HTMLElement) {
     }
   };
   window.addEventListener("pagehide", clear);
-  return (seller: string | null) => {
-    const next = seller && key.test(seller) ? seller : null;
+  // known: whether the page can say right now if this expert takes invites. While it cannot, the panel is left as it
+  // is for the same expert and hidden for any other.
+  return (seller: string | null, known = true) => {
+    if (!known && selected && seller === selected) return;
+    const next = known && seller && key.test(seller) ? seller : null;
     if (selected !== next) clear();
     selected = next;
     root.hidden = !selected;

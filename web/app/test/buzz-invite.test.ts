@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { finalizeEvent, generateSecretKey, getPublicKey, verifyEvent } from "nostr-tools/pure";
 import { unwrapEvent, createWrap, createSeal, createRumor } from "nostr-tools/nip59";
-import { community, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
+import { community, invitePanel, sealInvite, publishInvite } from "../src/site/buzz-invite.js";
 import { receiveInvite } from "../scripts/buzz-receive.js";
 
 import { forward } from "../src/server/buzz-forward.js";
@@ -67,6 +67,24 @@ test("even a valid wrap cannot name a different seller in the request", () => {
   }, sender);
   const event = createWrap(createSeal(rumor,sender,seller),seller);
   assert.equal(receiveInvite(JSON.stringify(event),sellerKey,new Set(),now),null);
+});
+test("a link being pasted survives a dropped connection, never a change of expert", () => {
+  const part = () => ({hidden:false, value:"", disabled:false, textContent:"", focus(){}}) as any;
+  const parts: Record<string, any> = Object.fromEntries([".buzz-add",".buzz-box","input",".buzz-send","[role=status]",".buzz-cancel"].map(name => [name, part()]));
+  const root = {hidden:true, querySelector:(name:string) => parts[name]} as any;
+  (globalThis as any).window ??= {addEventListener(){}};
+  const show = invitePanel(root);
+  show(seller);
+  parts[".buzz-add"].onclick();
+  parts.input.value = link;
+  show(seller, false);
+  assert.equal(parts.input.value, link);
+  assert.equal(parts[".buzz-box"].hidden, false);
+  show(otherSeller, false);
+  assert.equal(parts.input.value, "");
+  assert.equal(root.hidden, true);
+  show(null, false);
+  assert.equal(root.hidden, true);
 });
 test("pre-cancelled sends never open a connection", async () => {
   const signal = AbortSignal.abort();
