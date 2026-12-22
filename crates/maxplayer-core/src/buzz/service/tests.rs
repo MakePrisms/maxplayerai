@@ -648,6 +648,43 @@ async fn an_existing_profile_is_used_and_never_replaced() {
 }
 
 #[test]
+fn invites_are_off_until_turned_on_and_never_undo_a_removal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    assert!(!store.invites().unwrap());
+    store.set_invites(true).unwrap();
+    assert!(Store::open(dir.path()).unwrap().invites().unwrap());
+    store.add(&at(), 1).unwrap();
+    assert!(!store.was_removed(&at()).unwrap());
+    assert!(store.remove(&at()).unwrap());
+    assert!(store.was_removed(&at()).unwrap());
+    // Only the operator adding it by hand clears that.
+    store.add(&at(), 2).unwrap();
+    assert!(!store.was_removed(&at()).unwrap());
+    store.set_invites(false).unwrap();
+    assert!(!store.invites().unwrap());
+}
+
+/// The two ends of the path: a private message reaches the service only as a valid invite, and a
+/// community the operator removed is not contacted at all.
+#[tokio::test]
+async fn an_invite_to_a_removed_community_is_left_alone() {
+    local(async {
+        let w = World::new().await;
+        let shared = &w.room.shared;
+        let invited = Invite {
+            at: at(),
+            code: "v2.code".into(),
+        };
+        shared.store.remove(&at()).unwrap();
+        let refused = accept_invite(shared, &invited).await.unwrap_err();
+        assert!(refused.contains("operator removed"), "{refused}");
+        assert!(!shared.store.has(&at()));
+    })
+    .await;
+}
+
+#[test]
 fn names_people_can_type() {
     let key = "ab".repeat(32);
     for (name, expected) in [

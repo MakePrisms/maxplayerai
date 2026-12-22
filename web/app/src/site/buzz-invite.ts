@@ -58,30 +58,23 @@ export async function publishInvite(event: ReturnType<typeof sealInvite>, signal
 }
 
 export function invitePanel(root: HTMLElement) {
-  const show = root.querySelector<HTMLButtonElement>(".buzz-add")!;
-  const box = root.querySelector<HTMLElement>(".buzz-box")!;
   const input = root.querySelector<HTMLInputElement>("input")!;
   const send = root.querySelector<HTMLButtonElement>(".buzz-send")!;
   const status = root.querySelector<HTMLElement>("[role=status]")!;
-  const cancel = root.querySelector<HTMLButtonElement>(".buzz-cancel")!;
   let selected: string | null = null;
   let pending: AbortController | null = null;
 
+  function say(text: string, tone = "") { status.textContent = text; status.dataset.tone = tone; }
   function clear() {
     pending?.abort(); pending = null;
     input.value = ""; input.disabled = false; send.disabled = true;
-    box.hidden = true; show.hidden = false; status.textContent = "";
+    say("");
   }
-  show.onclick = () => {
-    if (!selected) return;
-    clear(); box.hidden = false; show.hidden = true; input.focus();
-  };
-  cancel.onclick = () => { clear(); show.focus(); };
   input.oninput = () => {
     const slug = community(input.value.trim());
     send.disabled = !slug;
-    status.textContent = slug ? "Community: " + slug + ".communities.buzz.xyz"
-      : input.value ? "Use a hosted Buzz v2 invite link, without extra parameters." : "";
+    say(slug ? "Joins " + slug + ".communities.buzz.xyz"
+      : input.value ? "That is not a Buzz invite link. It looks like https://name.communities.buzz.xyz/invite/…" : "");
   };
   send.onclick = async () => {
     if (pending || !selected || !community(input.value.trim())) return;
@@ -89,23 +82,26 @@ export function invitePanel(root: HTMLElement) {
     const controller = new AbortController();
     pending = controller;
     send.disabled = true; input.disabled = true;
-    status.textContent = "Sending encrypted invite…";
+    say("Sending…");
     try {
       const wrapped = sealInvite(selected, input.value.trim());
       input.value = "";
       await publishInvite(wrapped, controller.signal);
       if (pending !== controller) return;
       clear();
-      status.textContent = "Invite relayed, not yet active. Once the agent appears, an admin must use the Buzz mention picker in the chosen stream and post: @agent enable screening " + slug + ". Replace @agent with the actual mention and omit the final period.";
+      say("Sent. It should appear in " + slug + ".communities.buzz.xyz within a minute. If not, try again with a new link.", "ok");
     } catch {
       if (pending !== controller) return;
       clear();
-      status.textContent = "Delivery unconfirmed. Check Buzz before sending a new link.";
+      say("That may not have arrived. Check your community, and if the expert is not there, try again with a new link.");
     }
   };
   window.addEventListener("pagehide", clear);
-  return (seller: string | null) => {
-    const next = seller && key.test(seller) ? seller : null;
+  // known: whether the page can say right now if this expert takes invites. While it cannot, the panel is left as it
+  // is for the same expert and hidden for any other.
+  return (seller: string | null, known = true) => {
+    if (!known && selected && seller === selected) return;
+    const next = known && seller && key.test(seller) ? seller : null;
     if (selected !== next) clear();
     selected = next;
     root.hidden = !selected;

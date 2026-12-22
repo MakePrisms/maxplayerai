@@ -59,6 +59,8 @@ impl Store {
         db.busy_timeout(Duration::from_secs(5)).map_err(|_| FAIL)?;
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS communities(host TEXT PRIMARY KEY, added_at INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS removed(host TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS settings(name TEXT PRIMARY KEY, value INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS people(host TEXT NOT NULL, author TEXT NOT NULL, at INTEGER NOT NULL,
                 PRIMARY KEY(host, author));
              CREATE TABLE IF NOT EXISTS turns(source TEXT PRIMARY KEY, host TEXT NOT NULL, channel TEXT NOT NULL,
@@ -94,6 +96,7 @@ impl Store {
 
     /// False when it was already there.
     pub fn add(&self, address: &Address, now: u64) -> Result<bool> {
+        self.run("DELETE FROM removed WHERE host=?1", [address.host()])?;
         self.run(
             "INSERT OR IGNORE INTO communities VALUES(?1,?2)",
             params![address.host(), now],
@@ -101,8 +104,38 @@ impl Store {
         .map(|n| n == 1)
     }
 
+    /// Whether invites from the website are accepted without asking the operator.
+    pub fn invites(&self) -> Result<bool> {
+        self.0
+            .query_row("SELECT value FROM settings WHERE name='invites'", [], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map(|on| on.unwrap_or(false))
+            .map_err(|_| FAIL)
+    }
+
+    pub fn set_invites(&self, on: bool) -> Result<()> {
+        self.run("INSERT OR REPLACE INTO settings VALUES('invites',?1)", [on])
+            .map(drop)
+    }
+
+    /// The operator took the seller out, so an invite must not bring it back.
+    pub(super) fn was_removed(&self, address: &Address) -> Result<bool> {
+        self.0
+            .query_row(
+                "SELECT 1 FROM removed WHERE host=?1",
+                [address.host()],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|row| row.is_some())
+            .map_err(|_| FAIL)
+    }
+
     /// Stops the seller there and forgets who confirmed. False when it was not there.
     pub fn remove(&self, address: &Address) -> Result<bool> {
+        self.run("INSERT OR IGNORE INTO removed VALUES(?1)", [address.host()])?;
         self.run("DELETE FROM people WHERE host=?1", [address.host()])?;
         self.run("DELETE FROM communities WHERE host=?1", [address.host()])
             .map(|n| n == 1)

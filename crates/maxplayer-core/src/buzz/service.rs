@@ -1,6 +1,7 @@
 //! Conversations. One task per community, one worker per thread, one row per message.
 use super::{
     Address, Incoming, Result, Store, enroll, identity, incoming,
+    invite::{self, Invite},
     link::{self, Link, Sent},
     store::{PER_PERSON, Place, State},
 };
@@ -14,6 +15,10 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     rc::Rc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -34,6 +39,10 @@ const PARTS: usize = 4;
 const HISTORY_TURNS: usize = 20;
 const HISTORY_BYTES: usize = 48 * 1024;
 const QUEUE: usize = 5;
+/// Only for joining by invite. The operator can add more by hand.
+const MAX_COMMUNITIES: usize = 100;
+const NEEDS_OWNER: &str =
+    "this community needs a one-time owner sign-in; see maxplayer seller buzz enroll";
 
 const BUSY: &str = "I'm busy with other work right now, so I haven't started this. Please send it again in a few minutes.";
 const REFUSED: &str = "The safety check refused this message, so I didn't run it.";
@@ -131,7 +140,15 @@ fn workspace(host: &str, root: &str) -> String {
 
 /// Serve every community in the store until the task is dropped. Adding and removing take effect
 /// within seconds, without a restart.
-pub(crate) async fn serve(settings: Settings, desk: Rc<dyn Desk>) {
+///
+/// invites carries private messages that may hold an invite; accepting tells the seller whether
+/// to advertise that it takes them.
+pub(crate) async fn serve(
+    settings: Settings,
+    desk: Rc<dyn Desk>,
+    invites: mpsc::Receiver<Event>,
+    accepting: Arc<AtomicBool>,
+) {
     let store = match Store::open(&settings.home) {
         Ok(store) => store,
         Err(error) => return opline!("seller buzz: off ({error})"),
@@ -145,9 +162,11 @@ pub(crate) async fn serve(settings: Settings, desk: Rc<dyn Desk>) {
         settings,
         me,
     });
+    let _invites = Task(spawn_local(accept_invites(shared.clone(), invites)));
     let mut rooms: BTreeMap<Address, (Rc<Room>, Task)> = BTreeMap::new();
     let mut swept: Option<Instant> = None;
     loop {
+        accepting.store(shared.store.invites().unwrap_or(false), Ordering::Relaxed);
         match shared.store.communities() {
             Ok(list) => {
                 rooms.retain(|address, _| {
@@ -189,6 +208,53 @@ pub(crate) async fn serve(settings: Settings, desk: Rc<dyn Desk>) {
         }
         sleep(Duration::from_secs(5)).await;
     }
+}
+
+/// One at a time, so a burst of links cannot open many connections at once.
+async fn accept_invites(shared: Rc<Shared>, mut events: mpsc::Receiver<Event>) {
+    let mut seen = HashSet::new();
+    while let Some(event) = events.recv().await {
+        let Ok(Some(invite)) = shared.settings.signer.buzz_invite(event).await else {
+            continue;
+        };
+        if !shared.store.invites().unwrap_or(false) || !seen.insert(invite.code.clone()) {
+            continue;
+        }
+        let host = invite.at.host().to_owned();
+        let joining = accept_invite(&shared, &invite);
+        match tokio::time::timeout(Duration::from_secs(120), joining).await {
+            Ok(Ok(streams)) => {
+                opline!("seller buzz: joined {host} from an invite, in {streams} stream(s)")
+            }
+            Ok(Err(reason)) => opline!("seller buzz: invite to {host} not used: {reason}"),
+            Err(_) => opline!("seller buzz: invite to {host} timed out"),
+        }
+    }
+}
+
+async fn accept_invite(shared: &Shared, invite: &Invite) -> Result<usize> {
+    let (at, settings) = (&invite.at, &shared.settings);
+    if shared.store.was_removed(at)? {
+        return Err("the operator removed this community; add it again with seller buzz add");
+    }
+    if !shared.store.has(at) && shared.store.communities()?.len() >= MAX_COMMUNITIES {
+        return Err("too many communities");
+    }
+    if info(at).await?.needs_owner {
+        enroll::credentials(&settings.home).map_err(|_| NEEDS_OWNER)?;
+    }
+    let mut check = visit(&settings.home, &settings.signer, at, &settings.name).await;
+    if check.is_err() {
+        // A lost answer may still have joined, so being let in decides, not the reply.
+        let claimed = invite::redeem(&settings.home, &settings.signer, invite).await;
+        check = visit(&settings.home, &settings.signer, at, &settings.name).await;
+        if check.is_err() {
+            claimed?;
+        }
+    }
+    let streams = check?.streams;
+    shared.store.add(at, now())?;
+    Ok(streams)
 }
 
 /// Aborts with its owner, so removing a community ends its connection.
@@ -281,9 +347,7 @@ async fn dial(
         true if !at.hosted() => {
             return Err("this community needs a sign-in Maxplayer does not support");
         }
-        true => Some(enroll::credentials(home).map_err(
-            |_| "this community needs a one-time owner sign-in; see maxplayer seller buzz enroll",
-        )?),
+        true => Some(enroll::credentials(home).map_err(|_| NEEDS_OWNER)?),
     };
     Ok((
         identity::connect(at, signer, grant.as_ref()).await?,
@@ -354,16 +418,20 @@ pub struct Check {
 pub async fn check(home: &Path, at: &Address, name: Option<&str>) -> Result<Check> {
     let signer =
         crate::seller_node::signer::existing(home).map_err(|_| "no seller key in this home")?;
+    let name = handle(name, signer.public_key_hex());
+    visit(home, &signer, at, &name).await
+}
+
+async fn visit(home: &Path, signer: &SignerHandle, at: &Address, name: &str) -> Result<Check> {
     let me = PublicKey::from_hex(signer.public_key_hex()).map_err(|_| "invalid seller key")?;
-    let (ws, authority) = dial(at, home, &signer).await?;
+    let (ws, authority) = dial(at, home, signer).await?;
     let (link, commands) = Link::new();
     let (tx, _rx) = mpsc::channel(1);
-    let name = handle(name, signer.public_key_hex());
     tokio::select! {
         reason = link::drive(ws, commands, tx) => Err(reason),
         result = async {
             Ok(Check {
-                names: introduce(&link, &signer, &me, &name).await?,
+                names: introduce(&link, signer, &me, name).await?,
                 streams: streams(&link, &authority, &me).await?.len(),
             })
         } => result,

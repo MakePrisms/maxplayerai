@@ -26,6 +26,11 @@ enum Command {
         request: Box<crate::buzz::identity::Request>,
         reply: oneshot::Sender<Result<nostr_sdk::Event, &'static str>>,
     },
+    #[cfg(all(feature = "acp", unix))]
+    BuzzInvite {
+        event: Box<nostr_sdk::Event>,
+        reply: oneshot::Sender<Option<crate::buzz::invite::Invite>>,
+    },
     WrapReview { draft: EventDraft, recipient: nostr_sdk::PublicKey, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     UnwrapReview { event: Box<nostr_sdk::Event>, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     WrapPrivateContent {
@@ -148,6 +153,14 @@ impl SignerHandle {
         let (reply, rx) = oneshot::channel();
         self.round_trip("buzz_sign", Command::BuzzSign { request: Box::new(request), reply }, rx)
             .await.map_err(|_| "seller signer unavailable")?
+    }
+
+    /// The Buzz invite in a private message to this key, if it holds one.
+    #[cfg(all(feature = "acp", unix))]
+    pub(crate) async fn buzz_invite(&self, event: nostr_sdk::Event)
+        -> Result<Option<crate::buzz::invite::Invite>, SignerActorGone> {
+        let (reply, rx) = oneshot::channel();
+        self.round_trip("buzz_invite", Command::BuzzInvite { event: Box::new(event), reply }, rx).await
     }
 
     pub async fn wrap_review(&self, draft: EventDraft, recipient: nostr_sdk::PublicKey) -> Result<Result<nostr_sdk::Event,String>,SignerActorGone> {
@@ -399,6 +412,10 @@ fn spawn_with_secret(secret: String) -> Result<SignerHandle, HomeError> {
                 #[cfg(all(feature = "acp", unix))]
                 Command::BuzzSign { request, reply } => {
                     let _ = reply.send(request.sign(&keys));
+                }
+                #[cfg(all(feature = "acp", unix))]
+                Command::BuzzInvite { event, reply } => {
+                    let _ = reply.send(crate::buzz::invite::decode(&keys, &event, Timestamp::now().as_secs()));
                 }
                 Command::WrapReview { draft, recipient, reply } => {
                     let result = async {

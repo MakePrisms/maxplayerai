@@ -336,11 +336,24 @@ html.mk .sheet .scrollable{overscroll-behavior:contain;-webkit-overflow-scrollin
 .pf-off-t{margin-top:7px;font-size:14.5px;line-height:1.5;color:var(--ink2)}
 .pf-off-t a{color:#fff;text-decoration:underline;text-decoration-color:rgba(255,255,255,.4);text-underline-offset:3px;white-space:nowrap}
 
-#pf-buzz{margin:16px 0;color:var(--ink2);font-size:14px;line-height:1.45}
-#pf-buzz [hidden],#pf-buzz[hidden]{display:none}
-#pf-buzz button{font:inherit;font-weight:650;background:#ffdf00;color:#141414;padding:10px 15px;border-radius:22px;cursor:pointer}
-#pf-buzz button:disabled{opacity:.5;cursor:default}
-#pf-buzz .buzz-cancel{background:transparent;color:inherit}
-#pf-buzz input{display:block;width:100%;background:transparent;color:inherit;border:1px solid currentColor;border-radius:8px;padding:12px;margin:12px 0;font:inherit}
-#pf-buzz label{font-weight:650;font-size:16px}
-#pf-buzz p:not(:empty){margin-top:8px;overflow-wrap:anywhere}
+/* More: who runs the expert, and adding it to a Buzz community (src/site/buzz-invite.ts). A view of the panel, with Back */
+#sheet-more[hidden],.mo [hidden]{display:none}
+.sheet:not([data-mode="more"]) .mo,.sheet[data-mode="more"] .sheet-w,.sheet[data-mode="more"] #sheet-ch,.sheet[data-mode="more"] #sheet-rows,.sheet[data-mode="more"] #pf{display:none}
+.mo{padding-top:18px}
+.mo .pf-official,.buzz{margin:0;padding:18px 18px 19px;border:0;border-radius:16px;background:rgba(255,255,255,.045);box-shadow:inset 0 0 0 1px rgba(255,255,255,.07)}
+.mo .pf-official:not([hidden])+.buzz{margin-top:12px}
+.mo .pf-off-h,.buzz h3{display:flex;align-items:center;gap:11px;margin:0;font-size:17px;font-weight:500;letter-spacing:-.015em;color:#fff}
+.mo .pf-off-h svg{width:28px;height:19px}
+.mo .pf-off-t,.buzz p{margin-top:8px;font-size:15px;line-height:1.5;letter-spacing:-.005em;color:var(--ink2)}
+.buzz h3 i{flex:none;display:grid;place-items:center;width:28px;height:28px;border-radius:8px;background:var(--giallo);color:#141414}
+.buzz h3 svg{width:17px;height:17px}
+.buzz-in{display:flex;gap:4px;margin-top:16px;padding:4px;border-radius:15px;background:rgba(0,0,0,.35);box-shadow:inset 0 0 0 1px rgba(255,255,255,.14)}
+.buzz-in:focus-within{box-shadow:inset 0 0 0 1.5px var(--giallo)}
+html.mk .buzz-in input{flex:1;min-width:0;height:40px;padding:0 12px;border:0;background:none;color:#fff;font:inherit;font-size:16px;outline:none}
+.buzz-in input::placeholder{color:var(--dim)}
+.buzz-send{flex:none;height:40px;padding:0 17px;border-radius:11px;background:var(--giallo);color:#141414;font-size:15px;font-weight:500;transition:background-color .15s,color .15s}
+.buzz-send:disabled{background:rgba(255,255,255,.08);color:var(--dim);cursor:default}
+.buzz #buzz-status{margin-top:11px;font-size:14.5px;color:#fff;overflow-wrap:anywhere}
+.buzz #buzz-status:empty{display:none}
+.buzz #buzz-status[data-tone="ok"]{color:var(--green)}
+.buzz .buzz-note{margin-top:11px;font-size:13px;line-height:1.45;color:var(--dim)}

@@ -146,9 +146,20 @@ function pickWindow(key) {
 /* the panel: the full list of a column, or one expert's profile. A dialog on a wide page, a sheet on a phone-size page */
 const sheet = $('#sheet'), main = $('.mk-main');
 const buzzProfile = invitePanel($('#pf-buzz'));
+let buzzFor = { open: null, key: null };      // the profile last offered it: profileKey may be an npub, the panel wants the key
+// More, beside Close, is a view of its own with Back, like a job: who runs the expert, and adding it to Buzz.
+let moreOpen = false;
+const hasMore = () => !$('#pf-official').hidden || !$('#pf-buzz').hidden;
+function openMore() { backTo.push(panelNow()); moreOpen = true; drawSheet(); $('#mo').scrollTop = 0; sheet.focus({ preventScroll: true }); }
 function drawSheet() {
+  fillSheet();
+  if (moreOpen && !hasMore()) { moreOpen = false; backTo.pop(); fillSheet(); }      // nothing left to show: the profile again
+  $('#sheet-more').hidden = moreOpen || !hasMore();
+}
+function fillSheet() {
+  if (jobKey || !profileKey || buzzFor.open !== profileKey) $('#pf-official').hidden = true;      // the last expert's note
   if (jobKey || !profileKey || profileKind !== 'expert') buzzProfile(null);
-  sheet.dataset.mode = jobKey ? 'job' : profileKey ? 'expert' : 'list';
+  sheet.dataset.mode = jobKey ? 'job' : moreOpen ? 'more' : profileKey ? 'expert' : 'list';
   $('#sheet-back').hidden = !backTo.length;
   if (jobKey) { drawJob(); return; }
   if (profileKey) { drawProfile(); return; }
@@ -170,13 +181,14 @@ function showSheet() {
   sheet.focus({ preventScroll: true });
 }
 function openSheet(tab, from) {
-  sheetTab = tab; profileKey = null; jobKey = null; backTo = []; sheetFrom = from || null;
+  sheetTab = tab; profileKey = null; jobKey = null; moreOpen = false; backTo = []; sheetFrom = from || null;
   drawSheet();
   $('#sheet-rows').scrollTop = 0;
   showSheet();
 }
 function closeSheet() {
   buzzProfile(null);
+  moreOpen = false;
   if (!panelOpen()) return;
   sheetTab = null; profileKey = null; jobKey = null; backTo = [];
   setLink(null);
@@ -209,7 +221,12 @@ function drawProfile() {
   if (profileKind === 'buyer') { drawBuyer(); return; }
   const pf = $('#pf'), title = $('#sheet-t');
   const x = handle ? handle.expert(profileKey, 6) : null;
-  buzzProfile(typeof BUZZ_ENABLED !== "undefined" && BUZZ_ENABLED && state === "live" && x?.buzz ? x.key : null);       // null until the whole history is in
+  // Until the whole history is in (a first visit, or a dropped connection) nothing new is offered, but a link being
+  // pasted for this same expert stays.
+  if (state === 'live' && x) {
+    buzzFor = { open: profileKey, key: typeof BUZZ_ENABLED !== 'undefined' && BUZZ_ENABLED && x.buzz ? x.key : null };
+    buzzProfile(buzzFor.key);
+  } else buzzProfile(buzzFor.open === profileKey ? buzzFor.key : null, false);
   if (!x) {
     // Not found is only said once the market has answered in full: an expert's profile counts all of its history,
     // and in the first seconds of a first visit that is still being read (placeholders until then).
@@ -242,7 +259,7 @@ function drawBuyer() {
 }
 function openProfile(id, from, kind = 'expert') {
   if (!root.classList.contains('sheet-open')) { sheetFrom = from || null; backTo = []; } else if (panelOpen()) backTo.push(panelNow());
-  jobKey = null; profileKey = id; profileKind = kind === 'buyer' ? 'buyer' : 'expert';
+  jobKey = null; moreOpen = false; profileKey = id; profileKind = kind === 'buyer' ? 'buyer' : 'expert';
   $('#pf').dataset.state = 'wait';
   drawSheet();
   $('#pf').scrollTop = 0;
@@ -309,7 +326,7 @@ function drawJob() {
 }
 function openJob(id, from) {
   if (!root.classList.contains('sheet-open')) { sheetFrom = from || null; backTo = []; } else if (panelOpen()) backTo.push(panelNow());
-  jobKey = String(id).toLowerCase();
+  jobKey = String(id).toLowerCase(); moreOpen = false;
   $('#jb').dataset.state = 'wait';
   drawSheet();
   $('#jb').scrollTop = 0;
@@ -318,7 +335,7 @@ function openJob(id, from) {
 $('#sheet-back').addEventListener('click', () => {      // back to the list, profile or job this panel was opened from
   const p = backTo.pop();
   if (!p) return;
-  sheetTab = p.tab; profileKey = p.pk; profileKind = p.kind; jobKey = p.job;
+  sheetTab = p.tab; profileKey = p.pk; profileKind = p.kind; jobKey = p.job; moreOpen = false;
   if (!profileKey && !jobKey) setLink(null);
   drawSheet();
   sheet.focus({ preventScroll: true });
@@ -351,6 +368,7 @@ document.addEventListener('click', e => {
   const b = e.target.closest('button[data-win]');
   if (b) pickWindow(b.dataset.win);
 });
+$('#sheet-more').addEventListener('click', openMore);
 window.addEventListener('keydown', e => { if (e.key === 'Escape') { closeSheet(); setMenu(false); } });
 
 /* ---------- FAQ: one answer open at a time ---------- */

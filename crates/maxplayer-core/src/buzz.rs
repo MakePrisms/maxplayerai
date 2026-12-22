@@ -9,6 +9,8 @@ mod enroll;
 #[cfg(all(feature = "acp", unix))]
 pub(crate) mod identity;
 #[cfg(all(feature = "acp", unix))]
+pub(crate) mod invite;
+#[cfg(all(feature = "acp", unix))]
 mod link;
 #[cfg(all(feature = "acp", unix))]
 mod login;
