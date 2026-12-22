@@ -926,7 +926,7 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
     let events = context.relay.subscribe_events();
     match job_lifecycle::get_job_awaiting_events_read_at_async(&context.home, request, events).await {
         // `read_from`: when the relay read this view comes from began, the clock a missing turn
-        // result is judged by (the last read of a `wait_for` wait, not the first).
+        // result is judged by (the last read of a `wait_for` wait that succeeded, not the first).
         Ok((mut view, read_from)) => {
             // #481: enrich the relay-truth view with the buyer-LOCAL committed award. The view
             // builder has no store handle, so the lookup lives here, at the RPC boundary where
@@ -1021,7 +1021,20 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             }
             Response::ok(id, response)
         }
-        Err(error) => Response::err(id, CODE_INTERNAL, error.to_string()),
+        Err(error) => Response::err(id, CODE_INTERNAL, get_job_error_text(&error)),
+    }
+}
+
+/// The text of a failed `get_job`. A relay error means this READ did not finish; a caller polling
+/// the job must be able to tell that from a job that failed, which `get_job` always reports in a
+/// view, never as an error.
+fn get_job_error_text(error: &job_lifecycle::JobLifecycleError) -> String {
+    match error {
+        job_lifecycle::JobLifecycleError::Relay(_) => format!(
+            "{error} (the relay read did not finish, so the job's state is unknown; this does not \
+             mean the job failed. Call get_job again)"
+        ),
+        _ => error.to_string(),
     }
 }
 
@@ -4492,6 +4505,19 @@ mod tests {
     fn temp_home(label: &str) -> PathBuf {
         let id = NEXT.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!("maxplayer-buyer-mod-{label}-{}-{id}", std::process::id()))
+    }
+
+    /// A polling caller must be able to tell a failed read from a failed job. The original text
+    /// stays first: scripts and log greps match on it.
+    #[test]
+    fn get_job_says_a_relay_error_is_not_a_job_failure() {
+        use job_lifecycle::JobLifecycleError;
+        let relay = JobLifecycleError::Relay("lifecycle history incomplete".into());
+        let text = get_job_error_text(&relay);
+        assert!(text.starts_with("job lifecycle relay: lifecycle history incomplete ("), "{text}");
+        assert!(text.contains("does not mean the job failed"), "{text}");
+        let input = JobLifecycleError::Input("job_id: bad".into());
+        assert_eq!(get_job_error_text(&input), input.to_string());
     }
 
     #[test]
