@@ -4,6 +4,7 @@ from pathlib import Path
 import socket
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -45,6 +46,34 @@ class Supervisor(unittest.TestCase):
                 else:
                     av.loaded(self.record)
                     self.assertEqual(av.RECORD.stat().st_mode & 0o777, 0o640)
+
+    def test_stamp_only_refresh_and_real_update(self):
+        older = dict(self.record, checked_at=self.record["checked_at"]-10)
+        with patch.object(av, "loaded") as loaded:
+            self.assertEqual(av.refresh(older), self.record)
+            loaded.assert_called_once_with(self.record)
+            loaded.reset_mock()
+            self.assertEqual(av.refresh(self.record), self.record)
+            self.assertIsNone(av.refresh(dict(older, definitions=122)))
+            self.assertIsNone(av.refresh(dict(older, database_at=1)))
+            loaded.assert_not_called()
+
+    def test_slow_reader_can_reply_while_upload_blocked(self):
+        c, peer = socket.socketpair()
+        w, engine = socket.socketpair()
+        w.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        with c, peer, w, engine, patch.object(av, "connect", return_value=w):
+            peer.settimeout(10)
+            peer.sendall(b"zINSTREAM\0" + bytes(65536))
+            def reject():
+                time.sleep(5.25)
+                engine.sendall(b"stream: test FOUND\0")
+                engine.shutdown(socket.SHUT_WR)
+            thread = threading.Thread(target=reject, daemon=True)
+            thread.start()
+            av.relay(c)
+            self.assertEqual(peer.recv(1024), b"stream: test FOUND\0")
+            thread.join()
 
     def test_disconnect_reaps_worker(self):
         c, peer = socket.socketpair()

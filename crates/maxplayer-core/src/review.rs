@@ -1943,11 +1943,22 @@ pub async fn protect_job_view(
     awarded_seller: Option<&str>,
     watcher_retry: Option<&str>,
 ) -> BTreeMap<String, String> {
+    protect_job_view_with_scans(home, view, awarded_seller, watcher_retry).await.0
+}
+
+#[cfg(feature = "wallet")]
+pub(crate) async fn protect_job_view_with_scans(
+    home: &crate::home::MaxplayerHome,
+    view: &mut crate::job_lifecycle::JobView,
+    awarded_seller: Option<&str>,
+    watcher_retry: Option<&str>,
+) -> (BTreeMap<String, String>, Option<serde_json::Value>) {
     let mut states = BTreeMap::new();
     let keys = crate::home::read_secret_key_hex(home)
         .ok()
         .and_then(|s| nostr_sdk::Keys::parse(&s).ok());
-    let protected = !matches!(enrollment::load(home, &view.job_id),Ok(None));
+    let scans = protected::snapshot(home, view).await;
+
     let mut attempted = false;
     for result in &mut view.results {
         let subject = Subject {
@@ -1960,13 +1971,13 @@ pub async fn protect_job_view(
             .config
             .review
             .enabled(JOB_RESULT_KIND, &result.seller_pubkey);
-        if !protected && enabled == Ok(false) {
+        if scans.is_none() && enabled == Ok(false) {
             states.insert(result.result_id.clone(), "disabled".into());
             continue;
         }
-        let decision = if protected {
+        let decision = if let Some(ref scans) = scans {
             // Status reads must not launch reviews or release unaccepted seller data.
-            Err(protected::held_status(home, &subject))
+            Err(protected::held_status(&scans[&result.result_id]))
         } else if !attempted && awarded_seller == Some(result.seller_pubkey.as_str()) {
             attempted = true;
             // A non-passing check that just ran (another get_job poll, or one still in
@@ -2051,5 +2062,5 @@ pub async fn protect_job_view(
             bind.contribution = None;
         }
     }
-    states
+    (states, scans)
 }

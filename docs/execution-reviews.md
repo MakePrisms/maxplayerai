@@ -106,8 +106,8 @@ Use a supported, patched engine. Run `python3 -B nix/tests/reviewer-scanner.py`
 for the local supervisor tests.
 
 FreshClam checks hourly. A successful check stamps the daily database
-version and build time. A change of stamp restarts the isolated worker after
-the active stream. Expect a cold start; monitor memory and queue time. Stale
+version and build time. A check with unchanged definitions refreshes the timestamp without a restart.
+A new database restarts the isolated worker after the active stream. Expect a cold start; monitor memory and queue time. Stale
 or mismatched definitions must hold protected work. A disconnected reviewer
 forces the supervisor to reap its scanner before taking a new stream.
 The reviewer and relay do not depend on the daemon starting successfully.

@@ -78,6 +78,18 @@ def loaded(record):
     atomic(RECORD, dict(record, engine=m[1].decode()))
 
 
+def refresh(previous):
+    current = checked()
+    if previous == current:
+        return previous
+    if any(current[k] != previous[k] for k in ("definitions", "database_at")):
+        return None
+    # Refresh freshness only after verifying the running daemon. Do not
+    # publish a new generation until a replacement process has loaded it.
+    loaded(current)
+    return current
+
+
 def relay(client):
     # Do not let clients issue clamd control commands. Watch both sockets,
     # including during upload. Losing the reviewer must reap the engine before
@@ -92,21 +104,34 @@ def relay(client):
     if command not in (b"zVERSION\0", b"zINSTREAM\0"):
         return
     with connect() as worker:
-        worker.sendall(command)
+        # Bound buffering to one chunk and keep reading early refusals even
+        # when clamd is not ready for another write.
+        worker.setblocking(False)
+        pending = memoryview(command)
         end = time.monotonic() + 120
         while True:
             left = end - time.monotonic()
             if left <= 0:
                 raise TimeoutError
-            ready, _, _ = select.select([client, worker], [], [], left)
+            ready, writable, _ = select.select(
+                [worker] if pending else [client, worker],
+                [worker] if pending else [], [], left)
             if worker in ready:
+                worker.settimeout(min(5, max(0.001, end - time.monotonic())))
                 client.sendall(reply(worker))
                 return
-            if client in ready:
-                data = client.recv(65536)
-                if not data:
+            if worker in writable:
+                try:
+                    sent = worker.send(pending)
+                except BlockingIOError:
+                    continue
+                if not sent:
                     raise ConnectionAbortedError
-                worker.sendall(data)
+                pending = pending[sent:]
+            if client in ready:
+                pending = memoryview(client.recv(65536))
+                if not pending:
+                    raise ConnectionAbortedError
 
 
 @contextlib.contextmanager
@@ -141,7 +166,8 @@ def run(args):
         public.chmod(0o660)
         listener.listen(1)
         while proc.poll() is None:
-            if checked() != initial:
+            initial = refresh(initial)
+            if initial is None:
                 return  # systemd starts a new generation
             if select.select([listener], [], [], 2)[0]:
                 with listener.accept()[0] as client:

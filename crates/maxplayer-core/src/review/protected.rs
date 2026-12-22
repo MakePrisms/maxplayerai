@@ -409,6 +409,50 @@ pub(crate) async fn check(
     })
 }
 
+pub(crate) async fn prepay(
+    home: &MaxplayerHome,
+    request: &crate::authorize_pay::AuthorizePayRequest,
+) -> Result<(), String> {
+    use crate::job_lifecycle::{authorize_request_from_bind, load_accepted_bind};
+    // Non-event identifiers cannot have been enrolled (legacy explicit pay).
+    if !super::hex_id(&request.job_id) {
+        return Ok(());
+    }
+    let home = home.clone();
+    let request = request.clone();
+    tokio::task::spawn_blocking(move || {
+        let Some(pin) = enrollment::load(&home, &request.job_id)? else {
+            return Ok(());
+        };
+        let key = request.payment_id.as_ref().unwrap_or(&request.job_id);
+        if !super::hex_id(key) {
+            return Err(INVALID.into());
+        }
+        let bind = load_accepted_bind(&home, key)
+            .map_err(|_| INVALID)?
+            .ok_or(INVALID)?;
+        let bound = authorize_request_from_bind(&bind, bind.amount_sats, bind.commit_oid.clone())
+            .map_err(|_| INVALID)?;
+        if bound != request {
+            return Err(INVALID.into());
+        }
+        verify_release(&home, &bind, &pin)
+    })
+    .await
+    .map_err(|_| INVALID)?
+}
+
+pub(crate) async fn release_async(
+    home: &MaxplayerHome,
+    bind: &crate::job_lifecycle::AcceptedBind,
+) -> Result<(), String> {
+    let home = home.clone();
+    let bind = bind.clone();
+    tokio::task::spawn_blocking(move || release(&home, &bind))
+        .await
+        .map_err(|_| INVALID)?
+}
+
 /// Recheck the signed inventory against the local bytes, not the remote tip.
 /// An accepted result is not a new acceptance: verify generation freshness at
 /// scan time, never restart a review or reopen a payment on retrieval.
@@ -422,6 +466,13 @@ pub(crate) fn release(
     let Some(pin) = enrollment::load(home, &bind.job_id)? else {
         return Ok(());
     };
+    verify_release(home, bind, &pin)
+}
+fn verify_release(
+    home: &MaxplayerHome,
+    bind: &crate::job_lifecycle::AcceptedBind,
+    pin: &Pin,
+) -> Result<(), String> {
     let inline = crate::collect::bind_is_inline(bind);
     let s = Subject {
         offer: bind.job_id.clone(),
@@ -437,10 +488,10 @@ pub(crate) fn release(
     } else {
         Profile::Only
     };
-    let (root, _) = current(home, &keys, &pin, &s, profile)?;
+    let (root, _) = current(home, &keys, pin, &s, profile)?;
     let req = read(&root.join("request"), &keys)?;
     let event = read(&root.join("response"), &keys)?;
-    let v = authenticate(&keys, &pin, &s, profile, &req, &event)?;
+    let v = authenticate(&keys, pin, &s, profile, &req, &event)?;
     let evidence: Value = serde_json::from_slice(
         &std::fs::read(home.root.join("reviews").join(format!("{}.json", s.event)))
             .map_err(|_| INVALID)?,
@@ -564,8 +615,43 @@ pub(crate) fn status(home: &MaxplayerHome, s: &Subject) -> Value {
     get(home,s).unwrap_or_else(|_|json!({"status":"incomplete","reason":"invalid_evidence","next_action":"hold","prompt":"not_run"}))
 }
 
-pub(crate) fn held_status(home: &MaxplayerHome, s: &Subject) -> String {
-    let info = status(home, s);
+// One blocking task and one signed status per result, shared by redaction
+// and structured output. A failed task must not enter the legacy path.
+pub(crate) async fn snapshot(
+    home: &MaxplayerHome,
+    view: &crate::job_lifecycle::JobView,
+) -> Option<Value> {
+    let home = home.clone();
+    let job = view.job_id.clone();
+    let subjects: Vec<_> = view
+        .results
+        .iter()
+        .map(|r| Subject {
+            offer: job.clone(),
+            event: r.result_id.clone(),
+            kind: crate::kinds::JOB_RESULT_KIND,
+            commit: r.commit_oid.clone(),
+        })
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        if matches!(enrollment::load(&home, &job), Ok(None)) {
+            return None;
+        }
+        Some(Value::Object(
+            subjects
+                .into_iter()
+                .map(|s| {
+                    let info = status(&home, &s);
+                    (s.event, info)
+                })
+                .collect(),
+        ))
+    })
+    .await
+    .unwrap_or_else(|_| Some(json!({})))
+}
+
+pub(crate) fn held_status(info: &Value) -> String {
     match info["status"].as_str() {
         Some("pending") => PENDING.into(),
         Some("detected") => BLOCK.into(),
