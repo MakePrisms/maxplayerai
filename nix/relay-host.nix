@@ -73,6 +73,8 @@
     # `SELECT count(*) FROM private_job_repositories WHERE job_id ~ '0{32}$'` returns 0.
     teamRepos = true;
     webhooks = true;
+    # Marketplace accounts share the profile directory; keep strangers out of the Buzz apps' @ list.
+    scopedProfileSearch = true;
     # The public Buzz gateway still requires this path; /v1/deliveries can drop wakes.
     # https://github.com/block/buzz/blob/main/docs/push-gateway-deployment.md#relay-configuration
     pushGatewayDeliveryUrl = "https://push.buzz.xyz/v1/deliveries/apns";
