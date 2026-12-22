@@ -26,8 +26,8 @@ export async function forward(request:Request, options:Options):Promise<Response
       || new URL(request.url).origin!==origin) return reply(403);
   if (request.headers.get("content-type")!=="application/json") return reply(415);
   if (!options.secret || !/^[0-9a-f]{64}$/.test(options.secret)) return reply(503);
-  const size=Number(request.headers.get("content-length"));
-  if (!Number.isInteger(size) || size<1 || size>4096) return reply(413);
+  // Only a shortcut: the platform may leave it out, and the text itself is measured below.
+  if (Number(request.headers.get("content-length"))>4096) return reply(413);
   let packet:Event;
   const now=Math.floor(Date.now()/1000);
   try {

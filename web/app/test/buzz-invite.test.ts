@@ -165,6 +165,11 @@ test("reject forged, stale, cross-origin and throttled requests before connectin
   assert.equal((await forward(request(packet,"https://not.example"),opts)).status,403);
   assert.equal((await forward(request(packet),{...opts,allow:async()=>false})).status,429);
   assert.equal((await forward(request(packet),{...opts,allow:async()=>{throw Error()}})).status,503);
+  const unsized=(body:string)=>new Request(origin+"/api/buzz-invite",{method:"POST",headers:{origin,"content-type":"application/json"},body});
+  assert.equal((await forward(unsized(JSON.stringify(packet)),{...opts,allow:async()=>false})).status,429);
+  assert.equal((await forward(unsized(" ".repeat(4097)),opts)).status,413);
+  assert.equal((await forward(request(" ".repeat(4097)),opts)).status,413);
+  assert.equal((await forward(unsized(""),opts)).status,400);
   for(const bad of [sealInvite(seller,link,now),{...packet,sig:"0".repeat(128)},
     {...packet,kind:3401},{...packet,link}, {link}])assert.equal((await forward(request(bad),opts)).status,400);
   await assert.rejects(publishInvite(packet,new AbortController().signal,async()=>Response.json({id:"wrong"},{status:202})));
