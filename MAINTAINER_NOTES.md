@@ -11,6 +11,20 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc7
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Seller retry for oversized inline answers (#1736). Scoped Buzz profile search (#1735)
+  takes effect with the relay deploy, not the client upgrade.
+- Relay and reviewer: #1695 adds opt-in scanning. The stock relay configuration still has
+  scanning **off**. Deploy reviewer support first, then enable and validate
+  `services.maxplayer.reviewer.deliveryMalware` on the pilot host. Verify fresh signatures,
+  the clean and detection controls, and settlement before inviting pilot buyers.
+  See [operator instructions](docs/execution-reviews.md#delivery-malware-scanning-experimental-off-by-default).
+  Keep the reviewer available for pinned jobs after buyer enrollment stops.
+
 ## v0.8.7-rc6
 
 - GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
