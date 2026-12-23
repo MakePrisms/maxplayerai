@@ -127,11 +127,7 @@ impl Home {
             if team.open || author == me {
                 continue;
             }
-            let shown_as = match self.status(state, &s) {
-                Status::Delivered => s.event.id.to_hex(),
-                Status::Withheld { state: st, .. } => format!("{}:{st}", s.event.id),
-            };
-            if state.read.contains(&shown_as) {
+            if state.read.contains(&read_key(&s, &self.status(state, &s))) {
                 continue;
             }
             unshown.insert(s.channel.clone());
