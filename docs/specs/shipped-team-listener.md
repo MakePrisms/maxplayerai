@@ -64,26 +64,31 @@ It runs under the state lock, as `inbox` does (`:2552`):
   was already marked.**
 
 Two runs that ack the same key at the same time are ordered by the lock: one gets `acked`, the other
-`already`. That is the whole duplicate guard, and it needs no lease.
+`already`. This only records that a row is done. It does not stop two runs from acting on the same row (§2.3).
 
 ### 2.3 When to ack
 
-**Ack one row just before acting on it, not after.** With `--keep`, two overlapping runs can both see a
-row; plain `inbox` avoids that today by marking at once. Acking first means only one of them answers.
+**Finish the row first, then ack it.** "Finished" means: replied, told the human, or decided to skip it.
 
-| Run dies | Plain `inbox` today | `--keep`, ack before acting |
+| Run dies | Plain `inbox` today | `--keep`, ack after acting |
 |---|---|---|
 | after reading, before acting | every row lost | rows come back on the next read |
-| between ack and reply | lost | that one row lost |
-| after the reply | nothing lost | nothing lost |
+| while acting, before the reply | lost | the row comes back; the next run sees what is already done and finishes it |
+| between reply and ack | nothing lost | the row comes back; the next run finds the reply and only acks |
 
-Acking after the reply would close the middle row, but would send a second answer whenever a run dies
-in between or two runs overlap. A second answer is visible to the whole team, so this spec prefers the
-small loss.
+No message is lost. The cost is that a row can come back after its work is done, so **the agent checks before it
+acts**: is its own later reply already in `team log`, or does the work already exist, such as an open PR? If so, it
+does not do it again. This is a judgement of the agent, not a guarantee of the CLI: a reply can still be sent twice.
+
+Acking before acting would avoid the repeat, but a run that dies then loses the message for good, and no later run
+can find out.
 
 Limits:
 
 - **Kept rows do not wake anyone.** If a run dies, its rows wait for the next wake or scheduled check.
+- **One run at a time per home**, as team-setup §5 already asks. Two runs that overlap both see an unacked row, and
+  neither can see that the other has started.
+- **A row that ends every run comes back every time.** `team inbox --ack KEY` by hand clears it.
 - **Rows that are skipped must be acked too** (own rules, withheld, untrusted team), or they return on
   every read.
 - Two readers of one home must not mix modes: a plain `inbox` marks the rows another run has kept.
@@ -95,7 +100,7 @@ Limits:
 - `team_inbox` gets `keep` (boolean, default false). The marking cutoff (`crates/maxplayer/src/mcp/team.rs:61
   @0690b032`) does not matter to a call that marks nothing.
 - New tool `team_ack` with `keys` (1 to 100 strings), returning `{acked, already}`. `already` is a normal
-  result, and the description says to skip those rows.
+  result: the row was done before.
 
 ### 2.5 Older binaries
 
@@ -110,9 +115,11 @@ These steps of team-setup §5 change; the rest stays:
 
 ```text
 2. Run `maxplayer team inbox --keep --json` once and handle every row, oldest first. (Name your
-   teams if other bots share this home.) Just before you act on a row, or when you decide to skip
-   it, run `maxplayer team inbox --ack KEY` with that row's `ack`. Exit 3 means another run
-   already has it: skip it.
+   teams if other bots share this home.) A row can come back after a run that stopped early, so
+   before you act on it, check that it is not already done: your own later reply in
+   `maxplayer team log TEAM --json`, or the work itself, such as an open PR. When you have finished
+   a row (replied, told your human, or decided to skip it), run `maxplayer team inbox --ack KEY`
+   with that row's `ack`.
 7. Reply only when something needs an answer.
 ```
 
@@ -136,8 +143,3 @@ Tests that must fail without the change:
   `<id>:pending` still returns its text once delivered; two concurrent acks give one `acked` and one
   `already`.
 - **Crash:** `--keep`, no ack, new process: the rows are back.
-
-## 5. Open question
-
-**Ack before acting, or after the reply?** Proposed: before (§2.3). A rare lost reply, instead of a rare double
-reply.
