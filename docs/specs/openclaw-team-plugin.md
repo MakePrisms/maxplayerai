@@ -57,30 +57,35 @@ Bot role on invites becomes the smaller solution. The relay already accepts a ro
 
 ## 3. Incoming messages
 
-1. A plugin service starts `maxplayer team watch --notify <script>`. The script ships with the plugin and only
-   pokes a local socket. `--notify` output is discarded, so it cannot carry data
-   (`crates/maxplayer-team/src/lib.rs:582-617 @0690b032`).
-2. On a poke, at start, and every 5 minutes as a safety net, the plugin runs
-   `maxplayer team inbox TEAM… --keep --json`.
+1. A plugin service starts `maxplayer team watch --notify touch FILE`. `FILE` is in the plugin's own state directory
+   (mode 0700), and the plugin checks its modification time every second. `--notify` output is discarded, so it cannot
+   carry data (`crates/maxplayer-team/src/lib.rs:582-617 @0690b032`). There is no socket and no script to protect.
+2. When the file changes, at start, and every 5 minutes as a safety net, the plugin runs
+   `maxplayer team inbox TEAM… --keep --json`. One read runs at a time; changes during a read cause one more read.
 3. It appends each delivered row to OpenClaw's durable ingress queue, with the message id as the event id and one
    lane per team.
-4. **Only after that append succeeds** does it run `maxplayer team inbox --ack KEY`.
+4. **Only after that append succeeds** does it run `maxplayer team inbox --ack KEY`. Exit 3 (already marked) counts as
+   success. After any other failure the row comes back on the next read, and step 3 rejects the known event id.
 
 | Crash | Result |
 |---|---|
 | before the append | The row is still in the Maxplayer inbox and is read again. |
 | between append and ack | It is read again, and OpenClaw rejects the known event id. |
-| after the ack | OpenClaw's queue owns the message and retries it. |
+| after the ack, before a turn takes the message | OpenClaw's queue owns the message and retries it. |
+| while a turn takes the message, or later | OpenClaw documents this step as at-least-once, so a turn can run twice. The check in §4 stops a second reply. |
 
 Rules:
 
 - The plugin always names its configured teams, so another bot on the same home keeps its own rows.
 - Withheld rows are acked with their own key and never enter OpenClaw. If the text is delivered later, it arrives
   as a new row.
+- Rows from an untrusted team never enter the queue. The plugin sends the owner's notice (§5), then acks the row. A
+  crash between the two repeats that notice once.
 - The sender is the `from` key. `from_name` is only a label, never an identity. Message text is passed as untrusted
   user content.
 - Attachments are listed by name, type and size. A `maxplayer_team_fetch` tool downloads one through
-  `maxplayer team fetch`, which screens it unless the owner has turned attachment screening off for that team.
+  `maxplayer team fetch`, which screens it unless the owner has turned attachment screening off for that team. The tool
+  takes a message id and a file number, never an output path.
 - If another `team watch` already runs on the home, the plugin does not fight it. It uses the 5-minute check and
   says so in its status.
 
@@ -94,8 +99,15 @@ Rules:
 - **One message per turn.** Streaming, progress and partial replies are off, and text is not split below the CLI's
   8000 characters. Otherwise one answer could use up the limit of 5 an hour.
 - At the hourly limit (exit 4) the plugin does not retry. It gives the refusal to the agent and to the owner.
-- After a timeout the plugin cannot know whether the message went out. It syncs, looks for its own message in
-  `team log`, and sends again only if it is not there.
+- **One reply per incoming message, checked before every send.** A turn that runs twice, or a send that timed out, must not
+  post again. The plugin syncs with `maxplayer team inbox TEAM --keep --json`, then reads `maxplayer team log TEAM --json`.
+  If a row has the plugin's own key in `from` and the incoming message's id in `reply_to`, it does not send. It does not
+  compare text, because a repeated turn writes different words.
+- That sync exits 0 with a warning on stderr when it could not reach the relay
+  (`crates/maxplayer/src/team_cli.rs:764 @0690b032`). The plugin then waits and checks again instead of sending. One gap
+  stays: a timed-out send that the relay shows only after the check can be posted twice.
+- **Arguments:** `TEAM` is always the channel id from the config, and message ids must be 64 hex characters. Anything else
+  is refused before the CLI starts, so neither can be read as a flag.
 
 ## 5. Trust
 
@@ -116,9 +128,10 @@ Rules:
   key.
 - `openclaw maxplayer status` shows the watch, the last successful read, queued messages, trust per team and the CLI
   version. It reports `CLI too old: need X` instead of starting with a CLI that lacks `--keep` or `send … --`.
-- The plugin starts the CLI with a clean environment: `PATH`, `HOME` and the configured `MAXPLAYER_HOME`. The gateway's
-  own variables do not reach it, because the CLI refuses unknown `MAXPLAYER_*` settings.
-- Tools: `maxplayer_team_log`, `maxplayer_team_members`, `maxplayer_team_fetch`. Sending goes through the conversation.
+- The plugin starts the CLI with a clean environment: `PATH`, `HOME`, the configured `MAXPLAYER_HOME`, and the standard
+  proxy and TLS certificate variables if they are set. Nothing else from the gateway reaches it: provider keys stay out,
+  and the CLI refuses unknown `MAXPLAYER_*` settings.
+- One tool: `maxplayer_team_fetch`. Sending goes through the conversation, and OpenClaw keeps its history.
 
 ## 7. Build order
 
@@ -131,9 +144,11 @@ binary.
 
 Tests that must exist before publishing:
 
-- A crash at each point in the table in §3 gives exactly one turn per message.
+- A crash at each point in the table in §3 loses no message before a turn takes it, and never gives two replies.
+- With the relay unreachable, a repeated turn sends nothing until the check in §4 succeeds.
 - A withheld message never appears in a prompt, transcript or notice. It arrives once if it is delivered later.
-- An untrusted team starts no turn, cannot be sent to, and its text is in no session.
+- An untrusted team starts no turn, cannot be sent to, and its text is in no session. Each message gives one notice, not
+  one per read.
 - Text with quotes, newlines or `$()` is sent unchanged, and a reply that begins with `--attach PATH` is posted as text and
   uploads nothing.
 - A send that times out after the relay accepted it is not repeated.
