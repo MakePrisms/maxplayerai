@@ -104,7 +104,7 @@ Rules:
   If a row has the plugin's own key in `from` and the incoming message's id in `reply_to`, it does not send. It does not
   compare text, because a repeated turn writes different words.
 - That sync exits 0 with a warning on stderr when it could not reach the relay
-  (`crates/maxplayer/src/team_cli.rs:764 @0690b032`). The plugin then waits and checks again instead of sending. One gap
+  (`crates/maxplayer/src/team_cli.rs:768-774 @0690b032`). The plugin then waits and checks again instead of sending. One gap
   stays: a timed-out send that the relay shows only after the check can be posted twice.
 - **Arguments:** `TEAM` is always the channel id from the config, and message ids must be 64 hex characters. Anything else
   is refused before the CLI starts, so neither can be read as a flag.
