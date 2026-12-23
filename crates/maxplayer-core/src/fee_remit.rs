@@ -70,7 +70,9 @@
 //! not estimated beforehand or regretted afterwards. The estimate at plan time is a plan; the quote
 //! the wallet actually pays under is checked against `gross`, and a reserve that grew in between is
 //! a refused, journaled, failed attempt with the balance intact. Since addendum 8 the bound is on the
-//! **entire wallet debit**: the pinned CDK 0.17.2 wallet charges, on top of invoice + fee reserve, a
+//! **entire wallet debit**: the CDK wallet (line numbers here and below are CDK 0.17.2's; the pinned
+//! 0.18.8 was re-read and keeps the same fee arithmetic, the same `confirm` order and a mint that
+//! pays an UNPAID or FAILED quote with no expiry check) charges, on top of invoice + fee reserve, a
 //! proof-input fee on the proofs it sends (`input_fee_ppk`, NUT-02) and — when its proofs do not fit
 //! — the fee of a pre-melt swap it performs inside `confirm`; the delivered ceiling of rounds 1–6
 //! saw neither (verdict B4 at 19f30d3). Now the melt is PREPARED before the fence — `prepare_melt`
@@ -1614,7 +1616,7 @@ fn remit_inner(
     //      still-planned row); a second mismatch is refused as in step 1;
     //   1b. PREPARE the melt of Q: the wallet selects and reserves proofs in its OWN database and
     //      states the SDK's PREPARED proof-input fee and pre-melt swap fee. Prepare may fetch mint
-    //      metadata/keysets (a GET); it posts nothing proof-bearing or fee-bearing — pinned CDK
+    //      metadata/keysets (a GET); it posts nothing proof-bearing or fee-bearing — CDK
     //      0.17.2 melt/saga/mod.rs:286–460 writes only the local store; the swap :687–697 and the
     //      melt request :907–911 both live inside `confirm`. The PREPARED total is not a gate;
     //   1c. run the SDK's post-swap arithmetic on the prepared figures: the ACTUAL input fee
@@ -2676,7 +2678,7 @@ pub(crate) fn plan_confirmable_invoice(
 }
 
 /// **Will `confirm` succeed, under the fee metadata the preparation saw?** Addendum 9 §1.1, from
-/// pinned CDK 0.17.2 `MeltSaga::request_melt_with_options` (`melt/saga/mod.rs:647–760`): on a
+/// CDK 0.17.2 `MeltSaga::request_melt_with_options` (`melt/saga/mod.rs:647–760`): on a
 /// swap layout the wallet swaps to a target of invoice + reserve + the PREPARED input fee (`:678`),
 /// receives exactly that target's binary split (`swap/saga/mod.rs:285–301`), RECOMPUTES the input
 /// fee on that split (`:704`) and refuses — after the swap has been paid — when the target does not
@@ -2832,7 +2834,7 @@ pub(crate) mod test_support {
     }
 
     /// What the fake wallet would use to pay `need` sats and what the SDK would charge for it, in
-    /// the shape of pinned CDK 0.17.2 `MeltSaga::prepare` (`melt/saga/mod.rs:286–460`).
+    /// the shape of CDK 0.17.2 `MeltSaga::prepare` (`melt/saga/mod.rs:286–460`).
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) struct FakeLayout {
         /// The proofs taken out of the pool (empty for a Fake without a pool).
@@ -2997,7 +2999,7 @@ pub(crate) mod test_support {
     /// `paid-quote-{bolt11}` — two quotes, two ids, as the wallet raises them. With a `registry`
     /// every quote raised is recorded there (UNPAID, expiring at `quote_expiry_unix`) and every
     /// status query reads it. [`Self::prepare_melt`] + [`Self::confirm_melt`] are shaped like the
-    /// checksum-pinned CDK 0.17.2 path the verdict at 6fc77e1 read (§4 B3), in two halves around
+    /// checksum-CDK 0.17.2 path the verdict at 6fc77e1 read (§4 B3), in two halves around
     /// `melt_gate`: the WALLET half (ceiling, funds, and `prepare_melt`'s `expiry > now` check on
     /// the wallet's clock) is `prepare_melt`; the MINT half, which accepts an UNPAID **or FAILED**
     /// quote with NO expiry check and rejects PENDING / PAID / UNKNOWN, is `confirm_melt`, which
@@ -3574,7 +3576,7 @@ pub(crate) mod test_support {
             Ok(PreparedMelt::fake(preparation, token))
         }
 
-        /// `confirm`, in the shape of pinned CDK 0.17.2 `MeltSaga::request_melt_with_options`
+        /// `confirm`, in the shape of CDK 0.17.2 `MeltSaga::request_melt_with_options`
         /// (`melt/saga/mod.rs:647–760`), then the MINT half (CDK mint `setup_melt`).
         ///
         /// Swap branch first (`requires_swap`, the positive-ppk layout): the selected proofs are

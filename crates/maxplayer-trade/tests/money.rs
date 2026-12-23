@@ -1,4 +1,5 @@
 mod support;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use maxplayer_trade::{
     journal::Journal,
     money::{self, MeltState, Withdrawal},
@@ -220,7 +221,7 @@ async fn published_funding_quote_cannot_be_issued_without_its_key() {
         .await
         .unwrap();
     w.refresh_keysets().await.unwrap();
-    let k = w.fetch_active_keyset().await.unwrap();
+    let k = w.lowest_fee_active_keyset().await.unwrap();
     let fees = w.get_keyset_fees_and_amounts_by_id(k.id).await.unwrap();
     let outputs = PreMintSecrets::random(k.id, 100.into(), &Default::default(), &fees).unwrap();
     let req = MintRequest {

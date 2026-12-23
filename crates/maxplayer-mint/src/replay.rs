@@ -108,11 +108,19 @@ pub fn settled(outcome: &Outcome) -> bool {
         Outcome::Ok(_) => true,
         Outcome::Err(error) => match &error.code {
             ErrorCode::Named(name) => name != code::INTERNAL,
-            ErrorCode::Nut(nut) => cdk::Error::from(ErrorResponse {
-                code: NutErrorCode::from_code(*nut),
-                detail: String::new(),
-            })
-            .is_definitive_failure(),
+            ErrorCode::Nut(nut) => {
+                let error = cdk::Error::from(ErrorResponse {
+                    code: NutErrorCode::from_code(*nut),
+                    detail: String::new(),
+                });
+                // cdk 0.18 calls these two ambiguous, for a wallet that may have sent the swap
+                // before. Here an earlier run of this request has its own record and is answered
+                // from it, so this refusal means the request ran nothing.
+                matches!(
+                    error,
+                    cdk::Error::TokenAlreadySpent | cdk::Error::BlindedMessageAlreadySigned
+                ) || error.is_definitive_failure()
+            }
         },
     }
 }

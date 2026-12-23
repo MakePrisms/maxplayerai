@@ -130,9 +130,9 @@ required-features = ["acp"]
 nostr-relay-builder = "0.44.1"
 # The team tests' NIP-11 front for the local relay (maxplayer_team::test_support), test builds only.
 maxplayer-team = { path = "../maxplayer-team", features = ["test-support"] }
-cashu = "=0.17.2"
-cdk = { version = "=0.17.2", default-features = false, features = ["wallet"] }
-cdk-sqlite = "=0.17.2"
+cashu = "=0.18.8"
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"] }
+cdk-sqlite = "=0.18.8"
 # `seller fees` test fixture: writes a seller store at an OLDER schema (v8, no `mint_fee_sats`) so
 # the read-out is proven against a genuinely migrated row. Same version and feature the core crate
 # already resolves: no new crate or version enters the lockfile, only this dependency edge.

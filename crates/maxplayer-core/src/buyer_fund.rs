@@ -12,7 +12,6 @@ use std::sync::Arc;
 
 use cdk::nuts::CurrencyUnit;
 use cdk::wallet::Wallet;
-use cdk_sqlite::wallet::WalletSqliteDatabase;
 use sha2::{Digest, Sha256};
 
 use crate::home::{self, HomeError, MaxplayerHome};
@@ -98,7 +97,7 @@ pub async fn open_wallet_at_mint_async(
     let secret = home::read_secret_key_hex(home)?;
     let seed = seed_from_secret_hex(&secret)?;
     let path = sqlite_path(&home.wallet_dir);
-    let store = WalletSqliteDatabase::new(path)
+    let store = crate::shared_wallet::open_wallet_store(path)
         .await
         .map_err(|error| FundError::Wallet(error.to_string()))?;
     crate::nostr_mint::build_wallet(

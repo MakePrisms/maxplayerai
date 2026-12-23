@@ -1,5 +1,6 @@
 //! Final-review regressions. Appendix A probes inverted at their safety outcomes.
 mod support;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use maxplayer_trade::{
     Asset, Leg,
     coordinator::{self, Swap},
@@ -715,7 +716,7 @@ async fn noncanonical_lock(
     fund(home, mint_url, 64).await;
     let w = wallet::wallet(home, mint_url).await.unwrap();
     let inputs = w.get_unspent_proofs().await.unwrap();
-    let keyset = w.fetch_active_keyset().await.unwrap().id;
+    let keyset = w.lowest_fee_active_keyset().await.unwrap().id;
     let f = w.get_keyset_fees_and_amounts_by_id(keyset).await.unwrap();
     let fee = u64::from(w.get_proofs_fee(&inputs).await.unwrap().total);
     let total: u64 = inputs.iter().map(|p| u64::from(p.amount)).sum();

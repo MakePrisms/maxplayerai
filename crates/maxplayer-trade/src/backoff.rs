@@ -1062,7 +1062,7 @@ mod tests {
         assert!(!e.is_definitive_failure(), "rate_limited stays ambiguous");
     }
 
-    /// L3: pin the CDK transport-error text `classify_cdk` matches (cdk 0.17.2 flattens the
+    /// L3: pin the CDK transport-error text `classify_cdk` matches (cdk 0.18.8 flattens the
     /// reqwest error with `to_string()`). Loopback port with nothing listening; no real mint.
     #[tokio::test]
     async fn cdk_connection_refused_is_recognised() {
@@ -1070,7 +1070,7 @@ mod tests {
         let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", closed.local_addr().unwrap());
         drop(closed);
-        let client = cdk::wallet::HttpClient::new(url.parse().unwrap(), None);
+        let client = maxplayer_core::mint_http::client(url.parse().unwrap()).unwrap();
         let e = client.get_mint_info().await.expect_err("nothing listens");
         assert!(matches!(e, cdk::Error::HttpError(None, _)), "{e:?}");
         assert_eq!(classify_cdk(&e), Some(Reason::Refused), "{e:?}");

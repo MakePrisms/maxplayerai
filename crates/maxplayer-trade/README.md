@@ -295,7 +295,7 @@ It is not installed in the Maxplayer website skill index. The CLI regression
 
 ## Build and automated tests (historical round-three counts below)
 
-This crate is a root-workspace member (one `Cargo.lock`), with pinned CDK/Cashu 0.17.2 and Nostr
+This crate is a root-workspace member (one `Cargo.lock`), with pinned CDK/Cashu 0.18.8 and Nostr
 SDK 0.44.1. Users get it as `maxplayer trade` in the released `maxplayer` binary; from source:
 
 ```sh
@@ -366,7 +366,7 @@ fee_bearing_trade_and_sell_back_exact_balances --test-threads=1 --nocapture.
 The initial H2 early-return mutation hit a fixture unwrap; setup now tolerates the deliberately
 injected error, and the rerun fails at the actual refund safety assertion.
 
-Integration tests run two in-process **CDK 0.17.2 FakeWallet mints with distinct mint keys**,
+Integration tests run two in-process **CDK 0.18.8 FakeWallet mints with distinct mint keys**,
 both unit `sat`, SQLite wallets, and a local Nostr relay (same relay-builder used by
 `crates/maxplayer-mint/examples/local_relay.rs`). They exercise real mint HTTP operations and
 NIP-44 negotiation, not mocked successful swaps:
@@ -509,7 +509,7 @@ The paid re-review at `05b7f0334ac69918c6938eff650614f04b3c89a2` identified N1â€
 all four were accepted; the third review found the remaining N3 settlement blocker described above. Only this standalone crate changes. No mint/NUT changes,
 unlocked transfers, validation bypass, new Maxplayer jobs, production rollout, or merge.
 
-Every regression below uses the two real in-process **CDK 0.17.2 FakeWallet mints and local
+Every regression below uses the two real in-process **CDK 0.18.8 FakeWallet mints and local
 relay**. The HTTP middleware can hold a real swap in flight beyond its client timeout and
 release it later; it never fabricates successful signatures. Late-arrival tests advance the
 fixture's reported mint clock past grace while the real request is held. Public mints cannot
@@ -679,7 +679,7 @@ directions**: hostile witness passed validation, the mint rejected the claim, an
 UNSPENT. After fixing it, admission rejects the witness and the redemption defense independently
 clears it. Mutation of that defense reproduces HTTP 400 "malformed signature".
 
-All named tests are in tests/review_regressions.rs and instantiate two distinct-key CDK 0.17.2
+All named tests are in tests/review_regressions.rs and instantiate two distinct-key CDK 0.18.8
 FakeWallet mints plus a local relay. Faults are HTTP middleware around the real mint router,
 not mock successful swaps. Lab-gated tests use only the existing loopback timing configuration.
 
@@ -828,8 +828,9 @@ receive` names that command and exits 1. What follows describes trade's own rece
   `already_spent`; 3 unresolved (`prepared`/`submitted`, `done` whose release is still
   outstanding, or a journal write failed; run `recover`); 4 `quarantined`.
 - Only a definitive mint NUT error (`mint::MintRefusal` with a code on the
-  `MintRefusal::DEFINITIVE` allowlist, a strict subset of cdk-common 0.17.2
-  `is_definitive_failure`: 11003 OutputsAlreadySigned and auth codes are deliberately left out)
+  `MintRefusal::DEFINITIVE` allowlist, not a mirror of cdk-common's
+  `is_definitive_failure`: 11003 OutputsAlreadySigned and auth codes are deliberately left out,
+  11001 TokenAlreadySpent is in)
   can make a receive `refused`: over HTTPS a 400 with JSON numeric `code` + `detail`, over
   `nostr://` a numeric NUT `code` in the mint's reply (same allowlist). `50000` (cdk's transient
   Internal/Database catch-all), 11002 TokenPending, 11003, 11004 OutputsPending, unknown codes,
@@ -838,7 +839,7 @@ receive` names that command and exits 1. What follows describes trade's own rece
   identical swap. Every absence check restores, checks NUT-07 and, on SPENT, restores again
   before `already_spent`.
 - `refused` is FINAL and journals its NUT code (`refusal_code`). Neither `recover` nor a
-  repeated `receive` replays it: against cdk 0.17.2 every allowlisted code is deterministic
+  repeated `receive` replays it: against cdk 0.18.8 every allowlisted code is deterministic
   for the same inputs and outputs (output-keyset codes 12001-12003, 11008, 11015, fee-based
   11005 included), so no retryable code exists. The token was not imported, nothing is
   charged to the cap, and it can be redeemed elsewhere. A record without a code (written

@@ -17,7 +17,10 @@ use cashu::{MintUrl, Token};
 use cdk::Amount;
 use cdk::cdk_database::WalletDatabase;
 use cdk::nuts::{CurrencyUnit, MintQuoteState, PaymentMethod, ProofsMethods};
-use cdk::wallet::{KeysetFilter, ReceiveOptions, SendOptions, Wallet};
+use cdk::wallet::types::KeysetFilter;
+use cdk::wallet::{ReceiveOptions, SendOptions, Wallet};
+
+use crate::cdk_keysets::WalletKeysets;
 use cdk_sqlite::wallet::WalletSqliteDatabase;
 use sha2::{Digest, Sha256};
 
@@ -441,7 +444,7 @@ pub(crate) fn post_swap_figures(
     (target_sats, actual)
 }
 
-/// What pinned CDK 0.17.2's `confirm` will act on for a melt of `invoice + reserve`, and the most it
+/// What CDK 0.17.2's `confirm` will act on for a melt of `invoice + reserve`, and the most it
 /// can debit — the ONE arithmetic the seller fee remittance's planner, the wallet's prepared-melt
 /// gate ([`MeltCeiling::admits_confirmable`]) and its pre-fence check all decide on (addendum 10
 /// §1.1). Computed by [`confirm_bound`].
@@ -1062,7 +1065,7 @@ pub async fn open_wallet_async(
     let seed =
         seed_from_secret_hex(&secret).map_err(|error| WalletOpsError::Wallet(error.to_string()))?;
     let path = sqlite_path(&home.wallet_dir);
-    let store = WalletSqliteDatabase::new(path)
+    let store = crate::shared_wallet::open_wallet_store(path)
         .await
         .map_err(|error| WalletOpsError::Wallet(error.to_string()))?;
     crate::nostr_mint::build_wallet(
@@ -1128,7 +1131,7 @@ pub(crate) async fn poll_and_mint(
 
 /// Open the shared wallet database for seedless, offline balance discovery.
 async fn open_balance_store(home: &MaxplayerHome) -> Result<WalletSqliteDatabase, WalletOpsError> {
-    WalletSqliteDatabase::new(sqlite_path(&home.wallet_dir))
+    crate::shared_wallet::open_wallet_store(sqlite_path(&home.wallet_dir))
         .await
         .map_err(|error| WalletOpsError::Wallet(error.to_string()))
 }
@@ -1501,8 +1504,7 @@ pub async fn receive_async(
         .await
         .map_err(|error| WalletOpsError::Wallet(error.to_string()))?
         .to_u64();
-    let received = wallet
-        .receive(token, ReceiveOptions::default())
+    let received = crate::payment_wallet::receive_token(&wallet, token, ReceiveOptions::default())
         .await
         .map_err(|error| WalletOpsError::Wallet(error.to_string()))?;
     let received_sats = received.to_u64();
@@ -1717,10 +1719,14 @@ async fn pay_quote_on_wallet(
 }
 
 /// The proof fees THIS wallet would pay on top of `inputs_needed` (amount + fee reserve) for a melt
-/// prepared now, computed exactly as pinned CDK 0.17.2 `MeltSaga::prepare` computes them
+/// prepared now, computed exactly as CDK 0.17.2 `MeltSaga::prepare` computes them
 /// (`melt/saga/mod.rs:301–318` exact fit, `:377–403` swap layout) but WITHOUT reserving a proof or
 /// writing a saga: keysets and unspent proofs are read, `Wallet::select_proofs` is a pure function,
-/// and the fee lookups read the mint's keyset metadata (cached; a GET at most). Returns the
+/// and the fee lookups read the mint's keyset metadata (cached; a GET at most). Line numbers are
+/// 0.17.2's. 0.18.8 computes the same fees but, between proofs of EQUAL amount, picks the oldest
+/// (`select_proofs_with_derivation_indices`, private to cdk), so when equal amounts sit on keysets
+/// with different fees this estimate can differ from the prepared melt. It is only an estimate:
+/// `MeltCeiling::admits_confirmable` decides on the prepared figures. Returns the
 /// proof-input fee on an exact-fit selection, or estimated input fee + swap fee on a swap layout.
 async fn expected_melt_fees(wallet: &Wallet, inputs_needed: Amount) -> Result<(u64, u64), String> {
     let active_keyset_ids: Vec<_> = wallet
@@ -1758,7 +1764,7 @@ async fn expected_melt_fees(wallet: &Wallet, inputs_needed: Amount) -> Result<(u
         ));
     }
     let active_keyset_id = wallet
-        .get_active_keyset()
+        .lowest_fee_active_keyset()
         .await
         .map_err(|error| error.to_string())?
         .id;
@@ -1795,7 +1801,7 @@ async fn expected_melt_fees(wallet: &Wallet, inputs_needed: Amount) -> Result<(u
 /// A cached metadata read — a GET at most, never a proof-bearing request.
 async fn active_keyset_input_fee_ppk(wallet: &Wallet) -> Result<u64, String> {
     let active_keyset_id = wallet
-        .get_active_keyset()
+        .lowest_fee_active_keyset()
         .await
         .map_err(|error| error.to_string())?
         .id;

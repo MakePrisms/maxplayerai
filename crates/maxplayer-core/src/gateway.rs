@@ -1497,7 +1497,7 @@ pub mod creq {
     ) -> Result<String, CreqError> {
         // CurrencyUnit::from_str is infallible (unknown units fall back to Custom), so an
         // offer unit always maps to a NUT-18 unit.
-        let unit = CurrencyUnit::from_str(unit).unwrap_or(CurrencyUnit::Custom(unit.to_owned()));
+        let unit = CurrencyUnit::from_str(unit).unwrap_or(CurrencyUnit::Custom(unit.into()));
         let mut mints = accepted_mints
             .iter()
             .map(|m| {

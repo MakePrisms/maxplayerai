@@ -30,9 +30,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow = "1"
 bip39 = "2.2"
-cdk = { version = "=0.17.2", default-features = false, features = ["mint"] }
-cdk-common = { version = "=0.17.2", default-features = false, features = ["mint"] }
-cdk-sqlite = { version = "=0.17.2", default-features = false, features = ["mint"] }
+cdk = { version = "=0.18.8", default-features = false, features = ["mint"] }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["mint"] }
+cdk-sqlite = { version = "=0.18.8", default-features = false, features = ["mint"] }
 getrandom = "0.3"
 # `mint_wire` (the envelope types) needs serde only; `gateway` adds `relay_auth`, which re-sends
 # the request subscription after NIP-42 sign-in (nostr-sdk is already a direct dependency).
@@ -48,8 +48,8 @@ tokio = { version = "1.52", features = ["rt-multi-thread", "macros", "time", "sy
 toml = "0.8"
 
 [dev-dependencies]
-cdk = { version = "=0.17.2", default-features = false, features = ["mint", "wallet"] }
-cdk-sqlite = { version = "=0.17.2", default-features = false, features = ["mint", "wallet"] }
+cdk = { version = "=0.18.8", default-features = false, features = ["mint", "wallet"] }
+cdk-sqlite = { version = "=0.18.8", default-features = false, features = ["mint", "wallet"] }
 # The real stage-1 wallet connector, so tests drive the sidecar exactly as a buyer or seller would.
 maxplayer-core = { path = "../maxplayer-core", features = ["wallet"] }
 nostr-relay-builder = "0.44"
@@ -59,8 +59,8 @@ tokio-tungstenite = "=0.26.2"
 futures-util = "0.3"
 uuid = { version = "1", features = ["v7"] }
 # Credits-first integration: real HTTPS CDK mint APIs, simulated Lightning only.
-cdk-axum = { version = "=0.17.2", default-features = false }
-cdk-fake-wallet = "=0.17.2"
+cdk-axum = { version = "=0.18.8", default-features = false }
+cdk-fake-wallet = "=0.18.8"
 hyper-util = { version = "0.1", features = ["server-auto", "service", "tokio"] }
 rcgen = "0.13"
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

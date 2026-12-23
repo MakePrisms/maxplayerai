@@ -15,7 +15,7 @@ use std::{collections::BTreeMap, path::Path, time::Duration};
 #[derive(Clone, Debug, Default)]
 pub struct Keysets(pub BTreeMap<String, (bool, u64)>);
 impl Keysets {
-    /// Active sat keyset with the lowest input fee, as `Wallet::fetch_active_keyset` picks it.
+    /// Active sat keyset with the lowest input fee, as `WalletKeysets::lowest_fee_active_keyset` picks it.
     pub fn active(&self) -> Option<(&str, u64)> {
         self.0
             .iter()
