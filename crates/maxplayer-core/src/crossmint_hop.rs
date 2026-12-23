@@ -41,6 +41,7 @@ use cdk::nuts::{MeltQuoteState, MintQuoteState, PaymentMethod};
 use cdk::wallet::Wallet;
 
 use crate::buyer_fund;
+use crate::cdk_keysets::WalletKeysets;
 use crate::crossmint::{HopCost, HopJournal};
 use crate::home::MaxplayerHome;
 use crate::payment_wallet::{MINT_TOUCH_TIMEOUT, is_mint_unreachable};
@@ -1273,7 +1274,7 @@ fn refuse_terminally<S: HopJournalStore, T>(
 /// The melt cdk prepared, checked against the pairing right before `confirm` (#1292 review L1):
 /// the invoice and amount pins, the source mint, and everything it takes from the wallet
 /// (`amount + fee_reserve + input fee + swap fee`, fable r4 L2) against the authorized
-/// `planned_cost`. Plan prices `input_fee` to cover both fees as cdk 0.17.2 selects proofs
+/// `planned_cost`. Plan prices `input_fee` to cover both fees as cdk selects proofs
 /// (`source_input_fee_ceiling`); this check is what holds the cap if that pricing is ever low.
 #[allow(clippy::too_many_arguments)]
 fn require_prepared_within_pin(
@@ -1569,7 +1570,7 @@ impl CdkHopEffects {
             require_invoice_amount(request, &self.target.mint_url.to_string(), delivered_sats)?;
         let (melt_quote_id, quoted_cost, cost) = self.raise_melt_quote(request).await?;
         *raised_melt = Some(melt_quote_id.clone());
-        // cdk 0.17.2 compares a melt quote to its invoice only for sat/msat wallets, only after the
+        // cdk compares a melt quote to its invoice only for sat/msat wallets, only after the
         // quote is raised, and truncates msat to sat; the decode above is the control that binds
         // the offer. For the sat wallet the hop uses, cdk already refuses a mismatched quote with
         // `IncorrectQuoteAmount`, so this branch is unreachable through cdk today: it is defence in
@@ -1702,14 +1703,14 @@ impl CdkHopEffects {
     }
 
     /// Upper bound on every fee the source wallet pays for this melt besides the Lightning reserve,
-    /// priced with the calls cdk 0.17.2's `prepare_melt` uses (#1292 fable r5 L1):
+    /// priced with the calls cdk's `prepare_melt` uses (#1292 fable r5 L1):
     /// - swap fee: cdk swaps a subset of the unspent proofs and charges each proof at its OWN
     ///   keyset's rate (`get_proofs_fee`), so the fee of every unspent proof bounds it, whatever
     ///   mix of keysets and rates the wallet holds. On cdk's exact-match path (no swap) the melt's
     ///   input fee is the fee of the selected proofs, which this term bounds as well.
     /// - melt input fee (swap path): the active keyset's rate on `split(amount + fee_reserve)`
     ///   outputs, the same estimate cdk charges.
-    /// The two are summed. This bounds cdk 0.17.2's selection; it is not a proof about any cdk.
+    /// The two are summed. This bounds cdk 0.18.8's selection; it is not a proof about any cdk.
     /// `require_prepared_within_pin` stays the backstop: a melt that would take more is cancelled
     /// before it reaches the mint, so the cap holds even if this is ever low.
     async fn source_input_fee_ceiling(&self, melt_total: u64) -> Result<u64, HopError> {
@@ -1724,7 +1725,7 @@ impl CdkHopEffects {
         })
         .await?;
         let melt_ceiling = bounded("source melt input fee", MINT_TOUCH_TIMEOUT, async {
-            let active = self.source.get_active_keyset().await?;
+            let active = self.source.lowest_fee_active_keyset().await?;
             let amounts = self
                 .source
                 .get_keyset_fees_and_amounts_by_id(active.id)
@@ -2595,7 +2596,7 @@ mod tests {
 
     #[test]
     fn recovery_refuses_a_target_invoice_that_changed_since_the_plan() {
-        // cdk 0.17.2 happens to keep the stored request on a status check; the hop must not rely
+        // cdk happens to keep the stored request on a status check; the hop must not rely
         // on that. A failed melt whose target now reports a larger invoice raises no new quote.
         let store = MemJournal::default();
         let world = MintWorld::shared();
@@ -3322,11 +3323,11 @@ mod tests {
 
     #[async_trait::async_trait]
     impl cdk::wallet::HttpTransport for ScriptedMint {
-        fn with_proxy(&mut self, _: url::Url, _: Option<&str>, _: bool) -> Result<(), cdk::Error> {
+        fn with_proxy(&mut self, _: url::Url, _: Option<&str>, _: bool) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
-        async fn http_get<R>(&self, url: url::Url, _: Option<cashu::nuts::AuthToken>) -> Result<R, cdk::Error>
+        async fn http_get<R>(&self, url: url::Url, _: Option<cashu::nuts::AuthToken>) -> Result<R, cdk::http_client::HttpError>
         where
             R: serde::de::DeserializeOwned,
         {
@@ -3347,15 +3348,15 @@ mod tests {
             } else if path.ends_with("/v1/info") {
                 serde_json::to_value(cashu::MintInfo::new())
             } else {
-                return Err(cdk::Error::Custom(format!("unexpected GET {path}")));
+                return Err(cdk::http_client::HttpError::Other(format!("unexpected GET {path}")));
             };
-            serde_json::from_value(value.map_err(|e| cdk::Error::Custom(e.to_string()))?)
-                .map_err(|e| cdk::Error::Custom(e.to_string()))
+            serde_json::from_value(value.map_err(|e| cdk::http_client::HttpError::Other(e.to_string()))?)
+                .map_err(|e| cdk::http_client::HttpError::Other(e.to_string()))
         }
 
-        async fn http_post<P, R>(&self, url: url::Url, _: Option<cashu::nuts::AuthToken>, _: &P) -> Result<R, cdk::Error>
+        async fn http_post<P, R>(&self, url: url::Url, _: Option<cashu::nuts::AuthToken>, _: &P) -> Result<R, cdk::http_client::HttpError>
         where
-            P: serde::Serialize + ?Sized + Send + Sync,
+            P: serde::Serialize + Send + Sync,
             R: serde::de::DeserializeOwned,
         {
             let path = url.path().to_owned();
@@ -3378,9 +3379,29 @@ mod tests {
                     "expiry": 4_000_000_000u64,
                 })
             } else {
-                return Err(cdk::Error::Custom(format!("unexpected POST {path}")));
+                return Err(cdk::http_client::HttpError::Other(format!("unexpected POST {path}")));
             };
-            serde_json::from_value(value).map_err(|e| cdk::Error::Custom(e.to_string()))
+            serde_json::from_value(value).map_err(|e| cdk::http_client::HttpError::Other(e.to_string()))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 

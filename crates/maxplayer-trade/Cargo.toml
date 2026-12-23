@@ -24,11 +24,11 @@ path = "src/bin/maxplayer-trade.rs"
 required-features = ["local-test-mints"]
 
 [dependencies]
-cdk-common = { version = "=0.17.2", default-features = false, features = ["wallet"] }
+cdk-common = { version = "=0.18.8", default-features = false, features = ["wallet"] }
 anyhow = "1"
-cdk = { version = "=0.17.2", default-features = false, features = ["wallet"] }
-cashu = { version = "=0.17.2", default-features = false, features = ["wallet"] }
-cdk-sqlite = { version = "=0.17.2", default-features = false, features = ["wallet"] }
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"] }
+cashu = { version = "=0.18.8", default-features = false, features = ["wallet"] }
+cdk-sqlite = { version = "=0.18.8", default-features = false, features = ["wallet"] }
 nostr-sdk = { version = "=0.44.1", features = ["nip44"] }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
@@ -58,10 +58,10 @@ maxplayer-core = { path = "../maxplayer-core", features = ["wallet"] }
 # `local-test-mints` for them only. Dev-dependencies never reach `cargo build`/`cargo install`, so
 # the shipped binary keeps the feature off (checked in CI by scripts/check-user-build-mint-fence.sh).
 maxplayer-trade = { path = ".", features = ["local-test-mints"] }
-cdk = { version = "=0.17.2", default-features = false, features = ["mint", "wallet"] }
-cdk-sqlite = { version = "=0.17.2", features = ["mint", "wallet"] }
-cdk-fake-wallet = "=0.17.2"
-cdk-axum = "=0.17.2"
+cdk = { version = "=0.18.8", default-features = false, features = ["mint", "wallet"] }
+cdk-sqlite = { version = "=0.18.8", features = ["mint", "wallet"] }
+cdk-fake-wallet = "=0.18.8"
+cdk-axum = "=0.18.8"
 axum = "0.8"
 nostr-relay-builder = "0.44.1"
 # tests/auth_gated.rs: the shared sign-in-gated relay front (maxplayer-core tests/support).

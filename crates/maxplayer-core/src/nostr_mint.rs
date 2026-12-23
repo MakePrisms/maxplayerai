@@ -39,8 +39,7 @@ use cdk::nuts::{
     MintResponse, PaymentMethod, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse,
 };
 use cdk::wallet::{
-    AuthWallet, HttpClient, LnurlPayInvoiceResponse, LnurlPayResponse, MintConnector, Wallet,
-    WalletBuilder,
+    AuthWallet, LnurlPayInvoiceResponse, LnurlPayResponse, MintConnector, Wallet, WalletBuilder,
 };
 use cdk::{
     Error, MeltQuoteCreateResponse, MeltQuoteRequest, MeltQuoteResponse, MintQuoteRequest,
@@ -97,8 +96,8 @@ pub fn relays_for(relay_url: &str) -> Vec<String> {
     out
 }
 
-/// The connector for `mint_url`: [`NostrMintConnector`] for `nostr://`, cdk's `HttpClient` (as
-/// before) for anything else. A `nostr://` URL that doesn't carry a valid npub is an error, never
+/// The connector for `mint_url`: [`NostrMintConnector`] for `nostr://`, [`crate::mint_http`] for
+/// anything else. A `nostr://` URL that doesn't carry a valid npub is an error, never
 /// an HTTP client.
 pub fn mint_connector_for(
     mint_url: &MintUrl,
@@ -112,11 +111,11 @@ pub fn mint_connector_for(
             None => connector,
         }))
     } else {
-        Ok(Arc::new(HttpClient::new(mint_url.clone(), None)))
+        Ok(Arc::new(crate::mint_http::client(mint_url.clone())?))
     }
 }
 
-/// Build a wallet at `mint_url`. `https://` is exactly `Wallet::new` as before. `nostr://` gets a
+/// Build a wallet at `mint_url`. `https://` is [`https_wallet`]. `nostr://` gets a
 /// [`NostrMintConnector`] and poll-mode subscriptions (cdk's WebSocket path joins `/v1/ws` onto the
 /// mint URL and panics on `nostr://`). `identity` is the home's registered key: a `nostr://`
 /// request is signed with it and the relay sign-in uses it, so a membership-gated relay accepts it.
@@ -130,11 +129,37 @@ pub fn build_wallet(
     identity: Keys,
 ) -> Result<Wallet, Error> {
     if !mint_wire::is_nostr_scheme(mint_url) {
-        return Wallet::new(mint_url, unit, localstore, seed, target_proof_count);
+        return https_wallet(mint_url, unit, localstore, seed, target_proof_count);
     }
     let url = MintUrl::from_str(mint_url)?;
     let connector = NostrMintConnector::new(&url, relays_for(relay_url))?.with_identity(identity);
     nostr_wallet(url, unit, localstore, seed, target_proof_count, connector)
+}
+
+/// `Wallet::new` over [`crate::mint_http`] and without cdk's client-side rate limiter, which cdk 0.18 turns on by default (a burst
+/// of 20 requests, then 20 a minute, per mint host). Two reasons it stays off here:
+/// - it would pace a busy buyer, seller or trade desk to 20 mint requests a minute;
+/// - it saves its budget into the wallet database from a detached task. cdk-sqlite waits for a
+///   locked database inside the poll, so on a current-thread runtime that write can block the very
+///   task that holds the lock (another open of the same wallet, between BEGIN and COMMIT) until the
+///   10 s busy timeout expires.
+pub fn https_wallet(
+    mint_url: &str,
+    unit: CurrencyUnit,
+    localstore: Arc<dyn WalletDatabase<cdk_database::Error> + Send + Sync>,
+    seed: [u8; 64],
+    target_proof_count: Option<usize>,
+) -> Result<Wallet, Error> {
+    let mint_url = MintUrl::from_str(mint_url)?;
+    WalletBuilder::new()
+        .client(crate::mint_http::client(mint_url.clone())?)
+        .mint_url(mint_url)
+        .unit(unit)
+        .localstore(localstore)
+        .seed(seed)
+        .target_proof_count(target_proof_count.unwrap_or(3))
+        .without_rate_limiting()
+        .build()
 }
 
 /// [`build_wallet`] for a `nostr://` mint with an explicit relay list (tests use a local relay).
@@ -181,6 +206,7 @@ fn nostr_wallet(
         .target_proof_count(target_proof_count.unwrap_or(3))
         .client(connector)
         .use_http_subscription()
+        .without_rate_limiting()
         .build()
 }
 
@@ -1826,6 +1852,21 @@ mod tests {
         })
     }
 
+    /// cdk turns its request limiter on by default; an https wallet of ours must not carry it.
+    #[tokio::test]
+    async fn https_wallet_has_no_client_side_rate_limiter() {
+        let db = cdk_sqlite::wallet::memory::empty().await.unwrap();
+        let wallet = https_wallet(
+            "https://mint.example",
+            CurrencyUnit::Sat,
+            Arc::new(db),
+            [7; 64],
+            None,
+        )
+        .unwrap();
+        assert!(!wallet.is_rate_limited());
+    }
+
     #[test]
     fn nostr_error_mapping_pins_each_cdk_class() {
         // Pinned so a cdk upgrade that reclassifies any of these fails here (PR #1034 Cashu review).
@@ -1869,7 +1910,10 @@ mod tests {
         );
         let spent = nut(11001);
         assert!(matches!(spent, Error::TokenAlreadySpent), "{spent:?}");
-        assert!(spent.is_definitive_failure());
+        assert!(
+            !spent.is_definitive_failure(),
+            "cdk 0.18: an earlier copy of the same swap may have landed"
+        );
         let pending = nut(11002);
         assert!(matches!(pending, Error::TokenPending), "{pending:?}");
         assert!(!pending.is_definitive_failure());

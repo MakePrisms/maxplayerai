@@ -9,6 +9,7 @@ use cashu::nuts::nut00::ProofsMethods;
 use cashu::{nuts::*, secret::Secret};
 use cdk::{amount::SplitTarget, cdk_database::WalletDatabase};
 use cdk_common::wallet::ProofInfo;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, path::Path};
 
@@ -373,7 +374,7 @@ pub async fn resume_fund(home: &Path, j: &Journal, f: &mut Funding) -> Result<()
         crate::wallet::bounded_for(&f.mint, w.refresh_keysets())
             .await
             .context("CDK wallet request not answered")??;
-        let k = crate::wallet::bounded_for(&f.mint, w.fetch_active_keyset())
+        let k = crate::wallet::bounded_for(&f.mint, w.lowest_fee_active_keyset())
             .await
             .context("CDK wallet request not answered")??;
         let fees = crate::wallet::bounded_for(&f.mint, w.get_keyset_fees_and_amounts_by_id(k.id))
@@ -397,7 +398,7 @@ pub async fn resume_fund(home: &Path, j: &Journal, f: &mut Funding) -> Result<()
                 outputs: f.outputs.iter().map(|o| o.message.clone()).collect(),
                 signature: None,
             };
-            request.sign(f.quote_key.parse()?)?;
+            request.sign(&f.quote_key.parse()?)?;
             let r: MintResponse = mint::rpc(&f.mint, "mint/bolt11", &request).await?;
             sigs = r.signatures;
             f.outputs.clone()
@@ -657,7 +658,7 @@ async fn prepare_withdraw(home: &Path, j: &Journal, a: &mut Withdrawal) -> Resul
     crate::wallet::bounded_for(&a.mint, w.refresh_keysets())
         .await
         .context("CDK wallet request not answered")??;
-    let k = crate::wallet::bounded_for(&a.mint, w.fetch_active_keyset())
+    let k = crate::wallet::bounded_for(&a.mint, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     let db = database(home, &a.mint).await?;

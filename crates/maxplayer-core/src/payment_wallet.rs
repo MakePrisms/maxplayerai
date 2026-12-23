@@ -12,10 +12,13 @@ use cashu::{
     Amount, CheckStateRequest, CurrencyUnit, MintUrl, Proofs, PublicKey as CashuPublicKey,
     SecretKey, SpendingConditions, State, Token,
 };
-use cdk::wallet::types::{SendSagaState, TransactionDirection, WalletSagaState};
-use cdk::wallet::{HttpClient, KeysetFilter, MintConnector, ReceiveOptions, SendOptions, Wallet};
+use cdk::wallet::types::{
+    KeysetFilter, SendSagaState, TransactionDirection, TransactionStatus, WalletSagaState,
+};
+use cdk::wallet::{MintConnector, ReceiveOptions, SendOptions, Wallet};
 use nostr_sdk::PublicKey as NostrPublicKey;
 
+use crate::cdk_keysets::WalletKeysets;
 use crate::gateway::ParsedOffer;
 use crate::payment::{
     AttemptId, EffectError, LockedPayment, LockedTokenGate, PaymentEffects, PaymentKey,
@@ -101,7 +104,7 @@ pub(crate) async fn nostr_recovery_hold(
         .into_iter()
         .filter(|saga| saga.mint_url == wallet.mint_url && saga.unit == wallet.unit)
         .filter_map(|saga| {
-            // A melt saga is held for good, not for REQUEST_SETTLE: cdk 0.17.2 resumes
+            // A melt saga is held for good, not for REQUEST_SETTLE: cdk (0.18.8 too) resumes
             // `Melt(ProofsReserved)` by compensating with no NUT-07 check, so if its pre-melt swap
             // already landed, recovery would mark spent inputs Unspent. A nostr:// mint never melts
             // now (`wallet_ops::refuse_nostr_melt`); this covers a row left by an older binary,
@@ -169,6 +172,133 @@ pub(crate) async fn recover_incomplete_sagas_guarded(
         .recover_incomplete_sagas()
         .await?;
     Ok(GuardedRecovery::Ran)
+}
+
+/// cdk `receive`, with a swap the mint refused settled before the refusal is returned.
+///
+/// cdk 0.18 counts `TokenAlreadySpent` and `BlindedMessageAlreadySigned` as ambiguous, because a
+/// swap whose reply was lost reads the same when it is sent again, and it keeps the receive saga.
+/// Left there, that saga is an incomplete operation, and `recover_unmapped_sagas` then refuses every
+/// payment on this mint: a token somebody else already redeemed would stop the wallet from paying.
+/// So the saga is settled now, and the refusal is returned unchanged. If the swap had landed after
+/// all, its outputs are restored and are in the balance.
+pub(crate) async fn receive_token(
+    wallet: &Wallet,
+    token: &str,
+    options: ReceiveOptions,
+) -> Result<Amount, cdk::Error> {
+    let earlier: HashSet<_> = wallet
+        .localstore
+        .get_incomplete_sagas()
+        .await?
+        .into_iter()
+        .map(|saga| saga.id)
+        .collect();
+    let received = wallet.receive(token, options).await;
+    if matches!(
+        received,
+        Err(cdk::Error::TokenAlreadySpent | cdk::Error::BlindedMessageAlreadySigned)
+    ) && let Err(error) = settle_refused_receive(wallet, token, &earlier).await
+    {
+        crate::opline!(
+            "wallet: the mint refused a received token, and its receive could not be closed, so \
+             payments on {} may be refused until it is: {error}",
+            wallet.mint_url
+        );
+    }
+    received
+}
+
+/// Settle the receive of `token` that the mint just refused. The mint is asked whether it signed
+/// this swap's own outputs (a swap signs all of them or none):
+///
+/// * none signed: the swap never ran, and its refusal is final. The token's proofs are dropped and
+///   the receive is recorded `Failed`. cdk's recovery cannot do this part: its restore answers an
+///   error when nothing was signed, so the saga would stay for good.
+/// * signed: cdk's recovery runs on this saga alone. It credits the outputs if they are this swap's.
+///
+/// The `nostr://` hold of [`recover_incomplete_sagas_guarded`] is not needed. It protects a request
+/// that may still run, and the mint has already answered this one.
+async fn settle_refused_receive(
+    wallet: &Wallet,
+    token: &str,
+    earlier: &HashSet<uuid::Uuid>,
+) -> Result<(), String> {
+    let read = |error: cdk::cdk_database::Error| format!("wallet database: {error}");
+    let sagas = wallet
+        .localstore
+        .get_incomplete_sagas()
+        .await
+        .map_err(read)?;
+    let refused = sagas.iter().find_map(|saga| match &saga.data {
+        cdk::wallet::types::OperationData::Receive(data)
+            if !earlier.contains(&saga.id) && data.token.as_deref() == Some(token) =>
+        {
+            Some((saga.id, data))
+        }
+        _ => None,
+    });
+    let Some((id, data)) = refused else {
+        return Ok(());
+    };
+    let outputs = data.blinded_messages.clone().unwrap_or_default();
+    if outputs.is_empty() {
+        return Err("the receive stored no outputs to ask the mint about".into());
+    }
+    let signed = restore_stored_outputs(wallet, outputs).await?;
+    if !signed.signatures.is_empty() || !signed.outputs.is_empty() {
+        let others = sagas.iter().map(|saga| saga.id).filter(|other| *other != id);
+        let report = crate::saga_recovery_view::without_sagas(wallet, others.collect())
+            .recover_incomplete_sagas()
+            .await
+            .map_err(|error| format!("cdk recovery: {error}"))?;
+        return if report.failed + report.skipped > 0 {
+            Err("cdk recovery could not finish it".into())
+        } else {
+            Ok(())
+        };
+    }
+    let row = cdk::wallet::types::TransactionId::from_saga_id(id);
+    if let Some(mut row) = wallet.localstore.get_transaction(row).await.map_err(read)? {
+        row.status = TransactionStatus::Failed;
+        wallet.localstore.add_transaction(row).await.map_err(read)?;
+    }
+    let inputs = wallet
+        .localstore
+        .get_reserved_proofs(&id)
+        .await
+        .map_err(read)?;
+    wallet
+        .localstore
+        .update_proofs(vec![], inputs.iter().map(|input| input.y).collect())
+        .await
+        .map_err(read)?;
+    wallet.localstore.delete_saga(&id).await.map_err(read)
+}
+
+/// NUT-09 restore of outputs this wallet stored before it posted a swap. The only place a
+/// `/restore` is sent. It names one keyset, the stored messages' own (never the mint's keyset list).
+async fn restore_stored_outputs(
+    wallet: &Wallet,
+    outputs: Vec<cashu::BlindedMessage>,
+) -> Result<cdk::nuts::RestoreResponse, String> {
+    let keyset = outputs.first().map(|m| m.keyset_id);
+    if outputs.iter().any(|m| Some(m.keyset_id) != keyset) {
+        return Err("refusing a restore outside the stored messages' keyset".into());
+    }
+    let bound = mint_mutation_timeout(&wallet.mint_url);
+    let connector = wallet.mint_connector();
+    let response = tokio::time::timeout(
+        bound,
+        connector.post_restore(cdk::nuts::RestoreRequest { outputs }),
+    )
+    .await
+    .map_err(|_| format!("restore exceeded {bound:?}"))?
+    .map_err(|error| format!("restore: {error}"))?;
+    if response.outputs.len() != response.signatures.len() {
+        return Err("restore answered unequal outputs and signatures".into());
+    }
+    Ok(response)
 }
 
 /// Reason code surfaced when a dead mint blocks the post-time dust guard.
@@ -640,7 +770,7 @@ impl<'a> CdkBuyerMint<'a> {
         // all-UNSPENT send beside a kept child swap (its outputs are stored just before the post;
         // review r5 H1). Only an all-UNSPENT send with no stored swap (none was posted) is released.
         // For a nostr:// mint the bound outlasts ONE connector window, but confirm makes more than one
-        // call (fetch_active_keyset before the swap), so this arm CAN fire while the swap request is
+        // call (lowest_fee_active_keyset before the swap), so this arm CAN fire while the swap request is
         // still live. What makes that safe is recovery's REQUEST_SETTLE hold, not this bound.
         let token = match tokio::time::timeout(mutation_bound, prepared.confirm(None)).await {
             Ok(Ok(token)) => token,
@@ -745,6 +875,16 @@ impl<'a> CdkBuyerMint<'a> {
                 ));
             }
         };
+        // cdk 0.18 keeps the row of a send that was revoked or that failed after the row was written,
+        // marked `Failed`. Its token is not a payment: never hand it out, and never mint another.
+        // A live send reads `Pending` until its token is redeemed, so only `Failed` is refused.
+        if transaction.status == TransactionStatus::Failed {
+            return Err(PaymentWalletError::Reconcile(
+                "the send recorded for this payment attempt failed or was revoked; refusing to \
+                 reuse its token"
+                    .into(),
+            ));
+        }
         if transaction.mint_url != terms.mint
             || transaction.unit != terms.unit
             || transaction.amount != terms.amount
@@ -1010,8 +1150,15 @@ async fn mint_input_fee_for_count_raw(
     wallet: &Wallet,
     proof_count: u64,
 ) -> Result<Amount, cdk::Error> {
-    let keyset = wallet.fetch_active_keyset().await?;
-    wallet.get_keyset_count_fee(&keyset.id, proof_count).await
+    // The rate comes from this keyset row. cdk 0.18's `get_keyset_count_fee` answers `UnknownKeySet`
+    // for a keyset whose public keys are not cached, and the fee does not need them.
+    let keyset = wallet.lowest_fee_active_keyset().await?;
+    Ok(Amount::from(
+        keyset
+            .input_fee_ppk
+            .saturating_mul(proof_count)
+            .div_ceil(1000),
+    ))
 }
 
 /// Live active-keyset redeem fee bounded by `timeout`.
@@ -1243,7 +1390,7 @@ async fn retire_eligible(
         }
         match &saga.state {
             WalletSagaState::Send(SendSagaState::ProofsReserved) => {
-                let retired = match saga_has_confirmed_outgoing_tx(wallet, &saga).await {
+                let retired = match saga_has_live_outgoing_tx(wallet, &saga).await {
                     Ok(false) => retire_one_proofs_reserved(wallet, &saga).await,
                     Ok(true) => Err(PaymentWalletError::Reconcile(
                         "ProofsReserved saga unexpectedly has a confirmed outgoing tx; refuse retire".into(),
@@ -1491,6 +1638,27 @@ fn parent_kind(saga: &cdk::wallet::types::WalletSaga) -> &'static str {
     }
 }
 
+/// Does this saga have an outgoing transaction that cdk has NOT marked `Failed`?
+///
+/// The question for a `ProofsReserved` send. cdk 0.18 marks the row `Failed` before it runs the
+/// compensations that release the inputs, so a crash between the two leaves `ProofsReserved` with a
+/// `Failed` row. No token left that send, so the row must not block its release; the release itself
+/// still needs the mint to read every input UNSPENT.
+async fn saga_has_live_outgoing_tx(
+    wallet: &Wallet,
+    saga: &cdk::wallet::types::WalletSaga,
+) -> Result<bool, PaymentWalletError> {
+    let txs = wallet
+        .list_transactions(Some(TransactionDirection::Outgoing))
+        .await
+        .map_err(wallet_error)?;
+    Ok(txs
+        .iter()
+        .any(|tx| tx.saga_id == Some(saga.id) && tx.status != TransactionStatus::Failed))
+}
+
+/// Any outgoing row of this saga, whatever its status: the question for a `TokenCreated` send, where
+/// cdk 0.18 leaves the row `Pending` until the token is redeemed.
 async fn saga_has_confirmed_outgoing_tx(
     wallet: &Wallet,
     saga: &cdk::wallet::types::WalletSaga,
@@ -1574,7 +1742,7 @@ fn is_unknown_short_keyset_id(error: &cashu::nuts::nut00::Error) -> bool {
 /// cannot know which ids the token needs, so it answers `Ok` from the stale cache and the miss
 /// surfaces inside `Token::proofs`. cdk's own TTL does not rescue this — `MintMetadataCache::load`
 /// prefers any populated database row and re-stamps its timestamp, so the cache never ages into a
-/// mint fetch. [`Wallet::refresh_keysets`] is the only forced fetch, so on that one failure we call
+/// mint fetch. [`WalletKeysets::refresh_keysets`] is the only forced fetch, so on that one failure we call
 /// it, re-read the keysets and retry the expansion exactly once.
 ///
 /// Three details this depends on, each load-bearing:
@@ -1758,7 +1926,7 @@ async fn retire_one_proofs_reserved(
             "retire refused: saga no longer ProofsReserved before mutate (TOCTOU)".into(),
         ));
     }
-    if saga_has_confirmed_outgoing_tx(wallet, &fresh).await? {
+    if saga_has_live_outgoing_tx(wallet, &fresh).await? {
         return Err(PaymentWalletError::Reconcile(
             "retire refused: confirmed outgoing tx appeared before mutate (TOCTOU)".into(),
         ));
@@ -2418,9 +2586,9 @@ enum SwapOutputs {
 /// How far below a swap saga's stored `counter_start` [`recover_swap_saga_outputs`] looks when the
 /// stored range does not derive the saga's stored outputs (review r2 M2).
 ///
-/// cdk 0.17.2 reserves the outputs' counters in `create_swap` (`increment_keyset_counter(id, n)`) and
+/// cdk reserves the outputs' counters in `create_swap` (`increment_keyset_counter(id, n)`) and
 /// only then reads the counter again with a zero increment to store `counter_end`
-/// (`swap/saga/mod.rs:138-143`). A writer on the same home database (another process's pay, send,
+/// (0.18.8 `swap/saga/mod.rs:146-151`). A writer on the same home database (another process's pay, send,
 /// receive, issue or melt change) that increments that keyset in between moves the stored range UP by
 /// its increment `k`: the real range is `[start - k, end - k)`. It never moves it down (the counter
 /// only grows), so only counters below `start` are searched. One cdk operation increments by at most
@@ -2434,11 +2602,11 @@ const SWAP_COUNTER_SEARCH_WINDOW: u32 = 1024;
 /// Complete a Swap saga whose inputs are all SPENT at the mint: the swap executed. Recover ONLY
 /// this saga's outputs, then record its inputs Spent and drop the saga.
 ///
-/// cdk 0.17.2's saga-scoped output recovery (`RecoveryHelpers::restore_outputs`) lives in a private
-/// module, and its full-wallet NUT-13 `Wallet::restore` re-derives EVERY seed proof and upserts each
-/// one the mint calls unspent with NO owner, one committed batch per mint round trip. On the home
-/// wallet `maxplayer-trade` shares, that publishes trade's reservations (and other in-flight cdk
-/// sagas' inputs) as spendable. So this does the NUT-09 step itself, scoped to the saga:
+/// cdk's saga-scoped output recovery is private to cdk, and its full-wallet NUT-13 `Wallet::restore`
+/// re-derives EVERY seed proof. cdk 0.17.2 upserted each one the mint calls unspent with NO owner, one
+/// committed batch per mint round trip; on the home wallet `maxplayer-trade` shares, that published
+/// trade's reservations (and other in-flight cdk sagas' inputs) as spendable. 0.18.8 skips proofs the
+/// wallet already stores, but it still walks the whole wallet and names no owner. So this does the NUT-09 step itself, scoped to the saga:
 ///
 /// 1. Mint side, no lock, no local write ([`recover_swap_saga_outputs`]): the saga's STORED blinded
 ///    messages that the home seed derives on their own keyset, and nothing else, go to `/restore`;
@@ -2451,7 +2619,7 @@ const SWAP_COUNTER_SEARCH_WINDOW: u32 = 1024;
 ///    the saga row is deleted (a kill before that leaves an empty-reservation saga the next pass drops
 ///    or refuses exactly as before; the outputs are already in).
 ///
-/// Why the cdk 0.17.2 store can't do 2 as one conditional statement, and why it is still safe: the
+/// Why the cdk store can't do 2 as one conditional statement, and why it is still safe: the
 /// `WalletDatabase` trait has no insert-if-absent and no owner-conditional update (`update_proofs`
 /// is `INSERT … ON CONFLICT(y) DO UPDATE`, `update_proofs_state` is `UPDATE … WHERE y IN`), and a
 /// second raw connection to `cdk-wallet.sqlite` is not used. Instead:
@@ -2582,14 +2750,13 @@ fn seed_derived_outputs(
     )
 }
 
-/// Step 1 of [`complete_spent_swap_saga`], from mint answers only; writes nothing. The only place a
-/// `/restore` is sent, and it names only the stored messages' keyset (never the mint's keyset list).
+/// Step 1 of [`complete_spent_swap_saga`], from mint answers only; writes nothing. Its `/restore`
+/// ([`restore_stored_outputs`]) names only the stored messages' keyset.
 async fn recover_swap_saga_outputs(
     wallet: &Wallet,
     saga: &cdk::wallet::types::WalletSaga,
     seed: Option<&[u8; 64]>,
 ) -> Result<SwapOutputs, String> {
-    use cdk::nuts::RestoreRequest;
     use std::collections::HashMap;
     let cdk::wallet::types::OperationData::Swap(data) = &saga.data else {
         return Err("not swap operation data".into());
@@ -2656,20 +2823,8 @@ async fn recover_swap_saga_outputs(
         .iter()
         .map(|m| (m.blinded_secret, m.amount))
         .collect();
+    let response = restore_stored_outputs(wallet, request.clone()).await?;
     let bound = mint_mutation_timeout(&wallet.mint_url);
-    let connector = wallet.mint_connector();
-    let response = tokio::time::timeout(
-        bound,
-        connector.post_restore(RestoreRequest {
-            outputs: request.clone(),
-        }),
-    )
-    .await
-    .map_err(|_| format!("restore exceeded {bound:?}"))?
-    .map_err(|error| format!("restore: {error}"))?;
-    if response.outputs.len() != response.signatures.len() {
-        return Err("restore answered unequal outputs and signatures".into());
-    }
     let keys = tokio::time::timeout(bound, wallet.load_keyset_keys(keyset))
         .await
         .map_err(|_| format!("keyset keys exceeded {bound:?}"))?
@@ -2740,7 +2895,9 @@ async fn recover_swap_saga_outputs(
     } else {
         tokio::time::timeout(
             bound,
-            connector.post_check_state(CheckStateRequest { ys: ask }),
+            wallet
+                .mint_connector()
+                .post_check_state(CheckStateRequest { ys: ask }),
         )
         .await
         .map_err(|_| format!("check-state exceeded {bound:?}"))?
@@ -3156,7 +3313,8 @@ impl<R> CdkPaymentEffects<R> {
             let connector = crate::nostr_mint::SharedMintConnector(wallet.mint_connector());
             return Self::spawn_worker(wallet, None, connector, payment_send, receipt);
         }
-        let connector = HttpClient::new(wallet.mint_url.clone(), None);
+        let connector =
+            crate::mint_http::client(wallet.mint_url.clone()).map_err(wallet_error)?;
         Self::spawn_worker(wallet, None, connector, payment_send, receipt)
     }
 
@@ -3176,7 +3334,8 @@ impl<R> CdkPaymentEffects<R> {
             let connector = crate::nostr_mint::SharedMintConnector(wallet.mint_connector());
             return Self::spawn_worker(wallet, Some(wallet_dir), connector, payment_send, receipt);
         }
-        let connector = HttpClient::new(wallet.mint_url.clone(), None);
+        let connector =
+            crate::mint_http::client(wallet.mint_url.clone()).map_err(wallet_error)?;
         Self::spawn_worker(wallet, Some(wallet_dir), connector, payment_send, receipt)
     }
 
@@ -3504,8 +3663,7 @@ impl<'a> CdkSellerReceive<'a> {
             accepted_mints,
             payload_mint,
             |options| async move {
-                self.wallet
-                    .receive(&token.to_string(), options)
+                receive_token(self.wallet, &token.to_string(), options)
                     .await
                     .map_err(wallet_error)
             },
@@ -4124,8 +4282,23 @@ mod tests {
         seed: u8,
         states: Vec<ProofState>,
     ) -> (Wallet, uuid::Uuid, CashuPublicKey) {
-        let seller = secret_key(1).public_key();
-        let proof = p2pk_proof(7, seller);
+        let proof = p2pk_proof(7, secret_key(1).public_key());
+        reserved_saga_for(seed, proof, states).await
+    }
+
+    /// One reserved input, which the mint reads UNSPENT.
+    async fn reserved_unspent_saga(seed: u8) -> (Wallet, uuid::Uuid) {
+        let proof = p2pk_proof(7, secret_key(1).public_key());
+        let states = vec![ProofState::from((proof.y().unwrap(), State::Unspent))];
+        let (wallet, saga_id, _) = reserved_saga_for(seed, proof, states).await;
+        (wallet, saga_id)
+    }
+
+    async fn reserved_saga_for(
+        seed: u8,
+        proof: Proof,
+        states: Vec<ProofState>,
+    ) -> (Wallet, uuid::Uuid, CashuPublicKey) {
         let proof_y = proof.y().unwrap();
         let store = Arc::new(cdk_sqlite::wallet::memory::empty().await.unwrap());
         let proof_info =
@@ -4209,6 +4382,83 @@ mod tests {
             unspent.iter().all(|info| info.y != proof_y),
             "incomplete NUT-07 must not phantom-credit as Unspent"
         );
+    }
+
+    /// Set every outgoing row to `status`, as cdk 0.18 does by saga id.
+    async fn set_outgoing_status(wallet: &Wallet, status: TransactionStatus) {
+        let rows = wallet
+            .localstore
+            .list_transactions(None, Some(TransactionDirection::Outgoing), None)
+            .await
+            .unwrap();
+        assert!(!rows.is_empty(), "no outgoing row to update");
+        for mut row in rows {
+            row.status = status;
+            wallet.localstore.add_transaction(row).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_row_does_not_strand_a_reserved_send() {
+        // cdk 0.18 marks the row `Failed`, then releases the inputs. A crash between the two leaves
+        // this shape. The mint reads the input UNSPENT, so the send is released.
+        let (wallet, saga_id) = reserved_unspent_saga(22).await;
+        add_tx_for_saga(&wallet, Some(saga_id), TransactionDirection::Outgoing, 7).await;
+        set_outgoing_status(&wallet, TransactionStatus::Failed).await;
+        let report = retire_eligible_incomplete_sagas(&wallet).await.unwrap();
+        assert_eq!(report.retired, 1);
+        assert!(
+            wallet
+                .localstore
+                .get_incomplete_sagas()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // A live row still refuses: a token may be out.
+        for status in [TransactionStatus::Pending, TransactionStatus::Completed] {
+            let (wallet, saga_id) = reserved_unspent_saga(23).await;
+            add_tx_for_saga(&wallet, Some(saga_id), TransactionDirection::Outgoing, 7).await;
+            set_outgoing_status(&wallet, status).await;
+            let _ = retire_eligible_incomplete_sagas(&wallet).await;
+            assert_eq!(
+                wallet
+                    .localstore
+                    .get_reserved_proofs(&saga_id)
+                    .await
+                    .unwrap()
+                    .len(),
+                1,
+                "{status:?}: the input must stay reserved"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_is_never_reused_as_the_payment() {
+        let fixture = wallet_fixture().await;
+        let attempt_id = payment_key(&fixture.terms).attempt_id();
+        store_confirmed_attempt(&fixture.wallet, &attempt_id, &fixture.token).await;
+        let mint = CdkBuyerMint::new(&fixture.wallet);
+        // A live send reads `Pending` until it is redeemed: reused, never minted again.
+        for status in [TransactionStatus::Pending, TransactionStatus::Completed] {
+            set_outgoing_status(&fixture.wallet, status).await;
+            assert!(
+                mint.reconcile(&attempt_id, &fixture.terms)
+                    .await
+                    .unwrap()
+                    .is_some(),
+                "{status:?}"
+            );
+        }
+        set_outgoing_status(&fixture.wallet, TransactionStatus::Failed).await;
+        match mint.reconcile(&attempt_id, &fixture.terms).await {
+            Err(PaymentWalletError::Reconcile(message)) => {
+                assert!(message.contains("failed or was revoked"), "{message}")
+            }
+            other => panic!("a failed send must be refused, got {:?}", other.map(|t| t.is_some())),
+        }
     }
 
     #[tokio::test]
@@ -4592,6 +4842,8 @@ mod tests {
                 counter_end: None,
                 change_amount: None,
                 change_blinded_messages: None,
+                metadata: Default::default(),
+                final_proof_ys: None,
             }),
         );
         melt.updated_at = settled;
@@ -5200,9 +5452,62 @@ mod tests {
 
         assert!(matches!(replay, Err(PaymentWalletError::Wallet(_))));
         assert_eq!(swap_calls.load(Ordering::SeqCst), 2);
+        assert!(
+            replay_wallet
+                .localstore
+                .get_incomplete_sagas()
+                .await
+                .unwrap()
+                .is_empty(),
+            "a spent token must not leave an operation that blocks payments"
+        );
+        let left = replay_wallet
+            .localstore
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "the spent input is dropped");
+        let rows = replay_wallet.list_transactions(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, TransactionStatus::Failed);
         assert_eq!(spent_ys.lock().unwrap().len(), 1);
         assert!(spent_ys.lock().unwrap().contains(&proof_y));
         assert_eq!(replay_wallet.total_balance().await.unwrap(), Amount::ZERO);
+    }
+
+    #[tokio::test]
+    async fn a_receive_the_mint_signed_but_called_spent_is_credited() {
+        let seller_key = secret_key(1);
+        let mut transport = SigningSwapTransport::new(0);
+        transport.answers_spent_after_signing = true;
+        let keyset = transport.keyset.clone();
+        let proof = signed_p2pk_proof_for_keyset(4, seller_key.public_key(), keyset.id);
+        let token = Token::new(mint(OTHER_MINT), vec![proof], None, CurrencyUnit::Sat);
+        let wallet = seller_wallet_at(OTHER_MINT, transport, keyset).await;
+
+        let refused = receive_token(
+            &wallet,
+            &token.to_string(),
+            ReceiveOptions {
+                p2pk_signing_keys: vec![seller_key],
+                ..Default::default()
+            },
+        )
+        .await;
+
+        assert!(matches!(refused, Err(cdk::Error::TokenAlreadySpent)));
+        assert_eq!(wallet.total_balance().await.unwrap(), Amount::from(4));
+        assert!(
+            wallet
+                .localstore
+                .get_incomplete_sagas()
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let rows = wallet.list_transactions(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, TransactionStatus::Completed);
     }
 
     // Z2 pre-fix symptom: a wallet opened at the DEFAULT mint refuses a payment realized at a
@@ -5981,6 +6286,7 @@ mod tests {
                 payment_proof: None,
                 payment_method: None,
                 saga_id: Some(uuid::Uuid::now_v7()),
+                status: TransactionStatus::Pending,
             })
             .await
             .unwrap();
@@ -6180,6 +6486,16 @@ mod tests {
         }
     }
 
+    /// How a mint refuses a request on the wire: HTTP 400 with the NUT-00 error body, which cdk's
+    /// client turns back into the matching `cdk::Error`.
+    fn mint_refusal(error: cdk::Error) -> cdk::http_client::HttpError {
+        let body = cdk::error::ErrorResponse::from(error);
+        cdk::http_client::HttpError::Status {
+            status: 400,
+            message: serde_json::to_string(&body).expect("serializable error body"),
+        }
+    }
+
     #[async_trait::async_trait]
     impl HttpTransport for CheckStateTransport {
         fn with_proxy(
@@ -6187,7 +6503,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -6195,11 +6511,11 @@ mod tests {
             &self,
             _url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
-            Err(cdk::Error::Custom("unexpected GET".into()))
+            Err(cdk::http_client::HttpError::Other("unexpected GET".into()))
         }
 
         async fn http_post<P, R>(
@@ -6207,19 +6523,39 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             _payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
             if !url.path().ends_with("/v1/checkstate") {
-                return Err(cdk::Error::Custom("unexpected POST".into()));
+                return Err(cdk::http_client::HttpError::Other("unexpected POST".into()));
             }
             if self.hang {
                 return std::future::pending().await;
             }
             serde_json::from_value(self.response.clone())
-                .map_err(|error| cdk::Error::Custom(error.to_string()))
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 
@@ -6255,7 +6591,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -6263,11 +6599,11 @@ mod tests {
             &self,
             _url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
-            Err(cdk::Error::Custom("unexpected GET".into()))
+            Err(cdk::http_client::HttpError::Other("unexpected GET".into()))
         }
 
         async fn http_post<P, R>(
@@ -6275,41 +6611,61 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
             if !url.path().ends_with("/v1/swap") {
-                return Err(cdk::Error::Custom("unexpected POST".into()));
+                return Err(cdk::http_client::HttpError::Other("unexpected POST".into()));
             }
             let request: cashu::SwapRequest = serde_json::from_value(
                 serde_json::to_value(payload)
-                    .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
             )
-            .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+            .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
             let presented = request
                 .input_amount()
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
             let presented_y = request
                 .inputs()
                 .first()
-                .ok_or_else(|| cdk::Error::Custom("swap has no input".into()))?
+                .ok_or_else(|| cdk::http_client::HttpError::Other("swap has no input".into()))?
                 .y()
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
             if presented_y != self.authoritative_y || presented == self.authoritative_amount {
-                return Err(cdk::Error::Custom(
+                return Err(cdk::http_client::HttpError::Other(
                     "swap did not present the expected inflated unspent proof".into(),
                 ));
             }
             self.swap_calls.fetch_add(1, Ordering::SeqCst);
             self.presented_amount
                 .store(presented.to_u64(), Ordering::SeqCst);
-            Err(cdk::Error::TransactionUnbalanced(
+            Err(mint_refusal(cdk::Error::TransactionUnbalanced(
                 self.authoritative_amount.to_u64(),
                 presented.to_u64(),
                 0,
-            ))
+            )))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 
@@ -6326,6 +6682,10 @@ mod tests {
         signing_keys: BTreeMap<Amount, SecretKey>,
         spent_ys: Arc<Mutex<HashSet<PublicKey>>>,
         swap_calls: Arc<AtomicUsize>,
+        /// Sign the swap, then answer that its inputs are spent: what a client sees when the first
+        /// reply was lost and the request was sent again. `/v1/restore` then answers `signed`.
+        answers_spent_after_signing: bool,
+        signed: Arc<Mutex<Vec<(cashu::BlindedMessage, cashu::nuts::BlindSignature)>>>,
     }
 
     impl SigningSwapTransport {
@@ -6342,6 +6702,8 @@ mod tests {
                 signing_keys,
                 spent_ys: Arc::default(),
                 swap_calls: Arc::default(),
+                answers_spent_after_signing: false,
+                signed: Arc::default(),
             }
         }
 
@@ -6366,7 +6728,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -6374,12 +6736,12 @@ mod tests {
             &self,
             _url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
             serde_json::from_value(serde_json::json!({"keysets": [self.keyset.clone()]}))
-                .map_err(|error| cdk::Error::Custom(error.to_string()))
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
         }
 
         async fn http_post<P, R>(
@@ -6387,9 +6749,9 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
             if url.path().ends_with("/v1/checkstate") {
@@ -6413,10 +6775,26 @@ mod tests {
                 return serde_json::from_value(
                     serde_json::to_value(cashu::CheckStateResponse { states }).unwrap(),
                 )
-                .map_err(|error| cdk::Error::Custom(error.to_string()));
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()));
+            }
+            if url.path().ends_with("/v1/restore") {
+                let request: cdk::nuts::RestoreRequest =
+                    serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
+                let (outputs, signatures): (Vec<_>, Vec<_>) = self
+                    .signed
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|(output, _)| request.outputs.contains(output))
+                    .cloned()
+                    .unzip();
+                return serde_json::from_value(
+                    serde_json::json!({"outputs": outputs, "signatures": signatures}),
+                )
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()));
             }
             if !url.path().ends_with("/v1/swap") {
-                return Err(cdk::Error::Custom(format!(
+                return Err(cdk::http_client::HttpError::Other(format!(
                     "unexpected POST {}",
                     url.path()
                 )));
@@ -6424,53 +6802,53 @@ mod tests {
             self.swap_calls.fetch_add(1, Ordering::SeqCst);
             let request: cashu::SwapRequest = serde_json::from_value(
                 serde_json::to_value(payload)
-                    .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
             )
-            .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+            .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
 
             let mut request_ys = HashSet::new();
             for proof in request.inputs() {
                 if proof.keyset_id != self.keyset.id {
-                    return Err(cdk::Error::KeysetUnknown(proof.keyset_id));
+                    return Err(mint_refusal(cdk::Error::KeysetUnknown(proof.keyset_id)));
                 }
                 let y = proof
                     .y()
-                    .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
                 if !request_ys.insert(y) {
-                    return Err(cdk::Error::DuplicateInputs);
+                    return Err(mint_refusal(cdk::Error::DuplicateInputs));
                 }
             }
             let mut spent = self
                 .spent_ys
                 .lock()
-                .map_err(|_| cdk::Error::Custom("spent-Y ledger poisoned".into()))?;
+                .map_err(|_| cdk::http_client::HttpError::Other("spent-Y ledger poisoned".into()))?;
             if request_ys.iter().any(|y| spent.contains(y)) {
-                return Err(cdk::Error::Custom("swap input is already spent".into()));
+                return Err(mint_refusal(cdk::Error::TokenAlreadySpent));
             }
 
             let inputs = request
                 .input_amount()
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
             let outputs = request
                 .output_amount()
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
             let fee_ppk = self
                 .keyset
                 .input_fee_ppk
                 .checked_mul(request.inputs().len() as u64)
-                .ok_or(cdk::Error::AmountOverflow)?;
+                .ok_or_else(|| mint_refusal(cdk::Error::AmountOverflow))?;
             let fee = fee_ppk.div_ceil(1_000);
             if outputs
                 .to_u64()
                 .checked_add(fee)
-                .ok_or(cdk::Error::AmountOverflow)?
+                .ok_or_else(|| mint_refusal(cdk::Error::AmountOverflow))?
                 != inputs.to_u64()
             {
-                return Err(cdk::Error::TransactionUnbalanced(
+                return Err(mint_refusal(cdk::Error::TransactionUnbalanced(
                     inputs.to_u64(),
                     outputs.to_u64(),
                     fee,
-                ));
+                )));
             }
 
             let signatures = request
@@ -6478,30 +6856,61 @@ mod tests {
                 .iter()
                 .map(|blinded_message| {
                     if blinded_message.keyset_id != self.keyset.id {
-                        return Err(cdk::Error::KeysetUnknown(blinded_message.keyset_id));
+                        return Err(mint_refusal(cdk::Error::KeysetUnknown(
+                            blinded_message.keyset_id,
+                        )));
                     }
-                    let signing_key = self.signing_key(blinded_message.amount)?;
+                    let signing_key = self
+                        .signing_key(blinded_message.amount)
+                        .map_err(mint_refusal)?;
                     let c =
                         cashu::dhke::sign_message(&signing_key, &blinded_message.blinded_secret)
-                            .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                            .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
                     cashu::nuts::BlindSignature::new(
                         blinded_message.amount,
                         c,
                         self.keyset.id,
                         &blinded_message.blinded_secret,
-                        signing_key,
+                        &signing_key,
                     )
-                    .map_err(|error| cdk::Error::Custom(error.to_string()))
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
 
             spent.extend(request_ys);
+            if self.answers_spent_after_signing {
+                self.signed
+                    .lock()
+                    .unwrap()
+                    .extend(request.outputs().iter().cloned().zip(signatures));
+                return Err(mint_refusal(cdk::Error::TokenAlreadySpent));
+            }
             let response = cashu::SwapResponse::new(signatures);
             serde_json::from_value(
                 serde_json::to_value(response)
-                    .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
             )
-            .map_err(|error| cdk::Error::Custom(error.to_string()))
+            .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 
@@ -6553,7 +6962,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -6561,11 +6970,11 @@ mod tests {
             &self,
             _url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
-            Err(cdk::Error::Custom("unexpected GET".into()))
+            Err(cdk::http_client::HttpError::Other("unexpected GET".into()))
         }
 
         async fn http_post<P, R>(
@@ -6573,17 +6982,17 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
             if url.path().ends_with("/v1/checkstate") {
                 let request: cashu::CheckStateRequest = serde_json::from_value(
                     serde_json::to_value(payload)
-                        .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                        .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
                 )
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
                 // Answer only what was asked, and only for ys we know — an unknown y is
                 // simply absent from the response, which is what makes the caller refuse.
                 let states = request
@@ -6599,17 +7008,17 @@ mod tests {
                     .collect::<Vec<_>>();
                 return serde_json::from_value(
                     serde_json::to_value(cashu::CheckStateResponse { states })
-                        .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                        .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
                 )
-                .map_err(|error| cdk::Error::Custom(error.to_string()));
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()));
             }
             if url.path().ends_with("/v1/restore") {
                 self.restores.fetch_add(1, Ordering::SeqCst);
                 let request: cashu::nuts::RestoreRequest = serde_json::from_value(
                     serde_json::to_value(payload)
-                        .map_err(|error| cdk::Error::Custom(error.to_string()))?,
+                        .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?,
                 )
-                .map_err(|error| cdk::Error::Custom(error.to_string()))?;
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?;
                 self.restore_keysets
                     .lock()
                     .unwrap()
@@ -6633,7 +7042,7 @@ mod tests {
                             c,
                             m.keyset_id,
                             &m.blinded_secret,
-                            key,
+                            &key,
                         )
                         .unwrap()
                     })
@@ -6643,9 +7052,29 @@ mod tests {
                     signatures,
                 };
                 return serde_json::from_value(serde_json::to_value(reply).unwrap())
-                    .map_err(|error| cdk::Error::Custom(error.to_string()));
+                    .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()));
             }
-            Err(cdk::Error::Custom("unexpected POST".into()))
+            Err(cdk::http_client::HttpError::Other("unexpected POST".into()))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 
@@ -6876,6 +7305,7 @@ mod tests {
                 payment_proof: None,
                 payment_method: None,
                 saga_id,
+                status: TransactionStatus::Pending,
             })
             .await
             .unwrap();
@@ -7093,6 +7523,7 @@ mod tests {
                     payment_proof: None,
                     payment_method: None,
                     saga_id: Some(saga),
+                    status: TransactionStatus::Pending,
                 })
                 .await
                 .unwrap();
@@ -9435,7 +9866,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -9443,7 +9874,7 @@ mod tests {
             &self,
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
@@ -9470,10 +9901,10 @@ mod tests {
             } else if path.ends_with("/v1/info") {
                 serde_json::to_value(MintInfo::new())
             } else {
-                return Err(cdk::Error::Custom(format!("unexpected GET {path}")));
+                return Err(cdk::http_client::HttpError::Other(format!("unexpected GET {path}")));
             };
-            serde_json::from_value(value.map_err(|error| cdk::Error::Custom(error.to_string()))?)
-                .map_err(|error| cdk::Error::Custom(error.to_string()))
+            serde_json::from_value(value.map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))?)
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
         }
 
         async fn http_post<P, R>(
@@ -9481,15 +9912,35 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             _payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
-            Err(cdk::Error::Custom(format!(
+            Err(cdk::http_client::HttpError::Other(format!(
                 "unexpected POST {}",
                 url.path()
             )))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 

@@ -21,9 +21,9 @@
 //!
 //! Ownership: every reservation names its owner in `used_by_operation` (a cdk saga id for the buyer,
 //! a journal operation id for trade). Recovery only ever writes rows it owns or inserts rows that do
-//! not exist yet. cdk's full-wallet NUT-13 `Wallet::restore` upserts every re-derived seed proof with
-//! NO owner, one batch per commit, so it would publish other owners' reservations as spendable; it is
-//! never called (a crate-wide test enforces that), and a spent swap saga recovers only its own outputs
+//! not exist yet. cdk's full-wallet NUT-13 `Wallet::restore` re-derives every seed proof and records no
+//! owner: 0.17.2 published other owners' reservations as spendable that way, 0.18.8 skips proofs the
+//! wallet already stores. It is never called (a crate-wide test enforces that), and a spent swap saga recovers only its own outputs
 //! (`payment_wallet::complete_spent_swap_saga`).
 
 use std::fs::{File, OpenOptions};
@@ -47,6 +47,7 @@ use cdk::{
 use cdk_sqlite::wallet::WalletSqliteDatabase;
 
 use crate::buyer_fund::{FundError, seed_from_secret_hex};
+use crate::cdk_keysets::WalletKeysets;
 use crate::home::{self, MaxplayerHome};
 
 /// The lock file inside the home's `wallet/` directory.
@@ -60,6 +61,18 @@ const POLL: Duration = Duration::from_millis(20);
 /// The shared wallet database inside a home's `wallet/` directory.
 pub fn wallet_db_path(wallet_dir: &Path) -> PathBuf {
     wallet_dir.join("cdk-wallet.sqlite")
+}
+
+/// Open (and migrate) a wallet database without yielding between its BEGIN and COMMIT.
+///
+/// The migration runs in one IMMEDIATE transaction, a query per known migration, and every query is
+/// synchronous. Only tokio's cooperative budget can suspend it part-way, with the write lock held.
+/// Another task on that thread that then writes the same database blocks inside its poll, so the
+/// lock holder cannot run and the write fails `database is locked` after cdk-sqlite's 10 s wait.
+pub async fn open_wallet_store(
+    path: PathBuf,
+) -> Result<WalletSqliteDatabase, cdk::cdk_database::Error> {
+    tokio::task::unconstrained(WalletSqliteDatabase::new(path)).await
 }
 
 /// A held selection lock. Dropping it (or the process exiting, however it exits) releases it.
@@ -172,7 +185,7 @@ pub async fn select_guard(
 
 // ---- Operation lock: evidence that a send or melt is still running ----------------------------
 //
-// cdk 0.17.2 sagas say nothing about whether the process that wrote them is alive. A send's or
+// cdk sagas say nothing about whether the process that wrote them is alive. A send's or
 // melt's `confirm` swaps with `ProofReservation::Skip`, so for the whole time its swap request is
 // out, the parent saga owns the inputs and the child swap saga owns nothing but its stored blinded
 // messages. To another process on this home, a live operation and a crashed one look identical in
@@ -238,7 +251,7 @@ pub fn operation_in_flight(wallet_dir: Option<&Path>) -> Result<bool, SelectLock
 /// secrets would collide with this one's).
 ///
 /// Policy (configured mints, real-mint fence) is the caller's. A `nostr://` mint needs the caller's `connector` (built over the caller's mint relays, signing
-/// as the home key); an `https://` mint is exactly `Wallet::new`.
+/// as the home key); an `https://` mint is [`crate::nostr_mint::https_wallet`].
 pub async fn open_shared_wallet(
     home: &MaxplayerHome,
     mint_url: &str,
@@ -246,7 +259,7 @@ pub async fn open_shared_wallet(
 ) -> Result<Wallet, FundError> {
     let secret = home::read_secret_key_hex(home)?;
     let seed = seed_from_secret_hex(&secret)?;
-    let store = WalletSqliteDatabase::new(wallet_db_path(&home.wallet_dir))
+    let store = open_wallet_store(wallet_db_path(&home.wallet_dir))
         .await
         .map_err(|error| FundError::Wallet(error.to_string()))?;
     if crate::mint_wire::is_nostr_scheme(mint_url) {
@@ -264,7 +277,7 @@ pub async fn open_shared_wallet(
         .map(scoped)
         .map_err(|error| FundError::Wallet(error.to_string()));
     }
-    Wallet::new(mint_url, CurrencyUnit::Sat, Arc::new(store), seed, None)
+    crate::nostr_mint::https_wallet(mint_url, CurrencyUnit::Sat, Arc::new(store), seed, None)
         .map(scoped)
         .map_err(|error| FundError::Wallet(error.to_string()))
 }
@@ -283,8 +296,8 @@ pub fn home_seed(wallet_dir: &Path) -> Result<[u8; 64], String> {
 
 // ---- Mint metadata outside the selection lock -------------------------------------------------
 //
-// cdk's `prepare_send` (online send kinds) calls `refresh_keysets`, which ALWAYS fetches mint info
-// and keysets from the mint, and `prepare_melt` may fetch them on a cold cache. Both run while the
+// cdk's `prepare_send` (online send kinds) calls `keysets` with a refresh policy, which fetches mint
+// info and keysets from the mint, and `prepare_melt` may fetch them on a cold cache. Both run while the
 // selection lock is held. Every wallet this crate builds for a home gets a [`LockScopedConnector`]:
 // outside any scope it is the plain connector; inside [`warm_metadata`] it records the info and
 // keyset answers; inside [`local_only`] it replays them and refuses every other mint call, so the
@@ -583,7 +596,7 @@ const STAMP_BUSY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// #1486 spec item 2: record which send created a token's proofs.
 ///
-/// cdk 0.17.2 writes a send's token proofs with no `created_by_operation` and then only flips them
+/// cdk writes a send's token proofs with no `created_by_operation` and then only flips them
 /// to `PendingSpent` (`send/saga/mod.rs` `confirm`), so no proof row joins to the send, attempt, job
 /// or seller that produced it. Right after a send's `confirm` returns, this sets
 /// `created_by_operation` to that send's operation id on exactly the token's rows: the `ys` of the
@@ -916,10 +929,10 @@ mod tests {
     }
 
     /// No full-wallet NUT-13 restore anywhere in `maxplayer-core` or `maxplayer` (src, tests,
-    /// examples, benches): cdk 0.17.2's `Wallet::restore` / `restore_with_opts` upserts every
+    /// examples, benches): cdk 0.17.2's `Wallet::restore` / `restore_with_opts` upserted every
     /// re-derived seed proof with NO owner, one committed batch at a time, so on the shared home
-    /// wallet it would publish trade's (and in-flight cdk sagas') reservations as spendable, and a
-    /// failure, dropped future or kill between batches leaves them that way. A spent swap saga
+    /// wallet it published trade's (and in-flight cdk sagas') reservations as spendable. 0.18.8
+    /// skips proofs the wallet already stores; the ban stays, so no cdk update can bring that back. A spent swap saga
     /// recovers only its own outputs (`payment_wallet::complete_spent_swap_saga`).
     ///
     /// Also walks `maxplayer-trade` (src and tests; review r2 L4): trade opens this same wallet.
@@ -978,15 +991,16 @@ mod tests {
         );
     }
 
-    /// Review r2 H1: the only NUT-09 restore this workspace builds is a spent swap saga's, and it
-    /// names only that saga's STORED messages' keyset. Production `post_restore(` / `restore_batch(`
+    /// Review r2 H1: the only NUT-09 restore this workspace builds is for a spent swap saga or a
+    /// refused receive saga, and it names only that saga's STORED messages' keyset. Production `post_restore(` / `restore_batch(`
     /// in `maxplayer-core`, `maxplayer` and `maxplayer-trade` occur only in the connector
-    /// pass-throughs and in `payment_wallet::{recover_swap_saga_outputs, seed_derived_outputs}`;
-    /// that pair never reads the mint's keyset list, derives on `stored[0].keyset_id` only, and
-    /// refuses a request naming any other keyset before it is sent. cdk's own restores are its
+    /// pass-throughs and in `payment_wallet::{restore_stored_outputs, seed_derived_outputs}`;
+    /// they and `recover_swap_saga_outputs` never read the mint's keyset list, derive on `stored[0].keyset_id` only, and
+    /// refuse a request naming any other keyset before it is sent. cdk's own restores are its
     /// full-wallet `restore` (forbidden above) and saga recovery, which restores
     /// `blinded_messages[0].keyset_id` only and is reached only through
-    /// `recover_incomplete_sagas_guarded`. Trade's own `/restore` RPCs send its journaled outputs
+    /// `recover_incomplete_sagas_guarded` and `settle_refused_receive` (one receive saga, which the
+    /// mint already refused). Trade's own `/restore` RPCs send its journaled outputs
     /// (random secrets), never a seed derivation.
     #[test]
     fn the_only_restore_names_the_stored_messages_keyset() {
@@ -1044,48 +1058,57 @@ mod tests {
         );
         assert!(batches[0].contains("payment_wallet.rs"), "{batches:?}");
         // cdk-wallet path: cdk's saga recovery restores `blinded_messages[0].keyset_id` only, and
-        // is reached only through the guarded wrapper.
-        assert_eq!(recoveries.len(), 1, "{recoveries:#?}");
+        // is reached only through these two functions.
+        assert_eq!(recoveries.len(), 2, "{recoveries:#?}");
         assert!(
-            recoveries[0].contains("payment_wallet.rs"),
+            recoveries.iter().all(|r| r.contains("payment_wallet.rs")),
             "{recoveries:?}"
         );
         let pw = include_str!("payment_wallet.rs");
-        let guarded = &pw[pw
-            .find("async fn recover_incomplete_sagas_guarded(")
-            .unwrap()..];
-        assert!(
-            guarded[..guarded.find("\n}\n").unwrap()].contains(&cdk_recovery),
-            "the one cdk recovery call is inside recover_incomplete_sagas_guarded"
-        );
+        for name in ["recover_incomplete_sagas_guarded", "settle_refused_receive"] {
+            let body = &pw[pw.find(&format!("async fn {name}(")).unwrap()..];
+            assert!(
+                body[..body.find("\n}\n").unwrap()].contains(&cdk_recovery),
+                "a cdk recovery call is inside {name}"
+            );
+        }
         let body = |name: &str| {
             let start = pw.find(&format!("fn {name}(")).unwrap();
             let rest = &pw[start..];
             &rest[..rest.find("\n}\n").unwrap()]
         };
         let recover = body("recover_swap_saga_outputs");
+        let restore = body("restore_stored_outputs");
         let derive = body("seed_derived_outputs");
         assert_eq!(
-            recover.matches(&post).count(),
+            restore.matches(&post).count(),
             1,
             "the restore request is here"
+        );
+        assert!(
+            !recover.contains(&post) && recover.contains("restore_stored_outputs(wallet, "),
+            "restore only through restore_stored_outputs"
         );
         assert_eq!(derive.matches(&batch).count(), 1, "the derivation is here");
         assert!(
             !recover.contains(&batch),
             "derive only through seed_derived_outputs"
         );
-        for (fun, text) in [("recover", recover), ("derive", derive)] {
+        for (fun, text) in [
+            ("recover", recover),
+            ("restore", restore),
+            ("derive", derive),
+        ] {
             assert!(
                 !text.contains(&all) && !text.contains("get_mint_keysets"),
                 "{fun}: never restores over the mint's keyset list"
             );
         }
-        let guard = recover
+        let guard = restore
             .find("refusing a restore outside the stored messages' keyset")
             .expect("keyset guard");
         assert!(
-            guard < recover.find(&post).unwrap(),
+            guard < restore.find(&post).unwrap(),
             "guard before the request"
         );
         assert!(recover.contains("let keyset = stored[0].keyset_id;"));

@@ -7,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use cashu::nuts::{Id, Proofs};
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -1828,7 +1829,7 @@ async fn validate_terms(home: &Path, leg: &Leg, t: &Terms) -> Result<()> {
     crate::wallet::bounded_for(&leg.asset.mint_url, w.refresh_keysets())
         .await
         .context("CDK wallet request not answered")??;
-    let active = crate::wallet::bounded_for(&leg.asset.mint_url, w.fetch_active_keyset())
+    let active = crate::wallet::bounded_for(&leg.asset.mint_url, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     ensure!(

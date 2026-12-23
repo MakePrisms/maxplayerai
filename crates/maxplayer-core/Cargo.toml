@@ -44,7 +44,7 @@ git-delivery = ["gateway", "dep:git2", "dep:reqwest", "dep:base64", "dep:libc"]
 # calls, and a reqwest async client (with `stream`, for SSE responses) forwarding to the real upstream.
 # It lives under `wallet` because `seller_exec` — the only caller — already does, so reqwest and
 # `tokio/net` are guaranteed present here.
-wallet = ["dep:chrono", "dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal", "dep:image", "dep:pdf-extract", "dep:flate2"]
+wallet = ["dep:chrono", "dep:async-wsocket", "dep:tempfile", "dep:ciborium", "git-delivery", "gateway", "dep:async-trait", "dep:cashu", "dep:cdk", "reqwest/json", "reqwest/rustls-tls-native-roots", "reqwest/socks", "reqwest/gzip", "reqwest/deflate", "reqwest/brotli", "reqwest/zstd", "dep:cdk-sqlite", "dep:bitcoin", "dep:uuid", "dep:nostr-sdk", "dep:rusqlite", "dep:libc", "dep:bytes", "dep:hyper", "dep:hyper-util", "hyper-util/tokio", "hyper-util/server-auto", "dep:http-body-util", "dep:futures-util", "tokio/sync", "tokio/time", "tokio/net", "tokio/io-util", "tokio/signal", "dep:image", "dep:pdf-extract", "dep:flate2"]
 # TESTS ONLY, opt-in, OFF by default (issue #720). The job_lifecycle pre-publish
 # fee-floor test resolves the home's shipped minibits default over the internet.
 # The two payment_wallet worker-send tests now use cached keysets and an in-process
@@ -66,11 +66,13 @@ tempfile = { version = "3", optional = true }
 maxplayer-private-protocol = { path = "../buzz/crates/maxplayer-private-protocol" }
 base64 = { workspace = true, optional = true }
 ciborium = { version = "0.2.2", optional = true }
-cashu = { version = "=0.17.2", optional = true }
+cashu = { version = "=0.18.8", optional = true }
 config.workspace = true
 git2 = { workspace = true, optional = true }
 # `stream` adds `Response::bytes_stream`, so the credential proxy (#647) can relay an SSE upstream
 # response to the container without buffering it. Unions with the workspace feature set.
+# `wallet` adds what cdk 0.17 used to turn on for the whole build: `json` for the mint client
+# (`mint_http`), the system certificate store next to the bundled roots, SOCKS and compression.
 reqwest = { workspace = true, optional = true, features = ["stream"] }
 # Credential-containment proxy transport (#647), all gated to `wallet`. hyper terminates the
 # container's plain-HTTP calls; http-body-util streams the upstream response back; bytes is the shared
@@ -86,10 +88,10 @@ bytes = { version = "1", optional = true }
 hyper = { version = "1", optional = true, features = ["server", "http1", "http2"] }
 http-body-util = { version = "0.1", optional = true }
 futures-util = { version = "0.3", optional = true, default-features = false }
-cdk = { version = "=0.17.2", default-features = false, features = ["wallet"], optional = true }
+cdk = { version = "=0.18.8", default-features = false, features = ["wallet"], optional = true }
 # The `nostr://` mint connector (`nostr_mint`) implements cdk's async `MintConnector` trait. Gated to `wallet`.
 async-trait = { version = "0.1.89", optional = true }
-cdk-sqlite = { version = "=0.17.2", optional = true }
+cdk-sqlite = { version = "=0.18.8", optional = true }
 # `saga_recovery_view` implements cdk's `WalletDatabase` trait, whose signatures name these types
 # (`bitcoin::bip32::DerivationPath`, `uuid::Uuid`); both are already in the graph through cdk.
 bitcoin = { version = "0.32", optional = true }
@@ -202,7 +204,7 @@ tokio = { version = "1.52.0", default-features = false, features = ["net", "io-u
 [dev-dependencies]
 tempfile = "3"
 async-trait = "0.1.89"
-cdk-sqlite = "=0.17.2"
+cdk-sqlite = "=0.18.8"
 # An HTTP/2 client AND server, both test-only. The client half is the credential proxy's aggregate
 # in-flight test. The server half is `tests/h2_no_hidden_replay.rs`, which has to BE an HTTP/2 peer:
 # the hidden retry it exists to rule out is one reqwest performs by itself on an h2 protocol nack, so
