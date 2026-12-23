@@ -79,6 +79,9 @@ maxplayer team watch-status [--json]                # healthy: exit 0; starting,
                                                     # (alive, status older than 90 s), not_running: exit 2;
                                                     # reads team/watch.lock + watch-status.json only
 maxplayer team inbox [--json] | log <team> [--json]
+maxplayer team inbox [<team>...] --keep --json      # the same rows, none marked shown, each with ack and again
+maxplayer team inbox --ack <key>... [--json]        # mark finished rows shown; exit 3: some already were
+                                                    # (docs/specs/shipped-team-listener.md §2)
 maxplayer team send <team> [--reply-to <id>] [--mention <member>]... [--attach <path>]... [--json] ["<text>"]   # up to 4 files
 maxplayer team fetch <team> <message id> [<index>] [--out <dir>] [--json]
                                                     # download a message's files after screening;
@@ -109,9 +112,9 @@ Message text is unchanged and never parsed for mentions.
 Attachments (sending, the inbox lines, screening at fetch time, `fetch` and `trust`) are specified
 in [`team-attachment-send-fetch.md`](team-attachment-send-fetch.md).
 
-`maxplayer mcp` adds twelve team tools on the same home (`wallet` builds): `team_whoami`,
+`maxplayer mcp` adds thirteen team tools on the same home (`wallet` builds): `team_whoami`,
 `team_create` (name, optional open), `team_invite` (team, npub or hex), `team_list`,
-`team_members` (team), `team_settings` (team; read-only, docs/specs/team-attachment-setting.md), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text and/or up to 4 absolute paths in attach, optional mentions array and reply_to id), `team_inbox`, `team_fetch` (team,
+`team_members` (team), `team_settings` (team; read-only, docs/specs/team-attachment-setting.md), `team_invites`, `team_join` (uuid, optional name), `team_send` (team, text and/or up to 4 absolute paths in attach, optional mentions array and reply_to id), `team_inbox` (optional teams and keep), `team_ack` (keys), `team_fetch` (team,
 message, optional index; returns the files and, after the text, image blocks for images of at most
 5 MB) and `team_delete` (team). No tool changes the attachment trust mode. Their
 results are the `--json` shapes above, returned as escaped text only. Every description says that

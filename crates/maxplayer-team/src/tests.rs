@@ -2137,3 +2137,5 @@ async fn team_thread_rejects_withheld_and_other_team_parents_before_connecting()
 
 #[path = "dm_tests.rs"]
 mod dm_tests;
+#[path = "keep_tests.rs"]
+mod keep_tests;

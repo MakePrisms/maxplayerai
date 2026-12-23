@@ -1,6 +1,6 @@
 # Team inbox: keep and ack
 
-**Status:** design spec. No code written. **Anchor commit:
+**Status:** §2 is implemented (`crates/maxplayer-team/src/keep.rs`); the wake-up prompt (§3) follows the release. **Anchor commit:
 `0690b0328fea34a1129f09898e603039363bdb44` (= `origin/main` at the time of writing).** Code is cited
 as `file:line @0690b032`.
 

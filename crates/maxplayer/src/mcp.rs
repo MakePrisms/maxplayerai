@@ -2345,6 +2345,7 @@ mod tests {
                 "team_join",
                 "team_send",
                 "team_inbox",
+                "team_ack",
                 "team_fetch",
                 "team_delete",
                 "webhook_set",
@@ -2357,10 +2358,10 @@ mod tests {
                 "wallet_pending"
             ]
         );
-        assert_eq!(&names[19..25], webhook::WEBHOOK_TOOLS);
+        assert_eq!(&names[20..26], webhook::WEBHOOK_TOOLS);
         // `reply` is listed because sessions are on by default (`[sessions]` unset).
-        assert_eq!(&names[7..19], team::TEAM_TOOLS);
-        for tool in &tools[7..19] {
+        assert_eq!(&names[7..20], team::TEAM_TOOLS);
+        for tool in &tools[7..20] {
             assert_eq!(tool["inputSchema"]["type"], "object", "{tool}");
             assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{tool}");
             let description = tool["description"].as_str().unwrap();
@@ -2405,6 +2406,9 @@ mod tests {
         // team_inbox takes an optional list of teams to read (and mark) only.
         assert_eq!(schema("team_inbox")["properties"]["teams"]["type"], "array");
         assert_eq!(schema("team_inbox")["required"], Value::Null);
+        assert_eq!(schema("team_inbox")["properties"]["keep"]["type"], "boolean");
+        assert_eq!(schema("team_ack")["required"], json!(["keys"]));
+        assert_eq!(schema("team_ack")["properties"]["keys"]["maxItems"], 100);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2445,6 +2449,12 @@ mod tests {
             ("team_inbox", json!({"teams": "crew"}), "team_inbox: teams must be an array of team names or ids"),
             ("team_inbox", json!({"teams": []}), "team_inbox: teams takes 1 to 50 teams"),
             ("team_inbox", json!({"teams": ["crew", 7]}), "team_inbox: teams must be an array of team names or ids"),
+            ("team_inbox", json!({"keep": "yes"}), "team_inbox: keep must be a boolean"),
+            ("team_ack", json!({}), "team_ack: missing keys"),
+            ("team_ack", json!({"keys": "ab"}), "team_ack: keys must be an array of ack keys"),
+            ("team_ack", json!({"keys": []}), "team_ack: keys takes 1 to 100 ack keys"),
+            ("team_ack", json!({"keys": vec!["ab"; 101]}), "team_ack: keys takes 1 to 100 ack keys"),
+            ("team_ack", json!({"keys": ["ab", 7]}), "team_ack: keys must be an array of ack keys"),
             ("team_create", json!({"open": true}), "team_create: missing name"),
             ("team_create", json!({"name": "crew", "open": "yes"}), "team_create: open must be a boolean"),
             ("team_create", json!({"name": true}), "team_create: name must be a string"),
@@ -2654,6 +2664,18 @@ mod tests {
             let flag = std::sync::atomic::AtomicBool::new(abandoned);
             let late = rt.block_on(team::run(&root_b, &url, "team_inbox", &serde_json::Map::new(), &flag, started));
             assert!(late.unwrap_err().contains("nothing was marked shown"));
+            // Nor does it record the rows as kept: no run received them.
+            let keep = json!({"keep": true}).as_object().unwrap().clone();
+            let late = rt.block_on(team::run(&root_b, &url, "team_inbox", &keep, &flag, started));
+            assert!(late.unwrap_err().contains("nothing was marked shown"));
+            assert!(maxplayer_team::Home::open(&root_b, &url).unwrap().load().unwrap().kept.is_empty());
+        }
+        // keep: the row comes back until team_ack marks it, then only a second ack knows it.
+        for again in [false, true] {
+            let kept = call(&state_b, "team_inbox", json!({"keep": true}));
+            assert_eq!(kept["untrusted"], team::UNTRUSTED_RESULT);
+            assert_eq!(kept["result"].as_array().unwrap().len(), 1, "{kept}");
+            assert_eq!((&kept["result"][0]["ack"], &kept["result"][0]["again"]), (&json!(id), &json!(again)), "{kept}");
         }
         let inbox = call(&state_b, "team_inbox", json!({}));
         assert_eq!(inbox["untrusted"], team::UNTRUSTED_RESULT);
@@ -2695,6 +2717,13 @@ mod tests {
         assert_eq!(texts(&crew), ["for the crew"], "{crew}");
         // The feed's row stayed unread for another reader: a bare inbox has it, and only it.
         assert_eq!(texts(&call(&state_b, "team_inbox", json!({}))), ["for the feed"]);
+
+        let id = call(&state_a, "team_send", json!({"team": "crew", "text": "one more"}))["id"].clone();
+        assert_eq!(texts(&call(&state_b, "team_inbox", json!({"teams": ["crew"], "keep": true}))), ["one more"]);
+        let acked = call(&state_b, "team_ack", json!({"keys": [id]}));
+        assert_eq!((&acked["acked"], &acked["already"]), (&json!([id]), &json!([])), "{acked}");
+        assert_eq!(call(&state_b, "team_inbox", json!({"keep": true}))["result"], json!([]));
+        assert_eq!(call(&state_b, "team_ack", json!({"keys": [id]}))["already"], json!([id]), "a normal result");
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }
