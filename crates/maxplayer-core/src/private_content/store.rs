@@ -11,6 +11,18 @@ const UNKNOWN_TTL_SECS: u64 = 24 * 60 * 60;
 pub struct ContentStore {
     db: Connection,
 }
+/// A [`ContentStore::stage`] refusal that is bounded-inbox admission (sender quota full or a
+/// conflicting logical id), not a transport or database failure.
+pub fn is_admission_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error(
+            "conflicting pending logical content id"
+                | "conflicting logical content id"
+                | "pending content inbox full"
+        )
+    )
+}
 /// The returned error stays static (callers match and print it), so the SQLite cause
 /// (busy lock, I/O error, full disk, constraint, missing row) goes to the operator log
 /// here. Debug carries the extended result code; it never includes row values.
@@ -726,18 +738,32 @@ impl ContentStore {
     /// whose body was not admitted remains unavailable, never an empty delivery.
     pub fn stage_untrusted(&mut self, content: &PreparedContent, recipient: &str, now: u64) -> Result<bool> {
         match self.stage(content, recipient, now) {
-            Err(Error("conflicting pending logical content id" | "conflicting logical content id" | "pending content inbox full")) => Ok(false),
+            Err(e) if is_admission_refusal(&e) => Ok(false),
             other => other,
         }
     }
     /// Buffer only AFTER transport::unwrap_content verifies author and recipient. This is
     /// not the verified inbox: get() never exposes these rows. The authenticated inner
     /// author, not the ephemeral outer wrapper key, owns the per-sender quota.
+    ///
+    /// Lifecycle content goes to every participant, including its author, so each seat reads
+    /// its own messages back from the relay. When this seat wrote the message and still holds
+    /// the identical copy, that echo is not new: staging it would spend the seat's own
+    /// per-author quota on copies it never needs, and after 128 of them every further echo is
+    /// refused as "inbox full" (#1660). A seat that lost its local copy (fresh home, restored
+    /// key) still stages the echo, so `resolve_content` can recover it.
     pub fn stage(&mut self, content: &PreparedContent, recipient: &str, now: u64) -> Result<bool> {
         if !content.body().recipients.iter().any(|r| r == recipient) {
             return Err(Error("not a content recipient"));
         }
         let b = content.body();
+        if b.author == recipient
+            && self
+                .authored(&b.job_id, &b.message_id, recipient)?
+                .is_some_and(|own| own.envelope() == content.envelope())
+        {
+            return Ok(false);
+        }
         let tx = self
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)
