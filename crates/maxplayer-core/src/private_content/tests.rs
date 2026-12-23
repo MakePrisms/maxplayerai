@@ -1522,6 +1522,79 @@ fn content_database_rejects_symlink_without_touching_target() {
 }
 
 
+/// User report, 2026-12-22: `get_job` failed with "content database failure" while the daemon's
+/// backfill was writing. A reader must get through while another connection commits non-stop.
+#[cfg(all(unix, feature = "wallet"))]
+#[test]
+fn a_busy_writer_does_not_lock_out_readers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("content.sqlite");
+    drop(store::ContentStore::open(&path).unwrap());
+    let stop = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = scope.spawn(|| {
+            let mut db = store::ContentStore::open(&path).unwrap();
+            let mut commits = 0u64;
+            while !stop.load(Ordering::Relaxed) {
+                commits += 1;
+                db.complete_backfill(&"a".repeat(64), commits).unwrap();
+            }
+            commits
+        });
+        let started = Instant::now();
+        let mut slowest = Duration::ZERO;
+        let mut failure = None;
+        while started.elapsed() < Duration::from_secs(3) && failure.is_none() {
+            let read = Instant::now();
+            failure = store::ContentStore::open(&path)
+                .and_then(|db| db.selection(&"b".repeat(64)))
+                .err();
+            slowest = slowest.max(read.elapsed());
+        }
+        stop.store(true, Ordering::Relaxed);
+        assert!(writer.join().unwrap() > 0);
+        assert_eq!(failure, None);
+        assert!(slowest < Duration::from_secs(2), "a read waited {slowest:?}");
+    });
+}
+
+/// A store from an older release is converted when nothing else has it open, keeps its rows, and
+/// still opens (in the old mode) while another connection is in the way.
+#[cfg(all(unix, feature = "wallet"))]
+#[test]
+fn an_older_content_database_moves_to_wal_and_keeps_its_rows() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("content.sqlite");
+    let mode = |path: &std::path::Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let journal = |db: &rusqlite::Connection| {
+        db.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0)).unwrap()
+    };
+    let (buyer, job, offer) = ("a".repeat(64), "b".repeat(64), "c".repeat(64));
+    store::ContentStore::open(&path).unwrap().reserve_offer(&buyer, &job, &offer).unwrap();
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.query_row("PRAGMA journal_mode=DELETE", [], |r| r.get::<_, String>(0)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    old.execute_batch("BEGIN; SELECT count(*) FROM content_offers;").unwrap();
+    let started = std::time::Instant::now();
+    let blocked = store::ContentStore::open(&path).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(2), "the conversion must not wait");
+    assert_eq!(journal(&old), "delete");
+    old.execute_batch("COMMIT;").unwrap();
+    drop((blocked, old));
+
+    let mut db = store::ContentStore::open(&path).unwrap();
+    let check = rusqlite::Connection::open(&path).unwrap();
+    assert_eq!(journal(&check), "wal");
+    // The same job with another offer is refused only if the old row is still there.
+    assert!(db.reserve_offer(&buyer, &job, &"d".repeat(64)).is_err());
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&path.with_extension("sqlite-wal")), 0o600);
+}
+
 #[cfg(feature = "wallet")]
 #[test]
 fn unbound_inbox_conflicts_and_sender_quota_do_not_abort_other_authors() {

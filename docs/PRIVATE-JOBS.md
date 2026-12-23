@@ -163,6 +163,10 @@ A home that has handled private or v2 jobs holds two extra databases:
 - `public-v2.sqlite`: signed public v2 context and inline-signing intents, kept separate from the
   private inbox.
 
+Both use SQLite's WAL mode, so recent writes can sit in a `-wal` file next to the database (with a
+`-shm` file). Stop the daemon before you copy the home, or copy those files too; a database file
+copied alone from a running daemon can miss them.
+
 Back them up and restore them together with the rest of the home. **Do not delete them to clear
 a backlog**; if that context is lost, affected jobs fail closed instead of downgrading to public.
 Recipient copies retry on their own. Never fix a missing copy by posting its plaintext publicly.
