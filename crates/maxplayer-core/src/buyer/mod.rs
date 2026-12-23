@@ -1824,7 +1824,7 @@ async fn collect_selected(
         // Nothing delivered yet is not a settle refusal (the watcher treats it the same way).
         Err(SettleJobError::Pay(collect::CollectError::Lifecycle(
             job_lifecycle::JobLifecycleError::NotFound(_),
-        ))) => {}
+        ))) => settlement::note_nothing_delivered(context, &params.job_id),
         Err(error) => settlement::note_refusal(context, &params.job_id, Some(error.to_string())),
     }
     match settled {
@@ -3446,12 +3446,12 @@ async fn settle_awarded_pass(context: &Arc<BuyerContext>, wake: Option<&nostr_sd
         let settled = settle_job_locked(context, &job_id, None, None, &guard).await;
         drop(guard);
         // `get_job.settlement` reads this: a refusal shows as `failed`, a success clears it. "Not
-        // delivered yet" is neither, so it leaves any earlier record standing.
+        // delivered yet" is neither: it clears only an earlier failed read, which it answers.
         match &settled {
             Ok(_) => settlement::note_refusal(context, &job_id, None),
             Err(SettleJobError::Pay(collect::CollectError::Lifecycle(
                 job_lifecycle::JobLifecycleError::NotFound(_),
-            ))) => {}
+            ))) => settlement::note_nothing_delivered(context, &job_id),
             Err(error) => settlement::note_refusal(context, &job_id, Some(error.to_string())),
         }
         match settled {
@@ -8304,6 +8304,97 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         drop(relay);
+    }
+
+    /// rpt_…EMPYE26W: a watcher pass that could not read the history left its error on `get_job` until
+    /// the job settled, although every later pass read fine and found nothing delivered yet.
+    /// Red-on-revert: make `note_nothing_delivered` a no-op and the first assertion fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_clean_pass_with_nothing_delivered_clears_an_earlier_failed_read() {
+        use nostr_sdk::prelude::{Client, Keys};
+
+        let root = temp_home("watch-read-error");
+        let _ = std::fs::remove_dir_all(&root);
+        let mut home = bootstrap_home(&root).expect("bootstrap home");
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        home.config.relay_url = relay_url.clone();
+
+        let buyer = Keys::parse(&crate::home::read_secret_key_hex(&home).expect("secret"))
+            .expect("buyer keys");
+        let buyer_hex = buyer.public_key().to_hex();
+        let seller = Keys::generate();
+        let seller_hex = seller.public_key().to_hex();
+        let net = Client::new(Keys::generate());
+        net.add_relay(&relay_url).await.expect("add relay");
+        net.connect().await;
+        net.wait_for_connection(Duration::from_secs(5)).await;
+        let publish = |keys: &Keys, draft: &crate::gateway::EventDraft| {
+            let event = crate::gateway::nostr::event_builder(draft)
+                .expect("event builder")
+                .sign_with_keys(keys)
+                .expect("sign");
+            let net = net.clone();
+            async move {
+                net.send_event(&event).await.expect("publish");
+                event.id.to_hex()
+            }
+        };
+        let deadline = now_unix() as u64 + 3_600;
+        let offer = crate::gateway::OfferDraft::new("do a task", "text", 2, deadline, &seller_hex)
+            .to_event_draft();
+        let job_id = publish(&buyer, &offer).await;
+        let creq = crate::gateway::creq::build_seller_creq(
+            &job_id,
+            2,
+            "sat",
+            &[crate::home::DEFAULT_MINT_URL.to_string()],
+            &seller_hex,
+        )
+        .expect("creq");
+        let claim = crate::gateway::claim_draft(
+            &job_id,
+            &buyer_hex,
+            &seller_hex,
+            crate::gateway::ClaimPayment::Sat(&creq),
+            &[],
+            &crate::heartbeat::SeatCapability::default(),
+        );
+        let claim_id = publish(&seller, &claim).await;
+        let award = crate::gateway::award_draft(&job_id, &claim_id, &buyer_hex, &seller_hex);
+        let award_id = publish(&buyer, &award).await;
+
+        let (_lock, context, _socket_path) = bootstrap(home).await.expect("buyer bootstrap");
+        let now = now_unix();
+        context.store.reserve(&job_id, 2, 1_000, now).expect("reserve");
+        context
+            .store
+            .record_award(&job_id, &claim_id, &award_id, &seller_hex, 2, now)
+            .expect("record award");
+        let recorded = || context.settle_failures.lock().unwrap().get(&job_id).cloned();
+
+        let failed_read = SettleJobError::Pay(collect::CollectError::Lifecycle(
+            job_lifecycle::JobLifecycleError::Relay("lifecycle history incomplete".into()),
+        ))
+        .to_string();
+        settlement::note_refusal(&context, &job_id, Some(failed_read));
+        settle_awarded(&context, None).await;
+        assert_eq!(recorded(), None, "a clean read answers the failed one");
+        let read = get_job(&context, json!(1), json!({ "job_id": job_id.clone() }))
+            .await
+            .result
+            .expect("get_job returns a view");
+        assert_eq!(read["settlement"]["state"], json!("awaiting_delivery"), "{read}");
+
+        // A real refusal is not answered by "nothing delivered": it stays.
+        let refusal = "collect: wallet holds no funds".to_owned();
+        settlement::note_refusal(&context, &job_id, Some(refusal.clone()));
+        settle_awarded(&context, None).await;
+        assert_eq!(recorded(), Some(refusal));
+
+        net.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
