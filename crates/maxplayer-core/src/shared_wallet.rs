@@ -69,6 +69,9 @@ pub fn wallet_db_path(wallet_dir: &Path) -> PathBuf {
 /// synchronous. Only tokio's cooperative budget can suspend it part-way, with the write lock held.
 /// Another task on that thread that then writes the same database blocks inside its poll, so the
 /// lock holder cannot run and the write fails `database is locked` after cdk-sqlite's 10 s wait.
+///
+/// Like every cdk-sqlite query, the open blocks its thread while another process holds the write
+/// lock, for at most that wait.
 pub async fn open_wallet_store(
     path: PathBuf,
 ) -> Result<WalletSqliteDatabase, cdk::cdk_database::Error> {

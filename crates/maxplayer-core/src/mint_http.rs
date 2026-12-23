@@ -8,6 +8,9 @@
 //! [`MintHttp`] is the client cdk 0.17 had: reqwest 0.12, the bundled Mozilla roots plus the system
 //! store, the usual proxy variables. Redirects are refused, as in cdk 0.18: a request can carry
 //! proofs, and a mint must not send them elsewhere.
+//!
+//! reqwest's own retry is off. It sends a request again, below cdk, when an HTTP/2 mint refuses the
+//! stream; only cdk may decide to send proofs twice.
 
 use cashu::mint_url::MintUrl;
 use cashu::nuts::AuthToken;
@@ -17,6 +20,12 @@ use cdk::wallet::{BaseHttpClient, HttpTransport};
 use reqwest::Url;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use std::time::Duration;
+
+/// A mint that does not accept a connection in this time is unreachable. There is no limit on the
+/// whole request: cdk may replay a request that timed out ([`HttpError::is_replay_safe`]), which is
+/// only safe before the request was sent. Callers bound how long they wait.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// cdk's mint client over [`MintHttp`]. Use [`client`]; cdk's own `HttpClient::new` picks a cdk
 /// backend.
@@ -40,7 +49,10 @@ impl MintHttp {
     }
 
     fn builder() -> reqwest::ClientBuilder {
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(CONNECT_TIMEOUT)
     }
 
     fn build(builder: reqwest::ClientBuilder) -> Result<Self, HttpError> {
@@ -202,6 +214,37 @@ mod tests {
         assert!(error.unwrap_err().is_replay_safe());
     }
 
+    /// An HTTP/2 mint that refuses every stream sees each request once.
+    #[tokio::test]
+    async fn a_refused_http2_stream_is_not_sent_again() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: Url = format!("http://{}/v1/swap", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        tokio::spawn(async move {
+            loop {
+                let (socket, _) = listener.accept().await.unwrap();
+                let seen = seen.clone();
+                tokio::spawn(async move {
+                    let mut connection = h2::server::handshake(socket).await.unwrap();
+                    while let Some(Ok((_request, mut stream))) = connection.accept().await {
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        stream.send_reset(h2::Reason::REFUSED_STREAM);
+                    }
+                });
+            }
+        });
+        // Without TLS there is no ALPN, so the client is told to speak HTTP/2.
+        let http = MintHttp::build(MintHttp::builder().http2_prior_knowledge()).unwrap();
+        let answer: Result<serde_json::Value, _> =
+            http.http_post(url, None, &serde_json::json!({})).await;
+        let error = answer.unwrap_err();
+        assert!(!error.is_replay_safe(), "{error:?}");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
     const CHILD: &str = "MAXPLAYER_TEST_NO_CA_CHILD";
 
     /// A machine without CA certificates can still open a wallet (cdk's reqwest backend panics
@@ -241,14 +284,15 @@ mod tests {
         );
     }
 
-    /// Nothing outside a test module builds a wallet or a mint client on cdk's own HTTP backend.
+    /// Nothing outside a test module builds a wallet or a mint client on cdk's own HTTP backend, or
+    /// a wallet with cdk's request limiter.
     #[test]
     fn no_product_code_uses_cdks_http_backend() {
-        fn scan(dir: &Path, found: &mut Vec<String>) {
+        fn scan(dir: &Path, found: &mut Vec<String>, builders: &mut usize) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
                 if path.is_dir() {
-                    scan(&path, found);
+                    scan(&path, found, builders);
                 } else if path.extension().is_some_and(|ext| ext == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
                     let product = text.split("#[cfg(test)]\nmod tests").next().unwrap();
@@ -260,14 +304,29 @@ mod tests {
                             found.push(format!("{}: {}", path.display(), line.trim()));
                         }
                     }
+                    for built in product.split("WalletBuilder::new()").skip(1) {
+                        *builders += 1;
+                        let function = built.split("\n}\n").next().unwrap();
+                        let mut chains: Vec<_> = function.split(".build()").collect();
+                        chains.pop();
+                        if chains.is_empty()
+                            || !chains.iter().all(|chain| {
+                                chain.contains(".client(")
+                                    && chain.contains(".without_rate_limiting()")
+                            })
+                        {
+                            found.push(format!("{}: incomplete WalletBuilder", path.display()));
+                        }
+                    }
                 }
             }
         }
         let crates = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mut found = Vec::new();
+        let (mut found, mut builders) = (Vec::new(), 0);
         for name in ["maxplayer-core", "maxplayer-trade", "maxplayer"] {
-            scan(&crates.join(name).join("src"), &mut found);
+            scan(&crates.join(name).join("src"), &mut found, &mut builders);
         }
         assert!(found.is_empty(), "use crate::mint_http: {found:#?}");
+        assert!(builders >= 3, "found only {builders} wallet builders");
     }
 }

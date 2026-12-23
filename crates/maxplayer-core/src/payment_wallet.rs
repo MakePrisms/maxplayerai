@@ -162,6 +162,16 @@ pub(crate) async fn recover_incomplete_sagas_guarded(
                 .into(),
         ));
     }
+    // Before cdk: it cannot close a receive whose token somebody else spent, and it records
+    // `Completed` for one that was already being closed as `Failed`.
+    for saga in wallet.localstore.get_incomplete_sagas().await? {
+        if saga.mint_url == wallet.mint_url
+            && saga.unit == wallet.unit
+            && let Err(error) = retire_refused_receive(wallet, &saga).await
+        {
+            crate::opline!("wallet: receive {} is not closed: {error}", saga.id);
+        }
+    }
     // Review r4 M3: a held child swap no longer holds cdk recovery for the whole wallet (it stalled
     // the hop sweep). cdk runs over a view without the sagas maxplayer keeps itself
     // ([`sagas_hidden_from_cdk`]); every other saga on this mint is recovered by cdk as before.
@@ -180,8 +190,9 @@ pub(crate) async fn recover_incomplete_sagas_guarded(
 /// swap whose reply was lost reads the same when it is sent again, and it keeps the receive saga.
 /// Left there, that saga is an incomplete operation, and `recover_unmapped_sagas` then refuses every
 /// payment on this mint: a token somebody else already redeemed would stop the wallet from paying.
-/// So the saga is settled now, and the refusal is returned unchanged. If the swap had landed after
-/// all, its outputs are restored and are in the balance.
+/// So the saga is settled now. If the swap never ran, the refusal is returned. If it had landed after
+/// all, its outputs are restored and the receive succeeds with the amount they credited. A settle
+/// that fails here is retried by [`retire_refused_receive`].
 pub(crate) async fn receive_token(
     wallet: &Wallet,
     token: &str,
@@ -198,13 +209,16 @@ pub(crate) async fn receive_token(
     if matches!(
         received,
         Err(cdk::Error::TokenAlreadySpent | cdk::Error::BlindedMessageAlreadySigned)
-    ) && let Err(error) = settle_refused_receive(wallet, token, &earlier).await
-    {
-        crate::opline!(
-            "wallet: the mint refused a received token, and its receive could not be closed, so \
-             payments on {} may be refused until it is: {error}",
-            wallet.mint_url
-        );
+    ) {
+        match settle_refused_receive(wallet, token, &earlier).await {
+            Ok(Some(credited)) => return Ok(credited),
+            Ok(None) => {}
+            Err(error) => crate::opline!(
+                "wallet: the mint refused a received token, and its receive could not be closed, \
+                 so payments on {} may be refused until it is: {error}",
+                wallet.mint_url
+            ),
+        }
     }
     received
 }
@@ -215,7 +229,8 @@ pub(crate) async fn receive_token(
 /// * none signed: the swap never ran, and its refusal is final. The token's proofs are dropped and
 ///   the receive is recorded `Failed`. cdk's recovery cannot do this part: its restore answers an
 ///   error when nothing was signed, so the saga would stay for good.
-/// * signed: cdk's recovery runs on this saga alone. It credits the outputs if they are this swap's.
+/// * signed: cdk's recovery runs on this saga alone. It credits the outputs if they are this swap's,
+///   and the credited amount is returned ([`credited_outputs`]).
 ///
 /// The `nostr://` hold of [`recover_incomplete_sagas_guarded`] is not needed. It protects a request
 /// that may still run, and the mint has already answered this one.
@@ -223,7 +238,7 @@ async fn settle_refused_receive(
     wallet: &Wallet,
     token: &str,
     earlier: &HashSet<uuid::Uuid>,
-) -> Result<(), String> {
+) -> Result<Option<Amount>, String> {
     let read = |error: cdk::cdk_database::Error| format!("wallet database: {error}");
     let sagas = wallet
         .localstore
@@ -239,7 +254,7 @@ async fn settle_refused_receive(
         _ => None,
     });
     let Some((id, data)) = refused else {
-        return Ok(());
+        return Ok(None);
     };
     let outputs = data.blinded_messages.clone().unwrap_or_default();
     if outputs.is_empty() {
@@ -247,33 +262,167 @@ async fn settle_refused_receive(
     }
     let signed = restore_stored_outputs(wallet, outputs).await?;
     if !signed.signatures.is_empty() || !signed.outputs.is_empty() {
+        let held_before = receive_outputs(wallet, data).await?;
         let others = sagas.iter().map(|saga| saga.id).filter(|other| *other != id);
         let report = crate::saga_recovery_view::without_sagas(wallet, others.collect())
             .recover_incomplete_sagas()
             .await
             .map_err(|error| format!("cdk recovery: {error}"))?;
-        return if report.failed + report.skipped > 0 {
-            Err("cdk recovery could not finish it".into())
-        } else {
-            Ok(())
-        };
+        if report.failed + report.skipped > 0 {
+            return Err("cdk recovery could not finish it".into());
+        }
+        if report.recovered == 0 || !held_before.is_empty() {
+            return Ok(None);
+        }
+        return credited_outputs(wallet, data, signed.signatures.len()).await;
     }
-    let row = cdk::wallet::types::TransactionId::from_saga_id(id);
-    if let Some(mut row) = wallet.localstore.get_transaction(row).await.map_err(read)? {
-        row.status = TransactionStatus::Failed;
-        wallet.localstore.add_transaction(row).await.map_err(read)?;
-    }
-    let inputs = wallet
+    close_refused_receive(wallet, id).await?;
+    Ok(None)
+}
+
+/// The proofs in the wallet that `data`'s receive derived (its keyset and counter range).
+async fn receive_outputs(
+    wallet: &Wallet,
+    data: &cdk::wallet::types::ReceiveOperationData,
+) -> Result<Vec<cdk::wallet::types::ProofInfo>, String> {
+    let (Some(first), Some(start), Some(end)) = (
+        data.blinded_messages.as_ref().and_then(|m| m.first()),
+        data.counter_start,
+        data.counter_end,
+    ) else {
+        return Err("the receive stored no outputs or no counter range".into());
+    };
+    Ok(wallet
         .localstore
-        .get_reserved_proofs(&id)
+        .get_proofs(
+            Some(wallet.mint_url.clone()),
+            Some(wallet.unit.clone()),
+            None,
+            None,
+        )
         .await
-        .map_err(read)?;
-    wallet
-        .localstore
+        .map_err(|error| format!("wallet database: {error}"))?
+        .into_iter()
+        .filter(|row| {
+            row.proof.keyset_id == first.keyset_id
+                && row
+                    .derivation_index
+                    .is_some_and(|index| (start..end).contains(&index))
+        })
+        .collect())
+}
+
+/// What the recovery of `data`'s receive added to the balance. `None` unless every signed output is
+/// in the wallet and unspent at the mint: a wallet restored to an older counter can find outputs it
+/// already spent, and those must not read as a payment.
+async fn credited_outputs(
+    wallet: &Wallet,
+    data: &cdk::wallet::types::ReceiveOperationData,
+    signed: usize,
+) -> Result<Option<Amount>, String> {
+    let credited = receive_outputs(wallet, data).await?;
+    let ys: Vec<_> = credited.iter().map(|row| row.y).collect();
+    if ys.is_empty() || ys.len() != signed {
+        return Ok(None);
+    }
+    let states = check_state_bounded(wallet, ys.clone()).await?;
+    let unspent = ys.iter().all(|y| {
+        states
+            .iter()
+            .any(|state| state.y == *y && state.state == State::Unspent)
+    });
+    if !unspent {
+        return Ok(None);
+    }
+    Amount::try_sum(credited.iter().map(|row| row.proof.amount))
+        .map(Some)
+        .map_err(|error| error.to_string())
+}
+
+async fn check_state_bounded(
+    wallet: &Wallet,
+    ys: Vec<CashuPublicKey>,
+) -> Result<Vec<cashu::ProofState>, String> {
+    let bound = mint_mutation_timeout(&wallet.mint_url);
+    tokio::time::timeout(bound, nut07_check_state_non_mutating(wallet, ys))
+        .await
+        .map_err(|_| format!("check-state exceeded {bound:?}"))?
+        .map_err(|error| error.to_string())
+}
+
+/// Record a receive that can never run as `Failed`, and drop the token's proofs and the saga. The
+/// saga goes last: [`retire_refused_receive`] finishes a close that stopped in between.
+async fn close_refused_receive(wallet: &Wallet, id: uuid::Uuid) -> Result<(), String> {
+    let store = &wallet.localstore;
+    let database = |error: cdk::cdk_database::Error| format!("wallet database: {error}");
+    let row = cdk::wallet::types::TransactionId::from_saga_id(id);
+    if let Some(mut row) = store.get_transaction(row).await.map_err(database)? {
+        row.status = TransactionStatus::Failed;
+        store.add_transaction(row).await.map_err(database)?;
+    }
+    let inputs = store.get_reserved_proofs(&id).await.map_err(database)?;
+    store
         .update_proofs(vec![], inputs.iter().map(|input| input.y).collect())
         .await
-        .map_err(read)?;
-    wallet.localstore.delete_saga(&id).await.map_err(read)
+        .map_err(database)?;
+    store.delete_saga(&id).await.map_err(database)
+}
+
+/// A receive this old is not one that another process is running right now.
+const RECEIVE_SETTLED_AFTER: Duration = Duration::from_secs(60);
+
+/// Close a receive saga left by a [`receive_token`] that could not settle it (the mint did not
+/// answer, or the process stopped). Only when the swap can never run: an input is spent, and
+/// afterwards the mint reports none of the swap's outputs signed. Anything else stays as it is.
+async fn retire_refused_receive(
+    wallet: &Wallet,
+    saga: &cdk::wallet::types::WalletSaga,
+) -> Result<(), String> {
+    let cdk::wallet::types::OperationData::Receive(data) = &saga.data else {
+        return Ok(());
+    };
+    let database = |error: cdk::cdk_database::Error| format!("wallet database: {error}");
+    let inputs = wallet
+        .localstore
+        .get_reserved_proofs(&saga.id)
+        .await
+        .map_err(database)?;
+    if inputs.is_empty() {
+        let row = cdk::wallet::types::TransactionId::from_saga_id(saga.id);
+        let row = wallet
+            .localstore
+            .get_transaction(row)
+            .await
+            .map_err(database)?;
+        return match row {
+            Some(row) if row.status == TransactionStatus::Failed => {
+                close_refused_receive(wallet, saga.id).await
+            }
+            _ => Ok(()),
+        };
+    }
+    let outputs = data.blinded_messages.clone().unwrap_or_default();
+    let settled_at = saga
+        .updated_at
+        .saturating_add(RECEIVE_SETTLED_AFTER.as_secs());
+    if outputs.is_empty()
+        || cashu::util::unix_time() < settled_at
+        || nostr_request_may_be_live(wallet, saga).is_some()
+    {
+        return Ok(());
+    }
+    let states = check_state_bounded(wallet, inputs.iter().map(|input| input.y).collect()).await?;
+    let spent = states
+        .iter()
+        .any(|state| state.state == State::Spent && inputs.iter().any(|input| input.y == state.y));
+    if !spent {
+        return Ok(());
+    }
+    let signed = restore_stored_outputs(wallet, outputs).await?;
+    if !signed.signatures.is_empty() || !signed.outputs.is_empty() {
+        return Ok(());
+    }
+    close_refused_receive(wallet, saga.id).await
 }
 
 /// NUT-09 restore of outputs this wallet stored before it posted a swap. The only place a
@@ -1506,6 +1655,11 @@ async fn retire_eligible(
                 .await
                 {
                     report.unresolved.push(format!("{}: {refusal}", saga.id));
+                }
+            }
+            WalletSagaState::Receive(_) => {
+                if let Err(error) = retire_refused_receive(wallet, &saga).await {
+                    report.unresolved.push(format!("{}: {error}", saga.id));
                 }
             }
             // RollingBack and other kinds: leave in place for recover_unmapped_sagas to
@@ -5485,7 +5639,7 @@ mod tests {
         let token = Token::new(mint(OTHER_MINT), vec![proof], None, CurrencyUnit::Sat);
         let wallet = seller_wallet_at(OTHER_MINT, transport, keyset).await;
 
-        let refused = receive_token(
+        let received = receive_token(
             &wallet,
             &token.to_string(),
             ReceiveOptions {
@@ -5495,7 +5649,7 @@ mod tests {
         )
         .await;
 
-        assert!(matches!(refused, Err(cdk::Error::TokenAlreadySpent)));
+        assert_eq!(received.unwrap(), Amount::from(4));
         assert_eq!(wallet.total_balance().await.unwrap(), Amount::from(4));
         assert!(
             wallet
@@ -5508,6 +5662,116 @@ mod tests {
         let rows = wallet.list_transactions(None).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].status, TransactionStatus::Completed);
+    }
+
+    /// A wallet restored to an older counter finds signed outputs it already spent.
+    #[tokio::test]
+    async fn restored_outputs_already_spent_at_the_mint_are_not_a_payment() {
+        let seller_key = secret_key(1);
+        let mut transport = SigningSwapTransport::new(0);
+        transport.answers_spent_after_signing = true;
+        let keyset = transport.keyset.clone();
+        let spent_ys = transport.spent_ys.clone();
+        let proof = signed_p2pk_proof_for_keyset(4, seller_key.public_key(), keyset.id);
+        let token = Token::new(mint(OTHER_MINT), vec![proof], None, CurrencyUnit::Sat).to_string();
+        let options = || ReceiveOptions {
+            p2pk_signing_keys: vec![seller_key.clone()],
+            ..Default::default()
+        };
+        let first = seller_wallet_at(OTHER_MINT, transport.clone(), keyset.clone()).await;
+        receive_token(&first, &token, options()).await.unwrap();
+        let outputs = first
+            .localstore
+            .get_proofs(None, None, None, None)
+            .await
+            .unwrap();
+        spent_ys.lock().unwrap().extend(outputs.iter().map(|p| p.y));
+
+        // Same seed, empty database: the counter starts again and derives the same outputs.
+        let rolled_back = seller_wallet_at(OTHER_MINT, transport, keyset).await;
+        let refused = receive_token(&rolled_back, &token, options()).await;
+        assert!(
+            matches!(refused, Err(cdk::Error::TokenAlreadySpent)),
+            "{refused:?}"
+        );
+    }
+
+    /// A refused receive whose settle failed (the mint did not answer `/restore`), and its saga.
+    async fn unsettled_refused_receive() -> (
+        Wallet,
+        cdk::wallet::types::WalletSaga,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let seller_key = secret_key(1);
+        let transport = SigningSwapTransport::new(0);
+        let keyset = transport.keyset.clone();
+        let restore_fails = transport.restore_fails.clone();
+        let proof = signed_p2pk_proof_for_keyset(4, seller_key.public_key(), keyset.id);
+        transport
+            .spent_ys
+            .lock()
+            .unwrap()
+            .insert(proof.y().unwrap());
+        let token = Token::new(mint(OTHER_MINT), vec![proof], None, CurrencyUnit::Sat);
+        let wallet = seller_wallet_at(OTHER_MINT, transport, keyset).await;
+        restore_fails.store(true, Ordering::SeqCst);
+        let options = ReceiveOptions {
+            p2pk_signing_keys: vec![seller_key],
+            ..Default::default()
+        };
+        let refused = receive_token(&wallet, &token.to_string(), options).await;
+        assert!(matches!(refused, Err(cdk::Error::TokenAlreadySpent)));
+        let mut sagas = wallet.localstore.get_incomplete_sagas().await.unwrap();
+        assert_eq!(sagas.len(), 1);
+        (wallet, sagas.remove(0), restore_fails)
+    }
+
+    async fn assert_receive_closed_as_failed(wallet: &Wallet) {
+        let store = &wallet.localstore;
+        assert!(store.get_incomplete_sagas().await.unwrap().is_empty());
+        let proofs = store.get_proofs(None, None, None, None).await.unwrap();
+        assert!(proofs.is_empty(), "{proofs:?}");
+        let rows = wallet.list_transactions(None).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].status, TransactionStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn a_refused_receive_that_could_not_be_settled_is_closed_by_the_next_payment() {
+        let (wallet, mut saga, restore_fails) = unsettled_refused_receive().await;
+        restore_fails.store(false, Ordering::SeqCst);
+        let blocked = CdkBuyerMint::new(&wallet).recover_unmapped_sagas().await;
+        assert!(
+            blocked.is_err(),
+            "a receive this young may still be running"
+        );
+
+        saga.updated_at -= RECEIVE_SETTLED_AFTER.as_secs();
+        wallet.localstore.delete_saga(&saga.id).await.unwrap();
+        wallet.localstore.add_saga(saga).await.unwrap();
+        restore_fails.store(true, Ordering::SeqCst);
+        let blocked = CdkBuyerMint::new(&wallet).recover_unmapped_sagas().await;
+        assert!(blocked.is_err(), "no answer from the mint closes nothing");
+
+        restore_fails.store(false, Ordering::SeqCst);
+        CdkBuyerMint::new(&wallet)
+            .recover_unmapped_sagas()
+            .await
+            .expect("the refused receive no longer blocks payments");
+        assert_receive_closed_as_failed(&wallet).await;
+    }
+
+    /// The process stopped after the proofs were dropped and before the saga was: cdk's recovery
+    /// alone would record the receive `Completed`.
+    #[tokio::test]
+    async fn an_interrupted_close_of_a_refused_receive_stays_failed() {
+        let (wallet, saga, _) = unsettled_refused_receive().await;
+        close_refused_receive(&wallet, saga.id).await.unwrap();
+        wallet.localstore.add_saga(saga).await.unwrap();
+        recover_incomplete_sagas_guarded(&wallet, None)
+            .await
+            .unwrap();
+        assert_receive_closed_as_failed(&wallet).await;
     }
 
     // Z2 pre-fix symptom: a wallet opened at the DEFAULT mint refuses a payment realized at a
@@ -6685,6 +6949,7 @@ mod tests {
         /// Sign the swap, then answer that its inputs are spent: what a client sees when the first
         /// reply was lost and the request was sent again. `/v1/restore` then answers `signed`.
         answers_spent_after_signing: bool,
+        restore_fails: Arc<std::sync::atomic::AtomicBool>,
         signed: Arc<Mutex<Vec<(cashu::BlindedMessage, cashu::nuts::BlindSignature)>>>,
     }
 
@@ -6703,6 +6968,7 @@ mod tests {
                 spent_ys: Arc::default(),
                 swap_calls: Arc::default(),
                 answers_spent_after_signing: false,
+                restore_fails: Arc::default(),
                 signed: Arc::default(),
             }
         }
@@ -6778,6 +7044,9 @@ mod tests {
                 .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()));
             }
             if url.path().ends_with("/v1/restore") {
+                if self.restore_fails.load(Ordering::SeqCst) {
+                    return Err(cdk::http_client::HttpError::Timeout);
+                }
                 let request: cdk::nuts::RestoreRequest =
                     serde_json::from_value(serde_json::to_value(payload).unwrap()).unwrap();
                 let (outputs, signatures): (Vec<_>, Vec<_>) = self
