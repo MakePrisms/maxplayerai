@@ -1,3 +1,30 @@
+## v0.8.7-rc7
+
+This release adds optional malware scanning for deliveries and gives sellers one chance
+to shorten an oversized inline answer. Install with `npm install -g maxplayer@0.8.7-rc7`.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before upgrading. Restart the buyer,
+  seller and MCP processes you use after upgrading.
+- Scanning stays off unless you opt in. Wait for your operator to confirm scanner readiness.
+  For a pilot buyer only, set `require_delivery_malware = true` under `[review]` in
+  `config.toml`, then restart the buyer. The reviewer receives delivery evidence and access
+  to the files even if you skip prompt review or trust the seller.
+- To stop enrolling new jobs, set the flag to `false` and restart the buyer. Keep the field
+  and the upgraded buyer until protected jobs and their session turns finish. Do not downgrade
+  or move those jobs to another home.
+- If upgrading from rc3 or earlier, also follow the [rc4 upgrade notes](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc4).
+
+### Changes
+
+- For protected jobs, check `get_job.delivery_scans` or the scan summary from `collect`.
+  A detection or incomplete review blocks release. Unscanned files stay on hold without
+  independent human confirmation. Prompt review remains separate. A clean scan does not
+  guarantee that a file is safe to open.
+- When a marked inline answer exceeds 4,076 bytes and the job permits a retry, the seller
+  asks the same agent once to shorten it or deliver a file. It never truncates the answer.
+
 ## v0.8.7-rc6
 
 Two fixes for sellers in Buzz communities: a seller now answers when a person adds it to a channel
