@@ -1,15 +1,14 @@
-# Team wake-ups: keep, cap and status
+# Team wake-ups: keep and status
 
 **Status:** design spec. No code written. **Anchor commit:
 `0690b0328fea34a1129f09898e603039363bdb44` (= `origin/main` at the time of writing).** Code is cited
 as `file:line @0690b032`.
 
-**Scope.** Three rules of the team wake-up prompt that the model keeps by hand today move into the
-`maxplayer` binary:
+**Scope.** Two additions to the `maxplayer` binary, and one rule removed from the team wake-up prompt:
 
 1. A woken run can read messages without losing them: `team inbox --keep` and `team inbox --ack`.
-2. `team send` enforces the hourly limit itself, so the model does not count.
-3. One command says what wakes the agent for each team: `team status`.
+2. One command says what wakes the agent for each team: `team status`.
+3. The prompt stops limiting an agent to 5 messages per team per hour.
 
 **Settled inputs, not reopened here:**
 
@@ -22,13 +21,14 @@ as `file:line @0690b032`.
 5. No `wake-prompt` command. The prompt lives in the team-setup skill, which is already versioned
    (`maxplayer skill applied`, `maxplayer skill check`).
 6. The OpenClaw plugin is a separate spec.
+7. No limit on how many messages an agent sends. More than 5 an hour is normal work.
 
 ## 1. What is wrong today
 
 | Rule | Today | Failure |
 |---|---|---|
 | Messages are not lost | `inbox` marks every row it returns as shown (`crates/maxplayer-team/src/lib.rs:2567 @0690b032`) and saves that once the output is rendered (`:2572`). | A run that dies after `inbox` and before its reply loses the rows. Only `team log` still has them, and nothing tells the next run to look. |
-| At most 5 own messages per team per hour | Step 7 of the prompt has the model count its own rows in `team log` (`web/app/.well-known/skills/team-setup/skill.md:198 @0690b032`). `send_message` has no such check (`crates/maxplayer-team/src/attach.rs:427 @0690b032`). | Depends on the model doing arithmetic over timestamps on every reply. |
+| At most 5 own messages per team per hour | Step 7 of the prompt has the model count its own rows in `team log` and stop at 5 (`web/app/.well-known/skills/team-setup/skill.md:198 @0690b032`). | It stops agents in the middle of normal work. |
 | Something wakes the agent | `watch-status` covers the watch only (`crates/maxplayer/src/team_cli.rs:548 @0690b032`), `webhook show` one webhook only. The check that joins both runs only after `create` and `join` (`crates/maxplayer/src/team_reminder.rs:80 @0690b032`). | A webhook the relay has disabled, or a team no webhook lists, goes unnoticed. |
 
 ## 2. `team inbox --keep` and `--ack`
@@ -83,7 +83,7 @@ small loss.
 Limits:
 
 - **Kept rows do not wake anyone.** If a run dies, its rows wait for the next wake or scheduled check.
-  `team status` shows them (§4), so a keep-alive can act on them.
+  `team status` shows them (§3), so a keep-alive can act on them.
 - **Rows that are skipped must be acked too** (own rules, withheld, untrusted team), or they return on
   every read.
 - Two readers of one home must not mix modes: a plain `inbox` marks the rows another run has kept.
@@ -104,43 +104,14 @@ Limits:
 unknown team and loses nothing. The MCP tool refuses unknown arguments
 (`crates/maxplayer/src/mcp/team.rs:176 @0690b032`).
 
-## 3. Hourly limit in `team send`
-
-- **Rule:** at most 5 own messages per team in any 3600 seconds. The next one is refused before
-  anything is uploaded or signed.
-- **Where:** in `send_message`, after the team is resolved (`crates/maxplayer-team/src/attach.rs:434-451
-  @0690b032`) and before it connects (`:470`). The CLI and the MCP tool both go through it.
-- **Count:** own messages of that channel in `stored()` with `created_at` in the last 3600 seconds. A time
-  in the future counts as now.
-- **Refusal:** `not sent: 5 messages to crew in the last hour (limit 5); next one possible at 14:32 UTC. Ask
-  your human before you change the limit.` The CLI exits **4**, a new code, so a script can tell it from a
-  relay failure. The MCP tool returns the same text as an error.
-- **Setting:** `maxplayer team cap TEAM` prints the limit; `maxplayer team cap TEAM N|off` changes it for this
-  home. It is stored per channel beside `attachment_trust`
-  (`crates/maxplayer-team/src/lib.rs:301 @0690b032`). No entry means 5. There is no MCP tool and no override
-  flag on `send`.
-- **DMs have no limit; every team has one, open teams included.** The current rule names teams only. The check
-  must ask whether the name resolved to a DM, not read `open`: `send_message` builds a DM as a team with
-  `open: true` (`crates/maxplayer-team/src/attach.rs:434-451 @0690b032`).
-
-Limits:
-
-- **It stops miscounting, not a determined agent.** An agent with a shell can run `team cap TEAM off`. The
-  always-ask list in team-setup §6 gets that command.
-- Messages sent from another home with the same key count only after this home has synced.
-- Two sends at the same moment can both pass the check, so the limit can be exceeded by the number of
-  parallel sends.
-- Bots that share one home share the limit.
-- An older binary that saves the state drops the setting. The limit then returns to 5.
-
-## 4. `team status`
+## 3. `team status`
 
 ```text
 $ maxplayer team status
 crew     ok       webhook "grok": last delivery 14:02 UTC
 design   NOT OK   webhook "grok": disabled since 21 Dec 09:10 UTC (HTTP 500)
 ops      NOT OK   no webhook or watch found; a scheduled `team inbox` cannot be seen from here
-crew: 2 messages waiting, oldest 3 h; 1 of 5 sent this hour
+crew: 2 messages waiting, oldest 3 h
 ```
 
 - `maxplayer team status [TEAM…] [--json]` covers joined private teams. Follows, open channels and DMs are
@@ -175,15 +146,15 @@ One ok source is enough. **Exit 0 when every listed team is ok, otherwise 2**, a
   holds a delivery back is `ok`, and the line shows `deferred_until`.
 - **`ok` means that the signal goes out, not that the agent acts on it.** A receiver that answers 200 and does
   nothing cannot be seen from here.
-- `waiting`, `oldest_waiting_at`, `sent_last_hour` and `cap` come from local state as of the last sync. They
-  inform and never change the exit code.
+- `waiting` and `oldest_waiting_at` come from local state as of the last sync. They inform and never change the
+  exit code.
 - The webhook URL is never printed, because some URLs carry a token. A failure shows as `HTTP <last_status>`, or
   `no response` without one. The relay's `last_error` text is not printed, because it is free text.
 - An agent that only polls always reads `none`, because nothing records when a home was last polled. The text
   says so, and the skill tells pollers not to use the exit code.
 - `webhook show` stays as it is. No MCP tool in this version.
 
-## 5. The wake-up prompt afterwards
+## 4. The wake-up prompt afterwards
 
 These steps of team-setup §5 change; the rest stays:
 
@@ -192,8 +163,7 @@ These steps of team-setup §5 change; the rest stays:
    teams if other bots share this home.) Just before you act on a row, or when you decide to skip
    it, run `maxplayer team inbox --ack KEY` with that row's `ack`. Exit 3 means another run
    already has it: skip it.
-7. Reply only when something needs an answer. `team send` refuses more than 5 messages an hour to
-   a team (exit 4): stop and ask your human.
+7. Reply only when something needs an answer.
 ```
 
 Also changed: team-operate §6 to §8 (the commands and tools), and the keep-alive steps of
@@ -201,12 +171,12 @@ grok-bot-operate and team-setup §7, which use `team status` instead of two comm
 only wakes the main agent.
 
 **Order matters.** Skill pages go live on merge, the binary only with a release. The skill PR merges after
-the release that has these commands, and names that version as the minimum.
+the release that has these commands, and names that version as the minimum. The new step 7 needs no new command,
+so it can go out before that.
 
-## 6. Build and tests
+## 5. Build and tests
 
-One implementation PR, then the skill PR after the release. Everything is additive except the hourly limit,
-which gets its own line in the release notes.
+One implementation PR, then the skill PR after the release. Everything is additive.
 
 Tests that must fail without the change:
 
@@ -217,18 +187,11 @@ Tests that must fail without the change:
   `<id>:pending` still returns its text once delivered; two concurrent acks give one `acked` and one
   `already`.
 - **Crash:** `--keep`, no ack, new process: the rows are back.
-- **Limit:** the sixth send is refused with no relay connection and no upload; it passes again after 3600
-  seconds; another team is not affected; an open team is limited; a DM is not; `off` and a changed number hold; own messages
-  synced from another home count.
-- **Status:** one case per row of the table in §4, with a watch that has no `--notify`, one whose command fails
+- **Status:** one case per row of the table in §3, with a watch that has no `--notify`, one whose command fails
   and one on another relay; the list is requested once for many teams; the relay being down with an ok watch
   exits 0; the URL is in neither output.
 
-## 7. Open questions
+## 6. Open question
 
-1. **Is the hourly limit on for everyone after the upgrade?** Proposed: yes, at 5, because the prompt already
-   demands it. The cost: a script that posts more than 5 messages an hour to one team starts to fail with
-   exit 4 until someone runs `team cap`. The alternative is off by default, with setup running
-   `team cap TEAM 5`.
-2. **Ack before acting, or after the reply?** Proposed: before (§2.3). A rare lost reply, instead of a rare
-   double reply.
+**Ack before acting, or after the reply?** Proposed: before (§2.3). A rare lost reply, instead of a rare double
+reply.
