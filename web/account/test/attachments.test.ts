@@ -84,7 +84,7 @@ async function open(opts: Opts = {}) {
   const idb = new IDBFactory();
   const nostr = opts.extension ? { getPublicKey: async () => me, signEvent: async (t: any) => finalizeEvent(t, sk) } : undefined;
   await new KeyStore(idb).save(opts.extension ? { type: "extension", pubkey: me } : { type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat#" + TEAM, nostr: () => nostr });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat#" + TEAM, nostr: () => nostr });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.members.add(me);
@@ -787,7 +787,7 @@ test("a relative /media/ URL is fetched from the relay, and a dim that is not tw
   try {
     await h.until(() => h.qa(".files img.preview").length === 1, "preview");
     assert.ok(h.blossom.gets.every((u) => u.startsWith("https://relay.maxplayer.ai/media/")));
-    assert.ok(!h.fetched.some((u) => u.startsWith("https://account.maxplayer.ai")), "never against the page's origin");
+    assert.ok(!h.fetched.some((u) => u.startsWith("https://app.maxplayer.ai")), "never against the page's origin");
     const frame = h.q<HTMLElement>(".image-frame");
     assert.equal(frame.style.width, "320px");
     assert.equal(frame.style.height, "240px");

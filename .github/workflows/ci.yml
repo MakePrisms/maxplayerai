@@ -220,7 +220,7 @@ jobs:
   # devDependencies (lockfile-pinned) before testing; web/network still declares zero npm
   # dependencies, so `npm test` runs directly. Kept as one job for both directories
   # since neither takes meaningfully long; split them if that changes. web/account (the
-  # account.maxplayer.ai page) is its own esbuild package like web/app, and its tests also read
+  # app.maxplayer.ai page) is its own esbuild package like web/app, and its tests also read
   # testdata/web-rules, the cases the Rust tests check (docs/specs/web-team-chat.md §7.1).
   web-tests:
     name: JS test suites (web/app, web/network, web/account)
@@ -236,6 +236,14 @@ jobs:
       - name: Test web/app
         working-directory: web/app
         run: npm ci && npm test
+      # Versioned skills: a PR that changes a published skill page must raise its version, or agents
+      # holding a copy of the old text (`maxplayer skill applied`) are never told it changed.
+      - name: Changed skill pages bump their version
+        if: github.event_name == 'pull_request'
+        working-directory: web/app
+        run: |
+          git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
+          node scripts/check-skill-versions.mjs FETCH_HEAD
       - name: Test web/network
         working-directory: web/network
         run: npm test
@@ -371,6 +379,8 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-maintenance'
+      # The maxplayer-deploy command (nix/deploy.nix), against stand-ins (nix/tests/deploy.sh).
+      - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-deploy'
 
   # The email registration service (crates/maxplayer-registration; spec: email signup v2.12). Its
   # OWN cargo workspace with its own Cargo.lock, like the mint sidecar, so axum/sqlx

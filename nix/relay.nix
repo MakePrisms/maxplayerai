@@ -66,9 +66,14 @@ let
     BUZZ_OPEN_READ = lib.boolToString cfg.openRead;
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
+    MAXPLAYER_SCOPED_PROFILE_SEARCH = lib.boolToString cfg.scopedProfileSearch;
     MAXPLAYER_WEBHOOKS = lib.boolToString cfg.webhooks;
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
+  }
+  // lib.optionalAttrs (cfg.pushGatewayDeliveryUrl != null) {
+    BUZZ_PUSH_ENABLED = "true";
+    BUZZ_PUSH_GATEWAY_DELIVERY_URL = cfg.pushGatewayDeliveryUrl;
   }
   // lib.optionalAttrs (cfg.ownerPubkey != null) { RELAY_OWNER_PUBKEY = cfg.ownerPubkey; }
   // lib.optionalAttrs (cfg.maintenanceFlag != null) { MAXPLAYER_MAINTENANCE_FLAG = cfg.maintenanceFlag; };
@@ -268,6 +273,22 @@ in
         window is announced, else "restarting: the relay is restarting; …"), then closes with 1012 as
         before. The relay only reads it; the file must stay world-readable. Wires
         MAXPLAYER_MAINTENANCE_FLAG. null sends no notice.
+      '';
+    };
+
+    pushGatewayDeliveryUrl = lib.mkOption {
+      type = lib.types.nullOr (lib.types.strMatching "https://[^/@?#[:space:]]+/v1/deliveries(/apns)?");
+      default = null;
+      description = "Exact HTTPS delivery URL for NIP-PL mobile push. Leave null to keep relay push disabled.";
+    };
+
+    scopedProfileSearch = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Limit `POST /profiles/search` (the Buzz apps' @ and Add members lists) to sellers with a
+        heartbeat in the last 7 days and people who share a private channel or DM with the caller.
+        Off searches every profile on the relay. Wires MAXPLAYER_SCOPED_PROFILE_SEARCH.
       '';
     };
 

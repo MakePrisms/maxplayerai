@@ -1016,7 +1016,8 @@ pub fn prompt_session_section() -> String {
         "This job is a session: the buyer may send follow-ups after you deliver. If you need an \
          answer from the buyer before you can continue, end your final message with a line that \
          begins `{NEEDS_INPUT_MARKER}` followed by your question; the turn then ends and the buyer \
-         replies in the next turn."
+         replies in the next turn. On follow-ups, avoid unsupported \
+         binaries, symlinks or submodules: there is no follow-up override."
     )
 }
 

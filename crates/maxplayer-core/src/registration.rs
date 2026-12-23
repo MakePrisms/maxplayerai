@@ -166,6 +166,8 @@ pub const PATH_MARKETING: &str = "/marketing";
 pub const PATH_TEAM_INVITE: &str = "/team/invite";
 pub const PATH_TEAM_JOIN: &str = "/team/join";
 pub const PATH_TEAM_REVOKE: &str = "/team/revoke";
+/// `maxplayer report` (docs/specs/maxplayer-report.md §6): file one bug report, signed by a linked key.
+pub const PATH_REPORT: &str = "/report";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -272,6 +274,12 @@ pub struct TeamJoined {
 pub struct TeamRevoked {
     pub revoked: u64,
     pub channel: String,
+}
+
+/// `POST /report`: the id of the stored report (`rpt_<ulid>`), which the user can quote to us.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct ReportFiled {
+    pub id: String,
 }
 
 /// A refusal the service answered with its `{error, message}` body.
@@ -422,9 +430,20 @@ pub fn plain_message_for(api: &ApiError, link: &str) -> String {
         "email_send_failed" => {
             "The registration service could not send the code email. Try again later.".to_owned()
         }
-        "not_registered" => {
+        "not_registered" | "not_linked" => {
             format!("This key is not linked to an email yet. Run `{link}` first.")
         }
+        "report_too_large" | "payload_too_large" => "The report is too large for the \
+             registration service (64 KiB at most). Leave out --include-job-content and try again."
+            .to_owned(),
+        "reports_disabled" => "Bug reports are not enabled on this registration service yet; \
+             nothing was sent."
+            .to_owned(),
+        "invalid_report" => format!(
+            "The registration service did not accept this report ({}). Update maxplayer and try \
+             again.",
+            api.code
+        ),
         "invite_expired" => "This invite link has expired. Ask a team member for a new one \
              (`maxplayer team invite <team> --link`)."
             .to_owned(),
@@ -739,6 +758,15 @@ impl RegistrationClient {
             PATH_TEAM_REVOKE,
             Some(&serde_json::json!({ "channel": channel })),
         )
+    }
+
+    /// `maxplayer report` (docs/specs/maxplayer-report.md §6): send one already-redacted payload the
+    /// user approved. The service refuses an unlinked key (`not_linked`) and answers `{id}`.
+    pub fn file_report(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<ReportFiled, RegistrationError> {
+        self.send("POST", PATH_REPORT, Some(payload))
     }
 
     fn send<T: serde::de::DeserializeOwned>(

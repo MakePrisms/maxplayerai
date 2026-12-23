@@ -342,6 +342,9 @@ pub struct Config {
     /// MAXPLAYER: serve team repositories, named after a private Buzz channel (default false).
     /// Off denies them; a team-shaped name never falls through to public hosting.
     pub team_repos: bool,
+    /// MAXPLAYER: limit `POST /profiles/search` to recent sellers and people who share a private
+    /// channel or DM with the caller (default false). Set via `MAXPLAYER_SCOPED_PROFILE_SEARCH=true`.
+    pub maxplayer_scoped_profile_search: bool,
     /// MAXPLAYER: outgoing agent webhooks (default false). Set via `MAXPLAYER_WEBHOOKS=true`.
     pub maxplayer_webhooks: bool,
     /// MAXPLAYER: let webhooks use `http` to a loopback address. Local tests only (default false).
@@ -1022,6 +1025,9 @@ impl Config {
                 .unwrap_or_else(|_| maxplayer_private_protocol::DEFAULT_SERVICE_PUBKEY.into()),
         );
         let team_repos = std::env::var("MAXPLAYER_TEAM_REPOS")
+            .map(|v| v == "true" || v == "1")
+            .unwrap_or(false);
+        let maxplayer_scoped_profile_search = std::env::var("MAXPLAYER_SCOPED_PROFILE_SEARCH")
             .map(|v| v == "true" || v == "1")
             .unwrap_or(false);
         let maxplayer_webhooks = std::env::var("MAXPLAYER_WEBHOOKS")
@@ -1776,6 +1782,7 @@ impl Config {
             private_job_repos,
             private_service_pubkey,
             team_repos,
+            maxplayer_scoped_profile_search,
             maxplayer_webhooks,
             maxplayer_webhooks_allow_http_loopback,
             maxplayer_webhooks_test_routine_cap,
@@ -2163,13 +2170,15 @@ mod tests {
     #[test]
     fn private_defaults_and_explicit_overrides() {
         let _guard = ENV_MUTEX.lock().unwrap();
-        let names = ["MAXPLAYER_PRIVATE_JOB_REPOS", "MAXPLAYER_PRIVATE_SERVICE_PUBKEY", "MAXPLAYER_TEAM_REPOS"];
+        let names = ["MAXPLAYER_PRIVATE_JOB_REPOS", "MAXPLAYER_PRIVATE_SERVICE_PUBKEY", "MAXPLAYER_TEAM_REPOS",
+            "MAXPLAYER_SCOPED_PROFILE_SEARCH"];
         let saved = names.map(|name| std::env::var_os(name));
         for name in names { std::env::remove_var(name); }
         let default = Config::from_env();
         std::env::set_var(names[0], "false");
         std::env::set_var(names[1], "custom-service");
         std::env::set_var(names[2], "true");
+        std::env::set_var(names[3], "true");
         let custom = Config::from_env();
         for (name, value) in names.into_iter().zip(saved) {
             match value {
@@ -2180,11 +2189,13 @@ mod tests {
         let default = default.unwrap();
         assert!(default.private_job_repos);
         assert!(!default.team_repos, "teams are off unless enabled");
+        assert!(!default.maxplayer_scoped_profile_search);
         assert_eq!(default.private_service_pubkey.as_deref(),
             Some(maxplayer_private_protocol::DEFAULT_SERVICE_PUBKEY));
         let custom = custom.unwrap();
         assert!(!custom.private_job_repos);
         assert!(custom.team_repos);
+        assert!(custom.maxplayer_scoped_profile_search);
         assert_eq!(custom.private_service_pubkey.as_deref(), Some("custom-service"));
     }
 

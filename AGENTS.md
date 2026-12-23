@@ -39,7 +39,7 @@ with plain `wallet`.
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
 Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, twelve team tools, five webhook tools and `wallet_pending`; `reply` comes with
+`extract_delivery`, twelve team tools, five webhook tools, `report` and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 
@@ -61,6 +61,11 @@ only to pick the claim by hand. Wallet and profile
 operations live on the `maxplayer` CLI, outside MCP; the one exception is the read-only
 `wallet_pending` tool (every `wallet` build, listed last), which is `maxplayer wallet pending --json`:
 sent tokens whose proofs are still `PENDING_SPENT` here, with their NUT-07 state at the mint.
+
+Bug reports (spec `docs/specs/maxplayer-report.md`, PR #1676): `report` (CLI
+`maxplayer report`) sends a redacted report to the maxplayer team. Without `confirm: true` it only
+returns the preview; the agent confirms only after its human said yes. Unexpected tool and command
+errors go to `<home>/errors.jsonl`, and an error result may end with one line offering a report.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
 lists twelve team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,

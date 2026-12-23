@@ -6,6 +6,7 @@ CREATE TABLE channel_members (
     channel_id  UUID NOT NULL,
     pubkey      BYTEA NOT NULL,
     role        member_role NOT NULL DEFAULT 'member',
+    last_rejoined_at TIMESTAMPTZ,
     joined_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     invited_by  BYTEA,
     removed_at  TIMESTAMPTZ,

@@ -1522,6 +1522,69 @@ fn content_database_rejects_symlink_without_touching_target() {
 }
 
 
+/// #1660: lifecycle content is wrapped to every participant, its author included, so a seat
+/// reads its own messages back from the relay. Those echoes must not use the seat's own
+/// per-author quota: 128 of them used to fill it, and every later echo was refused (and logged).
+#[cfg(feature = "wallet")]
+#[test]
+fn own_echoes_use_no_unbound_inbox_quota() {
+    let mut db = store::ContentStore::in_memory().unwrap();
+    let me = keys(1).public_key().to_hex();
+    let mut sent = Vec::new();
+    for n in 0..200u32 {
+        let mut b = body();
+        b.message_id = format!("{n:064x}");
+        let p = PreparedContent::new(b).unwrap();
+        db.enqueue(&p, &binding(&p)).unwrap();
+        for id in p.body().recipients.clone() {
+            db.relay_accepted(&p.body().job_id, &p.body().message_id, &id).unwrap();
+        }
+        assert!(!db.stage(&p, &me, 100).unwrap(), "own echo {n} is not new");
+        assert!(!db.stage_untrusted(&p, &me, 100).unwrap(), "own echo {n} via backfill");
+        assert!(db.staged(&me, &p.body().job_id, &p.body().message_id, 100).unwrap().is_none());
+        sent.push(p);
+    }
+    // The seat's own slot is still empty: a fresh message it does NOT hold (lost local copy)
+    // stages, and so would 127 more.
+    let mut b = body();
+    b.message_id = random_id().unwrap();
+    let lost = PreparedContent::new(b).unwrap();
+    assert!(db.stage(&lost, &me, 100).unwrap(), "a copy this seat no longer holds still stages");
+    assert!(db.staged(&me, &lost.body().job_id, &lost.body().message_id, 100).unwrap().is_some());
+    // Another author's messages to this seat still count against that author, as before.
+    let mut b = body();
+    b.author = keys(2).public_key().to_hex();
+    let theirs = PreparedContent::new(b).unwrap();
+    assert!(db.stage(&theirs, &me, 100).unwrap());
+    // A different envelope under an id this seat authored is never skipped as "ours".
+    let mut b = sent[0].body().clone();
+    b.text = "not what I sent".into();
+    let forged = PreparedContent::new(b).unwrap();
+    assert!(db.stage(&forged, &me, 100).unwrap(), "only an identical copy is skipped");
+    // Prepared but never enqueued (crash before the outbox write): authored() still holds it,
+    // through content_prepared, so its echo is not new either.
+    let mut b = body();
+    b.message_id = random_id().unwrap();
+    let prepared = db.prepare_once("own-echo-prepared-only", b).unwrap();
+    assert!(!db.stage(&prepared, &me, 100).unwrap(), "a prepared-only echo is not new");
+    assert!(db.staged(&me, &prepared.body().job_id, &prepared.body().message_id, 100).unwrap().is_none());
+}
+
+#[cfg(feature = "wallet")]
+#[test]
+fn admission_refusals_are_only_the_bounded_inbox_errors() {
+    for refusal in [
+        "conflicting pending logical content id",
+        "conflicting logical content id",
+        "pending content inbox full",
+    ] {
+        assert!(store::is_admission_refusal(&Error(refusal)), "{refusal}");
+    }
+    for fault in ["content database failure", "not a content recipient", "content outbox full"] {
+        assert!(!store::is_admission_refusal(&Error(fault)), "{fault}");
+    }
+}
+
 #[cfg(feature = "wallet")]
 #[test]
 fn unbound_inbox_conflicts_and_sender_quota_do_not_abort_other_authors() {

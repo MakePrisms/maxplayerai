@@ -70,6 +70,15 @@ fn pid_of(path: &Path) -> i32 {
         .expect("pid")
 }
 
+/// The pid the child has recorded so far, or `None` while it has not finished writing it.
+///
+/// For polling a child that may still be starting. `echo $$ > file` creates the file before it
+/// writes the digits, so for a moment the file exists and is empty; [`pid_of`] would panic on that.
+/// Use [`pid_of`] once the child has said hello: by then the pid was written.
+fn recorded_pid(path: &Path) -> Option<i32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
 struct Token(Arc<AtomicBool>);
 
 impl Drop for Token {
@@ -161,7 +170,7 @@ async fn a_revocation_while_the_child_works_stops_it_long_before_the_deadline() 
         let pidfile = pidfile.clone();
         tokio::spawn(async move {
             loop {
-                if pidfile.exists() && alive(pid_of(&pidfile)) {
+                if recorded_pid(&pidfile).is_some_and(alive) {
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;

@@ -34,7 +34,7 @@ pub mod session_gc;
 pub mod shutdown;
 pub mod signer;
 pub mod store;
-pub(crate) mod stored_read;
+pub mod stored_read;
 pub mod wallet_actor;
 
 use std::time::{SystemTime, UNIX_EPOCH};

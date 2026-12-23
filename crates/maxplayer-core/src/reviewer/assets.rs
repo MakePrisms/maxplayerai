@@ -1,4 +1,4 @@
-//! Screening one team attachment (`docs/specs/team-attachment-send-fetch.md` §5.4): decide by
+//! Shared Git blob and Teams media screening. For a team attachment (`docs/specs/team-attachment-send-fetch.md` §5.4): decide by
 //! type and size before downloading, download the blob from the configured relay with the
 //! reviewer's own strict Blossom auth, verify it, then screen it by type:
 //! - images: up to 4 frames, prepared within TypeSafe's limits, sent as `multipart/form-data`;
@@ -37,6 +37,7 @@ const PDF_INFLATE_BUDGET: u64 = 256 * 1024 * 1024;
 /// problem.
 pub(super) fn error_code(code: &str) -> String {
     match code {
+        "pdf_encryption" => "unsupported_input".into(),
         "invalid_subject" | "unsupported_input" | "input_too_large" | "input_integrity"
         | "input_unavailable" | "provider_unavailable" | "provider_rejected" | "provider_timeout"
         | "invalid_response" | "provider_model_changed" => code.into(),
@@ -53,7 +54,11 @@ enum Route {
 
 /// Step 1: the screening path and its cap, from `m` and `size` alone.
 fn route(imeta: &Imeta) -> Result<Route, &'static str> {
-    let (route, cap) = match imeta.mime.as_str() {
+    bounded_route(&imeta.mime, imeta.size)
+}
+
+fn bounded_route(mime: &str, size: u64) -> Result<Route, &'static str> {
+    let (route, cap) = match mime {
         "image/png" | "image/jpeg" | "image/gif" | "image/webp" => (Route::Image, IMAGE_CAP),
         "application/pdf" => (Route::Pdf, PDF_CAP),
         // The relay stores un-sniffable files (text, source, CSV, JSON) as octet-stream.
@@ -61,7 +66,7 @@ fn route(imeta: &Imeta) -> Result<Route, &'static str> {
         m if m.starts_with("text/") => (Route::Text, TEXT_CAP),
         _ => return Err("unsupported_input"),
     };
-    if imeta.size > cap {
+    if size > cap {
         return Err("input_too_large");
     }
     Ok(route)
@@ -75,6 +80,7 @@ pub(super) struct Frame {
 }
 
 #[derive(Default)]
+#[derive(Debug)]
 struct Prepared {
     text: Option<String>,
     frames: Vec<Frame>,
@@ -113,36 +119,76 @@ pub(super) async fn screen(
     })
     .await
     .map_err(|_| "input_unavailable")??;
-    let mut worst: Option<(Review, String)> = None;
-    let mut take = |result: (Review, String)| -> Result<(), String> {
-        match &mut worst {
-            Some((w, model)) => {
-                if *model != result.1 {
-                    return Err("provider_model_changed".into());
-                }
-                if result.0.results[0].probabilities["unsafe"] > w.results[0].probabilities["unsafe"] {
-                    *w = result.0;
-                }
-            }
-            None => worst = Some(result),
-        }
-        Ok(())
-    };
-    let mut provider_calls = 0usize;
     let frames = prepared.frames.len();
-    if let Some(text) = prepared.text {
-        let plan = text_plan(&context, subject, text, &config.model, std_deadline).await?;
-        take(plan.classify(provider, subject, deadline).await?)?;
-        provider_calls += 1;
-    }
-    for batch in pack(&prepared.frames) {
-        let (content_type, body) = image_request(&context, batch, &config.model)?;
-        take(provider.classify_images_until(subject, &body, &content_type, deadline).await?)?;
-        provider_calls += 1;
-    }
-    // Nothing that could be screened (an animation without frames): unreadable, not retryable.
+    let provider_calls = usize::from(prepared.text.is_some()) + pack(&prepared.frames).len();
+    let result = Media { context, prepared }.classify(provider, subject, &config.model, deadline).await?;
     crate::opline!("reviewer: attachment screened x={x} frames={frames} provider_calls={provider_calls}");
-    worst.ok_or_else(|| "unsupported_input".into())
+    Ok(result)
+}
+
+#[derive(Debug)]
+pub(super) struct Media {
+    context: Value,
+    prepared: Prepared,
+}
+
+pub(super) fn git_mime(bytes: &[u8]) -> Option<String> {
+    match ta::classify(&bytes[..bytes.len().min(ta::SNIFF_BYTES)]) {
+        Sniff::Accepted { class: Class::Image, mime } => Some(mime),
+        Sniff::Accepted { mime, .. } if mime == "application/pdf" => Some(mime),
+        _ => None,
+    }
+}
+
+impl Media {
+    // Called on the Git snapshot blocking worker. Never turn decode failure into
+    // an opaque asset the buyer can implicitly trust.
+    pub(super) fn git(bytes: &[u8], mime: &str, context: Value, deadline: std::time::Instant) -> Result<Self, String> {
+        let route = bounded_route(mime, bytes.len() as u64)?;
+        let prepared = std::panic::catch_unwind(|| prepare_bytes(route, bytes, mime, deadline))
+            .map_err(|_| "unsupported_input")??;
+        Ok(Self { context, prepared })
+    }
+
+    pub(super) fn size(&self) -> usize {
+        self.prepared.text.as_ref().map_or(0, String::len)
+            + self.prepared.frames.iter().map(|f| f.bytes.len()).sum::<usize>()
+    }
+
+    // Bind canonical content, not random multipart boundaries or image handles.
+    pub(super) fn manifest(&self) -> Value {
+        json!({"text":self.prepared.text.as_ref().map(|s| input_digest(s.as_bytes())),
+               "frames":self.prepared.frames.iter().map(|f| (f.mime, input_digest(&f.bytes))).collect::<Vec<_>>()})
+    }
+
+    pub(super) async fn classify(&self, provider: &TypeSafe, subject: &Subject, model: &str, deadline: tokio::time::Instant) -> Result<(Review, String), String> {
+        let mut worst = None;
+        if let Some(text) = &self.prepared.text {
+            let plan = text_plan(&self.context, subject, text.clone(), model, deadline.into_std()).await?;
+            take(&mut worst, plan.classify_text(provider, subject, deadline).await?)?;
+        }
+        for batch in pack(&self.prepared.frames) {
+            let (content_type, body) = image_request(&self.context, batch, model)?;
+            take(&mut worst, provider.classify_images_until(subject, &body, &content_type, deadline).await?)?;
+        }
+        worst.ok_or_else(|| "unsupported_input".into())
+    }
+}
+
+/// Conservative max across text batches, files and frames from one model only.
+pub(super) fn take(worst: &mut Option<(Review, String)>, result: (Review, String)) -> Result<(), String> {
+    match worst {
+        Some((w, model)) => {
+            if *model != result.1 {
+                return Err("provider_model_changed".into());
+            }
+            if result.0.results[0].probabilities["unsafe"] > w.results[0].probabilities["unsafe"] {
+                *w = result.0;
+            }
+        }
+        None => *worst = Some(result),
+    }
+    Ok(())
 }
 
 /// Worker tests serve media from a local fixture instead of the test relay's origin.
@@ -231,14 +277,18 @@ fn sniff_matches(head: &[u8], mime: &str) -> bool {
 fn prepare(route: Route, mut file: std::fs::File, mime: &str, deadline: std::time::Instant) -> Result<Prepared, String> {
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes).map_err(|_| "input_unavailable")?;
+    prepare_bytes(route, &bytes, mime, deadline)
+}
+
+fn prepare_bytes(route: Route, bytes: &[u8], mime: &str, deadline: std::time::Instant) -> Result<Prepared, String> {
     match route {
-        Route::Image => Ok(Prepared { text: None, frames: image_frames(&bytes, mime, deadline)? }),
-        Route::Pdf => pdf(&bytes, deadline),
+        Route::Image => Ok(Prepared { text: None, frames: image_frames(bytes, mime, deadline)? }),
+        Route::Pdf => pdf(bytes, deadline),
         Route::Text => {
             if bytes.contains(&0) {
                 return Err("unsupported_input".into());
             }
-            let text = String::from_utf8(bytes).map_err(|_| "unsupported_input")?;
+            let text = std::str::from_utf8(bytes).map_err(|_| "unsupported_input")?.to_owned();
             Ok(Prepared { text: Some(text), frames: vec![] })
         }
     }
@@ -572,6 +622,9 @@ fn pdf_names(bytes: &[u8]) -> Result<(), String> {
     let mut at = 0;
     while let Some(found) = bytes[at..].iter().position(|b| *b == b'/') {
         let (name, next) = pdf_name(bytes, at + found + 1);
+        if name == b"Encrypt" {
+            return Err("pdf_encryption".into());
+        }
         if PDF_REFUSED_NAMES.contains(&name.as_slice()) {
             return Err("unsupported_input".into());
         }
@@ -675,7 +728,7 @@ fn pdf(bytes: &[u8], deadline: std::time::Instant) -> Result<Prepared, String> {
     let doc = Document::load_mem(bytes).map_err(|_| "unsupported_input")?;
     // Encryption is refused (§5.4); the raw check above already did, this is the parser's view.
     if doc.is_encrypted() || doc.was_encrypted() {
-        return Err("unsupported_input".into());
+        return Err("pdf_encryption".into());
     }
     // An inline image in a page's content cannot be screened like an image XObject: fail closed.
     for page in doc.get_pages().into_values() {
@@ -807,10 +860,10 @@ fn pdf_image(doc: &pdf_extract::Document, stream: &pdf_extract::Stream) -> Resul
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    fn png(w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    pub(in crate::reviewer) fn png(w: u32, h: u32, alpha: bool) -> Vec<u8> {
         let mut out = Vec::new();
         let image = if alpha {
             DynamicImage::ImageRgba8(::image::RgbaImage::from_pixel(w, h, ::image::Rgba([10, 20, 30, 0])))
@@ -934,7 +987,7 @@ mod tests {
     }
 
     /// A PDF built with lopdf: visible text, render mode 3, white text, an annotation, a title.
-    fn hidden_text_pdf(with_jpeg: bool) -> Vec<u8> {
+    pub(in crate::reviewer) fn hidden_text_pdf(with_jpeg: bool) -> Vec<u8> {
         use pdf_extract::{Document, Object, Stream, dictionary};
         use pdf_extract::content::{Content, Operation};
         let mut doc = Document::with_version("1.5");
@@ -1049,9 +1102,9 @@ mod tests {
         let ok = |b: &[u8]| pdf_names(b);
         assert!(ok(b"<< /Filter /FlateDecode /Length 3 >>").is_ok());
         assert!(ok(b"<< /Filter [ /FlateDecode ] >>").is_ok());
+        assert_eq!(ok(b"trailer << /Encrypt 5 0 R >>"), Err("pdf_encryption".into()));
         for bad in [
-            &b"trailer << /Encrypt 5 0 R >>"[..],
-            b"<< /Filter /LZWDecode >>",
+            &b"<< /Filter /LZWDecode >>"[..],
             b"<< /Filter /LZW#44ecode >>",
             b"<< /Filter /ASCII85Decode >>",
             b"<< /Filter [/ASCII85Decode /FlateDecode] >>",

@@ -73,6 +73,11 @@
     # `SELECT count(*) FROM private_job_repositories WHERE job_id ~ '0{32}$'` returns 0.
     teamRepos = true;
     webhooks = true;
+    # Marketplace accounts share the profile directory; keep strangers out of the Buzz apps' @ list.
+    scopedProfileSearch = true;
+    # The public Buzz gateway still requires this path; /v1/deliveries can drop wakes.
+    # https://github.com/block/buzz/blob/main/docs/push-gateway-deployment.md#relay-configuration
+    pushGatewayDeliveryUrl = "https://push.buzz.xyz/v1/deliveries/apns";
     # Graceful shutdown tells connected clients first, naming an announced maintenance window.
     maintenanceFlag = "${config.services.maxplayer.maintenance.stateDir}/active.json";
 
@@ -146,6 +151,11 @@
     # Team invite links (#1360). Secret generated on this box by Josip, 2026-11-21; its pubkey
     # 632471e9… is maxplayer_team::INVITE_PUBKEY and was made a relay member (owner kind 9030).
     inviteKeyFile = "/var/lib/secrets/maxplayer-team-invite-key";
+    # `maxplayer report` triage (docs/specs/maxplayer-report.md §6-§7): the keys allowed to list filed
+    # reports and set their status. d9485b95… is maxie's dedicated triage key (generated on the maxie
+    # VPS 2026-12-18, used only by the report-fetch automation; not the buyer key). Empty = the triage
+    # routes answer 503 while filing still works.
+    settings.reports.triage_pubkeys = [ "d9485b9539b1b78c2fb9fabe11452b38d77d4465344e5397c828c992733f64f0" ];
   };
 
   # The relay binds 127.0.0.1:3000 (loopback, no public bind), so something must terminate TLS and proxy
@@ -220,6 +230,33 @@
   services.maxplayer.maintenance = {
     enable = true;
     virtualHost = "relay.maxplayer.ai";
+  };
+
+  # `maxplayer-deploy relay-vN` (nix/deploy.nix): the whole deploy in one command. Runbook: docs/DEPLOYMENT.md.
+  services.maxplayer.deploy = {
+    enable = true;
+    host = "relay.maxplayer.ai";
+    healthPaths = [
+      "/health"
+      "/account/health"
+    ];
+    services = [
+      "buzz-relay.service"
+      "maxplayer-reviewer.service"
+      "maxplayer-registration.service"
+      "nginx.service"
+    ];
+    backupUnits = [
+      "buzz-relay-backup.service"
+    ]
+    ++ map (
+      d: "buzz-relay-backup-${d.database}.service"
+    ) config.services.maxplayer.relay.backup.extraDatabases;
+    # Every database whose service applies migrations at start.
+    migrations = {
+      buzz = ../crates/buzz/migrations;
+      maxplayer_registration = ../crates/maxplayer-registration/migrations;
+    };
   };
 
   security.acme = {

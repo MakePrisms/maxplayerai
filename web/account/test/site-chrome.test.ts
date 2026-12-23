@@ -1,5 +1,5 @@
 /**
- * account.maxplayer.ai wears the nav and footer of www.maxplayer.ai. This origin loads nothing from www (CSP), so
+ * app.maxplayer.ai wears the nav and footer of www.maxplayer.ai. This origin loads nothing from www (CSP), so
  * the markup is a copy; these checks fail when www's nav or footer links change and this copy does not, and
  * check the phone-size menu the copy needs.
  */
@@ -106,7 +106,7 @@ test("the stylesheet's fonts are served from this origin", () => {
 });
 
 test("the phone-size menu opens from its button and closes on a link, a tap outside or Escape", () => {
-  const window = new Window({ url: "https://account.maxplayer.ai/" });
+  const window = new Window({ url: "https://app.maxplayer.ai/" });
   const doc = window.document as unknown as Document;
   const body = account("index.html").match(/<body>([\s\S]*)<\/body>/)![1]!.replace(/<script[^>]*><\/script>/g, "");
   doc.body.innerHTML = body;

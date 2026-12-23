@@ -137,6 +137,9 @@ fn attachment_verdict(reviewer: &Keys, subject: &maxplayer_core::review::Subject
         input_sha256: input.into(),
         status: status.into(),
         results,
+        file_issue: None,
+        asset_coverage: None,
+        unscreened_paths: vec![],
         error_code,
     };
     let draft = maxplayer_core::review::review_draft(&verdict).unwrap();

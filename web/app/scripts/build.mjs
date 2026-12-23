@@ -43,6 +43,7 @@ const options = {
   bundle: true,
   define: {
     CONFIGURED_RELAY_URL: JSON.stringify(relay),
+    BUZZ_ENABLED: String(process.env.VERCEL_ENV === "production" && process.env.BUZZ_ENABLED === "1" && /^[0-9a-f]{64}$/.test(process.env.BUZZ_RELAY_SECRET ?? "")),
     WEB_ANALYTICS_ENABLED: String(process.env.VERCEL_ENV === "production"),
   },
   minify: true,

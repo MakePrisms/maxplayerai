@@ -257,6 +257,7 @@ impl ChannelMembershipLocks<'_> {
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'member'::member_role, $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+                last_rejoined_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.last_rejoined_at END,
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
@@ -1072,6 +1073,7 @@ async fn put_members_on(
             SELECT $1, $2, t.pubkey, t.role::member_role, $5
             FROM UNNEST($3::bytea[], $4::text[]) AS t(pubkey, role)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+                last_rejoined_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.last_rejoined_at END,
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
@@ -1092,6 +1094,16 @@ async fn put_members_on(
         }
     }
 
+    if private && channel.channel_type == "stream" && channel.ttl_seconds.is_none() {
+        let joined: Vec<_> = targets.iter().zip(&decided)
+            .filter(|(_, decision)| matches!(decision, Ok((None, _))))
+            .map(|(target, _)| target.pubkey.to_vec())
+            .collect();
+        if !joined.is_empty() {
+            seed_push_defaults(tx, channel_id, &joined).await?;
+        }
+    }
+
     Ok(targets
         .iter()
         .zip(decided)
@@ -1103,6 +1115,41 @@ async fn put_members_on(
             Ok(PutMemberResult { member, prior_role })
         })
         .collect())
+}
+
+/// Snapshot the device preference in the membership transaction. Lock in
+/// generation order against settings edits and invalidate stale client writes
+/// (including an older tab trying to initialize a new team to "all").
+pub(super) async fn seed_push_defaults(
+    tx: &mut AdmittedTx,
+    channel_id: Uuid,
+    owners: &[Vec<u8>],
+) -> Result<()> {
+    let community_id = tx.community();
+    sqlx::query(
+        r#"
+        WITH devices AS MATERIALIZED (
+            SELECT d.generation, d.owner, d.default_mode
+            FROM web_push_devices d
+            WHERE d.community_id=$1 AND d.owner=ANY($3::bytea[]) AND d.active
+            ORDER BY d.generation FOR UPDATE OF d
+        ), seeded AS (
+            INSERT INTO web_push_teams(community_id,generation,owner,team,mode)
+            SELECT $1,generation,owner,$2,default_mode FROM devices
+            ON CONFLICT (community_id,generation,team) DO UPDATE
+                SET mode=excluded.mode, updated_at=clock_timestamp()
+            RETURNING generation
+        )
+        UPDATE web_push_devices d SET revision=d.revision+1
+        FROM seeded WHERE d.community_id=$1 AND d.generation=seeded.generation
+        "#,
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(owners)
+    .execute(tx.conn())
+    .await?;
+    Ok(())
 }
 
 /// The client-visible reason for a [`buzz_core::channel::MemberPutDenial`].

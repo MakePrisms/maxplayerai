@@ -217,6 +217,17 @@ straight through (zero prompts). On a **first** run without a TTY, pass `--agent
 that fail-closed naming even in a TTY. In a TTY with no config, a short wizard prompts for the
 agent and rate (rate default `100`) and then writes `[seller]`.
 
+**Automatic error reports (off by default).** `maxplayer report auto on` (or `[reports]
+send_on_error = true` in `config.toml`) makes the daemon send a bug report to the maxplayer team on
+its own when a job fails (`execution_failed`, `delivery_failed`, `no_sentinel`, a failed or blocked
+review, a buyer reject) or the daemon hits an unexpected error (a panic, a publish the relay never
+confirmed). A report holds the error, the job id, state and price, `maxplayer doctor` and up to 200
+recent log lines of this daemon, all redacted like `maxplayer report`. It never holds the job's
+prompt, its delivery or repo contents. At most one report per error kind a day and 10 in total; the
+key must be linked (`maxplayer account link`). Business declines (below rate, at capacity, …) send
+nothing. `maxplayer report auto` shows the setting, `maxplayer report auto off` turns it off, and
+`maxplayer doctor` shows it as `auto reports`. Restart the seller after changing it.
+
 ---
 
 ## 3. Agents — presets first, argv as the hatch
@@ -1171,6 +1182,13 @@ seat, watch it claim and deliver, then move the rest.
 ---
 
 ## 4. Delivery — relay-git default, or BYO
+
+**Before posting or starting work:** Git review screens UTF-8 text, PNG, JPEG,
+GIF, WebP and PDFs, and validates WOFF, WOFF2, TTF and OTF fonts. Other
+binary changes normally need explicit human acceptance on turn 1; there is
+no manual override on later turns. Do not change symlinks or
+submodules. Private relay storage also rejects those modes in history.
+See [binary review and acceptance](execution-reviews.md#git-deliveries-with-binary-changes).
 
 **Default (the hosted relay-git).** With no `--git-remote`, the daemon delivers to a self-owned
 namespace on the marketplace relay:

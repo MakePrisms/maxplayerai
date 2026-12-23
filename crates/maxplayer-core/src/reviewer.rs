@@ -2,9 +2,11 @@
 //! Git objects are fetched from the configured relay into disposable bare repositories.
 //! No checkout, hooks, builds or arbitrary-URL fetches. Private review inputs and
 //! results travel only through authenticated recipient-encrypted messages.
-mod attachments;
+mod assets;
 mod batches;
 mod diff;
+mod fonts;
+pub mod malware;
 use batches::Plan;
 use std::sync::Arc;
 use crate::gateway::{MAXPLAYER_TAG, TagSpec};
@@ -26,6 +28,9 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct ServiceConfig {
     pub relay: String,
+    /// A local operator switch. Never inferred from the presence of a socket.
+    #[serde(default)]
+    pub delivery_malware: malware::Settings,
     pub signer_file: PathBuf,
     pub provider_key_file: PathBuf,
     pub database: PathBuf,
@@ -260,6 +265,9 @@ fn parse_response(
             label: answer["choice"].as_str().ok_or("invalid_response")?.into(),
             probabilities,
         }],
+        file_issue: None,
+        asset_coverage: None,
+        unscreened_paths: vec![],
         error_code: None,
     };
     review.decision(subject, 500_000)?;
@@ -300,7 +308,7 @@ pub fn validate_request(request: &Event, reviewer: &PublicKey) -> Result<Subject
 }
 
 /// Signature, kind, size and tag bindings — everything except freshness.
-fn validate_request_content(request: &Event, reviewer: &PublicKey) -> Result<Subject, String> {
+pub(crate) fn validate_request_content(request: &Event, reviewer: &PublicKey) -> Result<Subject, String> {
     request.verify().map_err(|_| "invalid_request")?;
     if request.kind != Kind::Custom(REVIEW_REQUEST_KIND) || request.content.len() > 60 * 1024 {
         return Err("invalid_request".into());
@@ -316,7 +324,15 @@ fn validate_request_content(request: &Event, reviewer: &PublicKey) -> Result<Sub
         if is_team(&subject) { return Err("invalid_request".into()); }
         subject
     };
-    let expected = request_draft(&subject, &reviewer.to_hex())?;
+    let mut expected = request_draft(&subject, &reviewer.to_hex())?;
+    if let Some(profile) = crate::review::scan::Profile::from_request(request) {
+        if subject.kind != JOB_RESULT_KIND { return Err("invalid_request".into()); }
+        profile.apply(&mut expected)?;
+        let nonce = singleton(request, "request_nonce")?;
+        if nonce.len() != 32 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid_request".into());
+        }
+    }
     for tag in expected.tags {
         if tag.0.first().map(String::as_str) == Some("request_nonce") {
             continue;
@@ -732,7 +748,7 @@ async fn snapshot(
                 if let Some(path) = path {
                     diff::plan(&path, &commit, base.as_deref(), &task, &subject, &model, deadline)
                 } else {
-                    diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &task, &subject, &model, &keys, deadline)
+                    diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &[], &task, &subject, &model, &keys, deadline)
                 }
             })
             .await
@@ -923,7 +939,7 @@ impl Store {
             let event = Event::from_json(event).map_err(|_| "review_store")?;
             let review: Review =
                 serde_json::from_str(&event.content).map_err(|_| "review_store")?;
-            if review.status == "ok" || old == request {
+            if matches!(review.status.as_str(), "ok" | "partial") || old == request {
                 return Ok(Some(event));
             }
         }
@@ -984,6 +1000,9 @@ fn error_review(subject: &Subject, digest: String, code: &str) -> Review {
         input_sha256: digest,
         status: "error".into(),
         results: vec![],
+        file_issue: None,
+        asset_coverage: None,
+        unscreened_paths: vec![],
         error_code: Some(code.into()),
     }
 }
@@ -993,6 +1012,10 @@ async fn signed(
     request: &Event,
     model: Option<&str>,
 ) -> Result<Event, String> {
+    if let Some(profile) = crate::review::scan::Profile::from_request(request) {
+        return crate::review::scan::Verdict::blocked(request, &review.subject, profile,
+            review.error_code.as_deref().unwrap_or("incomplete")).sign(keys, request);
+    }
     let mut draft = review_draft(review)?;
     if crate::review::private::is_private(request) {
         draft.tags.push(TagSpec::new(["visibility", "private"]));
@@ -1368,7 +1391,10 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
             // A stale-but-authentic request still gets a signed `stale_request`
             // reply from the worker loop, after the per-requester admission check.
             let precheck = request_freshness(&request).err();
-            let Some(flight) = Flight::reserve(&flights, flight_key(&subject, &request.pubkey)) else {
+            let key = if let Some(profile) = crate::review::scan::Profile::from_request(&request) {
+                Some(format!("{}:{}", profile.tag(), request.id))
+            } else { flight_key(&subject, &request.pubkey) };
+            let Some(flight) = Flight::reserve(&flights, key) else {
                 crate::opline_verbose!("reviewer: a request for this subject is already in flight");
                 continue;
             };
@@ -1403,12 +1429,32 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
             team_review(&client, &config, &keys, &provider, &store, &private, &request, &subject, precheck).await;
             continue;
         }
+        let profile = crate::review::scan::Profile::from_request(&request);
+        if let Some(profile) = profile {
+            match malware::replay(&store, &keys, &request, &subject, profile) {
+                Ok(Some(event)) => {
+                    let buyer = [request.pubkey.to_hex()];
+                    let recipients = crate::review::private::is_private(&request).then_some(buyer.as_slice());
+                    publish_or_log(&client, &config.relay, &keys, &event, recipients, &request).await;
+                    continue;
+                }
+                Ok(None) => {}
+                Err(code) => {
+                    log_drop(&request, &code);
+                    continue;
+                }
+            }
+        }
         if let Err(code) = store.admit(&request.pubkey.to_hex(), Timestamp::now().as_secs()) {
             reply_refusal(&client, &config.relay, &keys, &request, &subject, &code).await;
             continue;
         }
         if let Some(code) = precheck {
             reply_refusal(&client, &config.relay, &keys, &request, &subject, &code).await;
+            continue;
+        }
+        if profile.is_some() && !config.delivery_malware.enabled {
+            reply_refusal(&client, &config.relay, &keys, &request, &subject, "scanner_disabled").await;
             continue;
         }
         let private_request = if crate::review::private::is_private(&request) {
@@ -1445,6 +1491,20 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
         // Session-jobs §9/§11: review wall time per follow-up and per delivery is measured on the
         // test env before anything is optimised. One line per request, no content.
         let review_started = std::time::Instant::now();
+        if let Some(profile) = profile {
+            let private_input = private_request.as_ref().map(|(bundle, policy, _)| (bundle, *policy));
+            let result = malware::process(&client, &config, &keys, &provider, &store,
+                &request, &subject, private_input, profile, deadline).await;
+            match result {
+                Ok(event) => {
+                    let buyer = [request.pubkey.to_hex()];
+                    let recipients = private_input.map(|_| buyer.as_slice());
+                    publish_or_log(&client, &config.relay, &keys, &event, recipients, &request).await;
+                }
+                Err(code) => log_drop(&request, &code),
+            }
+            continue;
+        }
         let body = match tokio::time::timeout_at(
             deadline,
             async {
@@ -1459,6 +1519,10 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
         {
             Ok(Ok(body)) => body,
             outcome => {
+                let diagnostic = match &outcome {
+                    Ok(Err(e)) => FileIssue::from_snapshot(e),
+                    _ => None,
+                };
                 let code = match outcome {
                     Ok(Err(e))
                         if matches!(
@@ -1479,7 +1543,12 @@ async fn run_worker(config: ServiceConfig, keys: Keys, provider: TypeSafe) -> Re
                     log_drop(&request, &code);
                     continue;
                 }
-                let error = error_review(&subject, input_digest(request.content.as_bytes()), &code);
+                let (code, issue) = match diagnostic {
+                    Some((code, issue)) => (code, Some(issue)),
+                    None => (code.as_str(), None),
+                };
+                let mut error = error_review(&subject, input_digest(request.content.as_bytes()), code);
+                error.file_issue = issue;
                 match signed(&keys, &error, &request, None).await {
                     Ok(event) => {
                         let recipients = private_request.as_ref().map(|(_, _, r)| r.as_slice());
@@ -1624,13 +1693,13 @@ async fn team_review(
         // Every verdict of this branch, ok or error, carries the blob's own hash
         // (team-attachment-send-fetch.md §5.4 step 4).
         let x = subject.commit.clone().unwrap_or_default();
-        let deadline = deadline.min(tokio::time::Instant::now() + attachments::BUDGET);
-        let (review, model) = match attachments::screen(config, keys, provider, &bundle, deadline).await {
+        let deadline = deadline.min(tokio::time::Instant::now() + assets::BUDGET);
+        let (review, model) = match assets::screen(config, keys, provider, &bundle, deadline).await {
             Ok((mut review, model)) => {
                 review.input_sha256 = x;
                 (review, Some(model))
             }
-            Err(code) => (error_review(subject, x, &attachments::error_code(&code)), None),
+            Err(code) => (error_review(subject, x, &assets::error_code(&code)), None),
         };
         let event = match signed(keys, &review, request, model.as_deref()).await {
             Ok(event) => event,
@@ -2225,7 +2294,7 @@ mod integration_tests {
             let root=std::env::temp_dir().join(format!("review-e2e-{}",uuid::Uuid::new_v4()));std::fs::create_dir_all(&root).unwrap();let root=root.canonicalize().unwrap();
             let reviewer=Keys::generate();let buyer=Keys::generate();let client=Client::new(buyer.clone());client.add_relay(&url).await.unwrap();client.connect().await;client.wait_for_connection(Duration::from_secs(5)).await;
             let mut provider=TypeSafe::new("fixture".into()).unwrap();provider.endpoint=format!("http://{addr}");
-            let config=ServiceConfig {relay:url.clone(),signer_file:root.join("unused"),provider_key_file:root.join("unused"),database:root.join("reviews.db"),repositories:BTreeMap::new(),accepted_mints:review_mints(),private_git_base:None,model:"fixture".into(),window_seconds:300};
+            let config=ServiceConfig {delivery_malware: Default::default(), relay:url.clone(),signer_file:root.join("unused"),provider_key_file:root.join("unused"),database:root.join("reviews.db"),repositories:BTreeMap::new(),accepted_mints:review_mints(),private_git_base:None,model:"fixture".into(),window_seconds:300};
             let worker=tokio::task::spawn_local(run_worker(config,reviewer.clone(),provider));
             let draft=crate::gateway::OfferDraft::untargeted("ordinary work","text/plain",0,Timestamp::now().as_secs()+600).to_event_draft();
             let offer=crate::gateway::nostr::event_builder(&draft).unwrap().sign_with_keys(&buyer).unwrap();client.send_event(&offer).await.unwrap();
@@ -2296,6 +2365,7 @@ mod snapshot_tests {
             commit: None,
         };
         let config = ServiceConfig {
+            delivery_malware: Default::default(),
             relay: url,
             signer_file: PathBuf::new(),
             provider_key_file: PathBuf::new(),
@@ -2420,12 +2490,16 @@ async fn private_snapshot(
             let relay = config.relay.clone(); let commit = commit.clone(); let keys = keys.clone();
             let path = config.repositories.get(&url).cloned();
             let base = resolved.contribution.as_ref().map(|c| c.base_oid.clone());
+            // Buyer input files from the authenticated task (bound to the signed offer above). The
+            // seller's work starts from a commit of exactly these files, so a delivery carries them;
+            // unchanged ones are the buyer's, not the seller's change, and stay out of the diff.
+            let inputs = resolved.attachments.clone();
             let task = resolved.offer.task.clone();
             let subject = bundle.subject.clone();
             let model = config.model.clone();
             return tokio::task::spawn_blocking(move || {
-                if let Some(path) = path { diff::plan(&path, &commit, base.as_deref(), &task, &subject, &model, deadline) }
-                else { diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &task, &subject, &model, &keys, deadline) }
+                if let Some(path) = path { diff::plan_with_inputs(&path, &commit, base.as_deref(), &inputs, &task, &subject, &model, deadline) }
+                else { diff::relay_plan(&relay, &url, &branch, &commit, base.as_deref(), &inputs, &task, &subject, &model, &keys, deadline) }
             }).await.map_err(|_| "input_unavailable")?;
         }
     }

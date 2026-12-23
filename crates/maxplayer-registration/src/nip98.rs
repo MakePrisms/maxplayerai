@@ -61,7 +61,8 @@ fn u_kind() -> TagKind<'static> {
 
 fn same_url(a: &str, b: &str) -> bool {
     // Scheme and host compare case-insensitively (Url normalises them); the path
-    // compares exactly, ignoring one trailing slash. No query strings are used.
+    // compares exactly, ignoring one trailing slash. A query string (only the report triage
+    // list takes one) must match exactly, as NIP-98's "absolute URL" includes it.
     match (url::Url::parse(a), url::Url::parse(b)) {
         (Ok(mut a), Ok(mut b)) => {
             let pa = a.path().trim_end_matches('/').to_string();

@@ -95,6 +95,9 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 \i tables/public/private_job_repositories.sql
 \i tables/public/maxplayer_agent_webhooks.sql
 \i tables/public/maxplayer_webhook_outbox.sql
+\i tables/public/web_push_devices.sql
+\i tables/public/web_push_outbox.sql
+\i tables/public/web_push_teams.sql
 \i tables/public/parameterized_event_watermarks.sql
 \i tables/public/product_feedback.sql
 \i tables/public/push_leases.sql

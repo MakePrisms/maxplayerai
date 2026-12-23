@@ -82,7 +82,10 @@ A. Open-relay fork (gudnuf/buzz)
   (it claims its ID like a one-shot search), an `#h`-scoped request gets an
   empty history, and the NIP-42 auth timeout does not close it. HTTP `/query`
   lifts only the relay-membership refusal; authentication, bans, NIP-FI
-  refusals and channel checks still apply. Writes still need auth.
+  refusals and channel checks still apply. Writes still need auth. When an
+  identity gate (p-gated, agent-engram, author-only) refuses such an
+  unauthenticated REQ, the CLOSED reason is `auth-required:`, not
+  `restricted:`, so clients retry after NIP-42 (maxplayerai #189).
 - `BUZZ_GIT_PUBLIC_READ` (off by default; `config.rs`, `api/bridge.rs`,
   `api/git/transport.rs`): git reads skip the relay-membership check, and HTTP
   `/query` serves repository events (kinds 30617/30618) to authenticated
@@ -135,6 +138,11 @@ B. Maxplayer
   (`RedisRateLimiter::check_and_increment_key`, `buzz-pubsub`); module in
   `lib.rs`, setting in `config.rs` and `.env.example`; the HTTP bridge answers
   its refusals 429/503 (`api/bridge.rs`). Tests: `maxplayer_team_limit_tests.rs`.
+- Scoped profile search: with `MAXPLAYER_SCOPED_PROFILE_SEARCH` (`config.rs`),
+  `POST /profiles/search` (`api/profiles.rs`) finds only the caller, sellers with
+  a kind 30340 heartbeat in the last 7 days, and people who share a private
+  channel or DM with the caller (`push_reader_scope` in
+  `crates/buzz-search/src/query.rs`). See `docs/profile-search.md`.
 - Shutdown notice (`maxplayer_shutdown_notice.rs`): when
   `MAXPLAYER_MAINTENANCE_FLAG` (`config.rs`) names the host's maintenance flag,
   graceful shutdown (`main.rs`) first queues a `NOTICE` on every live

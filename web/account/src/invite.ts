@@ -1,5 +1,5 @@
 /**
- * Invite links (spec §5.5): https://account.maxplayer.ai/#join=<token>. The token is in the
+ * Invite links (spec §5.5): https://app.maxplayer.ai/#join=<token>. The token is in the
  * fragment so it never reaches a server log, and the page removes it from the address bar before
  * anything else runs (app.ts calls takeJoinToken first, before any network call).
  *

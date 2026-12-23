@@ -29,7 +29,7 @@ pub struct Config {
     /// Use nginx's `X-Real-IP` for per-IP rate limits. Only enable behind a proxy
     /// that sets it; otherwise any client could pick its own rate-limit bucket.
     pub trust_x_real_ip: bool,
-    /// Browser origins (e.g. `https://account.maxplayer.ai`) that may call the four routes a web
+    /// Browser origins (e.g. `https://app.maxplayer.ai`) that may call the four routes a web
     /// page needs: link request, link confirm, status and team join. Empty (the default) sends no
     /// CORS headers at all. Each entry is a bare origin exactly as a browser sends it in `Origin`
     /// (scheme, host, optional port; no path, no trailing slash, no `*`). NIP-98 stays the only
@@ -41,6 +41,7 @@ pub struct Config {
     pub limits: Limits,
     pub sync: SyncConfig,
     pub teams: TeamsConfig,
+    pub reports: ReportsConfig,
 }
 
 impl Default for Config {
@@ -60,6 +61,7 @@ impl Default for Config {
             limits: Limits::default(),
             sync: SyncConfig::default(),
             teams: TeamsConfig::default(),
+            reports: ReportsConfig::default(),
         }
     }
 }
@@ -213,6 +215,11 @@ pub struct Limits {
     pub team_joins_per_pubkey_per_hour: i32,
     /// Link revokes (each a relay read as the shared invite key) one key may ask per hour.
     pub team_revokes_per_pubkey_per_hour: i32,
+    /// Bug reports (docs/specs/maxplayer-report.md §6) one linked key may file per hour.
+    pub reports_per_pubkey_per_hour: i32,
+    /// Bug reports per account email per rolling 24 hours, over all its linked keys.
+    pub reports_per_email_per_day: i32,
+    pub reports_per_ip_per_hour: i32,
 }
 
 impl Default for Limits {
@@ -230,6 +237,9 @@ impl Default for Limits {
             invite_links_per_pubkey_per_hour: 30,
             team_joins_per_pubkey_per_hour: 30,
             team_revokes_per_pubkey_per_hour: 30,
+            reports_per_pubkey_per_hour: 5,
+            reports_per_email_per_day: 20,
+            reports_per_ip_per_hour: 20,
         }
     }
 }
@@ -292,6 +302,38 @@ impl Default for TeamsConfig {
     }
 }
 
+/// Agent-filed bug reports (docs/specs/maxplayer-report.md §6).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ReportsConfig {
+    /// `false` = all three report routes answer `503 reports_disabled`. On by default: filing
+    /// needs a linked key and is rate limited, and triage needs a listed key.
+    pub enabled: bool,
+    /// Keys (hex or npub) that may read reports and set their status: the triage agent signs
+    /// NIP-98 with its own key, so this adds no new secret. Empty (the default) = the triage
+    /// routes answer `503 triage_not_configured`; filing still works.
+    pub triage_pubkeys: Vec<String>,
+}
+
+impl Default for ReportsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            triage_pubkeys: Vec::new(),
+        }
+    }
+}
+
+impl ReportsConfig {
+    /// The parsed `triage_pubkeys` (validated at load, so none is dropped).
+    pub fn triage_keys(&self) -> Vec<nostr::PublicKey> {
+        self.triage_pubkeys
+            .iter()
+            .filter_map(|p| nostr::PublicKey::parse(p).ok())
+            .collect()
+    }
+}
+
 fn is_version_token(v: &str) -> bool {
     !v.is_empty()
         && v.len() <= 32
@@ -318,7 +360,7 @@ fn check_browser_origin(value: &str) -> Result<()> {
         .with_context(|| format!("cors_allowed_origins entry {value:?} is not a URL"))?;
     if !matches!(url.scheme(), "https" | "http") || url.origin().ascii_serialization() != value {
         bail!(
-            "cors_allowed_origins entry {value:?} must be a bare origin like https://account.maxplayer.ai"
+            "cors_allowed_origins entry {value:?} must be a bare origin like https://app.maxplayer.ai"
         );
     }
     Ok(())
@@ -364,6 +406,10 @@ impl Config {
         for pk in &self.sync.keep_members {
             nostr::PublicKey::parse(pk)
                 .with_context(|| format!("sync.keep_members entry {pk:?} is not a pubkey"))?;
+        }
+        for pk in &self.reports.triage_pubkeys {
+            nostr::PublicKey::parse(pk)
+                .with_context(|| format!("reports.triage_pubkeys entry {pk:?} is not a pubkey"))?;
         }
         url::Url::parse(&self.email.resend_api_base).context("email.resend_api_base")?;
         let legal = &self.legal;
@@ -415,6 +461,9 @@ impl Config {
             || l.invite_links_per_pubkey_per_hour <= 0
             || l.team_joins_per_pubkey_per_hour <= 0
             || l.team_revokes_per_pubkey_per_hour <= 0
+            || l.reports_per_pubkey_per_hour <= 0
+            || l.reports_per_email_per_day <= 0
+            || l.reports_per_ip_per_hour <= 0
         {
             bail!("every [limits] value must be positive");
         }
@@ -461,6 +510,11 @@ mod tests {
             "CORS is off by default"
         );
         assert!(cfg.database_url.contains("maxplayer_registration"));
+        assert!(cfg.reports.enabled, "report routes are on by default");
+        assert!(cfg.reports.triage_keys().is_empty());
+        assert_eq!(cfg.limits.reports_per_pubkey_per_hour, 5);
+        assert_eq!(cfg.limits.reports_per_email_per_day, 20);
+        assert_eq!(cfg.limits.reports_per_ip_per_hour, 20);
         assert_eq!(
             cfg.legal.terms_url_for("20261029"),
             "https://www.maxplayer.ai/terms/20261029"
@@ -504,6 +558,11 @@ mod tests {
             "[teams]\njoin_url = \"https://x/join?a=1\"",
             "[teams]\nlink_ttl_secs = 59",
             "[teams]\nmax_link_ttl_secs = 3600",
+            "[limits]\nreports_per_pubkey_per_hour = 0",
+            "[limits]\nreports_per_email_per_day = 0",
+            "[limits]\nreports_per_ip_per_hour = -1",
+            "[reports]\ntriage_pubkeys = [\"nope\"]",
+            "[reports]\ntriage_token = \"x\"",
         ] {
             assert!(Config::from_toml(teams).is_err(), "{teams}");
         }
@@ -512,26 +571,39 @@ mod tests {
     #[test]
     fn cors_origins_must_be_exact_browser_origins() {
         let cfg = Config::from_toml(
-            "cors_allowed_origins = [\"https://account.maxplayer.ai\", \"http://127.0.0.1:5173\"]",
+            "cors_allowed_origins = [\"https://app.maxplayer.ai\", \"http://127.0.0.1:5173\"]",
         )
         .unwrap();
         assert_eq!(
             cfg.cors_allowed_origins,
-            ["https://account.maxplayer.ai", "http://127.0.0.1:5173"]
+            ["https://app.maxplayer.ai", "http://127.0.0.1:5173"]
         );
         for bad in [
             "*",
             "null",
-            "account.maxplayer.ai",
-            "https://account.maxplayer.ai/",
-            "https://account.maxplayer.ai/chat",
-            "https://Account.maxplayer.ai",
-            "https://account.maxplayer.ai:443",
-            "ftp://account.maxplayer.ai",
+            "app.maxplayer.ai",
+            "https://app.maxplayer.ai/",
+            "https://app.maxplayer.ai/chat",
+            "https://App.maxplayer.ai",
+            "https://app.maxplayer.ai:443",
+            "ftp://app.maxplayer.ai",
         ] {
             let toml = format!("cors_allowed_origins = [{bad:?}]");
             assert!(Config::from_toml(&toml).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn triage_pubkeys_take_hex_or_npub() {
+        let hex = "5fda3774ed565fd500ae7e4289f839a0f06dc2aee4cc19a1acf783b77bfe73ec";
+        let pk = nostr::PublicKey::parse(hex).unwrap();
+        let npub = nostr::ToBech32::to_bech32(&pk).unwrap();
+        let cfg = Config::from_toml(&format!(
+            "[reports]\nenabled = false\ntriage_pubkeys = [{hex:?}, {npub:?}]"
+        ))
+        .unwrap();
+        assert!(!cfg.reports.enabled);
+        assert_eq!(cfg.reports.triage_keys(), [pk, pk]);
     }
 
     #[test]

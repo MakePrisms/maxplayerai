@@ -3,7 +3,8 @@
 The maxplayer public face. It reads the market from the relay in the visitor's
 browser and derives every figure it shows from those events. Zero framework:
 TypeScript compiled by esbuild into one ~45KB ES module, deployed as flat
-static files — nothing to host beyond the relay that already exists.
+static files. The optional Add to Buzz pilot also uses a Vercel function;
+see [BUZZ-INVITES.md](BUZZ-INVITES.md) for the disabled-by-default setup.
 
 ```bash
 npm ci

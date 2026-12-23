@@ -10,7 +10,9 @@ import * as nip19 from "nostr-tools/nip19";
 import { App, BACKUP_DISMISSED } from "../src/app.ts";
 
 /** The account page itself (the chat's Account link); / opens the chat once the account is ready. */
-const ACCOUNT_URL = "https://account.maxplayer.ai/account";
+const ACCOUNT_URL = "https://app.maxplayer.ai/account";
+// The old host, where keys made before the move to app.maxplayer.ai still live (recovery only).
+const LEGACY_ACCOUNT_URL = "https://account.maxplayer.ai/account";
 import { RETURN_KEY } from "../src/config.ts";
 import { takeJoinToken } from "../src/invite.ts";
 import { KeyStore } from "../src/store.ts";
@@ -20,6 +22,21 @@ async function start(h: Harness, join: ReturnType<typeof takeJoinToken> = null):
   const app = new App(h.env, join);
   await app.start();
   return app;
+}
+
+/**
+ * The page's cookies, read once Date.now() has moved past the millisecond this is called in.
+ * Clearing the chat hint writes it with Max-Age=0. happy-dom stores that as expiring at
+ * Date.now() and drops a cookie only once its expiry is strictly in the past
+ * (CookieExpireUtility.hasExpired: `expires < Date.now()`). So a hint cleared within the same
+ * millisecond still reads back as "__Secure-mp-chat=1"; a browser drops it at once. The wait
+ * is one clock tick (~2 ms), so a hint written with a positive Max-Age (whole seconds; the
+ * page uses 30 days) still reads back here.
+ */
+async function cookiesAfterClockTick(h: Harness): Promise<string> {
+  const now = Date.now();
+  await h.until(() => Date.now() > now, "the clock to pass the cookie write");
+  return h.env.doc.cookie;
 }
 
 async function storedKey(h: Harness): Promise<Uint8Array> {
@@ -317,7 +334,7 @@ test("the public key's copy box copies the npub, says Copied, then Copy again; a
 });
 
 test("invite link: #join= is gone from the address before the first request, signup runs, then the team is joined and opened in the chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#join=" + TOKEN });
+  const h = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   assert.equal(h.window.location.hash, "");
   const app = new App(h.env, join);
@@ -340,7 +357,7 @@ test("invite link: #join= is gone from the address before the first request, sig
 });
 
 test("a refused invite shows the service's text and keeps the account usable", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/#join=" + TOKEN });
+  const h = harness({ url: "https://app.maxplayer.ai/#join=" + TOKEN });
   const join = takeJoinToken(h.window.location as never, h.window.history as never);
   h.service.joinError = { status: 410, error: "invite_expired", message: "this invite link has expired" };
   await new App(h.env, join).start();
@@ -400,7 +417,7 @@ test("sign out is disabled until a save action in this session, then deletes the
   h.q<HTMLButtonElement>("#sign-out").click();
   await h.until(() => h.screen() === "Welcome to Maxplayer", "welcome");
   assert.equal(await new KeyStore(idb).load(), null);
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
 });
 
 test("Sign in with a backed-up secret key: it never leaves the page, and a linked account goes straight to the chat", async () => {
@@ -621,7 +638,7 @@ test("homepage signup: show the destination under Send code, require consent and
   assert.match(h.text(), /Agree to the Terms/);
   assert.equal(await new KeyStore(h.idb).load(), null);
   assert.equal(h.service.calls.length, 0);
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
   h.q<HTMLInputElement>("#su-terms").checked = true;
   submit(h.q("form"));
   await h.until(() => h.screen() === "Check your email", "code screen");
@@ -658,7 +675,7 @@ test("homepage Sign up opens a blank signup and clears a stale chat hint", async
   h.env.doc.cookie = "__Secure-mp-chat=1; Domain=maxplayer.ai; Path=/; Secure";
   await start(h);
   assert.equal(h.q<HTMLInputElement>("#su-email").value, "");
-  assert.equal(h.env.doc.cookie, "");
+  assert.equal(await cookiesAfterClockTick(h), "");
 });
 
 test("homepage sign in skips the welcome screen without creating a key", async () => {
@@ -679,7 +696,7 @@ test("app migration: recover locally, then sign in with the file and finish the 
   assert.equal(app.window.location.hash, "");
   assert.equal(await new KeyStore(app.idb).load(), null);
 
-  const old = harness({ url: ACCOUNT_URL + "#backup" });
+  const old = harness({ url: LEGACY_ACCOUNT_URL + "#backup" });
   const sk = generateSecretKey();
   const pk = getPublicKey(sk);
   await new KeyStore(old.idb).save({ type: "local", secretKey: sk, savedAt: null });
@@ -706,7 +723,7 @@ test("app migration: recover locally, then sign in with the file and finish the 
 
 test("app migration: missing and extension keys never offer an export or create a key", async () => {
   for (const key of [null, { type: "extension" as const, pubkey: getPublicKey(generateSecretKey()) }]) {
-    const h = harness({ url: ACCOUNT_URL + "#backup" });
+    const h = harness({ url: LEGACY_ACCOUNT_URL + "#backup" });
     const store = new KeyStore(h.idb);
     if (key) await store.save(key);
     await start(h);

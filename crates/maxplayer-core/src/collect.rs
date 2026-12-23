@@ -224,6 +224,7 @@ pub async fn collect_async(
         let (path, files) = match (inline_answer, dest.as_deref()) {
             // An inline delivery has nothing to fetch: the answer is on the bind.
             (Some(answer), Some(dest)) => {
+                crate::review::protected::release_async(home, &bind).await.map_err(CollectError::Integrity)?;
                 let files = materialize_inline_delivery(answer, dest)
                     .map_err(CollectError::Materialize)?;
                 // §7.0 — the record is the artifact, never the silence. `collect_free` writes it
@@ -234,7 +235,13 @@ pub async fn collect_async(
                 write_free_collect_record(home, &bind, &path, &files)?;
                 (Some(path), files)
             }
-            _ => (None, collect_free(home, &bind)?),
+            _ => {
+                let home = home.clone();
+                let bind = bind.clone();
+                let files = tokio::task::spawn_blocking(move || collect_free(&home, &bind))
+                    .await.map_err(|_| CollectError::Integrity("delivery verification stopped".into()))??;
+                (None, files)
+            }
         };
         return Ok(CollectOutcome {
             pay: CollectPayment::Free,
@@ -265,6 +272,7 @@ pub async fn collect_async(
     let pay = authorize_pay::authorize_pay_async(home, gate, pay_request)
         .await
         .map_err(CollectError::Pay)?;
+    crate::review::protected::release_async(home, &bind).await.map_err(CollectError::Integrity)?;
 
     // 4. Settle the paid delivery. Reached only after the pay above succeeded or reconciled — never
     // on an integrity refusal. A git delivery stays in the buyer store (P1): list its files, write
@@ -328,13 +336,20 @@ pub async fn collect_turn_async(
         job_lifecycle::validate_private_bind(home, &bind).map_err(CollectError::Lifecycle)?;
         let (path, files) = match (inline_answer, dest.as_deref()) {
             (Some(answer), Some(dest)) => {
+                crate::review::protected::release_async(home, &bind).await.map_err(CollectError::Integrity)?;
                 let files = materialize_inline_delivery(answer, dest)
                     .map_err(CollectError::Materialize)?;
                 let path = dest.display().to_string();
                 write_free_collect_record(home, &bind, &path, &files)?;
                 (Some(path), files)
             }
-            _ => (None, collect_free(home, &bind)?),
+            _ => {
+                let home = home.clone();
+                let bind = bind.clone();
+                let files = tokio::task::spawn_blocking(move || collect_free(&home, &bind))
+                    .await.map_err(|_| CollectError::Integrity("delivery verification stopped".into()))??;
+                (None, files)
+            }
         };
         return Ok(CollectOutcome {
             pay: CollectPayment::Free,
@@ -354,6 +369,7 @@ pub async fn collect_turn_async(
     let pay = authorize_pay::authorize_pay_async(home, gate, pay_request)
         .await
         .map_err(CollectError::Pay)?;
+    crate::review::protected::release_async(home, &bind).await.map_err(CollectError::Integrity)?;
     let (path, files) = match (inline_answer, dest.as_deref()) {
         (Some(answer), Some(dest)) => (
             Some(dest.display().to_string()),
@@ -545,6 +561,7 @@ fn collect_free(home: &MaxplayerHome, bind: &AcceptedBind) -> Result<Vec<String>
     // present), then the file list. Nothing is written: the delivery stays in the buyer store.
     validate_delivery_tree_in_store(&store, &store_ref, &bind.commit_oid)
         .map_err(|error| CollectError::Integrity(format!("delivery tree refused: {error}")))?;
+    crate::review::protected::release(home, bind).map_err(CollectError::Integrity)?;
     let files = delivery_file_list(&store, &bind.commit_oid).map_err(CollectError::Materialize)?;
 
     // 4. Record the collect. A free job produces no payment-journal entry (there is no payment to
@@ -1841,6 +1858,7 @@ mod tests {
     // Helper: a from-scratch accept-bind pinning `commit_oid` (used by refuse-path tests).
     fn bind_for(job_id: &str, seller_hex: &str, commit_oid: &str) -> AcceptedBind {
         AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,

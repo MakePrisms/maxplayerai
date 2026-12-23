@@ -12,7 +12,7 @@ use reqwest::Method;
 use reqwest::header::HeaderMap;
 use serde_json::{Value, json};
 
-const PAGE: &str = "https://account.maxplayer.ai";
+const PAGE: &str = "https://app.maxplayer.ai";
 
 /// The four routes and the method the page uses on each.
 const BROWSER_ROUTES: [(&str, &str); 4] = [
@@ -273,12 +273,12 @@ async fn other_origins_get_no_allow_origin() {
     let app = with_cors().await;
     for origin in [
         "https://evil.example",
-        "https://account.maxplayer.ai.evil.example",
-        "http://account.maxplayer.ai",
+        "https://app.maxplayer.ai.evil.example",
+        "http://app.maxplayer.ai",
         "https://www.maxplayer.ai",
-        "https://Account.maxplayer.ai",
-        "https://account.maxplayer.ai:443",
-        "https://account.maxplayer.ai/",
+        "https://App.maxplayer.ai",
+        "https://app.maxplayer.ai:443",
+        "https://app.maxplayer.ai/",
         "null",
     ] {
         for (path, method) in BROWSER_ROUTES {

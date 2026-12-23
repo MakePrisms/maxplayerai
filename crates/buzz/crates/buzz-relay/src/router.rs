@@ -125,6 +125,10 @@ const NIP_FI_EXEMPT_PREFIXES: &[&str] = &[
     "/api/invites/accept-policy",
     // Public policy documents — exact path + subtree
     "/api/join-policy",
+    // Public VAPID key and single-purpose, token-authenticated device operations.
+    "/v1/chat/push/key",
+    "/v1/chat/push/revoke",
+    "/v1/chat/push/focus",
     // Webhook trigger — secret-header auth; subtree for /hooks/{id}
     "/hooks/",
     // Huddle audio WebSocket — WS-NIP-FI governs WebSocket; subtree
@@ -600,6 +604,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
     // Merge — each sub-router carries its own body limit.
     // Metrics → Trace → CORS applied once over the combined router.
     let mut merged = api_router
+        .merge(crate::web_push::routes().with_state(state.clone()))
         .merge(media_router)
         .merge(git_router)
         .merge(git_policy_router);
@@ -1550,12 +1555,12 @@ mod tests {
         for (origins, origin, requested) in [
             (
                 vec![],
-                "https://account.maxplayer.ai",
+                "https://app.maxplayer.ai",
                 "authorization,x-sha-256",
             ),
             (
-                vec!["https://account.maxplayer.ai".to_string()],
-                "https://account.maxplayer.ai",
+                vec!["https://app.maxplayer.ai".to_string()],
+                "https://app.maxplayer.ai",
                 "authorization,x-sha-256",
             ),
             // Whatever else a browser client asks for is still allowed, as `*` allowed it.

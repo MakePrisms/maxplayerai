@@ -311,6 +311,8 @@ pub async fn post(
         }
     };
     // From the enqueue on, the outbox may publish this offer even after a crash.
+    crate::review::enrollment::enroll(home, &prepared.event.id.to_hex(), true)
+        .map_err(|_| Error("delivery scan policy unavailable; offer not published"))?;
     crate::job_lifecycle::note_offer_before_publication(&prepared.event.id.to_hex())
         .map_err(|_| Error("preparation state unavailable; offer not published"))?;
     if let Some(task) = &prepared.task {

@@ -304,11 +304,15 @@ pub fn run_session_followup(
     job_hash: &str,
     spawn_agent: impl FnOnce(&Path) -> Result<(), OrchestratorError>,
 ) -> Result<Phase1Output, OrchestratorError> {
-    if git2::Repository::open(agent_workdir).is_err() {
-        return Err(OrchestratorError::Provision(SellerGitError::Io(
-            "session follow-up: the session workdir is not a repository".into(),
-        )));
-    }
+    // An open failure need not mean a missing repository. Keep the cause, but never
+    // include libgit2's free-form error (it may contain agent-controlled paths).
+    git2::Repository::open(agent_workdir).map_err(|error| {
+        OrchestratorError::Provision(SellerGitError::Io(format!(
+            "session follow-up: cannot open session repository (class={:?}, code={:?})",
+            error.class(),
+            error.code(),
+        )))
+    })?;
     spawn_agent(agent_workdir)?;
     if let Some(base) = base_oid
         && seller_git::session_tree_unchanged(agent_workdir, base)
@@ -472,6 +476,12 @@ pub struct Phase1Inputs {
     /// serialized then, so a flag-off inputs file is byte-identical to one written before sessions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session: Option<SessionInputs>,
+    /// This job may settle with an inline answer: the buyer reads one, and it is no contribution.
+    /// The orchestrator then asks the agent once to shorten an answer that is too long
+    /// ([`crate::seller_exec::InlineAnswerCheck`]). It decides nothing about the delivery itself;
+    /// the host still does. Absent ⇒ never asked, which is what an older host or image does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accepts_inline: bool,
 }
 
 /// The per-turn session inputs (§5.5 `session_protocol`, §6.1, §6.3, §6.4, §7.1, §4).
@@ -882,6 +892,7 @@ fn drive_acp_agent(
                 Some(env.clone()),
                 // Servers only: the HOST mounted this container, so there is nothing to mount here.
                 JobAttachments { mcp_servers: inputs.mcp_servers.clone(), extra_mounts: Vec::new() },
+                inline_answer_check(inputs),
             )
         },
     ));
@@ -899,6 +910,26 @@ fn drive_acp_agent(
         }
         Err(error) => Err(OrchestratorError::Agent(error.to_string())),
     }
+}
+
+/// The [`crate::seller_exec::InlineAnswerCheck`] of this container run, `None` when the job cannot
+/// settle inline. The base is the one the phase-1 gate compares the tree with: a session's last
+/// delivered commit, or what the workdir was provisioned at (a private job's input files).
+#[cfg(feature = "wallet")]
+fn inline_answer_check(inputs: &Phase1Inputs) -> Option<crate::seller_exec::InlineAnswerCheck> {
+    use crate::seller_exec::{InlineAnswerCheck, InlineAnswerRule};
+    let follow_up = inputs.session.as_ref().filter(|session| session.turn >= 2);
+    inputs.accepts_inline.then(|| InlineAnswerCheck {
+        rule: match follow_up {
+            Some(_) => InlineAnswerRule::SessionFollowUp,
+            None => InlineAnswerRule::Answer,
+        },
+        base_oid: match follow_up {
+            Some(session) => session.base_oid.clone(),
+            None => inputs.base.as_ref().map(|base| base.oid.clone()),
+        },
+        message_cut_at: Some(OUTCOME_TEXT_MAX_BYTES),
+    })
 }
 
 /// §6.4: the per-turn credential values (re-minted proxy placeholders, base URLs) replace the
@@ -956,6 +987,7 @@ fn drive_session_turn(
         wrap_up_at,
         session.reset_on_empty_reload,
         Box::new(release),
+        inline_answer_check(inputs),
     ));
     if let Some(error) = release_error.into_inner() {
         return Err(error);
@@ -2511,6 +2543,45 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn session_followup_after_inline_reuses_the_unborn_checkout() {
+        let root = fresh_root("session-inline");
+        let mut inputs = inputs_for(&root, PushTokenSource::None);
+        let path = inputs.out_dir.join(PHASE1_INPUTS_FILE);
+        for turn in 1..=2 {
+            inputs.session = Some(SessionInputs {
+                session_protocol: crate::session::SESSION_PROTOCOL,
+                turn,
+                ..SessionInputs::default()
+            });
+            create_exchange_dir(&inputs.out_dir).unwrap();
+            write_phase1_inputs(&path, &inputs).unwrap();
+            let err = entry(&path, |_, dir| {
+                let repo = git2::Repository::open(dir).unwrap();
+                assert!(matches!(repo.head(), Err(e) if e.code() == git2::ErrorCode::UnbornBranch));
+                let marker = repo.path().join("session-marker");
+                if turn == 1 {
+                    fs::write(marker, b"original").unwrap();
+                } else {
+                    assert_eq!(fs::read(marker).unwrap(), b"original");
+                }
+                Ok(AgentOutcome {
+                    last_agent_message: Some(format!("MAXPLAYER-ANSWER-V1 turn {turn}")),
+                    ..AgentOutcome::default()
+                })
+            })
+            .expect_err("no files delivered");
+            assert!(
+                matches!(err, OrchestratorError::Gate(SellerGitError::NoExecutionObserved(_))),
+                "{err}"
+            );
+            let outcome = read_outcome(&inputs.out_dir).unwrap().unwrap();
+            assert_eq!(outcome.status, Phase1Status::NoSentinel);
+            assert_eq!(outcome.handoff_nonce.as_deref(), Some(NONCE));
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     /// §7.1 / failure test 10 (seller half): a follow-up runs in the session's workdir, its commit
     /// has exactly one parent (the previous turn's), and an unchanged tree is refused.
     #[test]
@@ -2585,6 +2656,8 @@ mod tests {
             Ok(())
         })
         .expect_err("no repo");
+        assert!(err.to_string().contains("code=NotFound"), "{err}");
+        assert!(!err.to_string().contains(&bare.display().to_string()));
         assert!(matches!(err, OrchestratorError::Provision(_)));
         assert!(!ran);
         let _ = fs::remove_dir_all(&root);
@@ -2660,6 +2733,47 @@ mod tests {
         );
     }
 
+    /// `accepts_inline` crosses host and image versions: absent reads as "never ask", and `false` is
+    /// not written, so an image that does not know the field sees the file it always saw.
+    #[test]
+    fn accepts_inline_is_optional_in_the_inputs_file_and_selects_the_check() {
+        use crate::seller_exec::InlineAnswerRule;
+        let mut inputs = inputs_for(Path::new("/x"), PushTokenSource::None);
+        let json = serde_json::to_value(&inputs).unwrap();
+        assert!(json.get("accepts_inline").is_none());
+        let read: Phase1Inputs = serde_json::from_value(json).unwrap();
+        assert!(!read.accepts_inline);
+        assert_eq!(inline_answer_check(&read), None);
+
+        inputs.accepts_inline = true;
+        inputs.base = Some(Phase1BaseOwned {
+            clone_url: PRIVATE_INPUT_CACHE_DIR.into(),
+            branch: "input-baseline".into(),
+            oid: "b".repeat(40),
+        });
+        let json = serde_json::to_value(&inputs).unwrap();
+        let mut read: Phase1Inputs = serde_json::from_value(json).unwrap();
+        let check = inline_answer_check(&read).expect("asks");
+        assert_eq!(check.rule, InlineAnswerRule::Answer);
+        assert_eq!(check.base_oid, Some("b".repeat(40)));
+        assert_eq!(check.message_cut_at, Some(OUTCOME_TEXT_MAX_BYTES));
+
+        // Turn 1 of a session is an ordinary job; a follow-up is compared with the last delivery.
+        read.session = Some(SessionInputs {
+            turn: 1,
+            ..Default::default()
+        });
+        assert_eq!(inline_answer_check(&read), Some(check));
+        read.session = Some(SessionInputs {
+            turn: 2,
+            base_oid: Some("c".repeat(40)),
+            ..Default::default()
+        });
+        let check = inline_answer_check(&read).expect("asks");
+        assert_eq!(check.rule, InlineAnswerRule::SessionFollowUp);
+        assert_eq!(check.base_oid, Some("c".repeat(40)));
+    }
+
     // A from-scratch inputs literal for `root`, pushing to a remote the allowlist REFUSES — so the
     // push fails fast and locally (`TransportError::Transport`, never retried), which is what lets
     // these tests drive the whole entry sequence without a relay.
@@ -2687,6 +2801,7 @@ mod tests {
             push_token,
             handoff_nonce: NONCE.to_owned(),
             session: None,
+            accepts_inline: false,
         }
     }
 

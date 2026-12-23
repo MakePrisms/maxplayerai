@@ -1540,6 +1540,7 @@ impl SellerNodeRunner {
                 deadline,
                 prepared.turn_env(),
             )),
+            accepts_inline: inline_allowed,
         };
         orch::write_phase1_inputs(&io_dir.join(orch::PHASE1_INPUTS_FILE), &inputs)
             .map_err(setup)?;

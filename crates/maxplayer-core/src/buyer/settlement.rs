@@ -83,6 +83,36 @@ fn body(
     value
 }
 
+fn review_failure(turn: u32, state: &str, detail: &str, note: String) -> Value {
+    let mut value = body(MODE_AUTO, "failed", turn, None, Some(detail), note);
+    if let Some(issues) = crate::review::files::issues(state, detail, turn) {
+        value["file_issues"] = issues;
+    }
+    value
+}
+
+// The in-memory settle failure can outlive the status file. Only unwrap
+// known local error prefixes, never search arbitrary seller text for paths.
+fn recorded_review(turn: u32, error: &str) -> Option<Value> {
+    let detail = error.strip_prefix("collect: ").unwrap_or(error);
+    let detail = detail.strip_prefix("job lifecycle input: ").unwrap_or(detail);
+    let state = if detail.starts_with(crate::review::VERDICT_REFUSED_PREFIX) {
+        "policy_refused"
+    } else if crate::review::permanent_error(detail) {
+        "input_refused"
+    } else {
+        return None;
+    };
+    let note = if turn == 1 {
+        review_note(state, detail)
+    } else {
+        format!("Turn {turn} was refused. Later turns have no verdict override; leave this delivery unsettled.")
+    };
+    let mut value = review_failure(turn, state, detail, note);
+    value["error"] = json!(error);
+    Some(value)
+}
+
 const NOT_A_HUMAN_DECISION: &str =
     "Do not ask the human whether to collect: paying was decided when the claim was awarded.";
 
@@ -167,26 +197,12 @@ pub(super) fn hint(f: &Facts) -> Value {
                         throttle_note(at, ""),
                     );
                 }
-                return body(
-                    MODE_AUTO,
-                    "failed",
-                    1,
-                    None,
-                    Some(detail),
-                    review_note(state),
-                );
+                return review_failure(1, state, detail, review_note(state, detail));
             }
             if let Some(error) = f.failure.as_deref() {
                 // #1122: a signed verdict refusal is deterministic; "retry now" would mislead.
-                if error.contains(crate::review::VERDICT_REFUSED_PREFIX) {
-                    return body(
-                        MODE_AUTO,
-                        "failed",
-                        1,
-                        None,
-                        Some(error),
-                        review_note("policy_refused"),
-                    );
+                if let Some(review) = recorded_review(1, error) {
+                    return review;
                 }
                 return body(
                     MODE_AUTO,
@@ -473,7 +489,10 @@ pub(super) fn take_throttle_retry(
 /// The note for a turn-1 delivery whose review did not pass. `collect` re-runs the review (accept
 /// reviews a delivery that has no bind yet), so it retries a review that did not FINISH (`error`:
 /// reviewer down, timed out, failed) but can never override one that refused the delivery.
-fn review_note(state: &str) -> String {
+fn review_note(state: &str, detail: &str) -> String {
+    if state == "policy_refused" && detail.contains(crate::review::PARTIAL_GUIDANCE) {
+        return crate::review::PARTIAL_GUIDANCE.into();
+    }
     match state {
         "error" => format!(
             "The delivery review did not finish ({state}: the reviewer was unreachable, timed out \
@@ -592,6 +611,12 @@ fn turn_hint(turn: &Turn) -> Value {
                         throttle_note(at, &format!(" with turn={n}")),
                     );
                 }
+                if matches!(state.as_str(), "policy_refused" | "input_refused") {
+                    return review_failure(
+                        n, state, detail,
+                        format!("Turn {n} was refused. Retrying unchanged input cannot resolve it. Later turns have no verdict override; leave this delivery unsettled."),
+                    );
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -606,6 +631,9 @@ fn turn_hint(turn: &Turn) -> Value {
                 );
             }
             if let Some(error) = turn.failure.as_deref() {
+                if let Some(review) = recorded_review(n, error) {
+                    return review;
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -991,6 +1019,45 @@ mod tests {
         assert!(note(&hint).contains("Call collect to retry now"), "{hint}");
         assert!(note(&hint).contains("maxplayer-debug-buying"), "{hint}");
         assert!(note(&hint).contains("never pays twice"), "{hint}");
+    }
+
+    #[test]
+    fn file_issues_survive_recorded_refusal_without_status_file() {
+        use crate::review::{VERDICT_REFUSED_PREFIX, PARTIAL_GUIDANCE};
+        let error = |paths: &str| format!(
+            "collect: job lifecycle input: {VERDICT_REFUSED_PREFIX} partial Git review: {PARTIAL_GUIDANCE} Unscreened paths (untrusted): {paths}"
+        );
+        let refusal = error(r#"["media.zip"]"#);
+        let held = hint(&Facts {
+            delivered: true,
+            failure: Some(refusal.clone()),
+            ..reserved_award()
+        });
+        assert_eq!(held["error"], refusal);
+        assert_eq!(held["file_issues"][0]["path"], "media.zip");
+        assert_eq!(held["file_issues"][0]["override_available"], true);
+        assert_eq!(recorded_review(2, &refusal).unwrap()["file_issues"][0]["override_available"], false);
+        for invalid in ["[]", r#"["../file"]"#, r#"[ "x" ]"#] {
+            assert!(recorded_review(1, &error(invalid)).unwrap().get("file_issues").is_none());
+        }
+        assert!(recorded_review(1, &format!("seller: {refusal}")).is_none());
+    }
+
+    #[test]
+    fn file_issues_are_for_review_holds_only() {
+        use crate::review::{FileIssue, FileReason, FileSide};
+        let issue = FileIssue { path: "assets/broken.png".into(), side: FileSide::New, reason: FileReason::ImageUnreadable };
+        let detail = issue.detail();
+        let held = hint(&Facts {
+            delivered: true,
+            review_hold: Some(("input_refused".into(), detail.clone())),
+            ..reserved_award()
+        });
+        assert_eq!(held["file_issues"][0]["path"], issue.path);
+        assert_eq!(held["file_issues"][0]["reason"], "image_unreadable");
+        assert_eq!(held["file_issues"][0]["override_available"], false);
+        assert!(held["error"].as_str().unwrap().contains("Re-export"));
+        assert!(body(MODE_AUTO, "failed", 1, None, Some(&detail), String::new()).get("file_issues").is_none());
     }
 
     #[test]
@@ -1470,6 +1537,9 @@ mod tests {
                 ..Default::default()
             })
         };
+        let partial = turn(Some(("policy_refused".into(), crate::review::PARTIAL_GUIDANCE.into())), None);
+        assert!(note(&partial).contains("no verdict override"));
+        assert!(!note(&partial).contains("call collect"));
         let retrying = turn(hold.clone(), Some(1_700_000_065));
         assert_eq!(state(&retrying), ("auto", "settling", 2));
         assert!(

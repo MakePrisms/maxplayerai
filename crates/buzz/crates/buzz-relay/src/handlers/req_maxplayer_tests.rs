@@ -131,6 +131,87 @@ async fn open_read_anonymous_history_failure_closes_without_eose() {
     assert_eq!(state.sub_registry.total_subscriptions(), 0);
 }
 
+/// A kind-1059 (gift wrap) REQ naming the requester's own key in `#p`: what a
+/// seller sends for its payments.
+fn own_wraps(pubkey: nostr::PublicKey) -> Filter {
+    Filter::new().kind(nostr::Kind::GiftWrap).pubkey(pubkey)
+}
+
+/// #189: a client that re-sends its subscriptions as soon as its socket is up
+/// reaches the p-gate before NIP-42 finishes. The anonymous connection has no
+/// key, so the gate cannot pass, but the answer must be `auth-required:`, which
+/// the client retries after AUTH, never `restricted:`, which it drops for good.
+#[tokio::test]
+async fn open_read_anonymous_p_gated_req_is_told_to_authenticate() {
+    let state = state_with_open_read(true).await;
+    let TestConn {
+        conn, mut send_rx, ..
+    } = test_conn(pending_state(), None);
+
+    handle_req(
+        "wraps".into(),
+        vec![own_wraps(nostr::Keys::generate().public_key())],
+        Vec::new(),
+        conn.clone(),
+        state.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        frames(&mut send_rx),
+        vec![json!([
+            "CLOSED",
+            "wraps",
+            "auth-required: authenticate to read these events"
+        ])]
+    );
+    assert!(conn.subscriptions.lock().await.is_empty());
+    assert_eq!(state.sub_registry.total_subscriptions(), 0);
+}
+
+/// The same anonymous rule covers the agent-engram gate.
+#[tokio::test]
+async fn open_read_anonymous_engram_req_is_told_to_authenticate() {
+    let state = state_with_open_read(true).await;
+    let TestConn {
+        conn, mut send_rx, ..
+    } = test_conn(pending_state(), None);
+
+    handle_req(
+        "engram".into(),
+        vec![Filter::new()
+            .kind(nostr::Kind::Custom(KIND_AGENT_ENGRAM as u16))
+            .author(nostr::Keys::generate().public_key())],
+        Vec::new(),
+        conn.clone(),
+        state.clone(),
+    )
+    .await;
+
+    assert_eq!(
+        frames(&mut send_rx),
+        vec![json!([
+            "CLOSED",
+            "engram",
+            "auth-required: authenticate to read these events"
+        ])]
+    );
+}
+
+/// Signing in does not cure a wrong `#p`: only an anonymous connection is told
+/// to authenticate; an authenticated one keeps the permanent `restricted:`.
+/// (The authenticated REQ path resolves channel access in the database before
+/// the gate, so this is checked on the reason itself.)
+#[test]
+fn an_authenticated_gate_refusal_stays_restricted() {
+    let restricted = "restricted: p-gated events require #p matching your pubkey";
+    assert_eq!(identity_gate_refusal(false, restricted), restricted);
+    assert_eq!(
+        identity_gate_refusal(true, restricted),
+        "auth-required: authenticate to read these events"
+    );
+}
+
 #[tokio::test]
 async fn without_open_read_an_unauthenticated_req_is_refused() {
     let state = state_with_open_read(false).await;

@@ -180,6 +180,7 @@ pub async fn create_channel(
         INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
         VALUES ($1, $2, $3, 'owner', $4)
         ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+            last_rejoined_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.last_rejoined_at END,
             sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
             removed_at = NULL,
             removed_by = NULL,
@@ -192,6 +193,10 @@ pub async fn create_channel(
     .bind(created_by)
     .execute(tx.conn())
     .await?;
+
+    if visibility.as_str() == "private" && channel_type.as_str() == "stream" && ttl_seconds.is_none() {
+        super::channel_members::seed_push_defaults(&mut tx, id, &[created_by.to_vec()]).await?;
+    }
 
     let row = sqlx::query(
         r#"
@@ -433,6 +438,7 @@ async fn insert_channel_rows(
             INSERT INTO channel_members (community_id, channel_id, pubkey, role, invited_by)
             VALUES ($1, $2, $3, 'owner', $4)
             ON CONFLICT (community_id, channel_id, pubkey) DO UPDATE SET
+                last_rejoined_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.last_rejoined_at END,
                 sync_modified_at = CASE WHEN channel_members.removed_at IS NOT NULL THEN clock_timestamp() ELSE channel_members.sync_modified_at END,
                 removed_at = NULL,
                 removed_by = NULL,
@@ -469,6 +475,11 @@ async fn insert_channel_rows(
             .bind(created_by)
             .execute(tx.conn())
             .await?;
+        }
+        if visibility.as_str() == "private" && channel_type.as_str() == "stream" && ttl_seconds.is_none() {
+            let mut owners = members.to_vec();
+            owners.push(created_by.to_vec());
+            super::channel_members::seed_push_defaults(tx, channel_id, &owners).await?;
         }
     }
 

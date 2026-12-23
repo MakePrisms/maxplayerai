@@ -285,7 +285,7 @@ export interface Harness {
 }
 
 export function harness(opts: { url?: string; idb?: IDBFactory; nostr?: () => any; session?: Storage } = {}): Harness {
-  const window = new Window({ url: opts.url ?? "https://account.maxplayer.ai/" });
+  const window = new Window({ url: opts.url ?? "https://app.maxplayer.ai/" });
   const doc = window.document as unknown as Document;
   doc.body.innerHTML = '<main id="app"></main>';
   const root = doc.getElementById("app")!;
@@ -574,7 +574,7 @@ export class FakeMedia implements MediaEnv {
     return this.blossom.xhr();
   }
   createObjectURL(b: Blob): string {
-    const u = "blob:https://account.maxplayer.ai/" + ++this.n;
+    const u = "blob:https://app.maxplayer.ai/" + ++this.n;
     this.urls.set(u, b);
     return u;
   }

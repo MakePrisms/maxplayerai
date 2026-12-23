@@ -321,6 +321,8 @@ pub struct ClaimedDelivery {
     pub prev_secret_until: Option<DateTime<Utc>>,
     /// The registration's preset.
     pub preset: String,
+    /// The registration's team filter: `None` is every team.
+    pub teams: Option<Vec<Uuid>>,
     /// Sealed bearer token (`claude-routine` only).
     pub token_enc: Option<String>,
     /// Extra request header name.
@@ -1101,7 +1103,7 @@ pub async fn claim_due_deliveries(
            AND w.enabled AND w.generation = o.generation AND {} \
          RETURNING o.id, o.pubkey, o.name, o.generation, o.event, o.payload, o.attempts, o.created_at, \
                    w.url, w.secret_enc, w.prev_secret_enc, w.prev_secret_until, \
-                   w.preset, w.token_enc, w.header_name, w.header_value_enc",
+                   w.preset, w.token_enc, w.header_name, w.header_value_enc, w.teams",
         admitted_sql("$5", "$6", "$7")
     );
     let rows = sqlx::query(sqlx::AssertSqlSafe(claim))
@@ -1133,6 +1135,7 @@ pub async fn claim_due_deliveries(
                 prev_secret_enc: row.try_get("prev_secret_enc")?,
                 prev_secret_until: row.try_get("prev_secret_until")?,
                 preset: row.try_get("preset")?,
+                teams: row.try_get("teams")?,
                 token_enc: row.try_get("token_enc")?,
                 header_name: row.try_get("header_name")?,
                 header_value_enc: row.try_get("header_value_enc")?,

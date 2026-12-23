@@ -1,5 +1,5 @@
 /**
- * The chat page, account.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
+ * The chat page, app.maxplayer.ai/chat (spec §5.1–§5.4, PR 2b): the teams this key is in, each
  * team's messages live from the relay, names, send and leave. It shares the account page's key
  * (same origin, same IndexedDB) and uses signed registration calls for first-team setup: without a key, or with a key
  * the relay does not know yet, it sends the person to / and comes back after signup.
@@ -22,7 +22,8 @@ import { relaySelf, type SocketFactory } from "./relay.ts";
 import { ExtensionError, extensionSigner, localSigner, type Signer } from "./signer.ts";
 import { accountSkeleton, chatSkeleton, composerSkeleton, EXPERT_OFFER_COPY, starterSkeleton, messagesSkeleton, roomHeadSkeleton, teamRowsSkeleton } from "./skeleton.ts";
 import { hintChat } from "./menu.ts";
-import { KeyStore } from "./store.ts";
+import type { ChatPush, PushContext } from "./chat-push.ts";
+import { KeyStore, pushState } from "./store.ts";
 import { allowedTypes, settingTemplate, type Class } from "./attachments.ts";
 import { Files, type Picked } from "./chat-files.ts";
 import type { MediaEnv } from "./media.ts";
@@ -32,7 +33,7 @@ import {
   rosterTemplate, splitAnswer, teamRoster, type Answer, type Expert, type ExpertPort, type Phase, type RosterAction, type SessionState,
 } from "./expert.ts";
 import {
-  CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
+  memberList, CHANNEL_METADATA_KIND, INVITE_PUBKEY, isTeamMessage, leaveTemplate, MAX_TEXT_CHARS, MEMBER_LIST_KIND, MEMBER_EVENT_KINDS,
   MEMBER_ADDED_NOTICE_KIND, MEMBER_REMOVED_NOTICE_KIND, messageTemplate, profileNames, teamList, teamMetadata, validText, candidateChannels, removedChannels,
   type TeamEntry,
 } from "./teams.ts";
@@ -41,6 +42,7 @@ const DISCONNECTED = "Disconnected. Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
+  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
   install?: HTMLButtonElement;
   doc: Document;
   root: HTMLElement;
@@ -136,9 +138,29 @@ export function visibleText(text: string): string {
 const URL_RE = /https:\/\/[^\s<>"'\u0000-\u001f\u007f\u00ad\u061c\u180e\u200b-\u200f\u202a-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb]+/gu;
 const TRAILING = /[.,;:!?)\]}'"]+$/;
 
-/** Text and https links only (spec §5.3): createTextNode and <a>, nothing else. */
-export function renderText(doc: Document, text: string): Node[] {
+type HandleRoles = ReadonlyMap<string, "member" | "expert">;
+
+/** Style known handles in plain text only. Never parse HTML or change link targets. */
+export function renderText(doc: Document, text: string, roles?: HandleRoles): Node[] {
   const out: Node[] = [];
+  const plain = (part: string) => {
+    let pos = 0;
+    if (roles?.size && part.includes("@")) {
+      for (const m of part.matchAll(/(?:^|[\s(])@([\w-]+)/g)) {
+        const role = roles.get(m[1]!.toLowerCase());
+        if (!role) continue;
+        const end = m.index! + m[0].length;
+        const start = end - m[1]!.length - 1;
+        if (start > pos) out.push(doc.createTextNode(visibleText(part.slice(pos, start))));
+        const span = doc.createElement("span");
+        span.className = "inline-" + role;
+        span.textContent = part.slice(start, end);
+        out.push(span);
+        pos = end;
+      }
+    }
+    if (pos < part.length) out.push(doc.createTextNode(visibleText(part.slice(pos))));
+  };
   let last = 0;
   for (const m of text.matchAll(URL_RE)) {
     let url = m[0];
@@ -152,7 +174,7 @@ export function renderText(doc: Document, text: string): Node[] {
       ok = false;
     }
     if (!ok) continue;
-    if (start > last) out.push(doc.createTextNode(visibleText(text.slice(last, start))));
+    if (start > last) plain(text.slice(last, start));
     const a = doc.createElement("a");
     a.href = url;
     a.rel = "noopener noreferrer nofollow";
@@ -163,7 +185,7 @@ export function renderText(doc: Document, text: string): Node[] {
     out.push(a);
     last = start + url.length;
   }
-  if (last < text.length) out.push(doc.createTextNode(visibleText(text.slice(last))));
+  if (last < text.length) plain(text.slice(last));
   return out;
 }
 
@@ -177,6 +199,8 @@ function chunks<T>(xs: T[], n: number): T[][] {
   return out;
 }
 
+type Mention = { name: string; handle: string; pubkey: string; member: boolean };
+
 type Panel = "teams" | "members" | "experts" | "more" | "files";
 
 export class ChatPage {
@@ -187,6 +211,9 @@ export class ChatPage {
   private relayKey = "";
   private conn: Connection | null = null;
   private readonly store: KeyStore;
+  private push?: ReturnType<NonNullable<ChatEnv["push"]>>;
+  private pendingPush?: { team: string; generation: string };
+  private pushPreview?: { event: string; scrolled: boolean };
   private readonly inviteKey: string;
   /** Membership (9000/9001/9007/9022), team metadata (39000/39002) and notices, by id. */
   private memberEvents = new Map<string, Event>();
@@ -276,7 +303,9 @@ export class ChatPage {
     this.skeleton();
     let key;
     try {
+      const epoch = this.env.push ? await pushState(this.env.idb, state => state.epoch) : 0;
       key = await this.store.load();
+      this.pushEpoch = epoch;
     } catch (e) {
       return this.card("This browser cannot store a key", this.el("p", {}, "The chat page uses the key kept in this browser's site storage, and the browser refused it (" + String(e) + "). Try a normal window."));
     }
@@ -318,6 +347,21 @@ export class ChatPage {
         this.el("button", { type: "button", class: "btn", onclick: () => void this.start() }, "Try again"));
     }
     this.relayKey = self;
+    this.push = this.env.push?.({
+      // Closed first, or a click or Escape in the dialog would close it and lose the focus.
+      opening: () => { if (this.panel === "more") this.togglePanel("more"); },
+      closed: () => this.header?.querySelector<HTMLElement>("#more-toggle")?.focus(),
+      signer: this.signer, relay: this.env.relayUrl.replace(/^ws/, "http").replace(/\/$/, ""),
+      epoch: this.pushEpoch, standalone: !!this.env.standalone,
+      current: () => this.room?.channel,
+      teams: () => {
+        const opened = this.opened();
+        return this.teams.map(t => t.channel).filter(c => opened.has(c));
+      },
+      atLatest: () => this.connState === "online" && !!this.room?.loadedHistory && this.pinned,
+      navigate: (team, generation) => { void this.openPush(team, generation).catch(() => {}); },
+      signedOut: () => { this.stop(); this.card("Account changed", this.el("a", { href: CHAT_PATH }, "Reopen chat")); },
+    });
     this.layout();
     this.conn = new Connection(this.env.relayUrl, this.signer, this.env.socket, this.env.timers, { state: (s) => this.onState(s) });
     this.conn.start();
@@ -346,12 +390,18 @@ export class ChatPage {
     this.env.navigate("/");
   }
 
+  private pushEpoch = 0;
   private wasOnline = false;
 
   private onState(s: ConnState): void {
     // Back online after a gap: roster lines older than the room's catch-up window would be missed.
     const back = s === "online" && this.wasOnline && this.connState !== "online";
     this.connState = s;
+    if (s === "online" && this.discovered && this.pendingPush) {
+      const { team, generation } = this.pendingPush;
+      void this.openPush(team, generation).catch(() => {});
+    }
+    this.push?.updateFocus();
     if (this.env.standalone && this.room) this.refreshSend(this.room.channel);
     if (s === "online" && !this.wasOnline) {
       this.wasOnline = true;
@@ -447,14 +497,18 @@ export class ChatPage {
     if (!wanted && complete && !this.stopped) await this.onboard(null);
     if (this.stopped) return;
     this.discovered = true;
+    this.push?.teamsDiscovered(complete);
     this.renderSidebar();
+    if (this.pendingPush && await this.openPush(this.pendingPush.team, this.pendingPush.generation)) return;
     const target = this.hashTeam();
+    if (target && await this.openPush(target)) return;
+    if (this.stopped) return;
     if (target && target !== this.room?.channel) {
       this.open(target);
       if (complete) await this.onboard(target);
     } else if (!this.room && !this.roomWhy) {
-      // Only choose on entry. Unopened invites sort first but require an explicit open.
-      const opened = this.sidebarOrder().filter(row => !row.pending);
+      // Only choose on entry: the most recently active opened team. Invites require an explicit open.
+      const opened = this.sidebarOrder().filter(row => !row.pending).sort((a, b) => b.newest - a.newest);
       const last = this.lastTeam();
       const recent = opened.find(row => row.team.channel === last) ?? opened[0];
       if (recent) this.open(recent.team.channel);
@@ -685,22 +739,36 @@ export class ChatPage {
   }
 
   private markRead(channel: string, at: number): void {
+    if (this.pushPreview && this.room?.channel === channel) return;
     const r = this.reads();
     if ((r[channel] ?? -1) >= at) return;
     r[channel] = at;
     this.env.local.setItem(READ_KEY, JSON.stringify(r));
   }
 
-  /** Pending invites first, then by newest message (spec §5.2). */
-  sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean }> {
+  /** Per team, when I was last added to it or created it: the activity of a team with no messages yet. */
+  private joinedAt(): Map<string, number> {
+    const out = new Map<string, number>();
+    for (const e of this.memberEvents.values()) {
+      const mine = e.kind === 9000 ? e.tags.some((t) => t[0] === "p" && t[1] === this.me) : e.kind === 9007 && e.pubkey === this.me;
+      const ch = mine ? e.tags.find((t) => t[0] === "h")?.[1] : undefined;
+      if (ch && (out.get(ch) ?? -1) < e.created_at) out.set(ch, e.created_at);
+    }
+    return out;
+  }
+
+  /** Most recent activity first (spec §5.2), pending invites included: opening a team never moves a row. */
+  sidebarOrder(): Array<{ team: TeamEntry; pending: boolean; unread: boolean; newest: number }> {
     const opened = this.opened();
     const reads = this.reads();
     const rows = this.teams.map((team) => {
       const newest = this.newestMsg.get(team.channel) ?? -1;
       return { team, pending: !opened.has(team.channel), unread: newest > (reads[team.channel] ?? -1) && opened.has(team.channel), newest };
     });
-    rows.sort((a, b) => Number(b.pending) - Number(a.pending) || b.newest - a.newest || a.team.channel.localeCompare(b.team.channel));
-    return rows.map(({ team, pending, unread }) => ({ team, pending, unread }));
+    const joined = this.joinedAt();
+    const active = (r: { team: TeamEntry; newest: number }) => Math.max(r.newest, joined.get(r.team.channel) ?? -1);
+    rows.sort((a, b) => active(b) - active(a) || a.team.channel.localeCompare(b.team.channel));
+    return rows;
   }
 
   private teamLabel(t: TeamEntry | undefined, channel: string): string {
@@ -856,7 +924,7 @@ export class ChatPage {
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
-    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    const bar = this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -870,24 +938,36 @@ export class ChatPage {
     viewport?.addEventListener("scroll", this.fitViewport);
     this.fitViewport();
     this.feedResize?.disconnect();
-    let width = this.list.clientWidth, height = this.list.clientHeight;
+    let width = this.list.clientWidth, height = this.list.clientHeight, banner = 0;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
+        // The composer and the disconnected banner float over the feed: its padding follows their heights (account.css).
+        this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
+        const grown = bar.offsetHeight - banner;
+        banner += grown;
+        this.roomEl.style.setProperty("--conn-h", banner + "px");
         width = this.list.clientWidth;
         height = this.list.clientHeight;
         if (this.pinned && this.list.querySelector(".msg")) this.list.scrollTop = this.list.scrollHeight;
+        // The padding above the messages changed: keep what is being read where it was.
+        // At the very top nothing is above it, so the padding moves it clear of the banner.
+        else if (grown && this.list.scrollTop > 0) this.list.scrollTop += grown;
       });
-      this.feedResize.observe(this.list);
+      // Border box: the padding set above must not notify again.
+      this.feedResize.observe(this.list, { box: "border-box" });
     }
     this.list.addEventListener("scroll", () => {
       // Scroll anchoring can fire before the resize observer.
       if (!this.feedResize || (width === this.list.clientWidth && height === this.list.clientHeight)) {
         this.pinned = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
       }
+      this.push?.updateFocus();
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
     this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.feedResize?.observe(this.composer, { box: "border-box" });
+    this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
     const hasFiles = (ev: globalThis.Event) => [...((ev as DragEvent).dataTransfer?.types ?? [])].includes("Files");
     this.roomEl.addEventListener("dragover", (ev) => {
@@ -903,6 +983,13 @@ export class ChatPage {
       ev.preventDefault();
       this.files.add(this.room.channel, files as Picked[]);
     });
+    const acknowledge = () => {
+      if (!this.pushPreview || !this.room?.loadedHistory) return;
+      this.pushPreview = undefined;
+      if (this.room.lastShown) this.markRead(this.room.channel, this.room.lastShown.created_at);
+    };
+    this.roomEl.addEventListener("pointerdown", acknowledge);
+    this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
       this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
@@ -999,7 +1086,59 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- a team (§5.3)
 
-  open(channel: string): void {
+  /** Consume a click once. Never treat it as an invitation or start onboarding.
+   * A warm tab's membership snapshot may be stale after suspension. */
+  private async openPush(team: string, generation?: string): Promise<boolean> {
+    const { target, active } = await pushState(this.env.idb, state => state);
+    if (!target || target.team !== team || (generation && generation !== target.generation)) {
+      if (this.pendingPush?.team === team && this.pendingPush.generation === generation) this.pendingPush = undefined;
+      return false;
+    }
+    if (this.stopped) return true;
+
+    // A warm click has no hash. Remember which tab should resume it, but
+    // leave the worker's marker intact until we can actually consume it.
+    const ready = () => this.discovered && this.connState === "online";
+    const joined = () => this.opened().has(team) && this.teams.some(t => t.channel === team);
+    const startedReady = ready();
+    let allowed = startedReady && joined() && active?.owner === this.me &&
+      active.generation === target.generation && target.expires > this.env.now();
+    if (generation && allowed) {
+      let complete = true;
+      const events = await this.conn!.query([{ kinds: [MEMBER_LIST_KIND], "#d": [team], authors: [this.relayKey] }],
+        () => { complete = false; }).catch(() => []);
+      allowed = complete && !!memberList(events, this.relayKey, team)?.some(([pk]) => pk === this.me);
+    }
+    const result = await pushState(this.env.idb, state => {
+      const click = state.target;
+      // A newer click or another tab may have won while membership loaded.
+      if (this.stopped || !click || click.team !== team || click.generation !== target.generation ||
+          click.event !== target.event || click.expires !== target.expires) return;
+      const valid = state.active?.owner === this.me && state.active.generation === click.generation &&
+        click.expires > this.env.now();
+      if (valid && (!startedReady || !ready())) return "wait";
+      delete state.target;
+      return valid && allowed && joined() ? "open" : "reject";
+    });
+    if (!result || this.stopped) return true;
+    if (result === "wait") {
+      if (ready()) return this.openPush(team, target.generation);
+      this.pendingPush = { team, generation: target.generation };
+      this.closeRoom("Reconnect to open this message.");
+      return true;
+    }
+    this.pendingPush = undefined;
+    if (result === "reject" || !ready()) {
+      this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search);
+      this.closeRoom("Choose a team.");
+      return true;
+    }
+    this.open(team, target.event);
+    return true;
+  }
+
+  open(channel: string, pushEvent?: string): void {
+    this.pushPreview = pushEvent ? { event: pushEvent, scrolled: false } : undefined;
     this.resetPanel();
     const team = this.teams.find((t) => t.channel === channel);
     this.env.history.replaceState(null, "", this.env.location.pathname + this.env.location.search + "#" + channel);
@@ -1034,6 +1173,7 @@ export class ChatPage {
     }
     this.renderSidebar();
     this.renderRoom();
+    this.push?.opened();
   }
 
   private closeRoom(why: string | null): void {
@@ -1042,6 +1182,8 @@ export class ChatPage {
     this.resetPanel();
     this.conn?.unsubscribe("room");
     this.room = null;
+    this.pushPreview = undefined;
+    this.push?.updateFocus();
     this.renderSidebar();
     this.renderRoom(why);
   }
@@ -1071,7 +1213,7 @@ export class ChatPage {
     const fresh = events.filter((e) => room.messages.get(e.id) === e);
     if (fresh.length === 1 && room.lastShown && byTime(room.lastShown, fresh[0]!) < 0 && room.outgoing.size === 0 && !wasPending && !this.asks.get(room.channel)?.length && !this.list.querySelector(".msg.asking") && this.list.querySelector(".msg")) {
       const atEnd = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
-      this.list.appendChild(this.messageRow(fresh[0]!, null));
+      this.list.appendChild(this.messageRow(fresh[0]!, null, fresh[0]!.content.includes("@") ? this.handleRoles(room.channel) : undefined));
       room.lastShown = fresh[0]!;
       this.markRead(room.channel, fresh[0]!.created_at);
       if (atEnd) this.list.scrollTop = this.list.scrollHeight;
@@ -1130,7 +1272,6 @@ export class ChatPage {
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
     box.value = this.readDraft(channel);
-    box.addEventListener("input", () => this.saveDraft(channel, box.value));
     const mentions = this.mentionPicker(channel, box);
     const send = () => {
       const text = box.value;
@@ -1144,6 +1285,12 @@ export class ChatPage {
         err.hidden = false;
         return;
       }
+      const recipients = mentions.recipients();
+      if (!this.currentMentions(channel, recipients)) {
+        err.textContent = "Team mentions changed. Remove the old @handle and choose again.";
+        err.hidden = false;
+        return;
+      }
       if (files) {
         const why = this.sendingFiles.has(channel) ? null : this.files.blocked(channel);
         if (why) {
@@ -1152,13 +1299,14 @@ export class ChatPage {
           return;
         }
         err.hidden = true;
-        void this.sendWithFiles(channel, text.trim() ? text : "", box);
+        void this.sendWithFiles(channel, text.trim() ? text : "", box, recipients, mentions.reset);
         return;
       }
       err.hidden = true;
       box.value = "";
+      mentions.reset();
       this.saveDraft(channel, "");
-      void this.send(channel, text);
+      void this.send(channel, text, recipients);
     };
     // A picture on the clipboard joins the files instead of pasting nothing.
     box.addEventListener("paste", (ev) => {
@@ -1279,6 +1427,7 @@ export class ChatPage {
         tool("more", "More options", this.panel === "files" ? "files-panel" : "more-panel")));
     if (this.panel === "more") {
       this.header.append(this.el("div", { class: "more-panel", id: "more-panel" },
+        this.push?.button,
         this.el("button", { type: "button", id: "files-toggle", onclick: () => {
           this.filesWant = [];
           this.togglePanel("files");
@@ -1355,6 +1504,9 @@ export class ChatPage {
    */
   private renderHeaderQuietly(): void {
     if (!this.header) return;
+    // During notification lookup discovery has finished but the room still
+    // shows its skeleton. Only renderRoom may switch that whole view at once.
+    if (!this.room && this.composer?.querySelector(".sk-compose")) return;
     const a = this.env.doc.activeElement as HTMLElement | null;
     const inside = !!a && a !== this.header && this.header.contains(a);
     const inFiles = inside && a!.closest("#files-panel");
@@ -1396,20 +1548,31 @@ export class ChatPage {
     }
     else if (this.joinedStarter === room.channel) this.list.append(this.el("p", {class:"fine", role:"status"}, "A new member joined your team."));
     else if (!shown.length && !room.outgoing.size) this.list.appendChild(this.el("p", { class: "fine empty" }, "No messages yet. Say hello."));
+    const roles = this.handleRoles(room.channel);
     let last = 0;
     for (const e of shown) {
-      this.list.appendChild(this.messageRow(e, null));
+      this.list.appendChild(this.messageRow(e, null, roles));
       last = Math.max(last, e.created_at);
     }
     room.lastShown = shown.at(-1) ?? null;
-    for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o));
+    for (const o of room.outgoing.values()) this.list.appendChild(this.messageRow(o.event, o, roles));
     for (const a of this.asks.get(room.channel) ?? []) this.list.appendChild(this.askRow(room.channel, a));
     if (last) this.markRead(room.channel, last);
     // On short screens keep the top of the invite visible instead of jumping to its footer.
     if ((shown.length || room.outgoing.size) && (scrollToEnd || atEnd)) this.list.scrollTop = this.list.scrollHeight;
+    if (this.pushPreview) {
+      const row = [...this.list.querySelectorAll<HTMLElement>(".msg")].find(el => el.dataset.id === this.pushPreview?.event);
+      if (row) {
+        row.classList.add("push-target");
+        if (!this.pushPreview.scrolled) row.scrollIntoView?.({ block: "center" });
+      }
+      this.pushPreview.scrolled = true;
+      this.pinned = this.list.scrollHeight - this.list.scrollTop - this.list.clientHeight < 40;
+    }
+    this.push?.updateFocus();
   }
 
-  private messageRow(e: Event, out: Outgoing | null): HTMLElement {
+  private messageRow(e: Event, out: Outgoing | null, roles?: HandleRoles): HTMLElement {
     const when = new Date(e.created_at * 1000);
     const line = this.rosterRow(e, out);
     if (line) return line;
@@ -1430,7 +1593,7 @@ export class ChatPage {
     const row = this.el("article", { class: "msg" + (expert ? " expert" : e.pubkey === this.me ? " mine" : "") + (out ? " " + out.state : ""), "data-id": e.id },
       this.el("div", { class: "meta" }, ...who,
         sending ? this.el("span", { class: "sending-stamp", role: "status" }, stamp, this.el("span", {}, "Sending…")) : stamp),
-      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text)),
+      this.el("div", { class: "text", dir: "auto" }, ...renderText(this.env.doc, text, roles)),
       files);
     if (!sending) this.outStatus(row, out);
     return row;
@@ -1509,7 +1672,10 @@ export class ChatPage {
   private saveDraft(channel: string, text: string): void {
     try {
       if (text) this.env.session.setItem(this.draftKey(channel), text);
-      else this.env.session.removeItem(this.draftKey(channel));
+      else {
+        this.env.session.removeItem(this.draftKey(channel));
+        this.env.session.removeItem(this.draftKey(channel) + ":mentions");
+      }
     } catch { /* Storage full: leave the live composer usable. */ }
   }
 
@@ -1525,7 +1691,7 @@ export class ChatPage {
   }
 
   /** Upload every file, then post one kind 9 with an imeta per file (§4.3); nothing is posted until all are up. */
-  private async sendWithFiles(channel: string, text: string, box: HTMLTextAreaElement): Promise<void> {
+  private async sendWithFiles(channel: string, text: string, box: HTMLTextAreaElement, recipients: Map<string, string>, reset: () => void): Promise<void> {
     if (this.sendingFiles.has(channel)) return;
     this.sendingFiles.add(channel);
     this.refreshSend(channel);
@@ -1540,13 +1706,18 @@ export class ChatPage {
       if (this.room?.channel === channel) this.showError(this.files.blocked(channel) ?? "Not every file is on the relay: fix or remove the ones in red, then Send again.");
       return;
     }
+    if (!this.currentMentions(channel, recipients)) {
+      if (this.room?.channel === channel) this.showError("Team mentions changed during upload. Choose the members again.");
+      return;
+    }
     // The box is emptied only now, and only if it still holds what was sent.
     if (box.value === text || (!text && !box.value.trim())) {
       box.value = "";
+      reset();
       const draft = this.readDraft(channel);
       if (draft === text || (!text && !draft.trim())) this.saveDraft(channel, "");
     }
-    await this.send(channel, text, imeta);
+    await this.send(channel, text, recipients, imeta);
   }
 
   private outStatus(row: HTMLElement, out: Outgoing | null): void {
@@ -1578,22 +1749,23 @@ export class ChatPage {
 
   // ---------------------------------------------------------------- send and leave
 
-  private async send(channel: string, text: string, imeta: string[][] = []): Promise<void> {
+  private async send(channel: string, text: string, recipients: Map<string, string>, imeta: string[][] = []): Promise<void> {
     // Decided before sending: the question goes to the team as typed, and only the addressed text
     // goes to the expert, once the team has it.
     const added = this.addedExperts(channel);
     // Only official experts get the single-expert shortcut. Community requests require an @mention.
     const implicit = added.length === 1 && this.official().includes(added[0]!) && this.aloneHere(channel);
     const to = this.secretKey && text ? addressed(text, added, implicit, (e) => this.expertHandle(e)) : null;
-    const event = await this.signMessage(channel, text, imeta);
+    const tags = [...new Set(recipients.values())].map(pk => ["p", pk]);
+    const event = await this.signMessage(channel, text, [...tags, ...imeta]);
     // Signed: the files are in the message now; a refusal keeps them there, with Retry.
     if (event && imeta.length) this.files.clear(channel);
     if (event && await this.deliver(channel, event) && to) for (const e of to.experts) this.askExpert(channel, e, to.ask);
   }
 
-  private async signMessage(channel: string, text: string, imeta: string[][] = []): Promise<Event | null> {
+  private async signMessage(channel: string, text: string, tags: string[][]): Promise<Event | null> {
     try {
-      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000), imeta));
+      return await this.signer!.sign(messageTemplate(channel, text, Math.floor(this.env.now() / 1000), tags));
     } catch (e) {
       this.showError(e instanceof ExtensionError ? e.message : "Could not sign the message (" + String(e) + ").");
       return null;
@@ -1716,6 +1888,7 @@ export class ChatPage {
   stop(): void {
     this.env.doc.defaultView?.removeEventListener("online", this.resumeStart);
     this.stopped = true;
+    this.push?.stop();
     const viewport = this.env.doc.defaultView?.visualViewport;
     viewport?.removeEventListener("resize", this.fitViewport);
     viewport?.removeEventListener("scroll", this.fitViewport);
@@ -2218,18 +2391,80 @@ export class ChatPage {
     if (box && this.room) box.placeholder = this.composePlaceholder(this.room.channel);
   }
 
+  // Visual only: a handle in text is not evidence of a notification or an expert job.
+  private handleRoles(channel: string): HandleRoles {
+    const roles = new Map<string, "member" | "expert">();
+    for (const m of this.mentionOptions(channel)) if (m.member) roles.set(m.handle, "member");
+    // The picker omits the viewer, but incoming messages can address them.
+    const mine = handleFor(this.names.get(this.me) ?? shortNpub(this.me));
+    if (mine) roles.set(mine, "member");
+    for (const e of this.addedExperts(channel)) roles.set(this.expertHandle(e), "expert");
+    return roles;
+  }
+
+  private mentionOptions(channel: string): Mention[] {
+    const experts = this.addedExperts(channel);
+    const reserved = new Set(experts.map(e => this.expertHandle(e)));
+    const names = new Map<string, string>();
+    for (const [pk] of this.teams.find(t => t.channel === channel)?.members ?? []) {
+      if (pk === this.me || pk === this.inviteKey) continue;
+      names.set(pk, handleFor(this.displayName(pk)) ?? "member-" + pk.slice(0, 8));
+    }
+    const handles = communityHandles(names, reserved, new Map());
+    return [
+      ...Array.from(handles, ([pubkey, handle]) => ({ pubkey, handle, name: this.displayName(pubkey), member: true })),
+      ...experts.filter(e => this.available(e)).map(e => ({
+        pubkey: e.pubkey, handle: this.expertHandle(e), name: this.expertName(e), member: false,
+      })),
+    ];
+  }
+
+  // Never redirect a selected handle to a new member or a newly added expert.
+  private currentMentions(channel: string, selected: Map<string, string>): boolean {
+    if (!selected.size) return true;
+    const options = this.mentionOptions(channel).filter(m => m.member);
+    const members = new Set(options.map(m => m.pubkey));
+    const owners = new Map(options.map(m => [m.handle, m.pubkey]));
+    const experts = new Set(this.addedExperts(channel).map(e => this.expertHandle(e)));
+    // A profile can arrive after selection. Keep the pinned key unless it left or the handle was taken.
+    return [...selected].every(([handle, pk]) => members.has(pk) && !experts.has(handle)
+      && (!owners.has(handle) || owners.get(handle) === pk));
+  }
+
   /**
-   * "@" in the box lists the team's experts, as Discord and X list people: typing narrows the list,
+   * "@" in the box lists members and experts, as Discord and X list people: typing narrows the list,
    * Up and Down choose, Enter or Tab (or a click) put the whole handle in, Escape closes it. So the
-   * person sees which expert a mention reaches before sending.
+   * person sees who a mention reaches before sending.
    */
-  private mentionPicker(channel: string, box: HTMLTextAreaElement): { list: HTMLElement; key(k: KeyboardEvent): boolean } {
-    const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Experts in this team", hidden: true });
+  private mentionPicker(channel: string, box: HTMLTextAreaElement) {
+    const draft = this.draftKey(channel) + ":mentions";
+    const selected = new Map<string, string>();
+    try {
+      const saved = JSON.parse(this.env.session.getItem(draft) ?? "[]");
+      for (const [handle, pk] of saved) if (typeof handle === "string" && typeof pk === "string" && /^[0-9a-f]{64}$/.test(pk)) selected.set(handle, pk);
+    } catch { /* No saved picks. */ }
+    const prune = () => {
+      // Only explicit picker selections notify. Pasted or quoted text cannot ping a team.
+      if (!selected.size) return;
+      const tokens = new Set(Array.from(box.value.matchAll(/(?:^|[\s(])@([\w-]+)/g), m => m[1]!.toLowerCase()));
+      for (const handle of selected.keys()) if (!tokens.has(handle)) selected.delete(handle);
+    };
+    prune();
+    const save = () => {
+      this.saveDraft(channel, box.value);
+      prune();
+      try {
+        if (selected.size) this.env.session.setItem(draft, JSON.stringify([...selected]));
+        else this.env.session.removeItem(draft);
+      } catch { /* Still usable without storage. */ }
+    };
+    box.addEventListener("input", save);
+    const list = this.el("ul", { class: "mention-list", id: "mention-list", role: "listbox", "aria-label": "Team members and experts", hidden: true });
     // A combobox whose popup is the list (ARIA 1.2): expanded while it shows.
     box.setAttribute("role", "combobox");
     box.setAttribute("aria-controls", "mention-list");
     box.setAttribute("aria-expanded", "false");
-    let shown: Expert[] = [];
+    let shown: Mention[] = [];
     let active = 0;
     // Where the "@" being completed starts in the box.
     let at = -1;
@@ -2241,11 +2476,12 @@ export class ChatPage {
       box.setAttribute("aria-expanded", "false");
       box.removeAttribute("aria-activedescendant");
     };
-    const pick = (e: Expert) => {
+    const pick = (e: Mention) => {
       const caret = box.selectionStart ?? box.value.length;
-      const insert = "@" + this.expertHandle(e) + " ";
+      const insert = "@" + e.handle + " ";
       box.value = box.value.slice(0, at) + insert + box.value.slice(caret);
-      this.saveDraft(channel, box.value);
+      if (e.member) selected.set(e.handle, e.pubkey);
+      save();
       const to = at + insert.length;
       box.setSelectionRange(to, to);
       close();
@@ -2258,9 +2494,11 @@ export class ChatPage {
           // Keeps the focus (and the caret) in the box.
           onmousedown: (ev) => ev.preventDefault(),
           onclick: () => pick(e) },
-          this.el("strong", {}, this.expertName(e)), this.el("span", { class: "expert-handle" }, "@" + this.expertHandle(e))));
+          this.el("span", { class: e.member ? "member-handle" : "expert-handle", title: e.name + " · " + npubOf(e.pubkey) }, "@" + e.handle),
+          this.el("span", { class: "mention-role" }, e.member ? "Member" : "Expert")));
       });
       list.hidden = !shown.length;
+      if (active === 0) list.scrollTop = 0;
       box.setAttribute("aria-expanded", String(!!shown.length));
       if (shown.length) box.setAttribute("aria-activedescendant", "mention-" + active);
       else box.removeAttribute("aria-activedescendant");
@@ -2271,11 +2509,11 @@ export class ChatPage {
       const m = /(^|[\s(])@([\w-]*)$/.exec(box.value.slice(0, caret));
       if (!m) return close();
       const q = m[2]!.toLowerCase();
-      const experts = this.addedExperts(channel).filter(e => this.available(e));
-      const hit = (e: Expert, f: (s: string) => boolean) => f(this.expertHandle(e)) || f(this.expertName(e).toLowerCase());
-      const first = experts.filter((e) => hit(e, (s) => s.startsWith(q)));
-      const next = [...first, ...experts.filter((e) => !first.includes(e) && hit(e, (s) => s.includes(q)))];
-      if (next.length !== shown.length || next.some((e, i) => e !== shown[i])) active = 0;
+      const options = this.mentionOptions(channel);
+      const hit = (e: Mention, f: (s: string) => boolean) => f(e.handle) || f(e.name.toLowerCase());
+      const first = options.filter(e => hit(e, s => s.startsWith(q)));
+      const next = [...first, ...options.filter(e => !hit(e, s => s.startsWith(q)) && hit(e, s => s.includes(q)))];
+      if (next.length !== shown.length || next.some((e, i) => e.handle !== shown[i]?.handle)) active = 0;
       at = caret - m[2]!.length - 1;
       shown = next;
       draw();
@@ -2292,6 +2530,7 @@ export class ChatPage {
         active = (active + (k.key === "ArrowDown" ? 1 : shown.length - 1)) % shown.length;
         k.preventDefault();
         draw();
+        list.children[active]?.scrollIntoView?.({ block: "nearest" });
         return true;
       }
       // Shift+Tab still moves the focus back.
@@ -2309,7 +2548,7 @@ export class ChatPage {
       }
       return false;
     };
-    return { list, key };
+    return { list, key, recipients: () => { prune(); return new Map(selected); }, reset: () => { close(); selected.clear(); } };
   }
 
   private expertsPanel(channel: string): HTMLElement {

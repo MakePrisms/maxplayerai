@@ -508,6 +508,45 @@ pub fn session_tree_unchanged(workdir: &Path, base_oid: &str) -> Result<bool, Se
     Ok(raw == stripped)
 }
 
+/// Whether the workdir holds work a git delivery would carry, asked BEFORE the snapshot and without
+/// touching the index file or the refs: the same question the snapshot's gate asks. `base_oid` is
+/// what the job was provisioned at, or a session's last delivered commit; `None` is from scratch.
+pub fn has_deliverable_tree(
+    workdir: &Path,
+    base_oid: Option<&str>,
+) -> Result<bool, SellerGitError> {
+    if let Some(base_oid) = base_oid {
+        return session_tree_unchanged(workdir, base_oid).map(|unchanged| !unchanged);
+    }
+    let repo = Repository::open(workdir)
+        .map_err(|error| SellerGitError::Io(format!("tree check: open workdir: {error}")))?;
+    let mut index = repo
+        .index()
+        .map_err(|_| SellerGitError::CommandFailed("tree-check-index"))?;
+    index
+        .add_all(["*"].iter(), IndexAddOption::DEFAULT, None)
+        .map_err(|_| SellerGitError::CommandFailed("tree-check-add"))?;
+    index
+        .update_all(["*"].iter(), None)
+        .map_err(|_| SellerGitError::CommandFailed("tree-check-update"))?;
+    for name in RUNTIME_ARTIFACT_EXCLUSIONS
+        .iter()
+        .copied()
+        .chain([delivery_sentinel::SENTINEL_FILE])
+    {
+        let _ = index.remove_path(Path::new(name));
+    }
+    Ok(!index.is_empty())
+}
+
+/// Off-runtime [`has_deliverable_tree`].
+pub async fn has_deliverable_tree_off_runtime(
+    workdir: PathBuf,
+    base_oid: Option<String>,
+) -> Result<bool, SellerGitError> {
+    off_runtime(move || has_deliverable_tree(&workdir, base_oid.as_deref())).await
+}
+
 /// Count the blobs in `tree` and sum their byte sizes — the node-observed execution facts recorded
 /// in the manifest. Walks the tree (not the workdir), so it measures exactly what will be delivered.
 /// Fail-closed: an unreadable object aborts rather than under-counting the delivered work.
@@ -2073,6 +2112,31 @@ mod tests {
         );
         assert!(message.contains("no-such-cache"), "libgit2 message must be carried: {message}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The answer must be the one the snapshot's own gate gives: the seller's files are no work.
+    #[test]
+    fn a_tree_is_deliverable_once_the_agent_added_to_it() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let workdir = root.path().join("work");
+        std::fs::create_dir(&workdir).expect("workdir");
+        let identity = DeliveryAgentIdentity::for_seller(&"e".repeat(64));
+        init_empty_delivery_workdir(&workdir, &identity).expect("init");
+        let deliverable = |base: Option<&str>| has_deliverable_tree(&workdir, base).expect("tree");
+
+        assert!(!deliverable(None));
+        for name in RUNTIME_ARTIFACT_EXCLUSIONS {
+            std::fs::write(workdir.join(name), "seller").expect("runtime file");
+        }
+        assert!(!deliverable(None));
+
+        std::fs::write(workdir.join("input.txt"), "from the buyer").expect("input");
+        assert!(deliverable(None));
+        let base = snapshot_delivery(&workdir, &identity, None, "work", "m", &"a".repeat(64))
+            .expect("base");
+        assert!(!deliverable(Some(&base)));
+        std::fs::write(workdir.join("input.txt"), "edited").expect("edit");
+        assert!(deliverable(Some(&base)));
     }
 }
 

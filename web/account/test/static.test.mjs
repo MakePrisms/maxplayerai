@@ -36,7 +36,9 @@ test("vercel.json sends the spec's CSP exactly, and no-referrer, on every page",
 
 test("/account is the account page (index.html), the chat's Account link points there, and nothing links to Buzz", () => {
   const v = JSON.parse(read("vercel.json"));
+  assert.equal(headersFor("/v1/chat/push/key")["Cache-Control"], "private, no-store");
   assert.deepEqual(v.rewrites, [
+    { source: "/v1/chat/push/:action(key|register|confirm|settings|test|revoke|focus)", destination: "https://relay.maxplayer.ai/v1/chat/push/:action" },
     { source: "/account", destination: "/" },
     { source: "/account/team/invite", destination: "https://relay.maxplayer.ai/account/team/invite" },
     // Experts (docs/specs/web-chat-experts.md §4): one fixed path, a 64-hex job id, the relay's private job API.
@@ -166,7 +168,7 @@ test("only chat advertises the standalone app and its icons fit the declared siz
 
 test("built worker only precaches pinned shell files and bypasses private requests", async () => {
   execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root, stdio: "pipe" });
-  const origin = "https://account.maxplayer.ai";
+  const origin = "https://app.maxplayer.ai";
   const handlers = {};
   const removed = [];
   let files, active, task, activated = false;
@@ -218,4 +220,21 @@ test("built worker only precaches pinned shell files and bypasses private reques
   handlers.activate({ waitUntil });
   await task;
   assert.deepEqual(removed, ["maxplayer-chat-shell-old"]);
+});
+
+test("installed phone chat has the strip that keeps iOS from blurring the top of the page", () => {
+  assert.match(read("public/chat.html"), /<div class="top-edge" aria-hidden="true"><\/div>/);
+  const css = read("public/account.css");
+  const at = css.indexOf("@media (display-mode: standalone) and (max-width: 899px)");
+  const rule = css.slice(at).match(/\.top-edge \{([^}]*)\}/)[1];
+  // iOS reads background-color only from a fixed, full-width box over 10px tall.
+  assert.match(rule, /display: block; position: fixed;/);
+  assert.match(rule, /inset: 0 0 auto;/);
+  assert.ok(Number(rule.match(/height: (\d+)px/)[1]) > 10);
+  assert.match(rule, /background-color: var\(--well\)/);
+  assert.match(rule, /[^-]background-clip: text/);
+  assert.match(rule, /pointer-events: none/);
+  const top = Number(rule.match(/z-index: (\d+)/)[1]);
+  const others = [...css.replace(rule, "").matchAll(/z-index: (\d+)/g)].map(m => Number(m[1]));
+  assert.ok(top > Math.max(...others), "nothing on the page may cover it");
 });

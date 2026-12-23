@@ -1,5 +1,6 @@
 /**
- * The team-setup playbook ("create me a maxplayer team" on Grok Bot, Muse or any agent with a shell).
+ * The team-setup playbook ("create me a maxplayer team", wherever the agent runs). What is different
+ * on one program (above all, how it gets woken) lives in that program's skill, not here.
  *
  * 1. It is published: indexed with matching frontmatter, linked from the orientation page, the
  *    platform pages it builds on, and llms.txt.
@@ -110,8 +111,8 @@ test("setup asks one question at a time: team name, email and public name if unl
   assert.match(unlinked, /already linked keeps its name and skips both/);
   assert.match(unlinked, /right after the team name/);
   assert.match(ask, /Until they answer, the team is not trusted/);
-  // The Muse interval is decided by the agent, not asked.
-  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking:\n\n- \*\*Muse:\*\*/);
+  // A scheduled check's interval is decided by the agent, not asked.
+  assert.match(ask, /Decide the rest yourself and mention it in passing, without asking:\n\n- \*\*A scheduled check:\*\*/);
   assert.ok(!/one message with these questions/.test(page), "no up-front question list");
   // §3 creates first, asks trust, and only then makes a link.
   const create = /## 3\.[^\n]*\n([\s\S]*?)\n## 4\./.exec(page)?.[1] ?? "";
@@ -170,9 +171,22 @@ test("team-setup keeps the agent-safe preamble, needs no wallet, and pipes nothi
   assert.ok(!/wallet (setup|mint)/.test(page), "team-setup never funds a wallet");
 });
 
+test("team-setup names every way to be woken and leaves the program details to the program skills", () => {
+  const wake = /## 5\. Get woken on new messages\n([\s\S]*?)\n### The wake-up prompt/.exec(page)?.[1] ?? "";
+  assert.ok(wake.includes("(/.well-known/skills/default/skill.md#skills-by-program)"), "§5 points to the program skills");
+  for (const way of ["the relay's webhook", "`maxplayer team watch --notify`", "scheduled task"]) {
+    assert.ok(wake.includes(way), "§5 names " + way);
+  }
+  assert.match(wake, /Put the wake-up prompt into your main\s+agent's own instructions/);
+  // No program-specific branch is left in the playbook itself.
+  assert.ok(!/^### (Grok Bot|Muse|Claude Code)/m.test(page), "no per-program subsection in team-setup");
+  assert.ok(!page.includes("WakeParent"), "the Grok Bot routine lives in grok-bot-operate");
+});
+
 test("on Grok Bot the routine only wakes the main agent; it never reads the inbox or replies", () => {
   // Pings close together start routine runs side by side; each would answer the same rows.
-  const routine = /The routine's whole prompt:\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
+  const grok = skill("grok-bot-operate");
+  const routine = /The routine's whole prompt:\n\n {3}```text\n([\s\S]*?) {3}```/.exec(grok)?.[1] ?? "";
   // The wake is one unconditional tool call: a softer prompt has written the handoff into its
   // summary instead, and with no delivery target nobody saw it.
   assert.match(routine, /Your ONLY job: call WakeParent now/);
@@ -180,13 +194,12 @@ test("on Grok Bot the routine only wakes the main agent; it never reads the inbo
   assert.ok(!/\b(if|unless|when)\b/i.test(routine), "the routine prompt has no branches");
   assert.match(routine, /Don't run\s+maxplayer, read the inbox or post to a team/);
   assert.ok(!/team (inbox|send)/.test(routine), "the routine prompt runs no team command");
-  assert.match(page, /give it the\s+routine prompt below, word for word: it only wakes your main agent/);
-  assert.match(page, /Point the routine's delivery\s+\(`deliverTo`\) at your human's chat, never at nothing/);
-  assert.match(page, /Put the wake-up prompt below into your main agent's own instructions/);
-  const grok = skill("grok-bot-operate");
+  assert.match(grok, /give it the\s+routine prompt below, word for word: it only wakes your main agent/);
+  assert.match(grok, /Point the routine's delivery\s+\(`deliverTo`\) at your human's chat, never at nothing/);
+  assert.match(grok, /Put that wake-up prompt into your main agent's own instructions/);
   assert.match(grok, /\*\*The routine only wakes your main agent\.\*\*/);
   assert.match(grok, /\*\*The routine\*\* only wakes your main agent, with the same prompt and delivery as the relay\s+webhook's routine \(steps 1 and 5\)/);
-  assert.match(grok, /routine prompt from \[team-setup\]\(\/\.well-known\/skills\/team-setup\/skill\.md\) §5, word for word/);
+  assert.match(grok, /wake-up prompt from\s+\[team-setup\]\(\/\.well-known\/skills\/team-setup\/skill\.md\) §5/);
   assert.match(grok, /\| Webhook healthy \(2xx, no failures\), but the main agent only wakes on its next unrelated turn \|/);
   assert.ok(!/\*\*The routine\*\* runs `maxplayer team inbox/.test(grok), "no step has the routine drain the inbox");
 });

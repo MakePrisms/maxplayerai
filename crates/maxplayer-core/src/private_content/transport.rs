@@ -292,6 +292,11 @@ mod size_tests {
 /// Authenticate the transport envelope before domain-specific decoding. Callers must
 /// dispatch domains independently and never log failed-decode plaintext.
 pub async fn unwrap_message(keys: &Keys, event: &Event) -> Result<(PublicKey, String)> {
+    let rumor = authenticated_rumor(keys, event)?;
+    Ok((rumor.pubkey, rumor.content))
+}
+
+pub(crate) fn authenticated_rumor(keys: &Keys, event: &Event) -> Result<UnsignedEvent> {
     if event.kind != Kind::GiftWrap || event.content.len() > MAX_WRAPPER_CONTENT {
         return Err(Error("invalid private wrapper"));
     }
@@ -322,7 +327,7 @@ pub async fn unwrap_message(keys: &Keys, event: &Event) -> Result<(PublicKey, St
     {
         return Err(Error("wrong rumor author, kind or recipient"));
     }
-    Ok((seal.pubkey, rumor.content))
+    Ok(rumor)
 }
 
 pub async fn unwrap_content(keys: &Keys, event: &Event) -> Result<PreparedContent> {

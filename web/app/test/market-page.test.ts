@@ -9,6 +9,7 @@
  * the filters it is sent and answers ONE request per `step()`, so a test can stand between two pages of history.
  */
 import "fake-indexeddb/auto";
+import { finalizeEvent, generateSecretKey } from "nostr-tools/pure";
 import { IDBFactory } from "fake-indexeddb";
 import assert from "node:assert/strict";
 import { test } from "node:test";
@@ -460,4 +461,33 @@ test("names: a profile in the boundary second of a full page is not skipped, and
     assert.equal(views[0]!.experts.find((e) => e.key === SELLERS[2])?.name, "plain-review", "named in the first view");
     assert.ok(sent.some((t) => t.startsWith('["CLOSE","n1"')), "the first page is closed before the next is asked for");
   } finally { h.stop(); }
+});
+
+test("the market reader exposes Buzz only for the opted-in expert, never a forgery or retraction", async () => {
+  globalThis.indexedDB = new IDBFactory();
+  const key = generateSecretKey();
+  const beat = (at: number, list: boolean) => finalizeEvent({
+    kind: HEARTBEAT, created_at: at, content: "",
+    tags: tagged([["d","maxplayer-seller"],["accepting","y"],["v","1"],["rate","0"],
+      ...(list ? [["buzz","invite-v1"]] : [])]),
+  }, key);
+  const on = beat(NOW - 10, true);
+  const fake = finalizeEvent(onTemplate(), generateSecretKey());
+  function onTemplate() {
+    return {kind: HEARTBEAT, created_at: NOW - 10, content: "", tags: on.tags};
+  }
+  for (const retract of [false,true]) {
+    globalThis.indexedDB = new IDBFactory();
+    const relay = new FakeRelay([...market(), on, {...fake, sig:"0".repeat(128)},
+      ...(retract ? [beat(NOW - 1,false)] : [])]);
+    const { h } = await open(relay);
+    try {
+      relay.names.drain();
+      relay.source.drain();
+      h.setWindow("all");
+      assert.equal(Boolean(h.expert(on.pubkey)?.buzz), !retract);
+      assert.ok(!h.expert(fake.pubkey)?.buzz);
+      assert.ok(!h.expert(SELLERS[0])?.buzz);
+    } finally { h.stop(); }
+  }
 });

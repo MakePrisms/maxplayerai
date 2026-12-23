@@ -501,6 +501,9 @@ pub use session_turn::{accept_turn_async, turn_parent_commit};
 /// Local accept-bind recorded by [`accept_claim`] for authorize_pay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcceptedBind {
+    /// Offline operator signature. Durable in the very first pending bind.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unscanned_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub private_evidence: Option<crate::private_content::evidence::PrivateEvidence>,
     pub job_id: String,
@@ -765,6 +768,11 @@ pub async fn post_job_async(
 ) -> Result<PostJobOutcome, JobLifecycleError> {
     let visibility = crate::private_content::runtime::requested_visibility(home,request.visibility)
         .map_err(|error|JobLifecycleError::Input(error.to_string()))?;
+    crate::review::enrollment::preflight(home, visibility == crate::private_content::wire::Visibility::Private)
+        .map_err(JobLifecycleError::Input)?;
+    if home.config.review.require_delivery_malware {
+        crate::opline!("buyer: delivery evidence and file access go to the reviewer even for trusted sellers and prompt skips; malware-only reviews do not use TypeSafe. Unsupported archives require an explicit decision.");
+    }
     if visibility == crate::private_content::wire::Visibility::Private {
         if request.output_category.is_none() {
             return Err(JobLifecycleError::Input("private jobs require an explicit output_category".into()));
@@ -910,6 +918,7 @@ pub async fn post_job_async(
         .map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
     crate::private_content::public_v2::Context::open(home).and_then(|mut ctx|ctx.remember(&event,&event))
         .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
+    crate::review::enrollment::enroll(home, &event.id.to_hex(),false).map_err(JobLifecycleError::Input)?;
     note_offer_before_publication(&event.id.to_hex())?;
     // Publish exactly the signed event retained locally (no second signing timestamp).
     publish_signed_event_async(home, &keys, &event).await?;
@@ -1575,6 +1584,8 @@ pub async fn prepare_award_async(
         }
     }
 
+    crate::review::enrollment::adopt(home,&request.job_id,&offer.author_pubkey,None)
+        .map_err(JobLifecycleError::Input)?;
     // Surface the mints the claim's creq quotes so an incompatible award is visible before the
     // buyer commits (informational — the pay path's mint checks remain the settlement authority).
     let quoted_mints = claim
@@ -1908,17 +1919,38 @@ pub async fn accept_claim_async(
         offer: request.job_id.clone(), event: result.result_id.clone(),
         kind: crate::kinds::JOB_RESULT_KIND, commit: result.commit_oid.clone(),
     };
+    let mut scan_ticket = None;
     let review_id = if load_accepted_bind(home, &request.job_id)?.is_none() {
-        crate::review::check_buyer_detailed(
-            home,
-            &keys,
-            &review_subject,
-            &claim.seller_pubkey,
-            result.private_evidence.as_ref(),
-            request.accept_review_verdict.as_deref(),
-        )
-        .await
-        .map_err(JobLifecycleError::Input)?
+        if let Some(pin) = crate::review::enrollment::adopt(home, &request.job_id,&offer.author_pubkey,
+            result.private_evidence.as_ref().map(|e|crate::review::private::is_private(&e.offer)))
+            .map_err(JobLifecycleError::Input)?
+        {
+            let ticket = crate::review::protected::check(
+                home,
+                &keys,
+                &pin,
+                &review_subject,
+                offer,
+                result,
+                request.accept_review_verdict.as_deref(),
+            )
+            .await
+            .map_err(JobLifecycleError::Input)?;
+            let pass = ticket.pass.clone();
+            scan_ticket = Some(ticket);
+            Some(pass)
+        } else {
+            crate::review::check_buyer_detailed(
+                home,
+                &keys,
+                &review_subject,
+                &claim.seller_pubkey,
+                result.private_evidence.as_ref(),
+                request.accept_review_verdict.as_deref(),
+            )
+            .await
+            .map_err(JobLifecycleError::Input)?
+        }
     } else {
         None
     };
@@ -1949,6 +1981,13 @@ pub async fn accept_claim_async(
     // THIS job releases. Held until the function returns (past the pending + finalized bind writes),
     // so the loser re-reads the winner's bind and refuses at `assert_single_settlement`.
     let _job_lock = acquire_job_lock(home, &request.job_id)?;
+    if load_accepted_bind(home,&request.job_id)?.is_none()
+        && crate::review::enrollment::load(home,&request.job_id).map_err(JobLifecycleError::Input)?.is_some()!=scan_ticket.is_some() {
+        return Err(JobLifecycleError::Input("review: delivery policy changed before acceptance".into()));
+    }
+    if let Some(ticket) = &scan_ticket {
+        ticket.recheck(home,&keys).map_err(JobLifecycleError::Input)?;
+    }
     if let Some(pass) = review_id {
         let id = &pass.event_id;
         let cfg = home.config.review.reject_at_or_above_ppm;
@@ -1957,6 +1996,7 @@ pub async fn accept_claim_async(
             .map(|unsafe_ppm| crate::review::AcceptedVerdict {
                 unsafe_ppm,
                 configured_threshold_ppm: cfg,
+                unscreened_paths: pass.unscreened_paths.clone(),
             });
         crate::review::record_pass(home, &review_subject, id, accepted)
             .map_err(JobLifecycleError::Input)?;
@@ -2127,6 +2167,7 @@ pub async fn accept_claim_async(
         // The bind records what a free trade actually is: no amount, no creq, no mints, no funding
         // or delivery mint, and the mode that makes `authorize_pay` refuse it (§2.5).
         let mut bind = AcceptedBind {
+            unscanned_signature: scan_ticket.as_ref().and_then(|t| t.signature.clone()),
             followup_id: None,
             private_evidence: result.private_evidence.clone(),
             job_id: request.job_id.clone(),
@@ -2262,6 +2303,7 @@ pub async fn accept_claim_async(
     // bind carries an empty `accept_event_id` (the pay path never reads that field — it is a
     // record only), then we publish and finalize the bind with the real id + timestamp.
     let mut bind = AcceptedBind {
+        unscanned_signature: scan_ticket.as_ref().and_then(|t| t.signature.clone()),
         followup_id: None,
         private_evidence: result.private_evidence.clone(),
         job_id: request.job_id.clone(),
@@ -2939,7 +2981,7 @@ pub(crate) fn validate_private_bind(home: &MaxplayerHome, bind: &AcceptedBind) -
     Ok(())
 }
 
-fn write_accepted_bind(home: &MaxplayerHome, bind: &AcceptedBind) -> Result<(), JobLifecycleError> {
+pub(super) fn write_accepted_bind(home: &MaxplayerHome, bind: &AcceptedBind) -> Result<(), JobLifecycleError> {
     let dir = home.root.join(JOBS_DIR);
     fs::create_dir_all(&dir).map_err(|error| JobLifecycleError::Io(error.to_string()))?;
     let path = bind_path(home, bind.followup_id.as_deref().unwrap_or(&bind.job_id));
@@ -3727,7 +3769,7 @@ fn result_view_from_event(
 
 fn serialize_accepted_view<S: serde::Serializer>(bind: &Option<AcceptedBind>, serializer: S) -> Result<S::Ok, S::Error> {
     let mut view=bind.clone();
-    if let Some(bind)=&mut view {bind.private_evidence=None;}
+    if let Some(bind)=&mut view {bind.private_evidence=None; bind.unscanned_signature=None;}
     serde::Serialize::serialize(&view,serializer)
 }
 
@@ -5178,6 +5220,7 @@ mod tests {
     #[test]
     fn authorize_from_bind_refuses_amount_drift() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5222,6 +5265,7 @@ mod tests {
     #[test]
     fn single_settlement_refuses_different_result_and_is_idempotent_on_same() {
         let existing = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5315,6 +5359,7 @@ mod tests {
             require_seller_signature(&Some("ab".repeat(64))).expect("valid non-empty sig accepted");
         assert_eq!(valid_sig, "ab".repeat(64));
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5372,6 +5417,7 @@ mod tests {
     #[test]
     fn explicit_and_bind_forms_build_identical_request() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5439,6 +5485,7 @@ mod tests {
     #[test]
     fn explicit_form_seals_repo_and_branch_from_bind() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5499,6 +5546,7 @@ mod tests {
     #[test]
     fn byte_equal_explicit_matches_bind_request() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5569,6 +5617,7 @@ mod tests {
         let bound_mint = "https://mint.minibits.cash/Bitcoin".to_string();
         let attacker_mint = "https://evil.example/attacker".to_string();
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5684,6 +5733,7 @@ mod tests {
             CashuPublicKey::from_str(&format!("02{}", seller_nostr.to_hex())).expect("p2pk");
 
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -5803,6 +5853,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let home = home::bootstrap(&root).expect("home");
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -6014,6 +6065,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let home = home::bootstrap(&root).expect("home");
         let mut bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -6089,6 +6141,7 @@ mod tests {
         let job_id = "aa".repeat(32);
 
         let bind_for = |result_id: &str| AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -6183,6 +6236,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         let home = home::bootstrap(&root).expect("home");
         let mut bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -6234,6 +6288,7 @@ mod tests {
     #[test]
     fn authorize_from_bind_requires_buyer_tip_match_hash() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -6280,6 +6335,7 @@ mod tests {
     #[test]
     fn assert_authorize_matches_bind_refuses_seller_mismatch() {
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -8031,6 +8087,7 @@ mod tests {
         let answer = "Europe/Zagreb";
         let digest = crate::receipt::result_content_hash_hex(answer);
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: Some(crate::receipt::DeliveryKind::Inline.as_str().to_owned()),
@@ -8071,6 +8128,7 @@ mod tests {
     #[test]
     fn authorize_request_from_bind_threads_contribution() {
         let mut bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: None,
@@ -9852,6 +9910,7 @@ mod private_flow_tests {
         let public_view = serde_json::to_string(&view.results[0]).unwrap();
         assert!(!public_view.contains("body_b64"), "internal signed evidence is not a presentation field");
         let bind = AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: Some(evidence.clone()), job_id: request.job_id.clone(), claim_id: evidence.claim.id.to_hex(),
             result_id: request.result_id.clone(), seller_pubkey: request.seller_pubkey.clone(), commit_oid: request.commit_oid.clone(),

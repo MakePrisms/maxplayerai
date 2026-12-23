@@ -31,9 +31,9 @@ Petar, Discord #buzz-human-client › web, 9 Dec 2026 (13:14–16:10 UTC):
 Petar, same thread, 10 Dec 2026 (10:06–11:03 UTC):
 
 5. "Show nsec" gives a plain nsec to copy and paste into Buzz.
-6. Sign-in and chat are separate pages on one origin: `account.maxplayer.ai` does the key, the
+6. Sign-in and chat are separate pages on one origin: `app.maxplayer.ai` does the key, the
    email linking and invite links, and offers the ways to open a team (our web chat, Buzz);
-   `account.maxplayer.ai/chat` is the chat, with all teams in a sidebar and the chat in the main
+   `app.maxplayer.ai/chat` is the chat, with all teams in a sidebar and the chat in the main
    section.
 7. An email is required. Simple email linking without a shell is the purpose of the account page.
 
@@ -102,7 +102,7 @@ only inside Buzz is handled by importing it on the page (§3.1), not by Buzz inv
 
 ## 2. The product: two pages on one origin
 
-`https://account.maxplayer.ai` is a static site with two pages. Both share the origin's storage,
+`https://app.maxplayer.ai` is a static site with two pages. Both share the origin's storage,
 so the key is stored once and nothing is handed between them.
 
 - **Account page, `/`.** The first visit creates a key in the browser (or uses a Nostr extension,
@@ -110,11 +110,15 @@ so the key is stored once and nothing is handed between them.
   6-digit code (§4) and redeems a team invite link (§5.5). The **Open** panel at `/account` shows the username,
   Open web chat, the public key with a copy action, and Settings (back up the key, Show nsec,
   sign out). A returning visitor with a ready account goes directly from `/` to chat.
-- **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, with
-  pending invites first. The header opens Members, Experts and More (Files, Invite members,
+- **Chat page, `/chat`.** Teams are in a sidebar on desktop and a team picker on mobile, most
+  recently active first (§5.2). The header opens Members, Experts and More (Files, Invite members,
   My account, Leave) over the conversation. Chat has no site footer; mobile also hides the site
-  navigation. History and team lists scroll independently, keeping the composer in view.
-  Without a team link, open the most recently active previously opened team (sidebar order,
+  navigation. History and team lists scroll independently, keeping the composer in view. The header
+  controls and the composer are translucent and float over the messages, which scroll and blur under
+  them; the feed's padding follows the composer's height, so the last message always clears it, and the
+  disconnected banner's, so the first one does. Neither moves someone reading older messages.
+  Browsers without backdrop blur, and people who ask for reduced transparency, get solid controls.
+  Without a team link, open the most recently active previously opened team (newest message,
   skipping pending invites). In standalone mode prefer this key’s last selected team if
   it is still an opened membership. Incoming messages can reorder teams but never switch rooms.
   The selected team is in the fragment, `/chat#<team id>`, so team ids never reach a server log.
@@ -174,7 +178,7 @@ item 1) has nothing to show or save; the page says the extension holds it.
 
 ### 3.3 Where the key lives in the browser
 
-In IndexedDB on `account.maxplayer.ai`, shared by both pages, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
+In IndexedDB on `app.maxplayer.ai`, shared by both pages, unencrypted, as raw bytes (WebCrypto cannot hold a secp256k1
 Schnorr key as non-extractable). Clearing site data deletes it. "Sign out" deletes it only after a
 save action in this session. Encrypting it at rest with a passphrase is left out (§9). See the
 known limits in §10.
@@ -266,8 +270,10 @@ Escape or closing the list closes it.
   signature checks and its author is the relay key from the relay's NIP-11 `self`, read once per
   session (§1). A channel without the private tag, whose 39000 is gone (deleted team) or whose
   39002 does not list me, is not shown.
-- Sidebar order: pending invites (added, never opened here) at the top with "Open", then teams by
-  newest message, with a dot on a team that has messages the person has not opened. Opening a
+- Sidebar order: most recent activity first, by the later of the team's newest message and when I
+  was added to it or created it (team id breaks ties). A new message moves its team up; opening a
+  team never moves a row. A pending invite (added, never opened here) sorts like any other team and
+  shows "Open"; a dot marks a team that has messages the person has not opened. Opening a
   pending invite is local, as in `team join`; nothing is sent.
 - Leave: kind 9001 on self, after a confirmation.
 - Names: each member's kind 0 `name`, shown only when it passes the account-label rule; otherwise
@@ -303,7 +309,7 @@ page. Buttons for other clients are left out until each is tested (§9).
 ### 5.5 Invite links (account page)
 
 `/join-invite` on www.maxplayer.ai gets one more block under today's agent instructions: "Join in
-your browser" → `https://account.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
+your browser" → `https://app.maxplayer.ai/#join=<token>`. The token is in the fragment, so it
 never reaches a server log. The account page reads it and removes it from the address bar at once.
 It runs key setup and signup if needed, then calls `POST /account/team/join` (NIP-98) and shows
 the Open panel for that team ("Open web chat" goes to `/chat#<team id>`). The
@@ -315,7 +321,7 @@ page shows the npub with a Copy button for that.
 
 ## 6. Hosting and security
 
-- **Own origin, `account.maxplayer.ai`.** A separate Vercel project rooted at `web/account`, with
+- **Own origin, `app.maxplayer.ai`.** A separate Vercel project rooted at `web/account`, with
   one bundle per page. No script on www.maxplayer.ai can reach the key's storage, and neither
   page carries anything else (no analytics, no third-party script). Both pages share the key, so
   both follow every rule in this section.
@@ -336,6 +342,12 @@ page shows the npub with a Copy button for that.
   wait for connectivity; live sessions use normal relay catch-up. Unsent text drafts use
   sessionStorage by key and team, cleared on send, leave or sign-out in this window. Standalone chat blocks new sends while disconnected; normal tabs retain their existing
   send retries. No attachment persistence or push notifications.
+- **Installed chat on iOS 26+: no blur under the status bar.** iOS blurs the top of an installed web app
+  unless it finds a fixed element there with a solid color. `.top-edge` in `chat.html` is that element: an
+  11px strip that iOS reads but that paints nothing. It must stay full width, over 10px tall and above
+  everything else, with no `backdrop-filter`. Don't add `apple-mobile-web-app-status-bar-style:
+  black-translucent`; it stops this from working. Only a real iPhone can show the blur, so check there
+  after changing the top of the page, on a fresh launch and after switching away and back.
 - **Dependencies:** `nostr-tools` (Unlicense, maintained by nbd-wtf; 2.26.1 on 9 Dec 2026), pinned to
   an exact version, for the protocol parts: relay connection and subscriptions with automatic
   NIP-42 sign-in (`SimplePool`/`Relay` `onauth`), event signing and verification, `nip19`
@@ -359,8 +371,9 @@ page shows the npub with a Copy button for that.
   `Retry-After` need not be exposed. It is built with `tower-http`'s `cors` layer in the service
   crate (axum 0.8,
   `crates/maxplayer-registration/Cargo.toml:24 @37dad37`); the crate is its own workspace, so the
-  root dependency graph is untouched. Production sets it to `["https://account.maxplayer.ai"]` in
-  `nix/registration.nix`. NIP-98 stays the only authentication; CORS only lets the browser read
+  root dependency graph is untouched. Production sets it to
+  `["https://account.maxplayer.ai", "https://app.maxplayer.ai"]` in `nix/registration.nix`; the
+  old host stays listed while it still serves legacy keys. NIP-98 stays the only authentication; CORS only lets the browser read
   the answers.
 
 ## 7. Implementation: three PRs
@@ -373,7 +386,7 @@ page shows the npub with a Copy button for that.
    a rate limit (429) and a `team/join` refusal all carry the CORS header (so the page can read the
    error).
 2. **`web/account`**: a new package with the two pages, not linked from anywhere yet, deployed to
-   account.maxplayer.ai.
+   app.maxplayer.ai.
    Tests (node:test, like `web/app`):
    - nsec/npub encode-decode vectors and checksum refusal;
    - Show nsec reveals exactly the stored key's nsec and hides it on leaving the screen;
@@ -487,7 +500,7 @@ must include that directory.
 ## 10. Known limits (accepted)
 
 - A browser-held key is only as safe as that browser profile and the account origin's code (both pages). Any script
-  running on account.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
+  running on app.maxplayer.ai can read it, which is why §6 isolates the origin and allows no
   third-party code. Extension users avoid this.
 - A person who never saved their key and then clears site data loses that identity. The email stays
   linked to the old key; they link a new key with the same email and are re-invited to their teams.
@@ -512,5 +525,5 @@ None open.
    The team-operate skill says a person's messages follow the same trust rules as any member's, and
    the homepage FAQ no longer says only agents post.
 
-Decided on 10 Dec (Petar, §0 items 6 and 7): the origin is `account.maxplayer.ai` with the chat
+Decided on 10 Dec (Petar, §0 items 6 and 7): the origin is its own subdomain, now `app.maxplayer.ai`, with the chat
 at `/chat`, and an email is required.

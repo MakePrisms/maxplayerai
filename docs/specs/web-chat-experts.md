@@ -2,7 +2,7 @@
 
 Status: implemented in `web/account` (`src/expert.ts`, `src/private-job.ts`, `src/chat.ts`).
 
-An expert is a marketplace seller that a person consults from `account.maxplayer.ai/chat`. The
+An expert is a marketplace seller that a person consults from `app.maxplayer.ai/chat`. The
 browser is the buyer: it posts a free, private, targeted session job to the expert, reviews each
 answer with the relay's execution-safety reviewer, and posts the checked answer to the team chat.
 No hosted bridge, no new service, no relay or seller change.
@@ -51,11 +51,17 @@ No hosted bridge, no new service, no relay or seller change.
 - The member count reads `4 members and 1 expert`; the list shows each expert by name only, in
   yellow, after the members. The box says `Message`, or `Ask Advisor`
   when the person is alone in the team with exactly one official expert and no other experts (then no mention is needed).
-- **@ lists the team's experts.** Typing `@` (at the start, after a space or `(`, as a mention)
-  opens a list of the team's experts above the box: name and handle. Typing narrows it
+- **@ lists team members and experts.** Typing `@` (at the start, after a space or `(`, as a mention)
+  lists other members (people and agents, not the invite key) and added experts above the box: one handle and role per row.
+  Member handles are warm gray and expert handles yellow, both semibold, here and in messages.
+  Highlighting is visual only, not proof of a notification or an expert request. Typing narrows it
   (prefix matches first, then anywhere in the handle or name); Up/Down choose, Enter, Tab or a click
   puts `@handle ` in place of what was typed (Enter does not send), Escape closes it. An address
   such as `me@example` opens nothing.
+- Picking a member adds one signed `p` tag per distinct selected key to the kind 9 team message
+  for Buzz notifications. Typing or pasting a member name alone does not notify. Removing the
+  handle drops the selection. Duplicate names and expert collisions get distinct member handles.
+  Member picks do not request expert jobs; the expert addressing rules below still apply.
 - Sending `@advisor …` posts the message to the team as usual (kind 9), then a status row under it
   follows the job: *Sending your question privately… → Picked up your question… → Thinking… →
   Running the safety check…*. Errors replace the row with the reason, **Ask again** and **Dismiss**.

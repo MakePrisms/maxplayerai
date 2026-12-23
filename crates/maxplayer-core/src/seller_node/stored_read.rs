@@ -21,7 +21,7 @@ use tokio::sync::broadcast::error::RecvError;
 
 /// What one stored-events read established.
 #[derive(Debug)]
-pub(crate) enum StoredRead {
+pub enum StoredRead {
     /// The relay sent EOSE: these are the stored events it holds for the filters.
     Complete(Vec<Event>),
     /// The read ended without EOSE. `events` arrived first and are genuine, but absence proves
@@ -42,7 +42,7 @@ impl StoredRead {
 }
 
 /// Read the events `relay` stores for `filters`, waiting at most `wait` for its EOSE.
-pub(crate) async fn read_stored(relay: &Relay, filters: Vec<Filter>, wait: Duration) -> StoredRead {
+pub async fn read_stored(relay: &Relay, filters: Vec<Filter>, wait: Duration) -> StoredRead {
     let id = SubscriptionId::generate();
     // Receiver BEFORE the REQ, so an EOSE that lands first cannot be missed.
     let mut notifications = relay.notifications();

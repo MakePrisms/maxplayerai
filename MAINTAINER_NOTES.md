@@ -11,6 +11,145 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc6
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- Product changes since rc5: the Buzz connector (#1730) and the profile picture (#1731). Store
+  schemas unchanged: buyer 12, seller 17. Not tested in a live Buzz community before the tag.
+- Relay: no deploy needed for this release. #1727 (one-command relay deploy) is on main and already
+  in relay-v36.
+
+## v0.8.7-rc5
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- No product change since rc4: release workflow (#1711, #1725) and seller tests (#1713) only. Store
+  schemas unchanged: buyer 12, seller 17.
+- First full run of the new release order. The sandbox images build next to the binaries, without a
+  tag, and get their version tag only after every build and the surface check pass. Compare the
+  duration with rc4 (79 min). If an image job fails, no GitHub Release and no npm package is made.
+- Relay: `relay-v35` is cut from the same commit. The service change since relay-v34 is #1712: the
+  registration service accepts `log_tail` in automatic error reports. The Buzz relay code and the
+  `nix` modules are unchanged. The reviewer is rebuilt from the same commit.
+
+## v0.8.7-rc4
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- Store schemas unchanged since rc3: buyer 12, seller 17. New seller home file `buzz.sqlite3`
+  (message ids, keys and states, no text). New config key `[reports] send_on_error`; rc3 refuses it.
+- Relay: nothing is required for Buzz. Automatic error reports send `log_tail`, which the
+  registration service accepts from #1712. That is not in relay-v34, so it needs a later relay tag.
+  Until then the client gets `invalid_body` and retries once without the log lines.
+- **Add to Buzz** on the website is separate from this release. It stays hidden until the Vercel
+  production settings in `web/app/BUZZ-INVITES.md` exist and the site is redeployed. Test one seller
+  with a real single-use invite before other sellers turn invites on.
+- Needs #1723 (review fixes) and #1724 (self-hosted invites) on main before the tag. Deploy the
+  website with both before the first button test: #1723 changes the invite forwarder and #1724 the
+  links the page accepts.
+- Not yet tested against a live community: a second person mentioning the seller, removal by an
+  admin, a join through the website button, and an invite to a self-hosted community.
+
+## v0.8.7-rc3
+
+- GitHub prerelease and npm `rc` on all five packages. Publish matching
+  mint archives and sandbox images. Keep npm `latest` and website version
+  pins at v0.8.6.
+- No relay or reviewer protocol rollout: Buzz uses the encrypted message
+  review contract. Check signed verdicts before enabling live sellers.
+- Website discovery requires a signed invitation capability. Verify invite
+  delivery, owner/admin activation and screened replies in two communities
+  alongside marketplace service before promoting to stable.
+
+## v0.8.7-rc2
+
+- GitHub prerelease and npm `rc` for all five packages. Mint archives follow
+  the RC version. Leave npm `latest` and website pins at v0.8.6.
+- No relay, reviewer, store schema or sandbox image rollout. The malware
+  reviewer change is a design document only (#1679).
+- Keep website invitation forwarding disabled for unverified sellers.
+  Test the new CLI against a disposable owner-authorized seller before a
+  wider rollout. Never roll back by feeding a shared seller secret into RC1.
+
+## v0.8.7-rc1
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages.
+  Leave npm `latest` and website pins at v0.8.6. Mint archives ship at the RC version.
+- No relay or reviewer redeploy, store schema change or sandbox image update required.
+- Keep Add to Buzz disabled until the seller has passed a supervised dry run.
+  Follow `web/app/BUZZ-INVITES.md` for the dedicated service identity, production
+  origins, secret and rate limits. Enable only the verified pilot seller key.
+  Disable forwarding first on rollback, then stop the listener and revoke access.
+
+## v0.8.6
+
+- Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four
+  `@maxplayerai/*` packages (all five on `latest` 0.8.5, `rc` 0.8.6-rc2 on 2026-12-18); `rc` stays on
+  0.8.6-rc2. Built from main through #1680 (`2f5f815e`); tag on the bump PR's merge commit. Binary
+  changes since rc2: #1669 (Buzz DMs), #1681 (`maxplayer report` CLI/MCP, error ring, hints), #1638
+  (Git media/font screening; buyer `settlement.file_issues`, `[review] trust_binary_seller_pubkeys`).
+  No new npm package, so no trusted-publisher entry to add.
+- Relay: relay-v30 (`bc841b2d`, #1682) deployed 2026-12-18 by Petar. It adds the report endpoint on
+  maxplayer-registration (#1677: `/account/report` + triage routes, migration `0004_reports`, 180-day
+  retention), the triage key `d9485b95…` in `settings.reports.triage_pubkeys` (#1682; maxie's
+  report-fetch automation, not the buyer key) and #1659's relay CORS/router change. `maxplayer report`
+  needs it; the rest of 0.8.6 needs relay-v29. So "nothing to do on relay.maxplayer.ai" is true at
+  publish.
+- **Not in relay-v30** (merged after `bc841b2d`), needs a later relay tag and a decision:
+  - #1638 reviewer side: `nix/reviewer.nix` puts `util-linux` (prlimit) and `opentype-sanitizer` on
+    the reviewer's PATH, plus a buzz-relay git quota change. `docs/execution-reviews.md`: "Upgrade
+    buyer and reviewer together: older buyers reject unfamiliar fields". Deploying it while 0.8.5
+    buyers are active affects them; until it is deployed, the release notes' "a delivery that adds a
+    binary file is refused as in 0.8.5" holds.
+  - #1680 Web Push (web chat only, default off): deploy the compatibility build `a2611921`
+    (relay-v30 plus the catalog change, #1683) before migration 100035, per
+    `docs/chat-push-pilot.md`. Not the feature branch's first commit `9908f6b5`, which predates
+    relay-v30's triage configuration.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.5. New home files since 0.8.5:
+  `<home>/skills.json` and `<home>/webhook-<name>.secret` (rc1), `<home>/errors.jsonl` (last 50,
+  0600) and `<home>/report-hints.json` (#1681). New config keys `[reports] auto`
+  (`MAXPLAYER_REPORTS__AUTO`) and `[review] trust_binary_seller_pubkeys`; 0.8.5's
+  `deny_unknown_fields` refuses both, so the downgrade note says to remove them. No new reserved env
+  names since rc1 (`MAXPLAYER_SKILL_INDEX_URL`).
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.6`.
+- Website pins move 0.8.5 -> 0.8.6 (seller-tool-onboarding version sentence, `git checkout` tag and
+  default sandbox image; muse-operate "release line"; team-operate "this page describes", now naming
+  what 0.8.6 adds). Skill versions bumped for `check-skill-versions.mjs`: seller-tool-onboarding
+  2026-12-18.1, muse-operate and team-operate 2026-12-18.2. muse-buyer, pinned in v0.8.5, was retired
+  in #1675. The "0.8.5 or later" claude-routine claims stay. Live with the bump merge (Vercel).
+
+## v0.8.6-rc2
+
+- Publish the bump PR's merge commit as a GitHub prerelease and npm `rc`. Keep npm `latest`
+  and the website's stable pins on 0.8.5. Base: main through #1670 (`138b5e5d`).
+- Client changes since rc1: team mentions (#1663), thread replies (#1664) and the browser
+  join host in CLI help (#1659). Web chat mentions and styling (#1666, #1668) deploy separately.
+- No new relay, reviewer or registration service deployment is needed. No store migration.
+  Buyer schema 12 and seller schema 17 are unchanged from rc1.
+- Sandbox image tag: `maxplayer-sandbox:v0.8.6-rc2`.
+
+## v0.8.6-rc1
+
+- Publish as a GitHub prerelease on npm `rc`; leave stable `latest` (0.8.5) unchanged. Built from
+  main after #1656 (`51241b71`); tag on the bump PR's merge commit. Binary changes since 0.8.5:
+  #1623 (named webhooks, CLI/MCP), #1622 (team inbox filter, setup reminders), #1651 (seller
+  pre-auth CLOSED), #1655 (content-store error logging), #1656 (versioned skills).
+- Relay: relay-v29 (`86d125d6`) carries #1623 (migration 100034, named webhooks + team filter,
+  claude-routine team fire text), #1649 (auth-required for anonymous identity-gate refusals), #1650
+  (reviewer skips unchanged buyer inputs) and #1658 (Buzz mobile push URL). Deploy order: relay
+  first, then CLI. The rc works on an older relay except the new webhook options, which are refused
+  with a message. Migration 100034 is forward-only: an older relay with `BUZZ_AUTO_MIGRATE=1`
+  refuses to boot on it; manual rollback = delete non-`default` webhook rows, restore the old PK,
+  drop `name`/`teams` and the migration record.
+- Buyer store schema 12, seller store 17, unchanged since v0.8.5. New home file
+  `<home>/skills.json` (versioned skills) and per-name `<home>/webhook-<name>.secret`.
+- `MAXPLAYER_SKILL_INDEX_URL` joins the reserved env names.
+- Sandbox image rebuilt and tagged `maxplayer-sandbox:v0.8.6-rc1`.
+- Website pins stay on 0.8.5 (RC). Skill pages now carry `metadata.version`; a later stable bump
+  that moves pins on seller-tool-onboarding, muse-operate or team-operate must also
+  raise those skills' versions (CI `check-skill-versions.mjs` on the PR).
+
 ## v0.8.5
 
 - Stable: non-prerelease GitHub release and npm `latest` on `maxplayer` and the four

@@ -1061,6 +1061,9 @@ struct QuietTally {
     wraps_payment_repeat: std::sync::atomic::AtomicU64,
     /// A repeat skip of an offer already settled or taken by another seller (first sight prints).
     terminal_offers: std::sync::atomic::AtomicU64,
+    /// Private content the bounded unbound inbox refused (sender quota full, or a conflicting
+    /// id). Routine admission, not a fault: one line per wrap filled the journal (#1660).
+    content_not_staged: std::sync::atomic::AtomicU64,
 }
 
 impl QuietTally {
@@ -1086,6 +1089,7 @@ impl QuietTally {
             ("repeat payments for unrecorded jobs", take(&self.wraps_unknown_job)),
             ("repeat unreadable payments", take(&self.wraps_payment_repeat)),
             ("settled or taken offers skipped again", take(&self.terminal_offers)),
+            ("private content refused by the bounded inbox", take(&self.content_not_staged)),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -1550,6 +1554,39 @@ fn unknown_close_diagnostic(
          forced. last_backfill={last_backfill_secs}s ago, \
          last_nip42_auth={last_nip42_auth_secs}s ago, authed={authed}"
     )
+}
+
+/// How long a long-lived leg's auth-class `CLOSED` may wait for the NIP-42 auth that re-issues it
+/// before the heartbeat forces the paced recovery anyway. Generous next to the deployed relay's
+/// immediate challenge (the field auth came 0-1s after the close) and short next to the heartbeat
+/// interval, so a missing auth costs at most the one tick it always did.
+const AUTH_AFTER_CLOSE_GRACE: Duration = Duration::from_secs(30);
+
+/// Whether a relay `CLOSED` of one of our subscriptions is repaired by the next completed NIP-42 auth
+/// (its RELAY-AUTH RESUBSCRIBE re-issues offers + awards + kind-1059) rather than by a forced
+/// reconnect.
+///
+/// - `auth-required:` on a long-lived leg: the relay said so itself — authenticate, then retry. That
+///   is the relay's answer to a REQ that raced NIP-42 (#189, relay half) and to a live-socket
+///   re-challenge (#429).
+/// - `restricted:` on a leg that pins `#p` only to our own key, while this socket has NOT signed in:
+///   the pre-auth race on a relay that still answers it `restricted:`. After sign-in the same close
+///   belongs to the one-shot #189 belt instead, and a genuine wrong-`#p` refusal cannot reach either
+///   (we author these filters from our own key).
+///
+/// Anything else (the liveness probe, receipts, other prefixes) keeps the paced recovery.
+fn close_awaits_auth(reason: &str, nip42_authed: bool, id: &str, claim_open_pool: bool) -> bool {
+    use nostr_sdk::prelude::MachineReadablePrefix;
+    if !matches!(id, OFFER_SUB_ID | AWARD_SUB_ID | WRAP_SUB_ID) {
+        return false;
+    }
+    match MachineReadablePrefix::parse(reason) {
+        Some(MachineReadablePrefix::AuthRequired) => true,
+        Some(MachineReadablePrefix::Restricted) => {
+            !nip42_authed && subscription_pins_only_our_pubkey(id, claim_open_pool)
+        }
+        _ => false,
+    }
 }
 
 /// Whether EVERY filter on this subscription pins `#p` to our own pubkey.
@@ -3382,6 +3419,9 @@ fn review_blocked_line(job_id: &str, error: &str) -> String {
     )
 }
 
+/// Report spec §12.2: jobs remembered per run as already auto-reported ([`SellerNodeRunner::auto_report_once`]).
+const AUTO_REPORTED_CAP: usize = 4096;
+
 /// #1057 review round 1: how often the drain tick may sweep review state of gone offers. The sweep
 /// reads the store; tickets of offers missing from a reconsider pass are dropped by the pass itself.
 const REVIEW_STATE_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
@@ -4013,6 +4053,8 @@ fn boot_agent_registry(home: &MaxplayerHome) -> Result<AgentRegistry, NodeError>
 ///   attributable to the job budget and reaches the roster as a non-striking failure.
 /// - [`ExecError::Agent`] — deliberately UNPROVEN. Remaining agent errors do not carry enough
 ///   evidence to distinguish transient from structural, so the self-probe decides.
+/// - [`ExecError::ProbeIdle`] — a self-probe that went silent. UNPROVEN like any failed probe, so a
+///   restore probe that times out still keeps the harness dropped.
 /// - [`ExecError::Policy`] — OUR OWN refusal (e.g. an un-typeable delivery oid). Never the harness.
 fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
     match error {
@@ -4023,7 +4065,9 @@ fn harness_fault_for(error: &ExecError) -> Option<ExecutionFailure> {
             MissingCapability::HarnessConfig(detail.clone()),
         ))),
         ExecError::DeadlineExceeded => Some(ExecutionFailure::DeadlineExceeded),
-        ExecError::Agent(_) => Some(ExecutionFailure::Harness(Fault::Unproven)),
+        ExecError::Agent(_) | ExecError::ProbeIdle { .. } => {
+            Some(ExecutionFailure::Harness(Fault::Unproven))
+        }
         ExecError::Policy(_) => None,
     }
 }
@@ -4766,10 +4810,10 @@ fn harness_probe_prompt(sentinel: &str) -> String {
     )
 }
 
-/// How many self-probe turns the FLAKY shape gets before the pre-advertise gate gives up on a harness.
+/// How many self-probe turns the FLAKY shapes get before the pre-advertise gate gives up on a harness.
 ///
-/// Only the "completed the turn but produced no artifact" shape is retried, and only up to this many
-/// turns total (#472). A model that flakes on one turn often delivers on the next, so grounding a seat
+/// Only the "completed the turn but produced no artifact" and the "went silent past the idle timer"
+/// shapes are retried, and only up to this many turns total (#472). A model that flakes on one turn often delivers on the next, so grounding a seat
 /// on a single empty turn would drop a working harness; but one that never produces the sentinel across
 /// three turns is not flaky, it is broken. A launcher/exec failure is NEVER counted here — it is
 /// structural (a permission or containment barrier does not clear by re-asking) and stops on the first
@@ -4781,6 +4825,9 @@ const HARNESS_PROBE_MAX_ATTEMPTS: usize = 3;
 ///
 /// - [`Self::CompletedNoArtifact`] — the launcher ran the turn and the turn completed, but no artifact
 ///   carries the sentinel. RETRIED, because a model that flakes on one turn often delivers on the next.
+/// - [`Self::Stalled`] — the harness started and then went silent past the probe's idle timer
+///   ([`ExecError::ProbeIdle`]). RETRIED like `CompletedNoArtifact`: the launcher ran, and a slow model
+///   provider or cold sandbox often answers on the next turn.
 /// - [`Self::Unrunnable`] — the turn never ran (a typed launcher/exec [`ExecError`], or our own workdir
 ///   could not be created). The remedy is to fix the launcher/containment, not the model. NOT retried:
 ///   re-asking a launcher that refused only delays a fail-closed boot.
@@ -4814,6 +4861,13 @@ enum ProbeAttempt {
     /// The ACP turn completed but left no artifact carrying the sentinel. Carries the agent's own last
     /// message when it said anything — the cause is in there or nowhere.
     CompletedNoArtifact { agent_message: Option<String> },
+    /// The agent process was started, then went SILENT: ACP request `request_id` got no response and
+    /// no stream update inside the probe's idle timer. RETRIED like `CompletedNoArtifact`: a slow
+    /// or briefly unreachable model provider produces exactly this, and the next turn often answers.
+    /// It is NOT `Unrunnable` — the launcher ran, so "fix the launcher, then restart" would be a
+    /// guess presented as a finding (report rpt_…8H96W94M: a 0.8.6 opencode seat refused to
+    /// advertise twice on this shape, then proved on the third boot with no change).
+    Stalled { request_id: u64, idle: Duration },
     /// A failure retrying cannot fix. Carries the operator reason (which NAMES the launcher/containment
     /// remedy) and the fault to record.
     Unrunnable { reason: String, fault: Fault },
@@ -4899,6 +4953,22 @@ pub const INLINE_ANSWER_MAX_BYTES: usize = crate::delivery_orchestrator::OUTCOME
     - (crate::engine::INLINE_ANSWER_MARKER.len() + 1);
 const _: () = assert!(INLINE_ANSWER_MAX_BYTES <= crate::private_content::MAX_INLINE_ANSWER_BYTES);
 
+/// The refusal reason once every retry went silent past the probe's idle timer.
+///
+/// Says what was observed — the process started and then stopped answering — and, like
+/// [`flaky_harness_reason`], does not name a cause it cannot know. It must not send the operator to
+/// the launcher config: the launcher ran.
+fn stalled_harness_reason(attempts: usize, request_id: u64, idle: Duration) -> String {
+    format!(
+        "the harness failed {attempts} self-probe turn(s) and the last one went silent: ACP request \
+         {request_id} got no response or update for {}s — this does NOT establish the cause: a slow \
+         or unreachable model provider, an exhausted plan and a hung harness all end a probe this \
+         way (remedy: check the harness's model provider and the sandbox egress; a seat that proves \
+         on a later boot with no change was slow, not broken)",
+        idle.as_secs()
+    )
+}
+
 /// The refusal reason for the UNRUNNABLE launcher/exec shape.
 ///
 /// The opposite remedy to [`flaky_harness_reason`]: the turn never executed, so the fault is the
@@ -4963,8 +5033,9 @@ fn unrunnable_reason(error: &ExecError) -> String {
 /// - `Proven` → `Done(Ok)`.
 /// - `Unrunnable` → `Done(Err)`, always, whatever the attempt index: a launcher that refused does not
 ///   start working because we asked again.
-/// - `CompletedNoArtifact` → `Retry` while turns remain, else `Done(Err(flaky))`. This is the ONLY
-///   shape that retries, and only up to `max_attempts`.
+/// - `CompletedNoArtifact` / `Stalled` → `Retry` while turns remain, else `Done(Err(flaky|stalled))`,
+///   with the reason naming the LAST turn's shape. These are the ONLY shapes that retry, and only up
+///   to `max_attempts`.
 fn probe_step(attempt: usize, max_attempts: usize, outcome: ProbeAttempt) -> ProbeStep {
     match outcome {
         ProbeAttempt::Proven { model } => ProbeStep::Done(Ok(model)),
@@ -4975,6 +5046,16 @@ fn probe_step(attempt: usize, max_attempts: usize, outcome: ProbeAttempt) -> Pro
             } else {
                 ProbeStep::Done(Err((
                     flaky_harness_reason(max_attempts, agent_message.as_deref()),
+                    Fault::Unproven,
+                )))
+            }
+        }
+        ProbeAttempt::Stalled { request_id, idle } => {
+            if attempt + 1 < max_attempts {
+                ProbeStep::Retry
+            } else {
+                ProbeStep::Done(Err((
+                    stalled_harness_reason(max_attempts, request_id, idle),
                     Fault::Unproven,
                 )))
             }
@@ -5027,6 +5108,10 @@ async fn run_harness_probe_once(
     .await
     {
         Ok(report) => report,
+        Err(ExecError::ProbeIdle { request_id, idle }) => {
+            // The process started and then went silent. Not structural: retried by the gate.
+            return ProbeAttempt::Stalled { request_id, idle };
+        }
         Err(error) => {
             // The turn never ran: structural, so do not retry. The remedy STRING is routed by class —
             // an auth failure needs a sign-in, not a containment fix (#555) — but the shape and fault
@@ -5073,6 +5158,10 @@ async fn run_harness_probe(
         ProbeAttempt::Unrunnable { reason, fault } => Err((reason, fault)),
         ProbeAttempt::CompletedNoArtifact { agent_message } => Err((
             flaky_harness_reason(1, agent_message.as_deref()),
+            Fault::Unproven,
+        )),
+        ProbeAttempt::Stalled { request_id, idle } => Err((
+            stalled_harness_reason(1, request_id, idle),
             Fault::Unproven,
         )),
     }
@@ -5218,7 +5307,7 @@ pub struct HarnessProbeVerdict {
 ///
 /// Each attempt gets a FRESH identity and workdir, so a retry must be earned by THIS turn — no stale
 /// artifact or replayed transcript can satisfy a later attempt. Only the flaky `CompletedNoArtifact`
-/// shape loops; [`probe_step`] returns `Done` immediately for a proven or unrunnable turn, so a bogus
+/// and `Stalled` shapes loop; [`probe_step`] returns `Done` immediately for a proven or unrunnable turn, so a bogus
 /// launcher costs exactly one spawn, not three.
 async fn probe_one_harness(
     index: usize,
@@ -5236,19 +5325,24 @@ async fn probe_one_harness(
         let _ = std::fs::remove_dir_all(&workdir);
         // Kept before `probe_step` consumes the outcome, so a retry can print what the agent said on
         // THIS turn instead of making the operator wait for the final verdict to learn it.
-        let said = match &outcome {
-            ProbeAttempt::CompletedNoArtifact { agent_message } => {
+        let retry_note = match &outcome {
+            ProbeAttempt::CompletedNoArtifact { agent_message } => format!(
+                "completed with NO artifact, retrying — the agent said: {}",
                 quoted_agent_message(agent_message.as_deref())
-            }
-            _ => None,
+                    .as_deref()
+                    .unwrap_or("<nothing>")
+            ),
+            ProbeAttempt::Stalled { request_id, idle } => format!(
+                "went silent (ACP request {request_id} got no response or update for {}s), retrying",
+                idle.as_secs()
+            ),
+            _ => String::new(),
         };
         match probe_step(attempt, HARNESS_PROBE_MAX_ATTEMPTS, outcome) {
             ProbeStep::Done(result) => return result,
             ProbeStep::Retry => opline!(
-                "seller node harness probe {label}: turn {} completed with NO artifact, retrying — \
-                 the agent said: {}",
-                attempt + 1,
-                said.as_deref().unwrap_or("<nothing>")
+                "seller node harness probe {label}: turn {} {retry_note}",
+                attempt + 1
             ),
         }
     }
@@ -5780,8 +5874,21 @@ pub async fn boot_advertising_only_proven(
     Ok(runner)
 }
 
-/// How long boot waits for the relay connection and the NIP-42 challenge.
+/// How long boot and recovery wait for the relay connection and the NIP-42 challenge.
 const CONNECT_WAIT: Duration = Duration::from_secs(20);
+/// Boot's window: [`CONNECT_WAIT`] in every real build.
+#[cfg(not(test))]
+const BOOT_CONNECT_WAIT: Duration = CONNECT_WAIT;
+/// Unit tests only: the in-tree relay (`test_relay`, nostr-relay-builder's default builder) never
+/// sends a NIP-42 challenge, so every node boot in these tests sat out the full production window
+/// before taking the `NoChallenge` path: ~20 s per boot for 80+ tests, ~11 of the ~14 minutes the
+/// maxplayer-core lib suite took in CI (2026-12-21 measurement). A loopback relay that does
+/// challenge answers a fresh connection within milliseconds, so 2 s still separates the two paths.
+/// Recovery keeps the full [`CONNECT_WAIT`] in tests too: the reconnect fixtures (`PGateRelay`, the
+/// ten-reconnects test) need longer than 2 s to bring the new socket up and challenge it, and
+/// shortening that window turned them red. The shipped binary is built without `cfg(test)`.
+#[cfg(test)]
+const BOOT_CONNECT_WAIT: Duration = Duration::from_secs(2);
 /// Ceiling on the #747 terminal `accepting=n` publish, which runs on the EXIT path.
 ///
 /// Bounded because an unbounded one would be self-defeating: a stop that never returns gets a
@@ -5994,6 +6101,8 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
+    #[cfg(all(feature = "acp", unix))]
+    chat_invites: chat_run::Invites,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6064,6 +6173,13 @@ pub struct SellerNodeRunner {
     /// ([`Self::log_offer_deferred`]). Cleared when the offer reaches its review; swept with the
     /// review state of gone offers ([`Self::prune_review_state`]).
     offer_deferred_logged: std::sync::Mutex<std::collections::BTreeMap<String, String>>,
+    /// Report spec §12: the queue of automatic error reports, set by the daemon when `[reports]
+    /// send_on_error` is on ([`Self::enable_auto_reports`]). Unset, no trigger does anything.
+    auto_reports: std::sync::OnceLock<crate::auto_report::AutoReports>,
+    /// Report spec §12.2: `<slot>:<job>` already queued this run, so a re-drive of the same failure
+    /// is not queued again. A failed pre-run review and the `execution_failed` it publishes share the
+    /// `failure` slot: one trigger, with the specific code.
+    auto_reported: std::sync::Mutex<std::collections::BTreeSet<String>>,
     /// Test hook: how many times [`Self::claim_offer`] was entered (#1057 reconsider-skip tests).
     #[cfg(test)]
     claim_offer_entries: std::sync::atomic::AtomicUsize,
@@ -6152,6 +6268,10 @@ pub struct SellerNodeRunner {
     /// shorten them per runner).
     loop_gap_report: Duration,
     loop_gap_reconnect: Duration,
+    /// How long a long-lived leg's auth-class `CLOSED` waits for the NIP-42 auth that re-issues it
+    /// before the paced recovery is forced after all ([`AUTH_AFTER_CLOSE_GRACE`]; tests shorten it
+    /// per runner).
+    auth_after_close_grace: Duration,
     /// The next wrap backfill re-reads all history instead of the cursor window: set at boot,
     /// cleared by the first pass that completes (see [`Self::run_wrap_backfill`]).
     wrap_boot_rescan_pending: std::sync::atomic::AtomicBool,
@@ -6573,16 +6693,16 @@ impl SellerNodeRunner {
             )
         });
         client.connect().await;
-        client.wait_for_connection(CONNECT_WAIT).await;
+        client.wait_for_connection(BOOT_CONNECT_WAIT).await;
         let boot_auth =
-            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, CONNECT_WAIT).await {
+            match relay_auth::wait_for_nip42_auth(&mut relay_notifications, BOOT_CONNECT_WAIT).await {
                 Ok(AuthWait::Authenticated) => {
                     opline!("seller node relay authenticated (NIP-42)");
                     AuthWait::Authenticated
                 }
                 Ok(AuthWait::NoChallenge) => {
                     opline!(
-                        "seller node WARN: no NIP-42 challenge within {CONNECT_WAIT:?}; proceeding \
+                        "seller node WARN: no NIP-42 challenge within {BOOT_CONNECT_WAIT:?}; proceeding \
                      (auto-auth stays ON — a challenge on the REQ still authenticates). p-gated \
                      kind-1059 receive may be degraded until auth completes."
                     );
@@ -6617,6 +6737,8 @@ impl SellerNodeRunner {
         log_runsc_gate(&runsc_gate);
 
         Ok(Self {
+            #[cfg(all(feature = "acp", unix))]
+            chat_invites: chat_run::Invites::new(),
             node,
             client,
             publisher,
@@ -6639,6 +6761,8 @@ impl SellerNodeRunner {
             review_raced_reconnect: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             review_state_swept_at: std::sync::Mutex::new(None),
             offer_deferred_logged: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            auto_reports: std::sync::OnceLock::new(),
+            auto_reported: std::sync::Mutex::new(std::collections::BTreeSet::new()),
             #[cfg(test)]
             claim_offer_entries: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
@@ -6669,6 +6793,7 @@ impl SellerNodeRunner {
             wrap_backfill_interval_secs: resolve_wrap_backfill_interval_secs(),
             loop_gap_report: schedule::LOOP_GAP_REPORT,
             loop_gap_reconnect: schedule::LOOP_GAP_RECONNECT,
+            auth_after_close_grace: AUTH_AFTER_CLOSE_GRACE,
             wrap_boot_rescan_pending: std::sync::atomic::AtomicBool::new(true),
             redeems_in_flight: std::sync::atomic::AtomicUsize::new(0),
             remit_flight: crate::fee_remit::RemitFlight::new(),
@@ -7008,6 +7133,47 @@ impl SellerNodeRunner {
                  drain this seat with SIGUSR1 directly"
             );
         }
+    }
+
+    /// Report spec §12: queue automatic error reports on `reports`. The daemon calls this before
+    /// [`Self::run`] when `[reports] send_on_error` is on; a second call is ignored.
+    pub fn enable_auto_reports(&self, reports: crate::auto_report::AutoReports) {
+        let _ = self.auto_reports.set(reports);
+    }
+
+    /// Queue `trigger` when automatic reports are on. Never waits (a full queue drops it).
+    fn auto_report(&self, trigger: impl FnOnce() -> crate::auto_report::Trigger) {
+        if let Some(reports) = self.auto_reports.get() {
+            reports.push(trigger());
+        }
+    }
+
+    /// [`Self::auto_report`] at most once per `slot` and job in this run.
+    fn auto_report_once(
+        &self,
+        slot: &str,
+        job_id: &str,
+        trigger: impl FnOnce() -> crate::auto_report::Trigger,
+    ) {
+        let Some(reports) = self.auto_reports.get() else {
+            return;
+        };
+        {
+            let Ok(mut seen) = self.auto_reported.lock() else {
+                return;
+            };
+            let key = format!("{slot}:{job_id}");
+            if seen.contains(&key) {
+                return;
+            }
+            // Bounded: past the cap the oldest memory goes; a repeat after that is deduped by
+            // fingerprint in the sender anyway.
+            if seen.len() >= AUTO_REPORTED_CAP {
+                seen.clear();
+            }
+            seen.insert(key);
+        }
+        reports.push(trigger());
     }
 
     /// #1299: what a drain is still waiting for. Counts held slots (executing jobs, running
@@ -7472,8 +7638,12 @@ impl SellerNodeRunner {
     /// `accepting=y` standing exactly as before. Consumer-side recency filtering stays the only
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
+        #[cfg(all(feature = "acp", unix))]
+        let chat = chat_run::start(&self);
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
+        #[cfg(all(feature = "acp", unix))]
+        chat.abort();
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -7733,6 +7903,11 @@ impl SellerNodeRunner {
         // A repair the CLOSED arm has asked for, run on the next heartbeat tick through the ONE
         // paced recovery path rather than an off-cadence ad-hoc resubscribe.
         let mut forced_recovery: Option<String> = None;
+        // A long-lived leg's auth-class CLOSED (see [`close_awaits_auth`]) and when it landed. The
+        // next completed NIP-42 auth re-issues the leg (RELAY-AUTH RESUBSCRIBE) and clears this; a
+        // heartbeat tick that finds it older than `auth_after_close_grace` forces the paced
+        // recovery instead, so an auth that never comes still ends in a repair.
+        let mut close_awaiting_auth: Option<(String, tokio::time::Instant)> = None;
         // NIP-42 state of the CURRENT socket, and when it was last established.
         //
         // Tracked here because `Authenticated` is a RELAY notification that never becomes a pool
@@ -8168,6 +8343,20 @@ impl SellerNodeRunner {
                 _ = heartbeat_tick.tick(), if heartbeat_enabled && supervision.is_none() => {
                     // A heartbeat that wakes first after a gap must BE the forced recovery.
                     notice_loop_gap!(true);
+                    if let Some((reason, since)) = close_awaiting_auth.take() {
+                        if forced_recovery.is_some() {
+                            // The forced recovery re-issues every leg anyway.
+                        } else if since.elapsed() >= self.auth_after_close_grace {
+                            opline!(
+                                "seller node RELAY-CLOSED AUTH WAIT expired: no NIP-42 auth \
+                                 followed the close {}s ago; forcing the paced recovery",
+                                since.elapsed().as_secs()
+                            );
+                            forced_recovery = Some(format!("{reason} (no NIP-42 auth followed)"));
+                        } else {
+                            close_awaiting_auth = Some((reason, since));
+                        }
+                    }
                     let forced = forced_recovery.take();
                     recovery_debt.supervision_started(forced.as_deref());
                     let input = SupervisionInput {
@@ -8482,6 +8671,31 @@ impl SellerNodeRunner {
                                 continue;
                             }
 
+                            // An auth-class CLOSED of a long-lived leg is repaired by the NEXT
+                            // completed NIP-42 auth, whose RELAY-AUTH RESUBSCRIBE re-issues offers +
+                            // awards + 1059. Forcing a reconnect on top of that tears down a socket
+                            // that is about to be (or already is) fine: field 2026-12-16, both
+                            // pre-auth closes after a relay restart were followed by auth 0-1s later
+                            // and still cost a full reconnect 68s and 4m13s later. So wait for the
+                            // auth instead; the heartbeat forces the recovery if none comes.
+                            if close_awaits_auth(&reason, nip42_authed, &id, offer_req_carries_unpinned) {
+                                opline!(
+                                    "seller node RELAY-CLOSED AWAITING AUTH: the {label} subscription \
+                                     was closed ({reason}) on a session that is {}; the next \
+                                     completed NIP-42 auth re-issues it, so no reconnect is forced \
+                                     unless no auth follows within {}s of the first pending close",
+                                    if nip42_authed { "being re-challenged" } else { "not signed in yet" },
+                                    self.auth_after_close_grace.as_secs()
+                                );
+                                close_awaiting_auth.get_or_insert_with(|| {
+                                    (
+                                        format!("relay CLOSED the {label} subscription: {reason}"),
+                                        tokio::time::Instant::now(),
+                                    )
+                                });
+                                continue;
+                            }
+
                             // #189 BELT. A `restricted:` CLOSED of a subscription whose filters all
                             // pin `#p` to our OWN pubkey, on a session that has authenticated, is the
                             // pre-auth REQ race — not a gate violation. It arrives mostly from the
@@ -8589,6 +8803,10 @@ impl SellerNodeRunner {
                             // A newly authenticated session earns a fresh retry budget: the budget
                             // exists to bound retries WITHIN a session, not to spend one forever.
                             restricted_retry_used.clear();
+                            // The auth a deferred CLOSED was waiting for: the resubscribe below (or
+                            // the recovery's own, if one is in flight) re-issues the leg. Put back
+                            // only if that resubscribe fails, so the heartbeat still repairs it.
+                            let awaited_close = close_awaiting_auth.take();
                             // Reviews whose request failed while the relay was away get one more try
                             // now that it is back (also during a recovery: it ends in this auth).
                             // The generation moves first, so a review still in flight across this
@@ -8644,7 +8862,8 @@ impl SellerNodeRunner {
                                     opline!(
                                         "seller node RELAY-AUTH RESUBSCRIBE failed ({error}); the \
                                          next completed auth or the wrap backfill retries"
-                                    )
+                                    );
+                                    close_awaiting_auth = awaited_close;
                                 }
                             }
                         }
@@ -8759,6 +8978,38 @@ impl SellerNodeRunner {
         extra_tags: Vec<gateway::TagSpec>,
         selection: Option<(&nostr_sdk::Event, &nostr_sdk::Event)>,
     ) -> bool {
+        // Report spec §12.2 trigger 1: a job failure this seat publishes (business declines send
+        // nothing). Queued first and never awaited, so the feedback below is unchanged by it.
+        if crate::auto_report::feedback_sends_report(reason_code) {
+            self.auto_report_once("failure", offer_id, || {
+                let mut trigger = crate::auto_report::Trigger::now(
+                    reason_code.as_str(),
+                    match reason_detail {
+                        Some(detail) => format!("{reason} ({detail})"),
+                        None => reason.to_owned(),
+                    },
+                    Some(offer_id),
+                );
+                trigger.reason_code = Some(reason_code.as_str().to_owned());
+                trigger
+            });
+        }
+        // Report spec §12.2 trigger 2: a feedback publish the relay did not confirm. A private copy
+        // is persisted and goes out again with the private flush, so only a public one counts.
+        let unconfirmed = |private: bool, detail: &str| {
+            if !private {
+                self.auto_report(|| {
+                    crate::auto_report::Trigger::now(
+                        crate::auto_report::code::FEEDBACK_PUBLISH_UNCONFIRMED,
+                        format!(
+                            "buyer feedback ({}) not confirmed by the relay: {detail}",
+                            reason_code.as_str()
+                        ),
+                        Some(offer_id),
+                    )
+                });
+            }
+        };
         let mut draft = error_draft(
             offer_id,
             buyer_pubkey,
@@ -8820,23 +9071,25 @@ impl SellerNodeRunner {
                             true
                         }
                         Ok(Ok(output)) => {
+                            let detail = if output.failed.is_empty() {
+                                "no acknowledgement".to_owned()
+                            } else {
+                                crate::relay_refusal::with_hint(crate::relay_auth::failed_reasons(
+                                    &output,
+                                    Some(&self.sign_in),
+                                ))
+                            };
                             opline!(
-                                "seller node WARN: buyer feedback not confirmed offer={offer_id} ({})",
-                                if output.failed.is_empty() {
-                                    "no acknowledgement".to_owned()
-                                } else {
-                                    crate::relay_refusal::with_hint(crate::relay_auth::failed_reasons(
-                                        &output,
-                                        Some(&self.sign_in),
-                                    ))
-                                }
+                                "seller node WARN: buyer feedback not confirmed offer={offer_id} ({detail})"
                             );
+                            unconfirmed(private, &detail);
                             private
                         }
                         Ok(Err(error)) => {
                             opline!(
                                 "seller node WARN: buyer feedback publish failed offer={offer_id} ({error})"
                             );
+                            unconfirmed(private, &error.to_string());
                             private
                         }
                         Err(_) => {
@@ -8844,6 +9097,10 @@ impl SellerNodeRunner {
                                 "seller node WARN: buyer feedback publish not acknowledged within {}s \
                                  offer={offer_id} (continuing)",
                                 FEEDBACK_PUBLISH_BUDGET.as_secs()
+                            );
+                            unconfirmed(
+                                private,
+                                &format!("no answer within {}s", FEEDBACK_PUBLISH_BUDGET.as_secs()),
                             );
                             private
                         }
@@ -9543,6 +9800,15 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
+        // Tells the website to show Add to Buzz on this seller's profile.
+        #[cfg(all(feature = "acp", unix))]
+        let draft = {
+            let mut draft = draft;
+            if roster.serving && !self.drain.is_requested() && self.chat_invites.accepted() {
+                draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
+            }
+            draft
+        };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
@@ -10224,6 +10490,16 @@ impl SellerNodeRunner {
         self.review_blocked_lines
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         opline!("{}", review_blocked_line(job_id, error));
+        drop(logged);
+        // Report spec §12.2 trigger 3: once per job (a new outcome for the same job logs again,
+        // but is not reported again).
+        self.auto_report_once("review_blocked", job_id, || {
+            crate::auto_report::Trigger::now(
+                crate::auto_report::code::REVIEW_BLOCKED,
+                format!("review blocked the claim: {error}"),
+                Some(job_id),
+            )
+        });
     }
 
     /// #1057 review round 2: log a decline before the review that can clear (awaiting-award backlog
@@ -11462,6 +11738,31 @@ impl SellerNodeRunner {
             return;
         }
         opline!("seller node reject observed job_id={job_id}: buyer rejected delivered result");
+        // Report spec §12.2 trigger 3, with the reject's public reason when it has one.
+        self.auto_report_once("buyer_rejected", &job_id, || {
+            let code = event.tags.iter().find_map(|tag| {
+                let fields = tag.as_slice();
+                (fields.first().map(String::as_str) == Some("reason_code"))
+                    .then(|| fields.get(1).cloned())
+                    .flatten()
+            });
+            let content = event.content.trim();
+            let mut message = "the buyer rejected the delivered result".to_owned();
+            if let Some(code) = code {
+                message.push_str(&format!(" (reason_code {code})"));
+            }
+            if !content.is_empty() {
+                message.push_str(&format!(
+                    ": {}",
+                    content.chars().take(500).collect::<String>()
+                ));
+            }
+            crate::auto_report::Trigger::now(
+                crate::auto_report::code::BUYER_REJECTED,
+                message,
+                Some(&job_id),
+            )
+        });
     }
 
     /// Start a self-probe for every dropped harness whose window has passed, each OFF the event loop.
@@ -11830,11 +12131,27 @@ impl SellerNodeRunner {
                     opline!(
                         "seller node review blocked job_id={job_id}: {error}; failing the awarded job ({why})"
                     );
-                    let feedback = if crate::review::state::terminal(&error) {
+                    let refused = crate::review::state::terminal(&error);
+                    let feedback = if refused {
                         PRE_RUN_REVIEW_REFUSED_FEEDBACK
                     } else {
                         PRE_RUN_REVIEW_FAILURE_FEEDBACK
                     };
+                    // Report spec §12.2 trigger 3: its own code, and it takes the job's `failure`
+                    // slot, so the `execution_failed` published next does not queue a second one.
+                    self.auto_report_once("failure", job_id, || {
+                        let mut trigger = crate::auto_report::Trigger::now(
+                            if refused {
+                                crate::auto_report::code::PRE_RUN_REVIEW_REFUSED
+                            } else {
+                                crate::auto_report::code::PRE_RUN_REVIEW_FAILED
+                            },
+                            format!("pre-run offer review: {error} ({why})"),
+                            Some(job_id),
+                        );
+                        trigger.reason_code = Some(ReasonCode::ExecutionFailed.as_str().to_owned());
+                        trigger
+                    });
                     self.fail_job_with_feedback(
                         job_id,
                         buyer,
@@ -12506,6 +12823,21 @@ impl SellerNodeRunner {
             let attachments = crate::seller_exec::JobAttachments::merge(
                 tool_endpoints.iter().map(crate::held_tool::JobToolEndpoint::attachments),
             );
+            // The agent is asked once to shorten an inline answer that is too long, under the same
+            // conditions the inline arm below delivers one.
+            let answer_check = (private_execution
+                .as_ref()
+                .map(|p| !p.contribution)
+                .unwrap_or(base_oid.is_none())
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE))
+            .then(|| crate::seller_exec::InlineAnswerCheck {
+                rule: crate::seller_exec::InlineAnswerRule::Answer,
+                base_oid: base_oid.clone(),
+                message_cut_at: None,
+            });
             let run_started = std::time::Instant::now();
             let run_result = run_agent_with_retry(
                 deadline,
@@ -12525,6 +12857,7 @@ impl SellerNodeRunner {
                         },
                         None,
                         attachments.clone(),
+                        answer_check.clone(),
                     )
                 },
             )
@@ -13177,6 +13510,11 @@ impl SellerNodeRunner {
             push_token,
             handoff_nonce: nonce.clone(),
             session: session_inputs,
+            accepts_inline: base_is_none
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE),
         };
         orch::write_phase1_inputs(&io_dir.join(orch::PHASE1_INPUTS_FILE), &inputs)
             .map_err(|error| Fail::Setup(error.to_string()))?;
@@ -14063,6 +14401,10 @@ impl SellerNodeRunner {
                 match received {
                     Ok(Some(offer)) => self.on_offer(&offer).await,
                     Ok(None) => {},
+                    Err(e) if crate::private_content::store::is_admission_refusal(&e) => {
+                        QuietTally::bump(&self.quiet.content_not_staged);
+                        opline_verbose!("seller private content not staged: {e}");
+                    }
                     Err(e) => opline!("seller private content not staged: {e}"),
                 }
                 return;
@@ -14078,6 +14420,8 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
+                #[cfg(all(feature = "acp", unix))]
+                self.chat_invites.offer(&event);
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");
@@ -14679,6 +15023,19 @@ impl SellerNodeRunner {
                 }
                 counts.confirmed += report.confirmed;
                 counts.unconfirmed += report.failed + report.deferred;
+                // Report spec §12.2 trigger 2: publications the outbox retried until they expired.
+                if report.expired > 0 {
+                    self.auto_report(|| {
+                        crate::auto_report::Trigger::now(
+                            crate::auto_report::code::OUTBOX_PUBLISH_EXPIRED,
+                            format!(
+                                "{} outbox publication(s) expired without a relay confirmation",
+                                report.expired
+                            ),
+                            None,
+                        )
+                    });
+                }
             }
             Err(error) => opline!("seller node outbox drain error (continuing): {error}"),
         }
@@ -14906,6 +15263,9 @@ impl SellerNodeRunner {
 mod session_run;
 #[path = "hook_run.rs"]
 mod hook_run;
+#[cfg(all(feature = "acp", unix))]
+#[path = "chat_run.rs"]
+mod chat_run;
 
 /// The relay event kinds the lane has a handler for; anything else is never queued.
 fn handled_event_kind(kind: Kind) -> bool {
@@ -19433,7 +19793,7 @@ mod tests {
                 }
                 let subject = crate::review::Subject { offer: id.clone(), event: id.clone(), kind: JOB_OFFER_KIND, commit: None };
                 let review = crate::review::Review { schema: 1, subject,
-                    input_sha256: crate::review::input_digest(task.as_bytes()), status: "ok".into(), error_code: None,
+                    input_sha256: crate::review::input_digest(task.as_bytes()), status: "ok".into(), file_issue: None, asset_coverage: None, unscreened_paths: vec![], error_code: None,
                     results: vec![crate::review::Classification { classifier: crate::review::CLASSIFIER.into(),
                         version: "1".into(), label: if unsafe_p > 0.5 { "unsafe" } else { "safe" }.into(),
                         probabilities: std::collections::BTreeMap::from([("safe".into(),1.0-unsafe_p),("unsafe".into(),unsafe_p)]) }] };
@@ -23628,6 +23988,44 @@ esac"#,
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Report spec §12.2: a pre-run review refusal is published to the buyer as `execution_failed`,
+    /// but queues ONE automatic-report trigger, with its own code, not a second one for the feedback.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pre_run_review_refusal_queues_one_auto_report_with_its_own_code() {
+        let job_id = "c".repeat(64);
+        let refusal = format!("{}: 900000 ppm", crate::review::VERDICT_REFUSED_PREFIX);
+        let (relay, _url, runner, root, _buyer) = boot_pre_run_review_job(
+            "pre-run-review-auto-report",
+            &job_id,
+            3_600,
+            vec![(Duration::ZERO, Err(refusal.clone()))],
+        )
+        .await;
+        let (reports, mut queue) = crate::auto_report::AutoReports::channel();
+        runner.enable_auto_reports(reports);
+
+        runner.execute_job(&job_id, None, false).await;
+
+        assert_eq!(
+            runner.node.store().job_state(&job_id).unwrap(),
+            Some(crate::seller_node::store::JobState::Failed)
+        );
+        let trigger = queue.try_recv().expect("one trigger");
+        assert_eq!(
+            trigger.code,
+            crate::auto_report::code::PRE_RUN_REVIEW_REFUSED
+        );
+        assert_eq!(trigger.reason_code.as_deref(), Some("execution_failed"));
+        assert!(trigger.message.contains(&refusal), "{}", trigger.message);
+        assert!(
+            queue.try_recv().is_err(),
+            "not a second one for the published feedback"
+        );
+        runner.client.disconnect().await;
+        relay.shutdown();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Advisor #1448 r1 finding 2: a drain requested while an awarded job waits to retry its review
     /// stops the wait within a poll, leaves the job `awarded` for the restarted seller, and tells
     /// the buyer nothing. Before, the loop held the execution slot until the offer deadline.
@@ -25944,6 +26342,7 @@ esac"#,
             &tally.wraps_unknown_job,
             &tally.wraps_payment_repeat,
             &tally.terminal_offers,
+            &tally.content_not_staged,
         ]
         .into_iter()
         .enumerate()
@@ -25964,6 +26363,7 @@ esac"#,
             "repeat payments for unrecorded jobs: 8",
             "repeat unreadable payments: 9",
             "settled or taken offers skipped again: 10",
+            "private content refused by the bounded inbox: 11",
         ] {
             assert!(summary.contains(expected), "missing {expected:?} in {summary}");
         }
@@ -28446,6 +28846,34 @@ esac"#,
         (runner, root)
     }
 
+    /// Chat and marketplace jobs share one set of slots, and a drain waits for either.
+    #[cfg(all(feature = "acp", unix))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_work_takes_an_ordinary_slot_and_holds_a_drain() {
+        use crate::buzz::service::{Desk as _, Failure};
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let (runner, root) = drain_runner("chat-slot", &fixture).await;
+        let runner = Arc::new(runner);
+        let chat = chat_run::Chat::new(&runner);
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Reserved);
+        assert!(chat.slot().is_none(), "a job holds the only slot");
+        runner.slots.release("native");
+        let slot = chat.slot().expect("free again");
+        assert_eq!(runner.slots.try_reserve("native"), Reserve::Full);
+        assert!(!chat.draining());
+        assert!(runner.drain_handle().request("test"));
+        assert!(chat.draining());
+        assert_eq!(runner.drain_remaining(false, 0).executions, 1);
+        drop(slot);
+        assert_eq!(runner.drain_remaining(false, 0).executions, 0);
+        assert_eq!(runner.slots.available(), 1);
+        // This home has no container sandbox, so chat work is refused before anything starts.
+        assert_eq!(chat.run("buzz-test", "hi").await, Err(Failure::NoAgent));
+        assert!(!root.join("seller-jobs").join("buzz-test").exists());
+        drop((chat, runner));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and
     /// queued events (a late award not yet handled), session turns in flight, and private copies;
     /// private copies alone are the only thing the grace bound may leave behind.
@@ -30116,6 +30544,103 @@ esac"#,
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Report spec §12.2/§12.4: a published `execution_failed` queues exactly one automatic-report
+    /// trigger (a second feedback for the same job queues none, a business decline none), and a
+    /// full queue drops the newest without holding the buyer's feedback up.
+    ///
+    /// RED ON REVERT: drop the `auto_report_once` call in `publish_buyer_feedback_selected` (no
+    /// trigger), or the once-per-job slot (two), or make the push wait for room (the last publish
+    /// blocks until the test's timeout).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_execution_failure_queues_one_auto_report_and_a_full_queue_never_blocks() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("auto-report-trigger");
+        let runner = SellerNodeRunner::boot(lane_home(&root, &fixture))
+            .await
+            .expect("boot runner");
+        let (reports, mut queue) = crate::auto_report::AutoReports::channel();
+        runner.enable_auto_reports(reports);
+        let buyer = "b".repeat(64);
+        let job = "e".repeat(64);
+
+        runner
+            .publish_buyer_feedback(
+                &job,
+                &buyer,
+                ReasonCode::ExecutionFailed,
+                "agent crashed",
+                Some("exit 1"),
+            )
+            .await;
+        runner
+            .publish_buyer_feedback(
+                &job,
+                &buyer,
+                ReasonCode::ExecutionFailed,
+                "agent crashed",
+                None,
+            )
+            .await;
+        runner
+            .publish_buyer_feedback(
+                &"f".repeat(64),
+                &buyer,
+                ReasonCode::BelowRate,
+                "below the rate",
+                None,
+            )
+            .await;
+        let trigger = queue.try_recv().expect("the failure queued a trigger");
+        assert_eq!(trigger.code, "execution_failed");
+        assert_eq!(trigger.job_id.as_deref(), Some(job.as_str()));
+        assert_eq!(trigger.reason_code.as_deref(), Some("execution_failed"));
+        assert_eq!(trigger.message, "agent crashed (exit 1)");
+        assert!(
+            queue.try_recv().is_err(),
+            "exactly one trigger: {:?}",
+            queue.try_recv()
+        );
+
+        // Fill the queue with other jobs' failures; the next one is dropped, not waited on.
+        for n in 0..crate::auto_report::QUEUE_CAP {
+            let other = format!("{n:02x}").repeat(32);
+            runner
+                .publish_buyer_feedback(
+                    &other,
+                    &buyer,
+                    ReasonCode::DeliveryFailed,
+                    "push failed",
+                    None,
+                )
+                .await;
+        }
+        let overflow = "9".repeat(64);
+        let published = tokio::time::timeout(
+            FEEDBACK_PUBLISH_BUDGET + Duration::from_secs(2),
+            runner.publish_buyer_feedback(
+                &overflow,
+                &buyer,
+                ReasonCode::NoSentinel,
+                "no sentinel",
+                None,
+            ),
+        )
+        .await
+        .expect("a full report queue must not hold the feedback publish");
+        assert!(published, "the buyer's feedback still went out");
+        let mut queued = 0;
+        while let Ok(trigger) = queue.try_recv() {
+            assert_ne!(
+                trigger.job_id.as_deref(),
+                Some(overflow.as_str()),
+                "the newest was dropped"
+            );
+            queued += 1;
+        }
+        assert_eq!(queued, crate::auto_report::QUEUE_CAP);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// Journal one claim (and its outbox row) for `n` through a second connection to the node's
     /// ledger; returns the outbox dedup key.
     fn seed_claim(store: &crate::seller_node::store::SellerStore, n: u8) -> String {
@@ -30955,6 +31480,173 @@ esac"#,
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Boot a seat whose heartbeat ticks every second, so a forced recovery has a tick to run on —
+    /// with the heartbeat off, "no reconnect happened" would be true even with the escalation back.
+    async fn boot_ticking(root: &std::path::Path, fixture: &PGateRelay) -> SellerNodeRunner {
+        let mut home = crate::home::bootstrap(root).expect("bootstrap home");
+        home.config.relay_url = fixture.url();
+        home.config.seller = Some(seller_cfg(1, false));
+        home.config.seller_heartbeat.enabled = true;
+        home.config.seller_heartbeat.interval_secs = 1;
+        SellerNodeRunner::boot(home).await.expect("boot runner")
+    }
+
+    /// Wait until the seat is up and its watchdog is demonstrably ticking.
+    async fn wait_ticking_and_served(fixture: &PGateRelay) {
+        for id in LONG_LIVED_SUBS {
+            assert!(
+                fixture
+                    .wait_until(FIXTURE_WAIT, |reqs| served_authed(reqs, id) >= 1)
+                    .await,
+                "harness check: {id} must boot SERVED on an AUTHENTICATED session"
+            );
+        }
+        assert!(
+            fixture
+                .wait_until(FIXTURE_WAIT, |reqs| reqs
+                    .iter()
+                    .any(|r| r.subscription_id == LIVENESS_PROBE_SUB_ID))
+                .await,
+            "harness check: the heartbeat watchdog must be ticking, otherwise a forced recovery \
+             could not have fired even if one had been requested"
+        );
+    }
+
+    /// Whether the relay accepts another socket within `window` — a reconnect.
+    async fn reconnects_within(fixture: &PGateRelay, before: usize, window: Duration) -> bool {
+        tokio::time::timeout(window, async {
+            loop {
+                if fixture.connections() != before {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .is_ok()
+    }
+
+    /// TOOTH — an `auth-required:` CLOSED of the long-lived legs, followed by the auth it asks for,
+    /// costs NO reconnect: the completed auth's RELAY-AUTH RESUBSCRIBE re-issues the legs, and the
+    /// socket stays. Field 2026-12-16: after each relay restart the pre-auth close was followed by
+    /// auth 0-1s later, and the seller still tore the healthy socket down on the next heartbeat.
+    ///
+    /// RED ON REVERT: drop the `close_awaits_auth` early `continue` in the CLOSED arm, so the close
+    /// falls through to `forced_recovery`, and the next 1s tick reconnects.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_auth_required_close_followed_by_auth_costs_no_reconnect() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("authclosenoreconnect");
+        let runner = boot_ticking(&root, &fixture)
+            .await
+            .with_fast_backfill_tick();
+        let local = tokio::task::LocalSet::new();
+        let loop_handle = local.spawn_local(async move { runner.run().await });
+        local
+            .run_until(async {
+                wait_ticking_and_served(&fixture).await;
+                let snapshot = fixture.reqs().await;
+                let before: Vec<usize> = LONG_LIVED_SUBS
+                    .iter()
+                    .map(|id| served_authed(&snapshot, id))
+                    .collect();
+                let connections_before = fixture.connections();
+
+                fixture.roll_challenge(&LONG_LIVED_SUBS).await;
+
+                for (idx, id) in LONG_LIVED_SUBS.iter().enumerate() {
+                    let target = before[idx];
+                    assert!(
+                        fixture
+                            .wait_until(RECHALLENGE_WAIT, |reqs| served_authed(reqs, id) > target)
+                            .await,
+                        "{id} was not re-issued SERVED+AUTHED on the re-auth"
+                    );
+                }
+                // Several 1s ticks, and long enough for a reconnect to complete against this
+                // fixture, so a recovery still in progress is not read as one that never happened.
+                assert!(
+                    !reconnects_within(&fixture, connections_before, Duration::from_secs(10)).await,
+                    "an auth-required close that the re-auth already repaired forced a reconnect"
+                );
+            })
+            .await;
+        loop_handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// TOOTH — the wait is bounded: an `auth-required:` CLOSED of the money leg that no auth ever
+    /// follows still ends in the paced recovery once the grace runs out, so a leg cannot stay deaf
+    /// waiting for an auth that is not coming.
+    ///
+    /// RED ON REVERT: drop the heartbeat's promotion of `close_awaiting_auth` into
+    /// `forced_recovery`, and no reconnect follows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_auth_required_close_without_auth_still_forces_recovery() {
+        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
+        let root = throwaway_root("authclosenoauth");
+        let runner = boot_ticking(&root, &fixture)
+            .await
+            .with_fast_backfill_tick()
+            .with_auth_after_close_grace(Duration::from_secs(2));
+        let local = tokio::task::LocalSet::new();
+        let loop_handle = local.spawn_local(async move { runner.run().await });
+        local
+            .run_until(async {
+                wait_ticking_and_served(&fixture).await;
+                let connections_before = fixture.connections();
+
+                fixture
+                    .close_now(WRAP_SUB_ID, "auth-required: not authenticated")
+                    .await;
+
+                assert!(
+                    reconnects_within(&fixture, connections_before, Duration::from_secs(30)).await,
+                    "an auth-required close with no auth after it must still force the paced \
+                     recovery once the grace runs out"
+                );
+            })
+            .await;
+        loop_handle.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn which_closes_wait_for_auth() {
+        const AUTH: &str = "auth-required: not authenticated";
+        const GATE: &str = "restricted: p-gated events require #p matching your pubkey";
+        for id in [OFFER_SUB_ID, AWARD_SUB_ID, WRAP_SUB_ID] {
+            for authed in [false, true] {
+                assert!(
+                    close_awaits_auth(AUTH, authed, id, false),
+                    "auth-required on {id} (authed={authed}) waits for the auth"
+                );
+            }
+            assert!(
+                close_awaits_auth(GATE, false, id, false),
+                "a pre-auth restricted on own-#p {id} is the #189 race: wait for the auth"
+            );
+            assert!(
+                !close_awaits_auth(GATE, true, id, false),
+                "after sign-in a restricted on {id} belongs to the #189 belt, not the wait"
+            );
+            assert!(!close_awaits_auth("error: shutting down", false, id, false));
+            assert!(!close_awaits_auth("", false, id, false));
+        }
+        // The offer REQ that carries the un-pinned open-pool half may be refused for that half: its
+        // repair is the targeted-only degrade, never the auth wait.
+        assert!(!close_awaits_auth(GATE, false, OFFER_SUB_ID, true));
+        // Only the legs the post-auth resubscribe re-issues can wait for it.
+        for id in [
+            LIVENESS_PROBE_SUB_ID,
+            RECEIPT_SUB_ID,
+            "someone-elses-gift-wraps",
+        ] {
+            assert!(!close_awaits_auth(AUTH, false, id, false), "{id}");
+            assert!(!close_awaits_auth(GATE, false, id, false), "{id}");
+        }
+    }
+
     /// The unknown-id line is field-facing: the relay owner reads it to separate our own transient
     /// `fetch_events` REQ from a relay-side auth-TTL sweep, so both ages have to actually be in it.
     #[test]
@@ -30985,6 +31677,12 @@ esac"#,
         /// process env, so parallel tests cannot see each other's cadence.
         fn with_fast_backfill_tick(mut self) -> Self {
             self.wrap_backfill_interval_secs = TEST_BACKFILL_SECS;
+            self
+        }
+
+        /// Shorten THIS runner's wait for the auth that repairs an auth-class CLOSED.
+        fn with_auth_after_close_grace(mut self, grace: Duration) -> Self {
+            self.auth_after_close_grace = grace;
             self
         }
 
@@ -32394,6 +33092,78 @@ esac"#,
             old.contains("launcher/sandbox") && !old.contains("/login"),
             "the pre-#555 path must still yield the sandbox/launcher remedy (red-prove anchor): {old}"
         );
+    }
+
+    #[test]
+    fn probe_step_retries_a_silent_turn_then_fails_closed_without_blaming_the_launcher() {
+        // The shape from report rpt_…8H96W94M: a 0.8.6 opencode seat's probe got no answer to ACP
+        // request 3 inside the 120 s idle timer. It used to be Unrunnable — one attempt, then
+        // "the launcher could not run a probe turn … fix the launcher/sandbox config" — and the
+        // third systemd restart proved the same seat with no change.
+        let stalled = || ProbeAttempt::Stalled {
+            request_id: 3,
+            idle: HARNESS_PROBE_TIMEOUT,
+        };
+        assert!(matches!(probe_step(0, 3, stalled()), ProbeStep::Retry));
+        assert!(matches!(probe_step(1, 3, stalled()), ProbeStep::Retry));
+        let ProbeStep::Done(Err((reason, fault))) = probe_step(2, 3, stalled()) else {
+            panic!("the last silent attempt must be Done(Err), not a retry");
+        };
+        assert_eq!(fault, Fault::Unproven);
+        assert!(
+            reason.contains("ACP request 3") && reason.contains("120s"),
+            "the verdict must name the request and the idle window: {reason}"
+        );
+        assert!(
+            reason.contains("does NOT establish the cause"),
+            "the verdict must not assert a cause it cannot know: {reason}"
+        );
+        assert!(
+            !reason.contains("could not run a probe turn") && !reason.contains("fix the launcher"),
+            "the launcher ran; the verdict must not send the operator to its config: {reason}"
+        );
+    }
+
+    #[test]
+    fn a_harness_that_answers_after_silent_turns_is_proven() {
+        let script = [
+            ProbeAttempt::Stalled {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            },
+            ProbeAttempt::Stalled {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            },
+            ProbeAttempt::Proven { model: None },
+        ];
+        let mut verdict = None;
+        for (attempt, outcome) in script.into_iter().enumerate() {
+            match probe_step(attempt, 3, outcome) {
+                ProbeStep::Done(result) => {
+                    verdict = Some(result);
+                    break;
+                }
+                ProbeStep::Retry => continue,
+            }
+        }
+        assert!(
+            matches!(verdict, Some(Ok(None))),
+            "a harness that answers on its third turn must be proven, not grounded: {verdict:?}"
+        );
+    }
+
+    #[test]
+    fn a_silent_probe_still_counts_against_the_harness() {
+        // Retrying at boot must not weaken the drop rule: a restore probe that goes silent keeps the
+        // harness dropped, exactly as the untyped agent error did before.
+        assert!(matches!(
+            harness_fault_for(&ExecError::ProbeIdle {
+                request_id: 3,
+                idle: HARNESS_PROBE_TIMEOUT,
+            }),
+            Some(ExecutionFailure::Harness(Fault::Unproven))
+        ));
     }
 
     #[test]

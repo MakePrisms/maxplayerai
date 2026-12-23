@@ -21,6 +21,16 @@ pub struct SignedEvent {
 }
 
 enum Command {
+    #[cfg(all(feature = "acp", unix))]
+    BuzzSign {
+        request: Box<crate::buzz::identity::Request>,
+        reply: oneshot::Sender<Result<nostr_sdk::Event, &'static str>>,
+    },
+    #[cfg(all(feature = "acp", unix))]
+    BuzzInvite {
+        event: Box<nostr_sdk::Event>,
+        reply: oneshot::Sender<Option<crate::buzz::invite::Invite>>,
+    },
     WrapReview { draft: EventDraft, recipient: nostr_sdk::PublicKey, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     UnwrapReview { event: Box<nostr_sdk::Event>, reply: oneshot::Sender<Result<nostr_sdk::Event, String>> },
     WrapPrivateContent {
@@ -137,6 +147,22 @@ impl std::fmt::Display for SignerActorGone {
 impl std::error::Error for SignerActorGone {}
 
 impl SignerHandle {
+    #[cfg(all(feature = "acp", unix))]
+    pub(crate) async fn buzz_sign(&self, request: crate::buzz::identity::Request)
+        -> Result<nostr_sdk::Event, &'static str> {
+        let (reply, rx) = oneshot::channel();
+        self.round_trip("buzz_sign", Command::BuzzSign { request: Box::new(request), reply }, rx)
+            .await.map_err(|_| "seller signer unavailable")?
+    }
+
+    /// The Buzz invite in a private message to this key, if it holds one.
+    #[cfg(all(feature = "acp", unix))]
+    pub(crate) async fn buzz_invite(&self, event: nostr_sdk::Event)
+        -> Result<Option<crate::buzz::invite::Invite>, SignerActorGone> {
+        let (reply, rx) = oneshot::channel();
+        self.round_trip("buzz_invite", Command::BuzzInvite { event: Box::new(event), reply }, rx).await
+    }
+
     pub async fn wrap_review(&self, draft: EventDraft, recipient: nostr_sdk::PublicKey) -> Result<Result<nostr_sdk::Event,String>,SignerActorGone> {
         let (reply,rx)=oneshot::channel();
         self.round_trip("wrap_review",Command::WrapReview {draft,recipient,reply},rx).await
@@ -357,7 +383,23 @@ impl SignerHandle {
 /// Load the seller key from `home` and spawn the signer actor. The secret is consumed into the task
 /// and never held elsewhere.
 pub fn spawn(home: &MaxplayerHome) -> Result<SignerHandle, HomeError> {
-    let secret = home::read_secret_key_hex(home)?;
+    spawn_with_secret(home::read_secret_key_hex(home)?)
+}
+
+// Foreground Buzz must never bootstrap a second identity or open a wallet.
+#[cfg(feature = "acp")]
+pub(crate) fn existing(root: &std::path::Path) -> Result<SignerHandle, HomeError> {
+    spawn_with_secret(home::read_key_file_hex(&root.join("key"))?)
+}
+
+#[cfg(all(feature = "acp", unix))]
+pub(crate) fn existing_public_key(root: &std::path::Path) -> Result<nostr_sdk::PublicKey, HomeError> {
+    Keys::parse(&home::read_key_file_hex(&root.join("key"))?)
+        .map(|keys| keys.public_key())
+        .map_err(|_| HomeError::Key("invalid seller key".into()))
+}
+
+fn spawn_with_secret(secret: String) -> Result<SignerHandle, HomeError> {
     let keys =
         Keys::parse(&secret).map_err(|error| HomeError::Key(format!("signer key parse: {error}")))?;
     let public_key_hex = keys.public_key().to_hex();
@@ -367,6 +409,14 @@ pub fn spawn(home: &MaxplayerHome) -> Result<SignerHandle, HomeError> {
         // `keys` (holding the secret) lives only inside this task.
         while let Some(command) = rx.recv().await {
             match command {
+                #[cfg(all(feature = "acp", unix))]
+                Command::BuzzSign { request, reply } => {
+                    let _ = reply.send(request.sign(&keys));
+                }
+                #[cfg(all(feature = "acp", unix))]
+                Command::BuzzInvite { event, reply } => {
+                    let _ = reply.send(crate::buzz::invite::decode(&keys, &event, Timestamp::now().as_secs()));
+                }
                 Command::WrapReview { draft, recipient, reply } => {
                     let result = async {
                         let event = crate::gateway::nostr::event_builder(&draft).map_err(|e| e.to_string())?

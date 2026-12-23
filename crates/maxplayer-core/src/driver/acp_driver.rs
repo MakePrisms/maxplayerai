@@ -62,6 +62,8 @@ pub struct AcpDriver {
     stdin: Option<Arc<Mutex<ChildStdin>>>,
     responses: Option<mpsc::UnboundedReceiver<RpcResponse>>,
     updates: Option<mpsc::UnboundedReceiver<SessionUpdate>>,
+    /// Whether this session was prompted before; see `prompt`.
+    prompted: bool,
     update_tx: Option<mpsc::UnboundedSender<SessionUpdate>>,
     next_request_id: AtomicU64,
     /// ACP-native usage captured from the most recent `session/prompt` result.
@@ -108,6 +110,7 @@ impl AcpDriver {
             stdin: None,
             responses: None,
             updates: None,
+            prompted: false,
             update_tx: None,
             next_request_id: AtomicU64::new(1),
             last_usage: None,
@@ -338,6 +341,13 @@ impl AcpDriver {
         history
     }
 
+    /// Drop everything queued since the previous turn ended.
+    fn discard_stale_updates(&mut self) {
+        if let Some(updates) = self.updates.as_mut() {
+            while updates.try_recv().is_ok() {}
+        }
+    }
+
     /// Forget any turn-resolved model, because a new session has resolved none yet.
     ///
     /// Every current call site builds a fresh driver per run, so this clears nothing today. A REUSED
@@ -485,6 +495,14 @@ impl Driver for AcpDriver {
         session_id: &SessionId,
         turn: PromptTurn,
     ) -> Result<UpdateStream, DriverError> {
+        // A second prompt in one session must not start with what the agent sent after its previous
+        // turn had already ended: that text belongs to no turn, and would read as this turn's answer.
+        if self.prompted {
+            self.discard_stale_updates();
+        }
+        self.prompted = true;
+        // Usage is per prompt: when this one fails, the previous prompt's report is not its own.
+        self.last_usage = None;
         let id = self.send_request("session/prompt", prompt_params(session_id, turn))?;
         let result = self.wait_response(id).await?;
         // Capture ACP-native usage off the prompt result before we reduce it to a stop reason.
@@ -493,11 +511,25 @@ impl Driver for AcpDriver {
         if let Some(update_tx) = &self.update_tx {
             let _ = update_tx.send(SessionUpdate::TurnEnded(stop_reason_from_params(&result)));
         }
-        let receiver = self
+        // The turn is over and every update of it is queued ahead of the `TurnEnded` just sent, so
+        // hand over exactly that much and keep the channel: the session can be prompted again.
+        let updates = self
             .updates
-            .take()
-            .ok_or_else(|| DriverError::Other("ACP update channel already consumed".into()))?;
-        Ok(UpdateStream::live(receiver, self.idle_timeout))
+            .as_mut()
+            .ok_or_else(|| DriverError::Other("ACP update channel is not open".into()))?;
+        let (turn_tx, turn_rx) = mpsc::unbounded_channel();
+        while let Ok(update) = updates.try_recv() {
+            let ended = matches!(update, SessionUpdate::TurnEnded(_));
+            let _ = turn_tx.send(update);
+            if ended {
+                break;
+            }
+        }
+        Ok(UpdateStream::live(turn_rx, self.idle_timeout))
+    }
+
+    fn set_response_timeout(&mut self, timeout: Duration) {
+        self.idle_timeout = timeout;
     }
 
     async fn on_permission(&mut self, _req: PermissionRequest) -> PermissionOutcome {
@@ -3488,6 +3520,91 @@ mod tests {
     }
 
     const INLINE_ANSWER: &str = crate::engine::INLINE_ANSWER_MARKER;
+
+    /// Two prompts in one session: each stream carries its own turn only. The first answer is
+    /// followed by a late chunk, sent after its turn had ended, which belongs to neither.
+    #[tokio::test]
+    async fn a_session_can_be_prompted_twice_and_the_turns_do_not_mix() {
+        let script = r#"
+say() { printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"%s"}}}}\n' "$1"; }
+n=0
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  reply() { printf '{"jsonrpc":"2.0","id":%s,"result":{%s}}\n' "$id" "$1"; }
+  case "$line" in
+    *'"initialize"'*) reply '"protocolVersion":1,"authMethods":[]' ;;
+    *'"session/new"'*) reply '"sessionId":"s1"' ;;
+    *'"session/prompt"'*)
+      n=$((n+1))
+      case $n in
+        1) say first; reply '"stopReason":"end_turn"'; until [ -e "$0" ]; do sleep 0.02; done; say late ;;
+        2) say second; reply '"stopReason":"end_turn"' ;;
+      esac ;;
+  esac
+done
+"#;
+        // The stub sends the late chunk once this file exists: after turn 1 was read to its end.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let turn_one_read = dir.path().join("turn-one-read");
+        let mut driver = AcpDriver::new(
+            AgentCommand::new(
+                "/bin/sh".into(),
+                vec![
+                    "-c".into(),
+                    script.into(),
+                    turn_one_read.display().to_string(),
+                ],
+            ),
+            PermissionOutcome::Allow,
+            Duration::from_secs(10),
+        );
+        driver.ready().await.expect("initialize");
+        let session = driver
+            .start_session(SessionConfig {
+                cwd: dir.path().to_path_buf(),
+                mcp_servers: Vec::new(),
+                env: Vec::new(),
+            })
+            .await
+            .expect("session/new");
+        let mut texts = Vec::new();
+        for turn_number in 1..=2 {
+            let mut stream = driver
+                .prompt(&session, PromptTurn { input: Vec::new() })
+                .await
+                .expect("prompt");
+            let mut turn = Vec::new();
+            while let Some(update) = stream.next().await {
+                turn.extend(crate::engine::update_text(&update));
+                if matches!(update, SessionUpdate::TurnEnded(_)) {
+                    turn.push("<end>".into());
+                }
+            }
+            texts.push(turn);
+            if turn_number == 1 {
+                std::fs::write(&turn_one_read, "").expect("gate");
+                while driver.updates.as_ref().expect("open").is_empty() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        }
+        assert_eq!(texts, [["first", "<end>"], ["second", "<end>"]]);
+
+        // The stub does not answer a third prompt: the wait is the bound just set, not the 10 s
+        // the driver was built with.
+        driver.set_response_timeout(Duration::from_millis(200));
+        let started = std::time::Instant::now();
+        let error = driver
+            .prompt(&session, PromptTurn { input: Vec::new() })
+            .await
+            .expect_err("no answer");
+        assert!(
+            matches!(error, DriverError::ResponseTimeout { .. }),
+            "{error}"
+        );
+        assert!(started.elapsed() < Duration::from_secs(5));
+        driver.shutdown().await.expect("shutdown");
+    }
 
     /// A `/bin/sh` agent that advertises `loadSession` and, like every ACP agent must (ACP "Session
     /// Setup → Loading sessions": "The Agent MUST replay the entire conversation to the Client in

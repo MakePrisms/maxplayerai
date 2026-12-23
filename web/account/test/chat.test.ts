@@ -10,11 +10,11 @@ import { finalizeEvent, generateSecretKey, getPublicKey, type Event } from "nost
 import * as nip19 from "nostr-tools/nip19";
 import { INVITE_PUBKEY } from "../src/teams.ts";
 import { starterId, starterTemplate } from "../src/starter.ts";
-import { ChatPage, OPENED_KEY, renderText, shortNpub } from "../src/chat.ts";
+import { ChatPage, OPENED_KEY, READ_KEY, renderText, shortNpub } from "../src/chat.ts";
 import { EXPERTS } from "../src/expert.ts";
 import { RETURN_KEY } from "../src/config.ts";
 import { CATCH_UP_SECS, catchUpFilters, nextBackoff } from "../src/connection.ts";
-import { KeyStore } from "../src/store.ts";
+import { KeyStore, pushState } from "../src/store.ts";
 import { chatEnv, harness, submit, TOKEN, type Harness } from "./fakes.ts";
 
 const T = 1_796_900_000;
@@ -54,7 +54,7 @@ async function world(opts: { standalone?: boolean; linked?: boolean; saved?: boo
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: opts.saved === false ? null : 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat" + (opts.hash ?? "") });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat" + (opts.hash ?? "") });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   if (opts.linked !== false) h.relay.members.add(me);
@@ -70,7 +70,7 @@ const texts = (h: Harness) => h.qa(".msg .text").map((e) => e.textContent);
 const teamsShown = (h: Harness) => h.qa(".team .team-name").map((e) => e.textContent);
 
 test("/chat without a key sends the person to / and asks to come back to /chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage(chatEnv(h));
   await page.start();
   assert.deepEqual(h.navigated, ["/"]);
@@ -175,7 +175,7 @@ test("messages signed by the invite key are dropped", async () => {
   const me = getPublicKey(sk);
   const idb = new IDBFactory();
   await new KeyStore(idb).save({ type: "local", secretKey: sk, savedAt: 1 });
-  const h = harness({ idb, url: "https://account.maxplayer.ai/chat#" + TEAM });
+  const h = harness({ idb, url: "https://app.maxplayer.ai/chat#" + TEAM });
   const relaySk = generateSecretKey();
   h.service.relaySelf = getPublicKey(relaySk);
   h.relay.members.add(me);
@@ -666,27 +666,103 @@ test("Open Chat goes straight to the newest opened team's history without flashi
   } finally { w.page.stop(); }
 });
 
-test("sidebar: pending invites first, then teams by newest message, with a dot for unread", async () => {
+test("sidebar: most recent activity first; a new message moves a team up, opening one never moves it", async () => {
   const w = await world({
     setup: ({ h, me, relaySk, alice }) => {
-      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)]));
-      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)]));
+      h.relay.events.push(...team(relaySk, TEAM, "Quiet", [me, getPublicKey(alice)], T - 1000));
+      h.relay.events.push(...team(relaySk, OTHER, "Busy", [me, getPublicKey(alice)], T - 1000));
+      // No messages yet: placed by when I was added, between the other two.
+      h.relay.events.push(...team(relaySk, "dddddddd-0000-4000-8000-000000000000", "Invite", [me, getPublicKey(alice)], T - 75));
       h.relay.events.push(msg(alice, TEAM, "q", T - 100), msg(alice, OTHER, "b", T - 50));
       h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, OTHER]));
     },
   });
   const h = w.h;
   await h.until(() => teamsShown(h).length === 3, "teams");
-  assert.deepEqual(teamsShown(h), ["Invite", "Busy", "Quiet"]);
+  const order = ["Busy", "Invite", "Quiet"];
+  assert.deepEqual(teamsShown(h), order, "by latest activity, the pending invite not pinned to the top");
   await h.until(() => texts(h).includes("b"), "newest opened conversation");
   assert.equal(h.window.location.hash, "#" + OTHER);
   assert.equal(h.qa(".team .dot").length, 1, "only the other opened team is unread");
   assert.equal(h.qa(".team.pending").length, 1, "no automatic invite opening");
   h.relay.inject(msg(w.alice, TEAM, "q2", T + 100));
-  await h.until(() => teamsShown(h)[1] === "Quiet", "reordered by the new message");
+  await h.until(() => teamsShown(h)[0] === "Quiet", "a new message moves its team to the top");
+  const after = ["Quiet", "Busy", "Invite"];
+  assert.deepEqual(teamsShown(h), after);
   assert.equal(h.window.location.hash, "#" + OTHER, "new activity never steals the room");
+  h.q<HTMLAnchorElement>('.team a[data-channel="dddddddd-0000-4000-8000-000000000000"]')!.click();
+  await h.until(() => h.qa(".team.pending").length === 0, "invite opened");
+  assert.deepEqual(teamsShown(h), after, "opening an invite does not move it");
+  h.q<HTMLAnchorElement>('.team a[data-channel="' + TEAM + '"]')!.click();
+  await h.until(() => h.window.location.hash === "#" + TEAM, "unread team opened");
+  assert.deepEqual(teamsShown(h), after, "reading a team does not move it");
   w.page.stop();
+});
+
+test("sidebar: a team with no messages is placed by when I created it or was last added; the team id breaks ties", async () => {
+  const at = (n: number) => n + "0000000-0000-4000-8000-000000000000";
+  const w = await world({
+    setup: ({ h, me, relaySk, sk, alice }) => {
+      const mine = [me, getPublicKey(alice)];
+      h.relay.events.push(...team(relaySk, at(1), "Added", mine, T - 300));
+      h.relay.events.push(...team(relaySk, at(2), "Created", mine, T - 900).filter((e) => e.kind !== 9000));
+      h.relay.events.push(finalizeEvent({ kind: 9007, created_at: T - 200, tags: [["h", at(2)], ["name", "Created"]], content: "" }, sk));
+      // Its last message is older than my second add.
+      h.relay.events.push(...team(relaySk, at(3), "Added again", mine, T - 900), msg(alice, at(3), "old", T - 800));
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 100, tags: [["h", at(3)], ["p", me]], content: "" }, relaySk));
+      // Someone else's add is not my activity.
+      h.relay.events.push(finalizeEvent({ kind: 9000, created_at: T - 10, tags: [["h", at(1)], ["p", getPublicKey(alice)]], content: "" }, relaySk));
+      h.relay.events.push(...team(relaySk, at(5), "Tie B", mine, T - 400), ...team(relaySk, at(4), "Tie A", mine, T - 400));
+    },
+  });
+  try {
+    await w.h.until(() => teamsShown(w.h).length === 5, "teams");
+    assert.deepEqual(teamsShown(w.h), ["Added again", "Created", "Added", "Tie A", "Tie B"]);
+  } finally { w.page.stop(); }
+});
+
+test("the feed's padding follows the composer and the disconnected banner without moving a reader", async () => {
+  let resized = () => {};
+  const seen: unknown[] = [];
+  const before = globalThis.ResizeObserver;
+  globalThis.ResizeObserver = class { constructor(f: () => void) { resized = f; } observe(e: unknown) { seen.push(e); } unobserve() {} disconnect() {} } as never;
+  try {
+    const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk, alice }) {
+      h.relay.events.push(...team(relaySk, TEAM, "Crew", [me, getPublicKey(alice)]), msg(alice, TEAM, "hello", T));
+    } });
+    try {
+      await h.until(() => texts(h).includes("hello"), "message");
+      const list = h.q<HTMLElement>(".messages"), room = h.q<HTMLElement>(".room");
+      const size = (sel: string, px: number) => {
+        Object.defineProperty(h.q(sel), "offsetHeight", { value: px, configurable: true });
+        resized();
+      };
+      for (const sel of [".messages", ".composer", ".conn"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      Object.defineProperty(list, "scrollHeight", { value: 1000 });
+      Object.defineProperty(list, "clientHeight", { value: 400 });
+      const scroll = (top: number) => { list.scrollTop = top; list.dispatchEvent(new h.window.Event("scroll") as never); };
+
+      scroll(600);
+      list.scrollTop = 550;
+      size(".composer", 159);
+      assert.equal(room.style.getPropertyValue("--composer-h"), "159px");
+      assert.equal(list.scrollTop, 1000, "at the end: stays at the end");
+
+      scroll(200);
+      size(".composer", 82);
+      assert.equal(list.scrollTop, 200, "the composer never moves a reader");
+      size(".conn", 38);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "38px");
+      assert.equal(list.scrollTop, 238, "the banner's padding above is made up for");
+      size(".conn", 0);
+      assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
+      assert.equal(list.scrollTop, 200);
+
+      scroll(0);
+      size(".conn", 38);
+      assert.equal(list.scrollTop, 0, "at the very top: the first message moves below the banner");
+    } finally { page.stop(); }
+  } finally { globalThis.ResizeObserver = before; }
 });
 
 test("rendering: only text nodes and https links with noopener noreferrer nofollow", () => {
@@ -1465,7 +1541,7 @@ test("installed chat restores only opened teams, below explicit links", async ()
 });
 
 test("installed chat without a key explains recovery before leaving chat", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage({ ...chatEnv(h), standalone: true });
   await page.start();
   assert.match(h.text(), /backup file/);
@@ -1503,7 +1579,7 @@ test("a draft stays in its team through disconnection and clears on send", async
 });
 
 test("cold offline launch stays on the cached page and resumes once online", async () => {
-  const h = harness({ url: "https://account.maxplayer.ai/chat" });
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
   const page = new ChatPage(chatEnv(h));
   Object.defineProperty(h.window.navigator, "onLine", { value: false, configurable: true });
   await page.start();
@@ -1556,4 +1632,114 @@ test("installed chat: background time does not trigger a banner; foreground retr
     assert.ok(line.hidden);
     assert.equal(h.relay.sockets.filter(s => s.authed).length, 2);
   } finally { page.stop(); }
+});
+
+test("a push opens only an already-opened member team, highlights once, preserves drafts and unread state", async () => {
+  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      ...team(relaySk, OTHER, "Unopened", [me]), msg(alice, TEAM2, "Pushed", T + 1));
+  } });
+  await h.until(() => h.qa("#compose").length > 0, "composer");
+  const box = h.q<HTMLTextAreaElement>("#compose");
+  box.value = "unfinished";
+  box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
+  const generation = crypto.randomUUID();
+  const click = async (channel: string) => {
+    await pushState(h.idb, s => {
+      s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+      s.target = { generation, team: channel, event: h.relay.events.find(e => e.content === "Pushed")!.id, expires: Number.MAX_SAFE_INTEGER };
+    });
+    await (page as any).openPush(channel, generation);
+  };
+  await click(OTHER);
+  assert.ok(!h.env.local.getItem(OPENED_KEY)?.includes(OTHER));
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+  await click(TEAM2);
+  await h.until(() => h.qa(".push-target").length > 0, "push target");
+  assert.match(h.q(".push-target").textContent!, /Pushed/);
+  assert.ok(!h.env.local.getItem(READ_KEY)?.includes(TEAM2));
+  page.open(TEAM);
+  assert.equal(h.q<HTMLTextAreaElement>("#compose").value, "unfinished");
+  page.stop();
+});
+
+test("offline push waits for reconnect, then rechecks membership and consumes the click once", async () => {
+  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+    h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+      msg(alice, TEAM2, "Delayed", T + 1));
+  } });
+  try {
+    await h.until(() => h.qa("#compose").length > 0, "composer");
+    h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
+    const generation = crypto.randomUUID();
+    const event = h.relay.events.find(e => e.content === "Delayed")!.id;
+    await pushState(h.idb, s => {
+      s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+      s.target = { generation, team: TEAM2, event, expires: Number.MAX_SAFE_INTEGER };
+    });
+    h.relay.dropAll();
+    await h.until(() => (page as any).connState !== "online", "offline");
+    await (page as any).openPush(TEAM2, generation);
+    assert.match(h.text(), /Reconnect to open this message/);
+    assert.equal(await pushState(h.idb, s => s.target?.event), event);
+    await h.until(() => h.qa(".push-target").length > 0, "resumed click");
+    assert.match(h.q(".push-target").textContent!, /Delayed/);
+    assert.equal(await pushState(h.idb, s => s.target), undefined);
+    assert.equal(await (page as any).openPush(TEAM2, generation), false);
+  } finally { page.stop(); }
+});
+
+test("a push during discovery waits for opened member teams before resuming without a hash", async () => {
+  const sk = generateSecretKey(), relaySk = generateSecretKey(), alice = generateSecretKey();
+  const me = getPublicKey(sk), generation = crypto.randomUUID();
+  const h = harness({ url: "https://app.maxplayer.ai/chat" });
+  await new KeyStore(h.idb).save({ type: "local", secretKey: sk, savedAt: 1 });
+  h.service.relaySelf = getPublicKey(relaySk);
+  h.relay.members.add(me);
+  const event = msg(alice, TEAM2, "Early click", T + 1);
+  h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
+    ...team(relaySk, OTHER, "Invite", [me]), event);
+  h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2, crypto.randomUUID()]));
+  await pushState(h.idb, s => {
+    s.active = { owner: me, generation, token: "", focus_token: "", fingerprint: "", key_id: "" };
+    s.target = { generation, team: TEAM2, event: event.id, expires: Number.MAX_SAFE_INTEGER };
+  });
+  const seeded: string[][] = [];
+  const bell = h.env.doc.createElement("button");
+  let dialog!: { opening(): void; closed(): void };
+  bell.textContent = "Notifications";
+  const page = new ChatPage({ ...chatEnv(h), push(ctx) {
+    dialog = ctx;
+    ctx.navigate(TEAM2, generation);
+    return {
+      button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
+      teamsDiscovered(complete) { if (complete) seeded.push(ctx.teams().sort()); },
+    };
+  } });
+  const read = (page as any).readMembership.bind(page);
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  (page as any).readMembership = async (all: boolean) => { await gate; return read(all); };
+  try {
+    const started = page.start();
+    await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.deepEqual(seeded, []);
+    assert.equal(await pushState(h.idb, s => s.target?.event), event.id);
+    release();
+    await started;
+    assert.deepEqual(seeded, [[TEAM, TEAM2]]);
+    await h.until(() => h.qa(".push-target").length > 0, "early push target");
+    assert.ok(!h.q("#team-panel").contains(bell));
+    h.button("More options").click();
+    assert.equal(h.q("#more-panel").firstElementChild, bell);
+    dialog.opening();
+    assert.equal(h.qa("#more-panel").length, 0, "the menu closes before the dialog opens");
+    assert.equal(h.env.doc.activeElement, h.q("#more-toggle"));
+    (page as any).renderHeaderQuietly(); // A name loads behind the dialog and replaces the toggle.
+    h.env.doc.body.focus();
+    dialog.closed();
+    assert.equal(h.env.doc.activeElement, h.q("#more-toggle"));
+    assert.match(h.q(".push-target").textContent!, /Early click/);
+    assert.equal(await pushState(h.idb, s => s.target), undefined);
+  } finally { release(); page.stop(); }
 });

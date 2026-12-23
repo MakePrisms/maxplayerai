@@ -6,6 +6,12 @@ let
     relay = cfg.relayUrl;
     model = cfg.model;
     private_git_base = cfg.privateGitBase;
+  } // lib.optionalAttrs cfg.deliveryMalware {
+    delivery_malware = {
+      enabled = true;
+      socket = "/run/mp-av/scanner.sock";
+      generation_file = "/run/mp-av/loaded.json";
+    };
   } // lib.optionalAttrs (cfg.acceptedMints != null) {
     accepted_mints = cfg.acceptedMints;
   }));
@@ -31,6 +37,7 @@ let
   '';
 in
 {
+  imports = [ ./reviewer-scanner.nix ];
   options.services.maxplayer.reviewer = {
     enable = lib.mkEnableOption "the Maxplayer execution reviewer";
     package = lib.mkOption {
@@ -90,6 +97,7 @@ in
       # is remote, this absent local unit does not become a requirement.
       after = [ "network-online.target" "buzz-relay.service" ];
       environment.RUST_LOG = "info";
+      path = [ pkgs.util-linux pkgs.opentype-sanitizer ];
       serviceConfig = {
         Type = "simple";
         ExecStart = start;

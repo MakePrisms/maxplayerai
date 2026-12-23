@@ -13,14 +13,12 @@ const read = (p) => readFileSync(join(REPO, p), "utf8");
 const SKILLS = [
   "web/app/.well-known/skills/buyer-operate/skill.md",
   "web/app/.well-known/skills/multi-turn-buying/skill.md",
-  "web/app/.well-known/skills/muse-buyer/references/settlement.md",
   "web/app/.well-known/skills/grok-bot-operate/skill.md",
 ];
 // Also checked for the old "materialize/materialise" wording (#1311 fable M5).
 const WORDING = [
   ...SKILLS,
-  "web/app/.well-known/skills/muse-buyer/skill.md",
-  "web/app/.well-known/skills/muse-buyer/references/verification.md",
+  "web/app/.well-known/skills/muse-operate/skill.md",
   "docs/BUYER-QUICKSTART.md",
   "web/app/.well-known/skills/swarm-buyer/skill.md",
   "AGENTS.md",
