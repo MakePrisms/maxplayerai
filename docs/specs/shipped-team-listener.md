@@ -37,7 +37,7 @@ as `file:line @0690b032`.
 ### 2.1 Commands
 
 ```text
-maxplayer team inbox [TEAM…] --keep --json     same rows, nothing marked; each row has "ack" and "again"
+maxplayer team inbox [TEAM…] --keep --json     same rows, none marked shown; each row has "ack" and "again"
 maxplayer team inbox --ack KEY… [--json]       mark these rows shown; no network
 ```
 
@@ -51,7 +51,8 @@ maxplayer team inbox --ack KEY… [--json]       mark these rows shown; no netwo
 - `again` is `true` when an earlier `--keep` returned this row and it was not acked, so an earlier run may have
   worked on it. Otherwise it is `false`. This needs one new set in the local state, `kept`
   (`#[serde(default)]`): `--keep` adds the keys it returned, once the output is rendered; `--ack` and plain
-  `inbox` remove them.
+  `inbox` remove them. When a message in `kept` has moved to another state, the next `--keep` or plain `inbox` that
+  covers its team drops the old key, so `kept` does not grow.
 
 ### 2.2 What `--ack` checks
 
@@ -103,8 +104,9 @@ Limits:
 
 ### 2.4 MCP
 
-- `team_inbox` gets `keep` (boolean, default false). The marking cutoff (`crates/maxplayer/src/mcp/team.rs:61
-  @0690b032`) does not matter to a call that marks nothing. After `incomplete: true`, the agent
+- `team_inbox` gets `keep` (boolean, default false). The marking cutoff and the `abandoned` check
+  (`crates/maxplayer/src/mcp/team.rs:61`, `:398-401 @0690b032`) apply to `keep` too: a call that the client gave up
+  on adds nothing to `kept`, so rows that no run received do not come back with `again: true`. After `incomplete: true`, the agent
   acks the rows it has finished before it calls again, or they come back with `again: true`.
 - New tool `team_ack` with `keys` (1 to 100 strings), returning `{acked, already}`. `already` is a normal
   result: the row was done before.
@@ -151,5 +153,6 @@ Tests that must fail without the change:
   `already`.
 - **Crash:** `--keep`, no ack, new process: the rows are back, now with `again: true`. A message that arrives in
   between has `again: false`.
-- **Again:** a withheld row returned by `--keep` and delivered later has `again: false`; an acked key is gone from
-  `kept`; a state file without `kept` loads.
+- **Again:** a withheld row returned by `--keep` and delivered later has `again: false`, and its old
+  key is gone from `kept`; so is an acked key; a `keep` call past the marking cutoff leaves `kept` unchanged; a state
+  file without `kept` loads.
