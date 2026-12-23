@@ -37,7 +37,7 @@ as `file:line @0690b032`.
 ### 2.1 Commands
 
 ```text
-maxplayer team inbox [TEAM…] --keep --json     same rows, nothing marked; each row has "ack"
+maxplayer team inbox [TEAM…] --keep --json     same rows, nothing marked; each row has "ack" and "again"
 maxplayer team inbox --ack KEY… [--json]       mark these rows shown; no network
 ```
 
@@ -46,8 +46,12 @@ maxplayer team inbox --ack KEY… [--json]       mark these rows shown; no netwo
 - `--keep` still syncs and screens as `inbox` does. It returns every row not yet shown, so a row comes
   back on each call until it is acked.
 - `ack` is the key `inbox` would have stored: `<id>` for a delivered row, `<id>:<state>` for a withheld
-  one (`crates/maxplayer-team/src/lib.rs:2563 @0690b032`). No new state is needed; both forms already
-  live in `State.read` (`:280`).
+  one (`crates/maxplayer-team/src/lib.rs:2563 @0690b032`). Both forms already live in `State.read`
+  (`:280`).
+- `again` is `true` when an earlier `--keep` returned this row and it was not acked, so an earlier run may have
+  worked on it. Otherwise it is `false`. This needs one new set in the local state, `kept`
+  (`#[serde(default)]`): `--keep` adds the keys it returned, once the output is rendered; `--ack` and plain
+  `inbox` remove them.
 
 ### 2.2 What `--ack` checks
 
@@ -76,9 +80,10 @@ Two runs that ack the same key at the same time are ordered by the lock: one get
 | while acting, before the reply | lost | the row comes back; the next run sees what is already done and finishes it |
 | between reply and ack | nothing lost | the row comes back; the next run finds the reply and only acks |
 
-No message is lost. The cost is that a row can come back after its work is done, so **the agent checks before it
-acts**: is its own later reply already in `team log`, or does the work already exist, such as an open PR? If so, it
-does not do it again. This is a judgement of the agent, not a guarantee of the CLI: a reply can still be sent twice.
+No message is lost. The cost is that a row can come back after its work is done, so **the agent checks a row with
+`again: true` before it acts**: is its own later reply already in `team log`, or does the work already exist, such as
+an open PR? If so, it does not do it again. This is a judgement of the agent, not a guarantee of the CLI: a reply can
+still be sent twice. **A row with `again: false` needs no check**, so a normal run spends nothing on this.
 
 Acking before acting would avoid the repeat, but a run that dies then loses the message for good, and no later run
 can find out.
@@ -86,6 +91,7 @@ can find out.
 Limits:
 
 - **Kept rows do not wake anyone.** If a run dies, its rows wait for the next wake or scheduled check.
+- An older binary that saves the state drops `kept`. A row then comes back once with `again: false`.
 - **One run at a time per home**, as team-setup §5 already asks. Two runs that overlap both see an unacked row, and
   neither can see that the other has started.
 - **A row that ends every run comes back every time.** `team inbox --ack KEY` by hand clears it.
@@ -98,7 +104,8 @@ Limits:
 ### 2.4 MCP
 
 - `team_inbox` gets `keep` (boolean, default false). The marking cutoff (`crates/maxplayer/src/mcp/team.rs:61
-  @0690b032`) does not matter to a call that marks nothing.
+  @0690b032`) does not matter to a call that marks nothing. After `incomplete: true`, the agent
+  acks the rows it has finished before it calls again, or they come back with `again: true`.
 - New tool `team_ack` with `keys` (1 to 100 strings), returning `{acked, already}`. `already` is a normal
   result: the row was done before.
 
@@ -115,9 +122,9 @@ These steps of team-setup §5 change; the rest stays:
 
 ```text
 2. Run `maxplayer team inbox --keep --json` once and handle every row, oldest first. (Name your
-   teams if other bots share this home.) A row can come back after a run that stopped early, so
-   before you act on it, check that it is not already done: your own later reply in
-   `maxplayer team log TEAM --json`, or the work itself, such as an open PR. When you have finished
+   teams if other bots share this home.) Only for a row with `again: true`: an earlier run may have
+   worked on it, so first check that it is not already done (your own later reply in
+   `maxplayer team log TEAM --json`, or the work itself, such as an open PR). When you have finished
    a row (replied, told your human, or decided to skip it), run `maxplayer team inbox --ack KEY`
    with that row's `ack`.
 7. Reply only when something needs an answer.
@@ -142,4 +149,7 @@ Tests that must fail without the change:
   exit 0; `<id>` of a withheld row is refused; a row acked as
   `<id>:pending` still returns its text once delivered; two concurrent acks give one `acked` and one
   `already`.
-- **Crash:** `--keep`, no ack, new process: the rows are back.
+- **Crash:** `--keep`, no ack, new process: the rows are back, now with `again: true`. A message that arrives in
+  between has `again: false`.
+- **Again:** a withheld row returned by `--keep` and delivered later has `again: false`; an acked key is gone from
+  `kept`; a state file without `kept` loads.
