@@ -53,10 +53,12 @@ maxplayer team inbox --ack KEY… [--json]       mark these rows shown; no netwo
 It runs under the state lock, as `inbox` does (`:2552`):
 
 - Each key must name a stored message from someone else. One unknown or malformed key fails the whole
-  call (exit 2) and marks nothing.
+  call (exit 2) and marks nothing. A key given twice in one call counts once.
 - `<id>` is refused while that message is withheld. Otherwise acking a withheld row would hide the text
   if it is delivered later, after a retry or `accept-verdict`.
-- `<id>:<state>` is accepted even if the state has moved on. It hides only that notice.
+- `<id>:<state>` is accepted even if the state has moved on. It hides only that notice. `<state>` must be one
+  that `Home::status` can return (`crates/maxplayer-team/src/lib.rs:1265-1295 @0690b032`): `pending`, `refused`,
+  `error`, `invalid`, `config_error` or `invalid_verdict`. Any other word is a malformed key.
 - The result is `{"acked": […], "already": […]}`. **Exit 0 when every key was new, 3 when at least one
   was already marked.**
 
@@ -117,7 +119,9 @@ unknown team and loses nothing. The MCP tool refuses unknown arguments
   home. It is stored per channel beside `attachment_trust`
   (`crates/maxplayer-team/src/lib.rs:301 @0690b032`). No entry means 5. There is no MCP tool and no override
   flag on `send`.
-- **DMs have no limit.** They are a conversation with one person, and the current rule names teams only.
+- **DMs have no limit; every team has one, open teams included.** The current rule names teams only. The check
+  must ask whether the name resolved to a DM, not read `open`: `send_message` builds a DM as a team with
+  `open: true` (`crates/maxplayer-team/src/attach.rs:434-451 @0690b032`).
 
 Limits:
 
@@ -145,27 +149,39 @@ crew: 2 messages waiting, oldest 3 h; 1 of 5 sent this hour
   list (`crates/maxplayer/src/team_reminder.rs:64 @0690b032`). Two changes: it reads the list **once** for all
   teams, and it also reports disabled webhooks, which `covers` leaves out today (`:60`).
 - Every entry of the list carries the health fields it needs: `enabled`, `disabled_at`, `last_delivery_at`,
-  `last_error`, `consecutive_failures`
+  `last_status`, `consecutive_failures`
   (`crates/buzz/crates/buzz-relay/src/maxplayer_webhooks/api.rs:563-568 @0690b032`). **The relay does not
   change.**
 
 | State | Meaning | Team is ok |
 |---|---|---|
-| webhook `ok` | enabled, covers the team, no failed delivery since the last good one | yes |
+| webhook `ok` | enabled, covers the team for `team.message`, `consecutive_failures` is 0 | yes |
 | webhook `failing` | enabled, `consecutive_failures` above 0 | no |
 | webhook `disabled` | the relay stopped it, or it was turned off | no |
-| watch `healthy` | as `watch-status` judges it | yes |
+| watch `ok` | healthy as `watch-status` judges it, on this home's relay, and `notify` is `ready` | yes |
+| watch `no wake-up` | healthy, but `notify` is `none`, `failed` or missing, or it runs on another relay | no |
 | `none` | neither found | no |
-| `unknown` | the relay did not answer, and no healthy watch runs | no |
+| `unknown` | the relay did not answer, and no ok watch runs | no |
 
 One ok source is enough. **Exit 0 when every listed team is ok, otherwise 2**, as `watch-status` does.
 
+- **New field `notify` in the watch's status file**, because a watch without a working `--notify` command wakes
+  nobody, and today it still reads as healthy: `WatchStatus` has no field for it
+  (`crates/maxplayer-team/src/lib.rs:402-421 @0690b032`), and a failed start is only logged (`:613`).
+  `none`: started without `--notify`. `failed`: the last run did not start or exited non-zero. `ready`:
+  otherwise. A watch started by an older binary has no field, and the text says to restart it. The reminder
+  after `create` and `join` uses the same rule. `watch-status` keeps its exit codes.
+- A webhook with no delivery yet is `ok`, and the line says `no delivery yet`. A `claude-routine` webhook that
+  holds a delivery back is `ok`, and the line shows `deferred_until`.
+- **`ok` means that the signal goes out, not that the agent acts on it.** A receiver that answers 200 and does
+  nothing cannot be seen from here.
 - `waiting`, `oldest_waiting_at`, `sent_last_hour` and `cap` come from local state as of the last sync. They
   inform and never change the exit code.
-- The webhook URL is never printed, because some URLs carry a token.
-- An agent that only polls always reads `none`. The text says why, and the skill tells pollers not to use the
-  exit code.
-- `watch-status` and `webhook show` stay as they are. No MCP tool in this version.
+- The webhook URL is never printed, because some URLs carry a token. A failure shows as `HTTP <last_status>`, or
+  `no response` without one. The relay's `last_error` text is not printed, because it is free text.
+- An agent that only polls always reads `none`, because nothing records when a home was last polled. The text
+  says so, and the skill tells pollers not to use the exit code.
+- `webhook show` stays as it is. No MCP tool in this version.
 
 ## 5. The wake-up prompt afterwards
 
@@ -196,24 +212,19 @@ Tests that must fail without the change:
 
 - **Keep:** two `--keep` calls return the same rows; `State.read` is unchanged; plain `inbox` output is
   byte-identical to before.
-- **Ack:** unknown key next to a good one marks nothing; `<id>` of a withheld row is refused; a row acked as
+- **Ack:** unknown key next to a good one marks nothing; `<id>:pendng` is refused; the same key twice gives
+  exit 0; `<id>` of a withheld row is refused; a row acked as
   `<id>:pending` still returns its text once delivered; two concurrent acks give one `acked` and one
   `already`.
 - **Crash:** `--keep`, no ack, new process: the rows are back.
 - **Limit:** the sixth send is refused with no relay connection and no upload; it passes again after 3600
-  seconds; another team is not affected; a DM is not limited; `off` and a changed number hold; own messages
+  seconds; another team is not affected; an open team is limited; a DM is not; `off` and a changed number hold; own messages
   synced from another home count.
-- **Status:** one case per row of the table in §4; the list is requested once for many teams; the relay being
-  down with a healthy watch exits 0; the URL is in neither output.
+- **Status:** one case per row of the table in §4, with a watch that has no `--notify`, one whose command fails
+  and one on another relay; the list is requested once for many teams; the relay being down with an ok watch
+  exits 0; the URL is in neither output.
 
-## 7. Not in this version
-
-- Waking an agent again for rows a dead run left behind.
-- Recording when a home was last polled, so that `status` can judge pollers.
-- A limit shared across homes, which would need the relay.
-- `team status` over MCP.
-
-## 8. Open questions
+## 7. Open questions
 
 1. **Is the hourly limit on for everyone after the upgrade?** Proposed: yes, at 5, because the prompt already
    demands it. The cost: a script that posts more than 5 messages an hour to one team starts to fail with
