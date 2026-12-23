@@ -4343,7 +4343,7 @@ fn result_dependencies<'a>(
 
 /// A private view is built only from authenticated content and an exact signed
 /// selection. Missing answer copies do not become empty deliverable answers.
-fn private_view_from_events(
+pub(crate) fn private_view_from_events(
     home: &MaxplayerHome,
     context: &mut crate::private_content::channel::ContentContext,
     event: &nostr_sdk::Event,

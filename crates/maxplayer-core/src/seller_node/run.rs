@@ -3829,6 +3829,13 @@ async fn contribution_result_envelope_tags(
     )))
 }
 
+/// Buyer text: a targeted private offer whose input files or pinned base could not be staged.
+const PRIVATE_INPUTS_UNAVAILABLE_FEEDBACK: &str = "This seller could not fetch the job's input files \
+    or pinned base commit, so it has not claimed the job. It may try again before the deadline.";
+/// Buyer text: a targeted private contribution offer to a seat with contributions switched off.
+const CONTRIBUTIONS_DISABLED_FEEDBACK: &str =
+    "This seller does not accept contribution jobs, so it will not claim this one.";
+
 /// Decide whether to claim `offer`, applying the always-on money-safety gates in the legacy order:
 /// a lapsed offer is refused BEFORE its deadline is re-derived (never resurrect a stale offer with a
 /// fresh `now + timeout`), then the #604 offer-age gate (a long-aged historical the backfill keeps
@@ -10122,6 +10129,46 @@ impl SellerNodeRunner {
             .is_some_and(|sandbox| sandbox.container_delivery_enabled(job_identity().0))
     }
 
+    /// Tell the buyer of a private offer aimed at this seat why it was not claimed, once per offer
+    /// per boot (the backfill re-feeds stored offers). Without it the buyer sees only silence until
+    /// the deadline.
+    ///
+    /// Says nothing for an offer this seat would skip anyway (lapsed, buyer not allowed, below
+    /// rate), one already decided, or one it has a claim row for: a boot replay re-feeds those too,
+    /// and a "not claimed" error must never reach the buyer of a claimed or delivered job.
+    async fn tell_targeted_buyer_not_claimed(
+        &self,
+        event: &nostr_sdk::Event,
+        resolved: &crate::private_content::lifecycle::ResolvedOffer,
+        seller: &crate::home::SellerConfig,
+        buyer_pubkey: &str,
+        reason: &str,
+    ) {
+        let offer_id = event.id.to_hex();
+        let me = self.seller_pubkey.to_hex();
+        let now = now_unix().max(0) as u64;
+        if resolved.offer.seller_pubkey.as_deref() != Some(me.as_str())
+            || self.fed_under_rate_offers.contains(&offer_id)
+            || self.terminal_offers.suppressed_by(&offer_id, buyer_pubkey, now).is_some()
+            || !matches!(self.node.store().claim_row_state(&offer_id), Ok(None))
+            || !matches!(
+                classify_offer(
+                    &resolved.offer, seller, &self.agents, &me, buyer_pubkey, now,
+                    event.created_at.as_secs(),
+                ),
+                ClaimDecision::Claim { .. }
+            )
+        {
+            return;
+        }
+        if self
+            .publish_buyer_feedback(&offer_id, buyer_pubkey, ReasonCode::CapabilityMissing, reason, None)
+            .await
+        {
+            self.fed_under_rate_offers.record(&offer_id);
+        }
+    }
+
     async fn on_offer(&self, event: &nostr_sdk::Event) {
         // #1299: a draining node takes no new work, so it does none of the pre-claim work either
         // (recording, input staging, buyer feedback). `claim_offer` checks again for its other callers.
@@ -10219,7 +10266,12 @@ impl SellerNodeRunner {
                     return;
                 }
                 super::preflight::Gate::Failed(e) => {
-                    opline!("seller private inputs unavailable id={}: {e}", event.id); return;
+                    opline!("seller private inputs unavailable id={}: {e}", event.id);
+                    // The error stays in this log: it can name a URL the buyer never sent here.
+                    self.tell_targeted_buyer_not_claimed(
+                        event, resolved, &seller, &verified_buyer, PRIVATE_INPUTS_UNAVAILABLE_FEEDBACK,
+                    ).await;
+                    return;
                 }
             }
         }
@@ -10246,7 +10298,16 @@ impl SellerNodeRunner {
                 Some(pin) if seller.contribution_enabled => match super::privacy::contribution(pin) {
                     Ok(pin) => Some(pin), Err(e) => { opline!("seller private contribution refused: {e}"); return; }
                 },
-                Some(_) => return,
+                Some(_) => {
+                    opline!(
+                        "seller node offer skip id={}: contribution offers disabled (contribution_enabled=false)",
+                        event.id
+                    );
+                    self.tell_targeted_buyer_not_claimed(
+                        event, resolved, &seller, &verified_buyer, CONTRIBUTIONS_DISABLED_FEEDBACK,
+                    ).await;
+                    return;
+                }
                 None => None,
             }
         } else {
@@ -26710,6 +26771,235 @@ esac"#,
             "both distinct offers are recorded as fed"
         );
 
+        observer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A free private contribution offer aimed at key 2, staged in `home` as received, with its base
+    /// in a job repository nothing serves (so staging always fails, without leaving this host).
+    fn stage_private_contribution_offer(home: &mut crate::home::MaxplayerHome) -> nostr_sdk::Event {
+        use crate::private_content::{self as pc, builders, wire};
+        let buyer = Keys::parse(&format!("{:064x}", 1)).unwrap();
+        let service = Keys::parse(&format!("{:064x}", 3)).unwrap().public_key().to_hex();
+        let host = wire::HostPolicy {
+            git_prefix: "https://127.0.0.1:1/git/".into(),
+            accepted_mints: home.config.accepted_mints.clone(),
+        };
+        home.config.privacy.service_pubkey = Some(service.clone());
+        home.config.privacy.git_base = Some(host.git_prefix.clone());
+        std::fs::write(&home.key_path, format!("{:064x}", 2)).expect("seller key");
+        let seller = crate::home::public_key_hex(home).expect("seller pubkey");
+        let now = now_unix() as u64;
+        let prepared = builders::prepare_offer(
+            &buyer,
+            &crate::gateway::OfferDraft::new("contribute", "git", 0, now + 3_600, seller.clone())
+                .with_payment_mode(crate::gateway::PaymentMode::None),
+            builders::OfferOptions {
+                visibility: wire::Visibility::Private,
+                category: wire::Output::Code,
+                service: &service,
+                job_id: &"4b".repeat(32),
+                attachments: vec![],
+                contribution: Some(pc::Contribution {
+                    target_owner_pubkey: buyer.public_key().to_hex(),
+                    target_clone_url: "https://127.0.0.1:1/owner/repo.git".into(),
+                    base_branch: "main".into(),
+                    base_oid: "ab".repeat(20),
+                    accepts: vec!["fork".into()],
+                    input: None,
+                }),
+            },
+            &host,
+        )
+        .expect("private contribution offer");
+        pc::channel::ContentContext::open(home, &seller)
+            .expect("ctx")
+            .stage(&prepared.task.expect("targeted task"), now)
+            .expect("stage task");
+        prepared.event
+    }
+
+    async fn boot_private_contribution_seller(
+        label: &str,
+        relay_url: &str,
+        contribution_enabled: bool,
+    ) -> (SellerNodeRunner, std::path::PathBuf, nostr_sdk::Event) {
+        let root = temp_dir(label);
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("root");
+        let root = root.canonicalize().expect("canonical root");
+        let mut home = crate::home::bootstrap(&root).expect("bootstrap home");
+        home.config.relay_url = relay_url.to_string();
+        let mut seller = seller_cfg(0, false);
+        seller.contribution_enabled = contribution_enabled;
+        seller.takes_no_payment = true;
+        home.config.seller = Some(seller);
+        home.config.review.seller_offer = false;
+        let offer = stage_private_contribution_offer(&mut home);
+        let runner = SellerNodeRunner::boot(home).await.expect("boot the private seller");
+        // The fixture relay never challenges, so no AUTH marks the private lane usable.
+        runner.private_authenticated.store(true, std::sync::atomic::Ordering::Relaxed);
+        (runner, root, offer)
+    }
+
+    /// Feed `offer` until its off-loop staging has finished and been handed back once.
+    async fn drive_staging(runner: &SellerNodeRunner, offer: &nostr_sdk::Event) {
+        runner.on_offer(offer).await;
+        let redriven = tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                let ready = runner.private_preflight.take_redrive();
+                if !ready.is_empty() {
+                    return ready;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("staging finished");
+        for event in redriven {
+            runner.on_offer(&event).await;
+        }
+    }
+
+    /// The reasons in the private feedback this seat stored for the buyer of `offer`.
+    fn private_feedback_reasons(
+        runner: &SellerNodeRunner,
+        feedback: &[nostr_sdk::Event],
+        offer: &nostr_sdk::Event,
+    ) -> Vec<String> {
+        let mut ctx = crate::private_content::channel::ContentContext::open(
+            runner.node.home(),
+            &runner.seller_pubkey(),
+        )
+        .expect("ctx");
+        feedback
+            .iter()
+            .map(|event| {
+                ctx.accept_content(event, offer, None, None, None, now_unix() as u64)
+                    .expect("feedback content")
+                    .body()
+                    .text
+                    .clone()
+            })
+            .collect()
+    }
+
+    async fn fetch_feedback(observer: &Client, offer: &nostr_sdk::Event) -> Vec<nostr_sdk::Event> {
+        observer
+            .fetch_events(
+                Filter::new()
+                    .kind(Kind::Custom(crate::kinds::JOB_FEEDBACK_KIND))
+                    .event(offer.id),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("fetch feedback")
+            .into_iter()
+            .collect()
+    }
+
+    // A targeted private contribution whose pinned base cannot be fetched used to expire with only
+    // a line in the seller's log. The buyer now hears once, however often the backfill retries.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_staging_failure_tells_the_targeted_buyer_once() {
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let (runner, root, offer) =
+            boot_private_contribution_seller("private-staging-feedback", &relay_url, true).await;
+        let observer = connect_observer(&relay_url).await;
+
+        drive_staging(&runner, &offer).await;
+        tokio::time::sleep(Duration::from_millis(1_200)).await;
+        drive_staging(&runner, &offer).await;
+
+        let feedback = fetch_feedback(&observer, &offer).await;
+        assert_eq!(
+            private_feedback_reasons(&runner, &feedback, &offer),
+            vec![PRIVATE_INPUTS_UNAVAILABLE_FEEDBACK.to_owned()]
+        );
+        assert!(
+            !feedback[0].content.contains("fetch"),
+            "the reason travels encrypted, not in the public carrier: {}",
+            feedback[0].content
+        );
+
+        // What the buyer's `get_job` shows for it: one error entry with the reason, nothing awardable.
+        let now = now_unix() as u64;
+        let mut seller_ctx = crate::private_content::channel::ContentContext::open(
+            runner.node.home(),
+            &runner.seller_pubkey(),
+        )
+        .expect("seller ctx");
+        let task = seller_ctx.accept_content(&offer, &offer, None, None, None, now).expect("task");
+        let reason =
+            seller_ctx.accept_content(&feedback[0], &offer, None, None, None, now).expect("reason");
+        let mut buyer_home = crate::home::bootstrap(root.join("buyer")).expect("buyer home");
+        buyer_home.config.privacy = runner.node.home().config.privacy.clone();
+        let mut buyer_ctx = crate::private_content::channel::ContentContext::open(
+            &buyer_home,
+            &offer.pubkey.to_hex(),
+        )
+        .expect("buyer ctx");
+        buyer_ctx.stage(&task, now).expect("buyer task");
+        buyer_ctx.stage(&reason, now).expect("buyer reason");
+        let view = crate::job_lifecycle::private_view_from_events(
+            &buyer_home,
+            &mut buyer_ctx,
+            &offer,
+            feedback.clone(),
+            vec![],
+            vec![],
+            now,
+        )
+        .expect("buyer view");
+        assert_eq!(view.claims.len(), 1);
+        assert_eq!(view.claims[0].status, "error");
+        assert_eq!(view.claims[0].reason.as_deref(), Some(PRIVATE_INPUTS_UNAVAILABLE_FEEDBACK));
+        assert!(!view.claims[0].live, "an error entry is never awardable");
+        observer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_contribution_to_a_disabled_seat_tells_the_targeted_buyer() {
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let (runner, root, offer) =
+            boot_private_contribution_seller("private-contrib-disabled", &relay_url, false).await;
+        let observer = connect_observer(&relay_url).await;
+        // Staging runs before the switch is read, so mark it done to reach the switch.
+        runner.private_preflight.poll(&offer.id.to_hex(), &offer, || async { Ok(()) });
+        while runner.private_preflight.take_redrive().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        runner.on_offer(&offer).await;
+        runner.on_offer(&offer).await;
+
+        let feedback = fetch_feedback(&observer, &offer).await;
+        assert_eq!(
+            private_feedback_reasons(&runner, &feedback, &offer),
+            vec![CONTRIBUTIONS_DISABLED_FEEDBACK.to_owned()]
+        );
+        observer.disconnect().await;
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // A boot replay re-feeds offers this seat already claimed. If the base is gone by then, the
+    // buyer of a claimed job must not be told that it was never claimed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn private_staging_failure_is_silent_for_an_offer_with_a_claim() {
+        let relay = crate::test_relay::start_default().await;
+        let relay_url = relay.url().await.to_string();
+        let (runner, root, offer) =
+            boot_private_contribution_seller("private-staging-claimed", &relay_url, true).await;
+        let observer = connect_observer(&relay_url).await;
+        let now = now_unix();
+        seed_residual_awarded_job(&runner, &offer.id.to_hex(), &offer.pubkey.to_hex(), now + 3_600, now);
+
+        drive_staging(&runner, &offer).await;
+
+        assert!(fetch_feedback(&observer, &offer).await.is_empty());
         observer.disconnect().await;
         let _ = std::fs::remove_dir_all(&root);
     }
