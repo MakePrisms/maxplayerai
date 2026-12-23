@@ -114,6 +114,7 @@ async fn scenario(targeted: bool, delivery: bool, provider_failure: bool) {
         .insert(url.clone(), policy.service.clone());
     home.config.review.timeout_seconds = 15;
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -331,6 +332,7 @@ async fn refusal_reply_scenario() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -424,6 +426,7 @@ async fn stale_request_reply_scenario() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -598,6 +601,7 @@ async fn private_git_case(binary: bool) {
     let request: Request = serde_json::from_str(&decoded.content).unwrap();
     request.validate(&key(1).public_key(), &policy).unwrap();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: "wss://git.example".into(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -673,6 +677,7 @@ async fn reviewer_public_v2_snapshot_remains_public_and_reads_exact_inline_envel
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().canonicalize().unwrap();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url,
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -717,6 +722,7 @@ fn intake_worker(
     root: &std::path::Path,
 ) -> tokio::task::JoinHandle<Result<(), String>> {
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: relay.url(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),

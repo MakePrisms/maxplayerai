@@ -12,6 +12,8 @@ const USAGE_ERROR: i32 = 1;
 const RUNTIME_ERROR: i32 = 2;
 
 struct Opts {
+    turn: Option<u32>,
+    accept_unscanned_verdict: Option<String>,
     accept_review_verdict: Option<String>,
     job_id: String,
     out: Option<String>,
@@ -22,10 +24,29 @@ fn parse(args: &[String]) -> Result<Opts, String> {
     let mut job_id: Option<String> = None;
     let mut out: Option<String> = None;
     let mut home: Option<PathBuf> = None;
+    let mut turn = None;
+    let mut accept_unscanned_verdict = None;
     let mut accept_review_verdict = None;
     let mut idx = 0;
     while idx < args.len() {
         match args[idx].as_str() {
+            "--turn" => {
+                idx += 1;
+                turn = Some(
+                    args.get(idx)
+                        .and_then(|v| v.parse::<u32>().ok())
+                        .filter(|t| *t > 0)
+                        .ok_or("--turn requires a positive number")?,
+                );
+            }
+            "--accept-unscanned-verdict" => {
+                idx += 1;
+                let id = args
+                    .get(idx)
+                    .ok_or("--accept-unscanned-verdict requires a value")?;
+                maxplayer_core::review::validate_accept_review_verdict(Some(id))?;
+                accept_unscanned_verdict = Some(id.clone());
+            }
             "--out" => {
                 idx += 1;
                 out = Some(args.get(idx).ok_or("--out requires a value")?.clone());
@@ -51,6 +72,8 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         idx += 1;
     }
     Ok(Opts {
+        turn,
+        accept_unscanned_verdict,
         accept_review_verdict,
         job_id: job_id.ok_or("collect requires <job_id>")?,
         out,
@@ -62,7 +85,7 @@ fn usage(err: &mut dyn Write) {
     let _ = writeln!(
         err,
         "Usage:\n\
-         \x20 maxplayer collect <job_id> [--out <folder>] [--accept-review-verdict <verdict-event-id>] [--home <path>]\n\
+         \x20 maxplayer collect <job_id> [--turn N] [--out <folder>] [--accept-unscanned-verdict <id>] [--accept-review-verdict <verdict-event-id>] [--home <path>]\n\
          \n\
          Accepts the delivered claim if no bind exists yet, verifies the delivery integrity\n\
          (delivered branch must tip at the accepted commit), settles under the payment mode the\n\
@@ -121,7 +144,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     };
 
-    let params = serde_json::json!({ "job_id": opts.job_id, "out": opts.out, "accept_review_verdict": opts.accept_review_verdict });
+    let params = serde_json::json!({ "turn":opts.turn, "accept_unscanned_verdict":opts.accept_unscanned_verdict,"job_id": opts.job_id, "out": opts.out, "accept_review_verdict": opts.accept_review_verdict });
     let body = match crate::daemon::ensure_then_call(&home, "collect", params) {
         Ok(body) => body,
         Err(message) => {
@@ -160,6 +183,22 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn unscanned_is_not_a_prompt_override() {
+        let id = "2a".repeat(32);
+        let args = vec![
+            "aa".repeat(32),
+            "--turn".into(),
+            "2".into(),
+            "--accept-unscanned-verdict".into(),
+            id.clone(),
+        ];
+        let opts = parse(&args).unwrap();
+        assert_eq!(opts.accept_unscanned_verdict, Some(id));
+        assert_eq!(opts.turn, Some(2));
+        assert_eq!(opts.accept_review_verdict, None);
+    }
+
     #[test]
     fn accept_review_verdict_flag_parsing() {
         let args = ["job", "--accept-review-verdict", &"a".repeat(64)].map(String::from);

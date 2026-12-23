@@ -47,6 +47,7 @@ async fn scenario() {
     let root = dir.path().canonicalize().unwrap();
     let reviewer = Keys::generate();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -186,6 +187,7 @@ async fn attachment_scenario() {
     let root = dir.path().canonicalize().unwrap();
     let reviewer = Keys::generate();
     let config = ServiceConfig {
+        delivery_malware: Default::default(),
         relay: url.clone(),
         signer_file: root.join("unused"),
         provider_key_file: root.join("unused"),
@@ -286,6 +288,7 @@ async fn direct_buzz_signed_verdict_required_even_with_team_exceptions() {
         let root = dir.path().canonicalize().unwrap();
         let reviewer = Keys::generate();
         let config = ServiceConfig {
+            delivery_malware: Default::default(),
             relay: url.clone(), signer_file: root.join("unused"), provider_key_file: root.join("unused"),
             database: root.join("reviews.db"), repositories: BTreeMap::new(), accepted_mints: review_mints(),
             private_git_base: Some("https://relay.example/git/".into()), model: "fixture".into(), window_seconds: 300,

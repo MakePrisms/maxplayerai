@@ -2329,6 +2329,7 @@ dependencies = [
  "nostr-sdk",
  "pdf-extract",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

@@ -3006,6 +3006,7 @@ dependencies = [
  "proc-macro2",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

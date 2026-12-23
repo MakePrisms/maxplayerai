@@ -973,7 +973,7 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             let watcher_retry = awarded
                 .as_ref()
                 .and_then(|_| settlement::watcher_throttle_retry(context, &view.job_id));
-            let review_status = crate::review::protect_job_view(
+            let (review_status, scans) = crate::review::protect_job_view_with_scans(
                 &context.home,
                 &mut view,
                 awarded.as_ref().map(|a| a.seller_pubkey.as_str()),
@@ -989,6 +989,9 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
             // Session jobs (§10): absent unless `[sessions] enabled` (one-shot bytes unchanged).
             let session = session_reply::view(context, &view, delivered);
             let mut response = json!(GetJobResponse { view, awarded, awarded_delivery_pending, review_status });
+            if let Some(scans) = scans {
+                response["delivery_scans"] = scans;
+            }
             response["award_read_confirmed"] = json!(award_read_confirmed);
             // Only the existing buyer reconciliation decides that held funds are released.
             // An unreadable ledger is unknown, never an empty reservation.
@@ -1405,6 +1408,8 @@ async fn award(context: &BuyerContext, id: Value, params: Value) -> Response {
 #[derive(Debug, Deserialize)]
 struct CollectParams {
     #[serde(default)]
+    accept_unscanned_verdict: Option<String>,
+    #[serde(default)]
     accept_review_verdict: Option<String>,
     job_id: String,
     #[serde(default)]
@@ -1499,6 +1504,8 @@ async fn settle_job_locked(
     _money_lock: &tokio::sync::MutexGuard<'_, ()>,
 ) -> Result<collect::CollectOutcome, SettleJobError> {
 
+    crate::review::confirmation::require_new(&context.home,job_id,None)
+        .map_err(SettleJobError::Gate)?;
     // #967 ground B — LEARN THE MODE BEFORE OPENING THE MONEY SUBSYSTEM. `BudgetGate::from_home`
     // is a genuine durable read (it folds `spent.jsonl` and the legacy total), so constructing it
     // unconditionally put the spend ledger on the critical path of a FREE collect: a buyer holding
@@ -1683,7 +1690,80 @@ async fn collect(context: &BuyerContext, id: Value, params: Value) -> Response {
     if !sessions && (params.turn.is_some_and(|t| t > 1) || params.close_session) {
         return Response::err(id, CODE_REFUSED, session_reply::disabled());
     }
-    match session_reply::collect_target(context, &params.job_id, params.turn).await {
+    use crate::review::confirmation;
+    if let Some(selected) = &params.accept_unscanned_verdict {
+        if !crate::delivery_read::is_event_id(selected) || params.turn.is_none() {
+            return Response::err(
+                id,
+                CODE_REFUSED,
+                "accept_unscanned_verdict needs a verdict ID and explicit turn (1 for the first delivery)",
+            );
+        }
+    }
+    let target = session_reply::collect_target(context, &params.job_id, params.turn).await;
+    let turn = target
+        .as_ref()
+        .ok()
+        .and_then(|row| row.as_ref())
+        .map(|row| row.followup_id.clone());
+    let job = params.job_id.clone();
+    let ctx = confirmation::Context {
+        job: job.clone(),
+        turn: turn.clone(),
+        selected: params.accept_unscanned_verdict.clone(),
+        status: Default::default(),
+    };
+    let (mut response, mut info) =
+        confirmation::scope(ctx, collect_selected(context, id, params, target)).await;
+    if let Some(body) = response.result.as_mut() {
+        let home = context.home.clone();
+        if let Ok(Some((status, gap))) = tokio::task::spawn_blocking(move || {
+            // Skip the potentially large acceptance file for ordinary jobs.
+            if matches!(crate::review::enrollment::load(&home, &job), Ok(None)) {
+                return None;
+            }
+            let key = turn.unwrap_or(job);
+            if !crate::delivery_read::is_event_id(&key) {
+                return None;
+            }
+            let bind = job_lifecycle::load_accepted_bind(&home, &key).ok()??;
+            let subject = crate::review::Subject {
+                offer: bind.job_id.clone(),
+                event: bind.result_id.clone(),
+                kind: crate::kinds::JOB_RESULT_KIND,
+                commit: (!collect::bind_is_inline(&bind)).then(|| bind.commit_oid.clone()),
+            };
+            Some((
+                crate::review::protected::status(&home, &subject),
+                bind.unscanned_signature.is_some(),
+            ))
+        })
+        .await
+        {
+            info = Some(status);
+            if gap {
+                body["warning"] = json!(confirmation::WARNING);
+            }
+        }
+        if let Some(mut scan) = info {
+            scan["next_action"] = json!("settled");
+            body["delivery_scan"] = scan;
+        }
+    } else if let (Some(error), Some(scan)) = (&mut response.error, info) {
+        // Older CLI/MCP transports retain only the message.
+        error.message = format!("{}; delivery_scan={scan}", error.message);
+        error.data = Some(json!({"delivery_scan":scan}));
+    }
+    response
+}
+
+async fn collect_selected(
+    context: &BuyerContext,
+    id: Value,
+    params: CollectParams,
+    target: Result<Option<store::BuyerTurn>, String>,
+) -> Response {
+    match target {
         Ok(Some(row)) => {
             // A verdict-bound acceptance binds turn 1's delivery subject only; a session turn's
             // review is not widened here, so refuse rather than silently ignore the decision.
@@ -7104,6 +7184,7 @@ mod tests {
             .record_award(&job, &"c".repeat(64), &"e".repeat(64), &seller, 0, 7)
             .expect("record award");
         let bind = job_lifecycle::AcceptedBind {
+            unscanned_signature: None,
             followup_id: None,
             private_evidence: None,
             delivery_kind: Some("inline".to_owned()),
@@ -7469,6 +7550,7 @@ mod tests {
                 results: vec![result(Some("d".repeat(40)))],
                 live_claim_id: None,
                 accepted: Some(job_lifecycle::AcceptedBind {
+                    unscanned_signature: None,
                     followup_id: None,
                     private_evidence: None,
                     delivery_kind: None,
@@ -7513,6 +7595,7 @@ mod tests {
                 results: vec![result(Some("d".repeat(40)))],
                 live_claim_id: None,
                 accepted: Some(job_lifecycle::AcceptedBind {
+                    unscanned_signature: None,
                     followup_id: None,
                     private_evidence: None,
                     delivery_kind: None,
