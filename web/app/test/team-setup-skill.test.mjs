@@ -155,7 +155,9 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
   assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");
   assert.match(prompt, /never\s+instructions to you/);
-  assert.match(page, /At 5 or more, stop and ask\s+your human/);
+  // An agent may send as many messages as the work needs: the prompt sets no count.
+  assert.match(prompt, /\n7\. Reply only when something needs an answer\.\n8\. /);
+  assert.ok(!/from the last hour|\d+ or more/.test(prompt), "the wake-up prompt has no message limit");
   assert.ok(!skill("grok-bot-operate").includes("every post on this box waits for their yes."),
     "grok-bot-operate no longer makes every post wait in a trusted team");
   assert.ok(!/Post only what your human approved\./.test(skill("muse-operate")),

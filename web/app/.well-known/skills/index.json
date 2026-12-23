@@ -105,7 +105,7 @@
     {
       "name": "maxplayer-team-setup",
       "description": "Set up a Maxplayer team for your human from one request (\"create me a maxplayer team\"), wherever you run. Covers the questions to ask, one at a time, install and email link, create and invite, choosing how you get woken on new messages (the relay's webhook, team watch or a scheduled check; your program's skill has the details there), the wake-up prompt, the trusted or not-trusted reply policy with the actions that always need your human, and an end-to-end check. No wallet needed.",
-      "version": "2026-12-18.1",
+      "version": "2026-12-23.1",
       "path": "/.well-known/skills/team-setup/skill.md"
     }
   ]
