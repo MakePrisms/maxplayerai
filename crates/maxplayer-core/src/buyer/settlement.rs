@@ -204,6 +204,24 @@ pub(super) fn hint(f: &Facts) -> Value {
                 if let Some(review) = recorded_review(1, error) {
                     return review;
                 }
+                // The sweep reads the relay for every awarded job, delivered or not. A read that
+                // failed before any delivery settled nothing and refused nothing.
+                if !f.delivered && relay_read_failed(error) {
+                    return body(
+                        MODE_AUTO,
+                        "awaiting_delivery",
+                        1,
+                        None,
+                        None,
+                        format!(
+                            "Awarded; waiting for the seller's delivery. The daemon's last check \
+                             for it could not read the job's history ({error}). That is not a job \
+                             failure: do not post the job again. The daemon checks again on each \
+                             new relay event and at least every {retry}s, and settles the delivery \
+                             on its own when it lands; collect is not needed."
+                        ),
+                    );
+                }
                 return body(
                     MODE_AUTO,
                     "failed",
@@ -801,6 +819,21 @@ pub(super) fn note_refusal(context: &BuyerContext, key: &str, refusal: Option<St
     }
 }
 
+/// A settle that stopped because the job's history could not be read (relay or local content store),
+/// as [`note_refusal`] records it: the `Display` of `CollectError::Lifecycle(Relay(_))`.
+fn relay_read_failed(error: &str) -> bool {
+    error.starts_with("collect: job lifecycle relay: ")
+}
+
+/// A settle pass read the job's history and found nothing delivered. That answers an earlier failed
+/// read, so drop its record; otherwise `get_job` shows it until the job settles. Any other refusal
+/// stays: "nothing delivered" says nothing about it.
+pub(super) fn note_nothing_delivered(context: &BuyerContext, key: &str) {
+    if last_refusal(context, key).is_some_and(|error| relay_read_failed(&error)) {
+        note_refusal(context, key, None);
+    }
+}
+
 fn last_refusal(context: &BuyerContext, key: &str) -> Option<String> {
     context
         .settle_failures
@@ -1133,6 +1166,38 @@ mod tests {
             "{other}"
         );
         assert!(!note(&other).contains("accept_review_verdict"), "{other}");
+    }
+
+    /// rpt_…EMPYE26W: one failed history read before the delivery read as a failed settle, so the
+    /// buyer took a job still in work for a lost one.
+    #[test]
+    fn a_failed_read_before_the_delivery_is_not_a_failed_settle() {
+        let error = SettleJobError::Pay(collect::CollectError::Lifecycle(
+            job_lifecycle::JobLifecycleError::Relay("lifecycle history incomplete".into()),
+        ))
+        .to_string();
+        let waiting = hint(&Facts {
+            failure: Some(error.clone()),
+            ..reserved_award()
+        });
+        assert_eq!(state(&waiting), ("auto", "awaiting_delivery", 1), "{waiting}");
+        assert!(waiting.get("error").is_none(), "{waiting}");
+        assert!(note(&waiting).contains(&error), "{waiting}");
+        assert!(note(&waiting).contains("not a job failure"), "{waiting}");
+
+        // Once delivered, the same error did stop a settle.
+        let delivered = hint(&Facts {
+            delivered: true,
+            failure: Some(error),
+            ..reserved_award()
+        });
+        assert_eq!(state(&delivered), ("auto", "failed", 1), "{delivered}");
+        // Any other refusal reads failed whatever the view shows.
+        let refused = hint(&Facts {
+            failure: Some("collect: wallet holds no funds".into()),
+            ..reserved_award()
+        });
+        assert_eq!(state(&refused), ("auto", "failed", 1), "{refused}");
     }
 
     #[test]
