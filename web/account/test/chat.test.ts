@@ -402,7 +402,7 @@ test("catch-up: after a dropped connection the page signs in again and re-subscr
   await h.until(() => texts(h).includes("before"), "history");
   h.relay.dropAll();
   await new Promise(resolve => setTimeout(resolve, 0));
-  assert.equal(h.q(".conn").textContent, "", "brief disconnect stays quiet");
+  assert.equal(h.q(".conn").textContent, "Reconnecting…", "even a brief disconnect shows the reason");
   // Sent while the page was away, with a created_at a little in the past.
   h.relay.events.push(msg(w.alice, TEAM, "while away", T + 950));
   await h.until(() => texts(h).includes("while away"), "caught up");
@@ -414,7 +414,7 @@ test("catch-up: after a dropped connection the page signs in again and re-subscr
   w.page.stop();
 });
 
-test("connection: retries share a five-second grace period; sending offline warns immediately", async () => {
+test("connection: show reconnecting immediately through retries and clear it on recovery", async () => {
   let down = false;
   const { h, page } = await world({ hash: "#" + TEAM, setup({ h, me, relaySk }) {
     h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
@@ -430,17 +430,16 @@ test("connection: retries share a five-second grace period; sending offline warn
     down = true;
     h.relay.dropAll();
     await new Promise(resolve => setTimeout(resolve, 0)); // FakeSocket delivers close asynchronously.
-    assert.equal(line.hidden, true);
-    await h.until(() => !line.hidden, "warning despite continued retries");
-    assert.equal(line.textContent, "Disconnected. Reconnecting…");
+    assert.equal(line.hidden, false);
+    assert.equal(line.textContent, "Reconnecting…");
     down = false;
     await h.until(() => line.hidden, "recovered");
     h.relay.dropAll();
     await new Promise(resolve => setTimeout(resolve, 0)); // FakeSocket delivers close asynchronously.
-    assert.equal(line.hidden, true);
+    assert.equal(line.hidden, false);
     (h.q("#compose") as HTMLTextAreaElement).value = "queued once";
     submit(h.q("form.send"));
-    assert.equal(line.hidden, false, "send bypasses the grace period");
+    assert.equal(line.hidden, false, "still reconnecting after submit");
     await h.until(() => line.hidden && texts(h).includes("queued once") && !h.qa(".pending").length, "sent on reconnect");
     assert.equal(h.relay.events.filter(e => e.content === "queued once").length, 1);
   } finally { page.stop(); }
@@ -721,7 +720,7 @@ test("sidebar: a team with no messages is placed by when I created it or was las
   } finally { w.page.stop(); }
 });
 
-test("the feed's padding follows the composer and the disconnected banner without moving a reader", async () => {
+test("the feed's padding follows the composer and chat notices without moving a reader", async () => {
   let resized = () => {};
   const seen: unknown[] = [];
   const before = globalThis.ResizeObserver;
@@ -737,7 +736,8 @@ test("the feed's padding follows the composer and the disconnected banner withou
         Object.defineProperty(h.q(sel), "offsetHeight", { value: px, configurable: true });
         resized();
       };
-      for (const sel of [".messages", ".composer", ".conn"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      for (const sel of [".messages", ".composer", ".room-notices"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      assert.equal(h.q(".conn").parentElement, h.q(".room-notices"));
       Object.defineProperty(list, "scrollHeight", { value: 1000 });
       Object.defineProperty(list, "clientHeight", { value: 400 });
       const scroll = (top: number) => { list.scrollTop = top; list.dispatchEvent(new h.window.Event("scroll") as never); };
@@ -751,15 +751,15 @@ test("the feed's padding follows the composer and the disconnected banner withou
       scroll(200);
       size(".composer", 82);
       assert.equal(list.scrollTop, 200, "the composer never moves a reader");
-      size(".conn", 38);
+      size(".room-notices", 38);
       assert.equal(room.style.getPropertyValue("--conn-h"), "38px");
       assert.equal(list.scrollTop, 238, "the banner's padding above is made up for");
-      size(".conn", 0);
+      size(".room-notices", 0);
       assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
       assert.equal(list.scrollTop, 200);
 
       scroll(0);
-      size(".conn", 38);
+      size(".room-notices", 38);
       assert.equal(list.scrollTop, 0, "at the very top: the first message moves below the banner");
     } finally { page.stop(); }
   } finally { globalThis.ResizeObserver = before; }
@@ -1567,11 +1567,11 @@ test("a draft stays in its team through disconnection and clears on send", async
   assert.equal(box().value, "still typing");
   h.relay.dropAll();
   await h.until(() => h.q<HTMLButtonElement>("#send-button").disabled, "offline");
-  assert.ok(h.q(".conn").hidden, "a brief standalone reconnect stays quiet");
-  assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
+  assert.ok(!h.q(".conn").hidden, "explain disabled Send before submit");
+  assert.equal(h.q(".conn").textContent, "Reconnecting…");
   submit(h.q("form.send"));
   assert.equal(box().value, "still typing");
-  assert.match(h.q(".conn").textContent ?? "", /Reconnecting/, "an attempted send explains the block");
+  assert.match(h.q(".conn").textContent ?? "", /Reconnecting/, "status stays visible");
   await h.until(() => !h.q<HTMLButtonElement>("#send-button").disabled, "reconnected");
   submit(h.q("form.send"));
   assert.equal(h.env.session.getItem("maxplayer-draft:" + w.me + ":" + TEAM), null);
@@ -1591,7 +1591,7 @@ test("cold offline launch stays on the cached page and resumes once online", asy
   assert.deepEqual(h.navigated, ["/"]);
 });
 
-test("installed chat: background time does not trigger a banner; foreground retries once and warns if still down", async () => {
+test("installed chat: background time does not trigger a banner; foreground immediately shows the outage and retries once", async () => {
   let down = false, attempts = 0;
   const { h, page } = await world({ standalone: true, hash: "#" + TEAM, setup({ h, me, relaySk }) {
     h.relay.events.push(...team(relaySk, TEAM, "Crew", [me]));
@@ -1616,14 +1616,12 @@ test("installed chat: background time does not trigger a banner; foreground retr
     visibility("hidden");
     down = true;
     h.relay.dropAll();
-    // The first three retries span 1 + 2 + 4 seconds, longer than the grace period.
     await h.until(() => attempts >= initial + 3, "background retries");
-    assert.ok(line.hidden, "no banner on waking");
+    assert.ok(line.hidden, "no banner while hidden");
     const before = attempts;
     visibility("visible");
     assert.equal(attempts, before + 1, "retry now instead of waiting out backoff");
-    assert.ok(line.hidden, "give the foreground connection time to recover");
-    await h.until(() => !line.hidden, "persistent outage");
+    assert.ok(!line.hidden, "show the outage on return");
     assert.match(line.textContent ?? "", /Reconnecting/);
     down = false;
     visibility("hidden");
@@ -1664,12 +1662,16 @@ test("a push opens only an already-opened member team, highlights once, preserve
 });
 
 test("offline push waits for reconnect, then rechecks membership and consumes the click once", async () => {
-  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+  const { h, page, me } = await world({ standalone: true, hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
     h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
-      msg(alice, TEAM2, "Delayed", T + 1));
+      msg(alice, TEAM, "Still here", T), msg(alice, TEAM2, "Delayed", T + 1));
   } });
   try {
     await h.until(() => h.qa("#compose").length > 0, "composer");
+    await h.until(() => texts(h).includes("Still here"), "current messages");
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "unfinished";
+    box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
     h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
     const generation = crypto.randomUUID();
     const event = h.relay.events.find(e => e.content === "Delayed")!.id;
@@ -1680,7 +1682,12 @@ test("offline push waits for reconnect, then rechecks membership and consumes th
     h.relay.dropAll();
     await h.until(() => (page as any).connState !== "online", "offline");
     await (page as any).openPush(TEAM2, generation);
-    assert.match(h.text(), /Reconnect to open this message/);
+    assert.ok(texts(h).includes("Still here"));
+    assert.ok(!texts(h).includes("Delayed"));
+    assert.ok(h.q("#compose") === box);
+    assert.equal(box.value, "unfinished");
+    assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
+    assert.ok(!h.q(".conn").hidden);
     assert.equal(await pushState(h.idb, s => s.target?.event), event);
     await h.until(() => h.qa(".push-target").length > 0, "resumed click");
     assert.match(h.q(".push-target").textContent!, /Delayed/);
@@ -1723,6 +1730,7 @@ test("a push during discovery waits for opened member teams before resuming with
   try {
     const started = page.start();
     await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.equal(h.q(".messages").getAttribute("aria-busy"), "true", "keep the loading frame");
     assert.deepEqual(seeded, []);
     assert.equal(await pushState(h.idb, s => s.target?.event), event.id);
     release();

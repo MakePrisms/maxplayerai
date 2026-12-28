@@ -38,12 +38,12 @@ import {
   type TeamEntry,
 } from "./teams.ts";
 
-const DISCONNECTED = "Disconnected. Reconnecting…";
+const DISCONNECTED = "Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
   push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
-  install?: HTMLButtonElement;
+  install?: { button: HTMLButtonElement; tip?: HTMLElement };
   doc: Document;
   root: HTMLElement;
   location: { hash: string; pathname: string; search: string };
@@ -226,7 +226,6 @@ export class ChatPage {
   private room: Room | null = null;
   private stateLine: HTMLElement | null = null;
   private connState: ConnState = "connecting";
-  private disconnectTimer: unknown = null;
   private recomputeTimer: unknown = null;
   private profileTimer: unknown = null;
   private leaving = false;
@@ -409,11 +408,9 @@ export class ChatPage {
     }
     if (s === "not-member") hintChat(this.env.doc, false);
     if (back && this.room) void this.loadRoster(this.room.channel);
-    // One grace period per outage, including the initial connection. Retries don't restart it.
-    if (s === "connecting" || s === "offline") {
-      return this.startDisconnectGrace();
-    }
-    this.cancelDisconnectGrace();
+    // Keep the first connection quiet and leave the outage status in place during retries.
+    if (s === "connecting") return;
+    if (s === "offline") return this.warnIfDisconnected();
     if (this.stateLine) {
       this.stateLine.hidden = true;
       this.stateLine.textContent = "";
@@ -924,7 +921,8 @@ export class ChatPage {
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
-    const bar = this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    const bar = this.el("div", { class: "room-notices" }, this.stateLine, this.env.install?.tip);
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -941,7 +939,7 @@ export class ChatPage {
     let width = this.list.clientWidth, height = this.list.clientHeight, banner = 0;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
-        // The composer and the disconnected banner float over the feed: its padding follows their heights (account.css).
+        // The composer and the notices float over the feed: its padding follows their heights (account.css).
         this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
         const grown = bar.offsetHeight - banner;
         banner += grown;
@@ -965,7 +963,7 @@ export class ChatPage {
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
-    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.roomEl = this.el("section", { class: "room" }, this.header, bar, this.list, this.composer);
     this.feedResize?.observe(this.composer, { box: "border-box" });
     this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
@@ -991,7 +989,7 @@ export class ChatPage {
     this.roomEl.addEventListener("pointerdown", acknowledge);
     this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install?.button,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";
@@ -999,34 +997,22 @@ export class ChatPage {
     this.renderRoom();
   }
 
-  private cancelDisconnectGrace(): void {
-    this.env.timers.clearTimeout(this.disconnectTimer);
-    this.disconnectTimer = null;
-  }
-
-  private startDisconnectGrace(): void {
-    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
-    if (this.disconnectTimer === null) {
-      this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
-    }
-  }
-
-  // A suspended PWA can wake with an expired timer and a long socket retry delay.
+  // A suspended PWA can wake with a long socket retry delay.
   private onVisibility = (): void => {
     if (this.stopped || (this.connState !== "connecting" && this.connState !== "offline")) return;
     if (this.env.doc.visibilityState === "hidden") {
-      this.cancelDisconnectGrace();
       if (this.stateLine?.textContent === DISCONNECTED) {
         this.stateLine.hidden = true;
         this.stateLine.textContent = "";
       }
       return;
     }
-    this.startDisconnectGrace();
+    this.warnIfDisconnected();
     if (this.connState === "offline") this.conn?.retryNow();
   };
 
   private warnIfDisconnected(): void {
+    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
     const line = this.stateLine;
     if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
     line.textContent = DISCONNECTED;
@@ -1124,7 +1110,8 @@ export class ChatPage {
     if (result === "wait") {
       if (ready()) return this.openPush(team, target.generation);
       this.pendingPush = { team, generation: target.generation };
-      this.closeRoom("Reconnect to open this message.");
+      // Keep the current room and draft (or the initial loading frame) in place.
+      // The connection banner already covers prolonged outages.
       return true;
     }
     this.pendingPush = undefined;

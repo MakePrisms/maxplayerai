@@ -46,7 +46,9 @@ also fails with `EACCES` until the global prefix is writable — `npm config set
 
 Both deliver the same prebuilt binary (Linux x86_64/aarch64, macOS Apple Silicon and Intel — no Rust needed);
 the script puts it in `~/.local/bin` and verifies the release `SHA256SUMS`. Choose the directory with
-`--bin-dir`, re-run to upgrade in place.
+`--bin-dir`. To upgrade, run `maxplayer update` (0.8.7 and later; `npm install -g maxplayer@latest` for an
+npm install), then restart the daemons you run. `maxplayer update auto on` lets a running daemon install
+new releases for you; you still restart it yourself ([details](docs/SELLER-QUICKSTART.md#automatic-updates)).
 
 One home, too. `MAXPLAYER_HOME` (default `~/.maxplayer`) holds a seat's `config.toml`, key, wallet
 and results — buyer settings at the root, seller settings in a `[seller]` section that is inert

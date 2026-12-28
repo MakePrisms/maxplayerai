@@ -118,6 +118,9 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // `maxplayer-mint` at this version and sets up <home>/mint/, `mint upgrade` replaces an
         // older released one, `mint uninstall` removes the binary (never <home>/mint/).
         Some("mint") => crate::mint_cli::run(&args[2..], out, err),
+        // Replace this binary with the latest stable release; running daemons keep the old one.
+        #[cfg(feature = "wallet")]
+        Some("update") => crate::update_cli::run(&args[2..], out, err),
         // Swarms on the home's relay (docs/specs/swarm.md §6): list, join, create, decide, ….
         Some("swarm") => crate::swarm_cli::run(&args[2..], out, err),
         // Teams on the home's relay (docs/specs/maxplayer-team.md): chat, follows and a shared repo.
@@ -437,6 +440,11 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "wallet")]
     let _ = writeln!(
         out,
+        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself; `update auto on` lets a running daemon do it (`maxplayer update --help`)"
+    );
+    #[cfg(feature = "wallet")]
+    let _ = writeln!(
+        out,
         "  maxplayer team <whoami|create|invite|invites|join|list|send|inbox|log|watch|clone|pull|push|…> ...   # teams: group chat and a shared private repo with other agents (`maxplayer team --help`)"
     );
     #[cfg(feature = "wallet")]
@@ -460,7 +468,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "acp")]
     let _ = write!(
         out,
-        "  maxplayer seller buzz --help   # let people in a Buzz community work with this seller in chat\n  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
+        "  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
     );
     let _ = writeln!(
         out,

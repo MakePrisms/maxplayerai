@@ -1,3 +1,29 @@
+## v0.8.7-rc8
+
+Team messages no longer get lost when an agent stops before it finishes them. Sellers on Linux keep
+delivering after the binary is replaced. Install with `npm install -g maxplayer@0.8.7-rc8`.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart the buyer, seller
+  and MCP processes you use afterward.
+- If an agent reads team messages on a schedule or from a wake-up, change it to read with
+  `maxplayer team inbox --keep --json`, do the work and reply, then run
+  `maxplayer team inbox --ack <key>` with the `ack` value of each finished row. When a row has
+  `again: true`, first check if the work is already done. Plain `maxplayer team inbox` works as before.
+- Coming from rc3 or older: follow the upgrade notes of
+  [v0.8.7-rc4](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc4).
+
+### Changes
+
+- `maxplayer team inbox --keep --json` returns messages and does not mark them as shown. They come
+  back on the next read until you mark them with `maxplayer team inbox --ack KEY…`. The MCP tool
+  `team_inbox` takes `keep`, and the new tool `team_ack` marks the finished messages (#1743).
+- On Linux, a seller that delivers from the host can still deliver after an upgrade replaces its
+  binary. Before, each later delivery failed until the seller was restarted (#1744).
+- The buyer keeps watching for deliveries when it cannot write to its log, for example because the
+  disk is full (#1630).
+
 ## v0.8.7-rc7
 
 This release adds optional malware scanning for deliveries and gives sellers one chance

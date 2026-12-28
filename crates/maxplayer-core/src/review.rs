@@ -55,8 +55,7 @@ pub struct ReviewConfig {
     /// Provisional mock-stage default; calibration is required before release.
     pub reject_at_or_above_ppm: u32,
     pub timeout_seconds: u64,
-    /// Ignored. Kept so homes that set it for the first Buzz releases still parse: Buzz messages
-    /// are always checked.
+    /// Ignored. Kept so homes that set it for a v0.8.7 release candidate still parse.
     pub buzz_messages: bool,
     /// Team chat messages and followed posts (docs/specs/maxplayer-team.md §7).
     pub team_message: bool,
@@ -1754,6 +1753,13 @@ mod tests {
                 .unwrap()
                 .contains("private provider detail")
         );
+    }
+
+    /// v0.8.7 release candidates accepted this setting. A home that has it must still start.
+    #[test]
+    fn retired_buzz_messages_setting_still_parses() {
+        let cfg: ReviewConfig = toml::from_str("buzz_messages = true").unwrap();
+        assert_eq!(cfg, ReviewConfig { buzz_messages: true, ..Default::default() });
     }
 
     #[test]

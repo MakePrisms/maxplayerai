@@ -9,7 +9,7 @@ import { WEB_CHAT_PUSH } from "./config.ts";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
 import { browserMedia } from "./media-browser.ts";
-import { installButton, registerChatWorker } from "./pwa.ts";
+import { installControls, registerChatWorker } from "./pwa.ts";
 import { wireMenu } from "./menu.ts";
 
 wireMenu();
@@ -23,7 +23,7 @@ if (root) {
     doc: document,
     standalone,
     push: WEB_CHAT_PUSH ? ctx => new ChatPush(ctx) : undefined,
-    install: standalone ? undefined : installButton(window),
+    install: standalone ? undefined : installControls(window),
     root,
     location,
     history,
