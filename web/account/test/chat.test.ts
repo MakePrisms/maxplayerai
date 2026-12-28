@@ -1712,7 +1712,7 @@ test("a push during discovery waits for opened member teams before resuming with
     dialog = ctx;
     ctx.navigate(TEAM2, generation);
     return {
-      button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
+      guide: h.env.doc.createElement("aside"), button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
       teamsDiscovered(complete) { if (complete) seeded.push(ctx.teams().sort()); },
     };
   } });
@@ -1723,6 +1723,7 @@ test("a push during discovery waits for opened member teams before resuming with
   try {
     const started = page.start();
     await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.ok(h.env.doc.querySelector(".room > aside + .messages"));
     assert.deepEqual(seeded, []);
     assert.equal(await pushState(h.idb, s => s.target?.event), event.id);
     release();

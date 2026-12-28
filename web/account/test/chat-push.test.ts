@@ -194,9 +194,11 @@ test("a failed key lookup still shows the menu item, so its Retry can be reached
     assert.equal(ui.button.hidden, true);
     await until(() => !!retry());
     assert.equal(ui.button.hidden, false);
+    assert.ok(ui.guide.hidden);
     reply = () => Response.json({ enabled: false });
     retry()!.click();
     await until(() => ui.button.hidden);
+    assert.ok(ui.guide.hidden);
   } finally { ui.stop(); }
 });
 
@@ -213,6 +215,34 @@ test("the menu closes before the dialog opens, and hears when it closes", () => 
     document.querySelector<HTMLElement>(".push-close")!.click();
     assert.deepEqual(seen, ["opening false", "closed false"]);
   } finally { ui.stop(); }
+});
+
+test("the Home Screen guide stays dismissed across teams and reloads, but not for another account", async () => {
+  browser();
+  const win = new TestWindow();
+  Object.assign(globalThis, { window: win, document: win.document });
+  Object.assign(navigator, { userAgent: "iPhone" });
+  Reflect.deleteProperty(globalThis, "Notification");
+  globalThis.fetch = async () => Response.json(key);
+  for (const [index, account] of [signer, signer, localSigner(generateSecretKey())].entries()) {
+    const ui = new ChatPush({ ...ctx, signer: account, current: () => index ? "another-team" : team });
+    try {
+      ui.teamsDiscovered(true);
+      for (let i = 0; i < 200 && ui.button.hidden; i++) await new Promise(r => setTimeout(r, 5));
+      assert.equal(ui.button.hidden, false);
+      assert.equal(ui.guide.hidden, index === 1);
+      if (index !== 0) continue;
+      ui.guide.querySelector("button")!.click();
+      assert.ok(document.querySelector("dialog")!.open);
+      assert.match(document.body.textContent!, /Add to Home Screen.*Enable notifications/);
+      document.querySelector("dialog")!.close();
+      ui.guide.querySelector<HTMLButtonElement>("[aria-label='Dismiss notification guide']")!.click();
+      ui.opened();
+      assert.ok(ui.guide.hidden);
+      ui.button.click();
+      assert.ok(document.querySelector("dialog")!.open);
+    } finally { ui.stop(); }
+  }
 });
 
 test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {
@@ -270,13 +300,25 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.match(document.body.textContent!, /Loading your teams/);
     assert.equal(button("Enable notifications"), undefined);
     ui.teamsDiscovered(false);
+    assert.ok(ui.guide.hidden);
     assert.equal(button("Enable notifications"), undefined);
     ui.teamsDiscovered(true);
+    assert.equal(ui.guide.hidden, false);
+    for (const prior of ["denied", "granted", "default"] as const) {
+      permission.permission = prior;
+      win.dispatchEvent(new win.Event("focus"));
+      assert.equal(ui.guide.hidden, prior !== "default");
+    }
+    document.querySelector("dialog")!.close();
+    ui.guide.querySelector("button")!.click();
+    assert.ok(document.querySelector("dialog")!.open);
+    assert.match(document.body.textContent!, /select Allow/);
     const enable = await wait("Enable notifications");
     assert.match(document.body.textContent!, /all messages/);
     assert.equal(prompts, 0);
     enable.click();
     assert.equal(prompts, 1);
+    assert.ok(ui.guide.hidden);
     assert.equal(document.querySelector("strong")?.textContent, "Off");
     outcome = "granted";
     (await wait("Enable notifications")).click();

@@ -527,6 +527,13 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
   .home-entry .entry-line .btn { padding: 0 14px; font-size: 14px; }
 }
 
+/* Reserve space below the floating header. Connection errors take priority. */
+.push-nudge { display: flex; align-items: center; gap: 10px; margin: var(--head-h) 14px 0; padding: 6px 12px; border-radius: 14px; background: var(--panel); color: var(--ink2); font-size: 14px; line-height: 1.35; }
+.push-nudge span { flex: 1; }
+.push-nudge .btn.sm { padding-inline: 12px; font-size: 14px; color: var(--giallo); }
+.push-nudge button { flex: none; }
+.conn:not([hidden]) + .push-nudge { display: none; }
+.conn[hidden] + .push-nudge:not([hidden]) + .messages { padding-top: 8px; scroll-padding-top: 14px; }
 .push-button::before, #push-title::before {
   content: ""; flex: none; width: 20px; height: 20px; background: currentColor;
   mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='1.8' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M18 9a6 6 0 0 0-12 0c0 5-2.5 5-2.5 8h17C20.5 14 18 14 18 9ZM10 20a2.5 2.5 0 0 0 4 0M12 2v1'/%3E%3C/svg%3E") center / contain no-repeat;

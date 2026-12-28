@@ -42,7 +42,7 @@ const DISCONNECTED = "Disconnected. Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
-  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
+  push?: (ctx: PushContext) => Pick<ChatPush, "guide" | "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
   install?: HTMLButtonElement;
   doc: Document;
   root: HTMLElement;
@@ -965,7 +965,7 @@ export class ChatPage {
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
-    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.push?.guide, this.list, this.composer);
     this.feedResize?.observe(this.composer, { box: "border-box" });
     this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
@@ -1182,6 +1182,7 @@ export class ChatPage {
     this.resetPanel();
     this.conn?.unsubscribe("room");
     this.room = null;
+    if (this.push) this.push.guide.hidden = true;
     this.pushPreview = undefined;
     this.push?.updateFocus();
     this.renderSidebar();
