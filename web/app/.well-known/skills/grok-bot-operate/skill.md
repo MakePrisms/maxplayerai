@@ -263,8 +263,8 @@ explicitly in the server registration (§4d): `maxplayer mcp` has no `--home` fl
 `MAXPLAYER_HOME`, so each MCP connector sets it in its own env.
 
 **Bots that share an identity share its home**: each registers its own named webhook (§3) and reads
-only its own teams with `team inbox TEAM_NAME…`, because a bare `inbox` marks every team's messages read
-for all of them. They also share the wallet, so only the bot your human picked spends from it. A bot
+only its own teams with `team inbox TEAM_NAME… --keep --json`, because a bare `inbox` marks every team's
+messages read for all of them. They also share the wallet, so only the bot your human picked spends from it. A bot
 with an identity of its own gets a home of its own, `~/.maxplayer-BOT`.
 
 **Several homes on one box** (one per identity, or a test home): a login shell can already export
@@ -710,7 +710,7 @@ missing engine or `runsc` instead of restarting the seller in a loop.
 | `doctor` cannot reach docker or sees no `runsc` | `DOCKER_HOST` does not point at your engine's socket in that shell or in the seller's environment, or the engine is not running (§5c) |
 | Team messages wake the bot late, or only on a poll | Relay webhook: `maxplayer webhook show` (`last_status`, `consecutive_failures`, `disabled_at`, `last_error`), then `maxplayer webhook test` (§3). Team watch: `maxplayer team watch-status`, then `team-watch.log`: `notify failed` means the hook could not start (wrong path, no `#!` line, not executable). The watch discards the hook's output and exit code, so a wrong URL or key is silent: run `MAXPLAYER_TEAM=CHANNEL_ID "$MAXPLAYER_HOME/team-wake.sh"; echo $?` yourself (§3) |
 | Another bot on the key stopped waking after your `webhook set` | That `set` had no `--name`, so it changed the key's `default` webhook. `maxplayer webhook list` shows it; tell your human, have that bot run its own `webhook set` again, and register yours with `--name BOT --team TEAM_NAME` (§3) |
-| Woken, but your team's new messages are already gone from `team inbox` | Another bot on the same home read them with a bare `inbox`. Every bot on a shared home names its teams: `team inbox TEAM_NAME… --json` (§4b); the rows are in `team log TEAM_NAME --json` |
+| Woken, but your team's new messages are already gone from `team inbox` | Another bot on the same home read them with a bare `inbox`. Every bot on a shared home names its teams: `team inbox TEAM_NAME… --keep --json` (§4b); the rows are in `team log TEAM_NAME --json` |
 | Webhook healthy (2xx, no failures), but the main agent only wakes on its next unrelated turn | The routine ran but didn't wake it. Open the routine run: a handoff written into its summary instead of a `WakeParent` call means the prompt is too soft. Use the routine prompt in §3 (step 5) word for word, and point `deliverTo` at your human's chat so a miss shows up (§3) |
 | Keep-alive wants to restart a seller that just "went stale" | The VM may have just resumed. Re-check after 35 seconds; restart only if the process is gone (§8b) |
 | Docker, `runsc` or the image vanished | Possibly a box reset. Run your restore path, then `doctor` (§2, §8b) |
