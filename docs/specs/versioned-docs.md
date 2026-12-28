@@ -1,0 +1,262 @@
+# Versioned docs: the CLI carries its own pages, the website shows the latest stable release
+
+**Status:** design spec. No code written. **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
+(= `origin/main` at the time of writing).** Line numbers were derived by grep at that commit and are
+written `file:line @b3a5588`.
+
+**Scope.** The 18 skill pages under `web/app/.well-known/skills/`, how an agent reads the ones that
+match its binary, and which ones the website serves.
+
+## 0. The problem and the settled inputs
+
+The website deploys from `main`, so a page goes live when its PR merges. The code it describes goes
+live at the next stable release. Between the two, agents read about commands they do not have. This
+is the case today: the live `/skill.md` describes `maxplayer update`, which the latest stable
+release, 0.8.6, does not contain. The only way to avoid it now is to hold a docs PR open until the
+release.
+
+Settled, not reopened here:
+
+1. **The CLI prints the pages of its own version.** Help and MCP text point at that command.
+   Updating maxplayer updates the docs.
+2. **The website serves the pages of the latest stable release**, not of `main`.
+3. **Docs ship like code.** A docs PR merges with its code. An urgent docs fix needs a small stable
+   release, as an urgent code fix does. There is no separate fast path.
+4. **Keep it simple.** No per-version URLs and no version picker on the website.
+
+## 1. Overview
+
+| | Today | After |
+|---|---|---|
+| Source of the pages | `web/app/.well-known/skills/` on `main` | the same |
+| Website serves | the source on `main` | `web/app/stable-docs/`, a copy of the latest stable release's pages |
+| An installed agent reads | the website | `maxplayer skill show <name>` |
+| `skill check`, `doctor`, `account status` compare with | the website's index, over the network | the index inside the binary |
+
+Authors keep editing the same files. The work is two PRs that do not depend on each other:
+
+- **Part A, website (§2).** Takes effect when it merges. From then on a docs PR no longer has to wait
+  for a release.
+- **Part B, CLI (§3).** Takes effect in the first release that contains it.
+
+## 2. Part A: the website serves the latest stable release
+
+### 2.1 The copy
+
+New folder `web/app/stable-docs/`:
+
+- `VERSION`: one line, for example `0.8.6`.
+- `skills/`: `index.json` and `<dir>/skill.md`, byte-identical to `web/app/.well-known/skills/` at tag
+  `v<VERSION>`.
+
+`web/app/scripts/build.mjs` reads that folder instead of `.well-known` in its three places: the copy
+into `dist/.well-known` (`web/app/scripts/build.mjs:111 @b3a5588`), the index behind the discovery
+digests (`web/app/scripts/build.mjs:118 @b3a5588`) and the `/skill.md` alias
+(`web/app/scripts/build.mjs:142 @b3a5588`). All public URLs stay the same. `vercel.json` and the
+Vercel project do not change.
+
+**Why a copy in the repo.** The alternative is to fetch the stable tag during the site build. That
+adds a network call to every deploy, and the site would still not change after a release until
+something else triggered a deploy. A copy needs neither, and the release PR shows exactly which text
+goes live. The cost is about 0.4 MB of duplicate text that a search will also find; §2.3 stops edits
+to it.
+
+### 2.2 The release step
+
+New script `web/app/scripts/stable-docs.mjs`, Node builtins only:
+
+| Command | Does |
+|---|---|
+| `node scripts/stable-docs.mjs` | Copies the source pages and writes `VERSION` from `Cargo.toml`. Refuses a release-candidate version. |
+| `node scripts/stable-docs.mjs --from v0.8.7` | The same, from a tag. Used for the first copy, and for a stable release not cut from `main`. |
+| `node scripts/stable-docs.mjs --check` | The CI check (§2.3). |
+
+`RELEASE.md` already has the rule this follows: a release-candidate bump leaves `web/app` alone, a
+stable bump moves its pins (`RELEASE.md:173-177 @b3a5588`). The stable bump gains one step: run the
+script after the pins have moved. A release-candidate bump does nothing new.
+
+**Known window.** The site deploys when the bump PR merges, a little before npm has the new version.
+If the release then fails, the website is ahead until it is fixed. The version pins behave this way
+already, so v1 accepts it.
+
+### 2.3 Checks
+
+1. **Right version.** `VERSION` equals `siteVersion(repo)`, the existing function that computes the
+   latest stable version (`web/app/test/site-version.mjs:68 @b3a5588`). A stable bump that forgets
+   the copy fails its own PR.
+2. **Right bytes** (`--check`, in CI's web-tests job). CI fetches tag `v<VERSION>`.
+   - Tag exists: the copy must equal the tag's pages. This also catches a hand edit.
+   - Tag does not exist yet (the bump PR): the copy must equal this tree's source pages.
+   - The fetch failed for any other reason: the check fails. It must not read that as "no tag".
+3. **Links resolve.** Every `/.well-known/skills/<dir>/skill.md` link in `public/` and `src/` exists
+   in the copy or is a redirect in `vercel.json`. Without this, a site page could link to a skill
+   that has not been released. Measured at the anchor against the `v0.8.6` pages: all resolve.
+4. **Stable only.** `stable-docs/` joins the folders scanned for release-candidate mentions
+   (`web/app/test/stable-only-site.test.mjs:54 @b3a5588`). The `v0.8.6` pages contain none.
+
+Check 2 has one side effect. Between the merge of a stable bump and the push of its tag, another PR
+that edits a page fails until the tag exists. That is correct, because the tag must match the copy.
+
+The check that a changed page raises its version stays on the source pages
+(`web/app/scripts/check-skill-versions.mjs @b3a5588`). `build.test.mjs` compares `dist` with
+`stable-docs/` instead of the source.
+
+### 2.4 The first copy
+
+Taken with `--from v0.8.6`, or from the newest stable tag when Part A merges. From `v0.8.6`, the live
+site changes in two ways:
+
+- The `maxplayer update` text goes away until the release that has the command. This is the goal.
+- `team-setup` returns to its 0.8.6 text, which still has the limit of 5 messages per hour in the
+  wake-up prompt. `main` removed that limit in `30d9f1a9`. It comes back with the next stable release.
+
+Agents that recorded the newer `team-setup` version get no false message: only a higher index version
+counts as newer.
+
+### 2.5 Not covered
+
+`public/llms.txt`, `public/join.md` and the HTML pages still deploy from `main`. They describe how to
+install and join, and they rarely name new commands. Rule for authors: do not name an unreleased
+command there; add it in the stable bump. See open question 2.
+
+## 3. Part B: the CLI carries its pages
+
+### 3.1 `maxplayer skill show <name>`
+
+- Prints the page to stdout, byte for byte. Needs no home, key, wallet or network, like
+  `maxplayer skill` today.
+- `<name>` is the folder name (`team-operate`) or the page's `name` (`maxplayer-team-operate`). The
+  two differ in more than the prefix for one page: folder `default` is `maxplayer-overview`. So
+  `default`, `overview` and `maxplayer-overview` all work.
+- A page link pasted as the name (`/.well-known/skills/team-operate/skill.md#anchor`, with or without
+  the site address) also works and prints the whole page. This is what an agent has in hand when it
+  follows a link.
+- Prints two lines to stderr, so a redirected file stays clean:
+
+  ```
+  maxplayer 0.8.8 docs: team-operate, version 2026-12-18.2, 26 KB. If your tool cuts long output, redirect it to a file and read that.
+  Links to /.well-known/skills/<dir>/skill.md in this page: run `maxplayer skill show <dir>`.
+  ```
+
+  The size matters: the longest page is 49,897 bytes, and some agent tools cut long command output.
+- No name, or an unknown name: usage error (exit 1) that lists the valid names.
+
+`maxplayer skill` with no arguments prints `maxplayer skill show overview` first, then the page names
+with their descriptions, then the website address.
+
+### 3.2 Embedding
+
+A table in `crates/maxplayer/src/skill/` with one `include_str!` per page, plus `index.json`. It adds
+about 0.4 MB to the binary. A test walks `index.json` and requires every entry to be in the table with
+the same bytes, so a new page cannot be forgotten. All builds have it, including
+`--no-default-features`.
+
+**The Docker builds break without a change.** `.dockerignore:12 @b3a5588` excludes `web/`, and both
+images that compile `maxplayer` use the repo root as context. Today only tests include files from
+`web/`, so nothing fails. Re-include `web/app/.well-known` there, and correct the comment above it.
+The sandbox image is built at release time, not on PRs, so the PR would stay green and the release
+would fail. The PR must therefore build both images' builder stages once by hand, and add a CI test
+that `.dockerignore` keeps that folder. The Nix build uses the full tree (`flake.nix:48 @b3a5588`).
+
+### 3.3 Text that points at the docs
+
+| Where | Now | After |
+|---|---|---|
+| `docs_pointer_line` (`crates/maxplayer/src/skill.rs:80 @b3a5588`), used by `--help`, `doctor`, seller first run | website URL, "or run `maxplayer skill`" | ``Docs for agents: run `maxplayer skill show overview` `` |
+| MCP handshake, `post_job`, `collect`, swarm tools, error results (`crates/maxplayer/src/mcp.rs:322-383 @b3a5588`) | "read `<URL>`" | "run `maxplayer skill show buyer-operate` (cannot run it? read `<URL>`)" |
+| `guides` on the first `post_job` result (`crates/maxplayer/src/mcp.rs:181 @b3a5588`) | two URLs | the two keys keep their URLs; two new keys hold the commands |
+| Team reminders (`crates/maxplayer/src/team_reminder.rs:21 @b3a5588`), notes for unrecorded versions in `doctor` and `account status` | `team-setup` URL | the command |
+| runsc fix text (`crates/maxplayer-core/src/session.rs:1190-1194 @b3a5588`) | website URL and a GitHub link to `main` | the command and the section heading |
+
+**MCP keeps the URL as a fallback.** Some agents have the MCP server but no shell, and a server started
+with `npx` may have no `maxplayer` on the PATH. The website is close to right for them. The command
+comes first because clients cut long descriptions.
+
+### 3.4 `skill check`, `doctor` and `account status`
+
+They compare the recorded versions with the embedded index.
+
+- **No network call.** The fetch code goes away, and with it the errors for "index unavailable",
+  "check is off" and "no network client". The JSON field names stay.
+- **The message appears after an update**, which is when the new text applies:
+  `maxplayer-team-setup: version 2026-12-23.1 is in this maxplayer (you applied 2026-12-17.1). Run
+  maxplayer skill show team-setup, …`
+- **`Unpublished` needs new words.** An agent can copy a page from the website that its older binary
+  does not have. "No longer published" would be false. New text: "not in the docs of maxplayer
+  `<version>`: the page was removed, or it is newer than this maxplayer". The state value in JSON
+  stays `unpublished`.
+- **A recorded version higher than the embedded one stays `current`**, as `compare` does today
+  (`crates/maxplayer/src/skill/versions.rs:342 @b3a5588`).
+- **`MAXPLAYER_SKILL_INDEX_URL` stops having an effect** but stays on the list of accepted variables
+  (`crates/maxplayer-core/src/home.rs:2663 @b3a5588`). Removing it there would make every command fail
+  for anyone who still sets it.
+- `maxplayer update` ends with one more line: run `maxplayer skill check`.
+
+### 3.5 Text in the pages
+
+These edits ship in the pages of the same release:
+
+- `default`, near the top: "On the website this page describes the latest stable release.
+  `maxplayer skill show overview` prints the one for your installed version. If they differ, follow
+  the installed one."
+- `default`, *Keep what you copy* and *Upgrading* step 5, and the end of `team-setup`: use
+  `maxplayer skill show` where they now say to fetch the page again.
+
+Links between pages stay as they are; §3.1 says how to follow them. Links to other repo files on
+GitHub `main` also stay (§6).
+
+## 4. Installed versions that already shipped
+
+- 0.8.6 and older keep printing website URLs and keep reading the website's index. Both stay at the
+  same address, so nothing breaks. These versions see the latest stable docs, not their own, until
+  they update. This cannot be fixed from our side.
+- A release-candidate tester reads the matching pages from the binary. The website no longer shows
+  them unreleased text.
+
+## 5. Failure tests
+
+Each must fail before its change, or when the named fault is put in.
+
+**Part A**
+
+1. Change one byte in `stable-docs/skills/team-operate/skill.md`: `--check` fails and names the file.
+2. Set `Cargo.toml` to a new stable version without running the script: the version test fails.
+3. Run the script on a release-candidate tree: it refuses and writes nothing.
+4. Change a source page only: `dist` is unchanged and `--check` passes.
+5. Make the tag fetch fail with a network error: `--check` fails. It does not fall back to the source.
+6. Link a site page to a skill that exists only in the source: the link test fails.
+
+**Part B**
+
+7. `skill show` for every index entry, by folder name and by `name`, equals the source file's bytes,
+   with no home and no network.
+8. `default`, `overview`, `maxplayer-overview` and a pasted link with an anchor print the right page;
+   `../etc` and an unknown name exit 1 and list the names.
+9. Add an index entry without a table row: the embedding test fails.
+10. Record an older version: `skill check`, `doctor` and `account status` report it with the network
+    blocked. Record a higher one: `current`. Record a page the binary lacks: the new wording.
+11. With `MAXPLAYER_SKILL_INDEX_URL` set, commands still run.
+12. Remove the `.dockerignore` exception: the CI test fails.
+13. The `post_job` and `collect` descriptions still start with the pointer, now the command.
+
+## 6. Deferred
+
+- **An MCP tool that returns a page.** It would give agents without a shell their exact version, at
+  the cost of one more tool in every client's list. Add it if the URL fallback causes real trouble.
+- **Printing one section** (`skill show <name>#<anchor>`).
+- **Links from the pages to other repo files on `main`** (specs, examples, READMEs). They can also be
+  ahead of a release. They are background reading, not commands to run.
+- **Old versions on the website.** An installed binary already has its own.
+
+## 7. Open questions
+
+1. **First copy: exactly `v0.8.6`, or today's live text?** Default: exactly `v0.8.6`. The website then
+   follows the rule from the first day. The cost is that the message limit returns to the `team-setup`
+   prompt until the next stable release (§2.4). If 0.8.7 is stable before Part A merges, the question
+   goes away.
+2. **Should `llms.txt` and `join.md` follow the stable copy too?** Default: no (§2.5). Neither has
+   changed since `v0.8.6`.
+3. **Facts that are not tied to a version.** The overview page lists the keys of the experts that
+   Maxplayer runs, and the current terms and privacy dates. `/market` reads the same expert list from
+   `main`, so after a key change the two would differ until the next stable release. Default: accept
+   it, and cut a small stable release if a listed key must be withdrawn quickly.
