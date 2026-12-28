@@ -43,7 +43,7 @@ const DISCONNECTED = "Reconnecting…";
 export interface ChatEnv {
   standalone?: boolean;
   push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
-  install?: HTMLButtonElement;
+  install?: { button: HTMLButtonElement; tip?: HTMLElement };
   doc: Document;
   root: HTMLElement;
   location: { hash: string; pathname: string; search: string };
@@ -921,7 +921,8 @@ export class ChatPage {
   private layout(): void {
     clear(this.env.root);
     this.env.root.className = "chat-root";
-    const bar = this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
+    const bar = this.el("div", { class: "room-notices" }, this.stateLine, this.env.install?.tip);
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -938,7 +939,7 @@ export class ChatPage {
     let width = this.list.clientWidth, height = this.list.clientHeight, banner = 0;
     if (typeof ResizeObserver !== "undefined") {
       this.feedResize = new ResizeObserver(() => {
-        // The composer and the disconnected banner float over the feed: its padding follows their heights (account.css).
+        // The composer and the notices float over the feed: its padding follows their heights (account.css).
         this.roomEl.style.setProperty("--composer-h", this.composer.offsetHeight + "px");
         const grown = bar.offsetHeight - banner;
         banner += grown;
@@ -962,7 +963,7 @@ export class ChatPage {
       if (this.list.scrollTop <= 0) void this.loadOlder();
     });
     this.composer = this.el("div", { class: "composer" });
-    this.roomEl = this.el("section", { class: "room" }, this.header, this.stateLine, this.list, this.composer);
+    this.roomEl = this.el("section", { class: "room" }, this.header, bar, this.list, this.composer);
     this.feedResize?.observe(this.composer, { box: "border-box" });
     this.feedResize?.observe(bar, { box: "border-box" });
     // Files dropped anywhere on the open team wait as chips above the box (§3.1).
@@ -988,7 +989,7 @@ export class ChatPage {
     this.roomEl.addEventListener("pointerdown", acknowledge);
     this.roomEl.addEventListener("keydown", acknowledge);
     this.env.root.appendChild(this.el("div", { class: "chat" },
-      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install,
+      this.el("aside", { class: "side", id: "team-panel" }, this.teamHeading(), this.sidebar, this.env.install?.button,
         this.el("a", { class: "picker-account btn sm", href: "/account" }, "My account")),
       this.roomEl));
     this.env.doc.title = "Chat · Maxplayer";

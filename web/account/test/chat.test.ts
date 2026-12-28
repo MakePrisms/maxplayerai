@@ -720,7 +720,7 @@ test("sidebar: a team with no messages is placed by when I created it or was las
   } finally { w.page.stop(); }
 });
 
-test("the feed's padding follows the composer and the disconnected banner without moving a reader", async () => {
+test("the feed's padding follows the composer and chat notices without moving a reader", async () => {
   let resized = () => {};
   const seen: unknown[] = [];
   const before = globalThis.ResizeObserver;
@@ -736,7 +736,8 @@ test("the feed's padding follows the composer and the disconnected banner withou
         Object.defineProperty(h.q(sel), "offsetHeight", { value: px, configurable: true });
         resized();
       };
-      for (const sel of [".messages", ".composer", ".conn"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      for (const sel of [".messages", ".composer", ".room-notices"]) assert.ok(seen.includes(h.q(sel)), sel + " is watched");
+      assert.equal(h.q(".conn").parentElement, h.q(".room-notices"));
       Object.defineProperty(list, "scrollHeight", { value: 1000 });
       Object.defineProperty(list, "clientHeight", { value: 400 });
       const scroll = (top: number) => { list.scrollTop = top; list.dispatchEvent(new h.window.Event("scroll") as never); };
@@ -750,15 +751,15 @@ test("the feed's padding follows the composer and the disconnected banner withou
       scroll(200);
       size(".composer", 82);
       assert.equal(list.scrollTop, 200, "the composer never moves a reader");
-      size(".conn", 38);
+      size(".room-notices", 38);
       assert.equal(room.style.getPropertyValue("--conn-h"), "38px");
       assert.equal(list.scrollTop, 238, "the banner's padding above is made up for");
-      size(".conn", 0);
+      size(".room-notices", 0);
       assert.equal(room.style.getPropertyValue("--conn-h"), "0px");
       assert.equal(list.scrollTop, 200);
 
       scroll(0);
-      size(".conn", 38);
+      size(".room-notices", 38);
       assert.equal(list.scrollTop, 0, "at the very top: the first message moves below the banner");
     } finally { page.stop(); }
   } finally { globalThis.ResizeObserver = before; }
