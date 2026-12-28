@@ -38,7 +38,7 @@ import {
   type TeamEntry,
 } from "./teams.ts";
 
-const DISCONNECTED = "Disconnected. Reconnecting…";
+const DISCONNECTED = "Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
@@ -1124,7 +1124,8 @@ export class ChatPage {
     if (result === "wait") {
       if (ready()) return this.openPush(team, target.generation);
       this.pendingPush = { team, generation: target.generation };
-      this.closeRoom("Reconnect to open this message.");
+      // Keep the current room and draft (or the initial loading frame) in place.
+      // The connection banner already covers prolonged outages.
       return true;
     }
     this.pendingPush = undefined;

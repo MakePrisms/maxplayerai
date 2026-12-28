@@ -432,7 +432,7 @@ test("connection: retries share a five-second grace period; sending offline warn
     await new Promise(resolve => setTimeout(resolve, 0)); // FakeSocket delivers close asynchronously.
     assert.equal(line.hidden, true);
     await h.until(() => !line.hidden, "warning despite continued retries");
-    assert.equal(line.textContent, "Disconnected. Reconnecting…");
+    assert.equal(line.textContent, "Reconnecting…");
     down = false;
     await h.until(() => line.hidden, "recovered");
     h.relay.dropAll();
@@ -1664,12 +1664,16 @@ test("a push opens only an already-opened member team, highlights once, preserve
 });
 
 test("offline push waits for reconnect, then rechecks membership and consumes the click once", async () => {
-  const { h, page, me } = await world({ hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
+  const { h, page, me } = await world({ standalone: true, hash: "#" + TEAM, setup: ({ h, me, relaySk, alice }) => {
     h.relay.events.push(...team(relaySk, TEAM, "One", [me]), ...team(relaySk, TEAM2, "Two", [me]),
-      msg(alice, TEAM2, "Delayed", T + 1));
+      msg(alice, TEAM, "Still here", T), msg(alice, TEAM2, "Delayed", T + 1));
   } });
   try {
     await h.until(() => h.qa("#compose").length > 0, "composer");
+    await h.until(() => texts(h).includes("Still here"), "current messages");
+    const box = h.q<HTMLTextAreaElement>("#compose");
+    box.value = "unfinished";
+    box.dispatchEvent(new h.window.Event("input") as unknown as globalThis.Event);
     h.env.local.setItem(OPENED_KEY, JSON.stringify([TEAM, TEAM2]));
     const generation = crypto.randomUUID();
     const event = h.relay.events.find(e => e.content === "Delayed")!.id;
@@ -1680,7 +1684,12 @@ test("offline push waits for reconnect, then rechecks membership and consumes th
     h.relay.dropAll();
     await h.until(() => (page as any).connState !== "online", "offline");
     await (page as any).openPush(TEAM2, generation);
-    assert.match(h.text(), /Reconnect to open this message/);
+    assert.ok(texts(h).includes("Still here"));
+    assert.ok(!texts(h).includes("Delayed"));
+    assert.ok(h.q("#compose") === box);
+    assert.equal(box.value, "unfinished");
+    assert.ok(h.q<HTMLButtonElement>("#send-button").disabled);
+    assert.ok(h.q(".conn").hidden);
     assert.equal(await pushState(h.idb, s => s.target?.event), event);
     await h.until(() => h.qa(".push-target").length > 0, "resumed click");
     assert.match(h.q(".push-target").textContent!, /Delayed/);
@@ -1723,6 +1732,7 @@ test("a push during discovery waits for opened member teams before resuming with
   try {
     const started = page.start();
     await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.equal(h.q(".messages").getAttribute("aria-busy"), "true", "keep the loading frame");
     assert.deepEqual(seeded, []);
     assert.equal(await pushState(h.idb, s => s.target?.event), event.id);
     release();
