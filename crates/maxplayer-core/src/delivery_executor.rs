@@ -3057,8 +3057,14 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert!(output.status.success(), "{printed}");
-        assert!(printed.contains("1 passed"), "the leg did not run: {printed}");
-        assert!(!replacement.exists(), "the leg never replaced its binary: {printed}");
+        assert!(
+            printed.contains("1 passed"),
+            "the leg did not run: {printed}"
+        );
+        assert!(
+            !replacement.exists(),
+            "the leg never replaced its binary: {printed}"
+        );
     }
 
     #[test]
