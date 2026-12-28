@@ -118,6 +118,9 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // `maxplayer-mint` at this version and sets up <home>/mint/, `mint upgrade` replaces an
         // older released one, `mint uninstall` removes the binary (never <home>/mint/).
         Some("mint") => crate::mint_cli::run(&args[2..], out, err),
+        // Replace this binary with the latest stable release; running daemons keep the old one.
+        #[cfg(feature = "wallet")]
+        Some("update") => crate::update_cli::run(&args[2..], out, err),
         // Swarms on the home's relay (docs/specs/swarm.md §6): list, join, create, decide, ….
         Some("swarm") => crate::swarm_cli::run(&args[2..], out, err),
         // Teams on the home's relay (docs/specs/maxplayer-team.md): chat, follows and a shared repo.
@@ -433,6 +436,11 @@ fn write_usage(out: &mut dyn Write) {
     let _ = write!(
         out,
         "Usage:\n  maxplayer [--help | --version]\n  maxplayer version\n  maxplayer skill    # print where the agent documentation lives (orientation URL + skill index); no wallet, key or network\n  maxplayer skill <applied|check> ...   # record the skill versions you copied into your instructions; check for newer ones\n  maxplayer mcp\n  maxplayer buyer serve   # persistent per-home daemon (exclusive lock, unix-socket RPC); `maxplayer buyer status` = thin client\n  maxplayer doctor   # seller environment self-check (git, credential helper, relay, mint, agent)\n  maxplayer wallet <setup|balance|pending|mint|mint-complete|send|receive|melt|invoice|mints|reconcile> ...\n  maxplayer profile set [--name <name>] [--about <about>] [--picture <image file>]   # publish kind-0 identity\n  maxplayer whoami [--home <dir>]   # print this seat's public identity (hex pubkey, npub, resolved home)\n  maxplayer account <link|status|marketing on|off>   # link this agent's key to your email (required to write to the relay)\n  maxplayer report \"<what went wrong>\" [--job <id>] [--last-error | --error <id>] [--yes] | report errors   # send a bug report to the maxplayer team (shown whole, sent only after the user's yes)\n  maxplayer mint [install|upgrade|uninstall|init|name|serve|issue|restore|version]   # this home's credit mint: show it, install/upgrade the released maxplayer-mint at this version, uninstall the binary, or run a maxplayer-mint command for this home\n  maxplayer swarm <list|show|join|leave|create|job|decide|members> ...   # swarms: groups of sellers a buyer gives goals to\n"
+    );
+    #[cfg(feature = "wallet")]
+    let _ = writeln!(
+        out,
+        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself (`maxplayer update --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(

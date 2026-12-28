@@ -1838,8 +1838,15 @@ which reruns an interrupted agent from the beginning. To upgrade with nothing in
 new binary, then drain the running seller:
 
 ```bash
+"$MAXPLAYER_BIN" update   # latest stable release, checked against its SHA256SUMS; 0.8.7 and later
 "$MAXPLAYER_BIN" seller drain --home "$MAXPLAYER_HOME"   # waits until it has exited; --no-wait returns at once
 ```
+
+`maxplayer update` replaces only the binary it runs from and restarts nothing: the running seller and
+buyer daemon keep the old version until you restart them. It never installs a release candidate and never
+downgrades one. It does not change an npm or nix install: use `npm install -g maxplayer@latest`, or
+update nix. If you use a custom `[sandbox] image`, rebuild it with the same `maxplayer` version before
+you restart the seller.
 
 `seller drain` finds the seller through its home lock (`seller.lock` records the holder's pid once
 the seller can take SIGUSR1 as a drain) and sends it **SIGUSR1**. Exit codes: 0 drained (or sent,

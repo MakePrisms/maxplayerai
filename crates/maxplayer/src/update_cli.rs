@@ -1,0 +1,305 @@
+//! `maxplayer update`: replace this binary with the latest stable release (issue #383).
+//!
+//! The download, SHA256SUMS check, version proof and atomic rename are the ones `maxplayer mint
+//! install` uses ([`crate::mint_cli::fetch_verify_commit`]), for the asset `install.sh` installs.
+//! What is specific to replacing `maxplayer` itself:
+//!
+//! - The file replaced is the one this process runs from, symlinks resolved, so a symlink on PATH
+//!   keeps pointing at it.
+//! - Only a NEWER stable release is installed. GitHub's `releases/latest` never names a pre-release,
+//!   and an rc build ahead of it is left alone.
+//! - An install another tool owns is not touched: npm and nix get the command to run instead.
+//! - Nothing is restarted. A running daemon keeps the old file's inode until the user restarts it.
+
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+use maxplayer_core::home;
+
+use crate::mint_cli::{
+    CommitError, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, RELEASE_DOWNLOAD_BASE, Source,
+    VERSION, fetch_verify_commit, fingerprint, latest_release, release_platform,
+    remove_stale_stages, shell_quote, stamp_after, version_notice,
+};
+
+const SUCCESS: i32 = 0;
+const USAGE_ERROR: i32 = 1;
+const RUNTIME_ERROR: i32 = 2;
+
+/// The executable, and the stem of its release asset.
+const BIN: &str = "maxplayer";
+
+fn write_usage(out: &mut dyn Write) {
+    let _ = writeln!(
+        out,
+        "Usage:\n\
+         \x20 maxplayer update [--from <url>]\n\
+         \n\
+         Replaces this maxplayer binary with the latest stable release for this platform. The\n\
+         download is checked against the release's SHA256SUMS and must report the release's version\n\
+         before it replaces anything, in one rename. When this binary is already at that version or\n\
+         newer (a release candidate, for example), nothing changes.\n\
+         \n\
+         It restarts nothing: a running buyer or seller daemon keeps the old version until you\n\
+         restart it, and `maxplayer doctor` names each one that still does.\n\
+         \n\
+         An npm or nix install is not changed; the command to update it is printed instead.\n\
+         \n\
+         --from: download from this release directory instead of\n\
+         \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://).\n\
+         Exit codes: 0 updated or nothing to update, 1 usage error, 2 not updated (the message says\n\
+         why; the installed binary is unchanged)."
+    );
+}
+
+pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if crate::cli::is_help_request(args) {
+        write_usage(out);
+        return SUCCESS;
+    }
+    let from = match args {
+        [] => None,
+        [flag, url] if flag == "--from" => match Source::parse(url) {
+            Ok(source) => Some(source),
+            Err(message) => {
+                let _ = writeln!(err, "{message}");
+                return USAGE_ERROR;
+            }
+        },
+        _ => {
+            write_usage(err);
+            return USAGE_ERROR;
+        }
+    };
+    match update(from, out, err) {
+        Ok(()) => SUCCESS,
+        Err(message) => {
+            let _ = writeln!(err, "{message}");
+            RUNTIME_ERROR
+        }
+    }
+}
+
+fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
+    let target = std::env::current_exe()
+        .and_then(fs::canonicalize)
+        .map_err(|e| format!("could not find the file this maxplayer runs from: {e}"))?;
+    let before = fingerprint(&target);
+
+    let latest = latest_release(false);
+    let version = match &latest {
+        Latest::Found(_) => match latest.newer() {
+            Some(version) => version,
+            None => {
+                let _ = writeln!(
+                    out,
+                    "Nothing to update: the latest release is {}.",
+                    latest.describe()
+                );
+                return Ok(());
+            }
+        },
+        Latest::NotChecked(why) | Latest::Failed(why) => {
+            return Err(format!(
+                "could not look up the latest maxplayer release ({why}); nothing was changed"
+            ));
+        }
+    };
+    if let Some(how) = owned_by_another_tool(&target) {
+        return Err(format!(
+            "maxplayer {version} is available (you have {VERSION}), but {how}. Nothing was changed."
+        ));
+    }
+    let platform = release_platform().ok_or_else(|| {
+        format!(
+            "no {BIN} release for {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    let bin_dir = target
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", target.display()))?;
+    // Before the download, not after it: the new file is staged next to the old one.
+    if !writable(bin_dir) {
+        return Err(format!(
+            "this user cannot write to {}, where maxplayer {VERSION} is installed; run `{} update` \
+             as the user who installed it. Nothing was changed.",
+            bin_dir.display(),
+            shell_quote(&target)
+        ));
+    }
+
+    remove_stale_stages(bin_dir, BIN);
+    let source = match from {
+        Some(source) => source,
+        None => Source::parse(&format!("{RELEASE_DOWNLOAD_BASE}/v{version}"))?,
+    };
+    let product = Product {
+        bin: BIN,
+        version,
+        is_release: is_release_line,
+        expected: format!("`{BIN} {version} (<commit>)` release line"),
+    };
+    let unchanged = || {
+        if fingerprint(&target) == before {
+            Ok(())
+        } else {
+            Err(format!(
+                "{} changed while {BIN} {version} was downloading; nothing was replaced. Check \
+                 `{BIN} --version` and run `{BIN} update` again if it is still older.",
+                target.display()
+            ))
+        }
+    };
+    let (line, warnings) = fetch_verify_commit(
+        &product, &source, platform, bin_dir, &target, true, &unchanged, out,
+    )
+    .map_err(|e| match e {
+        CommitError::Exists => format!("could not replace {}", target.display()),
+        CommitError::Other(message) => message,
+    })?;
+    // The binary is in place from here on: what follows can warn, never undo it.
+    for warning in warnings {
+        let _ = writeln!(err, "warning: {warning}");
+    }
+    let _ = writeln!(
+        out,
+        "Updated {} from {BIN} {VERSION} to {line}.\n\
+         Release notes: https://github.com/MakePrisms/maxplayerai/releases/tag/v{version}",
+        target.display()
+    );
+    let running = home::default_home_dir()
+        .map(|root| crate::doctor::running_daemons(&root))
+        .unwrap_or_default();
+    let _ = writeln!(out, "{}", restart_note(&running));
+    if version_notice().is_some() {
+        let _ = writeln!(
+            out,
+            "maxplayer-mint is version-locked to maxplayer: run `maxplayer mint upgrade`, then \
+             restart the mint."
+        );
+    }
+    Ok(())
+}
+
+/// Exactly the line a released `maxplayer` prints: `maxplayer <version> (<40-hex commit>)`, as
+/// `scripts/verify-release-version.sh` holds every release to it.
+fn is_release_line(line: &str, version: &str) -> bool {
+    stamp_after(line, &format!("{BIN} {version} ")) == Some("")
+}
+
+/// How to update an install whose files belong to another tool: replacing them behind its back
+/// would leave it describing a version that is no longer there (npm), or is not possible (nix).
+fn owned_by_another_tool(target: &Path) -> Option<String> {
+    match crate::report::payload::install_kind(target, false) {
+        "npm" => Some(format!("npm installed it: run `{NPM_UPDATE}`")),
+        "nix" => Some(format!(
+            "nix installed it: update it there, or install the release with `{INSTALL_SH_UPDATE}`"
+        )),
+        _ => None,
+    }
+}
+
+fn writable(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return false;
+    };
+    // SAFETY: a valid NUL-terminated path that outlives the call; access only reads it.
+    unsafe { libc::access(path.as_ptr(), libc::W_OK | libc::X_OK) == 0 }
+}
+
+/// What still runs the old version. `running` is this home's daemons; other homes on this binary
+/// are only covered by the general sentence.
+fn restart_note(running: &[(&'static str, Option<u32>)]) -> String {
+    let general = format!(
+        "Nothing was restarted: a buyer or seller daemon that is already running keeps {VERSION} \
+         until you restart it."
+    );
+    if running.is_empty() {
+        return general;
+    }
+    let names: Vec<String> = running
+        .iter()
+        .map(|(role, pid)| match pid {
+            Some(pid) => format!("the {role} daemon (pid {pid})"),
+            None => format!("the {role} daemon"),
+        })
+        .collect();
+    format!(
+        "{general} On this home that is {}; `maxplayer doctor` says how to restart it safely.",
+        names.join(" and ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn only_the_exact_release_line_is_accepted() {
+        let ok = |line: &str| is_release_line(line, "0.9.0");
+        assert!(ok(&format!("maxplayer 0.9.0 ({COMMIT})")));
+        for line in [
+            "maxplayer 0.9.0".to_owned(),
+            "maxplayer 0.9.0 (unknown)".to_owned(),
+            format!("maxplayer 0.9.0 ({COMMIT}-dirty)"),
+            format!("maxplayer 0.9.0 ({COMMIT} release)"),
+            format!("maxplayer 0.9.0-rc1 ({COMMIT})"),
+            format!("maxplayer 0.9.1 ({COMMIT})"),
+            format!("maxplayer-mint 0.9.0 ({COMMIT} release)"),
+            String::new(),
+        ] {
+            assert!(!ok(&line), "{line}");
+        }
+    }
+
+    #[test]
+    fn npm_and_nix_installs_are_left_to_their_tool() {
+        let how = |path: &str| owned_by_another_tool(Path::new(path));
+        let npm = how(
+            "/usr/lib/node_modules/maxplayer/node_modules/@maxplayer/cli-linux-x64/bin/maxplayer",
+        );
+        assert!(npm.unwrap().contains(NPM_UPDATE));
+        assert!(
+            how("/nix/store/abc-maxplayer/bin/maxplayer")
+                .unwrap()
+                .contains("nix")
+        );
+        assert_eq!(how("/home/a/.local/bin/maxplayer"), None);
+    }
+
+    #[test]
+    fn the_restart_note_names_this_homes_daemons() {
+        assert!(restart_note(&[]).contains("until you restart it"));
+        let note = restart_note(&[("seller", Some(41)), ("buyer", None)]);
+        assert!(
+            note.contains("the seller daemon (pid 41) and the buyer daemon"),
+            "{note}"
+        );
+        assert!(note.contains("maxplayer doctor"), "{note}");
+    }
+
+    #[test]
+    fn unknown_arguments_and_http_sources_are_usage_errors() {
+        for (args, want) in [
+            (&["--force"][..], "Usage:"),
+            (&["--from"][..], "Usage:"),
+            (&["0.9.0"][..], "Usage:"),
+            (
+                &["--from", "http://127.0.0.1:9/release"][..],
+                crate::mint_cli::HTTP_REFUSED,
+            ),
+        ] {
+            let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            assert_eq!(run(&args, &mut out, &mut err), USAGE_ERROR, "{args:?}");
+            assert!(String::from_utf8(err).unwrap().contains(want), "{args:?}");
+            assert!(out.is_empty());
+        }
+    }
+}

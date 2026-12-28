@@ -74,6 +74,9 @@ mod webhook_cli;
 mod trade_host;
 #[cfg(feature = "stub-pay")]
 mod stub_pay_cli;
+// `maxplayer update`: this binary replaced by the latest stable release.
+#[cfg(feature = "wallet")]
+mod update_cli;
 mod wallet_cli;
 mod whoami;
 
