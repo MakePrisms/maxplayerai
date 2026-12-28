@@ -49,6 +49,18 @@ function chatClient(client) {
 
 const title = "Maxplayer";
 
+function previewCopy(preview, reason) {
+  const safe = (value, max) => typeof value === "string" && value.length <= max &&
+    !/[\p{Cc}\p{Zl}\p{Zp}\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(value);
+  if (!safe(preview?.team, 97) || !preview.team.trim() ||
+      !safe(preview.sender, 65) || !preview.sender.trim() || !safe(preview.text, 241)) return;
+  const context = reason === "mention" ? " · Mention" : reason === "reply" ? " · Reply" : "";
+  return {
+    title: preview.team + context,
+    body: preview.sender + ": " + (preview.text.trim() || messages.get(reason)),
+  };
+}
+
 function neutral() {
   return self.registration.showNotification(title, { body: "Open Maxplayer", tag: "chat", renotify: false });
 }
@@ -107,8 +119,9 @@ async function display(data) {
   if (!messages.has(reason) || !uuid(team) || !hex(event)) return neutral();
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(generation + ":" + team));
   const tag = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
-  return self.registration.showNotification(title, {
-    body: messages.get(reason), tag, renotify: false, data: { generation, team, event },
+  const preview = state.active.previewSetting?.enabled === true && previewCopy(data.preview, reason);
+  return self.registration.showNotification(preview?.title ?? title, {
+    body: preview?.body ?? messages.get(reason), tag, renotify: false, data: { generation, team, event },
   });
 }
 

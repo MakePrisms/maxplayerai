@@ -15,6 +15,7 @@ CREATE TABLE web_push_devices (
     focus_team UUID,
     focus_until TIMESTAMPTZ,
     default_mode TEXT NOT NULL DEFAULT 'all' CHECK (default_mode IN ('mentions','all','muted')),
+    previews BOOLEAN NOT NULL DEFAULT false,
     PRIMARY KEY (community_id,generation),
     UNIQUE (community_id,endpoint_digest),
     UNIQUE (community_id,owner,installation)
