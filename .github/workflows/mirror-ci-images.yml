@@ -6,16 +6,16 @@ name: Mirror CI images
 # exceeded" from ECR Public, token throttling from Docker Hub). CI pulls this copy with its own
 # GITHUB_TOKEN instead.
 #
-# The version is pinned, and a published version is never overwritten. To change it, set VERSION here
-# and the image tag in ci.yml in the same pull request. The push copies the new version from that
-# branch; if the CI job starts before the copy is there, rerun it. linux/amd64 only: that is what
-# the CI job runs on.
+# The version is pinned in ONE place, the image tag in ci.yml, and this workflow reads it from there.
+# Pushing a new tag on a branch publishes that version; if the CI job starts before the copy is
+# there, it fails on the missing image: rerun it. A published version is never overwritten.
+# linux/amd64 only: that is what the CI job runs on.
 
 on:
   workflow_dispatch:
   push:
     branches: ['**']
-    paths: ['.github/workflows/mirror-ci-images.yml']
+    paths: ['.github/workflows/ci.yml', '.github/workflows/mirror-ci-images.yml']
 
 permissions:
   contents: read
@@ -32,9 +32,22 @@ jobs:
       contents: read
       packages: write
     env:
-      VERSION: '17.12'
       IMAGE: ghcr.io/makeprisms/ci-postgres
     steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Read the pinned version from ci.yml
+        run: |
+          set -euo pipefail
+          version="$(sed -nE "s|^ *image: $IMAGE:([0-9]+\.[0-9]+)\$|\1|p" .github/workflows/ci.yml)"
+          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
+            echo "ci.yml must use $IMAGE:<major>.<minor> exactly once; found '$version'" >&2
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
       - name: Log in to GHCR
         env:
           GH_TOKEN: ${{ github.token }}

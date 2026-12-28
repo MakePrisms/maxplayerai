@@ -395,9 +395,9 @@ jobs:
       packages: read
     services:
       postgres:
-        # Our copy of the Docker Official Image, published by mirror-ci-images.yml (change the
-        # version in both files). Public registries meter anonymous pulls per IP address, which
-        # GitHub-hosted runners share.
+        # Our copy of the Docker Official Image. mirror-ci-images.yml reads this tag and publishes
+        # it, so this is the only place to change the version. Public registries meter anonymous
+        # pulls per IP address, which GitHub-hosted runners share.
         image: ghcr.io/makeprisms/ci-postgres:17.12
         credentials:
           username: ${{ github.actor }}
