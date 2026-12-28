@@ -528,10 +528,15 @@ dialog.lightbox .file-name { flex: 1; min-width: 0; }
 }
 
 /* Reserve space below the floating header. Connection errors take priority. */
-.push-nudge { display: flex; align-items: center; gap: 10px; margin: var(--head-h) 14px 0; padding: 6px 12px; border-radius: 14px; background: var(--panel); color: var(--ink2); font-size: 14px; line-height: 1.35; }
+.push-nudge { position: relative; z-index: 2; display: flex; align-items: center; gap: 10px; margin: var(--head-h) 14px 0; padding: 6px 12px; border-radius: 14px; background: var(--panel); color: var(--ink2); font-size: 14px; line-height: 1.35; }
 .push-nudge span { flex: 1; }
 .push-nudge .btn.sm { padding-inline: 12px; font-size: 14px; color: var(--giallo); }
 .push-nudge button { flex: none; }
+@media (max-width: 480px) {
+  .push-nudge { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; }
+  .push-nudge .btn.sm { grid-column: 1; justify-self: start; }
+  .push-nudge .push-close { grid-column: 2; grid-row: 1; }
+}
 .conn:not([hidden]) + .push-nudge { display: none; }
 .conn[hidden] + .push-nudge:not([hidden]) + .messages { padding-top: 8px; scroll-padding-top: 14px; }
 .push-button::before, #push-title::before {

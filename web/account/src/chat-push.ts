@@ -233,7 +233,7 @@ export class ChatPush {
     const install = needsHomeScreen(navigator, ctx.standalone);
     this.guide.append(
       h(document, "span", {}, install ? "Get team notifications from the Home Screen." : "Get notified about new team messages."),
-      h(document, "button", { type: "button", class: "btn sm", onclick: () => this.show() }, "Show me how"),
+      h(document, "button", { type: "button", class: "btn sm", onclick: () => this.show() }, "Set up notifications"),
       h(document, "button", { type: "button", class: "push-close", "aria-label": "Dismiss notification guide",
         onclick: () => this.dismissGuide() }, "×"));
     window.addEventListener("storage", this.onStorage);
@@ -266,7 +266,7 @@ export class ChatPush {
     if (this.dismissed || !this.teamsReady || !this.ctx.current() || this.busy || this.binding ||
         this.retry || this.button.hidden || (typeof Notification !== "undefined" && Notification.permission !== "default")) return;
     if (!this.key && !needsHomeScreen(navigator, this.ctx.standalone)) return;
-    try { this.guide.hidden = !!window.localStorage.getItem(this.dismissalKey); } catch { /* No persistent dismissal. */ }
+    try { this.guide.hidden = !!window.localStorage.getItem(this.dismissalKey); } catch { this.guide.hidden = false; }
   }
 
   stop(): void {
@@ -529,7 +529,7 @@ export class ChatPush {
       h(document, "p", {}, this.binding
         ? "Message text stays off the lock screen."
         : "Get notified about all messages. You can change this per team. Message text stays off the lock screen."),
-      setup && h(document, "p", {}, "Choose Enable notifications, then select Allow when your browser asks."),
+      ...(setup ? [h(document, "p", {}, "Choose Enable notifications, then select Allow when your browser asks.")] : []),
       h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
         "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
     if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));

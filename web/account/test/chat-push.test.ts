@@ -231,6 +231,13 @@ test("the Home Screen guide stays dismissed across teams and reloads, but not fo
       for (let i = 0; i < 200 && ui.button.hidden; i++) await new Promise(r => setTimeout(r, 5));
       assert.equal(ui.button.hidden, false);
       assert.equal(ui.guide.hidden, index === 1);
+      assert.equal(ui.guide.querySelector("button")!.textContent, "Set up notifications");
+      if (index === 2) {
+        win.dispatchEvent(new win.StorageEvent("storage", {
+          key: "maxplayer-chat.push-dismissed." + account.pubkey, newValue: "1",
+        }));
+        assert.ok(ui.guide.hidden);
+      }
       if (index !== 0) continue;
       ui.guide.querySelector("button")!.click();
       assert.ok(document.querySelector("dialog")!.open);
@@ -243,6 +250,25 @@ test("the Home Screen guide stays dismissed across teams and reloads, but not fo
       assert.ok(document.querySelector("dialog")!.open);
     } finally { ui.stop(); }
   }
+});
+
+test("when storage is unavailable the notification guide can still be dismissed in this tab", async () => {
+  browser();
+  const win = new TestWindow();
+  Object.defineProperty(win, "localStorage", { get() { throw new Error("blocked"); } });
+  Object.assign(globalThis, { window: win, document: win.document });
+  Object.assign(navigator, { userAgent: "iPhone" });
+  Reflect.deleteProperty(globalThis, "Notification");
+  globalThis.fetch = async () => Response.json(key);
+  const ui = new ChatPush(ctx);
+  try {
+    ui.teamsDiscovered(true);
+    for (let i = 0; i < 200 && ui.guide.hidden; i++) await new Promise(r => setTimeout(r, 5));
+    assert.equal(ui.guide.hidden, false);
+    ui.guide.querySelector<HTMLButtonElement>(".push-close")!.click();
+    ui.opened();
+    assert.ok(ui.guide.hidden);
+  } finally { ui.stop(); }
 });
 
 test("permission only on click, dismissal stays off, retry after grant skips prompt, mute survives conflict", async () => {
