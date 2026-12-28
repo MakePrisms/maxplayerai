@@ -39,7 +39,7 @@ test("every skill link on the site leads to a released page", () => {
   const broken = [];
   for (const dir of ["public", "src"]) {
     for (const rel of readdirSync(join(root, dir), { recursive: true })) {
-      if (![".html", ".md", ".txt", ".ts", ".js", ".json"].includes(extname(rel)) || rel === "snapshot.json") continue;
+      if (![".html", ".md", ".txt", ".ts", ".js", ".mjs", ".json"].includes(extname(rel)) || rel === "snapshot.json") continue;
       for (const [path] of readFileSync(join(root, dir, rel), "utf8").matchAll(/\/\.well-known\/skills\/[\w-]+\/skill\.md/g)) {
         links += 1;
         if (!redirected.has(path) && !existsSync(join(COPY, path.replace("/.well-known/", "")))) broken.push(`${dir}/${rel}: ${path}`);
