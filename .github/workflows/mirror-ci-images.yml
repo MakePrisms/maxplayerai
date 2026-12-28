@@ -1,0 +1,67 @@
+name: Mirror CI images
+
+# Copies the Docker Official Postgres image that ci.yml's `maxplayer-registration` job runs against
+# into this organisation's GHCR. Public registries meter anonymous pulls per IP address, and
+# GitHub-hosted runners share addresses, so pulling from them directly fails at random ("Data limit
+# exceeded" from ECR Public, token throttling from Docker Hub). CI pulls this copy with its own
+# GITHUB_TOKEN instead.
+#
+# Only this workflow talks to the public registries. If every source refuses, the run fails and the
+# previous copy stays in place, so CI keeps working on it. The monthly run picks up Postgres 17
+# minor releases. linux/amd64 only: that is what the CI job runs on.
+
+on:
+  schedule:
+    - cron: '17 5 3 * *'
+  workflow_dispatch:
+  push:
+    branches: [main, ci/postgres-ghcr-mirror]
+    paths: ['.github/workflows/mirror-ci-images.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-ci-images
+  cancel-in-progress: false
+
+jobs:
+  postgres:
+    name: Mirror postgres:17
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      TARGET: ghcr.io/makeprisms/ci-postgres:17
+    steps:
+      # All three serve the same Docker Official Image.
+      - name: Pull from the first source that answers
+        run: |
+          set -euo pipefail
+          for source in \
+            mirror.gcr.io/library/postgres:17 \
+            public.ecr.aws/docker/library/postgres:17 \
+            docker.io/library/postgres:17
+          do
+            if docker pull --platform linux/amd64 "$source"; then
+              docker tag "$source" "$TARGET"
+              docker image inspect --format 'source: {{join .RepoDigests " "}}' "$source" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            echo "::warning::could not pull $source"
+          done
+          echo "no source served postgres:17; the existing copy is unchanged" >&2
+          exit 1
+
+      - name: Check that it is Postgres 17
+        run: docker run --rm "$TARGET" postgres --version | grep -E '^postgres \(PostgreSQL\) 17\.'
+
+      - name: Push to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+          docker push "$TARGET"
