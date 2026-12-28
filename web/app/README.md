@@ -119,6 +119,9 @@ because the host sends no Cache-Control (see `scripts/build.mjs`).
 The build also publishes the agent-facing surface unchanged: `/skill.md`
 (alias of the canonical skill), `/.well-known/skills/**`, the derived
 `/.well-known/agent-skills/index.json` discovery index, and `/llms.txt`.
+The skill pages come from `stable-docs/`, a copy of the latest stable
+release's pages. Edit them in `.well-known/skills/`; an edit goes live with
+the next stable release (`RELEASE.md`, "Website docs").
 
 ## Two things that will bite you
 
