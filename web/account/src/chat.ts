@@ -226,7 +226,6 @@ export class ChatPage {
   private room: Room | null = null;
   private stateLine: HTMLElement | null = null;
   private connState: ConnState = "connecting";
-  private disconnectTimer: unknown = null;
   private recomputeTimer: unknown = null;
   private profileTimer: unknown = null;
   private leaving = false;
@@ -409,11 +408,9 @@ export class ChatPage {
     }
     if (s === "not-member") hintChat(this.env.doc, false);
     if (back && this.room) void this.loadRoster(this.room.channel);
-    // One grace period per outage, including the initial connection. Retries don't restart it.
-    if (s === "connecting" || s === "offline") {
-      return this.startDisconnectGrace();
-    }
-    this.cancelDisconnectGrace();
+    // Keep the first connection quiet and leave the outage status in place during retries.
+    if (s === "connecting") return;
+    if (s === "offline") return this.warnIfDisconnected();
     if (this.stateLine) {
       this.stateLine.hidden = true;
       this.stateLine.textContent = "";
@@ -999,34 +996,22 @@ export class ChatPage {
     this.renderRoom();
   }
 
-  private cancelDisconnectGrace(): void {
-    this.env.timers.clearTimeout(this.disconnectTimer);
-    this.disconnectTimer = null;
-  }
-
-  private startDisconnectGrace(): void {
-    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
-    if (this.disconnectTimer === null) {
-      this.disconnectTimer = this.env.timers.setTimeout(() => this.warnIfDisconnected(), 5000);
-    }
-  }
-
-  // A suspended PWA can wake with an expired timer and a long socket retry delay.
+  // A suspended PWA can wake with a long socket retry delay.
   private onVisibility = (): void => {
     if (this.stopped || (this.connState !== "connecting" && this.connState !== "offline")) return;
     if (this.env.doc.visibilityState === "hidden") {
-      this.cancelDisconnectGrace();
       if (this.stateLine?.textContent === DISCONNECTED) {
         this.stateLine.hidden = true;
         this.stateLine.textContent = "";
       }
       return;
     }
-    this.startDisconnectGrace();
+    this.warnIfDisconnected();
     if (this.connState === "offline") this.conn?.retryNow();
   };
 
   private warnIfDisconnected(): void {
+    if (this.env.standalone && this.env.doc.visibilityState === "hidden") return;
     const line = this.stateLine;
     if (!line || !line.hidden || (this.connState !== "connecting" && this.connState !== "offline")) return;
     line.textContent = DISCONNECTED;
