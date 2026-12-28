@@ -50,8 +50,8 @@ export function installControls(win: Window) {
       h(doc, "p", {}, "Turn on Open as Web App if shown. Tap Add."));
   } else if (android) {
     steps.append(
-      h(doc, "p", {}, "In Chrome, tap the ⋮ menu."),
-      h(doc, "p", {}, "Choose ", h(doc, "strong", {}, "Add to Home screen"), " → Install. If only Create shortcut is available, tap it, then Add."));
+      h(doc, "p", {}, "Open your browser menu. Look for ", h(doc, "strong", {}, "Install"), ", Install app, or ", h(doc, "strong", {}, "Add to Home screen"), "."),
+      h(doc, "p", {}, "If you see Add page to, choose Home screen. Follow the prompts to install the app or create a shortcut."));
   } else if (safari) {
     steps.append(h(doc, "p", {}, "In Safari, choose ", h(doc, "strong", {}, "File → Add to Dock"), "."));
   }

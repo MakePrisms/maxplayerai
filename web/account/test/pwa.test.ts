@@ -147,7 +147,7 @@ test("Android tip opens manual instructions without browser support or storage",
   tip.querySelector("button")!.click();
   const dialog = win.document.querySelector("dialog")!;
   assert.ok(dialog.open);
-  assert.match(dialog.textContent, /Chrome.*Add to Home screen.*Install/);
+  assert.match(dialog.querySelector(".install-steps")!.textContent, /Install app.*Add to Home screen/);
   assert.ok(dialog.querySelector("button:last-child")!.hasAttribute("hidden"));
   const closed = new Promise(resolve => dialog.addEventListener("close", resolve));
   dialog.querySelector("button")!.click();
@@ -155,6 +155,18 @@ test("Android tip opens manual instructions without browser support or storage",
   assert.ok(tip.hidden);
   assert.ok(!button.hidden);
 });
+
+for (const browser of ["Firefox/136.0", "SamsungBrowser/27.0 Chrome/125.0", "Chrome/131.0"]) {
+  test(`Android manual steps do not assume Chrome: ${browser}`, () => {
+    const win = new TestWindow();
+    Object.defineProperty(win.navigator, "userAgent", { value: `Mozilla/5.0 (Android 14) ${browser}` });
+    installControls(win as unknown as Window).button.click();
+    const steps = win.document.querySelector(".install-steps")!;
+    assert.ok(!steps.hasAttribute("hidden"));
+    assert.doesNotMatch(steps.textContent, /Chrome|⋮/);
+    assert.match(steps.textContent, /browser menu.*Install app.*Add to Home screen.*Add page to.*Home screen/);
+  });
+}
 
 test("Android keeps manual instructions after a one-use native prompt", () => {
   const win = new TestWindow();

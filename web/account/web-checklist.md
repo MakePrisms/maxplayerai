@@ -8,7 +8,9 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
 - [ ] In a fresh mobile tab, dismiss Add to Home Screen with × and reload. Check
   that it stays hidden. In a second fresh tab with clear storage, open the guide,
   close it, and check that it also stays hidden. Check Chrome with and without
-  a native install prompt. Confirm typing and connection notices take priority.
+  a native install prompt. Check the manual steps in Firefox and Samsung Internet
+  on Android. On a wide screen, tap links beside both ends of the tip and check
+  that they open. Confirm typing and connection notices take priority.
 - [ ] From Teams → Install app check backup guidance, dismissal and installation.
   On iPhone compare the Share and Add to Home Screen illustration with Safari.
   Check the launcher icon, standalone chrome and absence of install prompts in-app.
