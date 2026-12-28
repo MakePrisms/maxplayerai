@@ -248,6 +248,9 @@ fn run_readiness_with_retry(
 }
 
 #[cfg(feature = "wallet")]
+pub(crate) use checks::running_daemons;
+
+#[cfg(feature = "wallet")]
 mod checks {
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -532,6 +535,15 @@ mod checks {
         found.extend(buyer_daemon(root, STATUS_WAIT));
         found.extend(seller_daemon(root));
         check_running_daemons_from(maxplayer_core::version(), &found)
+    }
+
+    /// The role and, when readable, the pid of each daemon running on this home (for `maxplayer
+    /// update`, which has just replaced the file they were started from).
+    pub(crate) fn running_daemons(root: &Path) -> Vec<(&'static str, Option<u32>)> {
+        let found = seller_daemon(root)
+            .into_iter()
+            .chain(buyer_daemon(root, STATUS_WAIT));
+        found.map(|daemon| (daemon.role, daemon.pid)).collect()
     }
 
     /// The buyer daemon serving this home, if any, as its `status` describes it. Its pid is used
@@ -7907,7 +7919,7 @@ mod tests {
         assert_eq!(newer.status, Status::Warn, "{}", newer.render());
         let text = newer.render();
         assert!(text.contains(&format!("maxplayer 999.0.0 is available (you have {this})")), "{text}");
-        assert!(text.contains("install.sh | sh") && text.contains("npm install -g maxplayer@latest"), "{text}");
+        assert!(text.contains("update it with `maxplayer update`"), "{text}");
         assert!(!text.to_lowercase().contains("mint"), "the maxplayer update names no mint: {text}");
         assert_eq!(exit_code(&[older, newer]), SUCCESS, "advisory only");
     }
