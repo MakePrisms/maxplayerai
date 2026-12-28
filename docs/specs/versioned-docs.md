@@ -84,10 +84,12 @@ already, so v1 accepts it.
 1. **Right version.** `VERSION` equals `siteVersion(repo)`, the existing function that computes the
    latest stable version (`web/app/test/site-version.mjs:68 @b3a5588`). A stable bump that forgets
    the copy fails its own PR.
-2. **Right bytes** (`--check`, in CI's web-tests job). CI fetches tag `v<VERSION>`.
-   - Tag exists: the copy must equal the tag's pages. This also catches a hand edit.
-   - Tag does not exist yet (the bump PR): the copy must equal this tree's source pages.
-   - The fetch failed for any other reason: the check fails. It must not read that as "no tag".
+2. **Right bytes** (`--check`, in CI's web-tests job). It first asks `origin` for tag `v<VERSION>` with
+   `git ls-remote --tags`, because a failed `git fetch` exits the same way for a missing tag and for a
+   network error.
+   - The tag is listed: fetch it. The copy must equal the tag's pages. This also catches a hand edit.
+   - The command succeeds and lists nothing (the bump PR): the copy must equal this tree's source pages.
+   - The command or the fetch fails: the check fails. It must not read that as "no tag".
 3. **Links resolve.** Every `/.well-known/skills/<dir>/skill.md` link in `public/` and `src/` exists
    in the copy or is a redirect in `vercel.json`. Without this, a site page could link to a skill
    that has not been released. Measured at the anchor against the `v0.8.6` pages: all resolve.
@@ -98,8 +100,9 @@ Check 2 has one side effect. Between the merge of a stable bump and the push of 
 that edits a page fails until the tag exists. That is correct, because the tag must match the copy.
 
 The check that a changed page raises its version stays on the source pages
-(`web/app/scripts/check-skill-versions.mjs @b3a5588`). `build.test.mjs` compares `dist` with
-`stable-docs/` instead of the source.
+(`web/app/scripts/check-skill-versions.mjs @b3a5588`). In `build.test.mjs`, the tests of
+`dist` compare it with `stable-docs/`; the test that the overview links every page stays on the source,
+so a new page is checked in its own PR.
 
 ### 2.4 The first copy
 
@@ -153,10 +156,11 @@ the same bytes, so a new page cannot be forgotten. All builds have it, including
 
 **The Docker builds break without a change.** `.dockerignore:12 @b3a5588` excludes `web/`, and both
 images that compile `maxplayer` use the repo root as context. Today only tests include files from
-`web/`, so nothing fails. Re-include `web/app/.well-known` there, and correct the comment above it.
+`web/`, so nothing fails. Re-include `web/app/.well-known` as the last rule in the
+file, and correct the comment above `web/`.
 The sandbox image is built at release time, not on PRs, so the PR would stay green and the release
 would fail. The PR must therefore build both images' builder stages once by hand, and add a CI test
-that `.dockerignore` keeps that folder. The Nix build uses the full tree (`flake.nix:48 @b3a5588`).
+that `.dockerignore` keeps `web/app/.well-known/skills/default/skill.md`. The Nix build uses the full tree (`flake.nix:48 @b3a5588`).
 
 ### 3.3 Text that points at the docs
 
@@ -165,7 +169,8 @@ that `.dockerignore` keeps that folder. The Nix build uses the full tree (`flake
 | `docs_pointer_line` (`crates/maxplayer/src/skill.rs:80 @b3a5588`), used by `--help`, `doctor`, seller first run | website URL, "or run `maxplayer skill`" | ``Docs for agents: run `maxplayer skill show overview` `` |
 | MCP handshake, `post_job`, `collect`, swarm tools, error results (`crates/maxplayer/src/mcp.rs:322-383 @b3a5588`) | "read `<URL>`" | "run `maxplayer skill show buyer-operate` (cannot run it? read `<URL>`)" |
 | `guides` on the first `post_job` result (`crates/maxplayer/src/mcp.rs:181 @b3a5588`) | two URLs | the two keys keep their URLs; two new keys hold the commands |
-| Team reminders (`crates/maxplayer/src/team_reminder.rs:21 @b3a5588`), notes for unrecorded versions in `doctor` and `account status` | `team-setup` URL | the command |
+| `team_create` tool (`crates/maxplayer/src/mcp/team.rs:93 @b3a5588`) and team reminders on MCP (`crates/maxplayer/src/team_reminder.rs:125 @b3a5588`) | `team-setup` URL | the command, then the URL as fallback |
+| The same reminders in the CLI; notes for unrecorded versions (`crates/maxplayer/src/doctor.rs:782 @b3a5588`, `crates/maxplayer/src/skill/versions.rs:485 @b3a5588`) | `team-setup` URL | the command |
 | runsc fix text (`crates/maxplayer-core/src/session.rs:1190-1194 @b3a5588`) | website URL and a GitHub link to `main` | the command and the section heading |
 
 **MCP keeps the URL as a fallback.** Some agents have the MCP server but no shell, and a server started
@@ -177,7 +182,8 @@ comes first because clients cut long descriptions.
 They compare the recorded versions with the embedded index.
 
 - **No network call.** The fetch code goes away, and with it the errors for "index unavailable",
-  "check is off" and "no network client". The JSON field names stay.
+  "check is off" and "no network client". The JSON field names stay. The tests in
+  `crates/maxplayer/tests/account_cli.rs` that serve a fake index move to the embedded one.
 - **The message appears after an update**, which is when the new text applies:
   `maxplayer-team-setup: version 2026-12-23.1 is in this maxplayer (you applied 2026-12-17.1). Run
   maxplayer skill show team-setup, …`
@@ -223,7 +229,7 @@ Each must fail before its change, or when the named fault is put in.
 2. Set `Cargo.toml` to a new stable version without running the script: the version test fails.
 3. Run the script on a release-candidate tree: it refuses and writes nothing.
 4. Change a source page only: `dist` is unchanged and `--check` passes.
-5. Make the tag fetch fail with a network error: `--check` fails. It does not fall back to the source.
+5. Make the tag lookup fail with a network error: `--check` fails. It does not fall back to the source.
 6. Link a site page to a skill that exists only in the source: the link test fails.
 
 **Part B**
