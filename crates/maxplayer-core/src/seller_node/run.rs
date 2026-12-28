@@ -13121,7 +13121,7 @@ impl SellerNodeRunner {
                         // has confirmed that it exited. See
                         // [`seller_git::neutralize_then_push_in_child_off_runtime`].
                         //
-                        // `current_exe`, never a PATH lookup: the seller node runs inside the
+                        // The running binary, never a PATH lookup: the seller node runs inside the
                         // shipped `maxplayer` binary, which dispatches the child subcommand. If that
                         // cannot be resolved there is no killable local phase to be had, so this
                         // delivery FAILS rather than quietly falling back to a push that cannot be
