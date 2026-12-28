@@ -14,9 +14,13 @@ import { fileURLToPath } from "node:url";
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 execFileSync(process.execPath, ["scripts/build.mjs"], { cwd: root });
 
-const legacyIndex = JSON.parse(
-  readFileSync(join(root, ".well-known", "skills", "index.json"), "utf8"),
-);
+// The site serves the latest stable release's skill pages (stable-docs/). Tests of what ships
+// compare dist/ with that copy; tests of what a page says read the source in .well-known/, so a
+// page and its test change in one PR.
+const SOURCE_SKILLS = join(root, ".well-known", "skills");
+const STABLE_SKILLS = join(root, "stable-docs", "skills");
+const sourceIndex = JSON.parse(readFileSync(join(SOURCE_SKILLS, "index.json"), "utf8"));
+const legacyIndex = JSON.parse(readFileSync(join(STABLE_SKILLS, "index.json"), "utf8"));
 const discoveryIndex = JSON.parse(
   readFileSync(join(root, "dist", ".well-known", "agent-skills", "index.json"), "utf8"),
 );
@@ -40,6 +44,16 @@ test("build publishes the RFC v0.2.0 discovery index for every legacy skill", ()
   }
 });
 
+test("every shipped skill page is the stable copy, byte for byte", () => {
+  const files = readdirSync(STABLE_SKILLS, { recursive: true }).filter((f) => f.endsWith(".md") || f.endsWith(".json")).sort();
+  assert.ok(files.length > legacyIndex.skills.length, "one page per index entry, plus the index");
+  const shipped = join(root, "dist", ".well-known", "skills");
+  assert.deepEqual(readdirSync(shipped, { recursive: true }).filter((f) => /\.\w+$/.test(f)).sort(), files);
+  for (const file of files) {
+    assert.deepEqual(readFileSync(join(shipped, file)), readFileSync(join(STABLE_SKILLS, file)), `${file} ships from stable-docs`);
+  }
+});
+
 test("discovery digests are lowercase SHA-256 hashes of the raw artifacts", () => {
   for (const skill of discoveryIndex.skills) {
     const artifactPath = new URL(skill.url).pathname;
@@ -57,12 +71,9 @@ test("discovery digests are lowercase SHA-256 hashes of the raw artifacts", () =
 // its URL, because discovery from this page is top-down. Deriving it means adding a skill
 // to the index is what makes this test demand the link.
 test("the homepage skill links every companion skill the index publishes", () => {
-  const homepage = readFileSync(
-    join(root, ".well-known", "skills", "default", "skill.md"),
-    "utf8",
-  );
+  const homepage = readFileSync(join(SOURCE_SKILLS, "default", "skill.md"), "utf8");
   // The homepage IS the `default` entry; it does not link to itself.
-  const companions = legacyIndex.skills
+  const companions = sourceIndex.skills
     .map(({ name, path }) => {
       const dir = /^\/\.well-known\/skills\/([^/]+)\/skill\.md$/.exec(path)?.[1];
       assert.ok(dir, `${name} has the published skill path shape, got ${path}`);
@@ -83,7 +94,7 @@ test("the homepage skill links every companion skill the index publishes", () =>
 test("the root skill alias is byte-identical to the canonical homepage skill", () => {
   assert.deepEqual(
     readFileSync(join(root, "dist", "skill.md")),
-    readFileSync(join(root, ".well-known", "skills", "default", "skill.md")),
+    readFileSync(join(STABLE_SKILLS, "default", "skill.md")),
   );
 });
 
@@ -433,7 +444,7 @@ test("/mint explains the seller mint with the shared page layout", () => {
   assert.match(mint, /<\/header>\s*<!--[^>]*-->\s*<p class="labs-strip" role="note"><span class="labs-pill">Early preview<\/span>/, "early-preview strip under the nav, like /tokens");
   assert.match(mint, /Are my tokens bitcoin\?<\/summary><p>No\./, "seller tokens are distinguished from bitcoin");
   assert.doesNotMatch(mint, /stopped backups|separate trading home/i, "backups are automatic; trading uses the same home");
-  const skill = readFileSync(join(root, "dist", ".well-known", "skills", "mint-and-trade", "skill.md"), "utf8");
+  const skill = readFileSync(join(SOURCE_SKILLS, "mint-and-trade", "skill.md"), "utf8");
   assert.match(skill, /maxplayer-mint\s+restore/, "the skill restores with the binary, newest backup only");
   assert.match(skill, /usage has no `restore`/, "the skill upgrades a mint binary that predates automatic backups");
 });
@@ -448,7 +459,7 @@ test("Mint's one-line instruction resolves to a shipped, discoverable combined s
   const url = new URL(urls[0]);
   assert.equal(url.origin, "https://www.maxplayer.ai");
   assert.ok(discoveryIndex.skills.some((skill) => skill.url === url.href));
-  const skill = readFileSync(join(root, "dist", url.pathname), "utf8");
+  const skill = readFileSync(join(root, url.pathname), "utf8");
   // The published entry point must hand off to both actual operating manuals.
   for (const path of ["crates/maxplayer-mint/README.md", "crates/maxplayer-trade/skills/maxplayer-trade/SKILL.md"]) {
     assert.ok(skill.includes(`https://github.com/MakePrisms/maxplayerai/blob/main/${path}`));
@@ -582,8 +593,8 @@ test("the /swarm page and bundle name no buyer and no public relay", () => {
   // Item 3 (bob 2026-10-21): the open surfaces stay the member's choice.
   assert.ok(!/keep <code>claim_open_pool<\/code> and <code>accept_open_targeted<\/code> off/.test(page), "no requirement to close them");
   assert.equal([...page.matchAll(/<code>accept_open_targeted<\/code> on or off; they only affect market work from other buyers/g)].length, 1, "the FAQ says on or off");
-  const skill = readFileSync(join(root, "dist", ".well-known", "skills", "swarm-join", "skill.md"), "utf8");
-  assert.ok(!skill.includes(OLD_BUYER), "the shipped skill names no buyer");
+  const skill = readFileSync(join(SOURCE_SKILLS, "swarm-join", "skill.md"), "utf8");
+  assert.ok(!skill.includes(OLD_BUYER), "the join skill names no buyer");
 });
 
 test("/swarm/<naddr> serves the same page, which loads its assets from the site root", () => {
