@@ -1252,6 +1252,35 @@ export class ChatPage {
   /** Why the room is empty (an error), or null; while teams load with no reason, the room is a skeleton. */
   private roomWhy: string | null = null;
 
+  private shared?: File[];
+
+  /** A launch does not authorize sending to the last room. Follow team
+   * switches until the person explicitly adds the images to a draft. */
+  offerShare(files: File[]): void {
+    if (this.stopped) return;
+    this.shared = files;
+    if (this.room) this.renderShare(this.room.channel);
+  }
+
+  private renderShare(channel: string): void {
+    const files = this.shared;
+    if (!files) return;
+    const dismiss = () => {
+      this.shared = undefined;
+      bar.remove();
+    };
+    const bar = this.el("div", { class: "share-offer", role: "status" },
+      files.length ? (files.length === 1 ? "1 shared image" : files.length + " shared images")
+        : "Could not open the share. Try again with up to 4 images (50 MB each).",
+      files.length ? this.el("button", { class: "btn primary", type: "button", onclick: () => {
+        if (this.room?.channel !== channel || this.shared !== files) return;
+        dismiss();
+        this.files.add(channel, files);
+      } }, "Attach here") : null,
+      this.el("button", { class: "btn ghost", type: "button", onclick: dismiss }, "Dismiss"));
+    this.composer.prepend(bar);
+  }
+
   private renderRoom(why: string | null = null): void {
     if (!this.roomEl) return;
     this.roomWhy = why;
@@ -1268,6 +1297,7 @@ export class ChatPage {
       return;
     }
     const channel = this.room.channel;
+    this.renderShare(channel);
     const box = this.el("textarea", { id: "compose", rows: 1, maxlength: String(MAX_TEXT_CHARS * 2), placeholder: this.composePlaceholder(channel), "aria-label": "Message",
       "aria-autocomplete": "list" }) as HTMLTextAreaElement;
     const err = this.el("p", { class: "error", role: "alert", hidden: true });
@@ -1315,13 +1345,29 @@ export class ChatPage {
       ev.preventDefault();
       this.files.add(channel, files as Picked[]);
     });
-    const picker = this.el("input", { type: "file", multiple: true, hidden: true, id: "attach-input", tabindex: "-1" }) as HTMLInputElement;
-    picker.addEventListener("change", () => {
-      const files = [...(picker.files ?? [])];
-      picker.value = "";
-      if (files.length) this.files.add(channel, files as Picked[]);
-    });
-    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: () => picker.click() }, "+");
+    const input = (id: string, accept?: string) => {
+      const picker = this.el("input", { type: "file", multiple: true, hidden: true, id, accept, tabindex: "-1" }) as HTMLInputElement;
+      picker.addEventListener("change", () => {
+        const files = [...(picker.files ?? [])];
+        picker.value = "";
+        if (files.length) this.files.add(channel, files);
+      });
+      return picker;
+    };
+    const picker = input("attach-input");
+    const photos = input("attach-media", "image/*,video/*");
+    const choose = () => {
+      if (!this.env.doc.defaultView?.matchMedia("(pointer: coarse), (max-width: 700px)").matches) return picker.click();
+      const dialog = this.el("dialog", { class: "create-team attach-options", "aria-label": "Attach files" }) as HTMLDialogElement;
+      const option = (label: string, target?: HTMLInputElement) => this.el("button", {
+        type: "button", class: "btn", onclick: () => { dialog.close(); target?.click(); },
+      }, label);
+      dialog.append(option("Photos and videos", photos), option("Browse files", picker), option("Cancel"));
+      dialog.onclose = () => dialog.remove();
+      this.composer.append(dialog);
+      dialog.showModal();
+    };
+    const clip = this.el("button", { type: "button", class: "btn ghost attach", "aria-label": "Attach files", title: "Attach files (images, videos, files)", onclick: choose }, "+");
     box.addEventListener("keydown", (ev) => {
       const k = ev as KeyboardEvent;
       if (mentions.key(k)) return;
@@ -1335,7 +1381,7 @@ export class ChatPage {
     this.composer.appendChild(this.el("form", { class: "send", onsubmit: (ev) => {
       ev.preventDefault();
       send();
-    } }, clip, picker, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" })));
+    } }, clip, picker, photos, box, this.el("button", { type: "submit", class: "btn primary", id: "send-button" })));
     this.composer.appendChild(err);
     this.refreshSend(channel);
     this.env.doc.title = this.teamLabel(this.teams.find((t) => t.channel === channel), channel) + " · Maxplayer chat";
@@ -1888,6 +1934,7 @@ export class ChatPage {
   stop(): void {
     this.env.doc.defaultView?.removeEventListener("online", this.resumeStart);
     this.stopped = true;
+    this.shared = undefined;
     this.push?.stop();
     const viewport = this.env.doc.defaultView?.visualViewport;
     viewport?.removeEventListener("resize", this.fitViewport);

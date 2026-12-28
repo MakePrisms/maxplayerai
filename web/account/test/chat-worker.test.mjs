@@ -65,3 +65,44 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   await click(first.data);
   assert.equal(opened.at(-1), origin + "/chat");
 });
+
+test("share target redirects locally and releases images once to chat only", async () => {
+  const { readFileSync } = await import("node:fs");
+  const target = JSON.parse(readFileSync("public/manifest.webmanifest", "utf8")).share_target;
+  assert.equal(target.method, "POST");
+  assert.equal(target.enctype, "multipart/form-data");
+  assert.deepEqual(target.params.files[0].accept, ["image/*"]);
+  const origin = "https://app.maxplayer.ai", handlers = {};
+  const { outputFiles } = await build({
+    entryPoints: ["scripts/chat-worker.js"], bundle: true, write: false,
+    define: { __CHAT_SHELL__: '{"version":"a","files":{}}' },
+  });
+  runInNewContext(outputFiles[0].text, {
+    URL, File, Response, crypto, setTimeout, clearTimeout, TextEncoder,
+    self: { location: { origin }, addEventListener: (key, cb) => { handlers[key] = cb; } },
+  });
+  async function share(type) {
+    const body = new FormData();
+    body.append(target.params.files[0].name, new File(["photo"], "private.png", { type }));
+    const request = new Request(origin + target.action, { method: target.method, body });
+    let response, lifetime;
+    handlers.fetch({ request, respondWith: p => { response = p; }, waitUntil: p => { lifetime = p; } });
+    const reply = await response;
+    assert.equal(reply.status, 303);
+    const location = reply.headers.get("Location");
+    assert.ok(location.startsWith(origin + "/chat#share="));
+    return { id: location.split("=")[1], lifetime };
+  }
+  const { id, lifetime } = await share("image/png");
+  assert.match(id, /^[a-f0-9-]{36}$/);
+  const take = url => {
+    let files;
+    handlers.message({ data: { type: "take-share", id }, source: { url }, ports: [{ postMessage: f => { files = f; } }] });
+    return files;
+  };
+  assert.equal(take(origin + "/"), undefined);
+  assert.equal(await take(origin + "/chat")[0].text(), "photo");
+  await lifetime;
+  assert.equal(take(origin + "/chat").length, 0);
+  assert.equal((await share("application/pdf")).id, "failed");
+});
