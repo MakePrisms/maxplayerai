@@ -1,11 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Window as TestWindow } from "happy-dom";
-import { installButton, registerChatWorker } from "../src/pwa.ts";
+import { installControls, registerChatWorker } from "../src/pwa.ts";
 
 test("install waits for browser support and a separate confirmation after backup guidance", () => {
   const win = new TestWindow();
-  const button = installButton(win as unknown as Window);
+  const { button } = installControls(win as unknown as Window);
   win.document.body.appendChild(button as never);
   assert.ok(button.hidden);
   let prompts = 0;
@@ -32,7 +32,7 @@ test("install waits for browser support and a separate confirmation after backup
 test("iPhone gets manual steps, not a dead Install confirmation", () => {
   const win = new TestWindow();
   Object.defineProperty(win.navigator, "userAgent", { value: "iPhone" });
-  const button = installButton(win as unknown as Window);
+  const { button } = installControls(win as unknown as Window);
   assert.ok(!button.hidden);
   button.click();
   const dialog = win.document.querySelector("dialog")!;
@@ -107,16 +107,71 @@ test("Later defers until foreground; reload waits for activation", async () => {
 test("non-Safari iPhone users get an explicit handoff", () => {
   const win = new TestWindow();
   Object.defineProperty(win.navigator, "userAgent", { value: "iPhone CriOS/120" });
-  installButton(win as unknown as Window).click();
+  installControls(win as unknown as Window).button.click();
   assert.match(win.document.querySelector("dialog")!.textContent, /Open this page in Safari first/);
 });
 
 test("Mac Safari shows only the Dock instructions", () => {
   const win = new TestWindow();
   Object.defineProperty(win.navigator, "userAgent", { value: "Macintosh Version/18.0 Safari/605.1.15" });
-  installButton(win as unknown as Window).click();
+  installControls(win as unknown as Window).button.click();
   const dialog = win.document.querySelector("dialog")!;
   assert.match(dialog.textContent, /File → Add to Dock/);
   assert.doesNotMatch(dialog.textContent, /Home Screen|iPhone|iPad/);
   assert.ok(dialog.querySelector("button:last-child")!.hasAttribute("hidden"));
+});
+
+test("dismiss the mobile tip across visits without losing the Teams install guide", () => {
+  const win = new TestWindow();
+  Object.defineProperty(win.navigator, "userAgent", { value: "iPhone" });
+  const { tip } = installControls(win as unknown as Window);
+  assert.ok(tip && !tip.hidden);
+  tip.querySelectorAll("button")[1]!.click();
+  assert.ok(tip.hidden);
+  assert.ok(!win.document.querySelector("dialog")!.open);
+  const next = new TestWindow();
+  Object.defineProperty(next.navigator, "userAgent", { value: "iPhone" });
+  Object.defineProperty(next, "localStorage", { value: win.localStorage });
+  const controls = installControls(next as unknown as Window);
+  assert.ok(controls.tip?.hidden);
+  controls.button.click();
+  assert.ok(next.document.querySelector("dialog")!.open);
+});
+
+test("Android tip opens manual instructions without browser support or storage", async () => {
+  const win = new TestWindow();
+  Object.defineProperty(win.navigator, "userAgent", { value: "Android" });
+  Object.defineProperty(win, "localStorage", { get() { throw new Error("blocked"); } });
+  const { button, tip } = installControls(win as unknown as Window);
+  assert.ok(tip && !tip.hidden && !button.hidden);
+  tip.querySelector("button")!.click();
+  const dialog = win.document.querySelector("dialog")!;
+  assert.ok(dialog.open);
+  assert.match(dialog.textContent, /Chrome.*Add to Home screen.*Install/);
+  assert.ok(dialog.querySelector("button:last-child")!.hasAttribute("hidden"));
+  const closed = new Promise(resolve => dialog.addEventListener("close", resolve));
+  dialog.querySelector("button")!.click();
+  await closed;
+  assert.ok(tip.hidden);
+  assert.ok(!button.hidden);
+});
+
+test("Android keeps manual instructions after a one-use native prompt", () => {
+  const win = new TestWindow();
+  Object.defineProperty(win.navigator, "userAgent", { value: "Android" });
+  const { button, tip } = installControls(win as unknown as Window);
+  let prompts = 0;
+  win.dispatchEvent(Object.assign(new win.Event("beforeinstallprompt"), {
+    prompt: async () => { prompts++; },
+  }));
+  tip!.querySelector("button")!.click();
+  const dialog = win.document.querySelector("dialog")!;
+  assert.equal(prompts, 0);
+  dialog.querySelectorAll("button")[1]!.click();
+  assert.equal(prompts, 1);
+  assert.ok(!button.hidden);
+  button.click();
+  assert.ok(!dialog.querySelector(".install-steps")!.hasAttribute("hidden"));
+  win.dispatchEvent(new win.Event("appinstalled"));
+  assert.ok(tip!.hidden && button.hidden && !dialog.open);
 });
