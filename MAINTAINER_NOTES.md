@@ -11,6 +11,19 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc8
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc7: team inbox `--keep` and `--ack` (#1743), seller push after an upgrade
+  (#1744), buyer log writes (#1630). #1744 was not tested with a live seller upgraded during a job.
+- Relay: `relay-v38` on the same commit carries message previews in chat notifications (#1750). It
+  adds migration 100037 (one new column on `web_push_devices`, default off). Rehearse it as
+  `docs/DEPLOYMENT.md` describes, then run `maxplayer-deploy relay-v38 --migrations-rehearsed`.
+  The client upgrade does not need this deploy.
+- The skill pages can tell agents to use `--keep` only after a release has it.
+
 ## v0.8.7-rc7
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
