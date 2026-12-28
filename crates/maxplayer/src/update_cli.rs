@@ -9,18 +9,19 @@
 //! - Only a NEWER stable release is installed. GitHub's `releases/latest` never names a pre-release,
 //!   and an rc build ahead of it is left alone.
 //! - An install another tool owns is not touched: npm and nix get the command to run instead.
+//! - `maxplayer update auto on` lets a running daemon do this ([`crate::auto_update`]).
 //! - Nothing is restarted. A running daemon keeps the old file's inode until the user restarts it.
 
-use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use maxplayer_core::home;
 
 use crate::mint_cli::{
-    CommitError, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, RELEASE_DOWNLOAD_BASE, Source,
-    VERSION, fetch_verify_commit, fingerprint, installed_exe, latest_release, mint_is_older_than,
-    release_platform, remove_stale_stages, shell_quote, stamp_after,
+    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product,
+    RELEASE_DOWNLOAD_BASE, Source, VERSION, fetch_verify_commit, fingerprint, installed_exe,
+    latest_release, mint_is_older_than, release_platform, remove_stale_stages, shell_quote,
+    stamp_after,
 };
 
 const SUCCESS: i32 = 0;
@@ -35,6 +36,7 @@ fn write_usage(out: &mut dyn Write) {
         out,
         "Usage:\n\
          \x20 maxplayer update [--from <url>]\n\
+         \x20 maxplayer update auto [on|off] [--home <dir>]\n\
          \n\
          Replaces this maxplayer binary with the latest stable release for this platform. The\n\
          download is checked against the release's SHA256SUMS and must report the release's version\n\
@@ -45,6 +47,10 @@ fn write_usage(out: &mut dyn Write) {
          restart it, and `maxplayer doctor` names each one that still does.\n\
          \n\
          An npm or nix install is not changed; the command to update it is printed instead.\n\
+         \n\
+         auto: with `on`, a running buyer or seller daemon checks a few times a day and installs newer\n\
+         stable releases the same way (`auto_update` in config.toml, off by default). You still\n\
+         restart the daemon yourself. Without on or off: the setting and the last check.\n\
          \n\
          --from: download from this release directory instead of\n\
          \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://).\n\
@@ -57,6 +63,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     if crate::cli::is_help_request(args) {
         write_usage(out);
         return SUCCESS;
+    }
+    if args.first().map(String::as_str) == Some("auto") {
+        return match parse_auto(&args[1..]) {
+            Ok((set, home)) => crate::auto_update::command(set, home, out, err),
+            Err(message) => {
+                let _ = writeln!(err, "{message}");
+                write_usage(err);
+                USAGE_ERROR
+            }
+        };
     }
     let from = match args {
         [] => None,
@@ -79,6 +95,23 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             RUNTIME_ERROR
         }
     }
+}
+
+/// `[on|off] [--home <dir>]`: `Some(true|false)` sets, `None` prints.
+fn parse_auto(args: &[String]) -> Result<(Option<bool>, Option<PathBuf>), String> {
+    let (mut set, mut home) = (None, None);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "on" if set.is_none() => set = Some(true),
+            "off" if set.is_none() => set = Some(false),
+            "--home" if home.is_none() => {
+                home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?));
+            }
+            other => return Err(format!("update auto takes on or off (once), not {other}")),
+        }
+    }
+    Ok((set, home))
 }
 
 fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
@@ -105,9 +138,49 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
             ));
         }
     };
-    if let Some(how) = owned_by_another_tool(&target) {
+    let (line, warnings) = install_release(&target, before, version, VERSION, from, out)?;
+    // The binary is in place from here on: what follows can warn, never undo it.
+    for warning in warnings {
+        let _ = writeln!(err, "warning: {warning}");
+    }
+    let _ = writeln!(
+        out,
+        "Updated {} from {BIN} {VERSION} to {line}.\n\
+         Release notes: {}",
+        target.display(),
+        release_notes_url(version)
+    );
+    let running = home::default_home_dir()
+        .map(|root| crate::doctor::running_daemons(&root))
+        .unwrap_or_default();
+    let _ = writeln!(out, "{}", restart_note(&running));
+    if mint_is_older_than(version) {
+        let _ = writeln!(out, "{MINT_REMINDER}");
+    }
+    Ok(())
+}
+
+pub(crate) const MINT_REMINDER: &str = "maxplayer-mint is version-locked to maxplayer: run \
+     `maxplayer mint upgrade`, then restart the mint.";
+
+pub(crate) fn release_notes_url(version: &str) -> String {
+    format!("https://github.com/MakePrisms/maxplayerai/releases/tag/v{version}")
+}
+
+/// Put release `version` at `target`, which reports `installed` and looked like `before` when the
+/// caller decided to replace it. Returns the new version line and non-fatal warnings; on any error
+/// the installed binary is unchanged.
+pub(crate) fn install_release(
+    target: &Path,
+    before: Option<Fingerprint>,
+    version: &str,
+    installed: &str,
+    from: Option<Source>,
+    out: &mut dyn Write,
+) -> Result<(String, Vec<String>), String> {
+    if let Some(how) = owned_by_another_tool(target) {
         return Err(format!(
-            "maxplayer {version} is available (you have {VERSION}), but {how}. Nothing was changed."
+            "maxplayer {version} is available (you have {installed}), but {how}. Nothing was changed."
         ));
     }
     let platform = release_platform().ok_or_else(|| {
@@ -123,10 +196,10 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
     // Before the download, not after it: the new file is staged next to the old one.
     if !writable(bin_dir) {
         return Err(format!(
-            "this user cannot write to {}, where maxplayer {VERSION} is installed; run `{} update` \
+            "this user cannot write to {}, where maxplayer {installed} is installed; run `{} update` \
              as the user who installed it. Nothing was changed.",
             bin_dir.display(),
-            shell_quote(&target)
+            shell_quote(target)
         ));
     }
 
@@ -142,7 +215,7 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
         expected: format!("`{BIN} {version} (<commit>)` release line"),
     };
     let unchanged = || {
-        if fingerprint(&target) == before {
+        if fingerprint(target) == before {
             Ok(())
         } else {
             Err(format!(
@@ -152,35 +225,13 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
             ))
         }
     };
-    let (line, warnings) = fetch_verify_commit(
-        &product, &source, platform, bin_dir, &target, true, &unchanged, out,
+    fetch_verify_commit(
+        &product, &source, platform, bin_dir, target, true, &unchanged, out,
     )
     .map_err(|e| match e {
         CommitError::Exists => format!("could not replace {}", target.display()),
         CommitError::Other(message) => message,
-    })?;
-    // The binary is in place from here on: what follows can warn, never undo it.
-    for warning in warnings {
-        let _ = writeln!(err, "warning: {warning}");
-    }
-    let _ = writeln!(
-        out,
-        "Updated {} from {BIN} {VERSION} to {line}.\n\
-         Release notes: https://github.com/MakePrisms/maxplayerai/releases/tag/v{version}",
-        target.display()
-    );
-    let running = home::default_home_dir()
-        .map(|root| crate::doctor::running_daemons(&root))
-        .unwrap_or_default();
-    let _ = writeln!(out, "{}", restart_note(&running));
-    if mint_is_older_than(version) {
-        let _ = writeln!(
-            out,
-            "maxplayer-mint is version-locked to maxplayer: run `maxplayer mint upgrade`, then \
-             restart the mint."
-        );
-    }
-    Ok(())
+    })
 }
 
 /// Exactly the line a released `maxplayer` prints: `maxplayer <version> (<40-hex commit>)`, as
@@ -191,7 +242,7 @@ fn is_release_line(line: &str, version: &str) -> bool {
 
 /// How to update an install whose files belong to another tool: replacing them behind its back
 /// would leave it describing a version that is no longer there (npm), or is not possible (nix).
-fn owned_by_another_tool(target: &Path) -> Option<String> {
+pub(crate) fn owned_by_another_tool(target: &Path) -> Option<String> {
     match crate::report::payload::install_kind(target, false) {
         "npm" => Some(format!("npm installed it: run `{NPM_UPDATE}`")),
         "nix" => Some(format!(

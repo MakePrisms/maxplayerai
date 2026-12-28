@@ -6,7 +6,8 @@
 use std::fs;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
@@ -325,4 +326,223 @@ fn a_directory_this_user_cannot_write_is_refused_before_the_download() {
     assert!(err.contains("cannot write to"), "{err}");
     assert!(!out.contains("Downloading"), "{out}");
     w.assert_untouched();
+}
+
+// ── automatic updates: the same release, installed by a running daemon ───────────────────────
+
+/// A buyer daemon run from the installed binary of a [`World`], looking for a release every second.
+struct Daemon<'a> {
+    world: &'a World,
+    /// Short, unlike `world`'s directory: the daemon's socket path has a length limit.
+    home: tempfile::TempDir,
+    child: Option<Child>,
+}
+
+impl<'a> Daemon<'a> {
+    /// Bootstraps a home whose config.toml gets `config` on top, without starting anything.
+    fn home(world: &'a World, config: &str) -> Self {
+        let daemon = Self {
+            world,
+            home: tempfile::Builder::new().prefix("mpau").tempdir().unwrap(),
+            child: None,
+        };
+        let (code, out) = daemon.run(&["trade", "recover"]);
+        assert_eq!(code, 0, "{out}");
+        let path = daemon.home.path().join("config.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{config}\n{text}")).unwrap();
+        daemon
+    }
+
+    fn command(&self, exe: &Path) -> Command {
+        let mut cmd = Command::new(exe);
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("MAXPLAYER_") {
+                cmd.env_remove(key);
+            }
+        }
+        let file = |name: &str| format!("file://{}", self.world.path(name).display());
+        cmd.env("MAXPLAYER_RELEASES_LATEST_URL", file("latest.json"))
+            .env("MAXPLAYER_AUTO_UPDATE_FROM", file("release"))
+            .env("MAXPLAYER_AUTO_UPDATE_POLL_SECS", "1")
+            .env("MAXPLAYER_RELAY_URL", "ws://127.0.0.1:9")
+            .env("MAXPLAYER_HOME", self.home.path())
+            .env("HOME", self.world.tmp.path())
+            .env("PATH", "/usr/bin:/bin")
+            .stdin(Stdio::null());
+        cmd
+    }
+
+    /// `maxplayer <args>` of the version under test on this home: exit code, stdout and stderr.
+    fn run(&self, args: &[&str]) -> (i32, String) {
+        let output = self
+            .command(Path::new(env!("CARGO_BIN_EXE_maxplayer")))
+            .args(args)
+            .output()
+            .unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (
+            output.status.code().unwrap_or(-1),
+            String::from_utf8(text).unwrap(),
+        )
+    }
+
+    fn serve(mut self) -> Self {
+        let log = fs::File::create(self.home.path().join("log")).unwrap();
+        let child = self
+            .command(&self.world.exe)
+            .args(["buyer", "serve"])
+            .stdout(Stdio::null())
+            .stderr(log)
+            .spawn()
+            .unwrap();
+        self.child = Some(child);
+        self
+    }
+
+    fn log(&self) -> String {
+        fs::read_to_string(self.home.path().join("log")).unwrap()
+    }
+
+    fn wait_for(&mut self, text: &str) {
+        let start = Instant::now();
+        while !self.log().contains(text) {
+            let exited = self.child.as_mut().unwrap().try_wait().unwrap();
+            assert!(
+                exited.is_none(),
+                "daemon exited: {exited:?}\n{}",
+                self.log()
+            );
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "never logged {text:?}:\n{}",
+                self.log()
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
+
+impl Drop for Daemon<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = &mut self.child {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// Off by default; turned on and off again under a running daemon, which keeps running throughout.
+#[test]
+fn a_daemon_installs_a_release_only_while_it_is_turned_on() {
+    let w = World::new();
+    w.publish_good();
+    let mut daemon = Daemon::home(&w, "").serve();
+    std::thread::sleep(Duration::from_secs(4));
+    assert!(!daemon.log().contains("auto update"), "{}", daemon.log());
+    w.assert_untouched();
+    let (_, out) = daemon.run(&["update", "auto"]);
+    assert_eq!(out.trim(), "automatic updates: off");
+
+    let (code, out) = daemon.run(&["update", "auto", "on"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(out.contains("automatic updates: on"), "{out}");
+    daemon.wait_for(&format!("installed maxplayer {NEW} at "));
+    let (_, version, _) = w.run(&w.exe, &["--version"]);
+    assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
+    w.assert_no_leftovers();
+    assert!(
+        daemon
+            .log()
+            .contains(&format!("This daemon keeps running {VERSION} until"))
+    );
+
+    // The next check looks at the installed file, not at the version that is still running: nothing
+    // is downloaded again.
+    fs::remove_dir_all(w.path("release")).unwrap();
+    daemon.wait_for(&format!("maxplayer {NEW} is installed. This daemon keeps"));
+    let (_, out) = daemon.run(&["update", "auto"]);
+    assert!(out.contains("last check (0 min ago)"), "{out}");
+    assert!(
+        out.contains(&format!("maxplayer {NEW} is installed")),
+        "{out}"
+    );
+
+    let (code, out) = daemon.run(&["update", "auto", "off"]);
+    assert_eq!(code, 0, "{out}");
+    std::thread::sleep(Duration::from_secs(2));
+    let before = daemon.log();
+    w.latest("v999.0.1");
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(daemon.log(), before, "checked while off");
+}
+
+/// Each is refused by the updater itself, without a doctor in front of it.
+#[test]
+fn a_daemon_leaves_its_binary_alone_when_it_must() {
+    let release = format!("maxplayer {NEW} ({COMMIT})");
+    let bad = "a".repeat(64);
+    let image = "[sandbox]\nmode = \"docker\"\nimage = \"my/image:1\"\n";
+    for (tag, digest, sandbox, logged) in [
+        (NEW, Some(bad.as_str()), "", "does not match the release"),
+        ("999.0.0-rc1", None, "", "is a pre-release; nothing"),
+        ("0.0.1", None, "", "is up to date (latest release: 0.0.1)"),
+        (
+            NEW,
+            None,
+            image,
+            "refused: [sandbox] image = \"my/image:1\"",
+        ),
+    ] {
+        let w = World::new();
+        w.publish(&release, digest);
+        w.latest(&format!("v{tag}"));
+        let mut daemon = Daemon::home(&w, "auto_update = true");
+        let config = daemon.home.path().join("config.toml");
+        let text = fs::read_to_string(&config).unwrap();
+        fs::write(&config, format!("{text}\n{sandbox}")).unwrap();
+        daemon = daemon.serve();
+        daemon.wait_for(logged);
+        std::thread::sleep(Duration::from_millis(1500));
+        w.assert_untouched();
+        assert_eq!(daemon.log().matches(logged).count(), 1, "logged once");
+    }
+}
+
+#[test]
+fn an_npm_install_is_only_told_about_a_release_by_its_daemon() {
+    let w = World::installed_at("lib/node_modules/@maxplayer/cli/bin");
+    w.publish_good();
+    let mut daemon = Daemon::home(&w, "auto_update = true").serve();
+    daemon.wait_for("npm install -g maxplayer@latest");
+    w.assert_untouched();
+}
+
+/// `doctor` fails, which is what stops `seller serve`, and the command does not set it.
+#[test]
+fn a_custom_sandbox_image_and_automatic_updates_exclude_each_other() {
+    let w = World::new();
+    let daemon = Daemon::home(&w, "");
+    let config = daemon.home.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let image = "[sandbox]\nmode = \"docker\"\nimage = \"my/image:1\"\n";
+    fs::write(&config, format!("{text}\n{image}")).unwrap();
+    let row = || {
+        let (_, out) = daemon.run(&["doctor", "--offline"]);
+        let mut rows = out.lines().filter(|line| line.contains(" auto update — "));
+        let row = rows.next().expect("an auto update row").to_owned();
+        assert_eq!(rows.next(), None, "one row");
+        row
+    };
+    assert!(row().starts_with("PASS"), "{}", row());
+
+    let (code, out) = daemon.run(&["update", "auto", "on"]);
+    assert_eq!(code, 2, "{out}");
+    assert!(out.contains("were not turned on"), "{out}");
+    assert!(!fs::read_to_string(&config).unwrap().contains("auto_update"));
+
+    fs::write(&config, format!("auto_update = true\n{text}\n{image}")).unwrap();
+    assert!(row().starts_with("FAIL"), "{}", row());
+    fs::write(&config, format!("auto_update = true\n{text}")).unwrap();
+    assert!(row().starts_with("PASS"), "{}", row());
 }
