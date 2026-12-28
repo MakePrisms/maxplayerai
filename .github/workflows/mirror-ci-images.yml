@@ -6,16 +6,15 @@ name: Mirror CI images
 # exceeded" from ECR Public, token throttling from Docker Hub). CI pulls this copy with its own
 # GITHUB_TOKEN instead.
 #
-# Only this workflow talks to the public registries. If every source refuses, the run fails and the
-# previous copy stays in place, so CI keeps working on it. The monthly run picks up Postgres 17
-# minor releases. linux/amd64 only: that is what the CI job runs on.
+# The version is pinned, and a published version is never overwritten. To change it, set VERSION here
+# and the image tag in ci.yml in the same pull request. The push copies the new version from that
+# branch; if the CI job starts before the copy is there, rerun it. linux/amd64 only: that is what
+# the CI job runs on.
 
 on:
-  schedule:
-    - cron: '17 5 3 * *'
   workflow_dispatch:
   push:
-    branches: [main]
+    branches: ['**']
     paths: ['.github/workflows/mirror-ci-images.yml']
 
 permissions:
@@ -27,41 +26,53 @@ concurrency:
 
 jobs:
   postgres:
-    name: Mirror postgres:17
+    name: Mirror postgres
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
     env:
-      TARGET: ghcr.io/makeprisms/ci-postgres:17
+      VERSION: '17.12'
+      IMAGE: ghcr.io/makeprisms/ci-postgres
     steps:
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+
+      - name: Check whether this version is already published
+        id: existing
+        run: |
+          if docker manifest inspect "$IMAGE:$VERSION" > /dev/null; then
+            echo "$IMAGE:$VERSION is already published; nothing to copy"
+            echo "found=true" >> "$GITHUB_OUTPUT"
+          fi
+
       # All three serve the same Docker Official Image.
       - name: Pull from the first source that answers
+        if: steps.existing.outputs.found != 'true'
         run: |
           set -euo pipefail
           for source in \
-            mirror.gcr.io/library/postgres:17 \
-            public.ecr.aws/docker/library/postgres:17 \
-            docker.io/library/postgres:17
+            "mirror.gcr.io/library/postgres:$VERSION" \
+            "public.ecr.aws/docker/library/postgres:$VERSION" \
+            "docker.io/library/postgres:$VERSION"
           do
             if docker pull --platform linux/amd64 "$source"; then
-              docker tag "$source" "$TARGET"
+              docker tag "$source" "$IMAGE:$VERSION"
               docker image inspect --format 'source: {{join .RepoDigests " "}}' "$source" >> "$GITHUB_STEP_SUMMARY"
               exit 0
             fi
             echo "::warning::could not pull $source"
           done
-          echo "no source served postgres:17; the existing copy is unchanged" >&2
+          echo "no source served postgres:$VERSION" >&2
           exit 1
 
-      - name: Check that it is Postgres 17
-        run: docker run --rm "$TARGET" postgres --version | grep -E '^postgres \(PostgreSQL\) 17\.'
+      - name: Check the version
+        if: steps.existing.outputs.found != 'true'
+        run: docker run --rm "$IMAGE:$VERSION" postgres --version | grep -F "postgres (PostgreSQL) $VERSION "
 
       - name: Push to GHCR
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_ACTOR: ${{ github.actor }}
-        run: |
-          set -euo pipefail
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
-          docker push "$TARGET"
+        if: steps.existing.outputs.found != 'true'
+        run: docker push "$IMAGE:$VERSION"
