@@ -6,10 +6,12 @@ import { announceChange, capability, drainPush, PUSH_CHANNEL, PUSH_PATH, pushLoc
 type Mode = "mentions" | "all" | "muted";
 interface Settings {
   revision: number;
+  previews?: boolean;
   default_mode?: Mode; // Absent on older relays.
   modes: Record<string, Mode>;
 }
 interface PublicKey {
+  previews?: boolean;
   enabled: boolean;
   key: string;
   key_id: string;
@@ -94,7 +96,7 @@ function failureNote(error: unknown): string {
   return "Could not complete notification setup. Check your connection and retry.";
 }
 
-export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistration, key: PublicKey, client: string): Promise<Binding & Settings> {
+export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistration, key: PublicKey, client: string, previews = true): Promise<Binding & Settings> {
   const installation = crypto.randomUUID();
   const pending = { installation, client, expires: Date.now() + 300000 };
   const owns = () => pushState(indexedDB, s => s.pending?.installation === installation && s.epoch === ctx.epoch);
@@ -127,7 +129,7 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     const { endpoint, keys } = sub.toJSON();
     if (!endpoint || !keys?.p256dh || !keys.auth) throw new Error();
     const { generation } = await request<{ generation: string }>("register", ctx.signer, ctx.relay, {
-      installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, all_messages: true, teams: ctx.teams().slice(0, 256),
+      installation, endpoint, p256dh: keys.p256dh, auth: keys.auth, key_id: key.key_id, all_messages: true, previews: key.previews === true && previews, teams: ctx.teams().slice(0, 256),
     });
     // A push can arrive before /register returns or while the app is
     // suspended. Only poll during this attempt; never poll the network.
@@ -154,6 +156,7 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     const binding: Binding = {
       generation, owner: ctx.signer.pubkey, token: result.token, focus_token: result.focus_token,
       fingerprint: fingerprint(sub, key), key_id: key.key_id,
+      previewSetting: { revision: result.revision, enabled: result.previews === true },
     };
     const accepted = await pushState(indexedDB, s => {
       if (s.pending?.installation !== installation || s.epoch !== ctx.epoch || Notification.permission !== "granted") {
@@ -166,7 +169,7 @@ export async function registerPush(ctx: PushContext, reg: ServiceWorkerRegistrat
     });
     if (!accepted) throw new Error();
     announceChange();
-    return { ...binding, revision: result.revision, default_mode: result.default_mode, modes: result.modes };
+    return { ...binding, revision: result.revision, previews: result.previews, default_mode: result.default_mode, modes: result.modes };
   } catch (error) {
     await pushState(indexedDB, s => { if (s.pending?.installation === installation) retire(s); });
     void drainPush(indexedDB).catch(() => {});
@@ -208,6 +211,7 @@ export class ChatPush {
   private reg?: ServiceWorkerRegistration;
   private key?: PublicKey;
   private client = "";
+  private initialPreviews = true;
   private binding?: Binding;
   private settings?: Settings;
   private unsaved?: { team: string; mode: Mode; initial: boolean };
@@ -359,7 +363,7 @@ export class ChatPush {
       return;
     }
     try {
-      this.settings = await this.post("settings");
+      this.settings = await this.updateSettings();
     } catch (error) {
       if (!(error instanceof HttpError) || ![404, 410].includes(error.status)) throw error;
       await this.disable();
@@ -367,8 +371,20 @@ export class ChatPush {
     }
   };
 
-  private post<T>(path: string, data: object = {}): Promise<T> {
-    return request<T>(path, this.ctx.signer, this.ctx.relay, { generation: this.binding!.generation, ...data });
+  private async updateSettings(data: object = {}): Promise<Settings> {
+    const generation = this.binding!.generation;
+    const result = await request<Settings>("settings", this.ctx.signer, this.ctx.relay, { generation, ...data });
+    // A queued push can arrive after opt-out. Keep the worker's gate on the
+    // binding, and ignore late settings responses from another tab.
+    if (typeof result.previews === "boolean" && Number.isSafeInteger(result.revision)) {
+      const { previews: enabled, revision } = result;
+      await pushState(indexedDB, s => {
+        if (s.active?.generation === generation && (s.active.previewSetting?.revision ?? -1) < revision) {
+          s.active.previewSetting = { revision, enabled };
+        }
+      });
+    }
+    return result;
   }
 
   private disable = async () => {
@@ -393,7 +409,7 @@ export class ChatPush {
     // Synchronous path from the click to requestPermission (Safari user activation).
     if (Notification.permission === "default" && await Notification.requestPermission() !== "granted") return;
     if (Notification.permission !== "granted") return;
-    const result = await registerPush(this.ctx, this.reg!, this.key!, this.client);
+    const result = await registerPush(this.ctx, this.reg!, this.key!, this.client, this.initialPreviews);
     this.binding = this.settings = result;
     // Include overflow beyond the relay's 256-team limit and teams opened
     // during confirmation. Never overwrite an existing mode.
@@ -429,7 +445,7 @@ export class ChatPush {
     try {
       // A join on another device may have seeded this team since our last read.
       if (initial && this.settings!.default_mode) {
-        this.settings = await this.post<Settings>("settings");
+        this.settings = await this.updateSettings();
         if (this.settings.modes[team]) {
           this.unsaved = undefined;
           return;
@@ -437,10 +453,10 @@ export class ChatPush {
       }
       const revision = this.settings!.revision;
       if (!Number.isSafeInteger(revision)) throw new Error();
-      this.settings = await this.post("settings", { team, mode: initial ? this.settings!.default_mode ?? mode : mode, revision });
+      this.settings = await this.updateSettings({ team, mode: initial ? this.settings!.default_mode ?? mode : mode, revision });
     } catch (error) {
       if (!(error instanceof HttpError) || error.status !== 409) throw error;
-      this.settings = await this.post<Settings>("settings");
+      this.settings = await this.updateSettings();
       // Never overwrite another tab's mute with an automatic default.
       if (!this.settings.modes[team] || (!initial && this.settings.modes[team] !== mode)) throw error;
     }
@@ -449,17 +465,19 @@ export class ChatPush {
   };
 
   private refreshDefaults = async () => {
-    this.settings = await this.post("settings");
+    this.settings = await this.updateSettings();
     this.note = "Settings refreshed. Check them before applying again.";
   };
 
-  private async saveDefault(change: { default_mode: Mode } | { apply_all: true }): Promise<void> {
+  private async savePreference(change: { default_mode: Mode } | { apply_all: true } | { previews: boolean }): Promise<void> {
     const revision = this.settings!.revision;
     try {
-      const saved = await this.post<Settings>("settings", { ...change, revision });
+      const saved = await this.updateSettings({ ...change, revision });
       if (!saved.default_mode || saved.revision !== revision + 1) throw new Error();
+      if ("previews" in change && saved.previews !== change.previews) throw new Error();
       this.settings = saved;
-      this.note = "apply_all" in change ? "Default applied to all teams on this device." : "Default saved for new teams.";
+      this.note = "previews" in change ? (saved.previews ? "Message previews on." : "Message previews off.") :
+        "apply_all" in change ? "Default applied to all teams on this device." : "Default saved for new teams.";
     } catch (error) {
       // A lost response may mean the change already committed. Never replay
       // a bulk overwrite against a newer revision, even on an explicit retry.
@@ -469,6 +487,16 @@ export class ChatPush {
       this.note = "Could not verify the change. Retry to reload settings.";
       this.retry = this.refreshDefaults;
     }
+  }
+
+  private previewPicker(enabled: boolean, change: (enabled: boolean) => void): void {
+    const select = h(document, "select", { disabled: this.busy || !!this.unsaved },
+      h(document, "option", { value: "off" }, "Off"),
+      h(document, "option", { value: "on" }, "On"));
+    select.value = enabled ? "on" : "off";
+    select.onchange = () => change(select.value === "on");
+    this.dialog.append(h(document, "label", { class: "push-team" }, "Message previews", select),
+      h(document, "p", {}, "When previews are on, the team, sender and message can appear on your lock screen."));
   }
 
   private picker(label: string, saved: Mode | undefined, change: (mode: Mode) => void): void {
@@ -526,9 +554,7 @@ export class ChatPush {
         h(document, "button", { class: "push-close", type: "button", "aria-label": "Close", onclick: () => this.dialog.close() }, "×")),
       h(document, "div", { class: "push-device" }, "This device",
         h(document, "strong", { class: this.settings ? "push-on" : "" }, this.settings ? "On" : this.binding ? "Not verified" : "Off")),
-      h(document, "p", {}, this.binding
-        ? "Message text stays off the lock screen."
-        : "Get notified about all messages. You can change this per team. Message text stays off the lock screen."),
+      this.binding ? "" : h(document, "p", {}, "Get notified about all messages. You can change this per team."),
       ...(setup ? [h(document, "p", {}, "Choose Enable notifications, then select Allow when your browser asks.")] : []),
       h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
         "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
@@ -539,7 +565,7 @@ export class ChatPush {
       }
       if (this.settings?.default_mode) {
         this.picker("Default for new teams", this.settings.default_mode, mode =>
-          this.run(() => this.saveDefault({ default_mode: mode })));
+          this.run(() => this.savePreference({ default_mode: mode })));
         const apply = h(document, "button", {
           type: "button", class: "btn secondary", disabled: this.busy || !!this.unsaved,
           onclick: () => {
@@ -547,14 +573,18 @@ export class ChatPush {
             if (!mode) return;
             const label = { all: "All messages", mentions: "Mentions & replies", muted: "Muted" }[mode];
             if (window.confirm('Replace all team settings on this device with "' + label + '", including individual exceptions?')) {
-              this.run(() => this.saveDefault({ apply_all: true }));
+              this.run(() => this.savePreference({ apply_all: true }));
             }
           },
         }, "Apply default to all teams");
         this.dialog.append(apply);
       }
+      if (typeof this.settings?.previews === "boolean") {
+        this.previewPicker(this.settings.previews, previews => this.run(() => this.savePreference({ previews })));
+      }
       this.dialog.append(action("Disable notifications", this.disable, "push-disable"));
     } else if (this.key && !this.retry && !denied) {
+      if (this.key.previews) this.previewPicker(this.initialPreviews, enabled => { this.initialPreviews = enabled; });
       if (this.teamsReady) this.dialog.append(action("Enable notifications", this.enable));
       else this.dialog.append(h(document, "p", {}, this.teamsReady === false ?
         "Could not load all your teams. Reload chat before enabling notifications." : "Loading your teams…"));

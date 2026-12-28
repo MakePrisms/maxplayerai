@@ -187,6 +187,8 @@ struct Candidate {
     owner: Vec<u8>,
     mode: String,
     sealed: Option<String>,
+    preview_team: Option<String>,
+    preview_sender: Option<String>,
     focused: bool,
 }
 
@@ -203,6 +205,10 @@ async fn candidates(
 ) -> Result<Vec<Candidate>> {
     Ok(sqlx::query_as(
         "SELECT d.generation,d.owner,t.mode,
+                CASE WHEN $5::uuid IS NOT NULL AND d.previews THEN c.name END AS preview_team,
+                CASE WHEN $5::uuid IS NOT NULL AND d.previews THEN
+                    (SELECT display_name FROM users WHERE community_id=t.community_id
+                     AND pubkey=$9 AND deactivated_at IS NULL) END AS preview_sender,
                 CASE WHEN $5::uuid IS NOT NULL THEN d.sealed END AS sealed,
                 COALESCE(d.focus_team=t.team AND d.focus_until>clock_timestamp(),false) AS focused
          FROM web_push_teams t
@@ -227,7 +233,7 @@ async fn candidates(
         .bind(community).bind(message.team).bind(message.event.received_at)
         .bind(after).bind(exact)
         .bind(state.config.pubkey_allowlist_enabled).bind(state.config.require_relay_membership)
-        .bind(PAGE).fetch_all(conn).await?)
+        .bind(PAGE).bind(message.event.event.pubkey.as_bytes().as_slice()).fetch_all(conn).await?)
 }
 
 async fn enqueue(state: &AppState, pool: &PgPool, job: Commit) -> Result<()> {
@@ -386,7 +392,42 @@ async fn worker(state: &AppState, pool: &PgPool) {
     }
 }
 
-async fn authorize(state: &AppState, pool: &PgPool, job: &Job) -> Result<Option<String>> {
+// Keep the encrypted payload below the transport limit even after JSON escaping.
+// Collapse line breaks and remove directional overrides from all member-supplied text.
+fn snippet(value: &str, limit: usize) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    let mut count = 0;
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch.is_control() {
+            space = !out.is_empty();
+            continue;
+        }
+        if matches!(ch, '\u{061c}' | '\u{200b}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}')
+        {
+            continue;
+        }
+        if count + usize::from(space) >= limit {
+            out.push('…');
+            break;
+        }
+        if space {
+            out.push(' ');
+            count += 1;
+            space = false;
+        }
+        out.push(ch);
+        count += 1;
+    }
+    out
+}
+
+struct Delivery {
+    sealed: String,
+    payload: serde_json::Value,
+}
+
+async fn authorize(state: &AppState, pool: &PgPool, job: &Job) -> Result<Option<Delivery>> {
     let community = CommunityId::from_uuid(job.community_id);
     let Some(message) = Message::load(pool, community, &job.event_id).await? else {
         return Ok(None);
@@ -420,7 +461,23 @@ async fn authorize(state: &AppState, pool: &PgPool, job: &Job) -> Result<Option<
         metrics::counter!("buzz_web_push_suppressed_total").increment(1);
         return Ok(None);
     }
-    Ok(device.sealed)
+    let Some(sealed) = device.sealed else {
+        return Ok(None);
+    };
+    let mut payload = serde_json::json!({
+        "v":1, "generation":job.generation, "team":job.team,
+        "reason":job.reason, "event":hex::encode(&job.event_id)
+    });
+    if let Some(team) = device.preview_team {
+        let event = &message.event.event;
+        let sender = snippet(device.preview_sender.as_deref().unwrap_or_default(), 32);
+        payload["preview"] = serde_json::json!({
+            "team": snippet(&team, 48),
+            "sender": if sender.is_empty() { event.pubkey.to_hex()[..8].to_owned() } else { sender },
+            "text": snippet(&event.content, 120)
+        });
+    }
+    Ok(Some(Delivery { sealed, payload }))
 }
 
 fn retry_delay(attempts: i32, minimum: u64, remaining: u32) -> Option<i32> {
@@ -441,13 +498,9 @@ async fn dispatch(state: &AppState, pool: &PgPool, job: &Job) -> Result<()> {
     let age = (Utc::now() - job.received_at).num_milliseconds().max(0);
     metrics::histogram!("buzz_web_push_queue_seconds").record(age as f64 / 1000.0);
     let mut retry = None;
-    if let Some(sealed) = authorize(state, pool, job).await? {
+    if let Some(Delivery { sealed, payload }) = authorize(state, pool, job).await? {
         let ttl = remaining(job.received_at, Utc::now());
         if ttl > 0 && super::enabled() {
-            let payload = serde_json::json!({
-                "v":1, "generation":job.generation, "team":job.team,
-                "reason":job.reason, "event":hex::encode(&job.event_id)
-            });
             let outcome = super::deliver(job.generation, &sealed, &payload, ttl).await;
             let status = match &outcome {
                 Ok(Outcome::Accepted) => "accepted",
@@ -540,6 +593,13 @@ mod tests {
             .sign_with_keys(author)
             .unwrap();
         StoredEvent::new(event, Some(team))
+    }
+
+    #[test]
+    fn preview_is_one_line_and_unicode_bounded() {
+        assert_eq!(snippet("  hi\n\t\u{202e}you  ", 6), "hi you");
+        assert_eq!(snippet("🐱🐱🐱", 2), "🐱🐱…");
+        assert_eq!(snippet(" \t\n", 20), "");
     }
 
     #[test]
@@ -782,12 +842,25 @@ mod tests {
             let job: Job = sqlx::query_as("SELECT * FROM web_push_outbox WHERE community_id=$1 AND generation=$2 AND event_id=$3")
                 .bind(c).bind(generation).bind(event.id.as_bytes().as_slice()).fetch_one(pool).await?;
             assert_eq!(job.reason, "mention");
-            assert_eq!(
-                authorize(&state, pool, &job).await?.as_deref(),
-                Some("dummy")
-            );
+            let delivery = authorize(&state, pool, &job).await?.unwrap();
+            assert_eq!(delivery.sealed, "dummy");
+            assert!(delivery.payload.get("preview").is_none());
             jobs.push(job);
         }
+        let mut tx = buzz_db::begin_web_push(pool, c).await?;
+        sqlx::query(
+            "UPDATE web_push_devices SET previews=true WHERE community_id=$1 AND generation=$2",
+        )
+        .bind(c)
+        .bind(generation)
+        .execute(tx.conn())
+        .await?;
+        tx.commit().await?;
+        let delivery = authorize(&state, pool, &jobs[0]).await?.unwrap();
+        let preview = &delivery.payload["preview"];
+        assert_eq!(preview["text"], "@reader");
+        assert!(!preview["team"].as_str().unwrap().is_empty());
+        assert!(!preview["sender"].as_str().unwrap().is_empty());
         let mut tx = buzz_db::begin_web_push(pool, c).await?;
         sqlx::query("UPDATE web_push_devices SET focus_team=$3,focus_until=now()+interval '30 seconds' WHERE community_id=$1 AND generation=$2")
             .bind(c).bind(generation).bind(team).execute(tx.conn()).await?;

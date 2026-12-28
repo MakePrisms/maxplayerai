@@ -8,7 +8,7 @@ import { KeyStore, pushState, pendingProof, drainPush } from "../src/store.ts";
 import { ChatPush, registerPush, reportFocus, supportHint } from "../src/chat-push.ts";
 import { payloadHash } from "../src/nip98.ts";
 
-const key = { enabled: true, key_id: "v1", key: Buffer.from([4, ...new Uint8Array(64)]).toString("base64url") };
+const key = { enabled: true, previews: true, key_id: "v1", key: Buffer.from([4, ...new Uint8Array(64)]).toString("base64url") };
 const generation = crypto.randomUUID();
 const team = crypto.randomUUID();
 const signer = localSigner(generateSecretKey());
@@ -86,6 +86,14 @@ function browser(deliver?: (installation: string) => Promise<void>) {
 test("iOS outside standalone has install instructions, other unsupported clients can still chat", () => {
   assert.match(supportHint({ userAgent: "iPhone" } as Navigator, false), /Add to Home Screen/);
   assert.match(supportHint({ userAgent: "iPhone" } as Navigator, true), /still use chat/);
+});
+
+test("previews start on only with relay support and can be disabled before registering", async () => {
+  for (const [supported, choice, expected] of [[true, undefined, true], [true, false, false], [undefined, undefined, false]] as const) {
+    const b = browser();
+    await registerPush(ctx, b.reg, { ...key, previews: supported }, "client", choice);
+    assert.equal(b.calls.find(c => c.path === "register")!.body.previews, expected);
+  }
 });
 
 test("worker proof before register returns, NIP-98 exact bytes, focus ownership, offline sign-out and retry", async () => {
@@ -341,6 +349,8 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.match(document.body.textContent!, /select Allow/);
     const enable = await wait("Enable notifications");
     assert.match(document.body.textContent!, /all messages/);
+    assert.match(document.body.textContent!, /lock screen/);
+    assert.equal(document.querySelector("select")?.value, "on");
     assert.equal(prompts, 0);
     enable.click();
     assert.equal(prompts, 1);
@@ -397,13 +407,14 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     Object.assign(win, { confirm: (message: string) => { prompt = message; return accept; } });
     let revision = 1;
     let defaultMode = "all";
+    let previews = true;
     const modes: Record<string, string> = { [team]: "muted" };
     let reads = 0;
     let dropResponse = false;
     globalThis.fetch = async (url, opts) => {
       if (String(url).endsWith("/confirm")) {
         const data = await (await legacy(url, opts)).json();
-        return Response.json({ ...data, default_mode: "all" });
+        return Response.json({ ...data, previews, default_mode: "all" });
       }
       if (!String(url).endsWith("/settings")) return legacy(url, opts);
       const data = JSON.parse(String(opts!.body));
@@ -411,15 +422,17 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
         if (data.revision !== revision) return new Response(null, { status: 409 });
         edits.push(data);
         revision++;
+        if (typeof data.previews === "boolean") previews = data.previews;
         if (data.default_mode) defaultMode = data.default_mode;
         if (data.apply_all) for (const id of Object.keys(modes)) modes[id] = defaultMode;
         if (dropResponse) return new Response(null, { status: 503 });
       } else reads++;
-      return Response.json({ revision, default_mode: defaultMode, modes });
+      return Response.json({ revision, previews, default_mode: defaultMode, modes });
     };
     (await wait("Enable notifications")).click();
     const bulk = "Apply default to all teams";
     await wait(bulk);
+    assert.equal((await pushState(indexedDB, s => s.active?.previewSetting))?.enabled, true);
     const picker = document.querySelectorAll("select")[1]!;
     assert.equal(picker.value, "all");
     picker.value = "mentions";
@@ -462,6 +475,16 @@ test("permission only on click, dismissal stays off, retry after grant skips pro
     assert.equal(reads, 3);
     assert.equal(edits.length, 3);
     assert.equal(document.querySelector("select")?.value, "muted");
+    dropResponse = false;
+    for (const enabled of [false, true]) {
+      const preview = document.querySelectorAll("select")[2]!;
+      assert.equal(preview.value, enabled ? "off" : "on");
+      preview.value = enabled ? "on" : "off";
+      preview.dispatchEvent(new win.Event("change") as unknown as Event);
+      await wait(bulk);
+      assert.deepEqual(edits.at(-1), { generation, revision: revision - 1, previews: enabled });
+      assert.equal((await pushState(indexedDB, s => s.active?.previewSetting))?.enabled, enabled);
+    }
     globalThis.fetch = legacy;
     (await wait("Disable notifications")).click();
     await wait("Enable notifications");

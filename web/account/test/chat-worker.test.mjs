@@ -57,10 +57,28 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   windows = [];
   await click(first.data);
   assert.deepEqual(opened, [origin + "/chat#" + team]);
+  const rich = { ...message, preview: { team: "Engineering", sender: "Sam", text: "Ship today?" } };
+  await push(rich);
+  assert.equal(shown.at(-1).body, first.body);
+  await pushState(indexedDB, s => { s.active.previewSetting = { revision: 1, enabled: true }; });
+  for (const [reason, suffix] of [["mention", " · Mention"], ["reply", " · Reply"], ["message", ""]]) {
+    await push({ ...rich, reason });
+    const item = shown.at(-1);
+    assert.equal(item.title, "Engineering" + suffix);
+    assert.equal(item.body, "Sam: Ship today?");
+    assert.equal(item.tag, first.tag);
+    assert.deepEqual(item.data, first.data);
+    assert.equal(item.actions, undefined);
+  }
+  await push({ ...rich, preview: { ...rich.preview, text: "test\u202e" } });
+  assert.equal(shown.at(-1).body, first.body);
+  await pushState(indexedDB, s => { s.active.previewSetting = { revision: 2, enabled: false }; });
+  await push(rich);
+  assert.equal(shown.at(-1).body, first.body);
   await new KeyStore(indexedDB).clear();
-  await push(message);
+  await push(rich);
   assert.equal(shown.at(-1).body, "Open Maxplayer");
-  assert.ok(shown.every(n => n.title === "Maxplayer"));
+  assert.equal(shown.at(-1).title, "Maxplayer");
   assert.equal(shown.at(-1).data, undefined);
   await click(first.data);
   assert.equal(opened.at(-1), origin + "/chat");
