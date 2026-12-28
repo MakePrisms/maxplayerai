@@ -7,8 +7,8 @@ name: Mirror CI images
 # GITHUB_TOKEN instead.
 #
 # The version is pinned in ONE place, the image tag in ci.yml, and this workflow reads it from there.
-# Pushing a new tag on a branch publishes that version; if the CI job starts before the copy is
-# there, it fails on the missing image: rerun it. A published version is never overwritten.
+# Pushing a new tag on a branch publishes that version. The CI job waits for it, and prints what to
+# do if it does not arrive. A published version is never overwritten.
 # linux/amd64 only: that is what the CI job runs on.
 
 on:
@@ -41,7 +41,7 @@ jobs:
       - name: Read the pinned version from ci.yml
         run: |
           set -euo pipefail
-          version="$(sed -nE "s|^ *image: $IMAGE:([0-9]+\.[0-9]+)\$|\1|p" .github/workflows/ci.yml)"
+          version="$(sed -nE "s|^ *POSTGRES_IMAGE: $IMAGE:([0-9]+\.[0-9]+)\$|\1|p" .github/workflows/ci.yml)"
           if ! [[ "$version" =~ ^[0-9]+\.[0-9]+$ ]]; then
             echo "ci.yml must use $IMAGE:<major>.<minor> exactly once; found '$version'" >&2
             exit 1
