@@ -13,6 +13,10 @@ Chrome, iPhone Safari, desktop Chrome and Edge, and macOS Safari. Record OS/brow
 - [ ] Select a less recent team, close and relaunch. Open a different team link.
   Check the picker, back navigation via account links, landscape safe areas, keyboard,
   scrolling and sending. Pending invites should never open automatically.
+- [ ] On mobile, receive messages in two other teams. Check for one red dot on the
+  team menu. Open the menu, then read each team. The dot should disappear only
+  after you read the last team. A pending invite alone should turn the menu lines
+  yellow without a dot. A message in the current team should not add a dot.
 - [ ] On a home-indicator iPhone, open the installed chat and focus Message. With the
   keyboard raised, leave only the composer’s 12px padding above the keyboard toolbar.
   Dismiss it while keeping focus, then rotate and repeat. The home indicator must
