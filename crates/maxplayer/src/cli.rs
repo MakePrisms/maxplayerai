@@ -440,7 +440,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "wallet")]
     let _ = writeln!(
         out,
-        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself (`maxplayer update --help`)"
+        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself; `update auto on` lets a running daemon do it (`maxplayer update --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(

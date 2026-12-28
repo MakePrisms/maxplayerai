@@ -377,6 +377,7 @@ fn run_sell(
             // refused at the lock never gets here). Stopped safely after the node leaves: the step
             // in progress finishes or is cancelled at its next wait with its journal intact.
             let trade = crate::trade_host::start(&trade_home, "seller");
+            crate::auto_update::start(&trade_home);
             let result = runner.run().await;
             if let Some(trade) = trade {
                 trade.shutdown("seller exiting").await;
