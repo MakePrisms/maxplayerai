@@ -392,10 +392,15 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      packages: read
     services:
       postgres:
-        # Use the Docker Official Image on ECR Public to avoid Docker Hub token throttling.
-        image: public.ecr.aws/docker/library/postgres:17
+        # Our copy of the Docker Official Image, kept by mirror-ci-images.yml. Public registries
+        # meter anonymous pulls per IP address, which GitHub-hosted runners share.
+        image: ghcr.io/makeprisms/ci-postgres:17
+        credentials:
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
         env:
           POSTGRES_PASSWORD: postgres
         ports:
