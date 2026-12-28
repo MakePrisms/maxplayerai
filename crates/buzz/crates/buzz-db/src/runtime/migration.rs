@@ -1228,8 +1228,8 @@ mod postgres_tests {
         // outgoing-webhook one, the channel attachment types, the webhook presets,
         // the attachment-types-set flag, the webhook custom header named webhooks and web push with defaults,
         // which sort after every upstream version.
-        assert_eq!(migrations.len(), 118);
-        assert_eq!(migrations[117].version, 100036);
+        assert_eq!(migrations.len(), 119);
+        assert_eq!(migrations[118].version, 100037);
         assert_eq!(migrations[116].version, 100035);
         assert_eq!(migrations[111].version, PRIVATE_JOB_REPOSITORIES_VERSION + 5);
         assert!(strip_sql_comments(migrations[111].sql.as_str())
