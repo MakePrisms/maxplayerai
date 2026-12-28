@@ -10,6 +10,9 @@ use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
+#[path = "../src/test_exec.rs"]
+mod test_exec;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const NEW: &str = "999.0.0";
 const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
@@ -165,6 +168,32 @@ fn a_newer_release_replaces_the_binary_and_asks_for_a_restart() {
     let mode = fs::metadata(&w.exe).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o755);
     w.assert_no_leftovers();
+}
+
+/// The reminder is only for a mint that `maxplayer mint upgrade` would replace.
+#[test]
+fn only_an_older_mint_is_named_after_the_update() {
+    for (line, named) in [
+        (format!("maxplayer-mint 0.0.1 ({COMMIT} release)"), true),
+        (format!("maxplayer-mint {VERSION} ({COMMIT} release)"), true),
+        (format!("maxplayer-mint {NEW} ({COMMIT} release)"), false),
+        (format!("maxplayer-mint {VERSION} ({COMMIT})"), false),
+    ] {
+        let w = World::new();
+        w.publish_good();
+        // `$HOME/.local/bin`, where `maxplayer mint install` puts it.
+        let mint = w.path(".local/bin/maxplayer-mint");
+        fs::create_dir_all(mint.parent().unwrap()).unwrap();
+        test_exec::write_from_child(&mint, format!("#!/bin/sh\necho '{line}'\n"));
+        fs::set_permissions(&mint, fs::Permissions::from_mode(0o755)).unwrap();
+        let (code, out, err) = w.update();
+        assert_eq!(code, 0, "{line}: {out}\n{err}");
+        assert_eq!(
+            out.contains("maxplayer mint upgrade"),
+            named,
+            "{line}: {out}"
+        );
+    }
 }
 
 /// A symlink on PATH must keep pointing at the updated file, not become a second copy.

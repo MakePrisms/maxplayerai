@@ -19,8 +19,8 @@ use maxplayer_core::home;
 
 use crate::mint_cli::{
     CommitError, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, RELEASE_DOWNLOAD_BASE, Source,
-    VERSION, fetch_verify_commit, fingerprint, latest_release, release_platform,
-    remove_stale_stages, shell_quote, stamp_after, version_notice,
+    VERSION, fetch_verify_commit, fingerprint, installed_exe, latest_release, mint_is_older_than,
+    release_platform, remove_stale_stages, shell_quote, stamp_after,
 };
 
 const SUCCESS: i32 = 0;
@@ -82,8 +82,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 }
 
 fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), String> {
-    let target = std::env::current_exe()
-        .and_then(fs::canonicalize)
+    let target = installed_exe()
         .map_err(|e| format!("could not find the file this maxplayer runs from: {e}"))?;
     let before = fingerprint(&target);
 
@@ -174,7 +173,7 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
         .map(|root| crate::doctor::running_daemons(&root))
         .unwrap_or_default();
     let _ = writeln!(out, "{}", restart_note(&running));
-    if version_notice().is_some() {
+    if mint_is_older_than(version) {
         let _ = writeln!(
             out,
             "maxplayer-mint is version-locked to maxplayer: run `maxplayer mint upgrade`, then \
