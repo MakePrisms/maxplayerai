@@ -58,8 +58,8 @@ Vercel project do not change.
 **Why a copy in the repo.** The alternative is to fetch the stable tag during the site build. That
 adds a network call to every deploy, and the site would still not change after a release until
 something else triggered a deploy. A copy needs neither, and the release PR shows exactly which text
-goes live. The cost is about 0.4 MB of duplicate text that a search will also find; §2.3 stops edits
-to it.
+goes live. The cost is about 0.4 MB of duplicate text that a search will also find, so an edit can land
+in the wrong folder (§2.3, accepted limit).
 
 ### 2.2 The release step
 
@@ -69,7 +69,7 @@ New script `web/app/scripts/stable-docs.mjs`, Node builtins only:
 |---|---|
 | `node scripts/stable-docs.mjs` | Copies the source pages and writes `VERSION` from `Cargo.toml`. Refuses a release-candidate version. |
 | `node scripts/stable-docs.mjs --from v0.8.7` | The same, from a tag. Used for the first copy, and for a stable release not cut from `main`. |
-| `node scripts/stable-docs.mjs --check` | The CI check (§2.3). |
+| `node scripts/stable-docs.mjs --check` | Compares the copy with the source pages of the same commit (§2.3). |
 
 `RELEASE.md` already has the rule this follows: a release-candidate bump leaves `web/app` alone, a
 stable bump moves its pins (`RELEASE.md:173-177 @b3a5588`). The stable bump gains one step: run the
@@ -84,33 +84,26 @@ already, so v1 accepts it.
 1. **Right version.** `VERSION` equals `siteVersion(repo)`, the existing function that computes the
    latest stable version (`web/app/test/site-version.mjs:68 @b3a5588`). A stable bump that forgets
    the copy fails its own PR.
-2. **Right bytes** (`--check`, in CI's web-tests job). It first asks `origin` for tag `v<VERSION>` with
-   `git ls-remote --tags`, because a failed `git fetch` exits the same way for a missing tag and for a
-   network error.
-   - The tag is listed: fetch it. The copy must equal the tag's pages. This also catches a hand edit.
-   - The command succeeds and lists nothing (the bump PR): the copy must equal this tree's source pages.
-   - The command or the fetch fails: the check fails. It must not read that as "no tag".
+2. **Right bytes** (`--check`, in the release workflow). In the tagged commit, the copy must equal the
+   source pages. It compares two folders of one commit, with no network and no tag lookup. It runs in
+   the `plan` job on the push of a stable tag, and every job that builds or publishes a release waits
+   for `plan` (`.github/workflows/release.yml:57 @b3a5588`). It cannot run on every PR, because between
+   releases the source is ahead of the copy.
 3. **Links resolve.** Every `/.well-known/skills/<dir>/skill.md` link in `public/` and `src/` exists
    in the copy or is a redirect in `vercel.json`. Without this, a site page could link to a skill
    that has not been released. Measured at the anchor against the `v0.8.6` pages: all resolve.
 4. **Stable only.** `stable-docs/` joins the folders scanned for release-candidate mentions
    (`web/app/test/stable-only-site.test.mjs:54 @b3a5588`). The `v0.8.6` pages contain none.
 
-Check 2 has one side effect. Between the merge of a stable bump and the push of its tag, another PR
-that edits a page fails until the tag exists. That is correct, because the tag must match the copy.
-
 **`main` moves during a release.** A docs PR can merge after the bump branch made its copy, or between
-the bump merge and the tag. `main` does not require a PR to be up to date or its checks to be green, so
-the PR check alone does not stop this. Two rules cover it:
+the bump merge and the tag. Check 2 then stops the release before anything is published. To find it
+earlier, `RELEASE.md` says to run `--check` on the commit before tagging it. To recover, run the script
+in a small PR and tag that merge commit; delete the tag first if it was already pushed.
 
-- Before the bump PR merges, update the branch from `main` and run the script again. After the merge,
-  run `--check` on the commit that will be tagged. If it fails, run the script in a small PR and tag
-  that merge commit.
-- The `plan` job in `release.yml` runs `--check` too. Every job that builds or publishes a
-  release waits for `plan` (`.github/workflows/release.yml:57 @b3a5588`), so a stale copy stops the release before anything is
-  published. To recover, delete the tag, fix the copy in a PR, and tag again.
-
-After the tag exists, `main` can differ from the copy. That is the normal state between releases.
+**Accepted limit.** No check stops a hand edit of the copy between releases. Review must catch it, and
+the next stable bump overwrites it. The same is true for a copy made with `--from`: the first copy, and
+the copy on `main` after a stable release cut from a release branch. Compare it with the tag by hand in
+that PR.
 
 The check that a changed page raises its version stays on the source pages
 (`web/app/scripts/check-skill-versions.mjs @b3a5588`). In `build.test.mjs`, the tests of
@@ -241,10 +234,12 @@ Each must fail before its change, or when the named fault is put in.
 1. Change one byte in `stable-docs/skills/team-operate/skill.md`: `--check` fails and names the file.
 2. Set `Cargo.toml` to a new stable version without running the script: the version test fails.
 3. Run the script on a release-candidate tree: it refuses and writes nothing.
-4. Change a source page only: `dist` is unchanged and `--check` passes.
-5. Make the tag lookup fail with a network error: `--check` fails. It does not fall back to the source.
+4. Change a source page only: `dist` is unchanged and CI passes.
+5. Push a release-candidate tag, or start a dry run, while the source is ahead of the copy: `plan` does
+   not run `--check` and passes.
 6. Link a site page to a skill that exists only in the source: the link test fails.
-7. Tag a commit whose source pages differ from its copy: `plan` fails and no other release job starts.
+7. Push a stable tag on a commit whose source pages differ from its copy: `plan` fails and nothing is
+   built or published.
 
 **Part B**
 
