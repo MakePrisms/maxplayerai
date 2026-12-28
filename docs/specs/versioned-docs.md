@@ -208,11 +208,16 @@ They compare the recorded versions with the embedded index.
 
 These edits ship in the pages of the same release:
 
-- `default`, near the top: "On the website this page describes the latest stable release.
-  `maxplayer skill show overview` prints the one for your installed version. If they differ, follow
-  the installed one."
+- Every page, directly below its title: "Is maxplayer installed? Run `maxplayer skill show <dir>`. It
+  prints this page for your version. The website has the latest stable version." An agent that arrives
+  from a link, a search or an old note then learns about the command on any page, not only on `default`.
+  Each page raises its version once for this, so an agent that recorded a page gets one update notice.
 - `default`, *Keep what you copy* and *Upgrading* step 5, and the end of `team-setup`: use
   `maxplayer skill show` where they now say to fetch the page again.
+
+**What this does not guarantee.** The first contact is always the website, because nothing is installed
+yet. After that, an agent can still open a URL it has saved or follow a link in a page. It then reads
+the latest stable docs, which are wrong for it only if its maxplayer is not the latest stable version.
 
 Links between pages stay as they are; §3.1 says how to follow them. Links to other repo files on
 GitHub `main` also stay (§6).
@@ -253,6 +258,9 @@ Each must fail before its change, or when the named fault is put in.
 12. With `MAXPLAYER_SKILL_INDEX_URL` set, commands still run.
 13. Remove the `.dockerignore` exception: the CI test fails.
 14. The `post_job` and `collect` descriptions still start with the pointer, now the command.
+15. Remove the `skill show` line from one page, or give it another page's name: the page test fails.
+16. By hand, before the release: give a new agent with maxplayer installed a task that needs the docs,
+    once with a shell and once with MCP only. Record whether it uses the command or the website.
 
 ## 6. Deferred
 
