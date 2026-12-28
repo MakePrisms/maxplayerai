@@ -381,6 +381,9 @@ jobs:
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-maintenance'
       # The maxplayer-deploy command (nix/deploy.nix), against stand-ins (nix/tests/deploy.sh).
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-deploy'
+      # Here because this job already has nix; it only evaluates the host configuration.
+      - name: CI and the relay host use the same Postgres major version
+        run: ./scripts/check-postgres-major.sh
 
   # The email registration service (crates/maxplayer-registration; spec: email signup v2.12). Its
   # OWN cargo workspace with its own Cargo.lock, like the mint sidecar, so axum/sqlx
