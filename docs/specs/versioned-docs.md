@@ -99,6 +99,19 @@ already, so v1 accepts it.
 Check 2 has one side effect. Between the merge of a stable bump and the push of its tag, another PR
 that edits a page fails until the tag exists. That is correct, because the tag must match the copy.
 
+**`main` moves during a release.** A docs PR can merge after the bump branch made its copy, or between
+the bump merge and the tag. `main` does not require a PR to be up to date or its checks to be green, so
+the PR check alone does not stop this. Two rules cover it:
+
+- Before the bump PR merges, update the branch from `main` and run the script again. After the merge,
+  run `--check` on the commit that will be tagged. If it fails, run the script in a small PR and tag
+  that merge commit.
+- The `plan` job in `release.yml` runs `--check` too. Every job that builds or publishes a
+  release waits for `plan` (`.github/workflows/release.yml:57 @b3a5588`), so a stale copy stops the release before anything is
+  published. To recover, delete the tag, fix the copy in a PR, and tag again.
+
+After the tag exists, `main` can differ from the copy. That is the normal state between releases.
+
 The check that a changed page raises its version stays on the source pages
 (`web/app/scripts/check-skill-versions.mjs @b3a5588`). In `build.test.mjs`, the tests of
 `dist` compare it with `stable-docs/`; the test that the overview links every page stays on the source,
@@ -231,19 +244,20 @@ Each must fail before its change, or when the named fault is put in.
 4. Change a source page only: `dist` is unchanged and `--check` passes.
 5. Make the tag lookup fail with a network error: `--check` fails. It does not fall back to the source.
 6. Link a site page to a skill that exists only in the source: the link test fails.
+7. Tag a commit whose source pages differ from its copy: `plan` fails and no other release job starts.
 
 **Part B**
 
-7. `skill show` for every index entry, by folder name and by `name`, equals the source file's bytes,
+8. `skill show` for every index entry, by folder name and by `name`, equals the source file's bytes,
    with no home and no network.
-8. `default`, `overview`, `maxplayer-overview` and a pasted link with an anchor print the right page;
+9. `default`, `overview`, `maxplayer-overview` and a pasted link with an anchor print the right page;
    `../etc` and an unknown name exit 1 and list the names.
-9. Add an index entry without a table row: the embedding test fails.
-10. Record an older version: `skill check`, `doctor` and `account status` report it with the network
+10. Add an index entry without a table row: the embedding test fails.
+11. Record an older version: `skill check`, `doctor` and `account status` report it with the network
     blocked. Record a higher one: `current`. Record a page the binary lacks: the new wording.
-11. With `MAXPLAYER_SKILL_INDEX_URL` set, commands still run.
-12. Remove the `.dockerignore` exception: the CI test fails.
-13. The `post_job` and `collect` descriptions still start with the pointer, now the command.
+12. With `MAXPLAYER_SKILL_INDEX_URL` set, commands still run.
+13. Remove the `.dockerignore` exception: the CI test fails.
+14. The `post_job` and `collect` descriptions still start with the pointer, now the command.
 
 ## 6. Deferred
 
