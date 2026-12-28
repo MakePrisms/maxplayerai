@@ -1856,6 +1856,9 @@ the binary it runs from. It restarts nothing. You still drain and restart the da
 
 - An installed update takes effect at the next start, whatever causes it: your restart, a reboot, or a
   service manager that restarts the daemon.
+- On macOS, restart a seller soon after an update. It starts the installed binary for each delivery, and
+  it refuses that delivery if the two versions no longer work together. On Linux the running seller uses
+  its own version until the restart.
 - `maxplayer update auto` shows the setting and the last check, `maxplayer update auto off` turns it off.
   A running daemon sees the change within a few minutes and needs no restart. The exception is a daemon
   that an older maxplayer started: restart it once.

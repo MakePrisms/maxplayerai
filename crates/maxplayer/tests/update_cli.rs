@@ -509,6 +509,38 @@ fn a_daemon_leaves_its_binary_alone_when_it_must() {
     }
 }
 
+/// The setting counts when the file is replaced, not only when the check starts. The daemon waits in
+/// the download, because its SHA256SUMS is a pipe, while the config changes.
+#[test]
+fn a_config_change_during_the_download_is_respected() {
+    let image = "auto_update = true\n[sandbox]\nmode = \"docker\"\nimage = \"my/image:1\"\n";
+    for (config, logged) in [
+        ("", "not installed: automatic updates were turned off"),
+        (image, "not installed: [sandbox] image = \"my/image:1\""),
+    ] {
+        let w = World::new();
+        w.publish_good();
+        let sums = w.path("release/SHA256SUMS");
+        let text = fs::read(&sums).unwrap();
+        fs::remove_file(&sums).unwrap();
+        let made = Command::new("mkfifo").arg(&sums).status().unwrap();
+        assert!(made.success());
+        let mut daemon = Daemon::home(&w, "auto_update = true").serve();
+        // Opening the pipe for writing returns once the daemon has opened it for reading.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(sums)));
+        let mut pipe = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the daemon reads SHA256SUMS")
+            .unwrap();
+        fs::write(daemon.home.path().join("config.toml"), config).unwrap();
+        std::io::Write::write_all(&mut pipe, &text).unwrap();
+        drop(pipe);
+        daemon.wait_for(logged);
+        w.assert_untouched();
+    }
+}
+
 #[test]
 fn an_npm_install_is_only_told_about_a_release_by_its_daemon() {
     let w = World::installed_at("lib/node_modules/@maxplayer/cli/bin");

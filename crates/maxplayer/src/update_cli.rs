@@ -138,7 +138,8 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
             ));
         }
     };
-    let (line, warnings) = install_release(&target, before, version, VERSION, from, out)?;
+    let (line, warnings) =
+        install_release(&target, before, version, VERSION, from, &|| Ok(()), out)?;
     // The binary is in place from here on: what follows can warn, never undo it.
     for warning in warnings {
         let _ = writeln!(err, "warning: {warning}");
@@ -168,7 +169,8 @@ pub(crate) fn release_notes_url(version: &str) -> String {
 }
 
 /// Put release `version` at `target`, which reports `installed` and looked like `before` when the
-/// caller decided to replace it. Returns the new version line and non-fatal warnings; on any error
+/// caller decided to replace it. `still_wanted` is asked after the download, right before the file is
+/// replaced. Returns the new version line and non-fatal warnings; on any error
 /// the installed binary is unchanged.
 pub(crate) fn install_release(
     target: &Path,
@@ -176,6 +178,7 @@ pub(crate) fn install_release(
     version: &str,
     installed: &str,
     from: Option<Source>,
+    still_wanted: &dyn Fn() -> Result<(), String>,
     out: &mut dyn Write,
 ) -> Result<(String, Vec<String>), String> {
     if let Some(how) = owned_by_another_tool(target) {
@@ -215,6 +218,7 @@ pub(crate) fn install_release(
         expected: format!("`{BIN} {version} (<commit>)` release line"),
     };
     let unchanged = || {
+        still_wanted()?;
         if fingerprint(target) == before {
             Ok(())
         } else {

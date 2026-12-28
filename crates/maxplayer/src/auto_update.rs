@@ -95,7 +95,7 @@ fn run(mut home: MaxplayerHome, target: &Path) {
                 None => {
                     last_check = Some(Instant::now());
                     let _lock = lock(&home.root);
-                    let message = check(target);
+                    let message = check(target, &|| still_wanted(&home));
                     record(&home.root, &message);
                     message
                 }
@@ -105,6 +105,19 @@ fn run(mut home: MaxplayerHome, target: &Path) {
             opline!("auto update: {message}");
             last_message = message;
         }
+    }
+}
+
+/// The setting again, after a download or a wait for the lock: the user may have changed it.
+fn still_wanted(home: &MaxplayerHome) -> Result<(), String> {
+    let mut home = home.clone();
+    home::reload_config(&mut home).map_err(|error| format!("not installed: {error}"))?;
+    if !home.config.auto_update {
+        return Err("not installed: automatic updates were turned off".to_owned());
+    }
+    match conflict(&home.config) {
+        Some(why) => Err(format!("not installed: {why}; {CONFLICT_FIX}")),
+        None => Ok(()),
     }
 }
 
@@ -125,7 +138,7 @@ fn lock(root: &Path) -> Option<std::fs::File> {
 
 /// One check: install the latest stable release at `target` if the file there is older. Returns what
 /// happened, for the log and `maxplayer update auto`.
-fn check(target: &Path) -> String {
+fn check(target: &Path, still_wanted: &dyn Fn() -> Result<(), String>) -> String {
     let before = fingerprint(target);
     let latest = latest_release(false);
     let Latest::Found(version) = &latest else {
@@ -159,6 +172,7 @@ fn check(target: &Path) -> String {
         version,
         &installed,
         from,
+        still_wanted,
         &mut std::io::sink(),
     ) {
         Ok((_, warnings)) => {
