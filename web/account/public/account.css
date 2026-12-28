@@ -147,6 +147,9 @@ main.chat-root { position: fixed; inset: var(--chat-offset, 0px) 0 auto; height:
 .team-plus:disabled { opacity: .45; cursor: default; }
 .create-team { width: min(390px, 94vw); padding: 24px; border: 1px solid var(--edge2); border-radius: 22px; background: var(--panel); color: var(--ink); }
 .create-team::backdrop { background: rgba(0, 0, 0, .65); }
+.attach-options[open] { display: grid; gap: 10px; }
+.attach-options .btn, .share-offer .btn { min-height: 44px; }
+.share-offer { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px; padding: 8px; border-radius: 18px; background: var(--panel); }
 .create-team form { display: grid; gap: 12px; }
 .create-team .row { justify-content: flex-end; flex-wrap: wrap; }
 .side-title { margin: 0 6px; font-size: 13.5px; font-weight: 500; line-height: 1.2; letter-spacing: 0.02em; text-transform: uppercase; color: var(--mut); }

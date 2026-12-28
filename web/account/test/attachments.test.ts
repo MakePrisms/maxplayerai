@@ -1063,3 +1063,43 @@ test("only one large download at a time, and the preview cache is emptied before
     page.stop();
   }
 });
+
+test("shared images follow team choice, wait for Attach here and never auto-send", async () => {
+  const { h, page } = await open();
+  try {
+    page.offerShare([new File([png() as BlobPart], "cat.png", { type: "image/png" })]);
+    assert.equal(h.qa(".chip").length, 0);
+    page.open(TEAM2);
+    h.button("Attach here").click();
+    await h.until(() => ready(h, 1), "shared image checked");
+    assert.equal(h.qa(".share-offer").length, 0);
+    assert.equal(h.blossom.uploads.length, 0);
+    assert.equal(kind9(h).length, 0);
+    page.open(TEAM);
+    assert.equal(h.qa(".chip").length, 0);
+    page.offerShare([]);
+    assert.match(h.text(), /Could not open the share/);
+    h.button("Dismiss").click();
+    assert.equal(h.qa(".share-offer").length, 0);
+  } finally { page.stop(); }
+});
+
+test("mobile attach offers media and unrestricted files, desktop opens files directly", async () => {
+  const { h, page } = await open();
+  try {
+    const clicks: string[] = [];
+    for (const el of h.qa("input[type=file]")) el.addEventListener("click", () => clicks.push(el.id));
+    assert.equal(h.q("#attach-media").getAttribute("accept"), "image/*,video/*");
+    assert.equal(h.q("#attach-input").hasAttribute("accept"), false);
+    const win = h.window as any;
+    win.matchMedia = () => ({ matches: false });
+    h.q(".attach").click();
+    win.matchMedia = () => ({ matches: true });
+    for (const label of ["Photos and videos", "Browse files", "Cancel"]) {
+      h.q(".attach").click();
+      h.button(label).click();
+      await h.until(() => !h.qa(".attach-options").length, "dialog closed");
+    }
+    assert.deepEqual(clicks, ["attach-input", "attach-media", "attach-input"]);
+  } finally { page.stop(); }
+});

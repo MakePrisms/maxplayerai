@@ -43,5 +43,23 @@ if (root) {
     media: browserMedia(window),
   });
   window.addEventListener("hashchange", () => page.openHash());
+  // Claim before sign-in or team discovery can replace the fragment.
+  if (location.hash.startsWith("#share=")) {
+    const id = location.hash.slice(7);
+    history.replaceState(null, "", location.pathname);
+    const worker = navigator.serviceWorker?.controller;
+    if (!worker || id === "failed") page.offerShare([]);
+    else {
+      const { port1, port2 } = new MessageChannel();
+      const finish = (files: File[]) => {
+        clearTimeout(timer);
+        port1.close();
+        page.offerShare(files);
+      };
+      const timer = setTimeout(() => finish([]), 10000);
+      port1.onmessage = event => finish(event.data);
+      worker.postMessage({ type: "take-share", id }, [port2]);
+    }
+  }
   void page.start();
 }
