@@ -38,6 +38,9 @@ pub(super) fn call(arguments: &Value) -> Value {
 }
 
 fn answer(arguments: &Value) -> Result<String, String> {
+    if !arguments.is_null() && !arguments.is_object() {
+        return Err("arguments must be an object".to_owned());
+    }
     if let Some(unknown) = arguments
         .as_object()
         .and_then(|map| map.keys().find(|key| *key != "name"))

@@ -2222,6 +2222,7 @@ mod tests {
         for arguments in [Value::Null, json!({}), json!({"name": null})] {
             let (is_error, text) = call_skill_show(&state, arguments);
             assert!(!is_error, "{text}");
+            assert_eq!(text.lines().nth(2), Some("overview"), "{text}");
             for page in crate::skill::pages::all() {
                 let row = format!("\n{}\n    {}\n", page.short_name(), page.description);
                 assert!(text.contains(&row), "{} missing:\n{text}", page.name);
@@ -2266,6 +2267,7 @@ mod tests {
             ),
             (json!({"name": 3}), "name must be a string"),
             (json!({"page": "overview"}), "unknown argument page"),
+            (json!("overview"), "arguments must be an object"),
         ] {
             let (is_error, text) = call_skill_show(&state, arguments);
             assert!(is_error, "{text}");

@@ -166,7 +166,7 @@ Four trade tools, plus `reply` unless the home's `config.toml` has `[sessions] e
 **maxplayer-multi-turn-buying**), nine `swarm_*` tools when it has `[swarm] enabled = true` (see
 **maxplayer-swarm-buyer**). First in the list is `skill_show`, which returns these docs pages for the
 installed version (`name`: `overview`, `debug-buying`, …). Every release build also lists `read_delivery` and `extract_delivery`
-(below), twelve `team_*` tools (see **maxplayer-team-operate**), five `webhook_*` tools (the relay
+(below), thirteen `team_*` tools (see **maxplayer-team-operate**), six `webhook_*` tools (the relay
 pings your URL on team activity) and the read-only `wallet_pending`. The normal flow is `post_job`, then `get_job` until the job reads settled. The buyer
 daemon does the rest on its own: it auto-awards a payable claim, and when the awarded seller
 delivers it **auto-settles** the delivery (accept, verify, pay), normally within seconds. A git
