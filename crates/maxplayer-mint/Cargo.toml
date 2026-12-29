@@ -31,7 +31,8 @@ path = "src/main.rs"
 anyhow = "1"
 bip39 = "2.2"
 cdk = { version = "=0.18.9", default-features = false, features = ["mint"] }
-cdk-common = { version = "=0.18.9", default-features = false, features = ["mint"] }
+# `wallet` only un-gates `PreMintSecrets`, which `issue` uses to blind its outputs; it adds no crate.
+cdk-common = { version = "=0.18.9", default-features = false, features = ["mint", "wallet"] }
 cdk-sqlite = { version = "=0.18.9", default-features = false, features = ["mint"] }
 getrandom = "0.3"
 # `mint_wire` (the envelope types) needs serde only; `gateway` adds `relay_auth`, which re-sends
