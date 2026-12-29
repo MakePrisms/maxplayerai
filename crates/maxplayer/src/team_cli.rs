@@ -580,6 +580,10 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
         }
     };
     let home = Home::open(&root, &relay)?;
+    // What an agent runs at every wake-up: on a home without a daemon, nothing else checks.
+    if matches!(args[0].as_str(), "inbox" | "send") {
+        crate::auto_update::check_in_background(&root);
+    }
     // `send` text and the `watch --notify` command are passed on as given (`--json` included;
     // `send` reads its own flags before the text).
     let raw = matches!(args[0].as_str(), "send" | "watch");
@@ -833,6 +837,9 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                 }
                 _ => return usage_error(err, "usage: watch [--notify <cmd> [args…]]"),
             };
+            crate::auto_update::start(
+                &maxplayer_core::home::bootstrap(&root).map_err(|e| e.to_string())?,
+            );
             home.watch(notify).await?;
         }
         ("clone", [team]) => writeln!(out, "{}", home.clone_repo(team, None).await?)?,

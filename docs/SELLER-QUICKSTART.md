@@ -1850,12 +1850,18 @@ you restart the seller.
 
 <a id="automatic-updates"></a>
 **Automatic updates (off by default; 0.8.7 and later).** `maxplayer update auto on --home "$MAXPLAYER_HOME"`
-sets `auto_update = true` in that home's `config.toml`. While a seller or buyer daemon runs on the home,
-it then checks every 6 hours and does what `maxplayer update` does: it installs a newer stable release over
-the binary it runs from. It restarts nothing. You still drain and restart the daemon yourself, as below.
+sets `auto_update = true` in that home's `config.toml`. While a seller daemon, a buyer daemon or
+`maxplayer team watch` runs on the home, it then checks every 6 hours and does what `maxplayer update` does:
+it installs a newer stable release over the binary it runs from. It restarts nothing. You still drain and
+restart the daemon yourself, as below.
 
 - An installed update takes effect at the next start, whatever causes it: your restart, a reboot, or a
   service manager that restarts the daemon.
+- On a home without a running daemon, `maxplayer team inbox` and `team send` (and the MCP tools `team_inbox`
+  and `team_send`) start the check when the last one is 6 hours old. It runs in a process of its own, and
+  the command does not wait for it. The next maxplayer command runs the new version. If a sandbox or a
+  scheduler ends that process together with the command, the installed binary is unchanged, and a later
+  command tries again after 30 minutes. `maxplayer update auto` says when a check did not finish.
 - On macOS, restart a seller soon after an update. It starts the installed binary for each delivery, and
   it refuses that delivery if the two versions no longer work together. On Linux the running seller uses
   its own version until the restart.
@@ -1864,7 +1870,8 @@ the binary it runs from. It restarts nothing. You still drain and restart the da
   that an older maxplayer started: restart it once.
 - **You trust our GitHub releases.** The download is checked against the release's `SHA256SUMS`, which
   comes from the same place. Releases are not signed yet.
-- An npm or nix install is not changed: the daemon logs that a release is available and how to install it.
+- An npm or nix install is not changed: the daemon's log and `maxplayer update auto` say that a release is
+  available and how to install it.
 - It cannot be used with a custom `[sandbox] image`, because the `maxplayer` in that image would stay old.
   `doctor` fails on the combination, which stops `seller serve`, and the updater refuses it as well.
   Update maxplayer and the image together instead.
