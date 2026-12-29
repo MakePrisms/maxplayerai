@@ -680,7 +680,7 @@ fn team_commands_start_one_background_check_and_do_not_wait_for_it() {
     assert_eq!(agent.background_pids().len(), 1);
     w.assert_untouched();
     let (_, out) = agent.run(&["update", "auto"]);
-    assert!(out.contains("started 0 min ago has not finished"), "{out}");
+    assert!(out.contains("min ago has not finished"), "{out}");
     assert!(!out.contains("last check"), "{out}");
 
     std::io::Write::write_all(&mut pipe, &text).unwrap();

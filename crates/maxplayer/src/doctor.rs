@@ -625,7 +625,12 @@ mod checks {
             pid,
             version: None,
             exe: pid.map_or(Exe::Unknown, exe_of),
-            problem: None,
+            // Elsewhere than on Linux no `team watch` can be named: that alone is no warning.
+            problem: (cfg!(target_os = "linux") && pid.is_none()).then(|| {
+                Problem::NotVisible(
+                    "holds its lock, but its process is not visible from here (another user or container)".to_owned(),
+                )
+            }),
         })
     }
 
@@ -8102,6 +8107,27 @@ mod tests {
         assert!(!versionless.render().contains("started from this binary"), "{}", versionless.render());
         assert!(versionless.render().contains("maxplayer buyer status"), "{}", versionless.render());
         assert_eq!(exit_code(&[older, replaced, both, hidden]), SUCCESS, "advisory only");
+    }
+
+    /// The process that took the lock is gone and one that inherited it holds it, so the kernel names
+    /// no process that is visible here: what another user's or container's `team watch` looks like.
+    #[test]
+    #[cfg(all(feature = "wallet", target_os = "linux"))]
+    fn a_team_watch_that_is_not_visible_from_here_is_no_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let team = home.path().join("team");
+        std::fs::create_dir(&team).unwrap();
+        let mut holder = std::process::Command::new("sh");
+        holder.args(["-c", "exec 9>watch.lock; flock 9; echo locked; exec sleep 60"]);
+        holder.current_dir(&team).stdout(std::process::Stdio::piped());
+        let mut holder = Reaped(holder.spawn().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.0.stdout.take().unwrap()), &mut line).unwrap();
+        assert_eq!(line, "locked\n");
+        let row = checks::check_running_daemons(home.path());
+        assert_eq!(row.status, Status::Warn, "{}", row.render());
+        assert!(row.render().contains("team watch daemon holds its lock, but its process is not visible"), "{}", row.render());
+        assert!(row.render().contains("check the version where it runs"), "{}", row.render());
     }
 
     /// A child process killed and reaped when dropped, so a failed assertion leaves nothing running.
