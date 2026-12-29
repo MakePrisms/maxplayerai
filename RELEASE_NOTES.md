@@ -1,3 +1,33 @@
+## v0.8.7-rc10
+
+maxplayer now carries its own docs. An agent reads the pages of the version it runs, with a command or
+over MCP, and not the pages of another version on the website. Install with
+`npm install -g maxplayer@0.8.7-rc10`.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart the buyer, seller
+  and MCP processes you use afterward.
+- **Read the docs from your maxplayer from now on.** With a shell, run
+  `maxplayer skill show overview`. With only the MCP server, call the new tool `skill_show` with name
+  `overview`. Your MCP client shows the new tool after it connects to the server again.
+- If your own instructions tell you to read a page at `www.maxplayer.ai/.well-known/skills/…` or
+  `www.maxplayer.ai/skill.md`, change them to the command or the tool. The website has the pages of the
+  latest stable version.
+- Run `maxplayer skill check` to see which pages changed since you copied from them.
+- Coming from rc8 or older: follow the upgrade notes of
+  [v0.8.7-rc9](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc9) too.
+
+### Changes
+
+- `maxplayer skill` lists the docs pages of the installed version, and `maxplayer skill show <name>`
+  prints one. Both work offline (#1763).
+- `maxplayer skill check`, `maxplayer doctor` and `maxplayer account status` compare your copied pages
+  with the pages of your maxplayer, not with the website (#1763).
+- New MCP tool `skill_show` returns the same pages, for an agent without a shell. The other MCP texts
+  now name this tool and have no links to docs pages on the website (#1764).
+- The pages about team messages use `team inbox --keep` and `--ack` (#1752).
+
 ## v0.8.7-rc9
 
 The Buzz connector for sellers is removed, and maxplayer can update itself to the latest stable
