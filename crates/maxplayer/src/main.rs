@@ -72,7 +72,7 @@ mod webhook_cli;
 mod trade_host;
 #[cfg(feature = "stub-pay")]
 mod stub_pay_cli;
-// `auto_update`: the same update, installed by a running daemon.
+// `auto_update`: the same update, installed by a running daemon or by a process a command starts.
 #[cfg(feature = "wallet")]
 mod auto_update;
 // `maxplayer update`: this binary replaced by the latest stable release.

@@ -1,13 +1,18 @@
-//! Opt-in automatic updates (`auto_update` in config.toml, issue #383): a running buyer or seller
-//! daemon installs a newer stable release over its own binary, with the code behind `maxplayer
-//! update`. Like that command it restarts nothing: the daemon keeps the version it was started with
-//! until the user restarts it.
+//! Opt-in automatic updates (`auto_update` in config.toml, issue #383): a newer stable release is
+//! installed over this binary, with the code behind `maxplayer update`. Like that command it
+//! restarts nothing: a daemon keeps the version it was started with until the user restarts it.
+//!
+//! Two things check for a release:
+//! - a thread in each daemon: the buyer, the seller and `team watch` ([`start`]);
+//! - `team inbox` and `team send`, on the command line and over MCP, for a home that runs no daemon.
+//!   They start a process that outlives them and never wait for it ([`check_in_background`]).
 //!
 //! The setting is read again before every check, so turning it off needs no restart. A release is
 //! trusted the way `maxplayer update` trusts it: HTTPS to GitHub and the release's own SHA256SUMS.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use maxplayer_core::home::{self, MaxplayerConfig, MaxplayerHome};
@@ -26,6 +31,12 @@ const CHECK_EVERY: Duration = Duration::from_secs(6 * 60 * 60);
 /// How often it looks at the setting, and how long after its start it first does either: a daemon
 /// that is restarted over and over does not ask GitHub every time.
 const LOOK_EVERY: Duration = Duration::from_secs(5 * 60);
+/// How long a command leaves an unfinished background check alone before it starts another: a
+/// sandbox or a scheduler can end that process together with the command.
+const RETRY_EVERY: Duration = Duration::from_secs(30 * 60);
+
+/// INTERNAL: the process [`check_in_background`] starts, `maxplayer __auto-update`.
+pub(crate) const BACKGROUND_ARG: &str = "__auto-update";
 
 /// Seconds between checks (and before the first), for tests.
 const POLL_ENV: &str = "MAXPLAYER_AUTO_UPDATE_POLL_SECS";
@@ -95,7 +106,7 @@ fn run(mut home: MaxplayerHome, target: &Path) {
                 None => {
                     last_check = Some(Instant::now());
                     let _lock = lock(&home.root);
-                    let message = check(target, &|| still_wanted(&home));
+                    let message = check(target, &daemon_note(), &|| still_wanted(&home));
                     record(&home.root, &message);
                     message
                 }
@@ -137,8 +148,8 @@ fn lock(root: &Path) -> Option<std::fs::File> {
 }
 
 /// One check: install the latest stable release at `target` if the file there is older. Returns what
-/// happened, for the log and `maxplayer update auto`.
-fn check(target: &Path, still_wanted: &dyn Fn() -> Result<(), String>) -> String {
+/// happened, for the log and `maxplayer update auto`; `restart` says there who runs it when.
+fn check(target: &Path, restart: &str, still_wanted: &dyn Fn() -> Result<(), String>) -> String {
     let before = fingerprint(target);
     let latest = latest_release(false);
     let Latest::Found(version) = &latest else {
@@ -156,7 +167,7 @@ fn check(target: &Path, still_wanted: &dyn Fn() -> Result<(), String>) -> String
         return if installed == VERSION {
             format!("maxplayer {installed} is up to date (latest release: {version})")
         } else {
-            format!("maxplayer {installed} is installed. {}", restart_line())
+            format!("maxplayer {installed} is installed. {restart}")
         };
     }
     let from = match std::env::var(FROM_ENV) {
@@ -177,9 +188,8 @@ fn check(target: &Path, still_wanted: &dyn Fn() -> Result<(), String>) -> String
     ) {
         Ok((_, warnings)) => {
             let mut message = format!(
-                "installed maxplayer {version} at {} (it was {installed}). {} Release notes: {}",
+                "installed maxplayer {version} at {} (it was {installed}). {restart} Release notes: {}",
                 target.display(),
-                restart_line(),
                 crate::update_cli::release_notes_url(version)
             );
             for warning in warnings {
@@ -195,8 +205,75 @@ fn check(target: &Path, still_wanted: &dyn Fn() -> Result<(), String>) -> String
     }
 }
 
-fn restart_line() -> String {
+fn daemon_note() -> String {
     format!("This daemon keeps running {VERSION} until you restart it.")
+}
+
+const COMMAND_NOTE: &str =
+    "The next maxplayer command runs it; a daemon that is already running needs a restart.";
+
+/// For a command that must not wait: when automatic updates are on for the home at `root` and no
+/// check was made in the last [`CHECK_EVERY`], start one in a process of its own. Otherwise this only
+/// reads two small files. Best effort and silent: a problem here is not the command's.
+pub(crate) fn check_in_background(root: &Path) {
+    let _ = try_check_in_background(root);
+}
+
+fn try_check_in_background(root: &Path) -> Option<()> {
+    let (_, check_every) = periods(std::env::var(POLL_ENV).ok().as_deref());
+    if !State::load(root).is_due(now(), check_every) {
+        return None;
+    }
+    let config = home::bootstrap(root).ok()?.config;
+    if !config.auto_update || conflict(&config).is_some() {
+        return None;
+    }
+    let exe = installed_exe().ok()?;
+    // Held: a check runs now, or another command is starting one. Never waited for.
+    let lock = std::fs::File::create(root.join(LOCK_FILE)).ok()?;
+    lock.try_lock().ok()?;
+    let mut state = State::load(root);
+    if !state.is_due(now(), check_every) {
+        return None;
+    }
+    // Written first: if it cannot be, every command would start a process.
+    state.started_at = Some(now());
+    state.save(root).ok()?;
+    let mut command = Command::new(exe);
+    command
+        .arg(BACKGROUND_ARG)
+        .env("MAXPLAYER_HOME", root)
+        // None of the command's own pipes: whoever reads its output waits until they are closed.
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    // Its own process group, like the buyer daemon: a Ctrl-C at the command does not reach it.
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().ok()?;
+    // For `maxplayer mcp`, which lives on: an unwaited child stays a zombie.
+    std::thread::spawn(move || child.wait());
+    Some(())
+}
+
+/// `maxplayer __auto-update`: the check [`check_in_background`] announced. The result is in
+/// [`STATE_FILE`]; nobody reads this process's output or exit code.
+pub(crate) fn background_check() -> i32 {
+    let _ = try_background_check();
+    SUCCESS
+}
+
+fn try_background_check() -> Option<()> {
+    let target = installed_exe().ok()?;
+    let home = home::bootstrap(home::default_home_dir().ok()?).ok()?;
+    let _lock = lock(&home.root);
+    // A daemon finished a check while this process waited for the lock.
+    State::load(&home.root).started_at?;
+    let message = match still_wanted(&home) {
+        Ok(()) => check(&target, COMMAND_NOTE, &|| still_wanted(&home)),
+        Err(why) => why,
+    };
+    record(&home.root, &message);
+    Some(())
 }
 
 /// The version the file at `target` reports, a release or not.
@@ -214,23 +291,58 @@ fn installed_version(target: &Path) -> Result<String, String> {
         })
 }
 
-fn record(root: &Path, result: &str) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |since| since.as_secs());
-    let state = serde_json::json!({ "checked_at": now, "result": result }).to_string();
-    if let Err(error) = std::fs::write(root.join(STATE_FILE), state) {
-        opline!("auto update: {STATE_FILE} not written ({error})");
+/// [`STATE_FILE`]. Unreadable reads as empty: a check is due.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct State {
+    /// The last finished check and what happened.
+    #[serde(default)]
+    checked_at: Option<u64>,
+    #[serde(default)]
+    result: String,
+    /// A background check that was started and has not finished.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
+}
+
+impl State {
+    fn load(root: &Path) -> Self {
+        std::fs::read(root.join(STATE_FILE))
+            .ok()
+            .and_then(|json| serde_json::from_slice(&json).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, root: &Path) -> std::io::Result<()> {
+        std::fs::write(root.join(STATE_FILE), serde_json::to_string(self)?)
+    }
+
+    /// Whether a command starts a check at `now`. A time in the future (the clock was set back) does
+    /// not count.
+    fn is_due(&self, now: u64, check_every: Duration) -> bool {
+        let within = |at: Option<u64>, period: Duration| {
+            at.and_then(|at| now.checked_sub(at))
+                .is_some_and(|age| age < period.as_secs())
+        };
+        !within(self.checked_at, check_every)
+            && !within(self.started_at, RETRY_EVERY.min(check_every))
     }
 }
 
-fn last_check(root: &Path) -> Option<(u64, String)> {
-    let state = std::fs::read(root.join(STATE_FILE)).ok()?;
-    let state: serde_json::Value = serde_json::from_slice(&state).ok()?;
-    Some((
-        state["checked_at"].as_u64()?,
-        state["result"].as_str()?.to_owned(),
-    ))
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+fn record(root: &Path, result: &str) {
+    let state = State {
+        checked_at: Some(now()),
+        result: result.to_owned(),
+        started_at: None,
+    };
+    if let Err(error) = state.save(root) {
+        opline!("auto update: {STATE_FILE} not written ({error})");
+    }
 }
 
 /// `maxplayer update auto [on|off] [--home <dir>]`: `Some` sets, `None` prints.
@@ -292,11 +404,12 @@ fn command_inner(
         if set.is_some() {
             let _ = writeln!(
                 out,
-                "While a buyer or seller daemon runs on this home, it installs newer stable \
-                 releases over this binary, checked against the release's SHA256SUMS (releases are \
-                 not signed yet). It restarts nothing: a daemon runs the new version after its next \
-                 restart. Restart a daemon that an older maxplayer started, so that it reads this \
-                 setting."
+                "Newer stable releases are installed over this binary, checked against the \
+                 release's SHA256SUMS (releases are not signed yet). A running buyer daemon, seller \
+                 daemon or `maxplayer team watch` checks every 6 hours. Without one, `maxplayer team \
+                 inbox` and `team send` start the check in the background. Nothing is restarted: a \
+                 daemon runs the new version after its next restart. Restart a daemon that an older \
+                 maxplayer started, so that it reads this setting."
             );
         }
         if let Some(how) = installed_exe()
@@ -306,13 +419,26 @@ fn command_inner(
             let _ = writeln!(out, "This install is only told about new releases: {how}.");
         }
     }
-    if set.is_none()
-        && let Some((at, result)) = last_check(&root)
-    {
-        let ago = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |now| now.as_secs().saturating_sub(at));
-        let _ = writeln!(out, "last check ({} min ago): {result}", ago / 60);
+    if set.is_none() {
+        let state = State::load(&root);
+        let minutes = |at: u64| now().saturating_sub(at) / 60;
+        if let Some(at) = state.checked_at {
+            let _ = writeln!(
+                out,
+                "last check ({} min ago): {}",
+                minutes(at),
+                state.result
+            );
+        }
+        if on && let Some(at) = state.started_at {
+            let _ = writeln!(
+                out,
+                "A background check started {} min ago has not finished. If something stopped it, a \
+                 later `maxplayer team inbox` or `team send` starts it again; `maxplayer update` \
+                 installs the release now.",
+                minutes(at)
+            );
+        }
     }
     Ok(())
 }
@@ -328,6 +454,28 @@ mod tests {
         for unset in [None, Some(""), Some("0"), Some("-1"), Some("x")] {
             assert_eq!(periods(unset), secs(300, 21600), "{unset:?}");
         }
+    }
+
+    #[test]
+    fn a_command_starts_a_check_only_when_one_is_due() {
+        let due = |checked_at, started_at| {
+            let state = State {
+                checked_at,
+                started_at,
+                ..State::default()
+            };
+            state.is_due(1_000_000, CHECK_EVERY)
+        };
+        let ago = |secs: u64| Some(1_000_000 - secs);
+        assert!(due(None, None));
+        assert!(!due(ago(0), None) && !due(ago(21599), None));
+        assert!(due(ago(21600), None));
+        // Started and not finished: tried again sooner.
+        assert!(!due(None, ago(0)) && !due(ago(21600), ago(1799)));
+        assert!(due(None, ago(1800)) && due(ago(21600), ago(1800)));
+        assert!(!due(ago(60), ago(1800)));
+        // The clock was set back.
+        assert!(due(Some(1_000_001), None) && due(None, Some(1_000_001)));
     }
 
     #[test]

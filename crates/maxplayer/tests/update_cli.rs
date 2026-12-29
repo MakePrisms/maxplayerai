@@ -89,6 +89,17 @@ impl World {
         self.publish(&format!("maxplayer {NEW} ({COMMIT})"), None);
     }
 
+    /// A good release whose SHA256SUMS is a pipe: whoever installs it waits there.
+    fn publish_paused(&self) -> Paused {
+        self.publish_good();
+        let sums = self.path("release/SHA256SUMS");
+        let text = fs::read(&sums).unwrap();
+        fs::remove_file(&sums).unwrap();
+        let made = Command::new("mkfifo").arg(&sums).status().unwrap();
+        assert!(made.success());
+        Paused { sums, text }
+    }
+
     /// `<exe> <args>` with no inherited `MAXPLAYER_*` variable, an absent home and no mint on PATH.
     fn run(&self, exe: &Path, args: &[&str]) -> (i32, String, String) {
         let mut cmd = Command::new(exe);
@@ -140,6 +151,33 @@ impl World {
             .collect();
         assert_eq!(names, ["maxplayer"]);
         assert!(!self.path("home").exists(), "update created the home");
+    }
+}
+
+struct Paused {
+    sums: PathBuf,
+    text: Vec<u8>,
+}
+
+impl Paused {
+    /// Waits until the updater reads SHA256SUMS. It goes on when the text is written to the pipe.
+    fn reached(&self) -> (fs::File, Vec<u8>) {
+        // Opening the pipe for writing returns once the other side has opened it for reading.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let sums = self.sums.clone();
+        std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(sums)));
+        let pipe = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("the updater reads SHA256SUMS");
+        (pipe.unwrap(), self.text.clone())
+    }
+}
+
+fn wait_until(what: &str, done: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(60), "never: {what}");
+        std::thread::sleep(Duration::from_millis(50));
     }
 }
 
@@ -330,7 +368,7 @@ fn a_directory_this_user_cannot_write_is_refused_before_the_download() {
 
 // ── automatic updates: the same release, installed by a running daemon ───────────────────────
 
-/// A buyer daemon run from the installed binary of a [`World`], looking for a release every second.
+/// A daemon run from the installed binary of a [`World`], looking for a release every second.
 struct Daemon<'a> {
     world: &'a World,
     /// Short, unlike `world`'s directory: the daemon's socket path has a length limit.
@@ -387,11 +425,35 @@ impl<'a> Daemon<'a> {
         )
     }
 
-    fn serve(mut self) -> Self {
+    /// `maxplayer <args>` of the installed binary, with the real periods between checks.
+    fn agent(&self, args: &[&str]) -> Command {
+        let mut cmd = self.command(&self.world.exe);
+        cmd.env_remove("MAXPLAYER_AUTO_UPDATE_POLL_SECS").args(args);
+        cmd
+    }
+
+    /// The background checks of the installed binary that run now.
+    fn background_pids(&self) -> Vec<String> {
+        let pattern = format!("{} __auto-update", self.world.exe.display());
+        let found = Command::new("pgrep").args(["-f", &pattern]).output();
+        let pids = String::from_utf8(found.expect("run pgrep").stdout).unwrap();
+        pids.lines().map(str::to_owned).collect()
+    }
+
+    fn state(&self) -> Option<serde_json::Value> {
+        let state = fs::read(self.home.path().join("auto-update.json")).ok()?;
+        Some(serde_json::from_slice(&state).unwrap())
+    }
+
+    fn serve(self) -> Self {
+        self.start(&["buyer", "serve"])
+    }
+
+    fn start(mut self, args: &[&str]) -> Self {
         let log = fs::File::create(self.home.path().join("log")).unwrap();
         let child = self
             .command(&self.world.exe)
-            .args(["buyer", "serve"])
+            .args(args)
             .stdout(Stdio::null())
             .stderr(log)
             .spawn()
@@ -519,20 +581,9 @@ fn a_config_change_during_the_download_is_respected() {
         (image, "not installed: [sandbox] image = \"my/image:1\""),
     ] {
         let w = World::new();
-        w.publish_good();
-        let sums = w.path("release/SHA256SUMS");
-        let text = fs::read(&sums).unwrap();
-        fs::remove_file(&sums).unwrap();
-        let made = Command::new("mkfifo").arg(&sums).status().unwrap();
-        assert!(made.success());
+        let download = w.publish_paused();
         let mut daemon = Daemon::home(&w, "auto_update = true").serve();
-        // Opening the pipe for writing returns once the daemon has opened it for reading.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(fs::OpenOptions::new().write(true).open(sums)));
-        let mut pipe = rx
-            .recv_timeout(Duration::from_secs(60))
-            .expect("the daemon reads SHA256SUMS")
-            .unwrap();
+        let (mut pipe, text) = download.reached();
         fs::write(daemon.home.path().join("config.toml"), config).unwrap();
         std::io::Write::write_all(&mut pipe, &text).unwrap();
         drop(pipe);
@@ -577,4 +628,179 @@ fn a_custom_sandbox_image_and_automatic_updates_exclude_each_other() {
     assert!(row().starts_with("FAIL"), "{}", row());
     fs::write(&config, format!("auto_update = true\n{text}")).unwrap();
     assert!(row().starts_with("PASS"), "{}", row());
+}
+
+/// `team watch` is a daemon like the buyer and the seller, and doctor names it when it is outdated.
+#[test]
+fn a_team_watch_installs_a_release_and_doctor_asks_for_its_restart() {
+    let w = World::new();
+    w.publish_good();
+    let mut watch = Daemon::home(&w, "").start(&["team", "watch"]);
+    watch.wait_for("maxplayer team watch: ");
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(!watch.log().contains("auto update"), "{}", watch.log());
+    w.assert_untouched();
+
+    let (code, out) = watch.run(&["update", "auto", "on"]);
+    assert_eq!(code, 0, "{out}");
+    watch.wait_for(&format!("installed maxplayer {NEW} at "));
+    let (_, version, _) = w.run(&w.exe, &["--version"]);
+    assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
+    if cfg!(target_os = "linux") {
+        let (_, out) = watch.run(&["doctor", "--offline"]);
+        let pid = watch.child.as_ref().unwrap().id();
+        let row = format!("team watch daemon pid {pid} runs a binary that has since been replaced");
+        assert!(out.contains(&row), "{out}");
+        assert!(out.contains("restart `maxplayer team watch`"), "{out}");
+    }
+}
+
+/// The check runs in one process of its own, however many commands ask for it. The commands return
+/// while its download is still waiting (`output` also waits for every holder of their stdout).
+#[test]
+fn team_commands_start_one_background_check_and_do_not_wait_for_it() {
+    let w = World::new();
+    let download = w.publish_paused();
+    let agent = Daemon::home(&w, "auto_update = true");
+    let commands: Vec<_> = [["team", "inbox"], ["team", "inbox"], ["team", "inbox"]]
+        .iter()
+        .map(|args| {
+            let mut cmd = agent.agent(args);
+            cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+            cmd.spawn().unwrap()
+        })
+        .collect();
+    for command in commands {
+        let output = command.wait_with_output().unwrap();
+        let text = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+        assert!(!text.contains("update"), "silent: {text}");
+    }
+    let (mut pipe, text) = download.reached();
+    agent.agent(&["team", "inbox"]).output().unwrap();
+    assert_eq!(agent.background_pids().len(), 1);
+    w.assert_untouched();
+    let (_, out) = agent.run(&["update", "auto"]);
+    assert!(out.contains("min ago has not finished"), "{out}");
+    assert!(!out.contains("last check"), "{out}");
+
+    std::io::Write::write_all(&mut pipe, &text).unwrap();
+    drop(pipe);
+    wait_until("the check finishes", || {
+        agent.state().is_some_and(|s| s["checked_at"].is_u64())
+    });
+    let (_, version, _) = w.run(&w.exe, &["--version"]);
+    assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
+    w.assert_no_leftovers();
+    let (_, out) = agent.run(&["update", "auto"]);
+    assert!(
+        out.contains(&format!("installed maxplayer {NEW} at ")),
+        "{out}"
+    );
+    assert!(out.contains("The next maxplayer command runs it"), "{out}");
+    assert!(!out.contains("has not finished"), "{out}");
+}
+
+/// A sandbox may end every process of a command. Nothing is broken, and a later command tries again.
+#[test]
+fn a_background_check_that_was_stopped_is_started_again_later() {
+    let w = World::new();
+    let download = w.publish_paused();
+    let agent = Daemon::home(&w, "auto_update = true");
+    agent.agent(&["team", "inbox"]).output().unwrap();
+    let (pipe, text) = download.reached();
+    let pids = agent.background_pids();
+    let killed = Command::new("kill").arg("-9").args(&pids).status().unwrap();
+    assert!(killed.success());
+    wait_until("the check is gone", || agent.background_pids().is_empty());
+    drop(pipe);
+    let ino = |path: &Path| fs::metadata(path).unwrap().ino();
+    assert_eq!(ino(&w.exe), ino(Path::new(env!("CARGO_BIN_EXE_maxplayer"))));
+
+    let started = agent.state().unwrap();
+    agent.agent(&["team", "inbox"]).output().unwrap();
+    assert_eq!(agent.state().unwrap(), started, "tried again at once");
+
+    fs::remove_file(&download.sums).unwrap();
+    fs::write(&download.sums, text).unwrap();
+    let earlier = started["started_at"].as_u64().unwrap() - 31 * 60;
+    let state = format!("{{\"started_at\":{earlier}}}");
+    fs::write(agent.home.path().join("auto-update.json"), state).unwrap();
+    // `send` this time: it does the same.
+    agent
+        .agent(&["team", "send", "crew", "hi"])
+        .output()
+        .unwrap();
+    wait_until("the release is installed", || {
+        w.run(&w.exe, &["--version"]).1.contains(NEW)
+    });
+}
+
+/// The state file is written before a process is started, so without it none was.
+#[test]
+fn no_background_check_starts_when_none_is_wanted_or_due() {
+    let w = World::new();
+    w.publish_good();
+    let image = "\n[sandbox]\nmode = \"docker\"\nimage = \"my/image:1\"\n";
+    for (config, tail, args) in [
+        ("", "", ["team", "inbox"]),
+        ("auto_update = true", image, ["team", "inbox"]),
+        ("auto_update = true", "", ["team", "list"]),
+        ("auto_update = true", "", ["update", "auto"]),
+    ] {
+        let agent = Daemon::home(&w, config);
+        let path = agent.home.path().join("config.toml");
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{text}{tail}")).unwrap();
+        agent.agent(&args).output().unwrap();
+        assert_eq!(agent.state(), None, "{config}{tail} {args:?}");
+    }
+
+    // A daemon of this home, or an earlier command, checked an hour ago.
+    let agent = Daemon::home(&w, "auto_update = true");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let state = serde_json::json!({"checked_at": now.unwrap().as_secs() - 3600, "result": "x"});
+    let path = agent.home.path().join("auto-update.json");
+    fs::write(path, state.to_string()).unwrap();
+    agent.agent(&["team", "inbox"]).output().unwrap();
+    assert_eq!(agent.state(), Some(state));
+    w.assert_untouched();
+}
+
+/// An agent that only has the MCP server gets the same check, from a server that stays up.
+#[test]
+fn the_mcp_team_tools_start_the_background_check() {
+    use std::io::{BufRead, Write};
+    let w = World::new();
+    w.publish_good();
+    let agent = Daemon::home(&w, "auto_update = true");
+    let mut server = agent
+        .agent(&["mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut replies = std::io::BufReader::new(server.stdout.take().unwrap()).lines();
+    let mut call = |id: u32, tool: &str| {
+        let params = serde_json::json!({"name": tool, "arguments": {}});
+        let request = serde_json::json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": params});
+        writeln!(stdin, "{request}").unwrap();
+        replies.next().unwrap().unwrap()
+    };
+    call(1, "team_list");
+    assert_eq!(agent.state(), None, "team_list started a check");
+    call(2, "team_inbox");
+    wait_until("the release is installed", || {
+        w.run(&w.exe, &["--version"]).1.contains(NEW)
+    });
+    let children = || {
+        let pid = server.id().to_string();
+        let found = Command::new("pgrep").args(["-P", &pid]).output();
+        found.expect("run pgrep").stdout
+    };
+    wait_until("the server reaps the check", || children().is_empty());
+    assert_eq!(server.try_wait().unwrap(), None, "the server stays up");
+    server.kill().unwrap();
+    server.wait().unwrap();
 }

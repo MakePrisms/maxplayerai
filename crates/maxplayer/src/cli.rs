@@ -121,6 +121,11 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // Replace this binary with the latest stable release; running daemons keep the old one.
         #[cfg(feature = "wallet")]
         Some("update") => crate::update_cli::run(&args[2..], out, err),
+        // INTERNAL: the automatic update a command started in the background. Never a user surface.
+        #[cfg(feature = "wallet")]
+        Some(crate::auto_update::BACKGROUND_ARG) if args.len() == 2 => {
+            crate::auto_update::background_check()
+        }
         // Swarms on the home's relay (docs/specs/swarm.md §6): list, join, create, decide, ….
         Some("swarm") => crate::swarm_cli::run(&args[2..], out, err),
         // Teams on the home's relay (docs/specs/maxplayer-team.md): chat, follows and a shared repo.

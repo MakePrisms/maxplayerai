@@ -429,7 +429,7 @@ impl WatchStatus {
 }
 
 /// The watch's single-instance lock and its status file, under `<home>/team/`.
-const WATCH_LOCK_FILE: &str = "watch.lock";
+pub const WATCH_LOCK_FILE: &str = "watch.lock";
 const WATCH_STATUS_FILE: &str = "watch-status.json";
 
 /// The last status a `watch` on the home at `root` wrote, judged now ([`judge_watch_status`]).

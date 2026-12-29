@@ -9,7 +9,7 @@
 //! - Only a NEWER stable release is installed. GitHub's `releases/latest` never names a pre-release,
 //!   and an rc build ahead of it is left alone.
 //! - An install another tool owns is not touched: npm and nix get the command to run instead.
-//! - `maxplayer update auto on` lets a running daemon do this ([`crate::auto_update`]).
+//! - `maxplayer update auto on` makes this automatic ([`crate::auto_update`]).
 //! - Nothing is restarted. A running daemon keeps the old file's inode until the user restarts it.
 
 use std::io::Write;
@@ -43,14 +43,16 @@ fn write_usage(out: &mut dyn Write) {
          before it replaces anything, in one rename. When this binary is already at that version or\n\
          newer (a release candidate, for example), nothing changes.\n\
          \n\
-         It restarts nothing: a running buyer or seller daemon keeps the old version until you\n\
-         restart it, and `maxplayer doctor` names each one that still does.\n\
+         It restarts nothing: a running buyer daemon, seller daemon or `team watch` keeps the old\n\
+         version until you restart it, and `maxplayer doctor` names each one that still does.\n\
          \n\
          An npm or nix install is not changed; the command to update it is printed instead.\n\
          \n\
-         auto: with `on`, a running buyer or seller daemon checks a few times a day and installs newer\n\
-         stable releases the same way (`auto_update` in config.toml, off by default). You still\n\
-         restart the daemon yourself. Without on or off: the setting and the last check.\n\
+         auto: with `on`, newer stable releases are installed the same way (`auto_update` in\n\
+         config.toml, off by default). A running buyer daemon, seller daemon or `team watch` checks\n\
+         every 6 hours. Without one, `team inbox` and `team send` start the check in the background\n\
+         and do not wait for it. You still restart a daemon yourself. Without on or off: the setting\n\
+         and the last check.\n\
          \n\
          --from: download from this release directory instead of\n\
          \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://).\n\
@@ -274,8 +276,8 @@ fn writable(dir: &Path) -> bool {
 /// are only covered by the general sentence.
 fn restart_note(running: &[(&'static str, Option<u32>)]) -> String {
     let general = format!(
-        "Nothing was restarted: a buyer or seller daemon that is already running keeps {VERSION} \
-         until you restart it."
+        "Nothing was restarted: a buyer daemon, seller daemon or `team watch` that is already \
+         running keeps {VERSION} until you restart it."
     );
     if running.is_empty() {
         return general;

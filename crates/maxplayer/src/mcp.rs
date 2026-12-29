@@ -815,6 +815,9 @@ async fn call_tool_async(state: &McpState, params: &Value) -> Result<Value, Stri
     // The team tools run on the home's team state and relay, never through the daemon (no money).
     #[cfg(feature = "wallet")]
     if team::TEAM_TOOLS.contains(&name) {
+        if matches!(name, "team_inbox" | "team_send") {
+            crate::auto_update::check_in_background(&state.home.root);
+        }
         return Ok(team::tool_ok(team::call(&state.home, name, arguments).await?));
     }
     // The webhook tools talk to the home's relay over HTTP, never through the daemon (no money).

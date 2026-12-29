@@ -526,14 +526,15 @@ mod checks {
     /// How long `doctor` waits for the buyer daemon's `status` (each read and write).
     const STATUS_WAIT: Duration = Duration::from_secs(3);
 
-    /// Advisory, report-only, local: whether the buyer or seller daemon running on this home still
-    /// runs an older binary. An upgrade replaces the file, not the running processes: `maxplayer mcp`
+    /// Advisory, report-only, local: whether the buyer daemon, seller daemon or `team watch` running on
+    /// this home still runs an older binary. An upgrade replaces the file, not the running processes: `maxplayer mcp`
     /// 0.8.2 and later re-executes itself onto the new file at its next request, but each daemon keeps
     /// the old code until it is restarted, and nothing said so.
     pub(super) fn check_running_daemons(root: &Path) -> Check {
         let mut found = Vec::new();
         found.extend(buyer_daemon(root, STATUS_WAIT));
         found.extend(seller_daemon(root));
+        found.extend(team_watch(root));
         check_running_daemons_from(maxplayer_core::version(), &found)
     }
 
@@ -542,7 +543,8 @@ mod checks {
     pub(crate) fn running_daemons(root: &Path) -> Vec<(&'static str, Option<u32>)> {
         let found = seller_daemon(root)
             .into_iter()
-            .chain(buyer_daemon(root, STATUS_WAIT));
+            .chain(buyer_daemon(root, STATUS_WAIT))
+            .chain(team_watch(root));
         found.map(|daemon| (daemon.role, daemon.pid)).collect()
     }
 
@@ -609,10 +611,36 @@ mod checks {
         }
     }
 
+    /// The `maxplayer team watch` running on this home, if any: it holds its lock for as long as it
+    /// runs. It reports no version, so its file is what tells (Linux).
+    fn team_watch(root: &Path) -> Option<RunningDaemon> {
+        let status = maxplayer_team::read_watch_status(root).ok()?;
+        if status.state == "not_running" {
+            return None;
+        }
+        let lock = root.join("team").join(maxplayer_team::WATCH_LOCK_FILE);
+        let pid = maxplayer_core::seller_node::lock::identify(lock);
+        Some(RunningDaemon {
+            role: "team watch",
+            pid,
+            version: None,
+            exe: pid.map_or(Exe::Unknown, exe_of),
+            // Elsewhere than on Linux no `team watch` can be named: that alone is no warning.
+            problem: (cfg!(target_os = "linux") && pid.is_none()).then(|| {
+                Problem::NotVisible(
+                    "holds its lock, but its process is not visible from here (another user or container)".to_owned(),
+                )
+            }),
+        })
+    }
+
     pub(super) fn check_running_daemons_from(this: &str, found: &[RunningDaemon]) -> Check {
         use std::cmp::Ordering;
         if found.is_empty() {
-            return Check::pass(RUNNING_DAEMONS_CHECK, "no buyer or seller daemon is running on this home");
+            return Check::pass(
+                RUNNING_DAEMONS_CHECK,
+                "no buyer or seller daemon and no team watch is running on this home",
+            );
         }
         let (mut old, mut issues, mut fine) = (Vec::new(), Vec::new(), Vec::new());
         let mut old_roles = Vec::new();
@@ -665,6 +693,9 @@ mod checks {
         }
         if old_roles.contains(&"buyer") {
             hint.push("restart the buyer daemon on this version: once `maxplayer buyer status` shows `pending_award_attempts: []` and `unrecorded_confirmed_awards: []`, stop it by its pid and start it again at once (`maxplayer buyer serve`, or the next money tool); it resumes awarding and settling when it starts.");
+        }
+        if old_roles.contains(&"team watch") {
+            hint.push("restart `maxplayer team watch` on this version: stop it by its pid and start it again the same way; it catches up on the messages of the meantime.");
         }
         if !old.is_empty() {
             hint.push("`maxplayer mcp` 0.8.2 and later moves to a new binary on its own; restart an older one.");
@@ -3215,7 +3246,7 @@ fn auto_update_row(config: &maxplayer_core::home::MaxplayerConfig) -> Check {
         ),
         None => Check::pass(
             NAME,
-            "on (a running daemon installs newer stable releases; restart it to run them)",
+            "on (newer stable releases are installed over this binary; restart a daemon to run them)",
         ),
     }
 }
@@ -8076,6 +8107,27 @@ mod tests {
         assert!(!versionless.render().contains("started from this binary"), "{}", versionless.render());
         assert!(versionless.render().contains("maxplayer buyer status"), "{}", versionless.render());
         assert_eq!(exit_code(&[older, replaced, both, hidden]), SUCCESS, "advisory only");
+    }
+
+    /// The process that took the lock is gone and one that inherited it holds it, so the kernel names
+    /// no process that is visible here: what another user's or container's `team watch` looks like.
+    #[test]
+    #[cfg(all(feature = "wallet", target_os = "linux"))]
+    fn a_team_watch_that_is_not_visible_from_here_is_no_pass() {
+        let home = tempfile::tempdir().unwrap();
+        let team = home.path().join("team");
+        std::fs::create_dir(&team).unwrap();
+        let mut holder = std::process::Command::new("sh");
+        holder.args(["-c", "exec 9>watch.lock; flock 9; echo locked; exec sleep 60"]);
+        holder.current_dir(&team).stdout(std::process::Stdio::piped());
+        let mut holder = Reaped(holder.spawn().unwrap());
+        let mut line = String::new();
+        std::io::BufRead::read_line(&mut std::io::BufReader::new(holder.0.stdout.take().unwrap()), &mut line).unwrap();
+        assert_eq!(line, "locked\n");
+        let row = checks::check_running_daemons(home.path());
+        assert_eq!(row.status, Status::Warn, "{}", row.render());
+        assert!(row.render().contains("team watch daemon holds its lock, but its process is not visible"), "{}", row.render());
+        assert!(row.render().contains("check the version where it runs"), "{}", row.render());
     }
 
     /// A child process killed and reaped when dropped, so a failed assertion leaves nothing running.
