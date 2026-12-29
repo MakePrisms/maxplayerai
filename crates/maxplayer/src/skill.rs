@@ -1,25 +1,18 @@
-//! `maxplayer skill` — where the agent-facing documentation lives, and the ONE constant every
-//! other surface prints that pointer from.
+//! `maxplayer skill` — the agent-facing documentation this binary carries, and the ONE place every
+//! other surface takes its pointer to it from.
 //!
-//! Before this module, the whole binary carried exactly one route to the docs: the MCP
-//! `initialize.instructions` text in `mcp.rs`. A buyer that registers `maxplayer mcp` was told
-//! where the guides are; nobody else ever was — not `maxplayer --help`, not `maxplayer doctor`,
-//! not a seller configuring a new seat — and `mcp.rs` itself records that an MCP client may
-//! discard `instructions`. An operator whose box never touches MCP (a seller-only seat, or an
-//! agent that drives the CLI directly) therefore had no route at all.
+//! The pages are compiled in ([`pages`]), so an installed maxplayer reads the docs of its own
+//! version. The website serves the latest stable release's pages: right for a first install, and
+//! the fallback for an agent that has the MCP server but no shell.
 //!
-//! The URL text is deliberately a single constant, referenced from every path that prints it and
-//! asserted against by every test that guards it. Two copies of a URL drift silently — the web
-//! build already refuses to keep a second copy of `skill.md` for exactly this reason
-//! (`web/app/scripts/build.mjs`, the `/skill.md` alias comment).
-//!
-//! `maxplayer skill` itself is pure: no home bootstrap, no key, no wallet, no network. It must
-//! work on a box that has installed nothing but the binary, because that is the moment an agent
-//! needs the pointer.
+//! `maxplayer skill` and `maxplayer skill show` are pure: no home bootstrap, no key, no wallet, no
+//! network. They must work on a box that has installed nothing but the binary, because that is the
+//! moment an agent needs the docs.
 
 use std::io::Write;
 use std::path::PathBuf;
 
+pub mod pages;
 pub mod versions;
 
 const SUCCESS: i32 = 0;
@@ -34,67 +27,66 @@ macro_rules! site_base {
     };
 }
 
-/// The site path of a published skill, as `web/app/.well-known/skills/index.json` lists it.
-macro_rules! skill_path {
-    ($name:literal) => {
-        concat!("/.well-known/skills/", $name, "/skill.md")
+macro_rules! skill_url {
+    ($dir:literal) => {
+        concat!(site_base!(), "/.well-known/skills/", $dir, "/skill.md")
     };
 }
 
-/// The site origin (no trailing slash). Exposed so tests can assert every URL derives from it.
+/// The site origin (no trailing slash).
 pub const SITE_BASE: &str = site_base!();
 
 /// The orientation page: the homepage skill, which links every companion skill (buyer, seller,
-/// multi-turn buying, debugging, per-box operator notes). Also the URL the MCP handshake points at.
+/// multi-turn buying, debugging, per-box operator notes).
 pub const SKILL_URL: &str = concat!(site_base!(), "/skill.md");
 
-/// The machine-readable inventory of every published skill: `{name, description, path}` entries.
-pub const SKILL_INDEX_URL: &str = concat!(site_base!(), "/.well-known/skills/index.json");
+/// Wallet funding, MCP registration, the post_job → get_job loop.
+pub const BUYER_OPERATE_SKILL_URL: &str = skill_url!("buyer-operate");
 
-/// Site path of the buyer setup/operation skill (`maxplayer-buyer-operate`).
-pub const BUYER_OPERATE_SKILL_PATH: &str = skill_path!("buyer-operate");
+/// Stalled jobs, lapsed claims, unpaid sellers, stuck reservations.
+pub const DEBUG_BUYING_SKILL_URL: &str = skill_url!("debug-buying");
 
-/// The buyer setup/operation skill: wallet funding, MCP registration, the post_job → get_job loop.
-/// The MCP `post_job` description LEADS with it, and the first successful post_job result of each
-/// MCP server process carries it (`mcp.rs`).
-pub const BUYER_OPERATE_SKILL_URL: &str = concat!(site_base!(), skill_path!("buyer-operate"));
+/// `[swarm] enabled`, swarms, members, swarm jobs, tasks, minutes, budget.
+pub const SWARM_BUYER_SKILL_URL: &str = skill_url!("swarm-buyer");
 
-/// Site path of the buyer debugging skill (`maxplayer-debug-buying`).
-pub const DEBUG_BUYING_SKILL_PATH: &str = skill_path!("debug-buying");
+/// A team from one request: the wake-up (§5) and the trust answer (§4).
+#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
+pub const TEAM_SETUP_SKILL_URL: &str = skill_url!("team-setup");
 
-/// The buyer debugging skill: stalled jobs, lapsed claims, unpaid sellers, stuck reservations. The
-/// MCP `collect` description LEADS with it, and every MCP tool error result points at it (`mcp.rs`).
-pub const DEBUG_BUYING_SKILL_URL: &str = concat!(site_base!(), skill_path!("debug-buying"));
+/// The command that prints `page`, in backticks: for text whose reader has a shell.
+pub fn show_command(page: &str) -> String {
+    format!("`maxplayer skill show {page}`")
+}
 
-/// Site path of the swarm buyer skill (`maxplayer-swarm-buyer`).
-pub const SWARM_BUYER_SKILL_PATH: &str = skill_path!("swarm-buyer");
-
-/// The swarm buyer skill: `[swarm] enabled`, swarms, members, swarm jobs, tasks, minutes, budget.
-/// The MCP `swarm_create` and `swarm_job_create` descriptions LEAD with it (`mcp.rs`), listed only
-/// with `[swarm] enabled`.
-pub const SWARM_BUYER_SKILL_URL: &str = concat!(site_base!(), skill_path!("swarm-buyer"));
+/// The same for MCP text, where the reader may have no shell, or no `maxplayer` on its PATH (`npx`).
+/// The command comes first: clients cut long descriptions, and the website can be one release off.
+pub fn show_or_read(page: &str, url: &str) -> String {
+    format!("run {} (cannot run it? read {url})", show_command(page))
+}
 
 /// The one-line pointer shared by `maxplayer --help`, `maxplayer doctor` and the seller first-run
 /// path. One function, not three strings, so the pointer cannot be present on one surface and
 /// stale on another.
 pub fn docs_pointer_line() -> String {
-    format!("Docs for agents: {SKILL_URL}  (or run `maxplayer skill`)")
+    format!("Docs for agents: run {}", show_command("overview"))
 }
 
 /// Entry from `cli::run` for `maxplayer skill`.
 ///
-/// With no arguments, prints a few lines of plain text an agent can act on: the orientation URL,
-/// the skill index, and what to do with them — unchanged, and still pure. `applied` and `check`
-/// are the versioned-skills subcommands ([`versions`]). Anything else is a usage error: a flag
-/// that is silently ignored teaches the wrong lesson.
+/// With no arguments, lists the pages. `show` prints one ([`pages`]); `applied` and `check` are the
+/// versioned-skills subcommands ([`versions`]). Anything else is a usage error: a flag that is
+/// silently ignored teaches the wrong lesson.
 pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     // #570: a sole `--help` prints usage to STDOUT and exits 0.
     if crate::cli::is_help_request(args) {
         write_usage(out);
         return SUCCESS;
     }
-    // `maxplayer skill applied --help` / `check --help`: the same usage, on stdout.
-    if args.len() == 2 && matches!(args[0].as_str(), "applied" | "check") && args[1] == "--help" {
+    // `maxplayer skill show --help` / `applied --help` / `check --help`: the same usage, on stdout.
+    if args.len() == 2
+        && matches!(args[0].as_str(), "show" | "applied" | "check")
+        && args[1] == "--help"
+    {
         write_usage(out);
         return SUCCESS;
     }
@@ -103,11 +95,54 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             let _ = write!(out, "{}", render());
             SUCCESS
         }
+        Some("show") => run_show(&args[1..], out, err),
         Some("applied") => run_applied(&args[1..], out, err),
-        Some("check") => run_check(&args[1..], out, err, &versions::fetch_published),
+        Some("check") => run_check(&args[1..], out, err, pages::all()),
         Some(_) => {
             write_usage(err);
             USAGE_ERROR
+        }
+    }
+}
+
+/// `maxplayer skill show <name>`: the page on stdout, byte for byte. What a reader needs beside it
+/// goes to stderr, so a redirected file holds only the page.
+fn run_show(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let refuse = |err: &mut dyn Write, message: &str| {
+        let names: Vec<_> = pages::all().iter().map(pages::Page::short_name).collect();
+        let _ = writeln!(
+            err,
+            "maxplayer skill show: {message}\nPages: {}",
+            names.join(", ")
+        );
+        USAGE_ERROR
+    };
+    let [name] = args else {
+        return refuse(err, "give one page name");
+    };
+    let Some(page) = pages::find(name) else {
+        return refuse(err, &format!("no page {name:?} in this maxplayer"));
+    };
+    let _ = writeln!(
+        err,
+        "maxplayer {} docs: {}, version {}, {} KB. If your tool cuts long output, redirect it to a \
+         file and read that.\n\
+         Links to /.well-known/skills/<dir>/skill.md in this page: run `maxplayer skill show <dir>`.",
+        maxplayer_core::version(),
+        page.short_name(),
+        page.version,
+        page.text.len().div_ceil(1024),
+    );
+    match out
+        .write_all(page.text.as_bytes())
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => SUCCESS,
+        // `| head` closed the pipe: it has what it wanted.
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => SUCCESS,
+        Err(e) => {
+            let _ = writeln!(err, "maxplayer skill show: the page was cut short: {e}");
+            RUNTIME_ERROR
         }
     }
 }
@@ -170,16 +205,26 @@ fn run_applied(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     let (name, version) = match opts.positional.as_slice() {
         [] => (None, None),
         [name, version] => {
-            let name = match versions::normalize_name(name) {
-                Ok(name) => name,
-                Err(message) => return usage_error(err, &message),
+            // A page this binary has goes by its own name (`default` is maxplayer-overview); any
+            // other well-formed name is recorded as given, for a page newer than this binary.
+            let name = match pages::find(name) {
+                Some(page) => page.name.clone(),
+                None => match versions::normalize_name(name) {
+                    Ok(name) => name,
+                    Err(message) => return usage_error(err, &message),
+                },
             };
             match versions::parse_version(version) {
                 Ok(version) => (Some(name), Some(version)),
                 Err(message) => return usage_error(err, &message),
             }
         }
-        _ => return usage_error(err, "`applied` takes a skill name and a version, or nothing"),
+        _ => {
+            return usage_error(
+                err,
+                "`applied` takes a skill name and a version, or nothing",
+            );
+        }
     };
     let root = match resolve_home(&opts) {
         Ok(root) => root,
@@ -228,14 +273,12 @@ fn run_applied(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
                     })
                 );
             } else {
-                let was = previous
-                    .map(|p| format!(" (was {p})"))
-                    .unwrap_or_default();
+                let was = previous.map(|p| format!(" (was {p})")).unwrap_or_default();
                 let _ = writeln!(
                     out,
                     "Recorded {name} version {version}{was} in {}.\n\
                      `maxplayer skill check`, `maxplayer account status` and `maxplayer doctor` \
-                     will say when a newer version is out.",
+                     will say when an updated maxplayer brings a newer version.",
                     path.display()
                 );
             }
@@ -248,13 +291,12 @@ fn run_applied(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32
     }
 }
 
-/// `maxplayer skill check`: every recorded skill against the published index. `fetch` is
-/// [`versions::fetch_published`] in production; a parameter so tests need no network or env.
+/// `maxplayer skill check`: every recorded skill against `pages`, this binary's own in production.
 fn run_check(
     args: &[String],
     out: &mut dyn Write,
     err: &mut dyn Write,
-    fetch: &dyn Fn() -> Option<Result<Vec<versions::Published>, String>>,
+    pages: &[pages::Page],
 ) -> i32 {
     let opts = match parse_opts(args) {
         Ok(opts) => opts,
@@ -296,27 +338,7 @@ fn run_check(
         }
         return SUCCESS;
     }
-    let published = match fetch() {
-        Some(Ok(published)) => published,
-        Some(Err(message)) => return fail(out, err, "skill_index_unavailable", &message),
-        None if versions::index_url().is_none() => {
-            return fail(
-                out,
-                err,
-                "skill_index_disabled",
-                &format!("the check is off ({} is empty)", versions::SKILL_INDEX_ENV),
-            );
-        }
-        None => {
-            return fail(
-                out,
-                err,
-                "unsupported_build",
-                "this build has no network client (rebuild with default features)",
-            );
-        }
-    };
-    let reports = versions::compare(&applied, &published);
+    let reports = versions::compare(&applied, pages);
     if opts.json {
         let skills: Vec<_> = reports.iter().map(versions::Report::to_json).collect();
         let _ = writeln!(out, "{}", serde_json::json!({ "skills": skills }));
@@ -328,13 +350,9 @@ fn run_check(
                 let _ = writeln!(out, "{line}");
             }
             None => {
-                let note = match report.state {
-                    versions::State::Unversioned => " (the index has no version for it)",
-                    _ => "",
-                };
                 let _ = writeln!(
                     out,
-                    "{}: version {} is current{note}.",
+                    "{}: version {} is current.",
                     report.name, report.applied
                 );
             }
@@ -345,32 +363,41 @@ fn run_check(
 
 /// The text `maxplayer skill` prints. Pure, so the test asserts the exact output.
 pub fn render() -> String {
-    format!(
-        "maxplayer documentation for agents\n\
-         \x20 orientation:  {SKILL_URL}\n\
-         \x20 skill index:  {SKILL_INDEX_URL}\n\
-         Fetch the orientation page first: it links every companion skill (buyer setup, seller \
-         setup, multi-turn buying, debugging, and per-box operator notes). The index lists the same \
-         skills as machine-readable {{name, description, version, path}} entries.\n\
-         Copied part of a skill into your own instructions? Record it with `maxplayer skill \
-         applied <name> <version>`; `maxplayer skill check` then says when a newer version is out.\n"
-    )
+    let mut text = format!(
+        "maxplayer {} documentation for agents: the pages of this version.\n\
+         Start with:  maxplayer skill show overview\n\n",
+        maxplayer_core::version()
+    );
+    for page in pages::all() {
+        text.push_str(&format!(
+            "maxplayer skill show {}\n    {}\n",
+            page.short_name(),
+            page.description
+        ));
+    }
+    text.push_str(&format!(
+        "\nCopied part of a page into your own instructions? Record it with `maxplayer skill \
+         applied <name> <version>`; after an update, `maxplayer skill check` says what changed.\n\
+         The website has the pages of the latest stable version: {SKILL_URL}\n"
+    ));
+    text
 }
 
 fn write_usage(out: &mut dyn Write) {
     let _ = writeln!(
         out,
         "Usage:\n  \
-         maxplayer skill   # print where the agent documentation lives (orientation URL + skill index); needs no wallet, key or network\n  \
+         maxplayer skill   # list the documentation pages this maxplayer carries\n  \
+         maxplayer skill show <name>   # print one page to stdout; start with `overview`\n  \
          maxplayer skill applied <name> <version> [--home <dir>] [--json]   # record the version of a skill you copied into your own instructions (<home>/skills.json)\n  \
          maxplayer skill applied [--home <dir>] [--json]   # list the recorded versions\n  \
-         maxplayer skill check [--home <dir>] [--json]   # compare the recorded versions with the published skill index\n\
+         maxplayer skill check [--home <dir>] [--json]   # compare the recorded versions with this maxplayer's pages\n\
          \n\
-         <name> is the skill's `name` (e.g. maxplayer-team-setup; the maxplayer- prefix may be left off) and\n\
-         <version> its `metadata.version`, a date and release number like 2026-12-17.1. `maxplayer account status` and `maxplayer doctor` also flag a\n\
-         recorded skill with a newer version. Index: {SKILL_INDEX_URL} ({} overrides it; empty = off).\n\
-         Exit codes: 0 success, 1 usage error, 2 runtime error (check: the index could not be read)",
-        versions::SKILL_INDEX_ENV
+         No wallet, key or network is needed. <name> is a page's `name` (e.g. maxplayer-team-setup; the\n\
+         maxplayer- prefix may be left off) or, for show, a link to it. <version> is its\n\
+         `metadata.version`, a date and release number like 2026-12-17.1. `maxplayer account status` and\n\
+         `maxplayer doctor` also flag a recorded skill that this maxplayer has in a newer version.\n\
+         Exit codes: 0 success, 1 usage error, 2 runtime error"
     );
 }
 
@@ -391,109 +418,119 @@ mod tests {
     }
 
     #[test]
-    fn skill_prints_both_urls_to_stdout_and_nothing_else_happens() {
+    fn skill_lists_every_page_with_the_overview_command_first() {
         let (code, out, err) = captured(&[]);
         assert_eq!(code, 0);
         assert!(err.is_empty(), "stderr must stay empty:\n{err}");
         assert_eq!(out, render());
-        assert!(out.contains(SKILL_URL), "orientation URL missing:\n{out}");
+        let first = out.lines().find(|line| line.contains("skill show"));
         assert!(
-            out.contains(SKILL_INDEX_URL),
-            "skill index URL missing:\n{out}"
+            first.is_some_and(|line| line.ends_with("maxplayer skill show overview")),
+            "{out}"
         );
-        // Plain text an agent can act on: the two URLs each sit on their own line.
-        assert!(
-            out.lines()
-                .any(|line| line.trim_start().starts_with("orientation:"))
-        );
-        assert!(
-            out.lines()
-                .any(|line| line.trim_start().starts_with("skill index:"))
-        );
-    }
-
-    #[test]
-    fn skill_index_url_is_under_the_same_origin_as_the_orientation_page() {
-        // The index is derived by the web build from the same tree that publishes /skill.md; a
-        // pointer to some other origin would send an agent to an inventory that is not this one.
-        let origin = "https://www.maxplayer.ai/";
-        assert!(SKILL_URL.starts_with(origin));
-        assert!(SKILL_INDEX_URL.starts_with(origin));
-    }
-
-    // The specific skill URLs the MCP surface links are the site base + the published path, never a
-    // second hand-typed copy of either.
-    #[test]
-    fn specific_skill_urls_are_the_site_base_plus_their_published_path() {
-        assert_eq!(SITE_BASE, "https://www.maxplayer.ai");
-        assert_eq!(
-            BUYER_OPERATE_SKILL_URL,
-            format!("{SITE_BASE}{BUYER_OPERATE_SKILL_PATH}")
-        );
-        assert_eq!(
-            DEBUG_BUYING_SKILL_URL,
-            format!("{SITE_BASE}{DEBUG_BUYING_SKILL_PATH}")
-        );
-        assert_eq!(
-            BUYER_OPERATE_SKILL_URL,
-            "https://www.maxplayer.ai/.well-known/skills/buyer-operate/skill.md"
-        );
-        assert_eq!(
-            DEBUG_BUYING_SKILL_URL,
-            "https://www.maxplayer.ai/.well-known/skills/debug-buying/skill.md"
-        );
-        assert_eq!(
-            SWARM_BUYER_SKILL_URL,
-            format!("{SITE_BASE}{SWARM_BUYER_SKILL_PATH}")
-        );
-        assert_eq!(
-            SWARM_BUYER_SKILL_URL,
-            "https://www.maxplayer.ai/.well-known/skills/swarm-buyer/skill.md"
-        );
-        assert_eq!(SKILL_URL, format!("{SITE_BASE}/skill.md"));
-        assert_eq!(
-            SKILL_INDEX_URL,
-            format!("{SITE_BASE}/.well-known/skills/index.json")
-        );
-    }
-
-    // Link-rot guard: every skill the MCP surface links by path must be listed in the published
-    // inventory (`web/app/.well-known/skills/index.json`, compiled in so a move fails the build of
-    // this test) and its file must exist in the tree the site is built from. Renaming or removing
-    // either skill without updating these constants fails here, not on an agent's first fetch.
-    #[test]
-    fn linked_skill_paths_exist_in_the_published_skill_index() {
-        let index: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../web/app/.well-known/skills/index.json"
-        ))
-        .expect("index.json parses");
-        let listed: Vec<&str> = index["skills"]
-            .as_array()
-            .expect("index.json has a skills array")
-            .iter()
-            .filter_map(|skill| skill["path"].as_str())
-            .collect();
-        let web_app = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web/app");
-        for path in [
-            BUYER_OPERATE_SKILL_PATH,
-            DEBUG_BUYING_SKILL_PATH,
-            SWARM_BUYER_SKILL_PATH,
-        ] {
+        for page in pages::all() {
             assert!(
-                listed.contains(&path),
-                "{path} is not listed in web/app/.well-known/skills/index.json: {listed:?}"
+                out.contains(&format!(
+                    "\nmaxplayer skill show {}\n    {}\n",
+                    page.short_name(),
+                    page.description
+                )),
+                "{} missing:\n{out}",
+                page.name
             );
-            let file = web_app.join(path.trim_start_matches('/'));
-            assert!(file.is_file(), "{} does not exist", file.display());
+        }
+        assert!(out.trim_end().ends_with(SKILL_URL), "{out}");
+    }
+
+    #[test]
+    fn show_prints_the_page_byte_for_byte_and_the_notes_to_stderr() {
+        for page in pages::all() {
+            for name in [&page.dir, &page.name] {
+                let (code, out, err) = captured(&["show", name]);
+                assert_eq!(code, 0, "{name}: {err}");
+                assert!(out == page.text, "{name}: not the page");
+                assert_eq!(err.lines().count(), 2, "{err}");
+                assert!(
+                    err.starts_with(&format!(
+                        "maxplayer {} docs: {}, version {}, ",
+                        maxplayer_core::version(),
+                        page.short_name(),
+                        page.version
+                    )),
+                    "{err}"
+                );
+            }
         }
     }
 
     #[test]
-    fn docs_pointer_line_carries_the_shared_url_and_names_the_subcommand() {
-        let line = docs_pointer_line();
-        assert!(line.contains(SKILL_URL));
-        assert!(line.contains("maxplayer skill"));
-        assert!(!line.contains('\n'), "the pointer is ONE line: {line:?}");
+    fn show_refuses_a_bad_name_and_lists_the_pages() {
+        for tail in [
+            &["show"][..],
+            &["show", "../etc"],
+            &["show", "nope"],
+            &["show", "team-setup", "team-operate"],
+        ] {
+            let (code, out, err) = captured(tail);
+            assert_eq!(code, 1, "{tail:?}");
+            assert!(out.is_empty(), "{tail:?}");
+            for page in pages::all() {
+                assert!(err.contains(page.short_name()), "{tail:?}: {err}");
+            }
+        }
+    }
+
+    // A full disk must not look like a whole page; a closed pipe (`| head`) is not an error.
+    #[test]
+    fn show_fails_when_the_page_cannot_be_written() {
+        struct Failing(std::io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for (kind, want) in [
+            (std::io::ErrorKind::StorageFull, 2),
+            (std::io::ErrorKind::BrokenPipe, 0),
+        ] {
+            let mut err = Vec::new();
+            let args = ["overview".to_owned()];
+            assert_eq!(
+                run_show(&args, &mut Failing(kind), &mut err),
+                want,
+                "{kind:?}"
+            );
+        }
+    }
+
+    // Each pointer names a page by command and by URL. Both must be the same page of this binary,
+    // so a renamed or removed page fails here, not on an agent's first read.
+    #[test]
+    fn every_pointer_command_and_url_name_the_same_page() {
+        for (name, url) in [
+            ("overview", SKILL_URL),
+            ("buyer-operate", BUYER_OPERATE_SKILL_URL),
+            ("debug-buying", DEBUG_BUYING_SKILL_URL),
+            ("swarm-buyer", SWARM_BUYER_SKILL_URL),
+            ("team-setup", TEAM_SETUP_SKILL_URL),
+        ] {
+            let page = pages::find(name).unwrap_or_else(|| panic!("no page {name}"));
+            assert_eq!(page.short_name(), name);
+            assert_eq!(pages::find(url), Some(page), "{url}");
+        }
+        // The seller's runsc fix (maxplayer-core) names this one.
+        assert!(pages::find("debug-selling").is_some());
+    }
+
+    #[test]
+    fn docs_pointer_line_is_one_line_with_the_overview_command() {
+        assert_eq!(
+            docs_pointer_line(),
+            "Docs for agents: run `maxplayer skill show overview`"
+        );
     }
 
     #[test]
@@ -508,10 +545,13 @@ mod tests {
         assert!(out.is_empty());
         assert!(err.contains("Usage:"));
 
-        for sub in ["applied", "check"] {
+        for sub in ["show", "applied", "check"] {
             let (code, out, err) = captured(&[sub, "--help"]);
             assert_eq!(code, 0, "{sub} --help");
-            assert!(out.contains("maxplayer skill applied <name> <version>"), "{out}");
+            assert!(
+                out.contains("maxplayer skill applied <name> <version>"),
+                "{out}"
+            );
             assert!(err.is_empty());
         }
     }
@@ -534,14 +574,10 @@ mod tests {
         )
     }
 
-    fn check_with(
-        args: &[String],
-        published: Option<Result<Vec<versions::Published>, String>>,
-    ) -> (i32, String, String) {
+    fn check_with(args: &[String], pages: &[pages::Page]) -> (i32, String, String) {
         let mut out = Vec::new();
         let mut err = Vec::new();
-        let fetch = move || published.clone();
-        let code = run_check(args, &mut out, &mut err, &fetch);
+        let code = run_check(args, &mut out, &mut err, pages);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -577,6 +613,11 @@ mod tests {
 
         let (_, out, _) = run_args(&home_args(home, &["applied"]));
         assert_eq!(out, "maxplayer-team-setup  version 2026-12-18.2\n");
+
+        // The folder name of the one page that has another name.
+        let (code, out, _) = run_args(&home_args(home, &["applied", "default", "2026-12-17.1"]));
+        assert_eq!(code, 0);
+        assert!(out.contains("Recorded maxplayer-overview version"), "{out}");
     }
 
     #[test]
@@ -608,47 +649,44 @@ mod tests {
     }
 
     #[test]
-    fn check_with_nothing_recorded_never_fetches() {
-        let dir = tempfile::tempdir().unwrap();
-        let args = home_args(dir.path().to_str().unwrap(), &[]);
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let fetch = || -> Option<Result<Vec<versions::Published>, String>> {
-            panic!("nothing is recorded, so nothing may be fetched")
-        };
-        assert_eq!(run_check(&args, &mut out, &mut err, &fetch), 0);
-        assert!(String::from_utf8(out).unwrap().starts_with("No skill versions recorded"));
-    }
-
-    #[test]
     fn check_says_what_to_update_and_reports_json() {
         let dir = tempfile::tempdir().unwrap();
         let v = |text: &str| versions::parse_version(text).unwrap();
+        let home = dir.path().to_str().unwrap();
+        let page = |dir: &str, version: &str| pages::Page {
+            dir: dir.to_owned(),
+            name: format!("maxplayer-{dir}"),
+            description: String::new(),
+            version: v(version),
+            text: "",
+        };
+        let pages = [
+            page("team-setup", "2026-12-18.1"),
+            page("team-operate", "2026-12-17.3"),
+        ];
+
+        let (code, out, _) = check_with(&home_args(home, &[]), &pages);
+        assert_eq!(code, 0);
+        assert!(out.starts_with("No skill versions recorded"), "{out}");
+
         versions::record(dir.path(), "maxplayer-team-setup", v("2026-12-17.1"), 0).unwrap();
         versions::record(dir.path(), "maxplayer-team-operate", v("2026-12-17.3"), 0).unwrap();
-        let page = |name: &str, version: &str| versions::Published {
-            name: name.to_owned(),
-            version: Some(v(version)),
-            url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
-        };
-        let index = vec![
-            page("maxplayer-team-setup", "2026-12-18.1"),
-            page("maxplayer-team-operate", "2026-12-17.3"),
-        ];
-        let home = dir.path().to_str().unwrap();
 
-        let (code, out, err) = check_with(&home_args(home, &[]), Some(Ok(index.clone())));
+        let (code, out, err) = check_with(&home_args(home, &[]), &pages);
         assert_eq!(code, 0, "{err}");
         assert!(
             out.contains("maxplayer-team-operate: version 2026-12-17.3 is current."),
             "{out}"
         );
         assert!(
-            out.contains("maxplayer-team-setup: version 2026-12-18.1 is out (you applied 2026-12-17.1)"),
+            out.contains(
+                "maxplayer-team-setup: version 2026-12-18.1 is in this maxplayer (you applied \
+                 2026-12-17.1). Run `maxplayer skill show team-setup`"
+            ),
             "{out}"
         );
 
-        let (code, out, _) = check_with(&home_args(home, &["--json"]), Some(Ok(index)));
+        let (code, out, _) = check_with(&home_args(home, &["--json"]), &pages);
         assert_eq!(code, 0);
         let value: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
         let setup = value["skills"]
@@ -657,19 +695,15 @@ mod tests {
             .iter()
             .find(|s| s["name"] == "maxplayer-team-setup")
             .unwrap();
-        assert_eq!(setup["state"], "newer");
-        assert_eq!(setup["applied"], "2026-12-17.1");
-        assert_eq!(setup["current"], "2026-12-18.1");
-
-        // An unreadable index is the one place this is an error.
-        let (code, out, err) =
-            check_with(&home_args(home, &[]), Some(Err("timed out after 5s".into())));
-        assert_eq!(code, 2);
-        assert!(out.is_empty());
-        assert!(err.contains("timed out"), "{err}");
-        let (code, out, _) =
-            check_with(&home_args(home, &["--json"]), Some(Err("timed out".into())));
-        assert_eq!(code, 2);
-        assert!(out.contains("skill_index_unavailable"), "{out}");
+        assert_eq!(
+            *setup,
+            serde_json::json!({
+                "name": "maxplayer-team-setup",
+                "state": "newer",
+                "applied": "2026-12-17.1",
+                "current": "2026-12-18.1",
+                "url": TEAM_SETUP_SKILL_URL,
+            })
+        );
     }
 }

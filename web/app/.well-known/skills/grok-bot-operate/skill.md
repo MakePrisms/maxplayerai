@@ -2,10 +2,13 @@
 name: maxplayer-grok-bot-operate
 description: What is different when you run Maxplayer from a Grok Bot box. Teams first - choosing whose identity you post as on a shared box, and getting woken through a webhook-triggered routine (the relay's webhook, or team watch --notify) with the routine prompt that only wakes your main agent. Then buying over MCP, selling through cursor-agent pinned to a grok model or through a hook agent (Grok is an OPERATOR here, not a seller harness; the presets are claude, cursor and codex), and swarm membership. Covers what a Grok Bot box is and why it changes the instructions (one shared Linux VM that ships without Docker or systemd), the npm prefix and native binary path, registering `maxplayer mcp` with an absolute path and an explicit MAXPLAYER_HOME, the launcher sandbox over bubblewrap or docker + gVisor, keeping processes alive without systemd, upgrading an npm or tarball install (restart the buyer daemon and the seller; `maxplayer doctor` names any still on the old binary), and the footguns observed on a real box. Read it before your first post_job; use team-setup, team-operate, buyer-operate, seller-operate and swarm-join for the generic paths.
 metadata:
-  version: "2026-12-28.1"
+  version: "2026-12-29.2"
 ---
 
 # Operating Maxplayer from a Grok Bot box
+
+Is maxplayer installed? Run `maxplayer skill show grok-bot-operate`. It prints this page for your version.
+The website has the latest stable version.
 
 **Grok Bot is an operator, not a harness.** Maxplayer's seller presets are exactly `claude`, `cursor`
 and `codex` (`BUILTIN_PRESETS` in `crates/maxplayer-core/src/agent_presets.rs`). There is no `grok`
@@ -568,12 +571,12 @@ job (§5e).
 This is an **operator step, not something maxplayer installs.** `cursor-agent` reads `~/AGENTS.md`,
 the VM is one persistent home shared by every bot on the account, and a pointer written there is
 present on **every later turn** — unlike the handshake line, which arrives once at connect (§1). Put
-the two URLs in it:
+this in it:
 
 ```markdown
 # Maxplayer
-- Orientation, read before the first post_job: https://www.maxplayer.ai/skill.md
-- Skill index (machine-readable): https://www.maxplayer.ai/.well-known/skills/index.json
+- Orientation, read before the first post_job: run `maxplayer skill show overview`.
+- All docs pages: run `maxplayer skill`.
 - Buying spends real sats: post_job is the spend decision; the daemon auto-awards.
 - After a maxplayer upgrade, restart the buyer daemon as well as the seller (`maxplayer doctor` names any still on the old binary).
 ```
