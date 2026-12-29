@@ -84,7 +84,7 @@ fn pending_post_and_poll_cross_the_mcp_daemon_boundary() {
     // The first successful post_job of this server process points at the buyer guides.
     assert_eq!(
         posted["structuredContent"]["guides"]["buyer_operate"],
-        crate::skill::BUYER_OPERATE_SKILL_URL
+        crate::skill::show_by_tool("buyer-operate")
     );
     let polled = runtime
         .block_on(call_tool_async(
@@ -153,7 +153,7 @@ fn slow_post_job_beats_the_general_deadline_without_a_duplicate_post() {
     assert_eq!(slow["result"]["structuredContent"]["status"], "preparing");
     assert_eq!(
         slow["result"]["structuredContent"]["guides"]["debug_buying"],
-        crate::skill::DEBUG_BUYING_SKILL_URL
+        crate::skill::show_by_tool("debug-buying")
     );
     assert_eq!(
         posts.load(Ordering::SeqCst),
