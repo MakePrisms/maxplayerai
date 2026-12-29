@@ -11,6 +11,20 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc11
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17. The CDK wallet and mint databases get new migrations; 0.8.6 still
+  opens them (checked with 0.18.8).
+- Client changes since rc10: CDK 0.17.2 to 0.18.9 (#1737), the mint's release build with a CI
+  check for it (#1768), and automatic updates for homes that only use teams (#1767).
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
 ## v0.8.7-rc10
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and

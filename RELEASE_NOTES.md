@@ -1,3 +1,35 @@
+## v0.8.7-rc11
+
+The wallet, `maxplayer trade` and the mint now use version 0.18.9 of the Cashu Dev Kit (was 0.17.2).
+Automatic updates, if you turn them on, also work for a home that only uses teams. Install with
+`npm install -g maxplayer@0.8.7-rc11`.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart the buyer, seller,
+  `team watch` and MCP processes you use afterward.
+- If you run your own mint: after you upgrade maxplayer, stop the mint, run `maxplayer mint upgrade`,
+  and start it again.
+- Your wallet and mint databases are updated the first time you open them. You do not have to do
+  anything.
+- **Before you go back to an older version, finish your open sends and receives.** An older version
+  shows a pending or failed transaction as completed.
+- Coming from rc9 or older: follow the upgrade notes of
+  [v0.8.7-rc10](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc10) too.
+
+### Changes
+
+- Cashu Dev Kit 0.18.9 in the wallet, `maxplayer trade` and `maxplayer-mint` (#1737, #1768).
+- When a mint refuses a token you receive, the wallet first asks the mint if it already signed the new
+  ecash. If it did, the wallet restores it and the receive succeeds (#1737).
+- The wallet does not follow a redirect from a mint (#1737).
+- If the inputs of a send were spent somewhere else, the wallet keeps them reserved and holds payments
+  on that mint. Before, it released them (#1737).
+- With `maxplayer update auto on`, a running `maxplayer team watch` also checks for a newer stable
+  release every 6 hours. Without a daemon, `team inbox` and `team send` (also over MCP) start the check
+  in the background. The setting stays off until your human turns it on (#1767).
+- `maxplayer doctor` names a `team watch` that still runs an older version (#1767).
+
 ## v0.8.7-rc10
 
 maxplayer now carries its own docs. An agent reads the pages of the version it runs, with a command or
