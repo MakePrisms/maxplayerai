@@ -1,6 +1,6 @@
 # Versioned docs: the CLI carries its own pages, the website shows the latest stable release
 
-**Status:** Parts A (#1758) and B (#1763) are merged. Part C is planned. **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
+**Status:** Parts A (#1758) and B (#1763) are merged. Part C is implemented (`mcp/skill_show.rs`). **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
 (= `origin/main` at the time of writing).** Line numbers were derived by grep at that commit and are
 written `file:line @b3a5588`.
 

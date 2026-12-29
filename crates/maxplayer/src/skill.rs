@@ -2,8 +2,8 @@
 //! other surface takes its pointer to it from.
 //!
 //! The pages are compiled in ([`pages`]), so an installed maxplayer reads the docs of its own
-//! version. The website serves the latest stable release's pages: right for a first install, and
-//! the fallback for an agent that has the MCP server but no shell.
+//! version: with `maxplayer skill show`, or with the MCP tool `skill_show` where there is no shell.
+//! The website serves the latest stable release's pages, which is right for a first install.
 //!
 //! `maxplayer skill` and `maxplayer skill show` are pure: no home bootstrap, no key, no wallet, no
 //! network. They must work on a box that has installed nothing but the binary, because that is the
@@ -19,49 +19,36 @@ const SUCCESS: i32 = 0;
 const USAGE_ERROR: i32 = 1;
 const RUNTIME_ERROR: i32 = 2;
 
-/// The site every published skill is served from, as a literal so `concat!` can derive each URL
-/// from it at compile time. The ONE place the origin is spelled: every URL below is built from it.
+/// The site every published skill is served from (no trailing slash), as a literal so `concat!` can
+/// use it. The ONE place the origin is spelled.
 macro_rules! site_base {
     () => {
         "https://www.maxplayer.ai"
     };
 }
 
-macro_rules! skill_url {
-    ($dir:literal) => {
-        concat!(site_base!(), "/.well-known/skills/", $dir, "/skill.md")
-    };
-}
-
-/// The site origin (no trailing slash).
 pub const SITE_BASE: &str = site_base!();
 
 /// The orientation page: the homepage skill, which links every companion skill (buyer, seller,
 /// multi-turn buying, debugging, per-box operator notes).
 pub const SKILL_URL: &str = concat!(site_base!(), "/skill.md");
 
-/// Wallet funding, MCP registration, the post_job → get_job loop.
-pub const BUYER_OPERATE_SKILL_URL: &str = skill_url!("buyer-operate");
-
-/// Stalled jobs, lapsed claims, unpaid sellers, stuck reservations.
-pub const DEBUG_BUYING_SKILL_URL: &str = skill_url!("debug-buying");
-
-/// `[swarm] enabled`, swarms, members, swarm jobs, tasks, minutes, budget.
-pub const SWARM_BUYER_SKILL_URL: &str = skill_url!("swarm-buyer");
-
-/// A team from one request: the wake-up (§5) and the trust answer (§4).
-#[cfg_attr(not(feature = "wallet"), allow(dead_code))]
-pub const TEAM_SETUP_SKILL_URL: &str = skill_url!("team-setup");
-
 /// The command that prints `page`, in backticks: for text whose reader has a shell.
 pub fn show_command(page: &str) -> String {
     format!("`maxplayer skill show {page}`")
 }
 
+/// The MCP tool that returns a page (`mcp/skill_show.rs`).
+pub const SHOW_TOOL: &str = "skill_show";
+
 /// The same for MCP text, where the reader may have no shell, or no `maxplayer` on its PATH (`npx`).
-/// The command comes first: clients cut long descriptions, and the website can be one release off.
-pub fn show_or_read(page: &str, url: &str) -> String {
-    format!("run {} (cannot run it? read {url})", show_command(page))
+/// The tool comes first: clients cut long descriptions. The command is for a client that listed the
+/// tools before an update brought this one.
+pub fn show_by_tool(page: &str) -> String {
+    format!(
+        "call `{SHOW_TOOL}` with name `{page}` (or run {})",
+        show_command(page)
+    )
 }
 
 /// The one-line pointer shared by `maxplayer --help`, `maxplayer doctor` and the seller first-run
@@ -506,21 +493,9 @@ mod tests {
         }
     }
 
-    // Each pointer names a page by command and by URL. Both must be the same page of this binary,
-    // so a renamed or removed page fails here, not on an agent's first read.
     #[test]
-    fn every_pointer_command_and_url_name_the_same_page() {
-        for (name, url) in [
-            ("overview", SKILL_URL),
-            ("buyer-operate", BUYER_OPERATE_SKILL_URL),
-            ("debug-buying", DEBUG_BUYING_SKILL_URL),
-            ("swarm-buyer", SWARM_BUYER_SKILL_URL),
-            ("team-setup", TEAM_SETUP_SKILL_URL),
-        ] {
-            let page = pages::find(name).unwrap_or_else(|| panic!("no page {name}"));
-            assert_eq!(page.short_name(), name);
-            assert_eq!(pages::find(url), Some(page), "{url}");
-        }
+    fn the_overview_url_and_the_page_the_seller_names_exist() {
+        assert_eq!(pages::find(SKILL_URL), pages::find("overview"));
         // The seller's runsc fix (maxplayer-core) names this one.
         assert!(pages::find("debug-selling").is_some());
     }
@@ -702,7 +677,7 @@ mod tests {
                 "state": "newer",
                 "applied": "2026-12-17.1",
                 "current": "2026-12-18.1",
-                "url": TEAM_SETUP_SKILL_URL,
+                "url": pages::find("team-setup").unwrap().url(),
             })
         );
     }

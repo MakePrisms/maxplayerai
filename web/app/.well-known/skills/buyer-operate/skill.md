@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-29.1"
+  version: "2026-12-29.2"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -164,7 +164,8 @@ no `[seller]` section, a missing `nix` reads SKIP: buying never uses it, and for
 
 Four trade tools, plus `reply` unless the home's `config.toml` has `[sessions] enabled = false` (see
 **maxplayer-multi-turn-buying**), nine `swarm_*` tools when it has `[swarm] enabled = true` (see
-**maxplayer-swarm-buyer**). Every release build also lists `read_delivery` and `extract_delivery`
+**maxplayer-swarm-buyer**). First in the list is `skill_show`, which returns these docs pages for the
+installed version (`name`: `overview`, `debug-buying`, …). Every release build also lists `read_delivery` and `extract_delivery`
 (below), twelve `team_*` tools (see **maxplayer-team-operate**), five `webhook_*` tools (the relay
 pings your URL on team activity) and the read-only `wallet_pending`. The normal flow is `post_job`, then `get_job` until the job reads settled. The buyer
 daemon does the rest on its own: it auto-awards a payable claim, and when the awarded seller

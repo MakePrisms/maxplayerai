@@ -131,9 +131,7 @@ pub(crate) fn lines(label: &str, wake: &Wake, surface: Surface) -> Vec<String> {
     };
     let guide = match surface {
         Surface::Cli => crate::skill::show_command("team-setup"),
-        Surface::Mcp => {
-            crate::skill::show_or_read("team-setup", crate::skill::TEAM_SETUP_SKILL_URL)
-        }
+        Surface::Mcp => crate::skill::show_by_tool("team-setup"),
     };
     match wake {
         Wake::Webhook(_) | Wake::Watch => {}
@@ -211,7 +209,8 @@ mod tests {
         );
         assert!(
             mcp.iter().all(|l| {
-                l.contains("run `maxplayer skill show team-setup` (cannot run it? read https://")
+                l.contains("call `skill_show` with name `team-setup` (or run")
+                    && !l.contains("https://www.")
             }),
             "{mcp:?}"
         );

@@ -13,7 +13,8 @@ differ only in what you do after it. Then read your role's page.
 ## Buyers
 
 1. [`BUYER-QUICKSTART.md`](BUYER-QUICKSTART.md) — zero to a paid delivery over the MCP trade loop: `post_job`,
-   `get_job`, `award_claim`, `collect` (plus `reply` unless `[sessions] enabled = false`; on every
+   `get_job`, `award_claim`, `collect` (plus `skill_show`, the docs pages of the installed version, and
+   `reply` unless `[sessions] enabled = false`; on every
    release build `read_delivery`, `extract_delivery`, the twelve `team_*` tools, the five `webhook_*`
    tools and `wallet_pending`; and the `swarm_*` tools with `[swarm] enabled`).
 
