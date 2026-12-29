@@ -569,7 +569,7 @@ mod tests {
             _proxy: Url,
             _host_matcher: Option<&str>,
             _accept_invalid_certs: bool,
-        ) -> Result<(), cdk::Error> {
+        ) -> Result<(), cdk::http_client::HttpError> {
             Ok(())
         }
 
@@ -577,11 +577,11 @@ mod tests {
             &self,
             _url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
             R: DeserializeOwned,
         {
-            Err(cdk::Error::Custom(
+            Err(cdk::http_client::HttpError::Other(
                 "unexpected GET in NUT-07 regression".to_owned(),
             ))
         }
@@ -591,19 +591,39 @@ mod tests {
             url: Url,
             _auth: Option<cashu::nuts::AuthToken>,
             _payload: &P,
-        ) -> Result<R, cdk::Error>
+        ) -> Result<R, cdk::http_client::HttpError>
         where
-            P: Serialize + ?Sized + Send + Sync,
+            P: Serialize + Send + Sync,
             R: DeserializeOwned,
         {
             if !url.path().ends_with("/v1/checkstate") {
-                return Err(cdk::Error::Custom(format!(
+                return Err(cdk::http_client::HttpError::Other(format!(
                     "unexpected POST path in NUT-07 regression: {}",
                     url.path()
                 )));
             }
             serde_json::from_value(self.response.clone())
-                .map_err(|error| cdk::Error::Custom(error.to_string()))
+                .map_err(|error| cdk::http_client::HttpError::Other(error.to_string()))
+        }
+
+        async fn http_get_raw(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError> {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected raw GET {url}")))
+        }
+
+        async fn http_post_form_raw<P>(
+            &self,
+            url: url::Url,
+            _auth: Option<cashu::nuts::AuthToken>,
+            _payload: &P,
+        ) -> Result<cdk::http_client::RawResponse, cdk::http_client::HttpError>
+        where
+            P: serde::Serialize + Send + Sync,
+        {
+            Err(cdk::http_client::HttpError::Other(format!("unexpected form POST {url}")))
         }
     }
 

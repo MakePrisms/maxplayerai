@@ -3093,6 +3093,7 @@ mod tests {
                     payment_proof: None,
                     payment_method: None,
                     saga_id: None,
+                    status: cdk::wallet::types::TransactionStatus::Pending,
                 })
                 .await
                 .unwrap();

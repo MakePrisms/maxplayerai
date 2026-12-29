@@ -14,9 +14,11 @@ use anyhow::{Context, Result, anyhow, ensure};
 use cashu::nuts::nut00::ProofsMethods;
 use cashu::{nuts::*, secret::Secret};
 use cdk::{
-    amount::SplitTarget, cdk_database::WalletDatabase, mint_url::MintUrl, wallet::KeysetFilter,
+    amount::SplitTarget, cdk_database::WalletDatabase, mint_url::MintUrl,
+    wallet::types::KeysetFilter,
 };
 use cdk_common::wallet::ProofInfo;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{collections::HashSet, path::Path, str::FromStr};
@@ -40,7 +42,7 @@ pub enum ReceiveState {
     /// Terminal and FINAL: the mint returned a definitive NUT refusal
     /// ([`mint::MintRefusal::definitive`]) and a fresh probe found none of our outputs
     /// and every input UNSPENT. Nothing is retried (not by `recover`, not by repeating
-    /// `receive`): against cdk 0.17.2 every allowlisted code is deterministic for the
+    /// `receive`): against cdk 0.18.8 every allowlisted code is deterministic for the
     /// same inputs and outputs, so the identical swap can never succeed (PR #1119,
     /// review round 3). The token was not imported and can be redeemed elsewhere.
     Refused,
@@ -313,7 +315,7 @@ pub async fn receive(home: &Path, j: &Journal, mint: &str, raw: &str) -> Result<
     mint::unspent(mint, &inputs)
         .await
         .context("token is not UNSPENT at the mint (already spent or pending)")?;
-    let k = bounded_for(mint, w.fetch_active_keyset())
+    let k = bounded_for(mint, w.lowest_fee_active_keyset())
         .await
         .context("CDK wallet request not answered")??;
     let amounts = bounded_for(mint, w.get_keyset_fees_and_amounts_by_id(k.id))
@@ -764,7 +766,7 @@ mod tests {
             SecretKey::generate().public_key(),
         )
     }
-    /// cdk 0.17.2 MintUrl/Token accept a canonical nostr:// mint; whether `receive`
+    /// cdk 0.18.8 MintUrl/Token accept a canonical nostr:// mint; whether `receive`
     /// accepts it is decided solely by this crate's `Asset` canonicalization.
     #[test]
     fn cdk_token_parsing_accepts_nostr_mint_url() {
@@ -797,21 +799,18 @@ mod tests {
             )
             .to_string()
         };
-        let locked: Secret = cashu::nuts::nut10::Secret::from(SpendingConditions::new_p2pk(
+        let locked = Secret::try_from(SpendingConditions::new_p2pk(
             SecretKey::generate().public_key(),
             None,
         ))
-        .try_into()
         .unwrap();
         assert!(
             inspect(mint, &token(vec![proof(locked)])).is_err(),
             "SAFETY: P2PK refused"
         );
-        let htlc: Secret = cashu::nuts::nut10::Secret::from(
-            SpendingConditions::new_htlc_hash(&"ab".repeat(32), None).unwrap(),
-        )
-        .try_into()
-        .unwrap();
+        let htlc =
+            Secret::try_from(SpendingConditions::new_htlc_hash(&"ab".repeat(32), None).unwrap())
+                .unwrap();
         assert!(
             inspect(mint, &token(vec![proof(htlc)]))
                 .is_err_and(|e| e.to_string().contains("locked")),

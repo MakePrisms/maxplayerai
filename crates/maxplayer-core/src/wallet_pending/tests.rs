@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use cashu::secret::Secret;
 use cashu::{Amount, CurrencyUnit, Id, Proof, ProofState, SecretKey};
 use cdk::cdk_database::WalletDatabase;
-use cdk::wallet::types::{ProofInfo, Transaction, TransactionDirection, TransactionId};
+use cdk::wallet::types::{
+    ProofInfo, Transaction, TransactionDirection, TransactionStatus,
+};
 use cdk_sqlite::wallet::WalletSqliteDatabase;
 
 use super::*;
@@ -110,6 +112,7 @@ fn outgoing(mint: &str, rows: &[ProofInfo], timestamp: u64, attempt: Option<&str
         payment_proof: None,
         payment_method: None,
         saga_id: Some(uuid::Uuid::new_v4()),
+        status: TransactionStatus::Pending,
     }
 }
 
@@ -354,9 +357,13 @@ async fn a_partial_or_untrustworthy_answer_leaves_those_proofs_unknown() {
     let rows = pending_proofs(MINT, "partial", &[10, 10, 10, 10]);
     let ys: Vec<PublicKey> = rows.iter().map(|row| row.y).collect();
     // Each proof is its own token, so every token's state is one proof's state.
-    let transactions = rows
+    let transactions: Vec<Transaction> = rows
         .iter()
         .map(|row| outgoing(MINT, std::slice::from_ref(row), 1_000, None))
+        .collect();
+    let id_of: HashMap<PublicKey, String> = transactions
+        .iter()
+        .map(|transaction| (transaction.ys[0], transaction.id().to_string()))
         .collect();
     seed(&dir, rows, transactions).await;
     let stranger = SecretKey::generate().public_key();
@@ -378,10 +385,7 @@ async fn a_partial_or_untrustworthy_answer_leaves_those_proofs_unknown() {
         report
             .tokens
             .iter()
-            .find(|token| {
-                token.transaction_id.as_deref()
-                    == Some(TransactionId::new(vec![y]).to_string().as_str())
-            })
+            .find(|token| token.transaction_id.as_ref() == id_of.get(&y))
             .map(|token| token.mint_state)
     };
     assert_eq!(state_of(y0), Some(MintState::Unspent));
@@ -707,6 +711,39 @@ async fn the_listing_writes_nothing_to_the_wallet_database() {
         before,
         "the listing changed the wallet database"
     );
+}
+
+/// A send that failed after its row was written, then the same proof sent again: two rows list the
+/// proof, and the token belongs to the live one.
+#[tokio::test(flavor = "current_thread")]
+async fn a_failed_send_never_claims_a_proof_from_the_live_one() {
+    let dir = WalletDir::new("failed-row");
+    let sent = pending_proofs(MINT, "fr", &[8]);
+    let mut failed = outgoing(MINT, &sent, 1_000, Some("failed"));
+    failed.status = TransactionStatus::Failed;
+    let live = outgoing(MINT, &sent, 2_000, Some("live"));
+    seed(&dir, sent, vec![failed, live.clone()]).await;
+    let source = Script::all(State::Unspent);
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
+    assert_eq!(report.tokens.len(), 1);
+    assert_eq!(report.tokens[0].transaction_id, Some(live.id().to_string()));
+}
+
+/// This read never migrates. A wallet last opened before cdk 0.18 has no `status` column, and it
+/// still lists.
+#[tokio::test(flavor = "current_thread")]
+async fn a_wallet_not_migrated_to_the_status_column_still_lists() {
+    let dir = WalletDir::new("no-status");
+    let sent = pending_proofs(MINT, "ns", &[8]);
+    let tx = outgoing(MINT, &sent, 1_000, None);
+    seed(&dir, sent, vec![tx.clone()]).await;
+    rusqlite::Connection::open(dir.db())
+        .unwrap()
+        .execute_batch("ALTER TABLE transactions DROP COLUMN status")
+        .unwrap();
+    let source = Script::all(State::Unspent);
+    let report = pending_at(dir.path(), None, &source, BUDGET).await.unwrap();
+    assert_eq!(report.tokens[0].transaction_id, Some(tx.id().to_string()));
 }
 
 /// The database is opened read-only: a wallet file nobody may write to still lists.
