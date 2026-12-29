@@ -1,6 +1,6 @@
 # Versioned docs: the CLI carries its own pages, the website shows the latest stable release
 
-**Status:** design spec. No code written. **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
+**Status:** Part A is merged (#1758). Part B is in review (#1763). **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
 (= `origin/main` at the time of writing).** Line numbers were derived by grep at that commit and are
 written `file:line @b3a5588`.
 
@@ -126,7 +126,7 @@ counts as newer.
 
 `public/llms.txt`, `public/join.md` and the HTML pages still deploy from `main`. They describe how to
 install and join, and they rarely name new commands. Rule for authors: do not name an unreleased
-command there; add it in the stable bump. See open question 2.
+command there; add it in the stable bump. See open question 1.
 
 ## 3. Part B: the CLI carries its pages
 
@@ -139,7 +139,7 @@ command there; add it in the stable bump. See open question 2.
   `default`, `overview` and `maxplayer-overview` all work.
 - A page link pasted as the name (`/.well-known/skills/team-operate/skill.md#anchor`, with or without
   the site address) also works and prints the whole page. This is what an agent has in hand when it
-  follows a link.
+  follows a link. The short address `https://www.maxplayer.ai/skill.md` prints `overview`.
 - Prints two lines to stderr, so a redirected file stays clean:
 
   ```
@@ -165,8 +165,8 @@ images that compile `maxplayer` use the repo root as context. Today only tests i
 `web/`, so nothing fails. Re-include `web/app/.well-known` as the last rule in the
 file, and correct the comment above `web/`.
 The sandbox image is built at release time, not on PRs, so the PR would stay green and the release
-would fail. The PR must therefore build both images' builder stages once by hand, and add a CI test
-that `.dockerignore` keeps `web/app/.well-known/skills/default/skill.md`. The Nix build uses the full tree (`flake.nix:48 @b3a5588`).
+would fail. The PR must therefore build both images' builder stages once outside CI, and add a unit test
+that this rule is the last one in `.dockerignore`. The Nix build uses the full tree (`flake.nix:48 @b3a5588`).
 
 ### 3.3 Text that points at the docs
 
@@ -193,6 +193,10 @@ They compare the recorded versions with the embedded index.
 - **The message appears after an update**, which is when the new text applies:
   `maxplayer-team-setup: version 2026-12-23.1 is in this maxplayer (you applied 2026-12-17.1). Run
   maxplayer skill show team-setup, …`
+- **`unversioned` goes away.** This state said that the website's index gave no version for a page.
+  The build of the embedded index requires one for every page, and a test holds that.
+- **`skill applied` uses the page's own name.** `skill applied default VERSION` records
+  `maxplayer-overview`, so the later comparison finds the page.
 - **`Unpublished` needs new words.** An agent can copy a page from the website that its older binary
   does not have. "No longer published" would be false. New text: "not in the docs of maxplayer
   `<version>`: the page was removed, or it is newer than this maxplayer". The state value in JSON
@@ -259,7 +263,7 @@ Each must fail before its change, or when the named fault is put in.
 13. Remove the `.dockerignore` exception: the CI test fails.
 14. The `post_job` and `collect` descriptions still start with the pointer, now the command.
 15. Remove the `skill show` line from one page, or give it another page's name: the page test fails.
-16. By hand, before the release: give a new agent with maxplayer installed a task that needs the docs,
+16. By hand, before the release (open): give a new agent with maxplayer installed a task that needs the docs,
     once with a shell and once with MCP only. Record whether it uses the command or the website.
 
 ## 6. Deferred
@@ -273,13 +277,9 @@ Each must fail before its change, or when the named fault is put in.
 
 ## 7. Open questions
 
-1. **First copy: exactly `v0.8.6`, or today's live text?** Default: exactly `v0.8.6`. The website then
-   follows the rule from the first day. The cost is that the message limit returns to the `team-setup`
-   prompt until the next stable release (§2.4). If 0.8.7 is stable before Part A merges, the question
-   goes away.
-2. **Should `llms.txt` and `join.md` follow the stable copy too?** Default: no (§2.5). Neither has
+1. **Should `llms.txt` and `join.md` follow the stable copy too?** Default: no (§2.5). Neither has
    changed since `v0.8.6`.
-3. **Facts that are not tied to a version.** The overview page lists the keys of the experts that
+2. **Facts that are not tied to a version.** The overview page lists the keys of the experts that
    Maxplayer runs, and the current terms and privacy dates. `/market` reads the same expert list from
    `main`, so after a key change the two would differ until the next stable release. Default: accept
    it, and cut a small stable release if a listed key must be withdrawn quickly.
