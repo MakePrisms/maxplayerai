@@ -5,7 +5,7 @@
  *    otherwise the newest stable release-notes section.
  * 2. Nothing served mentions or relies on a release candidate: no `@rc` / `--tag rc` npm install,
  *    no `-rcN` version, no "pre-release" or "release candidate" guidance, anywhere under
- *    `public/`, `.well-known/` or `src/`. No served file needs an exemption today, so there is no
+ *    `public/`, `.well-known/`, `stable-docs/` or `src/`. No served file needs an exemption today, so there is no
  *    allow-list; add one here, with the reason, only for historical or legal text.
  *
  *   node --test web/app/test/stable-only-site.test.mjs
@@ -51,7 +51,7 @@ test("this tree's site version is a stable release", () => {
 
 // --- nothing served mentions a release candidate ------------------------------
 
-const SERVED = ["public", ".well-known", "src"].map((dir) => join(root, dir));
+const SERVED = ["public", ".well-known", "stable-docs", "src"].map((dir) => join(root, dir));
 const TEXT = new Set([".html", ".md", ".txt", ".json", ".css", ".svg", ".xml", ".js", ".mjs", ".ts"]);
 
 /** Each pattern names one way a page can point a reader at a release candidate. */

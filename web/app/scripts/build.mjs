@@ -43,7 +43,6 @@ const options = {
   bundle: true,
   define: {
     CONFIGURED_RELAY_URL: JSON.stringify(relay),
-    BUZZ_ENABLED: String(process.env.VERCEL_ENV === "production" && process.env.BUZZ_ENABLED === "1" && /^[0-9a-f]{64}$/.test(process.env.BUZZ_RELAY_SECRET ?? "")),
     WEB_ANALYTICS_ENABLED: String(process.env.VERCEL_ENV === "production"),
   },
   minify: true,
@@ -107,15 +106,17 @@ if (watch) {
     );
   }
 
-  // The agent-facing surface: skills, discovery index, /skill.md alias.
-  cpSync(join(root, ".well-known"), join(dist, ".well-known"), { recursive: true });
+  // The agent-facing surface: skills, discovery index, /skill.md alias. The skills are the latest
+  // stable release's (stable-docs/, see scripts/stable-docs.mjs), not this tree's .well-known/.
+  const stableSkills = join(root, "stable-docs", "skills");
+  cpSync(stableSkills, join(dist, ".well-known", "skills"), { recursive: true });
 
   // The legacy index remains the inventory for the skill URLs we already
   // publish. Discovery v0.2.0 adds integrity metadata, so derive every digest
   // from the same raw artifact bytes copied above instead of storing a second
   // value that can drift.
   const legacySkillIndex = JSON.parse(
-    readFileSync(join(root, ".well-known", "skills", "index.json"), "utf8"),
+    readFileSync(join(stableSkills, "index.json"), "utf8"),
   );
   const discoveryIndex = {
     $schema: "https://schemas.agentskills.io/discovery/0.2.0/schema.json",
@@ -139,7 +140,7 @@ if (watch) {
   // a second copy. Two files holding the same text drift, and the drift is
   // silent — agent tooling probes both paths and would get different
   // instructions.
-  cpSync(join(root, ".well-known", "skills", "default", "skill.md"), join(dist, "skill.md"));
+  cpSync(join(stableSkills, "default", "skill.md"), join(dist, "skill.md"));
 
   writeFileSync(join(dist, ".buildstamp"), JSON.stringify({ flat: true, stamp: STAMP }, null, 2) + "\n");
 

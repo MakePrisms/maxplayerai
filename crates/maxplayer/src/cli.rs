@@ -440,7 +440,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "wallet")]
     let _ = writeln!(
         out,
-        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself (`maxplayer update --help`)"
+        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself; `update auto on` lets a running daemon do it (`maxplayer update --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -468,7 +468,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "acp")]
     let _ = write!(
         out,
-        "  maxplayer seller buzz --help   # let people in a Buzz community work with this seller in chat\n  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
+        "  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
     );
     let _ = writeln!(
         out,

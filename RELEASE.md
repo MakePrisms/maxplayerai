@@ -131,6 +131,16 @@ fails outright.
    git fetch origin && git diff origin/main origin/<bump-branch>   # expect no output
    ```
 
+   On a **stable** bump, also check that no docs PR merged after the copy in `web/app/stable-docs` was
+   made (the release workflow stops on the same check):
+
+   ```sh
+   git fetch origin && git checkout --detach origin/main && node web/app/scripts/stable-docs.mjs --check
+   ```
+
+   If it fails, run `node web/app/scripts/stable-docs.mjs` in a small PR and tag that merge commit. If
+   the tag is already pushed, delete it first; nothing has been published.
+
 3. **Tag `main` at the squash-merge commit and push the tag.** Fetch first so you tag the commit the PR
    produced, not a stale local `main`. The repo signs tags (`tag.gpgSign`, SSH format) and every prior
    release tag is signed, so the tag must be **annotated with a message** — a bare `git tag v0.2.0` fails
@@ -174,13 +184,30 @@ and on GitHub Releases, and testers install them from there.
   `.well-known/skills/seller-tool-onboarding/skill.md` (version sentence, `git checkout` tag,
   default sandbox image tag) stay on the latest stable release.
 - **A stable bump (`X.Y.Z`) moves them** to the new version, together with any install line or
-  "from X.Y.Z" claim that should now point at it.
+  "from X.Y.Z" claim that should now point at it. Then run `node web/app/scripts/stable-docs.mjs` and
+  commit the result (next section).
 
 `web/app/test/site-version.mjs` decides the expected pin: `Cargo.toml`'s version when it is stable,
 otherwise the newest stable `## vX.Y.Z` section in `RELEASE_NOTES.md` (which must be older than the
 version the RC builds toward). `seller-tool-onboarding-skill.test.mjs` asserts the page against it, and `stable-only-site.test.mjs` fails on any release-candidate mention
-under `public/`, `.well-known/` or `src/`. `scripts/verify-release-version.sh` and
+under `public/`, `.well-known/`, `stable-docs/` or `src/`. `scripts/verify-release-version.sh` and
 `scripts/verify-release-surface.sh` do not read `web/app`.
+
+## Website docs: the latest stable release's pages
+
+The skill pages are written in `web/app/.well-known/skills/`. The website does not serve that folder. It
+serves `web/app/stable-docs/skills/`, a copy made at the last stable release (`stable-docs/VERSION`), so
+a page about an unreleased command stays off the site until the release that has it.
+
+- **Every stable bump** runs `node web/app/scripts/stable-docs.mjs` after the pins have moved. A bump
+  that forgets it fails `web/app/test/stable-docs.test.mjs`. An RC bump does not touch the copy.
+- **A stable release cut from a release branch** needs the copy on `main` too, because the site deploys
+  from `main`: `node web/app/scripts/stable-docs.mjs --from v<version>` in a PR after the tag. The PR's
+  diff must be only that release's pages.
+- **Never edit the copy by hand.** No check catches it between releases.
+
+`public/` (`llms.txt`, `join.md`, the HTML pages) still deploys from `main`. Do not name an unreleased
+command there, and link a new skill page from there only in the stable bump that releases it.
 
 ## What the tag does
 

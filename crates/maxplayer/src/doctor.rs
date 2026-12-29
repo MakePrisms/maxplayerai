@@ -3227,6 +3227,26 @@ fn build_report_checks(
     checks
 }
 
+/// The `auto update` row: on, off, or refused with a custom sandbox image ([`crate::auto_update`]).
+#[cfg(feature = "wallet")]
+fn auto_update_row(config: &maxplayer_core::home::MaxplayerConfig) -> Check {
+    const NAME: &str = "auto update";
+    if !config.auto_update {
+        return Check::pass(NAME, "off (`maxplayer update auto on` turns it on)");
+    }
+    match crate::auto_update::conflict(config) {
+        Some(why) => Check::fail(
+            NAME,
+            format!("auto_update = true cannot be used here: {why}"),
+            crate::auto_update::CONFLICT_FIX,
+        ),
+        None => Check::pass(
+            NAME,
+            "on (a running daemon installs newer stable releases; restart it to run them)",
+        ),
+    }
+}
+
 /// The `auto reports: on|off` row of a seller home's `maxplayer doctor` (report spec §12.1).
 #[cfg(feature = "wallet")]
 fn auto_reports_row(reports: &maxplayer_core::home::ReportsConfig) -> Check {
@@ -3353,6 +3373,9 @@ fn build_checks_with_environment(
         checks::check_agent_registry(seller, custom_agents, agent_host)
     }));
     checks.push(Box::new(move || checks::check_telemetry(telemetry)));
+    // Blocks the boot gate when automatic updates are on with a custom sandbox image.
+    let auto_update = auto_update_row(&home.config);
+    checks.push(Box::new(move || auto_update));
     // The seller boot gate blocks on this (issue #357): a launcher that cannot spawn would let the
     // node advertise and then fail every job. Bypassable, like every check, via --skip-doctor.
     if hook_only {

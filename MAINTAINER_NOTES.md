@@ -11,6 +11,18 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc9
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc8: Buzz connector removed (#1759), `maxplayer update` (#1753), automatic
+  updates (#1757). `maxplayer update` only installs stable releases, so an update from a real
+  GitHub release to 0.8.7 can be tested only after stable 0.8.7 is out.
+- The website part of #1759 went live with the merge. Its two Vercel variables are deleted.
+- Relay: no deploy needed for this release. #1754 is a CI check only.
+- For the stable notes: leave the Buzz connector out of the highlights. No stable release had it.
+
 ## v0.8.7-rc8
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and

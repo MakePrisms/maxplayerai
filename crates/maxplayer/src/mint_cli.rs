@@ -302,10 +302,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 #[cfg(feature = "wallet")]
 pub(crate) use wallet::{
-    CommitError, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, Relation, Source, VERSION,
-    VersionNotice, fetch_verify_commit, fingerprint, installed_exe, latest_release,
-    maxplayer_update_notice, mint_is_older_than, release_platform, remove_stale_stages,
-    shell_quote, stamp_after, version_notice,
+    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, Relation, Source,
+    VERSION, VersionNotice, fetch_verify_commit, fingerprint, installed_exe, is_newer,
+    is_prerelease, latest_release, maxplayer_update_notice, mint_is_older_than, probe_version,
+    release_platform, remove_stale_stages, shell_quote, stamp_after, version_notice,
 };
 
 #[cfg(feature = "wallet")]
@@ -741,7 +741,7 @@ mod wallet {
     /// The first stdout line of `<bin> --version`, bounded by [`VERSION_PROBE_TIMEOUT`]. Only the
     /// first line is read, so a background process the binary left holding its stdout cannot hold
     /// this up.
-    fn probe_version(bin: &Path) -> Result<String, String> {
+    pub(crate) fn probe_version(bin: &Path) -> Result<String, String> {
         let mut child = spawn(
             command(bin)
                 .arg("--version")
@@ -1016,7 +1016,12 @@ mod wallet {
         }
     }
 
-    pub(super) fn is_newer(candidate: &str, this: &str) -> bool {
+    /// Whether `version` is a pre-release (a release candidate).
+    pub(crate) fn is_prerelease(version: &str) -> bool {
+        parse_version(version).is_some_and(|v| !v.pre.is_empty())
+    }
+
+    pub(crate) fn is_newer(candidate: &str, this: &str) -> bool {
         match (parse_version(candidate), parse_version(this)) {
             (Some(a), Some(b)) => a.cmp_precedence(&b) == std::cmp::Ordering::Greater,
             _ => false,
