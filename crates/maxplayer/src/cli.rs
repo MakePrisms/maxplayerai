@@ -799,7 +799,7 @@ mod tests {
     }
 
     // The docs pointer on the paths that had none. Measured on the base commit: the whole binary
-    // carried exactly one route to https://www.maxplayer.ai/skill.md, the MCP handshake text — so
+    // carried exactly one route to the docs, the MCP handshake text — so
     // a seller-only operator, or an agent driving the CLI directly, was never told where the
     // guides are. Every assertion is against the ONE shared constant, never a hand-copied URL: a
     // copy in the test would let the constant change while the test keeps passing against the old
@@ -807,12 +807,13 @@ mod tests {
     // the top-level help is where an agent looks first.
     #[test]
     fn help_and_skill_carry_the_docs_pointer() {
-        let url = crate::skill::SKILL_URL;
+        let pointer = crate::skill::docs_pointer_line();
+        let pointer = pointer.as_str();
 
         let (code, out, _) = run_captured(["maxplayer", "--help"]);
         assert_eq!(code, 0);
         assert!(
-            out.contains(url),
+            out.contains(pointer),
             "`maxplayer --help` must point at the docs:\n{out}"
         );
         assert!(
@@ -835,19 +836,15 @@ mod tests {
         let (code, _, err) = run_captured(["maxplayer", "unknown"]);
         assert_eq!(code, 1);
         assert!(
-            err.contains(url),
+            err.contains(pointer),
             "usage on stderr must carry the pointer too:\n{err}"
         );
 
         let (code, out, err) = run_captured(["maxplayer", "skill"]);
         assert_eq!(code, 0, "stderr={err}");
         assert!(
-            out.contains(url),
-            "`maxplayer skill` must print the orientation URL:\n{out}"
-        );
-        assert!(
-            out.contains(crate::skill::SKILL_INDEX_URL),
-            "`maxplayer skill` must print the skill index URL:\n{out}"
+            out.contains("maxplayer skill show overview"),
+            "`maxplayer skill` must name the orientation page:\n{out}"
         );
         assert!(
             err.is_empty(),

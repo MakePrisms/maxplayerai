@@ -11,7 +11,8 @@
 # wallet/keys/journal under $MAXPLAYER_HOME cannot be read from here.
 #
 # Build from the REPO ROOT. The builder stage compiles the crate, so the context must hold the
-# workspace. The root .dockerignore keeps target/, .git/ and web/ out of the context:
+# workspace. The root .dockerignore keeps target/, .git/ and web/ out of the context
+# (except web/app/.well-known, the skill pages, which are compiled into the binary):
 #   docker build -f docker/maxplayer-sandbox/Dockerfile -t maxplayer-sandbox:latest .
 # Add `--build-arg MAXPLAYER_BUILD_COMMIT="$(git rev-parse HEAD)"` to stamp the binary with its
 # commit. Without it, `maxplayer --version` prints an honest `(unknown)` (#818).

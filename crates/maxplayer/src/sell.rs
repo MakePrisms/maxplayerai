@@ -922,13 +922,14 @@ mod tests {
     // #447/#595 root bug was a money string nothing checked, which let the copy drift from the mint
     // the code ships (this help had already drifted from its SELLER-QUICKSTART.md mirror).
     // The docs pointer on the seller first-run path. A seller never registers `maxplayer mcp`, so the
-    // handshake text — until now the binary's only route to https://www.maxplayer.ai/skill.md — never
-    // reaches the operator configuring a new seat. Asserted against the ONE shared constant, never a
-    // copied URL. Uses the raw-argv hatch so no adapter has to be on PATH; the pointer is about the
+    // handshake text — until now the binary's only route to the docs — never
+    // reaches the operator configuring a new seat. Asserted against the ONE shared line, never a
+    // copy of it. Uses the raw-argv hatch so no adapter has to be on PATH; the pointer is about the
     // seat being NEW, not about which harness it runs.
     #[test]
     fn first_run_writes_seller_and_points_at_the_docs_once() {
-        let url = crate::skill::SKILL_URL;
+        let pointer = crate::skill::docs_pointer_line();
+        let pointer = pointer.as_str();
         let root = std::env::temp_dir().join(format!(
             "maxplayer-first-run-docs-{}-{}",
             std::process::id(),
@@ -964,7 +965,7 @@ mod tests {
             "first run writes the seat:\n{first}"
         );
         assert!(
-            first.contains(url),
+            first.contains(pointer),
             "first run must point at the docs:\n{first}"
         );
 
@@ -981,7 +982,7 @@ mod tests {
             });
         let relaunch = String::from_utf8_lossy(&err);
         assert!(
-            !relaunch.contains(url),
+            !relaunch.contains(pointer),
             "a relaunch does not repeat the pointer:\n{relaunch}"
         );
 
@@ -990,7 +991,7 @@ mod tests {
         sell_usage(&mut usage);
         let usage = String::from_utf8_lossy(&usage);
         assert!(
-            usage.contains(url),
+            usage.contains(pointer),
             "`seller --help` must point at the docs:\n{usage}"
         );
         let _ = std::fs::remove_dir_all(&root);

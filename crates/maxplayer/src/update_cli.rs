@@ -158,11 +158,16 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
     if mint_is_older_than(version) {
         let _ = writeln!(out, "{MINT_REMINDER}");
     }
+    let _ = writeln!(out, "{SKILL_REMINDER}");
     Ok(())
 }
 
 pub(crate) const MINT_REMINDER: &str = "maxplayer-mint is version-locked to maxplayer: run \
      `maxplayer mint upgrade`, then restart the mint.";
+
+/// The new binary carries the pages of its version, so this is when a copied one can be stale.
+const SKILL_REMINDER: &str =
+    "If you copied parts of the docs into your own instructions, run `maxplayer skill check`.";
 
 pub(crate) fn release_notes_url(version: &str) -> String {
     format!("https://github.com/MakePrisms/maxplayerai/releases/tag/v{version}")
