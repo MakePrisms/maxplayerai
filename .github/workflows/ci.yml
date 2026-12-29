@@ -330,6 +330,10 @@ jobs:
           workspaces: crates/maxplayer-mint -> target
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      # `cargo test` also turns on the dev-dependencies' features, so it can pass while the build that
+      # release.yml runs does not compile. This checks the crate with its own features only.
+      - name: Check maxplayer-mint as the release builds it
+        run: cargo check --manifest-path crates/maxplayer-mint/Cargo.toml --locked
       - name: Test maxplayer-mint
         run: cargo test --manifest-path crates/maxplayer-mint/Cargo.toml --locked
       # The mint ships from the same tag as `maxplayer`, at the same version (release.yml build-mint).
