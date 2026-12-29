@@ -140,6 +140,7 @@ async fn collect_refuses_pay_when_delivered_tip_differs_from_bound_oid() {
     // lands at the tip-match. buyer == seller == the home key.
     let job_id = "a".repeat(64);
     let mut bind = AcceptedBind {
+        unscanned_signature: None,
         followup_id: None,
         private_evidence: None,
         delivery_kind: None,
@@ -268,6 +269,7 @@ fn from_scratch_bind(
     job_hash: &str,
 ) -> AcceptedBind {
     AcceptedBind {
+        unscanned_signature: None,
         followup_id: None,
         private_evidence: None,
         delivery_kind: None,
@@ -445,6 +447,7 @@ fn free_bind(
     job_hash: &str,
 ) -> AcceptedBind {
     AcceptedBind {
+        unscanned_signature: None,
         followup_id: None,
         private_evidence: None,
         delivery_kind: None,

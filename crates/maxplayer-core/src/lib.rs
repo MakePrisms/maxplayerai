@@ -45,8 +45,6 @@ mod store_maint;
 #[cfg(feature = "git-delivery")]
 pub(crate) mod store_seed;
 #[cfg(feature = "wallet")]
-pub mod buzz;
-#[cfg(feature = "wallet")]
 pub mod doctor;
 pub mod delivery_transport;
 pub mod driver;

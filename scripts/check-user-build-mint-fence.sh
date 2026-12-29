@@ -15,6 +15,7 @@
 # plain-HTTP source on loopback is refused before it is contacted and before --home or --bin-dir is
 # created. So is a plain-HTTP latest-release source for `maxplayer mint` (MAXPLAYER_RELEASES_LATEST_URL):
 # it is reported as "could not check", never contacted, and `maxplayer mint` still creates nothing.
+# `maxplayer update` is fenced the same way on both: its --from and its latest-release source.
 #
 # Every refusal must happen before any mint or relay is contacted (a local listener counts
 # connections) and before the --home directory is created. https:// and nostr:// mints must
@@ -138,6 +139,24 @@ if [ "$code" != 0 ] || ! grep -qF 'latest:    could not check (http:// is not su
 else
   echo "ok: maxplayer mint with an http:// latest-release source -> could not check, nothing created"
 fi
+
+# `maxplayer update`: a plain-HTTP --from is a usage error, and a plain-HTTP latest-release source
+# is refused; neither is contacted and the binary stays as it was.
+before=$(cksum <"$BIN")
+run_update() {
+  local want_code=$1 want_text=$2 latest=$3 code=0
+  shift 3
+  n=$((n + 1))
+  env -u MAXPLAYER_HOME MAXPLAYER_RELEASES_LATEST_URL="$latest" "$BIN" update "$@" \
+    >"$work/out" 2>"$work/err" || code=$?
+  if [ "$code" != "$want_code" ] || ! grep -qF -- "$want_text" "$work/err" || [ "$(cksum <"$BIN")" != "$before" ]; then
+    echo "FAIL: maxplayer update $*: exit $code, expected $want_code and '$want_text'"
+    cat "$work/out" "$work/err"; fail=1; return
+  fi
+  echo "ok: maxplayer update $* -> exit $code: $want_text"
+}
+run_update 1 "$HTTP_SOURCE_REFUSED" "file://$work/absent.json" --from "http://127.0.0.1:$PORT/release"
+run_update 2 'http:// is not supported' "http://127.0.0.1:$PORT/releases/latest"
 
 connections=$(wc -l <"$work/connections")
 if [ "$connections" != 0 ]; then

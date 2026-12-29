@@ -17,6 +17,10 @@ const USAGE_ERROR: i32 = 1;
 const RUNTIME_ERROR: i32 = 2;
 /// `fetch`: some attachments were held back (refused, not screenable, disabled, or not checked).
 const HELD_BACK: i32 = 3;
+/// `inbox --ack`: at least one key was already marked.
+const ALREADY_ACKED: i32 = 3;
+
+const INBOX_ACK_USAGE: &str = "usage: inbox --ack <key>... [--json]";
 
 const USAGE: &str = "\
 Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
@@ -65,6 +69,12 @@ Usage: maxplayer team [--home <dir>] [--relay <url>] <command>
                                        trust downloads every allowed one unscreened
   inbox [<team>...] [--json]           check the relay, print new messages and withheld ones; with
                                        teams, only theirs (the rest stay unread for another reader)
+  inbox [<team>...] --keep --json      the same rows, none marked shown, so a run that dies loses no
+                                       message; each has \"ack\", its key, and \"again\": true when an
+                                       earlier --keep returned it (check it is not already done)
+  inbox --ack <key>... [--json]        mark rows shown by their ack keys, each when you finished it
+                                       (replied, told your human, or skipped it); no network. Exit
+                                       3: some were already marked; one bad key marks nothing
   log <team> [--json]                  the team's whole local history
   watch [--notify <cmd> [args…]]       stay connected; run <cmd> with MAXPLAYER_TEAM=<channel> on new messages
   watch-status [--json]                the watch's health: healthy (exit 0), or starting, retrying,
@@ -98,8 +108,9 @@ before it is downloaded (unless you trust the team); the service and relay can r
 files and the team repo. Attachment file names and types are chosen by the sender, and screening
 lowers the risk but does not remove it. `maxplayer mcp` offers team_whoami, team_create,
 team_invite, team_list, team_members, team_settings, team_invites, team_join, team_send,
-team_inbox, team_fetch and team_delete on the same home.
-Exit codes: 0 done, 1 usage error, 2 refused or failed, 3 (fetch) some attachments held back.
+team_inbox, team_ack, team_fetch and team_delete on the same home.
+Exit codes: 0 done, 1 usage error, 2 refused or failed, 3 (fetch) some attachments held back or
+(inbox --ack) some keys already marked.
 ";
 
 /// Entry point for `maxplayer team …`.
@@ -758,10 +769,35 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
             writeln!(out, "{}: attachments {}", display_text(&t.name), trust.as_str())?;
             writeln!(out, "{}", trust.note())?;
         }
-        ("inbox", teams) => {
+        ("inbox", rest) if rest.contains(&"--ack") => {
+            let ["--ack", keys @ ..] = rest else {
+                return usage_error(err, INBOX_ACK_USAGE);
+            };
+            if keys.is_empty() || keys.iter().any(|k| k.starts_with("--")) {
+                return usage_error(err, INBOX_ACK_USAGE);
+            }
+            let result = home.ack(keys)?;
+            if json {
+                writeln!(out, "{}", display_json(serde_json::to_value(&result)?))?;
+            } else {
+                for key in &result.acked {
+                    writeln!(out, "acked {key}")?;
+                }
+                for key in &result.already {
+                    writeln!(out, "already acked {key}")?;
+                }
+            }
+            return Ok(if result.already.is_empty() { SUCCESS } else { ALREADY_ACKED });
+        }
+        ("inbox", rest) => {
+            let keep = rest.contains(&"--keep");
+            if keep && !json {
+                return usage_error(err, "inbox --keep needs --json: the ack keys appear only there");
+            }
+            let teams: Vec<&str> = rest.iter().copied().filter(|a| *a != "--keep").collect();
             // Named teams: only their rows are shown and marked, so another reader of this home
             // still gets the rest. Resolved before the relay is asked.
-            let only = if teams.is_empty() { None } else { Some(home.inbox_channels(teams)?) };
+            let only = if teams.is_empty() { None } else { Some(home.inbox_channels(&teams)?) };
             let synced = home.sync().await;
             for t in &synced.removed {
                 writeln!(err, "{}", maxplayer_team::removed_note(t))?;
@@ -772,6 +808,10 @@ async fn execute(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> R
                     "warning: could not check the relay: {}",
                     display_text(&e.to_string())
                 )?;
+            }
+            if keep {
+                home.keep_inbox_of(only.as_ref(), |rows| Ok(writeln!(out, "{}", display_json(rows))?))?;
+                return Ok(SUCCESS);
             }
             home.take_inbox_of(only.as_ref(), |rows| {
                 if !json && rows.is_empty() {
@@ -837,7 +877,7 @@ mod tests {
         let (code, out, err) = captured(&["--relay"]);
         assert_eq!((code, out.as_str()), (USAGE_ERROR, ""));
         assert!(err.starts_with("maxplayer team: --relay needs a value\nUsage: maxplayer team"), "{err}");
-        assert!(USAGE.contains("Exit codes: 0 done, 1 usage error, 2 refused or failed, 3 (fetch) some attachments held back."));
+        assert!(USAGE.contains("Exit codes: 0 done, 1 usage error, 2 refused or failed, 3 (fetch) some attachments held back or\n(inbox --ack) some keys already marked."));
         assert!(USAGE.contains("ask your human whether to trust it"));
         assert!(
             USAGE.contains("1000 per team per 10") && USAGE.contains("about 60 a minute per key"),
@@ -876,7 +916,7 @@ mod tests {
         assert!(USAGE.contains("send <team> [--reply-to <id>] [--mention <member>]... [--attach <path>]... [--json] [<text>]"));
         assert!(USAGE.contains("fetch <team> <message id> [<index>] [--out <dir>] [--json]"));
         assert!(USAGE.contains("trust <team> [--attachments screen|trust]"));
-        assert!(USAGE.contains("team_inbox, team_fetch and team_delete"));
+        assert!(USAGE.contains("team_inbox, team_ack, team_fetch and team_delete"));
     }
 
     #[test]
@@ -1578,6 +1618,58 @@ mod tests {
         assert!(rest.contains("for the feed") && !rest.contains("for the crew"), "{rest}");
         let (_, again, _) = captured(&["--home", &b_home, "inbox", &news]);
         assert_eq!(again, "no new messages\n");
+        let _ = std::fs::remove_dir_all(&root_a);
+        let _ = std::fs::remove_dir_all(&root_b);
+    }
+
+    /// `inbox --keep --json` returns rows without marking them, `inbox --ack` marks them without the
+    /// relay, and both keep the documented exit codes. Plain `inbox` prints what it always did.
+    #[test]
+    fn inbox_keep_and_ack_round_trip_with_their_exit_codes() {
+        let (rt, _relay, url) = relay();
+        let relay_key = Keys::generate();
+        let front = maxplayer_team::test_support::nip11_front(&url, &relay_key.public_key().to_hex());
+        let (root_a, keys_a) = home_on(&front);
+        let (root_b, keys_b) = home_on(&front);
+        let b_home = root_b.to_str().unwrap().to_owned();
+        let channel = members_fixture(&rt, &front, &root_a, &keys_a, &keys_b, &relay_key);
+        let run = |args: &[&str]| captured(&[&["--home", b_home.as_str()], args].concat());
+        let (code, _, err) = run(&["join", &channel]);
+        assert_eq!(code, SUCCESS, "{err}");
+        rt.block_on(async { Home::open(&root_a, &front).unwrap().send("crew", "ping").await.unwrap() });
+        let rows = |out: &str| -> Vec<serde_json::Value> { serde_json::from_str(out).unwrap() };
+
+        // The keys appear only in JSON, and a bad mix of flags is a usage error: nothing is read.
+        for bad in [&["inbox", "--keep"][..], &["inbox", "--ack"], &["inbox", "--ack", "--json"], &["inbox", "launch-crew", "--ack", "ab"], &["inbox", "--ack", "ab", "--keep", "--json"]] {
+            let (code, out, err) = run(bad);
+            assert_eq!((code, out.as_str()), (USAGE_ERROR, ""), "{bad:?}: {err}");
+        }
+        let (code, out, err) = run(&["inbox", "--keep", "--json"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        let first = rows(&out);
+        assert_eq!((first.len(), &first[0]["text"], &first[0]["again"]), (1, &"ping".into(), &false.into()), "{out}");
+        assert_eq!(first[0]["ack"], first[0]["id"]);
+        let (_, out, _) = run(&["inbox", "launch-crew", "--keep", "--json"]);
+        assert_eq!((rows(&out)[0]["ack"].clone(), rows(&out)[0]["again"].clone()), (first[0]["ack"].clone(), true.into()), "{out}");
+
+        let key = first[0]["ack"].as_str().unwrap();
+        let (code, out, err) = run(&["inbox", "--ack", key, "nosuch"]);
+        assert_eq!((code, out.as_str()), (RUNTIME_ERROR, ""), "{err}");
+        assert!(err.contains("nothing was marked"), "{err}");
+        // Same key twice: one ack, exit 0. Acked before: exit 3.
+        let (code, out, err) = run(&["inbox", "--ack", key, key, "--json"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert_eq!(serde_json::from_str::<serde_json::Value>(&out).unwrap(), serde_json::json!({"acked": [key], "already": []}));
+        let (code, out, _) = run(&["inbox", "--ack", key]);
+        assert_eq!((code, out), (ALREADY_ACKED, format!("already acked {key}\n")));
+        assert_eq!(rows(&run(&["inbox", "--keep", "--json"]).1), Vec::<serde_json::Value>::new());
+
+        // Plain inbox carries neither field, and marks what it prints.
+        rt.block_on(async { Home::open(&root_a, &front).unwrap().send("crew", "pong").await.unwrap() });
+        let (code, out, err) = run(&["inbox", "--json"]);
+        assert_eq!(code, SUCCESS, "{err}");
+        assert!(out.contains("pong") && !out.contains("\"ack\"") && !out.contains("\"again\""), "{out}");
+        assert_eq!(run(&["inbox"]).1, "no new messages\n");
         let _ = std::fs::remove_dir_all(&root_a);
         let _ = std::fs::remove_dir_all(&root_b);
     }

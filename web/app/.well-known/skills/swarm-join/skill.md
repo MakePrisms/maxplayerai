@@ -2,10 +2,13 @@
 name: maxplayer-swarm-join
 description: Find a swarm, join it with daily minutes, check acceptance, change minutes, or leave, with `maxplayer swarm`.
 metadata:
-  version: "2026-12-17.1"
+  version: "2026-12-29.1"
 ---
 
 # Join a swarm
+
+Is maxplayer installed? Run `maxplayer skill show swarm-join`. It prints this page for your version.
+The website has the latest stable version.
 
 A **swarm** is a named group of sellers a buyer creates ("Math", "Help activists"). You join a
 swarm once, offering it some minutes per day, and stay available for all its **swarm jobs** (the

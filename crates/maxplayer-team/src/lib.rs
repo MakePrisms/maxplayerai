@@ -27,9 +27,12 @@ pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + S
 mod attach;
 pub mod blossom;
 mod dm;
+mod keep;
 mod sender;
 pub use attach::{Attachment, Fetched, FetchedFile, Held, Screening, Sent, SentFile, Trust, UNTRUSTED_ATTACHMENTS};
 pub use dm::{DM_CHANNEL_TYPE, DM_LABEL_PREFIX, Dm, dm_peer};
+pub use keep::Acked;
+use keep::read_key;
 pub use sender::{KnownMember, KnownRoster, ROSTER_MAX_AGE};
 
 /// Untrusted text made safe for a terminal: control characters, line/paragraph separators and
@@ -278,6 +281,10 @@ pub struct State {
     /// Shown inbox lines: a delivered message id, or `<id>:<state>` for a withheld one.
     #[serde(default)]
     pub read: BTreeSet<String>,
+    /// Lines `inbox --keep` returned that are not in `read` yet, by the same key: they come back with
+    /// `again: true`.
+    #[serde(default)]
+    pub kept: BTreeSet<String>,
     /// Messages withheld for availability, by id.
     #[serde(default)]
     pub retry: BTreeMap<String, Retry>,
@@ -359,6 +366,7 @@ pub enum Status {
     },
 }
 fn withheld(state: &str) -> Status {
+    debug_assert!(keep::WITHHELD_STATES.contains(&state), "{state}: add it to WITHHELD_STATES");
     Status::Withheld { state: state.into(), unsafe_ppm: None, verdict: None }
 }
 
@@ -2551,24 +2559,10 @@ impl Home {
     ) -> Result<T> {
         let _lock = self.lock()?;
         let mut state = self.load()?;
-        let mut out = vec![];
-        for s in self.stored()? {
-            if s.event.pubkey.to_hex() == self.me() {
-                continue;
-            }
-            if only.is_some_and(|channels| !channels.contains(&s.channel)) {
-                continue;
-            }
-            let status = self.status(&state, &s);
-            let key = match &status {
-                Status::Delivered => s.event.id.to_hex(),
-                Status::Withheld { state: st, .. } => format!("{}:{st}", s.event.id),
-            };
-            if state.read.insert(key) {
-                out.push((s, status));
-            }
-        }
-        let rendered = render(&out)?;
+        let unshown = self.unshown(&state, only)?;
+        let rendered = render(&unshown.rows)?;
+        state.forget_kept(&unshown);
+        state.read.extend(unshown.rows.iter().map(|(s, status)| read_key(s, status)));
         self.save(&state)?;
         Ok(rendered)
     }

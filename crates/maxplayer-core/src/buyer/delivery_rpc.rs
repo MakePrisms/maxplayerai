@@ -77,16 +77,27 @@ pub(super) async fn read(context: &BuyerContext, id: Value, params: Value) -> Re
             );
         }
     };
-    let result = settled_key(context, &params.job_id, params.turn).and_then(|key| {
-        let bind = delivery_read::bind_for(&context.home, &key)?;
-        delivery_read::read(
-            &context.home,
+    let key = match settled_key(context, &params.job_id, params.turn) {
+        Ok(key) => key,
+        Err(error) => return Response::err(id, CODE_REFUSED, error),
+    };
+    let home = context.home.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let bind = delivery_read::bind_for(&home, &key)?;
+        let mut body = delivery_read::read(
+            &home,
             &bind,
             params.path.as_deref(),
             params.offset.unwrap_or(0),
             params.max_bytes,
-        )
-    });
+        )?;
+        if bind.unscanned_signature.is_some() {
+            body["warning"] = json!(crate::review::confirmation::WARNING);
+        }
+        Ok::<_, String>(body)
+    })
+    .await
+    .unwrap_or_else(|_| Err("delivery verification stopped".into()));
     match result {
         Ok(body) => Response::ok(id, body),
         Err(error) => Response::err(id, CODE_REFUSED, error),
@@ -104,19 +115,27 @@ pub(super) async fn extract(context: &BuyerContext, id: Value, params: Value) ->
             );
         }
     };
-    let result = settled_key(context, &params.job_id, params.turn).and_then(|key| {
-        let bind = delivery_read::bind_for(&context.home, &key)?;
+    let key = match settled_key(context, &params.job_id, params.turn) {
+        Ok(key) => key,
+        Err(error) => return Response::err(id, CODE_REFUSED, error),
+    };
+    let home = context.home.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let bind = delivery_read::bind_for(&home, &key)?;
         let to = params.to.as_deref().map(std::path::Path::new);
-        delivery_read::extract(&context.home, &bind, to)
-    });
+        delivery_read::extract(&home, &bind, to)
+            .map(|out| (out, bind.unscanned_signature.is_some()))
+    })
+    .await
+    .unwrap_or_else(|_| Err("delivery verification stopped".into()));
     match result {
-        Ok((dir, files)) => Response::ok(
+        Ok(((dir, files), gap)) => Response::ok(
             id,
             json!({
                 "path": dir.display().to_string(),
                 "file_count": files.len(),
                 "files": files,
-                "note": EXTRACT_NOTE,
+                "note": if gap {format!("{} {EXTRACT_NOTE}",crate::review::confirmation::WARNING)} else {EXTRACT_NOTE.into()},
             }),
         ),
         Err(error) => Response::err(id, CODE_REFUSED, error),

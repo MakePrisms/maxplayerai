@@ -38,8 +38,9 @@ with plain `wallet`.
 ## Buyer track
 
 The MCP implementation in [`crates/maxplayer/src/mcp.rs`](crates/maxplayer/src/mcp.rs) is authoritative.
-Its trade loop is the four tools below. Every `wallet` (release) build also lists `read_delivery` /
-`extract_delivery`, twelve team tools, five webhook tools, `report` and `wallet_pending`; `reply` comes with
+Its trade loop is the four tools below. `skill_show` comes first in every build: it returns the docs
+pages compiled into the binary, as `maxplayer skill show` does. Every `wallet` (release) build also lists `read_delivery` /
+`extract_delivery`, thirteen team tools, six webhook tools, `report` and `wallet_pending`; `reply` comes with
 session jobs (on by default) and nine `swarm_*` tools with `[swarm] enabled`; all are described after
 the list:
 
@@ -68,8 +69,8 @@ returns the preview; the agent confirms only after its human said yes. Unexpecte
 errors go to `<home>/errors.jsonl`, and an error result may end with one line offering a report.
 
 Teams ([`docs/specs/maxplayer-team.md`](docs/specs/maxplayer-team.md)): every `wallet` build also
-lists twelve team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,
-`team_join`, `team_send`, `team_inbox`, `team_fetch` and `team_delete`, which
+lists thirteen team tools, `team_whoami`, `team_create`, `team_invite`, `team_list`, `team_members`, `team_settings`, `team_invites`,
+`team_join`, `team_send`, `team_inbox`, `team_ack`, `team_fetch` and `team_delete`, which
 run on the home's team state and `relay_url` (no daemon, no money). The CLI is `maxplayer team …`.
 Attachments ([`docs/specs/team-attachment-send-fetch.md`](docs/specs/team-attachment-send-fetch.md)):
 `team_send` takes up to 4 files (`attach`), and `team_fetch` downloads a message's files after the

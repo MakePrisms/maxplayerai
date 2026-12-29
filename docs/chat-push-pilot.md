@@ -41,7 +41,13 @@ Use a dedicated HTTPS test origin, test accounts and a non-production relay for 
    Check tap destination and draft preservation. Test logout, account switch,
    revoked OS permission, membership removal and a second device. Repeat on
    installed iOS Home Screen, Android Chrome, desktop Firefox, Chrome and Safari.
-   Record actual receipt, not just provider acceptance. No message text on lock screen.
+   Record actual receipt, not just provider acceptance. Apply migration 100037 after 100036 before deploying a relay with
+   previews. New clients default Message previews to On at setup. Existing
+   devices and old clients stay off. Enable previews on one device only. Verify
+   the team, sender and short text there, generic alerts on the second device,
+   and generic alerts after turning previews off again. The encrypted push
+   includes the preview only for opted-in devices. The OS can retain alerts
+   that it has already displayed.
 5. Monitor buzz_web_push metrics and provider failures. Push is best effort and
    expires in ten minutes. Disable WEB_CHAT_PUSH on all relays and restart to
    discard queued sends; leave revoke available. Disable the web build flag and

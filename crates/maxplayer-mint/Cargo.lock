@@ -547,9 +547,9 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "cashu"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "198d904456a6d71e5fd44e366a8455b9ca7686d4ea6bb1f2a43a6b730a36b8f1"
+checksum = "43538c4aa4a71ecccc251ca85e4d853053905ec63c99302bbe301ceaa21d0c33"
 dependencies = [
  "bitcoin",
  "cbor-diag",
@@ -612,9 +612,9 @@ dependencies = [
 
 [[package]]
 name = "cdk"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "972e8d5277dd72d11df59d9a0ad0a10be226b2a5ef0889628312bf194a4b939d"
+checksum = "84742b2dbdf4352faa3956307493da48caef5b786d136a3df542084b8760582e"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -645,9 +645,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-axum"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb2d4742d2ec5c04ccf54cd481d98fe4900b092faf0c0f691230a7ebb0f260ea"
+checksum = "7fb844700a6d7650c9dba67b358ab9746b27669c9f83552221ee5257585152f9"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -667,9 +667,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-common"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8ec18ac9ed1895e7e3b099a5a718a1b8e15be9ee0e15537f7e12851271bed055"
+checksum = "89c498f5a9eb179748a3098368067f00a2ef2aa0108cebbfc0622736744e2b6c"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -699,9 +699,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-fake-wallet"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0f9cc49994591e69f98179ed8813f3af456d400f1432f8208b549ff10cf7c402"
+checksum = "2d1cbeb34384f513be751ae141575e564978f50d85de4b5dfbe1d832d2834310"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -723,9 +723,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-http-client"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f4c8d40d162eb7dcf6e3a1773f6b661ac2f9c6c088938b9c3daabeeb6f1b0b0"
+checksum = "8fa539b7191e83155e399081b4fbb309aa8ffd86afdfabb3788756a2df64936e"
 dependencies = [
  "async-trait",
  "bitreq",
@@ -752,9 +752,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-signatory"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "256974bfca9b7e86e5bc8f5cca3efba5791b4d4a5046f9ae1d73386d154cccb1"
+checksum = "1fe851bfff2f014866577ea226549f81bd37f515adcb0658ea7cc7a2235938f9"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -779,9 +779,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-sql-common"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "466dca5e4ffb5d631a36ab5d280aaa44d5000b6e45464f525beadc9140f26688"
+checksum = "0ca24f443ecd5433f4565442c005486ce49f6ec618e9eeef7400535ba412ec40"
 dependencies = [
  "async-trait",
  "bitcoin",
@@ -796,9 +796,9 @@ dependencies = [
 
 [[package]]
 name = "cdk-sqlite"
-version = "0.18.8"
+version = "0.18.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ba2503bfdcf96b859fe6b369fb49ab3416bc2aa1a803f1b087a8915e571afdda"
+checksum = "66e3a5bd2f4bff1e382a85fbb618c865368f162e8d23c89d53801ab93075def6"
 dependencies = [
  "async-trait",
  "cdk-common",
@@ -2144,11 +2144,9 @@ checksum = "5a87cc7a48537badeae96744432de36f4be2b4a34a05a5ef32e9dd8a1c169dde"
 dependencies = [
  "base64 0.22.1",
  "js-sys",
- "pem",
  "ring",
  "serde",
  "serde_json",
- "simple_asn1",
 ]
 
 [[package]]
@@ -2336,7 +2334,7 @@ checksum = "47e1ffaa40ddd1f3ed91f717a33c8c0ee23fff369e3aa8772b9605cc1d22f4c3"
 
 [[package]]
 name = "maxplayer-core"
-version = "0.8.7-rc6"
+version = "0.8.7-rc10"
 dependencies = [
  "async-trait",
  "async-wsocket",
@@ -2346,7 +2344,6 @@ dependencies = [
  "cashu",
  "cdk",
  "cdk-sqlite",
- "chrono",
  "ciborium",
  "config",
  "flate2",
@@ -2366,6 +2363,7 @@ dependencies = [
  "nostr-sdk",
  "pdf-extract",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",
@@ -2380,7 +2378,7 @@ dependencies = [
 
 [[package]]
 name = "maxplayer-mint"
-version = "0.8.7-rc6"
+version = "0.8.7-rc10"
 dependencies = [
  "anyhow",
  "bip39",
@@ -3749,18 +3747,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
-name = "simple_asn1"
-version = "0.6.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d585997b0ac10be3c5ee635f1bab02d512760d14b7c468801ac8a01d9ae5f1d"
-dependencies = [
- "num-bigint",
- "num-traits",
- "thiserror 2.0.21",
- "time",
-]
-
-[[package]]
 name = "slab"
 version = "0.4.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3866,7 +3852,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.3.4",
+ "getrandom 0.4.3",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",

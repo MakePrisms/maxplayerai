@@ -86,6 +86,7 @@ fn write_turn_one_bind(
 ) {
     let answer = "turn one answer";
     let bind = job_lifecycle::AcceptedBind {
+        unscanned_signature: None,
         private_evidence: None,
         job_id: job_id.into(),
         claim_id: claim_id.into(),

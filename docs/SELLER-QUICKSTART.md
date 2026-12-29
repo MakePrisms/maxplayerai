@@ -1838,8 +1838,41 @@ which reruns an interrupted agent from the beginning. To upgrade with nothing in
 new binary, then drain the running seller:
 
 ```bash
+"$MAXPLAYER_BIN" update   # latest stable release, checked against its SHA256SUMS; 0.8.7 and later
 "$MAXPLAYER_BIN" seller drain --home "$MAXPLAYER_HOME"   # waits until it has exited; --no-wait returns at once
 ```
+
+`maxplayer update` replaces only the binary it runs from and restarts nothing: the running seller and
+buyer daemon keep the old version until you restart them. It never installs a release candidate and never
+downgrades one. It does not change an npm or nix install: use `npm install -g maxplayer@latest`, or
+update nix. If you use a custom `[sandbox] image`, rebuild it with the same `maxplayer` version before
+you restart the seller.
+
+<a id="automatic-updates"></a>
+**Automatic updates (off by default; 0.8.7 and later).** `maxplayer update auto on --home "$MAXPLAYER_HOME"`
+sets `auto_update = true` in that home's `config.toml`. While a seller or buyer daemon runs on the home,
+it then checks every 6 hours and does what `maxplayer update` does: it installs a newer stable release over
+the binary it runs from. It restarts nothing. You still drain and restart the daemon yourself, as below.
+
+- An installed update takes effect at the next start, whatever causes it: your restart, a reboot, or a
+  service manager that restarts the daemon.
+- On macOS, restart a seller soon after an update. It starts the installed binary for each delivery, and
+  it refuses that delivery if the two versions no longer work together. On Linux the running seller uses
+  its own version until the restart.
+- `maxplayer update auto` shows the setting and the last check, `maxplayer update auto off` turns it off.
+  A running daemon sees the change within a few minutes and needs no restart. The exception is a daemon
+  that an older maxplayer started: restart it once.
+- **You trust our GitHub releases.** The download is checked against the release's `SHA256SUMS`, which
+  comes from the same place. Releases are not signed yet.
+- An npm or nix install is not changed: the daemon logs that a release is available and how to install it.
+- It cannot be used with a custom `[sandbox] image`, because the `maxplayer` in that image would stay old.
+  `doctor` fails on the combination, which stops `seller serve`, and the updater refuses it as well.
+  Update maxplayer and the image together instead.
+- The setting belongs to a home, but the binary can serve several. If one of those homes uses a custom
+  image, leave automatic updates off in all of them.
+- To go back to an older version, turn automatic updates off first, or the newer one is installed again.
+  Also remove `auto_update` from the config if that version is older than 0.8.7: it refuses a setting it
+  does not know. `maxplayer update auto off` removes it.
 
 `seller drain` finds the seller through its home lock (`seller.lock` records the holder's pid once
 the seller can take SIGUSR1 as a drain) and sends it **SIGUSR1**. Exit codes: 0 drained (or sent,

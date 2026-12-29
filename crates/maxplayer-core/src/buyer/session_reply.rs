@@ -979,6 +979,7 @@ async fn settle_turn_locked(
     _money_lock: &tokio::sync::MutexGuard<'_, ()>,
     pay: &dyn TurnPay,
 ) -> Result<collect::CollectOutcome, String> {
+    crate::review::confirmation::require_new(&context.home,&row.job_id,Some(&row.followup_id))?;
     let earlier: Vec<BuyerTurn> = context
         .store
         .session_turns(&row.job_id)

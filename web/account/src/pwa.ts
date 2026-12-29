@@ -4,14 +4,29 @@ interface InstallEvent extends Event {
   prompt(): Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
-export function installButton(win: Window): HTMLButtonElement {
+const dismissedKey = "maxplayer.chat.installDismissed";
+
+export function installControls(win: Window) {
   const doc = win.document;
   const nav = win.navigator;
   const ios = /iPhone|iPad|iPod/.test(nav.userAgent) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
+  const android = /Android/.test(nav.userAgent);
   const iosOther = ios && /CriOS|FxiOS|EdgiOS|OPiOS/.test(nav.userAgent);
   const safari = /Macintosh.*Version\/.*Safari/.test(nav.userAgent);
   let pending: InstallEvent | undefined;
-  const button = h(doc, "button", { type: "button", class: "btn sm", hidden: !ios && !safari }, "Install app");
+  const button = h(doc, "button", { type: "button", class: "btn sm", hidden: !ios && !android && !safari }, "Install app");
+  const tip = ios || android ? h(doc, "div", { class: "install-tip" },
+    h(doc, "button", { type: "button", onclick: () => button.click(), "aria-haspopup": "dialog" },
+      h(doc, "img", { src: "/app-192.png", alt: "", width: 28, height: 28 }), "Add to Home Screen"),
+    h(doc, "button", { type: "button", "aria-label": "Dismiss install guide", onclick: dismiss }, "×")) : undefined;
+  if (tip) {
+    try { tip.hidden = win.localStorage.getItem(dismissedKey) === "1"; } catch { /* Storage unavailable. */ }
+  }
+  function dismiss() {
+    if (!tip || tip.hidden) return;
+    tip.hidden = true;
+    try { win.localStorage.setItem(dismissedKey, "1"); } catch { /* Dismiss for this visit. */ }
+  }
   win.addEventListener("beforeinstallprompt", event => {
     event.preventDefault();
     pending = event as InstallEvent;
@@ -20,6 +35,7 @@ export function installButton(win: Window): HTMLButtonElement {
   win.addEventListener("appinstalled", () => {
     pending = undefined;
     button.hidden = true;
+    dismiss();
     dialog.close();
   });
   const install = h(doc, "button", { type: "button", class: "btn primary" }, "Install");
@@ -32,6 +48,10 @@ export function installButton(win: Window): HTMLButtonElement {
         h(doc, "li", {}, icons?.[0]?.cloneNode(true), "Tap Share"),
         h(doc, "li", {}, icons?.[1]?.cloneNode(true), "Add to Home Screen")),
       h(doc, "p", {}, "Turn on Open as Web App if shown. Tap Add."));
+  } else if (android) {
+    steps.append(
+      h(doc, "p", {}, "Open your browser menu. Look for ", h(doc, "strong", {}, "Install"), ", Install app, or ", h(doc, "strong", {}, "Add to Home screen"), "."),
+      h(doc, "p", {}, "If you see Add page to, choose Home screen. Follow the prompts to install the app or create a shortcut."));
   } else if (safari) {
     steps.append(h(doc, "p", {}, "In Safari, choose ", h(doc, "strong", {}, "File → Add to Dock"), "."));
   }
@@ -42,6 +62,7 @@ export function installButton(win: Window): HTMLButtonElement {
       h(doc, "a", { href: "/account" }, "My account"), " → Settings.",
       h(doc, "span", {}, ios ? "You may need it to sign in again. Never share it." : "Never share your secret key.")),
     steps, h(doc, "div", { class: "install-actions" }, close, install));
+  dialog.addEventListener("close", dismiss);
   doc.body.appendChild(dialog);
   button.onclick = () => {
     install.hidden = !pending;
@@ -54,11 +75,11 @@ export function installButton(win: Window): HTMLButtonElement {
     if (!pending) return;
     const event = pending;
     pending = undefined;
-    button.hidden = true;
+    button.hidden = !android;
     dialog.close();
     try { await event.prompt(); } catch { /* A deferred prompt can expire. */ }
   };
-  return button;
+  return { button, tip };
 }
 
 export async function registerChatWorker(win: Window, standalone: boolean): Promise<void> {

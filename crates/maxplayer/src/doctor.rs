@@ -248,6 +248,9 @@ fn run_readiness_with_retry(
 }
 
 #[cfg(feature = "wallet")]
+pub(crate) use checks::running_daemons;
+
+#[cfg(feature = "wallet")]
 mod checks {
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -534,6 +537,15 @@ mod checks {
         check_running_daemons_from(maxplayer_core::version(), &found)
     }
 
+    /// The role and, when readable, the pid of each daemon running on this home (for `maxplayer
+    /// update`, which has just replaced the file they were started from).
+    pub(crate) fn running_daemons(root: &Path) -> Vec<(&'static str, Option<u32>)> {
+        let found = seller_daemon(root)
+            .into_iter()
+            .chain(buyer_daemon(root, STATUS_WAIT));
+        found.map(|daemon| (daemon.role, daemon.pid)).collect()
+    }
+
     /// The buyer daemon serving this home, if any, as its `status` describes it. Its pid is used
     /// only once confirmed to hold `buyer.lock` from here (a daemon in another pid namespace reports
     /// a pid that names some other process here).
@@ -711,29 +723,15 @@ mod checks {
 
     pub(super) const SKILL_VERSIONS_CHECK: &str = "skill versions";
 
-    /// Advisory, report-only, on every home: whether a skill this agent recorded with `maxplayer
-    /// skill applied` has a newer published version. Nothing recorded: SKIP with no fetch, so a
-    /// home that never used versioned skills reports what it did before plus one SKIP line.
-    /// `--offline` or an empty `MAXPLAYER_SKILL_INDEX_URL` skips the fetch; an unreadable index
-    /// is a SKIP, never a warning or a failure.
+    /// Advisory, report-only, on every home: whether this maxplayer carries a newer version of a
+    /// page this agent recorded with `maxplayer skill applied`. No network: the pages are compiled
+    /// in. Nothing recorded is a SKIP.
     pub(super) fn check_skill_versions(root: &Path) -> Check {
-        let offline = super::DOCTOR_OFFLINE.load(std::sync::atomic::Ordering::Relaxed);
         check_skill_versions_from(
             root,
             crate::skill::versions::load(root),
             crate::skill::versions::in_a_team(root),
-            || {
-                if offline {
-                    return Err("--offline".to_owned());
-                }
-                match crate::skill::versions::fetch_published() {
-                    Some(result) => result,
-                    None => Err(format!(
-                        "{} is empty",
-                        crate::skill::versions::SKILL_INDEX_ENV
-                    )),
-                }
-            },
+            crate::skill::pages::all(),
         )
     }
 
@@ -741,7 +739,7 @@ mod checks {
         root: &Path,
         applied: Result<crate::skill::versions::Applied, String>,
         in_a_team: bool,
-        fetch: impl FnOnce() -> Result<Vec<crate::skill::versions::Published>, String>,
+        pages: &[crate::skill::pages::Page],
     ) -> Check {
         use crate::skill::versions::{State, compare};
         let applied = match applied {
@@ -766,11 +764,10 @@ mod checks {
                 "in a team, no skill versions recorded",
                 format!(
                     "skills now have versions. If you copied team-setup's wake-up prompt or \
-                     always-ask list into your own instructions, re-read \
-                     {}/.well-known/skills/team-setup/skill.md, update your copy, then run \
+                     always-ask list into your own instructions, run {}, update your copy, then run \
                      `maxplayer skill applied maxplayer-team-setup <version>` with that page's \
                      metadata.version",
-                    crate::skill::SITE_BASE
+                    crate::skill::show_command("team-setup")
                 ),
             );
         }
@@ -783,28 +780,17 @@ mod checks {
             );
         }
         let count = applied.skills.len();
-        let published = match fetch() {
-            Ok(published) => published,
-            Err(why) => {
-                return Check::skip(
-                    SKILL_VERSIONS_CHECK,
-                    format!("{count} recorded; the skill index was not checked"),
-                    why,
-                );
-            }
-        };
-        let reports = compare(&applied, &published);
+        let reports = compare(&applied, pages);
         let stale: Vec<String> = reports
             .iter()
-            .filter_map(|r| match r.state {
-                State::Newer => Some(format!(
-                    "{} {} → {}",
-                    r.name,
-                    r.applied,
-                    r.current.map(|v| v.to_string()).unwrap_or_default()
-                )),
-                State::Unpublished => Some(format!("{} {} no longer published", r.name, r.applied)),
-                State::Current | State::Unversioned => None,
+            .filter_map(|r| match (r.state, r.page) {
+                (State::Newer, Some(page)) => {
+                    Some(format!("{} {} → {}", r.name, r.applied, page.version))
+                }
+                (State::Unpublished, _) => {
+                    Some(format!("{} {} is not in this maxplayer", r.name, r.applied))
+                }
+                _ => None,
             })
             .collect();
         if stale.is_empty() {
@@ -816,8 +802,7 @@ mod checks {
         Check::warn(
             SKILL_VERSIONS_CHECK,
             stale.join("; "),
-            "run `maxplayer skill check`, re-read each page it names, update what you copied from \
-             it, then `maxplayer skill applied <name> <version>`",
+            "run `maxplayer skill check`: it says what to do for each one",
         )
     }
 
@@ -3215,6 +3200,26 @@ fn build_report_checks(
     checks
 }
 
+/// The `auto update` row: on, off, or refused with a custom sandbox image ([`crate::auto_update`]).
+#[cfg(feature = "wallet")]
+fn auto_update_row(config: &maxplayer_core::home::MaxplayerConfig) -> Check {
+    const NAME: &str = "auto update";
+    if !config.auto_update {
+        return Check::pass(NAME, "off (`maxplayer update auto on` turns it on)");
+    }
+    match crate::auto_update::conflict(config) {
+        Some(why) => Check::fail(
+            NAME,
+            format!("auto_update = true cannot be used here: {why}"),
+            crate::auto_update::CONFLICT_FIX,
+        ),
+        None => Check::pass(
+            NAME,
+            "on (a running daemon installs newer stable releases; restart it to run them)",
+        ),
+    }
+}
+
 /// The `auto reports: on|off` row of a seller home's `maxplayer doctor` (report spec §12.1).
 #[cfg(feature = "wallet")]
 fn auto_reports_row(reports: &maxplayer_core::home::ReportsConfig) -> Check {
@@ -3341,6 +3346,9 @@ fn build_checks_with_environment(
         checks::check_agent_registry(seller, custom_agents, agent_host)
     }));
     checks.push(Box::new(move || checks::check_telemetry(telemetry)));
+    // Blocks the boot gate when automatic updates are on with a custom sandbox image.
+    let auto_update = auto_update_row(&home.config);
+    checks.push(Box::new(move || auto_update));
     // The seller boot gate blocks on this (issue #357): a launcher that cannot spawn would let the
     // node advertise and then fail every job. Bypassable, like every check, via --skip-doctor.
     if hook_only {
@@ -3675,19 +3683,20 @@ mod tests {
     }
 
     // The docs pointer on the doctor path. Before this, `maxplayer doctor` — the command an operator
-    // runs when something is wrong — carried no route to https://www.maxplayer.ai/skill.md; only the
-    // MCP handshake did, and a seller never sees that. Asserted against the ONE shared constant, not
-    // a copied URL, and on the pure preamble rather than a full report (which needs a relay, a mint
+    // runs when something is wrong — carried no route to the docs; only the
+    // MCP handshake did, and a seller never sees that. Asserted against the ONE shared line, not a
+    // copy of it, and on the pure preamble rather than a full report (which needs a relay, a mint
     // and a network), so the guard runs everywhere the unit tests do.
     #[test]
     fn doctor_usage_and_report_preamble_carry_the_docs_pointer() {
-        let url = crate::skill::SKILL_URL;
+        let pointer = crate::skill::docs_pointer_line();
+        let pointer = pointer.as_str();
 
         let mut usage = Vec::new();
         write_usage(&mut usage);
         let usage = String::from_utf8(usage).expect("utf8");
         assert!(
-            usage.contains(url),
+            usage.contains(pointer),
             "`doctor --help` must point at the docs:\n{usage}"
         );
 
@@ -3695,7 +3704,7 @@ mod tests {
         {
             let preamble = report_preamble(std::path::Path::new("/tmp/example-home"));
             assert!(
-                preamble.contains(url),
+                preamble.contains(pointer),
                 "the doctor report must point at the docs:\n{preamble}"
             );
             assert!(
@@ -5733,7 +5742,7 @@ mod tests {
             "one-liner with the seat's own path: {rendered}"
         );
         assert!(
-            rendered.contains("debug-selling/skill.md#symptom-sessions-disabled-on-a-runsc-seat"),
+            rendered.contains("maxplayer skill show debug-selling"),
             "guide link: {rendered}"
         );
 
@@ -7907,70 +7916,55 @@ mod tests {
         assert_eq!(newer.status, Status::Warn, "{}", newer.render());
         let text = newer.render();
         assert!(text.contains(&format!("maxplayer 999.0.0 is available (you have {this})")), "{text}");
-        assert!(text.contains("install.sh | sh") && text.contains("npm install -g maxplayer@latest"), "{text}");
+        assert!(text.contains("update it with `maxplayer update`"), "{text}");
         assert!(!text.to_lowercase().contains("mint"), "the maxplayer update names no mint: {text}");
         assert_eq!(exit_code(&[older, newer]), SUCCESS, "advisory only");
     }
 
-    // Versioned skills: the row is advisory in every outcome, and a home that never recorded a
-    // skill version is never fetched for.
+    // Versioned skills: the row is advisory in every outcome.
     #[cfg(feature = "wallet")]
     #[test]
-    fn skill_versions_row_is_advisory_and_fetches_only_when_something_is_recorded() {
-        use crate::skill::versions::{Applied, AppliedSkill, Published};
+    fn skill_versions_row_is_advisory() {
+        use crate::skill::pages::Page;
+        use crate::skill::versions::{Applied, AppliedSkill, parse_version};
         let root = std::path::Path::new("/h");
-        let v = |text: &str| crate::skill::versions::parse_version(text).unwrap();
-        let page = |name: &str, version: Option<&str>| Published {
-            name: name.to_owned(),
-            version: version.map(v),
-            url: format!("https://www.maxplayer.ai/.well-known/skills/{name}/skill.md"),
+        let setup = |version: &str| {
+            [Page {
+                dir: "team-setup".to_owned(),
+                name: "maxplayer-team-setup".to_owned(),
+                description: String::new(),
+                version: parse_version(version).unwrap(),
+                text: "",
+            }]
         };
+        let check = checks::check_skill_versions_from;
         let mut applied = Applied::default();
         applied.skills.insert(
             "maxplayer-team-setup".to_owned(),
             AppliedSkill {
-                version: v("2026-12-17.1"),
+                version: parse_version("2026-12-17.1").unwrap(),
                 recorded_at: None,
             },
         );
 
-        let nothing = checks::check_skill_versions_from(root, Ok(Applied::default()), false, || {
-            panic!("nothing is recorded, so nothing may be fetched")
-        });
+        let nothing = check(root, Ok(Applied::default()), false, &setup("2026-12-17.1"));
         assert_eq!(nothing.status, Status::Skip, "{}", nothing.render());
 
-        // In a team with nothing recorded: set up before versions, so it is told once, without a
-        // fetch; anything recorded hands over to the normal comparison.
-        let unrecorded_member =
-            checks::check_skill_versions_from(root, Ok(Applied::default()), true, || {
-                panic!("nothing is recorded, so nothing may be fetched")
-            });
+        // In a team with nothing recorded: set up before versions, so it is told once; anything
+        // recorded hands over to the normal comparison.
+        let unrecorded_member = check(root, Ok(Applied::default()), true, &setup("2026-12-17.1"));
         assert_eq!(unrecorded_member.status, Status::Warn, "{}", unrecorded_member.render());
         let text = unrecorded_member.render();
-        assert!(text.contains("/.well-known/skills/team-setup/skill.md"), "{text}");
+        assert!(text.contains("run `maxplayer skill show team-setup`"), "{text}");
         assert!(
             text.contains("maxplayer skill applied maxplayer-team-setup <version>"),
             "{text}"
         );
-        let recorded_member = checks::check_skill_versions_from(root, Ok(applied.clone()), true, || {
-            Ok(vec![page("maxplayer-team-setup", Some("2026-12-17.1"))])
-        });
-        assert_eq!(recorded_member.status, Status::Pass, "{}", recorded_member.render());
 
-        let current = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
-            Ok(vec![page("maxplayer-team-setup", Some("2026-12-17.1"))])
-        });
+        let current = check(root, Ok(applied.clone()), true, &setup("2026-12-17.1"));
         assert_eq!(current.status, Status::Pass, "{}", current.render());
 
-        // An older site lists no versions: never called stale.
-        let unversioned = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
-            Ok(vec![page("maxplayer-team-setup", None)])
-        });
-        assert_eq!(unversioned.status, Status::Pass, "{}", unversioned.render());
-
-        let newer = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || {
-            Ok(vec![page("maxplayer-team-setup", Some("2026-12-18.1"))])
-        });
+        let newer = check(root, Ok(applied.clone()), false, &setup("2026-12-18.1"));
         assert_eq!(newer.status, Status::Warn, "{}", newer.render());
         let text = newer.render();
         assert!(
@@ -7979,32 +7973,20 @@ mod tests {
         );
         assert!(text.contains("maxplayer skill check"), "{text}");
 
-        let gone = checks::check_skill_versions_from(root, Ok(applied.clone()), false, || Ok(vec![]));
+        let gone = check(root, Ok(applied), false, &[]);
         assert_eq!(gone.status, Status::Warn, "{}", gone.render());
-        assert!(gone.render().contains("no longer published"));
+        assert!(
+            gone.render().contains("maxplayer-team-setup 2026-12-17.1 is not in this maxplayer"),
+            "{}",
+            gone.render()
+        );
 
-        let unreadable =
-            checks::check_skill_versions_from(root, Ok(applied), false, || Err("timed out".into()));
-        assert_eq!(unreadable.status, Status::Skip, "{}", unreadable.render());
-        assert!(unreadable.render().contains("timed out"));
-
-        let corrupt = checks::check_skill_versions_from(root, Err("bad json".into()), false, || {
-            panic!("an unreadable record is not fetched for")
-        });
+        let corrupt = check(root, Err("bad json".into()), false, &[]);
         assert_eq!(corrupt.status, Status::Warn, "{}", corrupt.render());
         assert!(corrupt.render().contains("/h/skills.json"));
 
         assert_eq!(
-            exit_code(&[
-                nothing,
-                unrecorded_member,
-                recorded_member,
-                current,
-                newer,
-                gone,
-                unreadable,
-                corrupt
-            ]),
+            exit_code(&[nothing, unrecorded_member, current, newer, gone, corrupt]),
             SUCCESS,
             "advisory only"
         );

@@ -102,6 +102,7 @@ export interface Binding {
   focus_token: string;
   key_id: string;
   fingerprint: string;
+  previewSetting?: { revision: number; enabled: boolean };
 }
 
 export interface PushState {

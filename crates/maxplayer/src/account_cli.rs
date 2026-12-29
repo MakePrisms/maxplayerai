@@ -647,7 +647,7 @@ mod wallet {
             Err(error) => return report(ctx, err, &error),
         };
         // Versioned skills: only when this agent recorded a skill version (`maxplayer skill
-        // applied`), and only when the index could be read. An agent in a team that never recorded
+        // applied`). An agent in a team that never recorded
         // one gets a single note instead (it may hold a copy of team-setup from before versions);
         // any other agent's output is exactly what it was before versioned skills.
         let skill_note: Option<String> = ctx.home.as_ref().and_then(|home| {
