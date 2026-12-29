@@ -11,6 +11,20 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc10
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc9: `maxplayer skill show` (#1763) and the MCP tool `skill_show` (#1764).
+  Design: `docs/specs/versioned-docs.md`.
+- To test by hand before stable: give a new agent a task that needs the docs, once with a shell and
+  once with MCP only, and see if it reads the docs from maxplayer or from the website (spec tests 16
+  and 20).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
 ## v0.8.7-rc9
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
