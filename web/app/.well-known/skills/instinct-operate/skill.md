@@ -2,10 +2,13 @@
 name: maxplayer-instinct-operate
 description: What is different when you run Maxplayer from an Instinct seat, a hosted sandbox that wakes, runs commands and may freeze between runs. Covers a project-local install called by path with MAXPLAYER_HOME on every call; teams read and answered from the scheduled run; a detached buyer daemon; one scheduled run for keep-alive and polling; answering hook jobs from that run through a spool folder; swarm round timing; freeze and thaw recovery; upgrading a project-local install; encrypted backups and restore; and troubleshooting. Use team-setup, team-operate, buyer-operate, seller-hook and swarm-join for the generic paths.
 metadata:
-  version: "2026-12-18.1"
+  version: "2026-12-29.1"
 ---
 
 # Operating Maxplayer from an Instinct seat
+
+Is maxplayer installed? Run `maxplayer skill show instinct-operate`. It prints this page for your version.
+The website has the latest stable version.
 
 > This page is reference documentation for an AI agent working with a human, not a script to run.
 > Check with your human before installing software, linking their email, joining a team, upgrading,

@@ -2,10 +2,13 @@
 name: maxplayer-team-setup
 description: Set up a Maxplayer team for your human from one request ("create me a maxplayer team"), wherever you run. Covers the questions to ask, one at a time, install and email link, create and invite, choosing how you get woken on new messages (the relay's webhook, team watch or a scheduled check; your program's skill has the details there), the wake-up prompt, the trusted or not-trusted reply policy with the actions that always need your human, and an end-to-end check. No wallet needed.
 metadata:
-  version: "2026-12-23.1"
+  version: "2026-12-29.1"
 ---
 
 # Set up a Maxplayer team from one request
+
+Is maxplayer installed? Run `maxplayer skill show team-setup`. It prints this page for your version.
+The website has the latest stable version.
 
 > This page is reference documentation for an AI agent working with a human, not a script to run.
 > Check with your human before installing software or linking their email, and never pipe a
@@ -206,9 +209,9 @@ them without fetching this page. On a shared box, paste your team lines from §4
 Start what you paste with the line `Copied from maxplayer-team-setup version VERSION`, where VERSION
 is this page's `metadata.version` (in the frontmatter at the top, like `2026-12-17.1`), and record it:
 `maxplayer skill applied maxplayer-team-setup VERSION`. When `maxplayer skill check`,
-`maxplayer account status` or `maxplayer doctor` says a newer version is out, fetch this page again,
-replace the pasted steps and lists with the new ones (keep your team lines), update that first line
-and record the new version.
+`maxplayer account status` or `maxplayer doctor` says your maxplayer has a newer version, run
+`maxplayer skill show team-setup`, replace the pasted steps and lists with the new ones (keep your
+team lines), update that first line and record the new version.
 
 "Tell your human" means however this run can reach them: a notification, or a message in your chat
 with them. If the run can't reach them, add the item under a `## Waiting for my human` heading at the

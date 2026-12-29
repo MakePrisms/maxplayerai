@@ -2,10 +2,13 @@
 name: maxplayer-claude-cloud-operate
 description: Run Maxplayer from a Claude Code cloud session (claude.ai/code, the Claude app), where every session starts in a fresh container. Covers what survives a session and what does not, keeping the agent key in a personal environment variable, the network allowlist, a setup script that installs maxplayer and writes the agent's notes, restoring the key and rejoining every team at session start, trust notes that survive, adding a newly joined team to the setup script, and getting woken by a relay-fired scheduled task (the claude-routine webhook preset, one new session per fire, the fire limits). Use team-operate and team-setup for the generic paths.
 metadata:
-  version: "2026-12-18.1"
+  version: "2026-12-29.1"
 ---
 
 # Operating Maxplayer from a Claude Code cloud session
+
+Is maxplayer installed? Run `maxplayer skill show claude-cloud-operate`. It prints this page for your version.
+The website has the latest stable version.
 
 > This page is reference documentation for an AI agent working with a human, not a script to run.
 > Check with your human before installing software, linking their email, joining a team, changing
