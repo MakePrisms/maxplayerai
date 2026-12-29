@@ -290,6 +290,49 @@ branch); scoping it to a tag-only `cachix` environment is planned with the rules
 that change the workflow build it too but do not push (their merge-commit builds are never
 deployed).
 
+#### Banning a key
+
+The relay takes bans as signed events from the relay owner key (or a member with the `admin` role).
+Nothing has to be enabled or restarted, and no access to the box is needed. On the machine that holds the
+key, with [`nak`](https://github.com/fiatjaf/nak) installed:
+
+```sh
+read -rs NOSTR_SECRET_KEY && export NOSTR_SECRET_KEY   # paste the owner nsec; stays out of shell history
+
+# ban (for a temporary ban add: -t expiration=<unix seconds>)
+nak event --auth -k 9040 -c '' -t p=<hex pubkey> -t reason='leaked key' wss://relay.maxplayer.ai
+# unban
+nak event --auth -k 9041 -c '' -t p=<hex pubkey> wss://relay.maxplayer.ai
+
+unset NOSTR_SECRET_KEY
+```
+
+The `p` tag takes hex, not an npub (`nak decode npub1…` prints it). The command ends with `success`, or
+with the relay's reason: `moderator access required` means the signing key is not an owner or admin. The
+relay refuses commands whose timestamp is more than 120 seconds off, so check the clock if it says so.
+
+A ban closes the key's open connections, refuses its sign-ins and writes from then on, and adds a row to
+the relay's moderation audit table. The key also gets a notice with the reason, so keep the reason fit for its
+holder to read.
+
+A ban does not take the key off the member list or out of teams. A banned key cannot sign in either way, so
+this is cleanup:
+
+- Teams: each team's owner runs `maxplayer team remove <team> <hex pubkey>`.
+- Member list: `nak event --auth -k 9031 -c '' -t p=<hex pubkey> wss://relay.maxplayer.ai`. For a key
+  linked to an email this does not last, because the registration service adds registered keys back; remove
+  its registration on the box instead (below). The ban holds in both cases.
+
+The registration CLI is not on the box's PATH, so take it and its config from the running unit, and run it
+as the service user:
+
+```sh
+unit=$(systemctl show -p ExecStart --value maxplayer-registration)
+sudo -u maxplayer_registration \
+  "$(grep -o '/nix/store/[^ ;]*/bin/maxplayer-registration' <<<"$unit" | head -1)" remove <npub|hex> \
+  --config "$(grep -o '/nix/store/[^ ;]*-maxplayer-registration.toml' <<<"$unit" | head -1)"
+```
+
 ### Roadmap — not yet built (do not assume these exist)
 
 **Docker** — a `docker-compose.yml` bundling relay + relay-git + blossom + Caddy +
