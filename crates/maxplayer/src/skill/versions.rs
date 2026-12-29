@@ -107,6 +107,21 @@ pub const APPLIED_FILE: &str = "skills.json";
 /// `maxplayer-team-setup`.
 pub const NAME_PREFIX: &str = "maxplayer-";
 
+/// Names the orientation page can be recorded under besides its own: what it was called until
+/// 2026-12-18, and its folder with the prefix, which `maxplayer skill applied default` recorded
+/// before the binary carried the pages.
+const OVERVIEW_NAME: &str = "maxplayer-overview";
+const OLD_OVERVIEW_NAMES: [&str; 2] = ["maxplayer-marketplace", "maxplayer-default"];
+
+/// Today's name of the page `name` stands for; any other name is returned as it is.
+pub fn current_name(name: &str) -> &str {
+    if OLD_OVERVIEW_NAMES.contains(&name) {
+        OVERVIEW_NAME
+    } else {
+        name
+    }
+}
+
 /// What `<home>/skills.json` holds. Unknown fields are ignored (forward compatible).
 #[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Applied {
@@ -217,15 +232,28 @@ pub fn applied_path(root: &Path) -> PathBuf {
     root.join(APPLIED_FILE)
 }
 
-/// The record in `root`; a missing file is an empty record.
+/// The record in `root`; a missing file is an empty record. A page recorded under an old name is
+/// listed under today's, at the newest version recorded for it.
 pub fn load(root: &Path) -> Result<Applied, String> {
     let path = applied_path(root);
-    match std::fs::read(&path) {
+    let mut applied: Applied = match std::fs::read(&path) {
         Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{} is not valid: {e}", path.display())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Applied::default()),
-        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+            .map_err(|e| format!("{} is not valid: {e}", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Applied::default()),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    for old_name in OLD_OVERVIEW_NAMES {
+        if let Some(old) = applied.skills.remove(old_name) {
+            let kept = applied
+                .skills
+                .entry(OVERVIEW_NAME.to_owned())
+                .or_insert_with(|| old.clone());
+            if old.version > kept.version {
+                *kept = old;
+            }
+        }
     }
+    Ok(applied)
 }
 
 /// Records `name` at `version` in `root` (created if missing), replacing any earlier record.
@@ -365,6 +393,49 @@ mod tests {
         for bad in ["", "maxplayer-", "../x", "Team-Setup", "a/b", "a b"] {
             assert!(normalize_name(bad).is_err(), "{bad:?} must be refused");
         }
+    }
+
+    #[test]
+    fn a_page_recorded_under_an_old_name_is_listed_and_kept_under_todays() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        for (record_text, version) in [
+            (
+                r#"{"maxplayer-marketplace":{"version":"2026-12-17.1"}}"#,
+                "2026-12-17.1",
+            ),
+            (
+                r#"{"maxplayer-default":{"version":"2026-12-20.1"}}"#,
+                "2026-12-20.1",
+            ),
+            (
+                r#"{"maxplayer-default":{"version":"2026-12-20.1"},
+                    "maxplayer-marketplace":{"version":"2026-12-17.1"},
+                    "maxplayer-overview":{"version":"2026-12-19.1"}}"#,
+                "2026-12-20.1",
+            ),
+        ] {
+            let text = format!(r#"{{"skills":{record_text}}}"#);
+            std::fs::write(applied_path(root), text).unwrap();
+            let applied = load(root).unwrap();
+            assert_eq!(
+                applied.skills.keys().collect::<Vec<_>>(),
+                ["maxplayer-overview"]
+            );
+            assert_eq!(applied.skills["maxplayer-overview"].version, v(version));
+            let reports = compare(&applied, crate::skill::pages::all());
+            assert_eq!(reports[0].state, State::Newer, "{record_text}");
+        }
+
+        // Recording the page leaves only today's name in the file.
+        let previous = record(root, "maxplayer-overview", v("2026-12-29.1"), 5).unwrap();
+        assert_eq!(previous, Some(v("2026-12-20.1")));
+        let text = std::fs::read_to_string(applied_path(root)).unwrap();
+        assert!(text.contains("maxplayer-overview"), "{text}");
+        assert!(
+            !text.contains("marketplace") && !text.contains("default"),
+            "{text}"
+        );
     }
 
     #[test]

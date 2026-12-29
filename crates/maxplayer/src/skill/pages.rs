@@ -145,9 +145,12 @@ pub fn find(raw: &str) -> Option<&'static Page> {
     } else if let Some(dir) = dir_of(path) {
         wanted = dir;
     }
+    let prefix = super::versions::NAME_PREFIX;
+    let name = format!("{prefix}{}", wanted.strip_prefix(prefix).unwrap_or(wanted));
+    let name = super::versions::current_name(&name);
     all()
         .iter()
-        .find(|page| wanted == page.dir || wanted == page.name || wanted == page.short_name())
+        .find(|page| wanted == page.dir || name == page.name)
 }
 
 #[cfg(test)]
@@ -203,6 +206,9 @@ mod tests {
             "default",
             "overview",
             "maxplayer-overview",
+            "marketplace",
+            "maxplayer-marketplace",
+            "maxplayer-default",
             "https://www.maxplayer.ai/skill.md",
         ] {
             assert_eq!(find(raw).unwrap().dir, "default", "{raw}");
