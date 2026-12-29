@@ -63,6 +63,8 @@ cdk-sqlite = { version = "=0.18.9", features = ["mint", "wallet"] }
 cdk-fake-wallet = "=0.18.9"
 cdk-axum = "=0.18.9"
 axum = "0.8"
+# The scheduler tests run on a paused clock (`start_paused`).
+tokio = { version = "1", features = ["full", "test-util"] }
 nostr-relay-builder = "0.44.1"
 # tests/auth_gated.rs: the shared sign-in-gated relay front (maxplayer-core tests/support).
 tokio-tungstenite = "=0.26.2"
