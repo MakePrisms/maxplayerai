@@ -1,6 +1,6 @@
 # Versioned docs: the CLI carries its own pages, the website shows the latest stable release
 
-**Status:** Part A is merged (#1758). Part B is in review (#1763). **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
+**Status:** Parts A (#1758) and B (#1763) are merged. Part C is planned. **Anchor commit: `b3a5588277d21fe6e87e6fc7e31fdc77406f9f35`
 (= `origin/main` at the time of writing).** Line numbers were derived by grep at that commit and are
 written `file:line @b3a5588`.
 
@@ -33,11 +33,13 @@ Settled, not reopened here:
 | An installed agent reads | the website | `maxplayer skill show <name>` |
 | `skill check`, `doctor`, `account status` compare with | the website's index, over the network | the index inside the binary |
 
-Authors keep editing the same files. The work is two PRs that do not depend on each other:
+Authors keep editing the same files. Parts A and B do not depend on each other; part C needs B:
 
 - **Part A, website (§2).** Takes effect when it merges. From then on a docs PR no longer has to wait
   for a release.
 - **Part B, CLI (§3).** Takes effect in the first release that contains it.
+- **Part C, MCP (§3.6).** One MCP tool returns the same pages, for agents without a shell. It ships in
+  the same release as part B.
 
 ## 2. Part A: the website serves the latest stable release
 
@@ -179,7 +181,7 @@ that this rule is the last one in `.dockerignore`. The Nix build uses the full t
 | The same reminders in the CLI; notes for unrecorded versions (`crates/maxplayer/src/doctor.rs:782 @b3a5588`, `crates/maxplayer/src/skill/versions.rs:485 @b3a5588`) | `team-setup` URL | the command |
 | runsc fix text (`crates/maxplayer-core/src/session.rs:1190-1194 @b3a5588`) | website URL and a GitHub link to `main` | the command and the section heading |
 
-**MCP keeps the URL as a fallback.** Some agents have the MCP server but no shell, and a server started
+**MCP keeps the URL as a fallback until part C replaces it (§3.6).** Some agents have the MCP server but no shell, and a server started
 with `npx` may have no `maxplayer` on the PATH. The website is close to right for them. The command
 comes first because clients cut long descriptions.
 
@@ -228,6 +230,44 @@ the latest stable docs, which are wrong for it only if its maxplayer is not the 
 Links between pages stay as they are; §3.1 says how to follow them. Links to other repo files on
 GitHub `main` also stay (§6).
 
+### 3.6 Part C: the MCP tool `skill_show`
+
+After part B, an agent that has the MCP server but no shell still reads the website, so an old
+maxplayer can send its agent to newer docs. The MCP server is the same binary and already holds the
+pages. One tool closes the gap.
+
+**The tool.** `skill_show`, with one optional argument `name`:
+
+- With `name`: the page's text, byte for byte, as plain text content. It accepts what §3.1 accepts,
+  including a pasted page link, through the same `pages::find`.
+- Without `name`: the list of page names with their descriptions, `overview` first.
+- An unknown name: a tool error that lists the valid names.
+- It runs inside the MCP process: no daemon, network, wallet or key. Every build lists it, including
+  `--no-default-features`.
+- It is the first tool in the list, with a short description: these are the docs of the installed
+  version; pass a page link from another page as `name`.
+
+**The pointers.** The MCP texts in §3.3 change from the command with a URL to the tool with the command:
+
+> call `skill_show` with name `buyer-operate` (or run `maxplayer skill show buyer-operate`)
+
+- The website URL goes away in these texts, so nothing in MCP sends an agent to docs of another version.
+- The command stays for one case. `maxplayer mcp` restarts itself in place after an update, but the
+  client keeps the tool list it already has, so the new tool appears only when the client reconnects.
+- `guides` on the first `post_job` result has two keys again, `buyer_operate` and `debug_buying`. Each
+  holds this sentence. The two command keys of part B were never released.
+- The CLI texts do not change.
+
+**Docs.** `overview` and `buyer-operate` name the tool, and so do the tool lists in `AGENTS.md` and
+`docs/README.md`. The other pages keep their line about the command. If parts B and C ship in the same
+release, an agent still gets one update notice.
+
+**Not a resource.** MCP also has "resources" for documents, but not every client shows them to the
+agent. A tool works in every client that can use Maxplayer.
+
+**Cost.** One more tool in every client's list. The longest page is about 50 KB; a client that cuts long
+tool results would cut it. Test 20 looks for this. If it happens, add "print one section" (§6).
+
 ## 4. Installed versions that already shipped
 
 - 0.8.6 and older keep printing website URLs and keep reading the website's index. Both stay at the
@@ -268,10 +308,17 @@ Each must fail before its change, or when the named fault is put in.
 16. By hand, before the release (open): give a new agent with maxplayer installed a task that needs the docs,
     once with a shell and once with MCP only. Record whether it uses the command or the website.
 
+**Part C**
+
+17. `skill_show` for every index entry equals the source file's bytes, with the daemon stopped and no
+    network. The tool is listed with and without the `wallet` feature.
+18. No name gives the list; an unknown name gives a tool error with the list; a pasted link works.
+19. No tool description, handshake text, reminder, `guides` value or error line from the MCP server
+    contains a skill page URL. Every page name in them is a real page.
+20. By hand, together with number 16: the MCP-only agent calls `skill_show` and gets the whole longest page.
+
 ## 6. Deferred
 
-- **An MCP tool that returns a page.** It would give agents without a shell their exact version, at
-  the cost of one more tool in every client's list. Add it if the URL fallback causes real trouble.
 - **Printing one section** (`skill show <name>#<anchor>`).
 - **Links from the pages to other repo files on `main`** (specs, examples, READMEs). They can also be
   ahead of a release. They are background reading, not commands to run.
