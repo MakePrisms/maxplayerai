@@ -5,17 +5,16 @@
 //! that project's package.json, and npx, pnpm, yarn, bun and Volta keep their own records.
 //!
 //! npm installs the new release into a staging prefix next to the installed package. The new binary
-//! must report the release's version there; then the package directory is swapped by rename. So a
-//! download that fails, or a process that is stopped halfway, leaves the installed package as it was,
-//! which `npm install -g` over it does not promise: npm moves the old package away before it unpacks
-//! the new one.
+//! must report the release's version there; then the package directory is swapped by rename. So an npm
+//! that fails or is stopped halfway leaves the installed package as it was, which `npm install -g`
+//! over it does not promise: npm moves the old package away before it unpacks the new one.
 
 use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use crate::mint_cli::{probe_version, shell_quote};
 
@@ -122,9 +121,11 @@ impl Global {
         still_wanted: &dyn Fn() -> Result<(), String>,
     ) -> Result<String, String> {
         self.remove_stale_stages();
+        // The time too: in a container, the process after a restart often has the same pid.
+        let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
         let stage = Stage(
             self.modules()
-                .join(format!("{STAGE_PREFIX}{}", std::process::id())),
+                .join(format!("{STAGE_PREFIX}{}-{now}", std::process::id())),
         );
         fs::create_dir(&stage.0)
             .map_err(|e| format!("could not create {}: {e}", stage.0.display()))?;
@@ -149,6 +150,10 @@ impl Global {
                 "maxplayer@{version} installs other commands than this version"
             )));
         }
+        // One swap at a time, also between homes that share this install: the second one then sees in
+        // `still_wanted` that the binary changed.
+        let modules = fs::File::open(self.modules());
+        let _lock = modules.and_then(|dir| dir.lock().map(|()| dir));
         still_wanted()?;
         swap(&self.package, &new, &stage.0.join("old"))
             .map_err(|e| format!("could not replace {}: {e}", self.package.display()))?;
