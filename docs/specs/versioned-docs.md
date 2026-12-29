@@ -238,10 +238,13 @@ pages. One tool closes the gap.
 
 **The tool.** `skill_show`, with one optional argument `name`:
 
-- With `name`: the page's text, byte for byte, as plain text content. It accepts what §3.1 accepts,
+- With `name`: the page's text, byte for byte, as plain text content only. A copy in
+  `structuredContent` would double a 50 KB page. It accepts what §3.1 accepts,
   including a pasted page link, through the same `pages::find`.
 - Without `name`: the list of page names with their descriptions, `overview` first.
-- An unknown name: a tool error that lists the valid names.
+- An unknown name: a tool error that lists the valid names. It is returned directly, not through
+  `live_tool_error`. That path keeps the error for bug reports, adds the debugging guide, and asks the
+  relay about maintenance when the text contains a word such as `relay`.
 - It runs inside the MCP process: no daemon, network, wallet or key. Every build lists it, including
   `--no-default-features`.
 - It is the first tool in the list, with a short description: these are the docs of the installed
@@ -254,6 +257,8 @@ pages. One tool closes the gap.
 - The website URL goes away in these texts, so nothing in MCP sends an agent to docs of another version.
 - The command stays for one case. `maxplayer mcp` restarts itself in place after an update, but the
   client keeps the tool list it already has, so the new tool appears only when the client reconnects.
+  An agent without a shell cannot use either one until then. This happens once, at the update that
+  brings the tool, and we accept it.
 - `guides` on the first `post_job` result has two keys again, `buyer_operate` and `debug_buying`. Each
   holds this sentence. The two command keys of part B were never released.
 - The CLI texts do not change.
@@ -313,8 +318,10 @@ Each must fail before its change, or when the named fault is put in.
 17. `skill_show` for every index entry equals the source file's bytes, with the daemon stopped and no
     network. The tool is listed with and without the `wallet` feature.
 18. No name gives the list; an unknown name gives a tool error with the list; a pasted link works.
+    The name `relay` gives the same error with no network call and nothing kept for a bug report.
 19. No tool description, handshake text, reminder, `guides` value or error line from the MCP server
-    contains a skill page URL. Every page name in them is a real page.
+    contains a skill page URL. Every page name in them is a real page. The test turns sessions and
+    swarms on and covers the team reminders with a missing and with an unknown wake-up.
 20. By hand, together with number 16: the MCP-only agent calls `skill_show` and gets the whole longest page.
 
 ## 6. Deferred
