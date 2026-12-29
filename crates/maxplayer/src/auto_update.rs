@@ -8,7 +8,8 @@
 //!   They start a process that outlives them and never wait for it ([`check_in_background`]).
 //!
 //! The setting is read again before every check, so turning it off needs no restart. A release is
-//! trusted the way `maxplayer update` trusts it: HTTPS to GitHub and the release's own SHA256SUMS.
+//! trusted the way `maxplayer update` trusts it: HTTPS to GitHub and the release's own SHA256SUMS, or
+//! the npm registry for a global npm install.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -404,8 +405,9 @@ fn command_inner(
         if set.is_some() {
             let _ = writeln!(
                 out,
-                "Newer stable releases are installed over this binary, checked against the \
-                 release's SHA256SUMS (releases are not signed yet). A running buyer daemon, seller \
+                "Newer stable releases are installed over this one: a global npm install through npm, \
+                 any other checked against the release's SHA256SUMS (releases are not signed yet). A \
+                 running buyer daemon, seller \
                  daemon or `maxplayer team watch` checks every 6 hours. Without one, `maxplayer team \
                  inbox` and `team send` start the check in the background. Nothing is restarted: a \
                  daemon runs the new version after its next restart. Restart a daemon that an older \
@@ -414,7 +416,7 @@ fn command_inner(
         }
         if let Some(how) = installed_exe()
             .ok()
-            .and_then(|exe| crate::update_cli::owned_by_another_tool(&exe))
+            .and_then(|exe| crate::update_cli::not_updatable(&exe))
         {
             let _ = writeln!(out, "This install is only told about new releases: {how}.");
         }
