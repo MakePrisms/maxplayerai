@@ -197,6 +197,8 @@ They compare the recorded versions with the embedded index.
   The build of the embedded index requires one for every page, and a test holds that.
 - **`skill applied` uses the page's own name.** `skill applied default VERSION` records
   `maxplayer-overview`, so the later comparison finds the page.
+  A record under one of that page's old names (`maxplayer-marketplace`, `maxplayer-default`) counts
+  as `maxplayer-overview` too. Without this, the agent would get a notice that it cannot clear.
 - **`Unpublished` needs new words.** An agent can copy a page from the website that its older binary
   does not have. "No longer published" would be false. New text: "not in the docs of maxplayer
   `<version>`: the page was removed, or it is newer than this maxplayer". The state value in JSON
