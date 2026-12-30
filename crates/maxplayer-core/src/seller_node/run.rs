@@ -222,6 +222,13 @@ fn inline_short_line(job_id: &str, hook: bool) -> String {
 /// so it refused to deliver without a sentinel — a display-only mirror of the `no_sentinel` reason_code.
 const NO_SENTINEL_FEEDBACK: &str =
     "seller refused delivery: no execution was observed, so no execution sentinel was produced";
+/// Buyer-facing reason when the wrap-up cancel (session-jobs §4) stopped an agent that was still
+/// running and it left nothing to deliver. The code stays `no_sentinel`, as §4 says; only the text
+/// differs, because "no execution was observed" sends the buyer after a dead harness instead of
+/// after the time the job had.
+pub(super) const OUT_OF_TIME_FEEDBACK: &str = "seller's agent was still running shortly before the \
+    deadline and was stopped; it left no files and no answer that can be delivered, so nothing was \
+    delivered; allow more time, or ask for less in one job";
 /// Buyer-facing reason when the agent answered inline but the answer ran past
 /// [`INLINE_ANSWER_MAX_BYTES`]: the job ran, the answer is not deliverable cut, and the buyer's fix is
 /// on its side (ask for a shorter answer, or for one written to a file). Worded for any offer: most
@@ -4084,6 +4091,17 @@ fn no_sentinel_strikes_harness(last_agent_message: Option<&str>) -> bool {
     !last_agent_message.is_some_and(|m| m.contains(crate::engine::INLINE_ANSWER_MARKER))
 }
 
+/// [`no_sentinel_strikes_harness`] for a container outcome. `out_of_time`: the ORCHESTRATOR reported
+/// that its wrap-up cancel ended the turn. That is the job's clock, not the harness: a run stopped
+/// by the real deadline does not strike ([`harness_fault_for`]), and one stopped `wrap_up_secs`
+/// earlier must not either.
+fn container_no_sentinel_strikes_harness(
+    last_agent_message: Option<&str>,
+    out_of_time: bool,
+) -> bool {
+    !out_of_time && no_sentinel_strikes_harness(last_agent_message)
+}
+
 /// The feedback for a turn-1 container `NoSentinel` outcome that is not delivered.
 ///
 /// A MARKED answer the container cut to fit its outcome file is an answer over
@@ -4096,16 +4114,21 @@ fn no_sentinel_strikes_harness(last_agent_message: Option<&str>) -> bool {
 /// `inline` — the three conditions the delivery arm itself requires. Without all three the answer
 /// could never have been delivered inline, whatever its length: the host path reports that case as
 /// `no_sentinel`, and so does this one (#1426 review H1). A planted outcome cannot claim the limit.
+///
+/// `out_of_time`: see [`ContainerDeliveryFailure::NoSentinel`]. Same code, a text that names the clock.
 fn container_no_sentinel_feedback(
     last_agent_message: Option<&str>,
     message_truncated: bool,
     inline_eligible: bool,
+    out_of_time: bool,
 ) -> (ReasonCode, &'static str) {
     let marked = last_agent_message
         .and_then(crate::engine::marked_inline_answer)
         .is_some();
     if inline_eligible && message_truncated && marked {
         (ReasonCode::DeliveryFailed, INLINE_ANSWER_TOO_LONG_FEEDBACK)
+    } else if out_of_time {
+        (ReasonCode::NoSentinel, OUT_OF_TIME_FEEDBACK)
     } else {
         (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
     }
@@ -4175,6 +4198,10 @@ enum ContainerDeliveryFailure {
         /// delivered: the buyer re-derives the digest of what it received, so the loss is
         /// invisible to it and it pays the full price for a partial answer.
         message_truncated: bool,
+        /// The wrap-up cancel (session-jobs §4) ended the turn: the agent was still running
+        /// `wrap_up_secs` before the deadline. Read only from an authentic outcome; an outcome the
+        /// job could have written never claims it.
+        out_of_time: bool,
         /// The outcome file echoed this job's hand-off nonce, so the ORCHESTRATOR wrote it.
         ///
         /// Only the orchestrator ever holds the nonce — the inputs file carrying it is deleted
@@ -4254,6 +4281,20 @@ fn inline_answer_expected(
             crate::session::session_delivery_content(false, status, message).is_some()
         }
     }
+}
+
+/// True when the orchestrator reports that its wrap-up cancel ended this turn (`turn_status`
+/// `out_of_time`). Never true for an outcome the job could have written: a dead harness must not be
+/// able to talk its way out of a strike.
+fn ended_out_of_time(
+    agent: &crate::delivery_orchestrator::AgentOutcome,
+    outcome_authentic: bool,
+) -> bool {
+    outcome_authentic
+        && agent.session.as_ref().is_some_and(|session| {
+            crate::session::TurnStatus::parse(&session.turn_status)
+                == Some(crate::session::TurnStatus::OutOfTime)
+        })
 }
 
 /// The operator line for a container outcome. An empty git tree that the caller then delivers as
@@ -4540,6 +4581,65 @@ mod container_delivery_tests {
         assert!(verdict.refusal().is_some());
     }
 
+    /// Job ec6f9d82: a review agent hung for 55 minutes, the wrap-up cancel stopped it 300 s before
+    /// the deadline, and the tree was empty. The seat then dropped its only harness and the buyer
+    /// read "no execution was observed". The clock ended that run, so it does not strike, and the
+    /// text says so. The code stays `no_sentinel` (session-jobs §4).
+    #[test]
+    fn an_empty_out_of_time_turn_names_the_clock_and_does_not_strike() {
+        for message in ["", "Reading the diff first."] {
+            let late = empty_tree_outcome(message, Some("out_of_time"))
+                .agent
+                .unwrap();
+            let out_of_time = ended_out_of_time(&late, true);
+            assert!(out_of_time);
+            assert!(!container_no_sentinel_strikes_harness(
+                Some(message),
+                out_of_time
+            ));
+            assert_eq!(
+                container_no_sentinel_feedback(Some(message), false, true, out_of_time),
+                (ReasonCode::NoSentinel, OUT_OF_TIME_FEEDBACK)
+            );
+        }
+        assert!(
+            !container_no_sentinel_strikes_harness(None, true),
+            "a silent hang"
+        );
+    }
+
+    /// Everything the clock did not end keeps today's strike and text: a turn that ended by itself,
+    /// a one-shot run (no session block), and an outcome the job could have planted.
+    #[test]
+    fn a_dead_harness_still_strikes_whatever_it_claims_about_time() {
+        let quota = "Upgrade your plan to continue";
+        for (status, authentic) in [
+            (Some("done"), true),
+            (None, true),
+            (Some("nonsense"), true),
+            (Some("out_of_time"), false),
+        ] {
+            let agent = empty_tree_outcome(quota, status).agent.unwrap();
+            let out_of_time = ended_out_of_time(&agent, authentic);
+            assert!(!out_of_time, "{status:?} authentic={authentic}");
+            assert!(container_no_sentinel_strikes_harness(
+                Some(quota),
+                out_of_time
+            ));
+            assert_eq!(
+                container_no_sentinel_feedback(Some(quota), false, true, out_of_time),
+                (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
+            );
+        }
+        // A cut MARKED answer is over the limit, also when the clock ended the turn.
+        let (cut, truncated) = container_cut(&marked(&"x".repeat(5000)));
+        assert!(truncated);
+        assert_eq!(
+            container_no_sentinel_feedback(Some(&cut), truncated, true, true),
+            (ReasonCode::DeliveryFailed, INLINE_ANSWER_TOO_LONG_FEEDBACK)
+        );
+    }
+
     // BEGIN container outcome line tests
     const GATE_REFUSAL: &str = "delivery gate refused: seller git no execution observed: empty tree — no execution observed";
 
@@ -4679,7 +4779,7 @@ mod container_delivery_tests {
         let (cut, truncated) = container_cut(&raw);
         assert!(truncated && cut.len() <= crate::delivery_orchestrator::OUTCOME_TEXT_MAX_BYTES);
         assert_eq!(
-            container_no_sentinel_feedback(Some(&cut), truncated, true),
+            container_no_sentinel_feedback(Some(&cut), truncated, true, false),
             (ReasonCode::DeliveryFailed, INLINE_ANSWER_TOO_LONG_FEEDBACK)
         );
         // Exactly the cap (marker line + a 4076-byte answer = 4096): not cut, so the gate's own
@@ -4687,25 +4787,25 @@ mod container_delivery_tests {
         let (whole, truncated) = container_cut(&format!("{marker}\n{}", "x".repeat(INLINE_ANSWER_MAX_BYTES)));
         assert!(!truncated);
         assert_eq!(
-            container_no_sentinel_feedback(Some(&whole), truncated, true),
+            container_no_sentinel_feedback(Some(&whole), truncated, true, false),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
         // A cut vendor error (no marker) is still a run that proved nothing.
         let (vendor, truncated) = container_cut(&"quota exceeded ".repeat(400));
         assert!(truncated);
         assert_eq!(
-            container_no_sentinel_feedback(Some(&vendor), truncated, true),
+            container_no_sentinel_feedback(Some(&vendor), truncated, true, false),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
         // A marker followed only by blank space is no answer once cut: still no_sentinel.
         let (blank, truncated) = container_cut(&format!("{marker}\n{}", " ".repeat(5000)));
         assert!(truncated);
         assert_eq!(
-            container_no_sentinel_feedback(Some(&blank), truncated, true),
+            container_no_sentinel_feedback(Some(&blank), truncated, true, false),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
         assert_eq!(
-            container_no_sentinel_feedback(None, true, true),
+            container_no_sentinel_feedback(None, true, true, false),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
     }
@@ -4717,7 +4817,7 @@ mod container_delivery_tests {
         let raw = format!("{}\n{}", crate::engine::INLINE_ANSWER_MARKER, "x".repeat(5000));
         let (cut, truncated) = container_cut(&raw);
         assert_eq!(
-            container_no_sentinel_feedback(Some(&cut), truncated, false),
+            container_no_sentinel_feedback(Some(&cut), truncated, false, false),
             (ReasonCode::NoSentinel, NO_SENTINEL_FEEDBACK)
         );
     }
@@ -13892,10 +13992,12 @@ impl SellerNodeRunner {
             orch::Phase1Status::DeadlineExceeded => Err(Fail::Agent(ExecError::DeadlineExceeded)),
             orch::Phase1Status::NoSentinel => {
                 let agent = outcome.agent.unwrap_or_default();
+                let out_of_time = ended_out_of_time(&agent, outcome_authentic);
                 Err(Fail::NoSentinel {
                     detail,
                     from_scratch,
                     outcome_authentic,
+                    out_of_time,
                     // The container already bounded this at `OUTCOME_TEXT_MAX_BYTES` when it wrote
                     // the outcome file, so the host path's own bound is a no-op on this branch.
                     last_agent_message: agent.last_agent_message,
@@ -14146,6 +14248,7 @@ impl SellerNodeRunner {
                 message_truncated,
                 outcome_authentic,
                 from_scratch,
+                out_of_time,
                 ..
             } => {
                 // A harness that produced a MARKED answer proved itself, whatever stopped that
@@ -14164,17 +14267,27 @@ impl SellerNodeRunner {
                     .as_deref()
                     .and_then(crate::engine::marked_inline_answer)
                     .is_some()
-                    || !no_sentinel_strikes_harness(last_agent_message.as_deref());
+                    || !container_no_sentinel_strikes_harness(
+                        last_agent_message.as_deref(),
+                        out_of_time,
+                    );
                 let (reason_code, feedback) = container_no_sentinel_feedback(
                     last_agent_message.as_deref(),
                     message_truncated,
                     outcome_authentic && from_scratch && accepts_inline,
+                    out_of_time,
                 );
                 if reason_code == ReasonCode::DeliveryFailed {
                     opline!(
                         "seller node execute fail job_id={job_id}: inline answer is over the \
                          {INLINE_ANSWER_MAX_BYTES}-byte limit (the container cut it) — refusing \
                          rather than delivering a cut answer; the harness is not struck"
+                    );
+                } else if out_of_time {
+                    opline!(
+                        "seller node execute fail job_id={job_id}: delivery refused no_sentinel — \
+                         the agent was still running at the wrap-up before the deadline and was \
+                         stopped; it left nothing to deliver ({detail}); the harness is not struck"
                     );
                 } else if answered {
                     opline!(
