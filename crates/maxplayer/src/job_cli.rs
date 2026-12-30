@@ -521,7 +521,7 @@ fn parse_seller(args: &[String]) -> Result<Opts, String> {
             _ if !opts.seller.is_empty() => return Err("job seller takes one seller".to_owned()),
             // The value is not repeated: it can be a secret key pasted by mistake.
             key => {
-                opts.seller = nostr_sdk::PublicKey::parse(key)
+                opts.seller = nostr_sdk::PublicKey::parse(key.trim())
                     .map_err(|_| "not a public key (64 hex characters or npub1...)")?
                     .to_hex();
             }
@@ -906,6 +906,7 @@ mod tests {
         let npub = "npub10xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqpkge6d";
         assert_eq!(parse(&[hex]).unwrap().seller, hex);
         assert_eq!(parse(&[npub, "--json"]).unwrap().seller, hex);
+        assert_eq!(parse(&[&format!(" {npub}\n")]).unwrap().seller, hex);
         assert!(parse(&[]).is_err());
         assert!(parse(&[hex, npub]).is_err());
         assert!(parse(&[hex, "--bogus"]).is_err());

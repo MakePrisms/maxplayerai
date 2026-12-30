@@ -19,6 +19,10 @@ use crate::swarm_relay::SwarmRelay;
 /// the answer goes into an agent's context.
 const LIST_MAX: usize = 32;
 
+/// The most time one lookup takes, the read without a sign-in included. The MCP tool and the CLI
+/// both wait longer, so the caller gets the reason and not a bare time limit.
+pub const LOOKUP_SECS: u64 = 35;
+
 #[derive(Debug, Deserialize)]
 struct Params {
     seller_pubkey: String,
@@ -39,7 +43,7 @@ pub(super) async fn get_seller(context: &Arc<BuyerContext>, id: Value, params: V
             "get_seller: seller_pubkey is not a public key (64 hex characters or npub1...)",
         );
     };
-    match read(&context.home, seller).await {
+    match read_within(&context.home, seller, Duration::from_secs(LOOKUP_SECS)).await {
         Ok(events) => Response::ok(id, view(&seller, &events, now_unix().max(0) as u64)),
         Err(error) => Response::err(
             id,
@@ -51,20 +55,38 @@ pub(super) async fn get_seller(context: &Arc<BuyerContext>, id: Value, params: V
     }
 }
 
+async fn read_within(
+    home: &MaxplayerHome,
+    seller: PublicKey,
+    limit: Duration,
+) -> Result<Vec<Event>, String> {
+    tokio::time::timeout(limit, read(home, seller))
+        .await
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "relay {}: no finished read within {}s",
+                home.config.relay_url,
+                limit.as_secs()
+            ))
+        })
+}
+
 /// The seller's announcement and its profile. Both are public, so a home whose key has no account
 /// yet reads them without a sign-in.
 async fn read(home: &MaxplayerHome, seller: PublicKey) -> Result<Vec<Event>, String> {
-    let error = match read_from(SwarmRelay::connect(home).await?, seller).await {
-        Ok(events) => return Ok(events),
-        Err(error) => error,
+    let refused = match read_from(SwarmRelay::connect(home).await?, seller).await {
+        Err(error) if crate::relay_refusal::is_registration_refusal(&error) => error,
+        finished => return finished,
     };
-    if crate::relay_refusal::is_registration_refusal(&error)
-        && let Ok(relay) = SwarmRelay::connect_without_sign_in(home).await
-        && let Ok(events) = read_from(relay, seller).await
-    {
-        return Ok(events);
-    }
-    Err(crate::relay_refusal::with_hint(error))
+    let public = match SwarmRelay::connect_without_sign_in(home).await {
+        Ok(relay) => read_from(relay, seller).await,
+        Err(error) => Err(error),
+    };
+    public.map_err(|error| {
+        crate::relay_refusal::with_hint(format!(
+            "{refused}; the read without a sign-in failed too: {error}"
+        ))
+    })
 }
 
 async fn read_from(relay: SwarmRelay, seller: PublicKey) -> Result<Vec<Event>, String> {
@@ -89,7 +111,8 @@ fn view(seller: &PublicKey, events: &[Event], now: u64) -> Value {
             .iter()
             .filter(|event| event.kind.as_u16() == kind && event.pubkey == *seller)
             .filter(|event| event.verify().is_ok())
-            .max_by_key(|event| event.created_at)
+            // NIP-01: of two events of the same second, the lower id is the current one.
+            .max_by_key(|event| (event.created_at, std::cmp::Reverse(event.id)))
     };
     let name = newest(Kind::Metadata.as_u16())
         .and_then(|event| crate::profile::parse_kind0_name(&event.content))
@@ -361,6 +384,18 @@ mod tests {
         let seller = view(&keys.public_key(), &events, NOW);
         assert_eq!(seller["announcement"]["rate_sats"], 7);
 
+        // Two of the same second: the lower id counts, in whatever order the relay sends them.
+        let mut twins = [
+            signed(&keys, &at_rate(1), NOW),
+            signed(&keys, &at_rate(2), NOW),
+        ];
+        twins.sort_by_key(|event| event.id);
+        let first = view(&keys.public_key(), &twins, NOW);
+        twins.reverse();
+        assert_eq!(first, view(&keys.public_key(), &twins, NOW));
+        let lower = view(&keys.public_key(), &twins[1..], NOW);
+        assert_eq!(first["announcement"], lower["announcement"]);
+
         // A tampered copy fails its signature and does not count.
         let mut forged = events[0].clone();
         forged.created_at = Timestamp::from(NOW);
@@ -464,6 +499,21 @@ mod tests {
             .error
             .expect("no relay, no answer");
         assert!(error.message.contains("unknown"), "{}", error.message);
+    }
+
+    /// A relay that takes the connection and then says nothing must not outlast the MCP deadline.
+    #[tokio::test]
+    async fn a_silent_relay_ends_the_lookup_with_a_reason() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = tempfile::tempdir().expect("tempdir");
+        let mut home = crate::home::bootstrap(root.path()).expect("bootstrap home");
+        home.config.relay_url = format!("ws://{}", silent.local_addr().unwrap());
+        let started = std::time::Instant::now();
+        let error = read_within(&home, Keys::generate().public_key(), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(error.contains("no finished read within 1s"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     /// A new buyer looks before it links an account: the relay refuses its sign-in in the middle of

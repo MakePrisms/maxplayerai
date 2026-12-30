@@ -60,8 +60,7 @@ const POST_JOB_DEADLINE_SECS: u64 = 45;
 fn tool_deadline_secs(tool: Option<&str>) -> u64 {
     match tool {
         // `report` runs doctor on a seller home and then one HTTP call, each bounded at 20s.
-        // `get_seller` waits up to 15s for the relay connection and 15s for the read, then says why
-        // it has no answer.
+        // `get_seller` gives up after `SELLER_LOOKUP_SECS` and says why it has no answer.
         Some("post_job" | "report" | "get_seller") => POST_JOB_DEADLINE_SECS,
         _ => TOOL_DEADLINE_SECS,
     }
@@ -1650,6 +1649,11 @@ mod tests {
     #[test]
     fn post_job_alone_gets_the_longer_deadline_and_errors_name_their_tool() {
         assert_eq!(tool_deadline_secs(Some("post_job")), POST_JOB_DEADLINE_SECS);
+        // The lookup must end first, with its own reason.
+        #[cfg(feature = "wallet")]
+        assert!(
+            maxplayer_core::buyer::SELLER_LOOKUP_SECS + 5 < tool_deadline_secs(Some("get_seller"))
+        );
         const { assert!(POST_JOB_DEADLINE_SECS > TOOL_DEADLINE_SECS && POST_JOB_DEADLINE_SECS < 60) };
         for other in [Some("get_job"), Some("collect"), Some("award_claim"), None] {
             assert_eq!(tool_deadline_secs(other), TOOL_DEADLINE_SECS);
