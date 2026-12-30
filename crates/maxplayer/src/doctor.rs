@@ -3231,19 +3231,17 @@ fn build_report_checks(
     checks
 }
 
-/// The `auto update` row: on, off, or refused with a custom sandbox image ([`crate::auto_update`]).
+/// The `auto update` row: off, on, or on where it cannot work ([`crate::auto_update::unusable`]).
 #[cfg(feature = "wallet")]
 fn auto_update_row(config: &maxplayer_core::home::MaxplayerConfig) -> Check {
     const NAME: &str = "auto update";
     if !config.auto_update {
         return Check::pass(NAME, "off (`maxplayer update auto on` turns it on)");
     }
-    match crate::auto_update::conflict(config) {
-        Some(why) => Check::fail(
-            NAME,
-            format!("auto_update = true cannot be used here: {why}"),
-            crate::auto_update::CONFLICT_FIX,
-        ),
+    match crate::auto_update::unusable(config) {
+        Some((why, fix)) => {
+            Check::fail(NAME, format!("auto_update = true cannot work here: {why}"), fix)
+        }
         None => Check::pass(
             NAME,
             "on (newer stable releases are installed over this binary; restart a daemon to run them)",
@@ -3377,7 +3375,7 @@ fn build_checks_with_environment(
         checks::check_agent_registry(seller, custom_agents, agent_host)
     }));
     checks.push(Box::new(move || checks::check_telemetry(telemetry)));
-    // Blocks the boot gate when automatic updates are on with a custom sandbox image.
+    // Blocks the boot gate when automatic updates are on but cannot work.
     let auto_update = auto_update_row(&home.config);
     checks.push(Box::new(move || auto_update));
     // The seller boot gate blocks on this (issue #357): a launcher that cannot spawn would let the

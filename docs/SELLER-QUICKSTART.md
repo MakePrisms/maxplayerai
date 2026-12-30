@@ -1873,12 +1873,10 @@ restart the daemon yourself, as below.
 - **You trust our releases.** For a global npm install that is the `maxplayer` package on npm. Any other
   download is checked against the release's `SHA256SUMS`, which comes from the same place. Releases are
   not signed yet.
-- An install that `maxplayer update` does not change, or that the daemon's user cannot write to (for
-  example a global npm install made with `sudo`), stays as it is: the daemon's log and
-  `maxplayer update auto` say that a release is available and how to install it.
-- It cannot be used with a custom `[sandbox] image`, because the `maxplayer` in that image would stay old.
-  `doctor` fails on the combination, which stops `seller serve`, and the updater refuses it as well.
-  Update maxplayer and the image together instead.
+- It cannot be used on an install that `maxplayer update` does not change, or that the daemon's user
+  cannot write to (for example a global npm install made with `sudo`), or with a custom `[sandbox] image`,
+  because the `maxplayer` in that image would stay old. `maxplayer update auto on` refuses there and says
+  why. If the setting is on anyway, nothing is installed and `doctor` fails, which stops `seller serve`.
 - The setting belongs to a home, but the binary can serve several. If one of those homes uses a custom
   image, leave automatic updates off in all of them.
 - To go back to an older version, turn automatic updates off first, or the newer one is installed again.

@@ -513,6 +513,9 @@ main() {
             say "run: $BIN_NAME version"
         fi
     fi
+
+    say ""
+    say "optional: new versions can install themselves. After setup, turn it on: $BIN_NAME update auto on"
 }
 
 main "$@"

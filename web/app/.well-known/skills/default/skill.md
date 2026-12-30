@@ -251,9 +251,9 @@ your sandbox ends every process when a command ends, the check may never finish:
 says so, and `maxplayer update` installs the release now. Nothing is restarted: commands run the new
 version from then on, a daemon after its next restart, so steps 1, 2, 4 and 5 stay yours. Turn it on only after your human's yes
 ([ask once](#ask-once-about-automatic-updates)): it trusts Maxplayer's npm package and GitHub releases,
-which are not signed yet. An install that `maxplayer update` does not change, or that this user cannot
-write to, is only told about the release, in the daemon's log and by `maxplayer update auto`. It is
-refused with a custom `[sandbox] image`.
+which are not signed yet. `maxplayer update auto on` refuses where it cannot work and says why: an install
+that `maxplayer update` does not change, one this user cannot write to, or a custom `[sandbox] image`. If
+it is on there anyway, `maxplayer doctor` fails, which stops `seller serve`.
 `maxplayer update auto` shows the setting and the last check; `maxplayer update auto off` turns it off.
 Turn it off before you go back to an older version.
 

@@ -766,6 +766,40 @@ fn a_custom_sandbox_image_and_automatic_updates_exclude_each_other() {
     assert!(row().starts_with("PASS"), "{}", row());
 }
 
+/// The same for an install that does not update itself: the setting never says "on" there for nothing.
+#[test]
+fn automatic_updates_are_refused_on_an_install_that_cannot_have_them() {
+    let w = World::installed_at(&format!("app/node_modules/@maxplayerai/{}/bin", platform()));
+    let home = Daemon::home(&w, "");
+    let config = home.home.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let run = |args: &[&str]| {
+        let output = home.agent(args).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(text).unwrap())
+    };
+    let how = format!("the project in {}", w.path("app").display());
+
+    let (code, out) = run(&["update", "auto", "on"]);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(
+        out.contains("were not turned on") && out.contains(&how),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+
+    fs::write(&config, format!("auto_update = true\n{text}")).unwrap();
+    let (_, out) = run(&["update", "auto"]);
+    assert!(
+        out.contains("They cannot work here") && out.contains(&how),
+        "{out}"
+    );
+    let (_, out) = run(&["doctor", "--offline"]);
+    let row = out.lines().find(|line| line.contains(" auto update — "));
+    let row = row.expect("an auto update row");
+    assert!(row.starts_with("FAIL") && row.contains(&how), "{row}");
+}
+
 /// `team watch` is a daemon like the buyer and the seller, and doctor names it when it is outdated.
 #[test]
 fn a_team_watch_installs_a_release_and_doctor_asks_for_its_restart() {
