@@ -452,7 +452,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "wallet")]
     let _ = writeln!(
         out,
-        "  maxplayer job watch <job_id>... [--timeout-secs <n>] [--json]   # buyer: wait until every job has ended, print the outcomes, exit (`maxplayer job --help`)"
+        "  maxplayer job list [--json]   # buyer: every job of this home that is still in work\n  maxplayer job watch <job_id>... [--timeout-secs <n>] [--json]   # buyer: wait until every job has ended, print the outcomes, exit (`maxplayer job --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -919,6 +919,8 @@ mod tests {
         cases.push(("sandbox-probe --help", "maxplayer sandbox-probe"));
         #[cfg(feature = "wallet")]
         cases.push(("job --help", "maxplayer job watch"));
+        #[cfg(feature = "wallet")]
+        cases.push(("job list --help", "maxplayer job list"));
         #[cfg(feature = "wallet")]
         cases.push(("job watch --help", "maxplayer job watch"));
         #[cfg(feature = "wallet")]

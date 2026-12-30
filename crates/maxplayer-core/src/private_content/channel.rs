@@ -55,6 +55,36 @@ impl ContentContext {
             &self.policy.host,
         )
     }
+    /// The offer `id` as this store already holds it, without writing anything. `None` when the
+    /// store does not have the event.
+    pub fn stored_offer(&self, id: &str, now: u64) -> Result<Option<ResolvedOffer>> {
+        let Some(offer) = self.store.event(id)? else {
+            return Ok(None);
+        };
+        let tags = super::wire::validate_private(&offer, &self.policy.host)?;
+        let content = if tags.get("discovery") == Some("targeted") {
+            let context = SignedContext {
+                carrier: &offer,
+                offer: &offer,
+                claim: None,
+                award: None,
+                result: None,
+                service: &self.policy.service,
+                host: &self.policy.host,
+            };
+            Some(self.resolve_content(&context, now)?)
+        } else {
+            None
+        };
+        super::lifecycle::resolve_offer(
+            &offer,
+            content.as_ref(),
+            &self.recipient,
+            &self.policy.service,
+            &self.policy.host,
+        )
+        .map(Some)
+    }
     fn resolve_content(&self, context: &SignedContext<'_>, now: u64) -> Result<PreparedContent> {
         let tags = super::wire::validate_private(context.carrier, &self.policy.host)?;
         let job = tags.required("job")?;

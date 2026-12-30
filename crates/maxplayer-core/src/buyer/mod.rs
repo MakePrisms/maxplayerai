@@ -41,6 +41,8 @@ mod swarm;
 mod settled_view;
 /// `read_delivery` / `extract_delivery`: the way into a settled git delivery kept in the store.
 mod delivery_rpc;
+/// `list_jobs`: the jobs of this home that are still in work, from local state.
+mod job_list;
 
 /// #574 platform-contract test that the client drops signature-invalid events at relay ingest.
 #[cfg(test)]
@@ -512,6 +514,7 @@ async fn dispatch(context: &Arc<BuyerContext>, request: Request) -> Response {
         "post_job" => post_job(context, id, request.params).await,
         "prepare_post_job" => preparations::start(context, id, request.params).await,
         "get_job" => get_job(context, id, request.params).await,
+        "list_jobs" => job_list::list_jobs(context, id),
         "award" => award(context, id, request.params).await,
         "collect" => collect(context, id, request.params).await,
         "reply" => session_reply::reply(context, id, request.params).await,
