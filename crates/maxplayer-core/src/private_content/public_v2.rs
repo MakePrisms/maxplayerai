@@ -210,6 +210,11 @@ impl Context {
             store: super::store::ContentStore::open(&home.root.join("public-v2.sqlite"))?,
         })
     }
+    /// [`Self::open`] for reading only: `None` when this home has no public content yet.
+    pub fn open_existing(home: &MaxplayerHome) -> Result<Option<Self>> {
+        let path = home.root.join("public-v2.sqlite");
+        Ok(super::store::ContentStore::open_existing(&path)?.map(|store| Self { store }))
+    }
     pub fn remember(&mut self, offer: &Event, event: &Event) -> Result<()> {
         validate_offer(offer)?;
         if offer.id != event.id {

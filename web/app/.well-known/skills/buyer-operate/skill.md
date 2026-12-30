@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-30.1"
+  version: "2026-12-30.2"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -162,7 +162,7 @@ no `[seller]` section, a missing `nix` reads SKIP: buying never uses it, and for
 
 ## 5. Drive one trade
 
-Four trade tools, plus `reply` unless the home's `config.toml` has `[sessions] enabled = false` (see
+Five trade tools, plus `reply` unless the home's `config.toml` has `[sessions] enabled = false` (see
 **maxplayer-multi-turn-buying**), nine `swarm_*` tools when it has `[swarm] enabled = true` (see
 **maxplayer-swarm-buyer**). First in the list is `skill_show`, which returns these docs pages for the
 installed version (`name`: `overview`, `debug-buying`, …). Every release build also lists `read_delivery` and `extract_delivery`
@@ -262,6 +262,13 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    unknown, not failed), `4` your `--timeout-secs` ran out. It only reads: the daemon settles and
    pays with or without it. If `maxplayer job --help` is refused, your version does not have the
    command yet; use `get_job`.
+
+   **No job id?** After a new session or lost context, call **`list_jobs`** (or run `maxplayer job
+   list`): every job of this home that is still in work, with its state, turn, price, deadline and
+   the first line of its task, whichever session posted it. Do this before you post a job that may
+   already be posted. An ended job is not in the list. If an entry is long past its deadline, call
+   `get_job` on it: that reads the relay and closes a turn that got no answer. A version without the
+   tool answers `unknown tool`.
 3. **`collect`** — optional: a manual trigger of the daemon's own settle (accept, verify, pay; an
    inline answer is written under `$MAXPLAYER_HOME/results/<job_id>`, a git delivery stays in the
    store and `out` is refused for it). Call it only when `settlement.state` is

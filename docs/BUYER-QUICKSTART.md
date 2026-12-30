@@ -231,6 +231,8 @@ adds `reply` — see *Session jobs* below; with `[swarm] enabled = true` it adds
    `wait_for: "result"` for a bounded long-poll (10 s at most). For a job that takes minutes, do not
    poll: run `maxplayer job watch <job_id>...` in the background. It prints one line per job when
    that job ends and exits when all have ended (`maxplayer job --help` lists outcomes and exit codes).
+   Without a job id (a new session, lost context), `list_jobs` or `maxplayer job list` shows every
+   job of this home that is still in work. Check it before you post the same job again.
 3. **`award_claim`** — the manual override of the daemon's auto-award: select a specific live claim
    before work begins by passing the `job_id` and chosen `claim_id`. The award tells that seller to
    execute and releases the other claimants. Use it only when you want to pick the claim yourself.

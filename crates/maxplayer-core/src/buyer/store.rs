@@ -1323,6 +1323,33 @@ impl BuyerStore {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Every job still in work as `(job_id, since)`, oldest first: it waits for an award, or its
+    /// price (turn 1) or the price of one of its later turns is held, or a free later turn is open.
+    /// `since` is when that open work began: the post, the reservation or the turn.
+    ///
+    /// A turn's reservation is keyed by its FOLLOW-UP id, so it is mapped back to the job here. A
+    /// free turn has no reservation row until it settles.
+    pub fn jobs_in_work(&self) -> Result<Vec<(String, i64)>, StoreError> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT job_id, MIN(since) AS first FROM (
+                 SELECT job_id, created_at_unix AS since FROM pending_awards WHERE state = 'pending'
+                 UNION ALL
+                 SELECT COALESCE(t.job_id, r.job_id), COALESCE(p.created_at_unix, r.created_at_unix)
+                 FROM reservations r
+                 LEFT JOIN session_turns t ON t.followup_id = r.job_id
+                 LEFT JOIN pending_awards p ON p.job_id = r.job_id
+                 WHERE r.state = 'reserved'
+                 UNION ALL
+                 SELECT t.job_id, t.created_at_unix FROM session_turns t
+                 LEFT JOIN reservations r ON r.job_id = t.followup_id
+                 WHERE t.state IN ('pending','sent','delivered') AND t.amount_sats = 0 AND r.job_id IS NULL
+             ) GROUP BY job_id ORDER BY first, job_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     /// Jobs whose award SETTLED (reservation `spent`) but whose attribution never landed — the
     /// boot heal's work set (#261). The settle-time attribution write is advisory and post-flip,
     /// so a crash after `convert_to_spent`, or a pay whose flip failed and was later converged by

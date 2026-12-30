@@ -1,6 +1,7 @@
+//! `maxplayer job list` — show the jobs that are still in work.
 //! `maxplayer job watch` — wait until posted jobs end, then exit.
 //!
-//! Why it exists: `get_job` is an MCP call, so it can wait only a few seconds, and a job often takes
+//! Why `watch` exists: `get_job` is an MCP call, so it can wait only a few seconds, and a job often takes
 //! minutes. An agent then has to call it again and again. This command does that wait outside the
 //! agent: run it in the background, and its exit is the signal that the jobs are done.
 //!
@@ -40,7 +41,7 @@ const MIN_READS: u32 = 3;
 /// reported. The daemon keeps looking for it on the relay for days, and the caller has to hear of it.
 const UNCONFIRMED_AWARD_SECS: u64 = 900;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 struct Opts {
     job_ids: Vec<String>,
     timeout_secs: Option<u64>,
@@ -209,6 +210,8 @@ struct Watched {
 trait World {
     /// One `get_job` view; an error when none came within `limit`.
     fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String>;
+    /// The daemon's `list_jobs` view.
+    fn list(&mut self, limit: Duration) -> Result<Value, String>;
     /// Seconds since the Unix epoch.
     fn now(&mut self) -> u64;
     fn sleep(&mut self, pause: Duration);
@@ -384,12 +387,7 @@ fn ended_line(job_id: &str, outcome: Outcome, view: &Value, as_json: bool) -> St
 }
 
 fn parse_watch(args: &[String]) -> Result<Opts, String> {
-    let mut opts = Opts {
-        job_ids: Vec::new(),
-        timeout_secs: None,
-        json: false,
-        home: None,
-    };
+    let mut opts = Opts::default();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -426,13 +424,104 @@ fn parse_watch(args: &[String]) -> Result<Opts, String> {
     Ok(opts)
 }
 
+fn parse_list(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => opts.json = true,
+            "--home" => {
+                opts.home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?))
+            }
+            other => return Err(format!("job list does not take {other}")),
+        }
+    }
+    Ok(opts)
+}
+
+fn list(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let listed = world.list(READ_TIMEOUT).and_then(|view| {
+        view["jobs"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| "the buyer daemon returned no job list".to_owned())
+    });
+    let jobs = match listed {
+        Ok(jobs) => jobs,
+        Err(error) => {
+            let _ = writeln!(err, "could not read the jobs: {error}");
+            return RUNTIME_ERROR;
+        }
+    };
+    if jobs.is_empty() && !opts.json {
+        let _ = writeln!(out, "no jobs in work");
+    }
+    let now = world.now();
+    for job in &jobs {
+        let line = if opts.json {
+            job.to_string()
+        } else {
+            listed_line(job, now)
+        };
+        let _ = writeln!(out, "{line}");
+    }
+    SUCCESS
+}
+
+/// One job in work, on one line.
+fn listed_line(job: &Value, now: u64) -> String {
+    let mut line = format!(
+        "{} {}",
+        job["job_id"].as_str().unwrap_or("?"),
+        job["state"].as_str().unwrap_or("unknown")
+    );
+    if let Some(turn) = job["turn"].as_u64().filter(|turn| *turn >= 2) {
+        line.push_str(&format!(", turn {turn}"));
+    }
+    if let Some(sats) = job["amount_sats"].as_u64() {
+        line.push_str(&format!(", {sats} sats"));
+    }
+    match job["deadline_unix"].as_u64() {
+        Some(at) if at > now => line.push_str(&format!(", {} left", span(at - now))),
+        Some(at) if at > 0 => {
+            line.push_str(&format!(", deadline passed {} ago", span(now - at)));
+        }
+        _ => {
+            if let Some(since) = job["since_unix"].as_u64() {
+                line.push_str(&format!(", open for {}", span(now.saturating_sub(since))));
+            }
+        }
+    }
+    if let Some(task) = job["task"].as_str().and_then(clean_seller_reason) {
+        line.push_str(&format!(": {task}"));
+    }
+    if let Some(error) = job["error"].as_str().and_then(clean_seller_reason) {
+        line.push_str(&format!(" ({error})"));
+    }
+    line
+}
+
+/// A length of time in its largest whole unit.
+fn span(secs: u64) -> String {
+    match secs {
+        0..60 => format!("{secs}s"),
+        60..3_600 => format!("{}m", secs / 60),
+        3_600..172_800 => format!("{}h", secs / 3_600),
+        _ => format!("{}d", secs / 86_400),
+    }
+}
+
 fn usage(to: &mut dyn Write) {
     let _ = writeln!(
         to,
         "Usage:\n\
+         \x20 maxplayer job list [--json] [--home <path>]\n\
          \x20 maxplayer job watch <job_id>... [--timeout-secs <n>] [--json] [--home <path>]\n\
          \n\
-         Waits until every job has ended, prints one line per job when it ends, then exits. Run it in\n\
+         list: shows every job of this home that is still in work, one per line, whichever session\n\
+         posted it (--json: one JSON object per job). Exit codes: 0 read, 1 usage error, 2 not readable.\n\
+         \n\
+         watch: waits until every job has ended, prints one line per job when it ends, then exits. Run it in\n\
          the background: its exit tells your agent that the jobs are done, so nothing has to poll.\n\
          It only reads. The buyer daemon settles and pays a delivery on its own, watched or not.\n\
          A refused settle is reported after about {HOLD_SECS}s, because the daemon tries it again first.\n\
@@ -462,6 +551,10 @@ impl World for Daemon {
         )
     }
 
+    fn list(&mut self, limit: Duration) -> Result<Value, String> {
+        crate::daemon::ensure_then_call_within(&self.home, "list_jobs", json!({}), limit)
+    }
+
     fn now(&mut self) -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -481,13 +574,17 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         usage(out);
         return SUCCESS;
     }
+    type Verb = fn(&mut dyn World, &Opts, &mut dyn Write, &mut dyn Write) -> i32;
     let parsed = match args.split_first() {
-        Some((verb, rest)) if verb == "watch" => parse_watch(rest),
+        Some((verb, rest)) if verb == "list" => parse_list(rest).map(|opts| (list as Verb, opts)),
+        Some((verb, rest)) if verb == "watch" => {
+            parse_watch(rest).map(|opts| (watch as Verb, opts))
+        }
         Some((verb, _)) => Err(format!("unknown job command {verb}")),
         None => Err("job requires a command".to_owned()),
     };
-    let opts = match parsed {
-        Ok(opts) => opts,
+    let (verb, opts) = match parsed {
+        Ok(parsed) => parsed,
         Err(message) => {
             let _ = writeln!(err, "{message}");
             usage(err);
@@ -502,7 +599,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         }
     };
     match home::bootstrap(&root) {
-        Ok(home) => watch(&mut Daemon { home }, &opts, out, err),
+        Ok(home) => verb(&mut Daemon { home }, &opts, out, err),
         Err(error) => {
             let _ = writeln!(err, "{error}");
             RUNTIME_ERROR
@@ -572,6 +669,9 @@ mod tests {
                 reads[0].clone()
             }
         }
+        fn list(&mut self, _: Duration) -> Result<Value, String> {
+            self.reads.get_mut("list").unwrap().remove(0)
+        }
         fn now(&mut self) -> u64 {
             self.now
         }
@@ -590,6 +690,65 @@ mod tests {
             String::from_utf8(out).unwrap(),
             String::from_utf8(err).unwrap(),
         )
+    }
+
+    /// `job list` against one daemon answer: the exit code, stdout and stderr.
+    fn drive_list(answer: Result<Value, String>, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+        let mut world = Script::new(vec![("list".to_owned(), vec![answer])]);
+        world.now = DEADLINE;
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = list(&mut world, &parse_list(&args).unwrap(), &mut out, &mut err);
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn job_list_prints_one_line_per_job() {
+        let answer = json!({"count": 3, "jobs": [
+            {"job_id": id('a'), "state": "awaiting_award", "turn": 1, "amount_sats": 0,
+             "deadline_unix": DEADLINE + 90, "task": "Review the parser"},
+            {"job_id": id('b'), "state": "failed", "turn": 2, "amount_sats": 50,
+             "deadline_unix": DEADLINE - 7_200, "task": null, "error": "mint\nis down"},
+            {"job_id": id('c'), "state": "awaiting_delivery", "turn": 1, "amount_sats": null,
+             "since_unix": DEADLINE - 180, "deadline_unix": null, "task": null},
+        ]});
+        let (code, out, err) = drive_list(Ok(answer.clone()), &[]);
+        assert_eq!(code, SUCCESS, "{err}");
+        let (a, b, c) = (id('a'), id('b'), id('c'));
+        assert_eq!(
+            out,
+            format!(
+                "{a} awaiting_award, 0 sats, 1m left: Review the parser\n\
+                 {b} failed, turn 2, 50 sats, deadline passed 2h ago (mint is down)\n\
+                 {c} awaiting_delivery, open for 3m\n"
+            )
+        );
+        let (code, out, _) = drive_list(Ok(answer.clone()), &["--json"]);
+        assert_eq!(code, SUCCESS);
+        let lines: Vec<Value> = out
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(json!(lines), answer["jobs"]);
+    }
+
+    #[test]
+    fn job_list_tells_an_empty_list_from_an_unreadable_one() {
+        let empty = json!({"count": 0, "jobs": []});
+        let (code, out, _) = drive_list(Ok(empty.clone()), &[]);
+        assert_eq!((code, out.as_str()), (SUCCESS, "no jobs in work\n"));
+        let (code, out, _) = drive_list(Ok(empty), &["--json"]);
+        assert_eq!((code, out.as_str()), (SUCCESS, ""));
+        for answer in [Err("unknown method".to_owned()), Ok(json!({}))] {
+            let (code, out, err) = drive_list(answer, &[]);
+            assert_eq!((code, out.as_str()), (RUNTIME_ERROR, ""));
+            assert!(err.contains("could not read the jobs"), "{err}");
+        }
+        assert!(parse_list(&[id('a')]).is_err(), "list takes no job id");
     }
 
     #[test]
