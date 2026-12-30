@@ -151,6 +151,44 @@ pub fn ensure_then_call_within(
     flatten(method, client::call_within(&sock, method, params, timeout))
 }
 
+/// Why [`ensure_then_ask`] has no result. A caller that spends money must not mix these up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskError {
+    /// No daemon was reached, so the request did nothing.
+    NotSent(String),
+    /// The request was sent and no usable answer came back: it may have been done.
+    NoAnswer(String),
+    /// The daemon answered with this error.
+    Refused(String),
+}
+
+/// [`ensure_then_call_within`] that keeps apart what a failure says about the request itself.
+pub fn ensure_then_ask(
+    home: &MaxplayerHome,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<Value, AskError> {
+    let sock = ensure(home).map_err(AskError::NotSent)?;
+    sort_answer(method, client::call_within(&sock, method, params, timeout))
+}
+
+fn sort_answer(
+    method: &str,
+    answer: Result<Response, client::ClientError>,
+) -> Result<Value, AskError> {
+    match answer {
+        Err(error @ client::ClientError::NotRunning(_)) => {
+            Err(AskError::NotSent(error.to_string()))
+        }
+        Err(error) => Err(AskError::NoAnswer(error.to_string())),
+        Ok(Response {
+            error: Some(error), ..
+        }) => Err(AskError::Refused(error.message)),
+        Ok(response) => flatten(method, Ok(response)).map_err(AskError::NoAnswer),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +212,31 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         TempDir(dir)
+    }
+
+    #[test]
+    fn only_an_unsent_request_is_known_to_have_done_nothing() {
+        use client::ClientError;
+        let ask = |answer| sort_answer("m", answer);
+        assert!(matches!(
+            ask(Err(ClientError::NotRunning("x".into()))),
+            Err(AskError::NotSent(_))
+        ));
+        for lost in [
+            ClientError::Io("x".into()),
+            ClientError::Timeout("x".into()),
+            ClientError::Decode("x".into()),
+        ] {
+            assert!(matches!(ask(Err(lost)), Err(AskError::NoAnswer(_))));
+        }
+        assert_eq!(
+            ask(Ok(Response::err(Value::Null, 1, "no funds"))),
+            Err(AskError::Refused("no funds".to_owned()))
+        );
+        assert_eq!(
+            ask(Ok(Response::ok(Value::Null, Value::Bool(true)))),
+            Ok(Value::Bool(true))
+        );
     }
 
     #[test]

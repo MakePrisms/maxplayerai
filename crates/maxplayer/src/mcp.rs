@@ -713,6 +713,18 @@ fn tools_for(sessions: bool) -> Value {
     list
 }
 
+/// Whether `post_job` takes an argument with this name. `maxplayer job post` reads it, so the CLI and
+/// the MCP tool take the same fields; the daemon ignores a name it does not know.
+#[cfg(feature = "wallet")]
+pub(crate) fn is_post_job_field(name: &str) -> bool {
+    tools_for(true)
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|tool| tool["name"] == "post_job")
+        .any(|tool| tool["inputSchema"]["properties"].get(name).is_some())
+}
+
 /// What `tools/list` returns for this home: `skill_show`, the trade loop (plus `reply` with sessions on), the
 /// swarm tools with `[swarm] enabled`, then the team tools on every `wallet` build.
 fn listed_tools(state: &McpState) -> Value {
@@ -1068,7 +1080,7 @@ fn moved_tool_error(name: &str) -> String {
 /// that fails because the wallet is unfunded / its mint is unreachable appends the actionable CLI
 /// remedy to the underlying error. Pure over the message so it stays testable without fixtures;
 /// non-prerequisite errors pass through unchanged.
-fn with_prereq_hint(tool: &str, error: String) -> String {
+pub(crate) fn with_prereq_hint(tool: &str, error: String) -> String {
     let lower = error.to_lowercase();
     let funds_prereq = lower.contains("no balance at any accepted mint")
         || lower.contains("insufficient")

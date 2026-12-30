@@ -1,3 +1,5 @@
+//! `maxplayer job post` — post the job a JSON file describes.
+//! `maxplayer job show` — show where one job stands.
 //! `maxplayer job list` — show the jobs that are still in work.
 //! `maxplayer job watch` — wait until posted jobs end, then exit.
 //! `maxplayer job seller` — show what one seller announces: price, free seats, what it can run.
@@ -6,15 +8,18 @@
 //! minutes. An agent then has to call it again and again. This command does that wait outside the
 //! agent: run it in the background, and its exit is the signal that the jobs are done.
 //!
-//! Read-only. It asks the buyer daemon for the same `get_job` view the MCP tool returns, and never
-//! awards, collects or pays: the daemon settles a delivery on its own, watched or not.
+//! `post` spends money: the daemon awards and pays a posted job on its own. It sends the file to the
+//! same daemon call as the MCP tool `post_job`, which decides every rule. All other commands only
+//! read: they never award, collect or pay, and the daemon settles a delivery watched or not.
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use maxplayer_core::job_lifecycle::clean_seller_reason;
 use serde_json::{Value, json};
+
+use crate::daemon::AskError;
 
 const SUCCESS: i32 = 0;
 const USAGE_ERROR: i32 = 1;
@@ -23,7 +28,11 @@ const RUNTIME_ERROR: i32 = 2;
 const NOT_SETTLED: i32 = 3;
 /// `job seller`: the read worked, and the seller cannot take a job now.
 const NOT_AVAILABLE: i32 = 3;
-/// `--timeout-secs` ran out with a job still in work.
+/// `job show`: the relay answered and has no such job.
+const NO_SUCH_JOB: i32 = 3;
+/// `job post`: the daemon got the job and gave no answer, so it may be posted.
+const MAYBE_POSTED: i32 = 3;
+/// `--timeout-secs` ran out with a job still in work, or a post is still being prepared.
 const TIMED_OUT: i32 = 4;
 
 /// The pause between two rounds of reads. Each read is one relay read by the daemon.
@@ -31,6 +40,12 @@ const POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// How long one read may take. The daemon bounds its own relay read to a few seconds, so only a stuck
 /// daemon reaches this; it then counts as a failed read instead of hanging the watch.
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// The pause between two questions about a post that is still being prepared. The daemon answers them
+/// from its own records.
+const PREPARE_INTERVAL: Duration = Duration::from_secs(2);
+/// How long `job post` waits for a slow preparation (large inputs, a clone) before it gives the handle
+/// back. The daemon goes on.
+const PREPARE_SECS: u64 = 1_800;
 /// How long a bad state the daemon may still leave on its own must last before it is reported. The
 /// daemon retries a refused settle at least every 60 s, so this covers two of its tries.
 const HOLD_SECS: u64 = 130;
@@ -47,6 +62,8 @@ const UNCONFIRMED_AWARD_SECS: u64 = 900;
 #[derive(Debug, Default, PartialEq, Eq)]
 struct Opts {
     job_ids: Vec<String>,
+    /// `job post`: the arguments for the daemon.
+    job: Value,
     /// `job seller`: the seller's public key in hex.
     seller: String,
     timeout_secs: Option<u64>,
@@ -215,6 +232,8 @@ struct Watched {
 trait World {
     /// One `get_job` view; an error when none came within `limit`.
     fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String>;
+    /// One daemon call that keeps apart a refusal and a lost answer.
+    fn ask(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value, AskError>;
     /// The daemon's `list_jobs` view.
     fn list(&mut self, limit: Duration) -> Result<Value, String>;
     /// The daemon's `get_seller` view.
@@ -412,12 +431,10 @@ fn parse_watch(args: &[String]) -> Result<Opts, String> {
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             id if id.starts_with("preparation:") => {
                 return Err(format!(
-                    "{id} is a preparation handle, not a job id; poll it with get_job until it returns the job_id"
+                    "{id} is a preparation handle, not a job id; `maxplayer job show {id}` gives the job id once the job is posted"
                 ));
             }
-            id if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) => {
-                opts.job_ids.push(id.to_owned());
-            }
+            id if is_job_id(id) => opts.job_ids.push(id.to_owned()),
             other => {
                 return Err(format!(
                     "not a job id (64 lowercase hex characters): {other}"
@@ -429,6 +446,289 @@ fn parse_watch(args: &[String]) -> Result<Opts, String> {
         return Err("job watch requires at least one <job_id>".to_owned());
     }
     Ok(opts)
+}
+
+fn is_job_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn parse_post(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut file = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => opts.json = true,
+            "--home" => {
+                opts.home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?))
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            _ if file.is_some() => return Err("job post takes one file".to_owned()),
+            path => file = Some(Path::new(path)),
+        }
+    }
+    opts.job = read_job(file.ok_or("job post requires a <job.json>")?)?;
+    Ok(opts)
+}
+
+/// The job file as `post_job` arguments. The daemon checks the values; here only what it cannot see:
+/// a field name it would silently ignore (a mistyped `max_sats` would lift the price limit), and
+/// a relative path, which it would look up in the folder that it happens to run in.
+fn read_job(file: &Path) -> Result<Value, String> {
+    let name = file.display();
+    let text = std::fs::read_to_string(file).map_err(|error| format!("{name}: {error}"))?;
+    let mut job: Value =
+        serde_json::from_str(&text).map_err(|error| format!("{name} is not JSON: {error}"))?;
+    let fields = job
+        .as_object()
+        .ok_or_else(|| format!("{name} must hold one JSON object, the job"))?;
+    if let Some(field) = fields
+        .keys()
+        .find(|field| !crate::mcp::is_post_job_field(field))
+    {
+        return Err(format!("{name}: a job has no field {field:?}"));
+    }
+    let file = std::path::absolute(file).map_err(|error| format!("{name}: {error}"))?;
+    let folder = file.parent().unwrap_or(&file);
+    let anchor = |path: &mut Value| -> Result<(), String> {
+        if let Some(relative) = path.as_str().filter(|path| !path.is_empty()) {
+            let full = folder.join(relative).into_os_string().into_string();
+            *path = json!(full.map_err(|_| format!("{name}: its folder name is not UTF-8"))?);
+        }
+        Ok(())
+    };
+    if let Some(path) = job.get_mut("base_local_path") {
+        anchor(path)?;
+    }
+    for input in job
+        .get_mut("inputs")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if let Some(path) = input.get_mut("source") {
+            anchor(path)?;
+        }
+    }
+    Ok(job)
+}
+
+fn post(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let started = world.now();
+    let mut handle: Option<String> = None;
+    let mut answer = world.ask("prepare_post_job", opts.job.clone(), READ_TIMEOUT);
+    loop {
+        match (answer, &handle) {
+            (Ok(view), _) if view["job_id"].is_string() => return posted(&view, opts, out, err),
+            (Ok(view), None) if view["preparation_id"].is_string() => {
+                let id = view["preparation_id"].as_str().unwrap_or_default();
+                let _ = writeln!(
+                    err,
+                    "preparing the job; if this command is stopped, the post goes on: `maxplayer job show {id}`"
+                );
+                handle = Some(id.to_owned());
+            }
+            (Err(AskError::Refused(error)), _) => {
+                let error = crate::mcp::with_prereq_hint("job post", error);
+                let _ = writeln!(err, "the post failed: {error}");
+                return RUNTIME_ERROR;
+            }
+            (Err(AskError::NotSent(error)), None) => {
+                let _ = writeln!(err, "nothing was posted: {error}");
+                return RUNTIME_ERROR;
+            }
+            // Not sent again from here: with an input file changed in between, that is a second hire.
+            (answer @ (Ok(_) | Err(AskError::NoAnswer(_))), None) => {
+                let error = match answer {
+                    Err(AskError::NoAnswer(error)) => error,
+                    _ => "its answer has no job id".to_owned(),
+                };
+                let _ = writeln!(
+                    err,
+                    "the buyer daemon got the job but gave no usable answer, so it may be posted: {error}\n\
+                     Look for it with `maxplayer job list` before you post it again."
+                );
+                return MAYBE_POSTED;
+            }
+            // Still preparing, or a question about it got lost.
+            (_, Some(_)) => {}
+        }
+        let id = handle.as_deref().unwrap_or_default();
+        if world.now().saturating_sub(started) >= PREPARE_SECS {
+            let _ = writeln!(
+                err,
+                "no job id after {}; do not post the job again, ask later: `maxplayer job show {id}`",
+                span(PREPARE_SECS)
+            );
+            return TIMED_OUT;
+        }
+        world.sleep(PREPARE_INTERVAL);
+        answer = world.ask("get_job", json!({ "job_id": id }), READ_TIMEOUT);
+    }
+}
+
+/// Prints the job id alone on stdout, so a script can hand it to `job watch`.
+fn posted(view: &Value, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let job_id = view["job_id"].as_str().unwrap_or_default();
+    if opts.json {
+        let _ = writeln!(out, "{view}");
+    }
+    if let Some(reason) = view["publish_refused"].as_str() {
+        let _ = writeln!(
+            err,
+            "{job_id}: the relay refused the offer, so no seller sees it: {}\n\
+             To try again, give the job a new request_id.",
+            clean_seller_reason(reason).unwrap_or_default()
+        );
+        return RUNTIME_ERROR;
+    }
+    if !opts.json {
+        let _ = writeln!(out, "{job_id}");
+    }
+    let _ = if view["deduplicated"] == true {
+        writeln!(
+            err,
+            "this job was already posted, so nothing new was; to hire again, give it a new request_id"
+        )
+    } else {
+        writeln!(
+            err,
+            "posted; the buyer daemon awards and pays it on its own. Wait for it: `maxplayer job watch {job_id}`"
+        )
+    };
+    SUCCESS
+}
+
+fn parse_show(args: &[String]) -> Result<Opts, String> {
+    let mut opts = Opts::default();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--json" => opts.json = true,
+            "--home" => {
+                opts.home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?))
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
+            _ if !opts.job_ids.is_empty() => return Err("job show takes one job".to_owned()),
+            id if is_job_id(id) || id.starts_with("preparation:") => {
+                opts.job_ids.push(id.to_owned());
+            }
+            other => {
+                return Err(format!(
+                    "not a job id (64 lowercase hex characters): {other}"
+                ));
+            }
+        }
+    }
+    if opts.job_ids.is_empty() {
+        return Err("job show requires a <job_id>".to_owned());
+    }
+    Ok(opts)
+}
+
+fn show(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    let id = opts.job_ids[0].as_str();
+    let view = match world.read(id, READ_TIMEOUT) {
+        Ok(view) => view,
+        Err(error) => {
+            let _ = writeln!(err, "{error}");
+            return RUNTIME_ERROR;
+        }
+    };
+    let now = world.now();
+    let text = if opts.json {
+        view.to_string()
+    } else if id.starts_with("preparation:") {
+        match view["job_id"].as_str() {
+            Some(job_id) => format!("posted as {job_id}"),
+            None => "still being prepared; there is no job id yet".to_owned(),
+        }
+    } else {
+        job_text(id, &view, now)
+    };
+    let _ = writeln!(out, "{text}");
+    if matches!(
+        classify(&view, now),
+        Verdict::Held(Outcome::NotFound) | Verdict::Ended(Outcome::NotFound)
+    ) {
+        NO_SUCH_JOB
+    } else {
+        SUCCESS
+    }
+}
+
+/// One job for a person. What the view does not state is left out.
+fn job_text(job_id: &str, view: &Value, now: u64) -> String {
+    let text = |value: &Value| value.as_str().and_then(clean_seller_reason);
+    let (offer, settlement) = (&view["offer"], &view["settlement"]);
+    let mut lines = vec![format!("job: {job_id}")];
+    let mut add = |label: &str, value: Option<String>| {
+        if let Some(value) = value {
+            lines.push(format!("{label}: {value}"));
+        }
+    };
+    add("task", text(&offer["task"]));
+    add(
+        "price",
+        offer["amount_sats"].as_u64().map(|sats| {
+            if offer["payment_mode"] == "none" {
+                "free".to_owned()
+            } else {
+                format!("{sats} sats")
+            }
+        }),
+    );
+    add(
+        "deadline",
+        offer["deadline_unix"]
+            .as_u64()
+            .filter(|at| *at > 0)
+            .map(|at| {
+                if at > now {
+                    format!("{} left", span(at - now))
+                } else {
+                    format!("passed {} ago", span(now - at))
+                }
+            }),
+    );
+    if let Some(seller) = text(&view["awarded"]["seller_pubkey"]) {
+        add("awarded to", Some(seller));
+    } else {
+        add("offered to", text(&offer["seller_pubkey"]));
+        add(
+            "claims",
+            view["claims"]
+                .as_array()
+                .map(|claims| claims.len().to_string()),
+        );
+    }
+    let state = if !settlement.is_object() || view["award_read_confirmed"] == false {
+        "unknown: the buyer daemon could not read its own ledger".to_owned()
+    } else {
+        // The same line that `watch` prints, without the job id in front.
+        let ended = |outcome| {
+            let line = ended_line(job_id, outcome, view, false);
+            line.split_once(' ')
+                .map_or_else(String::new, |(_, rest)| rest.to_owned())
+        };
+        match classify(view, now) {
+            Verdict::Ended(outcome) => ended(outcome),
+            Verdict::Held(outcome) => format!("{} (this can still change)", ended(outcome)),
+            Verdict::Waiting => {
+                let state = match text(&settlement["state"]).as_deref() {
+                    Some("none") | None => "awaiting_award".to_owned(),
+                    Some(state) => state.to_owned(),
+                };
+                match settlement["turn"].as_u64().filter(|turn| *turn >= 2) {
+                    Some(turn) => format!("{state} (turn {turn})"),
+                    None => state,
+                }
+            }
+        }
+    };
+    add("state", Some(state));
+    add("the seller asks", text(&view["session"]["question"]));
+    lines.join("\n")
 }
 
 fn parse_list(args: &[String]) -> Result<Opts, String> {
@@ -641,9 +941,26 @@ fn usage(to: &mut dyn Write) {
     let _ = writeln!(
         to,
         "Usage:\n\
+         \x20 maxplayer job post <job.json> [--json] [--home <path>]\n\
+         \x20 maxplayer job show <job_id> [--json] [--home <path>]\n\
          \x20 maxplayer job list [--json] [--home <path>]\n\
          \x20 maxplayer job watch <job_id>... [--timeout-secs <n>] [--json] [--home <path>]\n\
          \x20 maxplayer job seller <npub|hex> [--json] [--home <path>]\n\
+         \n\
+         post: posts the job that the file describes and prints its job id. THIS SPENDS MONEY: the buyer\n\
+         daemon awards and pays the job on its own, up to max_sats (default: amount_sats).\n\
+         The file is one JSON object with the arguments of the MCP tool post_job. Required: task, output,\n\
+         amount_sats, and seller_pubkey or \"untargeted\": true. A free job has \"amount_sats\": 0 and\n\
+         \"payment\": \"none\". A relative path in it starts at the folder of the file. Example:\n\
+         \x20 {{\"task\": \"...\", \"output\": \"text/plain\", \"amount_sats\": 50, \"seller_pubkey\": \"<hex>\",\n\
+         \x20  \"visibility\": \"private\", \"output_category\": \"text\", \"request_id\": \"my-job-1\"}}\n\
+         With a request_id, posting the same file again never hires twice. Without one, that holds only\n\
+         until 10 minutes after the post.\n\
+         Exit codes: 0 posted, 1 usage error or bad file, 2 the post failed (if the message names an offer,\n\
+         check that offer first), 3 no answer, so it may be posted, 4 still being prepared after {}\n\
+         \n\
+         show: shows where one job stands now (--json: the whole view of the MCP tool get_job).\n\
+         Exit codes: 0 read, 1 usage error, 2 not readable, 3 the relay has no such job\n\
          \n\
          list: shows every job of this home that is still in work, one per line, whichever session\n\
          posted it (--json: one JSON object per job). Exit codes: 0 read, 1 usage error, 2 not readable.\n\
@@ -665,7 +982,8 @@ fn usage(to: &mut dyn Write) {
          take a job now (--json: one JSON object). It only reads. These are the seller's own claims.\n\
          Status: available, busy, named_buyers_only, no_targeted_jobs, not_accepting, not_serving,\n\
          offline, no_announcement, unreadable\n\
-         Exit codes: 0 available, 1 usage error, 2 the relay could not be read, 3 any other status"
+         Exit codes: 0 available, 1 usage error, 2 the relay could not be read, 3 any other status",
+        span(PREPARE_SECS)
     );
 }
 
@@ -682,6 +1000,10 @@ impl World for Daemon {
             json!({ "job_id": job_id }),
             limit,
         )
+    }
+
+    fn ask(&mut self, method: &str, params: Value, limit: Duration) -> Result<Value, AskError> {
+        crate::daemon::ensure_then_ask(&self.home, method, params, limit)
     }
 
     fn list(&mut self, limit: Duration) -> Result<Value, String> {
@@ -718,6 +1040,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
     type Verb = fn(&mut dyn World, &Opts, &mut dyn Write, &mut dyn Write) -> i32;
     let parsed = match args.split_first() {
+        Some((verb, rest)) if verb == "post" => parse_post(rest).map(|opts| (post as Verb, opts)),
+        Some((verb, rest)) if verb == "show" => parse_show(rest).map(|opts| (show as Verb, opts)),
         Some((verb, rest)) if verb == "list" => parse_list(rest).map(|opts| (list as Verb, opts)),
         Some((verb, rest)) if verb == "watch" => {
             parse_watch(rest).map(|opts| (watch as Verb, opts))
@@ -782,6 +1106,9 @@ mod tests {
     struct Script {
         now: u64,
         reads: HashMap<String, Vec<Result<Value, String>>>,
+        /// The answers to `ask`, the last one repeated, and what was asked.
+        answers: Vec<Result<Value, AskError>>,
+        asked: Vec<(String, Value)>,
         calls: usize,
         /// Seconds each read takes; a read that needs more than its limit fails at the limit.
         read_secs: u64,
@@ -792,6 +1119,8 @@ mod tests {
             Self {
                 now: 1_000,
                 reads: jobs.into_iter().collect(),
+                answers: Vec::new(),
+                asked: Vec::new(),
                 calls: 0,
                 read_secs: 0,
             }
@@ -814,6 +1143,15 @@ mod tests {
                 reads[0].clone()
             }
         }
+        fn ask(&mut self, method: &str, params: Value, _: Duration) -> Result<Value, AskError> {
+            self.asked.push((method.to_owned(), params));
+            assert!(self.asked.len() < 5_000, "the post never ends");
+            if self.answers.len() > 1 {
+                self.answers.remove(0)
+            } else {
+                self.answers[0].clone()
+            }
+        }
         fn list(&mut self, _: Duration) -> Result<Value, String> {
             self.reads.get_mut("list").unwrap().remove(0)
         }
@@ -827,6 +1165,203 @@ mod tests {
             assert!(!pause.is_zero(), "a zero pause would spin");
             self.now += pause.as_secs();
         }
+    }
+
+    /// `job post` against these daemon answers.
+    fn drive_post(answers: Vec<Result<Value, AskError>>) -> (i32, String, String, Script) {
+        let mut world = Script::new(Vec::new());
+        world.answers = answers;
+        let opts = Opts {
+            job: json!({"task": "t", "amount_sats": 5}),
+            ..Opts::default()
+        };
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = post(&mut world, &opts, &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err), world)
+    }
+
+    fn preparing() -> Result<Value, AskError> {
+        Ok(json!({"status": "preparing", "preparation_id": "preparation:1"}))
+    }
+
+    #[test]
+    fn job_post_prints_the_job_id_alone() {
+        let ok = json!({"status": "posted", "job_id": id('a')});
+        let (code, out, _, world) = drive_post(vec![Ok(ok)]);
+        assert_eq!((code, out), (SUCCESS, format!("{}\n", id('a'))));
+        assert_eq!(
+            world.asked,
+            [(
+                "prepare_post_job".to_owned(),
+                json!({"task": "t", "amount_sats": 5})
+            )]
+        );
+
+        let again = json!({"status": "posted", "job_id": id('a'), "deduplicated": true});
+        let (code, _, err, _) = drive_post(vec![Ok(again)]);
+        assert_eq!(code, SUCCESS);
+        assert!(err.contains("nothing new"), "{err}");
+
+        let refused = json!({"job_id": id('a'), "publish_refused": "bad\ntime"});
+        let (code, out, err, _) = drive_post(vec![Ok(refused)]);
+        assert_eq!((code, out.as_str()), (RUNTIME_ERROR, ""));
+        assert!(err.contains("bad time"), "{err}");
+    }
+
+    #[test]
+    fn job_post_waits_for_a_slow_preparation_and_sends_the_job_once() {
+        let lost = || AskError::NoAnswer("x".to_owned());
+        let ok = json!({"status": "posted", "job_id": id('b')});
+        let (code, out, err, world) = drive_post(vec![
+            preparing(),
+            preparing(),
+            Err(lost()),
+            Err(AskError::NotSent("restarting".to_owned())),
+            Ok(ok),
+        ]);
+        assert_eq!((code, out), (SUCCESS, format!("{}\n", id('b'))));
+        assert!(err.contains("job show preparation:1"), "{err}");
+        let methods: Vec<&str> = world.asked.iter().map(|(m, _)| m.as_str()).collect();
+        assert_eq!(methods[0], "prepare_post_job");
+        assert!(methods[1..].iter().all(|m| *m == "get_job"), "{methods:?}");
+        assert_eq!(world.asked[1].1, json!({"job_id": "preparation:1"}));
+
+        let failed = Err(AskError::Refused("no such repo".to_owned()));
+        let (code, _, err, _) = drive_post(vec![preparing(), failed]);
+        assert_eq!(code, RUNTIME_ERROR);
+        assert!(err.contains("the post failed: no such repo"), "{err}");
+
+        let (code, out, err, world) = drive_post(vec![preparing()]);
+        assert_eq!((code, out.as_str()), (TIMED_OUT, ""));
+        assert!(err.contains("do not post the job again"), "{err}");
+        assert!(world.now - 1_000 >= PREPARE_SECS);
+    }
+
+    #[test]
+    fn job_post_says_when_the_job_may_be_posted() {
+        for lost in [
+            Err(AskError::NoAnswer("no answer in time".to_owned())),
+            Ok(json!({})),
+        ] {
+            let (code, out, err, world) = drive_post(vec![lost]);
+            assert_eq!((code, out.as_str()), (MAYBE_POSTED, ""));
+            assert!(err.contains("it may be posted"), "{err}");
+            assert_eq!(world.asked.len(), 1, "never sent a second time");
+        }
+        for (error, says) in [
+            (
+                AskError::NotSent("no daemon".to_owned()),
+                "nothing was posted",
+            ),
+            (AskError::Refused("insufficient".to_owned()), "wallet setup"),
+        ] {
+            let (code, _, err, _) = drive_post(vec![Err(error)]);
+            assert_eq!(code, RUNTIME_ERROR);
+            assert!(err.contains(says), "{err}");
+        }
+    }
+
+    #[test]
+    fn job_post_reads_the_file_strictly_and_anchors_its_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("job.json");
+        let parse = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            parse_post(&[file.to_str().unwrap().to_owned()]).map(|opts| opts.job)
+        };
+        let job = parse(
+            r#"{"task": "t", "base_local_path": "repo", "max_session_sats": 9,
+                "inputs": [{"source": "a.txt", "path": "a.txt"}, {"source": "/b", "path": "b"}]}"#,
+        )
+        .unwrap();
+        let here = |name: &str| dir.path().join(name).to_str().unwrap().to_owned();
+        assert_eq!(
+            job,
+            json!({"task": "t", "base_local_path": here("repo"), "max_session_sats": 9,
+                   "inputs": [{"source": here("a.txt"), "path": "a.txt"}, {"source": "/b", "path": "b"}]})
+        );
+        for (text, says) in [
+            (r#"{"task": "t", "max_sat": 5}"#, "max_sat"),
+            ("[]", "one JSON object"),
+            ("{", "not JSON"),
+        ] {
+            let error = parse(text).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+        for (args, says) in [
+            (vec![], "requires a <job.json>"),
+            (vec!["a", "b"], "one file"),
+            (vec!["--yes"], "unknown flag"),
+            (vec!["/no/such/file"], "/no/such/file"),
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+            let error = parse_post(&args).unwrap_err();
+            assert!(error.contains(says), "{error}");
+        }
+    }
+
+    fn drive_show(job: &str, view: Result<Value, String>, extra: &[&str]) -> (i32, String, String) {
+        let mut args = vec![job.to_owned()];
+        args.extend(extra.iter().map(|arg| (*arg).to_owned()));
+        let mut world = Script::new(vec![(job.to_owned(), vec![view])]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = show(&mut world, &parse_show(&args).unwrap(), &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    }
+
+    #[test]
+    fn job_show_prints_one_view() {
+        let a = id('a');
+        let mut at_work = view("awaiting_delivery");
+        at_work["offer"] = json!({"task": "Fix\nstate: settled", "amount_sats": 5,
+            "payment_mode": "sat", "deadline_unix": 1_090});
+        at_work["awarded"] = json!({"seller_pubkey": id('c')});
+        let (code, out, _) = drive_show(&a, Ok(at_work.clone()), &[]);
+        assert_eq!(code, SUCCESS);
+        assert_eq!(
+            out,
+            format!(
+                "job: {a}\ntask: Fix state: settled\nprice: 5 sats\ndeadline: 1m left\n\
+                 awarded to: {}\nstate: awaiting_delivery\n",
+                id('c')
+            )
+        );
+        let (_, out, _) = drive_show(&a, Ok(at_work.clone()), &["--json"]);
+        assert_eq!(serde_json::from_str::<Value>(&out).unwrap(), at_work);
+
+        let (_, out, _) = drive_show(&a, Ok(view("settled")), &[]);
+        assert!(
+            out.contains("state: settled: delivered and settled"),
+            "{out}"
+        );
+        let (code, out, _) = drive_show(&a, Ok(with(at_work, "settlement", Value::Null)), &[]);
+        assert_eq!(code, SUCCESS);
+        assert!(out.contains("state: unknown"), "{out}");
+
+        let mut missing = with(view("none"), "offer", Value::Null);
+        missing["reservation_state"] = json!("none");
+        missing["auto_award_state"] = Value::Null;
+        let (code, out, _) = drive_show(&a, Ok(missing), &[]);
+        assert_eq!(code, NO_SUCH_JOB, "{out}");
+
+        let (code, out, err) = drive_show(&a, Err("relay down".to_owned()), &[]);
+        assert_eq!(
+            (code, out.as_str(), err.as_str()),
+            (RUNTIME_ERROR, "", "relay down\n")
+        );
+    }
+
+    #[test]
+    fn job_show_follows_a_preparation() {
+        let handle = "preparation:1";
+        let (code, out, _) = drive_show(handle, preparing().map_err(|_| String::new()), &[]);
+        assert_eq!(code, SUCCESS);
+        assert!(out.contains("still being prepared"), "{out}");
+        let done = json!({"status": "posted", "job_id": id('b')});
+        let (_, out, _) = drive_show(handle, Ok(done), &[]);
+        assert_eq!(out, format!("posted as {}\n", id('b')));
     }
 
     fn look_up(answer: Result<Value, String>, extra: &[&str]) -> (i32, String, String) {

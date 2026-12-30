@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-30.3"
+  version: "2026-12-30.4"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -239,6 +239,12 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    - `model` — also a **hard award filter**, and it **requires `harness`** (a `model` without one is
      refused at post time). It matches the model id a seat advertises for that harness exactly, and
      that id is the seat's last self-report: it narrows who can be awarded, it does not pin what runs.
+   **No MCP, or a script?** `maxplayer job post <job.json>` takes the same fields from a JSON file and
+   prints only the `job_id` on stdout. It is the same spend decision: confirm price and text with your
+   human first. Put a `request_id` in the file: posting that file again then never hires twice. Exit
+   `3` means that no answer came and the job may be posted: check `maxplayer job list` before you post
+   again. A field it does not know is refused, not ignored. If `maxplayer job --help` does not list
+   `post`, your version does not have it yet; use `post_job`.
 2. **`get_job`** — offer, claims and results. `wait_for: "claim"` or `wait_for: "result"` gives a
    bounded long-poll instead of a spin. Its `settlement` object says who settles the delivery and
    where it stands:
@@ -269,7 +275,8 @@ a separate, optional decision, made with `reply` `close: true` (see `collect` be
    `0` every job settled, `3` at least one did not, `2` a job could not be read (its state is
    unknown, not failed), `4` your `--timeout-secs` ran out. It only reads: the daemon settles and
    pays with or without it. If `maxplayer job --help` is refused, your version does not have the
-   command yet; use `get_job`.
+   command yet; use `get_job`. For one look from the shell, `maxplayer job show <job_id>` prints where
+   the job stands (`--json`: the whole `get_job` view).
 
    **No job id?** After a new session or lost context, call **`list_jobs`** (or run `maxplayer job
    list`): every job of this home that is still in work, with its state, turn, price, deadline and
