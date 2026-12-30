@@ -1141,7 +1141,8 @@ mod wallet {
     }
 
     /// The highest version in a list of releases: by version, because a list is in order of date.
-    /// Only `vX.Y.Z` and `vX.Y.Z-rcN` count, so another tag or a test pre-release is never installed.
+    /// Only `vX.Y.Z` and `vX.Y.Z-rcN` (or `-rc.N`, as older tags have it) count, so another tag or a
+    /// test pre-release is never installed.
     fn newest_of(releases: &[serde_json::Value]) -> Option<String> {
         let version = |release: &serde_json::Value| {
             let version = release.get("tag_name")?.as_str()?.strip_prefix('v')?;
@@ -3160,6 +3161,7 @@ mod tests {
         let ok = |tags: &[&str]| newest(tags).unwrap();
         // By version, not by position; rc10 is after rc9.
         assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc10", "v0.8.6"]), "0.8.7-rc10");
+        assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc.10"]), "0.8.7-rc.10");
         // The stable release follows its candidates, and the next candidate follows it.
         assert_eq!(ok(&["v0.8.7-rc12", "v0.8.7"]), "0.8.7");
         assert_eq!(ok(&["v0.8.7", "v0.8.8-rc1", "v0.8.7-rc12"]), "0.8.8-rc1");
@@ -3167,6 +3169,7 @@ mod tests {
         let others = [
             "relay-v18",
             "v0.9.0-test1",
+            "v0.9.0-rc",
             "v0.9.0-rc1.2",
             "v0.9.0+x",
             "9.9.9",

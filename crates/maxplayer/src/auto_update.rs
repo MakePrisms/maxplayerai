@@ -322,10 +322,12 @@ pub(crate) fn background_check() -> i32 {
 
 fn try_background_check() -> Option<()> {
     let target = installed_exe().ok()?;
-    let home = home::bootstrap(home::default_home_dir().ok()?).ok()?;
-    let _lock = lock(&home.root);
+    let root = home::default_home_dir().ok()?;
+    let _lock = lock(&root);
     // A daemon finished a check while this process waited for the lock.
-    State::load(&home.root).started_at?;
+    State::load(&root).started_at?;
+    // Read after that wait: the user may have changed the setting.
+    let home = home::bootstrap(&root).ok()?;
     let message = match still_wanted(&home, false) {
         Ok(()) => check(&home, &target, COMMAND_NOTE),
         Err(why) => why,

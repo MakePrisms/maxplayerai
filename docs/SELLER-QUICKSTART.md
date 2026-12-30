@@ -1884,9 +1884,9 @@ restart the daemon yourself, as below.
   why. If the setting is on anyway, nothing is installed and `doctor` fails, which stops `seller serve`.
 - The setting belongs to a home, but the binary can serve several. If one of those homes uses a custom
   image, leave automatic updates off in all of them.
-- To go back to an older version, turn automatic updates off first, or the newer one is installed again.
-  Also remove `auto_update` and `auto_update_rc` from the config if that version is older than 0.8.7: it
-  refuses a setting it does not know. `maxplayer update auto off` removes both.
+- To go back to an older version, run `maxplayer update auto off` first, or the newer one is installed
+  again. That also removes `auto_update` and `auto_update_rc` from the config: a version from before one of
+  them refuses a config that has it.
 
 `seller drain` finds the seller through its home lock (`seller.lock` records the holder's pid once
 the seller can take SIGUSR1 as a drain) and sends it **SIGUSR1**. Exit codes: 0 drained (or sent,
