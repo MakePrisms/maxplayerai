@@ -28,8 +28,6 @@ const SUMMARY_MAX_CHARS: usize = 2000;
 pub const MAX_ERRORS: usize = 5;
 const DETAIL_MAX_CHARS: usize = 1000;
 const CONTENT_MAX_CHARS: usize = 16 * 1024;
-/// With no error named, the newest this many ring entries go along (spec §3).
-const RECENT_ERRORS: usize = MAX_ERRORS;
 const MAX_EVENT_IDS: usize = 20;
 /// Spec §12.3 (client-side limits): a daemon report's `log_tail` holds at most this many lines…
 pub const LOG_TAIL_MAX_LINES: usize = 200;
@@ -37,11 +35,16 @@ pub const LOG_TAIL_MAX_LINES: usize = 200;
 pub const LOG_TAIL_MAX_BYTES: usize = 32 * 1024;
 /// …each cut to this many characters after redaction.
 pub const LOG_LINE_MAX_CHARS: usize = 500;
+/// A report a person reads before it is sent carries less: this many lines of the buyer daemon's
+/// log…
+const DAEMON_LOG_LINES: usize = 100;
+/// …of at most this many bytes in total (spec §3).
+const DAEMON_LOG_BYTES: usize = 16 * 1024;
 
 /// Which ring entries a report carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ErrorChoice {
-    /// The newest [`RECENT_ERRORS`] (possibly none).
+    /// None named: those of the reported job, then the newest (possibly none).
     Recent,
     /// `--last-error`: the newest one; the ring must not be empty.
     Last,
@@ -96,6 +99,8 @@ pub trait Sources {
         job_id: &str,
         include_content: bool,
     ) -> Result<Value, String>;
+    /// The buyer daemon's log lines on this home, oldest first (raw: the builder redacts them).
+    fn daemon_log(&self, home: &MaxplayerHome) -> Vec<String>;
     fn redactor(&self) -> Redactor;
 }
 
@@ -142,28 +147,124 @@ fn short_commit() -> String {
     }
 }
 
-fn select_errors(root: &Path, choice: &ErrorChoice) -> Result<Vec<ErrorEntry>, String> {
-    match choice {
-        ErrorChoice::Recent => Ok(ring::newest_first(root)
-            .into_iter()
-            .take(RECENT_ERRORS)
-            .collect()),
-        ErrorChoice::Last => match ring::newest_first(root).into_iter().next() {
-            Some(entry) => Ok(vec![entry]),
-            None => Err(
-                "The error ring is empty, so there is no last error to report. Describe \
-                         what went wrong instead: `maxplayer report \"<what went wrong>\"`."
-                    .to_owned(),
-            ),
-        },
-        ErrorChoice::Id(id) => ring::find(root, id).map(|e| vec![e]).ok_or_else(|| {
+/// The ring entries a report carries, at most [`MAX_ERRORS`]: the named one, then those of the
+/// reported job, then the newest. The reporter often names none, or an old one, so the errors that
+/// belong to the job go along by themselves.
+fn select_errors(
+    root: &Path,
+    choice: &ErrorChoice,
+    job_id: Option<&str>,
+) -> Result<Vec<ErrorEntry>, String> {
+    let ring = ring::newest_first(root);
+    let named = match choice {
+        ErrorChoice::Recent => None,
+        ErrorChoice::Last => Some(ring.first().ok_or(
+            "The error ring is empty, so there is no last error to report. Describe what went \
+             wrong instead: `maxplayer report \"<what went wrong>\"`.",
+        )?),
+        ErrorChoice::Id(id) => Some(ring.iter().find(|e| e.id == *id).ok_or_else(|| {
             format!(
                 "No error {id} in this home's error ring (it keeps the last {}; `maxplayer report \
                  errors` lists them).",
                 ring::RING_CAP
             )
-        }),
+        })?),
+    };
+    let of_job = ring
+        .iter()
+        .filter(|e| job_id.is_some_and(|id| e.is_about(id)));
+    let mut picked: Vec<ErrorEntry> = Vec::new();
+    for entry in named.into_iter().chain(of_job).chain(&ring) {
+        if picked.len() < MAX_ERRORS && !picked.iter().any(|p| p.id == entry.id) {
+            picked.push(entry.clone());
+        }
     }
+    Ok(picked)
+}
+
+/// Unix seconds of a stamped log line.
+fn line_time(line: &str) -> Option<u64> {
+    let (stamp, _) = maxplayer_core::oplog::split_stamp(line)?;
+    let at = chrono::DateTime::parse_from_rfc3339(stamp).ok()?;
+    u64::try_from(at.timestamp()).ok()
+}
+
+/// The part of the buyer daemon's log that goes with a report, oldest first: lines that name the job,
+/// lines around each attached error, other lines that read as a failure, then the newest, until
+/// [`DAEMON_LOG_LINES`] or [`DAEMON_LOG_BYTES`]. A message that repeats (ids and numbers aside) is
+/// taken a few times at most, so one noisy failure cannot push out the others. Raw lines: the
+/// builder redacts and cuts them.
+fn select_daemon_log(lines: &[String], error_times: &[u64], job_id: Option<&str>) -> Vec<String> {
+    const PER_JOB: usize = 40;
+    const PER_ERROR: usize = 12;
+    const SAME_MESSAGE: usize = 3;
+    const FAILURE_WORDS: [&str; 7] = [
+        "error",
+        "fail",
+        "refused",
+        "panic",
+        "warn",
+        "timed out",
+        "could not",
+    ];
+    // A failure is logged just before the call that hit it returns and is recorded.
+    const BEFORE: u64 = 60;
+    const AFTER: u64 = 5;
+
+    let newest = || (0..lines.len()).rev();
+    let mut order: Vec<usize> = Vec::new();
+    if let Some(id) = job_id {
+        order.extend(newest().filter(|i| lines[*i].contains(id)).take(PER_JOB));
+    }
+    if !error_times.is_empty() {
+        let times: Vec<Option<u64>> = lines.iter().map(|line| line_time(line)).collect();
+        for at in error_times {
+            let near = at.saturating_sub(BEFORE)..=at + AFTER;
+            order.extend(
+                newest()
+                    .filter(|i| times[*i].is_some_and(|t| near.contains(&t)))
+                    .take(PER_ERROR),
+            );
+        }
+    }
+    let specific = order.len();
+    order.extend(newest().filter(|i| {
+        let lower = lines[*i].to_lowercase();
+        FAILURE_WORDS.iter().any(|word| lower.contains(word))
+    }));
+    order.extend(newest());
+
+    let mut picked = std::collections::BTreeSet::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut bytes = 0;
+    for (rank, index) in order.into_iter().enumerate() {
+        if picked.len() == DAEMON_LOG_LINES {
+            break;
+        }
+        if picked.contains(&index) {
+            continue;
+        }
+        let line = &lines[index];
+        let same = seen.entry(message_shape(line)).or_default();
+        let len = line.len().min(LOG_LINE_MAX_CHARS);
+        if (rank >= specific && *same >= SAME_MESSAGE) || bytes + len > DAEMON_LOG_BYTES {
+            continue;
+        }
+        *same += 1;
+        bytes += len;
+        picked.insert(index);
+    }
+    picked.into_iter().map(|i| lines[i].clone()).collect()
+}
+
+/// A log line without its stamp, and without the words that hold a digit (ids, counts, times).
+fn message_shape(line: &str) -> String {
+    let message = maxplayer_core::oplog::split_stamp(line).map_or(line, |(_, message)| message);
+    message
+        .split_whitespace()
+        .filter(|word| !word.contains(|c: char| c.is_ascii_digit()))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// Build the payload for `request` on `home`: collected, redacted, capped at [`MAX_BODY_BYTES`].
@@ -172,7 +273,7 @@ pub fn build(
     request: &Request,
     sources: &dyn Sources,
 ) -> Result<Built, String> {
-    let errors = select_errors(&home.root, &request.errors)?;
+    let errors = select_errors(&home.root, &request.errors, request.job_id.as_deref())?;
     let summary = match request.summary.as_deref().map(str::trim) {
         Some(text) if !text.is_empty() => cut(text, SUMMARY_MAX_CHARS),
         Some(_) => return Err("The summary is empty: say in one line what went wrong.".to_owned()),
@@ -194,6 +295,14 @@ pub fn build(
             .job(home, id, request.include_job_content)
             .unwrap_or_else(|error| unreadable_job(id, &error)),
     };
+    // Spec §5: `reports.auto = "always"` agreed to error-ring entries, not to log lines, so a report
+    // nobody looks at before it goes out has none.
+    let log_tail = if request.may_send_without_asking(home.config.reports.auto) {
+        Vec::new()
+    } else {
+        let times: Vec<u64> = errors.iter().map(|e| e.at).collect();
+        select_daemon_log(&sources.daemon_log(home), &times, request.job_id.as_deref())
+    };
     assemble(
         home,
         summary,
@@ -201,7 +310,7 @@ pub fn build(
         request.mcp_client.clone(),
         job,
         errors,
-        None,
+        (!log_tail.is_empty()).then_some(log_tail),
         sources,
     )
 }
@@ -648,6 +757,10 @@ impl Sources for LiveSources {
         }))
     }
 
+    fn daemon_log(&self, home: &MaxplayerHome) -> Vec<String> {
+        maxplayer_core::oplog::read_disk_log(&home.root.join(maxplayer_core::oplog::BUYER_LOG_FILE))
+    }
+
     fn redactor(&self) -> Redactor {
         Redactor::for_this_user()
     }
@@ -660,6 +773,21 @@ pub struct SendError {
     pub message: String,
     /// The service's `Retry-After` on a 429 (spec §12.4 waits for it once).
     pub retry_after_secs: Option<u64>,
+}
+
+/// Send an approved payload. A service older than `log_tail` answers `invalid_body` to it: then the
+/// same payload goes once more without the log lines, which is less than what was approved.
+pub fn send(sink: &dyn Sink, payload: &Value) -> Result<String, SendError> {
+    match sink.send(payload) {
+        Err(error) if error.code == "invalid_body" && payload.get("log_tail").is_some() => {
+            let mut without = payload.clone();
+            if let Some(map) = without.as_object_mut() {
+                map.remove("log_tail");
+            }
+            sink.send(&without)
+        }
+        result => result,
+    }
 }
 
 /// Where an approved payload goes.
@@ -716,6 +844,7 @@ pub(crate) mod tests {
     pub(crate) struct FakeSources {
         pub doctor_calls: RefCell<usize>,
         pub job: Value,
+        pub log: Vec<String>,
     }
 
     impl Default for FakeSources {
@@ -723,6 +852,7 @@ pub(crate) mod tests {
             Self {
                 doctor_calls: RefCell::new(0),
                 job: json!({"offer": {"event_id": "a".repeat(64), "task": "write a haiku", "output": "", "amount_sats": 21, "seller_pubkey": "b".repeat(64)}}),
+                log: Vec::new(),
             }
         }
     }
@@ -749,6 +879,9 @@ pub(crate) mod tests {
         }
         fn job(&self, _: &MaxplayerHome, job_id: &str, include: bool) -> Result<Value, String> {
             Ok(job_from_view(job_id, &self.job, include))
+        }
+        fn daemon_log(&self, _: &MaxplayerHome) -> Vec<String> {
+            self.log.clone()
         }
         fn redactor(&self) -> Redactor {
             Redactor::new(Some(Path::new("/home/alice")))
@@ -1121,20 +1254,148 @@ pub(crate) mod tests {
         assert_eq!(built.payload["errors"][0]["id"], all[0].id.as_str());
         assert_eq!(built.payload["summary"], "boom_for_redacted in get_job");
         server_rules_v1(&built.payload).unwrap();
-        assert_eq!(built.errors, vec![all[0].clone()]);
+        assert_eq!(built.errors, all[..5]);
 
+        // The named one leads (it is the report's fingerprint), then the newest others.
         let mut named = request(Some("x"));
-        named.errors = ErrorChoice::Id(all[3].id.clone());
-        assert_eq!(
-            build(&home, &named, &sources).unwrap().payload["errors"][0]["id"],
-            all[3].id.as_str()
-        );
+        named.errors = ErrorChoice::Id(all[6].id.clone());
+        let built = build(&home, &named, &sources).unwrap();
+        assert_eq!(built.errors[0], all[6]);
+        assert_eq!(built.errors[1..], all[..4]);
         named.errors = ErrorChoice::Id("err_0000000000000000".into());
         assert!(
             build(&home, &named, &sources)
                 .unwrap_err()
                 .contains("report errors")
         );
+    }
+
+    /// The 22 Dec 2026 report: the failed `get_job` was in the ring, but the agent named an older
+    /// error. The job's own errors and the daemon's lines go along without anyone asking.
+    #[test]
+    fn a_report_about_a_job_brings_its_errors_and_the_daemon_log() {
+        let home = temp_home("diagnostics");
+        let job = "ab".repeat(32);
+        let at = 1_798_000_000;
+        let error = |message: &str, job_id: Option<&str>, at: u64| {
+            let (never, mcp) = (ReportsAuto::Never, Surface::Mcp);
+            ring::on_error_at(&home.root, never, mcp, "get_job", message, job_id, at);
+        };
+        error("content database failure: disk full", Some(&job), at);
+        for i in 1..=8 {
+            error("relay closed the socket", None, at + i * 1000);
+        }
+        let ring = ring::newest_first(&home.root);
+        let sources = FakeSources {
+            log: vec![
+                "2026-12-23T04:26:40Z content database error: DiskFull in /home/alice/x".into(),
+                "2026-12-23T09:00:00Z buyer: job served to ops@example.com".into(),
+            ],
+            ..FakeSources::default()
+        };
+        let mut req = request(Some("no result"));
+        req.job_id = Some(job.clone());
+        req.errors = ErrorChoice::Id(ring[7].id.clone());
+        let built = build(&home, &req, &sources).unwrap();
+        server_rules_v1(&built.payload).unwrap();
+        assert_eq!(built.errors[0], ring[7], "the named one first");
+        assert_eq!(
+            built.errors[1].message, "content database failure: disk full",
+            "then the job's"
+        );
+        assert_eq!(built.errors[2..], ring[..3], "then the newest");
+        assert_eq!(
+            built.payload["log_tail"],
+            json!([
+                "2026-12-23T04:26:40Z content database error: DiskFull in ~/x",
+                "2026-12-23T09:00:00Z buyer: job served to [redacted:email]"
+            ])
+        );
+
+        // No log on this home: no field. Nobody looks at it before it goes out: no log lines.
+        let none = build(&home, &req, &FakeSources::default()).unwrap();
+        assert!(none.payload.get("log_tail").is_none());
+        let mut always = home.clone();
+        always.config.reports.auto = ReportsAuto::Always;
+        req.summary = None;
+        let unseen = build(&always, &req, &sources).unwrap();
+        assert!(unseen.payload.get("log_tail").is_none());
+        req.summary = Some("no result".into());
+        let previewed = build(&always, &req, &sources).unwrap();
+        assert!(previewed.payload.get("log_tail").is_some());
+    }
+
+    #[test]
+    fn the_daemon_log_keeps_what_matters_within_its_limits() {
+        let job = "ab".repeat(32);
+        let stamp = |at: u64| {
+            let at = chrono::DateTime::from_timestamp(at as i64, 0).unwrap();
+            at.format("%Y-%m-%dT%H:%M:%SZ").to_string()
+        };
+        let t0 = 1_798_000_000;
+        let mut lines = vec![
+            format!("{} buyer: awarded {job}", stamp(t0)),
+            format!("{} buyer: scan started", stamp(t0 + 900)),
+            format!("{} buyer: mint refused the melt", stamp(t0 + 2000)),
+        ];
+        // One failure that repeats, and a long quiet stretch after it.
+        lines.extend((0..500).map(|i| format!("{} sweep {i} failed", stamp(t0 + 3000 + i))));
+        for i in 0..500 {
+            let word = ["a", "b", "c", "d", "e"][i as usize % 5];
+            let tail = word.repeat(1 + i as usize / 5);
+            lines.push(format!("{} pass {tail}", stamp(t0 + 4000 + i)));
+        }
+        let picked = select_daemon_log(&lines, &[t0 + 901], Some(&job));
+        assert_eq!(
+            picked[..3],
+            lines[..3],
+            "the job, the error's time, a failure"
+        );
+        let sweeps = picked.iter().filter(|l| l.contains("sweep")).count();
+        assert_eq!(sweeps, 3, "a repeat does not fill the report");
+        assert_eq!(picked.last(), lines.last());
+        assert_eq!(picked.len(), DAEMON_LOG_LINES);
+        assert!(picked.is_sorted(), "in the order they were printed");
+
+        let long: Vec<String> = ('a'..='z')
+            .flat_map(|a| ('a'..='z').map(move |b| format!("{a}{b}{}", "x".repeat(400))))
+            .collect();
+        let total: usize = select_daemon_log(&long, &[], None)
+            .iter()
+            .map(String::len)
+            .sum();
+        assert!(
+            total <= DAEMON_LOG_BYTES && total > DAEMON_LOG_BYTES - 500,
+            "{total}"
+        );
+        assert!(select_daemon_log(&[], &[1], Some(&job)).is_empty());
+    }
+
+    #[test]
+    fn a_service_without_log_tail_gets_the_report_without_it() {
+        struct Old(RefCell<Vec<Value>>, &'static str);
+        impl Sink for Old {
+            fn send(&self, payload: &Value) -> Result<String, SendError> {
+                self.0.borrow_mut().push(payload.clone());
+                if payload.get("log_tail").is_none() {
+                    return Ok("rpt_1".into());
+                }
+                Err(SendError {
+                    code: self.1.into(),
+                    ..SendError::default()
+                })
+            }
+        }
+        let old = Old(RefCell::default(), "invalid_body");
+        let with_log = json!({"v": 1, "summary": "x", "log_tail": ["a"]});
+        assert_eq!(send(&old, &with_log).unwrap(), "rpt_1");
+        assert_eq!(
+            *old.0.borrow(),
+            [with_log.clone(), json!({"v": 1, "summary": "x"})]
+        );
+        let limited = Old(RefCell::default(), "rate_limited");
+        assert!(send(&limited, &with_log).is_err());
+        assert_eq!(limited.0.borrow().len(), 1, "any other refusal is final");
     }
 
     #[test]

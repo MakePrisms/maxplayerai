@@ -439,6 +439,7 @@ async fn dispatch_async(state: &McpState, request: &McpRequest) -> Value {
         ),
         "tools/call" => {
             let tool = request.params.get("name").and_then(Value::as_str);
+            let job_id = request.params.pointer("/arguments/job_id").and_then(Value::as_str);
             let deadline = tool_deadline_secs(tool);
             match tokio::time::timeout(
                 Duration::from_secs(deadline),
@@ -447,8 +448,11 @@ async fn dispatch_async(state: &McpState, request: &McpRequest) -> Value {
             .await
             {
                 Ok(Ok(result)) => ok(id, result),
-                Ok(Err(message)) => live_tool_error(state, id, tool, message).await,
-                Err(_) => live_tool_error(state, id, tool, deadline_message(tool, deadline)).await,
+                Ok(Err(message)) => live_tool_error(state, id, tool, job_id, message).await,
+                Err(_) => {
+                    let message = deadline_message(tool, deadline);
+                    live_tool_error(state, id, tool, job_id, message).await
+                }
             }
         }
         other => error_response(id, -32601, format!("method not found: {other}")),
@@ -1222,6 +1226,7 @@ async fn live_tool_error(
     state: &McpState,
     id: Value,
     tool: Option<&str>,
+    job_id: Option<&str>,
     message: String,
 ) -> Value {
     #[cfg(feature = "wallet")]
@@ -1233,11 +1238,12 @@ async fn live_tool_error(
             crate::report::ring::Surface::Mcp,
             tool.unwrap_or("unknown"),
             &message,
+            job_id,
         ),
     };
     #[cfg(not(feature = "wallet"))]
     let offer: Option<String> = {
-        let _ = tool;
+        let _ = (tool, job_id);
         None
     };
     let hinted = maxplayer_core::relay_refusal::with_hint(message);
@@ -1418,7 +1424,13 @@ mod tests {
             .build()
             .expect("runtime");
         let live = |message: &str| {
-            tool_error_text_of(&runtime.block_on(live_tool_error(&state, json!(1), None, message.to_owned())))
+            tool_error_text_of(&runtime.block_on(live_tool_error(
+                &state,
+                json!(1),
+                None,
+                None,
+                message.to_owned(),
+            )))
         };
         let outage = live("relay not connected");
         assert!(outage.contains("PLANNED MAINTENANCE"), "{outage}");
@@ -1448,6 +1460,7 @@ mod tests {
                 &state,
                 json!(1),
                 Some(tool),
+                None,
                 message.to_owned(),
             )))
         };

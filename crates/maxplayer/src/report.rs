@@ -47,18 +47,20 @@ fn write_usage(out: &mut dyn Write) {
          \x20 maxplayer report auto [on|off] [--home <dir>]\n\
          \n\
          Sends a bug report to the maxplayer team: the summary, this maxplayer's version and OS, the\n\
-         home's relay and mint, `maxplayer doctor` (seller homes), the job named by --job, and errors\n\
-         from this home's error ring (the one named, or the last 5). Secrets, emails and home paths\n\
-         are redacted first; key files, the wallet and environment variables are never read into it.\n\
+         home's relay and mint, `maxplayer doctor` (seller homes), the job named by --job, up to 5\n\
+         errors from this home's error ring (the one named, the job's, then the newest), and up to 100\n\
+         related lines of the buyer daemon's log. Secrets, emails and home paths are redacted first;\n\
+         key files, the wallet and environment variables are never read into it.\n\
          The whole payload is shown before anything is sent. In a terminal you are asked; without one\n\
          the payload is printed and nothing is sent: show it to the user, and run the command again\n\
          with --yes only after they agree. Never pass --yes without the user's yes.\n\
          --job: a job id (64 hex). Its prompt and delivery go along only with --include-job-content.\n\
          --last-error / --error <id>: the newest ring error, or one from `maxplayer report errors`.\n\
-         \x20 With one of these the summary may be left out.\n\
+         \x20 With one of these the summary may be left out. Without them the report still brings the\n\
+         \x20 errors it can find; name the job with --job so it brings the right ones.\n\
          --dry-run: print the payload and send nothing.  --json: machine-readable output.\n\
          reports.auto in config.toml: ask (default) | always (an error report without a summary or\n\
-         job content is sent without asking) | never (no reports, no hints).\n\
+         job content is sent without asking, and without log lines) | never (no reports, no hints).\n\
          report auto on|off: whether `maxplayer seller serve` sends a report on its own when a job\n\
          \x20 fails or the daemon hits an unexpected error (default off; without on|off, prints it).\n\
          \x20 It sends the error, job ids, state and price, doctor, and recent log lines, redacted;\n\
@@ -428,7 +430,7 @@ fn file(
             "reports.auto = \"always\": sending this error report without asking."
         );
     }
-    match sink.send(&built.payload) {
+    match payload::send(sink, &built.payload) {
         Ok(id) => {
             let now = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

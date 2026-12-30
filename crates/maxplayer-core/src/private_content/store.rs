@@ -23,12 +23,31 @@ pub fn is_admission_refusal(error: &Error) -> bool {
         )
     )
 }
-/// The returned error stays static (callers match and print it), so the SQLite cause
-/// (busy lock, I/O error, full disk, constraint, missing row) goes to the operator log
-/// here. Debug carries the extended result code; it never includes row values.
+/// The returned error is static (callers match and print it) and names the kind of failure, so the
+/// message an agent sees or reports is enough to tell a lock from a full disk. The full SQLite error
+/// goes to the operator log here: Debug carries the extended result code, never row values.
 fn db_error(error: rusqlite::Error) -> Error {
+    use rusqlite::ErrorCode as Code;
     crate::opline!("content database error: {error:?}");
-    Error("content database failure")
+    Error(match error.sqlite_error_code() {
+        Some(Code::DatabaseBusy | Code::DatabaseLocked) => {
+            "content database failure: locked by another writer"
+        }
+        Some(Code::DiskFull) => "content database failure: disk full",
+        Some(Code::SystemIoFailure) => "content database failure: disk I/O error",
+        Some(Code::DatabaseCorrupt | Code::NotADatabase) => {
+            "content database failure: the file is corrupt"
+        }
+        Some(Code::ReadOnly | Code::PermissionDenied) => {
+            "content database failure: the file is read-only"
+        }
+        Some(Code::CannotOpen) => "content database failure: cannot open the file",
+        Some(Code::ConstraintViolation) => "content database failure: constraint violation",
+        None if matches!(error, rusqlite::Error::QueryReturnedNoRows) => {
+            "content database failure: a row is missing"
+        }
+        _ => "content database failure",
+    })
 }
 impl ContentStore {
     pub fn open(path: &Path) -> Result<Self> {

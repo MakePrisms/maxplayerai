@@ -9,7 +9,7 @@
 //!
 //! This is the console channel. It is NOT [`crate::log`] (the durable event envelope log), NOT
 //! [`crate::telemetry`] (the episode/brain stream), and NOT [`crate::announce`] (lifecycle signals).
-//! Nothing here is durable and nothing here is money-path; it is what a human reads.
+//! Nothing here is money-path; it is what a human reads.
 //!
 //! # The memory tail
 //!
@@ -18,8 +18,16 @@
 //! carry the lines around a failure. Only lines that were printed go in (a verbose line only when
 //! verbose output is on), nothing is written to disk, and the lock is held only to push or copy:
 //! never across an `await`, because the macros are synchronous.
+//!
+//! # The disk log
+//!
+//! A buyer daemon that an agent started has its stderr on `/dev/null`, so its lines were lost and a
+//! bug report could not carry them. It keeps the printed lines in `<home>/`[`BUYER_LOG_FILE`]
+//! ([`start_disk_log`]), owner-only and at most two files of [`DISK_LOG_MAX_BYTES`], which
+//! `maxplayer report` reads (docs/specs/maxplayer-report.md §3).
 
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -223,14 +231,98 @@ pub fn mark_without_waiting() -> u64 {
     }
 }
 
-/// Print one composed line to stderr, and keep it in the memory tail when that is on. What the
-/// macros call. Best effort: a failed write (e.g. a full log disk) must not panic the calling task
+/// The buyer daemon's log in its home. The older half is the same name with `.1` added.
+pub const BUYER_LOG_FILE: &str = "buyer-daemon.log";
+/// The log moves to `.1` (replacing the one before) when the next line would pass this size.
+pub const DISK_LOG_MAX_BYTES: u64 = 1024 * 1024;
+
+static DISK_ON: AtomicBool = AtomicBool::new(false);
+static DISK: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Also append every line this process prints to the file at `path` (see the module docs).
+pub fn start_disk_log(path: PathBuf) {
+    *DISK.lock().unwrap_or_else(|p| p.into_inner()) = Some(path);
+    DISK_ON.store(true, Ordering::Relaxed);
+}
+
+/// Write one line to the disk log only: for text this process prints itself, without the macros (a
+/// start line, the error it exits with).
+pub fn note_on_disk(message: std::fmt::Arguments<'_>) {
+    if DISK_ON.load(Ordering::Relaxed)
+        && let Some(path) = &*DISK.lock().unwrap_or_else(|p| p.into_inner())
+    {
+        let _ = append_line(path, &line(message), DISK_LOG_MAX_BYTES);
+    }
+}
+
+/// [`note_on_disk`] for a panic hook: it never waits, because a panic raised while this thread holds
+/// the lock would deadlock.
+pub fn note_panic_on_disk(message: std::fmt::Arguments<'_>) {
+    if let Ok(path) = DISK.try_lock()
+        && let Some(path) = &*path
+    {
+        let _ = append_line(path, &line(message), DISK_LOG_MAX_BYTES);
+    }
+}
+
+fn rotated(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Append `line` as one line. The file is opened per line, so a second daemon that fails at the home
+/// lock can write its reason and rotate without leaving the first one writing to a moved file.
+fn append_line(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut text = cut_at_boundary(line, BUFFER_LINE_MAX_BYTES).replace(['\n', '\r'], " ");
+    text.push('\n');
+    let open = || {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options.open(path)
+    };
+    let mut file = open()?;
+    let len = file.metadata()?.len();
+    if len > 0 && len + text.len() as u64 > max_bytes {
+        std::fs::rename(path, rotated(path))?;
+        file = open()?;
+    }
+    file.write_all(text.as_bytes())
+}
+
+/// The lines of the log at `path`, oldest first, the older half included. Empty when there is none.
+pub fn read_disk_log(path: &Path) -> Vec<String> {
+    [rotated(path), path.to_owned()]
+        .iter()
+        .filter_map(|file| std::fs::read(file).ok())
+        .flat_map(|bytes| {
+            String::from_utf8_lossy(&bytes)
+                .lines()
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
+/// Print one composed line to stderr, and keep it in the memory tail and the disk log when those are
+/// on. What the macros call. Best effort: a failed write (e.g. a full log disk) must not panic the calling task
 /// and silently stop a background worker such as the delivery watcher.
 pub fn emit(message: std::fmt::Arguments<'_>) {
     use std::io::Write;
     let line = line(message);
     if BUFFER_ON.load(Ordering::Relaxed) {
         with_buffer(|buffer| buffer.push(&line));
+    }
+    if DISK_ON.load(Ordering::Relaxed)
+        && let Some(path) = &*DISK.lock().unwrap_or_else(|p| p.into_inner())
+    {
+        let _ = append_line(path, &line, DISK_LOG_MAX_BYTES);
     }
     let _ = writeln!(std::io::stderr(), "{line}");
 }
@@ -298,6 +390,76 @@ mod tests {
         let output = child.stderr(full).output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(output.status.success() && stdout.contains("continued after logging"), "{stdout}");
+    }
+
+    /// The disk log keeps whole lines in order across one rotation, never more than two files, and
+    /// only its owner can read it. A path it cannot write is ignored.
+    #[test]
+    fn the_disk_log_rotates_once_and_stays_private() {
+        let dir = std::env::temp_dir().join(format!("oplog-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(BUYER_LOG_FILE);
+        assert!(read_disk_log(&path).is_empty());
+        for i in 0..25 {
+            append_line(&path, &format!("line {i:02}\nmore"), 130).unwrap();
+        }
+        // 13 bytes a line, 10 lines a file: 0-9 are gone, 10-19 rotated, 20-24 current.
+        let lines = read_disk_log(&path);
+        assert_eq!(lines.len(), 15, "{lines:?}");
+        assert_eq!(
+            (lines[0].as_str(), lines[14].as_str()),
+            ("line 10 more", "line 24 more")
+        );
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for file in [path.clone(), rotated(&path)] {
+                let mode = std::fs::metadata(file).unwrap().permissions().mode();
+                assert_eq!(mode & 0o777, 0o600);
+            }
+        }
+        assert!(append_line(&dir.join("gone/x.log"), "x", 100).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The process-wide switch is tested in a child process, so parallel tests' lines stay out.
+    #[test]
+    fn printed_lines_reach_the_disk_log_once_it_is_on() {
+        const CHILD: &str = "MAXPLAYER_TEST_DISK_LOG";
+        if let Some(path) = std::env::var_os(CHILD) {
+            crate::opline!("before it is on");
+            start_disk_log(PathBuf::from(path));
+            crate::opline!("printed {}", 1);
+            note_on_disk(format_args!("disk only"));
+            note_panic_on_disk(format_args!("panicked"));
+            return;
+        }
+        let path = std::env::temp_dir().join(format!("oplog-on-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "printed_lines_reach_the_disk_log_once_it_is_on",
+                "--nocapture",
+            ])
+            .env(CHILD, &path)
+            .output()
+            .unwrap();
+        assert!(child.status.success());
+        let lines = read_disk_log(&path);
+        let messages: Vec<_> = lines
+            .iter()
+            .filter_map(|l| split_stamp(l))
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(messages, ["printed 1", "disk only", "panicked"]);
+        let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
+        assert!(
+            stderr.contains("printed 1") && !stderr.contains("disk only"),
+            "{stderr}"
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

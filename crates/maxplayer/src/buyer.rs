@@ -111,6 +111,7 @@ fn serve(
             return RUNTIME_ERROR;
         }
     };
+    keep_log(&home.root);
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -141,10 +142,31 @@ fn serve(
         Ok(None) => SUCCESS,
         Ok(Some(code)) => code,
         Err(error) => {
+            maxplayer_core::oplog::note_on_disk(format_args!("buyer daemon stopped: {error}"));
             let _ = writeln!(err, "maxplayer buyer: {error}");
             RUNTIME_ERROR
         }
     }
+}
+
+/// Keep what this daemon prints, why it stopped and any panic in `<home>/buyer-daemon.log`: a daemon
+/// an agent started has no stderr (`daemon::ensure`), and `maxplayer report` reads that file. Started
+/// before the home lock, so a daemon that cannot start leaves its reason too.
+#[cfg(feature = "wallet")]
+fn keep_log(root: &std::path::Path) {
+    use maxplayer_core::oplog;
+    oplog::start_disk_log(root.join(oplog::BUYER_LOG_FILE));
+    oplog::note_on_disk(format_args!(
+        "buyer daemon starting: maxplayer {} ({}), pid {}",
+        maxplayer_core::version(),
+        crate::build_stamp::build_commit().trim(),
+        std::process::id()
+    ));
+    let print = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        oplog::note_panic_on_disk(format_args!("buyer daemon panic: {info}"));
+        print(info);
+    }));
 }
 
 /// The buyer daemon plus trade's serve for this home ([`crate::trade_host`]), started once the
