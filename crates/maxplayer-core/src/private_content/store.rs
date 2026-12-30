@@ -851,13 +851,17 @@ impl ContentStore {
             return Ok(window);
         }
         let start = self.receive_since(recipient)?;
+        // The content worker and every `get_job` scan on their own connections, so another one can
+        // start a scan after the read above. Join its window: a plain INSERT would fail on the key.
         self.db
-            .execute(
-                "INSERT INTO content_scan VALUES(?1,?2,?3)",
+            .query_row(
+                "INSERT INTO content_scan VALUES(?1,?2,?3)
+                 ON CONFLICT(recipient) DO UPDATE SET recipient=excluded.recipient
+                 RETURNING next_start,through",
                 params![recipient, start, now],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(db_error)?;
-        Ok((start, now))
+            .map_err(db_error)
     }
     pub fn scan_progress(&mut self, recipient: &str, through: u64) -> Result<()> {
         // Called only after a complete EOSE interval has been staged durably.
