@@ -194,9 +194,13 @@ export async function reportFocus(tab: string, generation: string, team: string 
   });
 }
 
-export function supportHint(nav: Navigator, standalone: boolean): string {
+function needsHomeScreen(nav: Navigator, standalone: boolean): boolean {
   const ios = /iPhone|iPad|iPod/.test(nav.userAgent) || (nav.platform === "MacIntel" && nav.maxTouchPoints > 1);
-  if (ios && !standalone) return "Share → Add to Home Screen → open Maxplayer from the Home Screen (iOS or iPadOS 16.4+).";
+  return ios && !standalone;
+}
+
+export function supportHint(nav: Navigator, standalone: boolean): string {
+  if (needsHomeScreen(nav, standalone)) return "On iOS or iPadOS 16.4+, choose Share → Add to Home Screen. Open Maxplayer from the Home Screen, then choose More options (…) → Notifications → Enable notifications and tap Allow.";
   if (!nav.serviceWorker || typeof Notification === "undefined" || !Notification.requestPermission ||
       typeof PushManager === "undefined" || typeof ServiceWorkerRegistration === "undefined" ||
       !ServiceWorkerRegistration.prototype.showNotification) return "This browser does not support notifications. You can still use chat.";
@@ -224,7 +228,19 @@ export class ChatPush {
   private dialog = h(document, "dialog", { class: "install-guide push-guide", "aria-labelledby": "push-title", onclose: () => this.ctx.closed() });
   readonly button = h(document, "button", { type: "button", id: "push-toggle", class: "push-button", hidden: true, onclick: () => this.show() }, "Notifications");
 
+  readonly guide = h(document, "aside", { class: "push-nudge", hidden: true, "aria-label": "Notification setup" });
+  private readonly dismissalKey: string;
+  private dismissed = false;
+
   constructor(private ctx: PushContext) {
+    this.dismissalKey = "maxplayer-chat.push-dismissed." + ctx.signer.pubkey;
+    const install = needsHomeScreen(navigator, ctx.standalone);
+    this.guide.append(
+      h(document, "span", {}, install ? "Get team notifications from the Home Screen." : "Get notified about new team messages."),
+      h(document, "button", { type: "button", class: "btn sm", onclick: () => this.show() }, "Set up notifications"),
+      h(document, "button", { type: "button", class: "push-close", "aria-label": "Dismiss notification guide",
+        onclick: () => this.dismissGuide() }, "×"));
+    window.addEventListener("storage", this.onStorage);
     document.body.appendChild(this.dialog);
     navigator.serviceWorker?.addEventListener("message", this.message);
     window.addEventListener("pageshow", this.changed);
@@ -240,7 +256,26 @@ export class ChatPush {
     this.run(this.prepare);
   }
 
+  private onStorage = (event: StorageEvent) => {
+    if (event.key === this.dismissalKey && event.newValue) this.guide.hidden = this.dismissed = true;
+  };
+
+  private dismissGuide(): void {
+    this.guide.hidden = this.dismissed = true;
+    try { window.localStorage.setItem(this.dismissalKey, "1"); } catch { /* Still hidden in this tab. */ }
+  }
+
+  private updateGuide(): void {
+    this.guide.hidden = true;
+    if (this.dismissed || !this.teamsReady || !this.ctx.current() || this.busy || this.binding ||
+        this.retry || this.button.hidden || (typeof Notification !== "undefined" && Notification.permission !== "default")) return;
+    if (!this.key && !needsHomeScreen(navigator, this.ctx.standalone)) return;
+    try { this.guide.hidden = !!window.localStorage.getItem(this.dismissalKey); } catch { this.guide.hidden = false; }
+  }
+
   stop(): void {
+    window.removeEventListener("storage", this.onStorage);
+    this.guide.remove();
     this.stopped = true;
     this.blur();
     clearInterval(this.interval);
@@ -272,7 +307,10 @@ export class ChatPush {
   }
 
   private blur = () => this.updateFocus(false, true);
-  private focus = () => this.updateFocus();
+  private focus = () => {
+    this.updateGuide();
+    this.updateFocus();
+  };
   updateFocus(renew = false, clear = false): void {
     if (!this.binding) return;
     const team = !clear && !this.stopped && document.visibilityState === "visible" && document.hasFocus() &&
@@ -361,11 +399,13 @@ export class ChatPush {
 
   teamsDiscovered(complete: boolean): void {
     this.teamsReady = complete;
+    this.updateGuide();
     this.render();
   }
 
   private enable = async () => {
     if (!this.teamsReady) return;
+    this.dismissGuide();
     // Synchronous path from the click to requestPermission (Safari user activation).
     if (Notification.permission === "default" && await Notification.requestPermission() !== "granted") return;
     if (Notification.permission !== "granted") return;
@@ -382,6 +422,7 @@ export class ChatPush {
   };
 
   opened(): void {
+    this.updateGuide();
     this.updateFocus();
     const team = this.ctx.current();
     if (team && this.settings && !this.settings.modes[team] && !this.busy && !this.unsaved && !this.retry) {
@@ -472,6 +513,7 @@ export class ChatPush {
   private run(task: () => Promise<void>): void {
     if (this.busy || this.stopped) return;
     this.busy = true;
+    this.guide.hidden = true;
     this.retry = undefined;
     this.note = "";
     this.render();
@@ -503,6 +545,8 @@ export class ChatPush {
       h(document, "button", { class: "btn " + style, type: "button", disabled: this.busy, onclick: () => this.run(task) }, label);
     const denied = typeof Notification !== "undefined" && Notification.permission === "denied";
     const team = this.ctx.current();
+    const setup = this.key && !this.binding && !this.retry && !denied && this.teamsReady &&
+      Notification.permission === "default";
     this.dialog.replaceChildren(
       // Start on static text rather than opening with a focused native picker.
       h(document, "div", { class: "push-head" },
@@ -511,6 +555,7 @@ export class ChatPush {
       h(document, "div", { class: "push-device" }, "This device",
         h(document, "strong", { class: this.settings ? "push-on" : "" }, this.settings ? "On" : this.binding ? "Not verified" : "Off")),
       this.binding ? "" : h(document, "p", {}, "Get notified about all messages. You can change this per team."),
+      ...(setup ? [h(document, "p", {}, "Choose Enable notifications, then select Allow when your browser asks.")] : []),
       h(document, "p", { role: "status" }, this.busy ? "Please wait…" : denied ?
         "Blocked. Allow notifications in your browser’s site settings and device settings, then reload." : this.note));
     if (this.retry && !denied) this.dialog.append(action("Retry", this.retry));

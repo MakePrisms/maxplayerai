@@ -1715,11 +1715,13 @@ test("a push during discovery waits for opened member teams before resuming with
   const bell = h.env.doc.createElement("button");
   let dialog!: { opening(): void; closed(): void };
   bell.textContent = "Notifications";
-  const page = new ChatPage({ ...chatEnv(h), push(ctx) {
+  const tip = h.env.doc.createElement("div");
+  tip.className = "install-tip";
+  const page = new ChatPage({ ...chatEnv(h), install: { button: h.env.doc.createElement("button"), tip }, push(ctx) {
     dialog = ctx;
     ctx.navigate(TEAM2, generation);
     return {
-      button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
+      guide: h.env.doc.createElement("aside"), button: bell, show() {}, stop() {}, updateFocus() {}, opened() {},
       teamsDiscovered(complete) { if (complete) seeded.push(ctx.teams().sort()); },
     };
   } });
@@ -1730,6 +1732,7 @@ test("a push during discovery waits for opened member teams before resuming with
   try {
     const started = page.start();
     await h.until(() => !!(page as any).pendingPush, "click deferred");
+    assert.ok(h.env.doc.querySelector(".room-notices > .conn + .install-tip + aside"));
     assert.equal(h.q(".messages").getAttribute("aria-busy"), "true", "keep the loading frame");
     assert.deepEqual(seeded, []);
     assert.equal(await pushState(h.idb, s => s.target?.event), event.id);

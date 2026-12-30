@@ -42,7 +42,7 @@ const DISCONNECTED = "Reconnecting…";
 
 export interface ChatEnv {
   standalone?: boolean;
-  push?: (ctx: PushContext) => Pick<ChatPush, "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
+  push?: (ctx: PushContext) => Pick<ChatPush, "guide" | "button" | "show" | "stop" | "opened" | "teamsDiscovered" | "updateFocus">;
   install?: { button: HTMLButtonElement; tip?: HTMLElement };
   doc: Document;
   root: HTMLElement;
@@ -922,7 +922,7 @@ export class ChatPage {
     clear(this.env.root);
     this.env.root.className = "chat-root";
     this.stateLine = this.el("p", { class: "conn", role: "status", hidden: true });
-    const bar = this.el("div", { class: "room-notices" }, this.stateLine, this.env.install?.tip);
+    const bar = this.el("div", { class: "room-notices" }, this.stateLine, this.env.install?.tip, this.push?.guide);
     this.sidebar = this.el("nav", { class: "teams", "aria-label": "Teams" });
     this.header = this.el("header", { class: "room-head" });
     this.env.doc.addEventListener("click", this.dismissOutside, true);
@@ -1169,6 +1169,7 @@ export class ChatPage {
     this.resetPanel();
     this.conn?.unsubscribe("room");
     this.room = null;
+    if (this.push) this.push.guide.hidden = true;
     this.pushPreview = undefined;
     this.push?.updateFocus();
     this.renderSidebar();
