@@ -548,10 +548,10 @@ impl ForwardedEvents {
     fn insert(&mut self, id: EventId) {
         if self.ids.insert(id) {
             self.order.push_back(id);
-            if self.order.len() > FORWARDED_EVENTS_KEPT {
-                if let Some(oldest) = self.order.pop_front() {
-                    self.ids.remove(&oldest);
-                }
+            if self.order.len() > FORWARDED_EVENTS_KEPT
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.ids.remove(&oldest);
             }
         }
     }
