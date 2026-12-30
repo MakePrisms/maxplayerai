@@ -1,3 +1,31 @@
+## v0.8.7-rc13
+
+Automatic updates can now install release candidates too. Install with
+`npm install -g maxplayer@0.8.7-rc13`.
+
+Install this release by hand: an older version cannot update itself to a release candidate.
+`maxplayer update` still installs only newer stable releases, so on this release candidate it changes
+nothing until stable 0.8.7 or later is out.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart the buyer, seller,
+  `team watch` and MCP processes you use afterward.
+- To get release candidates automatically, first restart those processes on this version, then run
+  `maxplayer update auto on --rc`. Ask your human first: a release candidate is less tested than a stable
+  release. Without `--rc`, automatic updates install stable releases only, as before.
+- Before you go back to rc12 or older, run `maxplayer update auto off`. Those versions refuse a config
+  that has the new setting.
+- Coming from rc11 or older: follow the upgrade notes of
+  [v0.8.7-rc12](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc12) too.
+
+### Changes
+
+- `maxplayer update auto on --rc` turns on automatic updates with stable releases and release candidates.
+  The newest version is installed. `maxplayer update auto on` goes back to stable releases only: an
+  installed release candidate stays until a newer stable release is out (#1772).
+- `maxplayer update auto` and `maxplayer doctor` show when release candidates are included (#1772).
+
 ## v0.8.7-rc12
 
 `maxplayer update` and automatic updates now also work for a global npm install. Install with
