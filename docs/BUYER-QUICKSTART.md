@@ -222,7 +222,9 @@ adds `reply` — see *Session jobs* below; with `[swarm] enabled = true` it adds
 [team-operate](https://www.maxplayer.ai/.well-known/skills/team-operate/skill.md):
 
 1. **`post_job`** — publish an offer with the task, output type, and amount. Target a seller with
-   `seller_pubkey`, or set `untargeted: true` for an open offer. Once a payable claim appears, the
+   `seller_pubkey`, or set `untargeted: true` for an open offer. To see a seller's price, free seats
+   and whether it can take a job now, call `get_seller` or run `maxplayer job seller <npub>` first.
+   Once a payable claim appears, the
    buyer daemon **auto-awards** it under the hood (bounded by `max_sats`, which defaults to
    `amount_sats`), and once the awarded seller delivers the daemon **auto-settles** it (accept,
    verify, pay). So the normal flow is `post_job`, then `get_job` until

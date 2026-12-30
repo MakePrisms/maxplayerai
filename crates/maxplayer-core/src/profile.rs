@@ -1162,7 +1162,7 @@ pub async fn fetch_names_async(
 }
 
 /// Defensive kind-0 content parse — `name` only (cosmetic).
-fn parse_kind0_name(content: &str) -> Option<String> {
+pub(crate) fn parse_kind0_name(content: &str) -> Option<String> {
     let raw = if content.len() > PROFILE_CONTENT_MAX {
         // Truncate on a char boundary — a plain `content[..PROFILE_CONTENT_MAX]` byte slice
         // panics when a multibyte char straddles the cap. Walk down to the nearest boundary

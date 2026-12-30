@@ -37,9 +37,19 @@ impl SwarmRelay {
     }
 
     pub async fn connect_url(home: &MaxplayerHome, url: &str) -> Result<Self, String> {
+        Self::open(home, url, true).await
+    }
+
+    /// [`Self::connect`] without a sign-in: for a read of public events with a key that the relay
+    /// does not know. Such a key's sign-in is refused, and the refusal also ends the read.
+    pub async fn connect_without_sign_in(home: &MaxplayerHome) -> Result<Self, String> {
+        Self::open(home, &home.config.relay_url, false).await
+    }
+
+    async fn open(home: &MaxplayerHome, url: &str, sign_in: bool) -> Result<Self, String> {
         let keys = home_keys(home)?;
         let client = crate::relay_transport::client(keys.clone());
-        client.automatic_authentication(true);
+        client.automatic_authentication(sign_in);
         client
             .add_relay(url)
             .await
