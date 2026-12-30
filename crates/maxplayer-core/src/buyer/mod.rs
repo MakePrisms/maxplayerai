@@ -1028,15 +1028,23 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
     }
 }
 
-/// The text of a failed `get_job`. A relay error means this READ did not finish; a caller polling
-/// the job must be able to tell that from a job that failed, which `get_job` always reports in a
-/// view, never as an error.
+/// The text of a failed `get_job`. A relay error means this READ failed; a caller polling the job
+/// must be able to tell that from a job that failed, which `get_job` always reports in a view,
+/// never as an error. The error may quote the relay, so it is kept to one line of bounded length.
 fn get_job_error_text(error: &job_lifecycle::JobLifecycleError) -> String {
     match error {
-        job_lifecycle::JobLifecycleError::Relay(_) => format!(
-            "{error} (the relay read did not finish, so the job's state is unknown; this does not \
-             mean the job failed. Call get_job again)"
-        ),
+        job_lifecycle::JobLifecycleError::Relay(_) => {
+            let error: String = error
+                .to_string()
+                .chars()
+                .filter(|c| !c.is_control() && !crate::gateway::is_invisible_format(*c))
+                .take(500)
+                .collect();
+            format!(
+                "{error} (the job could not be read from the relay, so its state is unknown; this \
+                 does not mean the job failed. Call get_job again)"
+            )
+        }
         _ => error.to_string(),
     }
 }
@@ -4596,6 +4604,9 @@ mod tests {
         let text = get_job_error_text(&relay);
         assert!(text.starts_with("job lifecycle relay: lifecycle history incomplete ("), "{text}");
         assert!(text.contains("does not mean the job failed"), "{text}");
+        let quoted = get_job_error_text(&JobLifecycleError::Relay(format!("no\nway{}", "x".repeat(9_000))));
+        assert!(!quoted.contains('\n') && quoted.len() < 1_000, "{quoted}");
+        assert!(quoted.contains("does not mean the job failed"), "{quoted}");
         let input = JobLifecycleError::Input("job_id: bad".into());
         assert_eq!(get_job_error_text(&input), input.to_string());
     }
