@@ -84,6 +84,8 @@ const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[cfg(test)]
 mod lifecycle_history_tests;
+#[cfg(test)]
+mod shared_reads_tests;
 /// The delivery watcher settling session turns ≥ 2 (docs/specs/session-jobs.md §8.4).
 #[cfg(test)]
 mod session_turn_settle_tests;
@@ -924,7 +926,7 @@ async fn get_job(context: &BuyerContext, id: Value, params: Value) -> Response {
     // fetch and the subscribe would be lost, and the wait would then sleep on a view that was
     // already stale when it read it.
     let events = context.relay.subscribe_events();
-    match job_lifecycle::get_job_awaiting_events_read_at_async(&context.home, request, events).await {
+    match job_lifecycle::get_job_over_shared_async(&context.home, request, events, context.relay.reads()).await {
         // `read_from`: when the relay read this view comes from began, the clock a missing turn
         // result is judged by (the last read of a `wait_for` wait that succeeded, not the first).
         Ok((mut view, read_from)) => {

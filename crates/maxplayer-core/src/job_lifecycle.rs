@@ -1493,7 +1493,18 @@ pub async fn get_job_awaiting_events_async(
 pub async fn get_job_awaiting_events_read_at_async(
     home: &MaxplayerHome,
     request: GetJobRequest,
+    events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+) -> Result<(JobView, u64), JobLifecycleError> {
+    get_job_over_shared_async(home, request, events, None).await
+}
+
+/// [`get_job_awaiting_events_read_at_async`], reading over the daemon's own relay connection when
+/// `shared` is given (see [`fetch_job_view_over_async`]).
+pub(crate) async fn get_job_over_shared_async(
+    home: &MaxplayerHome,
+    request: GetJobRequest,
     mut events: tokio::sync::broadcast::Receiver<std::sync::Arc<nostr_sdk::Event>>,
+    shared: Option<&crate::buyer::relay::SharedReads>,
 ) -> Result<(JobView, u64), JobLifecycleError> {
     let keys = buyer_keys(home)?;
     let fetch_timeout = Duration::from_secs(DEFAULT_FETCH_TIMEOUT_SECS);
@@ -1502,7 +1513,7 @@ pub async fn get_job_awaiting_events_read_at_async(
         let single_read = Duration::from_secs(SINGLE_READ_TIMEOUT_SECS);
         let read_at = now_unix();
         let mut view =
-            fetch_job_view_async(home, &keys, &request.job_id, single_read, read_at).await?;
+            fetch_job_view_over_async(home, shared, &keys, &request.job_id, single_read, read_at).await?;
         view.pending = false;
         maybe_attach_display_names_async(home, &mut view, request.include_display_names).await;
         return Ok((view, read_at));
@@ -1519,7 +1530,8 @@ pub async fn get_job_awaiting_events_read_at_async(
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let this_fetch = wait_read_window(fetch_timeout, remaining);
         let read_at = now_unix();
-        let read = fetch_job_view_async(home, &keys, &request.job_id, this_fetch, read_at).await;
+        let read =
+            fetch_job_view_over_async(home, shared, &keys, &request.job_id, this_fetch, read_at).await;
         let read_failed = read.is_err();
         if let Some(mut view) = reads.record(read, read_at, wait_for)? {
             view.pending = false;
@@ -3869,67 +3881,47 @@ fn serialize_accepted_view<S: serde::Serializer>(bind: &Option<AcceptedBind>, se
     serde::Serialize::serialize(&view,serializer)
 }
 
-/// Read one job's offer + claims + results from the relay, with claim liveness derived
-/// against `now` (a `processing` claim past the offer deadline is EXPIRED, not live). Exposed
-/// `pub(crate)` so the seller daemon can run the backfill money-safety pre-claim check
-/// (already-delivered / live-claimed-by-another) without duplicating the relay read.
-///
-/// `timeout` is ONE wall-clock budget for the relay reads of this view, not a per-REQ window: the
-/// connect wait, offer read, liveness probe, offer recheck and claim/result (or v2 history) reads
-/// each get the time left, never less than [`VIEW_SUB_READ_FLOOR`]. The outbox flush/backfill of a
-/// private offer (run first for a locally queued one, or after the reads for one the relay
-/// returned that this home has no record of) is not charged to that budget: it gets its own
-/// [`private_sync_budget`], half of `timeout`, so a whole view read takes at most 1.5 x `timeout`
-/// plus a few floors.
-pub(crate) async fn fetch_job_view_async(
+/// The relay events one job view is built from.
+struct ViewEvents {
+    offer_events: Vec<nostr_sdk::Event>,
+    /// See [`JobView::read_confirmed`].
+    read_confirmed: bool,
+    feedback_events: Vec<nostr_sdk::Event>,
+    result_events: Vec<nostr_sdk::Event>,
+    v2_awards: Vec<nostr_sdk::Event>,
+}
+
+/// The offer, claim/feedback and result filters of one job view. Every one carries the
+/// `#t=maxplayer` namespace guard, so a foreign event squatting a maxplayer kind is never returned.
+fn view_filters(
+    offer_id: nostr_sdk::EventId,
+) -> (nostr_sdk::Filter, nostr_sdk::Filter, nostr_sdk::Filter) {
+    use nostr_sdk::prelude::{Filter, Kind};
+    let offer = Filter::new()
+        .id(offer_id)
+        .kind(Kind::Custom(JOB_OFFER_KIND))
+        .hashtag(gateway::MAXPLAYER_TAG);
+    let feedback = Filter::new()
+        .kinds([Kind::Custom(JOB_CLAIM_KIND), Kind::Custom(JOB_FEEDBACK_KIND)])
+        .hashtag(gateway::MAXPLAYER_TAG)
+        .event(offer_id);
+    let result = Filter::new()
+        .kind(Kind::Custom(JOB_RESULT_KIND))
+        .hashtag(gateway::MAXPLAYER_TAG)
+        .event(offer_id);
+    (offer, feedback, result)
+}
+
+/// Dial, sign in and read everything a job view needs, then disconnect. This is the only path that
+/// may certify an offer absent, and the only one that reads a legacy (pre-v2) job.
+async fn read_view_on_own_connection(
     home: &MaxplayerHome,
     keys: &nostr_sdk::Keys,
+    offer_id: nostr_sdk::EventId,
     job_id: &str,
     timeout: Duration,
-    now: u64,
-) -> Result<JobView, JobLifecycleError> {
-    use nostr_sdk::prelude::{EventId, Filter, Kind};
-
-    let offer_id = EventId::from_hex(job_id)
-        .map_err(|error| JobLifecycleError::Input(format!("job_id: {error}")))?;
-
-    // A locally queued private offer may not have reached the relay yet. Retry
-    // publication before any absence decision; retain its exact signed identity.
-    let mut local_private = crate::seller_node::privacy::known(home, &keys.public_key().to_hex(), job_id)
-        .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
-    // Bounded by `private_sync_budget`: cutting it short is safe (unsent copies stay in the
-    // outbox, the backfill cursor keeps only finished windows) and the relay reads below then
-    // decide, an absent offer reading as pending and unconfirmed.
-    if let Some((ctx, _)) = &mut local_private {
-        let budget = private_sync_budget(timeout);
-        let sync = async {
-            let mut transport = crate::private_content::session::AuthenticatedContentRelay::connect(
-                keys,
-                &home.config.relay_url,
-            )
-            .await
-            .ok()?;
-            let _ = crate::private_content::session::flush(&mut ctx.store, keys, &mut transport, 64)
-                .await;
-            let refreshed = transport.backfill(&mut ctx.store, keys, now).await;
-            transport.disconnect().await;
-            Some(refreshed)
-        };
-        match tokio::time::timeout(budget, sync).await {
-            Ok(Some(refreshed)) => {
-                refreshed.map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
-            }
-            Ok(None) => {}
-            Err(_) => crate::opline!(
-                "buyer private offer {job_id}: outbox flush/backfill did not finish within {}ms; reading the relay anyway (retried next read)",
-                budget.as_millis()
-            ),
-        }
-    }
-    // The budget starts AFTER the private-offer pre-step above: that step keeps its own I/O
-    // bounds, and charging it to this budget could leave the relay reads below only the floor,
-    // the empty-view symptom the long-poll window exists to prevent.
-    let read_deadline = tokio::time::Instant::now() + timeout;
+    read_deadline: tokio::time::Instant,
+) -> Result<ViewEvents, JobLifecycleError> {
     let left = || view_read_left(read_deadline);
     let (client, history_wire) = crate::private_content::history_wire::WireHistory::client(keys);
     // Same discipline as `award_presence_async` / `presence_of_filter`: auto-auth ON so a
@@ -3950,12 +3942,7 @@ pub(crate) async fn fetch_job_view_async(
         .wait_for_connection(RELAY_CONNECT_WAIT.min(left()))
         .await;
 
-    // Every fetch filter carries the `#t=maxplayer` namespace guard so a foreign event squatting a
-    // maxplayer kind is never returned.
-    let offer_filter = Filter::new()
-        .id(offer_id)
-        .kind(Kind::Custom(JOB_OFFER_KIND))
-        .hashtag(gateway::MAXPLAYER_TAG);
+    let (offer_filter, feedback_filter, result_filter) = view_filters(offer_id);
 
     // ── The OFFER read is the SOLE evidence that may certify offer-ABSENCE (#291, #602).
     //
@@ -4044,14 +4031,6 @@ pub(crate) async fn fetch_job_view_async(
     // Claims (processing) and feedback (error) are distinct kinds — fetch both so the claim view
     // surfaces both. These reads are informational for the view (liveness, accept, delivery); they
     // run AFTER `read_confirmed` above precisely so they can never certify offer-absence (#602).
-    let feedback_filter = Filter::new()
-        .kinds([Kind::Custom(JOB_CLAIM_KIND), Kind::Custom(JOB_FEEDBACK_KIND)])
-        .hashtag(gateway::MAXPLAYER_TAG)
-        .event(offer_id);
-    let result_filter = Filter::new()
-        .kind(Kind::Custom(JOB_RESULT_KIND))
-        .hashtag(gateway::MAXPLAYER_TAG)
-        .event(offer_id);
     let v2_offer = offer_events.iter().find(|event| event.id == offer_id
         && crate::private_content::public_v2::value(event, "v") == Ok(Some("2")));
     // No offer and no answer to the liveness probe: the relay is not serving this session, and
@@ -4082,12 +4061,131 @@ pub(crate) async fn fetch_job_view_async(
         let (feedback, results) = lists?;
         (feedback, results, Vec::new())
     };
+    client.disconnect().await;
+    Ok(ViewEvents {
+        offer_events,
+        read_confirmed,
+        feedback_events,
+        result_events,
+        v2_awards,
+    })
+}
+
+/// Read one job's offer + claims + results from the relay, with claim liveness derived
+/// against `now` (a `processing` claim past the offer deadline is EXPIRED, not live). Exposed
+/// `pub(crate)` so the seller daemon can run the backfill money-safety pre-claim check
+/// (already-delivered / live-claimed-by-another) without duplicating the relay read.
+///
+/// `timeout` is ONE wall-clock budget for the relay reads of this view, not a per-REQ window: the
+/// connect wait, offer read, liveness probe, offer recheck and claim/result (or v2 history) reads
+/// each get the time left, never less than [`VIEW_SUB_READ_FLOOR`]. The outbox flush/backfill of a
+/// private offer (run first for a locally queued one, or after the reads for one the relay
+/// returned that this home has no record of) is not charged to that budget: it gets its own
+/// [`private_sync_budget`], half of `timeout`, so a whole view read takes at most 1.5 x `timeout`
+/// plus a few floors.
+pub(crate) async fn fetch_job_view_async(
+    home: &MaxplayerHome,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    timeout: Duration,
+    now: u64,
+) -> Result<JobView, JobLifecycleError> {
+    fetch_job_view_over_async(home, None, keys, job_id, timeout, now).await
+}
+
+/// [`fetch_job_view_async`], over the daemon's own relay connection when `shared` is given and
+/// returns the job's v2 offer. That saves the dial and the sign-in (#175). In every other case
+/// (connection down or silent, offer not found, legacy offer) the view is read on a connection of
+/// its own, by the unchanged [`read_view_on_own_connection`], in the time left of `timeout`.
+pub(crate) async fn fetch_job_view_over_async(
+    home: &MaxplayerHome,
+    shared: Option<&crate::buyer::relay::SharedReads>,
+    keys: &nostr_sdk::Keys,
+    job_id: &str,
+    timeout: Duration,
+    now: u64,
+) -> Result<JobView, JobLifecycleError> {
+    use nostr_sdk::prelude::EventId;
+
+    let offer_id = EventId::from_hex(job_id)
+        .map_err(|error| JobLifecycleError::Input(format!("job_id: {error}")))?;
+
+    // A locally queued private offer may not have reached the relay yet. Retry
+    // publication before any absence decision; retain its exact signed identity.
+    let mut local_private = crate::seller_node::privacy::known(home, &keys.public_key().to_hex(), job_id)
+        .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
+    // Bounded by `private_sync_budget`: cutting it short is safe (unsent copies stay in the
+    // outbox, the backfill cursor keeps only finished windows) and the relay reads below then
+    // decide, an absent offer reading as pending and unconfirmed.
+    if let Some((ctx, _)) = &mut local_private {
+        let budget = private_sync_budget(timeout);
+        let sync = async {
+            let mut transport = crate::private_content::session::AuthenticatedContentRelay::connect(
+                keys,
+                &home.config.relay_url,
+            )
+            .await
+            .ok()?;
+            let _ = crate::private_content::session::flush(&mut ctx.store, keys, &mut transport, 64)
+                .await;
+            let refreshed = transport.backfill(&mut ctx.store, keys, now).await;
+            transport.disconnect().await;
+            Some(refreshed)
+        };
+        match tokio::time::timeout(budget, sync).await {
+            Ok(Some(refreshed)) => {
+                refreshed.map_err(|e| JobLifecycleError::Relay(e.to_string()))?;
+            }
+            Ok(None) => {}
+            Err(_) => crate::opline!(
+                "buyer private offer {job_id}: outbox flush/backfill did not finish within {}ms; reading the relay anyway (retried next read)",
+                budget.as_millis()
+            ),
+        }
+    }
+    // The budget starts AFTER the private-offer pre-step above: that step keeps its own I/O
+    // bounds, and charging it to this budget could leave the relay reads below only the floor,
+    // the empty-view symptom the long-poll window exists to prevent.
+    let read_deadline = tokio::time::Instant::now() + timeout;
+    let left = || view_read_left(read_deadline);
+    let shared_offer = match shared {
+        Some(shared) => shared
+            .v2_offer(offer_id, view_filters(offer_id).0, left())
+            .await
+            .map(|offer| (shared, offer)),
+        None => None,
+    };
+    // Both reads are boxed: callers await this deep inside large futures, and held inline the two
+    // of them overflow a 2 MiB worker stack in a debug build.
+    let ViewEvents {
+        offer_events,
+        read_confirmed,
+        feedback_events,
+        result_events,
+        v2_awards,
+    } = if let Some((shared, offer)) = shared_offer {
+        let (_, feedback_filter, result_filter) = view_filters(offer_id);
+        let (feedback_events, result_events, v2_awards) = Box::pin(fetch_v2_history(
+            home, shared.wire(), shared.relay(), &offer, feedback_filter, result_filter, left(),
+        ))
+        .await?;
+        ViewEvents {
+            offer_events: vec![offer],
+            // The relay returned the offer, so the offer read was answered.
+            read_confirmed: true,
+            feedback_events,
+            result_events,
+            v2_awards,
+        }
+    } else {
+        Box::pin(read_view_on_own_connection(home, keys, offer_id, job_id, timeout, read_deadline))
+            .await?
+    };
 
     if let Some(event) = offer_events.iter().find(|e| e.id == offer_id) {
         let draft = event_to_draft(event);
         if first_tag_value(&draft.tags, "visibility") == Some("private") {
             let awards = v2_awards;
-            client.disconnect().await;
             let mut context = if let Some((context, _)) = local_private.take() { context } else {
                 let mut context = crate::private_content::channel::ContentContext::open(home, &keys.public_key().to_hex())
                     .map_err(|e| JobLifecycleError::Input(e.to_string()))?;
@@ -4125,7 +4223,6 @@ pub(crate) async fn fetch_job_view_async(
     if let Some(original)=offer_events.iter().find(|e|e.id==offer_id) {
         if event_to_draft(original).tags.iter().any(|t|t.0.as_slice()==["v","2"])
             && !crate::private_content::public_v2::is_public(original) {
-            client.disconnect().await;
             return Err(JobLifecycleError::Input("invalid v2 offer visibility; refusing legacy fallback".into()));
         }
     }
@@ -4136,7 +4233,6 @@ pub(crate) async fn fetch_job_view_async(
         crate::private_content::public_v2::Context::open(home).and_then(|mut ctx|ctx.remember(original,original))
             .map_err(|e|JobLifecycleError::Input(e.to_string()))?;
     }
-    client.disconnect().await;
     if let Some((mut context, original)) = local_private {
         if !offer_events.iter().any(|event| event.id == offer_id) {
             let mut view = private_view_from_events(home, &mut context, &original, Vec::new(), Vec::new(), Vec::new(), now)?;
@@ -4323,17 +4419,11 @@ async fn fetch_v2_history(
     let err = |e: crate::private_content::Error| JobLifecycleError::Relay(e.to_string());
     let read_deadline = tokio::time::Instant::now() + timeout;
     let timeout = || view_read_left(read_deadline);
-    let mut feedback = history::fetch(wire, relay, feedback_filter, timeout())
-        .await
-        .map_err(err)?;
     let award_filter = Filter::new()
         .kind(Kind::Custom(JOB_AWARD_KIND))
         .author(offer.pubkey)
         .hashtag(gateway::MAXPLAYER_TAG)
         .event(offer.id);
-    let mut awards = history::fetch(wire, relay, award_filter.clone(), timeout())
-        .await
-        .map_err(err)?;
     // Locally signed/validated selection evidence survives relay pruning and
     // protects open-pool trades without trusting arbitrary result authors.
     let store_path = home.root.join(if public::is_public(offer) {
@@ -4341,27 +4431,43 @@ async fn fetch_v2_history(
     } else {
         "private-content.sqlite"
     });
-    let mut selected_seller = offer.tags.public_keys().next().copied();
-    if store_path.exists() {
-        let store = crate::private_content::store::ContentStore::open(&store_path).map_err(err)?;
-        if let Some((claim, award)) = store.selection(&offer.id.to_hex()).map_err(err)? {
-            selected_seller = selected_seller.or(Some(claim.pubkey));
-            if !feedback.iter().any(|c| c.id == claim.id) {
-                feedback.push(claim);
-            }
-            if !awards.iter().any(|a| a.id == award.id) {
-                awards.push(award);
-            }
-        }
-    }
+    let selection = if store_path.exists() {
+        crate::private_content::store::ContentStore::open(&store_path)
+            .and_then(|store| store.selection(&offer.id.to_hex()))
+            .map_err(err)?
+    } else {
+        None
+    };
     // Narrow only with offer-authenticated target or locally validated selection.
     // Pagination still handles a selected author's own full history conservatively.
+    let selected_seller = offer
+        .tags
+        .public_keys()
+        .next()
+        .copied()
+        .or_else(|| selection.as_ref().map(|(claim, _)| claim.pubkey));
     if let Some(seller) = selected_seller {
         result_filter = result_filter.author(seller);
     }
-    let results = history::fetch(wire, relay, result_filter, timeout())
-        .await
-        .map_err(err)?;
+    // No list needs another one to build its filter, so the three go out together and cost one
+    // round trip. `join!`, not `try_join!`: each read closes its own subscription before the
+    // first error is returned.
+    let (feedback, awards, results) = tokio::join!(
+        history::fetch(wire, relay, feedback_filter, timeout()),
+        history::fetch(wire, relay, award_filter.clone(), timeout()),
+        history::fetch(wire, relay, result_filter, timeout()),
+    );
+    let mut feedback = feedback.map_err(err)?;
+    let mut awards = awards.map_err(err)?;
+    let results = results.map_err(err)?;
+    if let Some((claim, award)) = selection {
+        if !feedback.iter().any(|c| c.id == claim.id) {
+            feedback.push(claim);
+        }
+        if !awards.iter().any(|a| a.id == award.id) {
+            awards.push(award);
+        }
+    }
     let missing: std::collections::BTreeSet<_> = results
         .iter()
         .filter(|r| {

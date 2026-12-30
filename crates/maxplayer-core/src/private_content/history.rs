@@ -79,10 +79,35 @@ where
     Err(Error("lifecycle history pagination budget exhausted"))
 }
 
+/// Closes one history subscription if its read is dropped before it closes the REQ itself. The
+/// daemon's shared connection never disconnects between reads, so a cancelled read would otherwise
+/// leave its REQ open there (and re-sent on every reconnect) for the life of the daemon.
+struct OpenPage {
+    relay: Relay,
+    id: Option<SubscriptionId>,
+}
+
+impl Drop for OpenPage {
+    fn drop(&mut self) {
+        let (Some(id), Ok(runtime)) = (self.id.take(), tokio::runtime::Handle::try_current())
+        else {
+            return;
+        };
+        let relay = self.relay.clone();
+        runtime.spawn(async move {
+            let _ = relay.unsubscribe(&id).await;
+        });
+    }
+}
+
 async fn fetch_page(wire: &WireHistory, relay: &Relay, filter: Filter, timeout: Duration) -> Result<Vec<Event>> {
     let id = SubscriptionId::generate();
     let mut notifications = relay.notifications();
     let page = wire.page(relay, &id);
+    let mut open = OpenPage {
+        relay: relay.clone(),
+        id: Some(id.clone()),
+    };
     let result = tokio::time::timeout(timeout, async {
         relay
             .subscribe_with_id(id.clone(), filter.clone(), SubscribeOptions::default())
@@ -94,9 +119,9 @@ async fn fetch_page(wire: &WireHistory, relay: &Relay, filter: Filter, timeout: 
     })
     .await
     .map_err(|_| Error("lifecycle history incomplete"));
-    relay
-        .unsubscribe(&id)
-        .await
+    let closed = relay.unsubscribe(&id).await;
+    open.id = None;
+    closed
         .map_err(|_| Error("lifecycle subscription close failed"))?;
     result?
 }
