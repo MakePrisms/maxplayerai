@@ -51,6 +51,7 @@
 //! | `trade.relays` (list) | `MAXPLAYER_TRADE__RELAYS=wss://a,wss://b` |
 //! | `trade.mint_relays` (list) | `MAXPLAYER_TRADE__MINT_RELAYS=wss://a` |
 //! | `auto_update` | `MAXPLAYER_AUTO_UPDATE=true\|false` |
+//! | `auto_update_rc` | `MAXPLAYER_AUTO_UPDATE_RC=true\|false` |
 //! | `reports.auto` | `MAXPLAYER_REPORTS__AUTO=ask\|always\|never` |
 //! | `reports.send_on_error` | `MAXPLAYER_REPORTS__SEND_ON_ERROR=true\|false` |
 //!
@@ -2083,6 +2084,11 @@ pub struct MaxplayerConfig {
     /// while off. Refused together with a custom sandbox image ([`SandboxConfig::custom_image`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub auto_update: bool,
+    /// With `auto_update`: release candidates are installed too, not only stable releases
+    /// (`maxplayer update auto on --rc`). Without `auto_update` it does nothing. Default `false`;
+    /// never written while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update_rc: bool,
     /// Optional `[profile] name / about`. Skipped when absent so fresh homes stay unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileConfig>,
@@ -2325,6 +2331,7 @@ impl Default for MaxplayerConfig {
             extra_mints: Vec::new(),
             allow_real_mints: true,
             auto_update: false,
+            auto_update_rc: false,
             profile: None,
             seller: None,
             buzz: None,
@@ -4631,6 +4638,18 @@ mod tests {
         assert!(from_env("true").unwrap().auto_update);
         assert!(!from_env("false").unwrap().auto_update);
         assert!(from_env("sometimes").is_err());
+        assert!(!from_env("true").unwrap().auto_update_rc);
+
+        let rc = MaxplayerConfig {
+            auto_update_rc: true,
+            ..on
+        };
+        let written = toml::to_string_pretty(&rc).unwrap();
+        assert!(written.contains("\nauto_update_rc = true\n"), "{written}");
+        assert_eq!(parse_config_toml(&written).unwrap(), rc);
+        let rc_env = env(&[("MAXPLAYER_AUTO_UPDATE_RC", "true")]);
+        let config = apply_env_layer(&MaxplayerConfig::default(), rc_env).unwrap();
+        assert!(config.auto_update_rc && !config.auto_update);
     }
 
     #[test]

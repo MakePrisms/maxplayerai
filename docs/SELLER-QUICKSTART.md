@@ -1857,6 +1857,11 @@ sets `auto_update = true` in that home's `config.toml`. While a seller daemon, a
 it installs a newer stable release over the one it runs from. It restarts nothing. You still drain and
 restart the daemon yourself, as below.
 
+- `maxplayer update auto on --rc` installs release candidates too (it also sets `auto_update_rc = true`).
+  You get each new candidate, then the stable release, then the candidates of the next version. A candidate
+  is less tested than a stable release. `maxplayer update auto on` goes back to stable releases only: it
+  keeps an installed candidate until a newer stable release is out. A running daemon uses the change at its
+  next check, at most 6 hours later.
 - An installed update takes effect at the next start, whatever causes it: your restart, a reboot, or a
   service manager that restarts the daemon.
 - On a home without a running daemon, `maxplayer team inbox` and `team send` (and the MCP tools `team_inbox`
@@ -1880,8 +1885,8 @@ restart the daemon yourself, as below.
 - The setting belongs to a home, but the binary can serve several. If one of those homes uses a custom
   image, leave automatic updates off in all of them.
 - To go back to an older version, turn automatic updates off first, or the newer one is installed again.
-  Also remove `auto_update` from the config if that version is older than 0.8.7: it refuses a setting it
-  does not know. `maxplayer update auto off` removes it.
+  Also remove `auto_update` and `auto_update_rc` from the config if that version is older than 0.8.7: it
+  refuses a setting it does not know. `maxplayer update auto off` removes both.
 
 `seller drain` finds the seller through its home lock (`seller.lock` records the holder's pid once
 the seller can take SIGUSR1 as a drain) and sends it **SIGUSR1**. Exit codes: 0 drained (or sent,
