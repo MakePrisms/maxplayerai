@@ -3244,7 +3244,10 @@ fn auto_update_row(config: &maxplayer_core::home::MaxplayerConfig) -> Check {
         }
         None => Check::pass(
             NAME,
-            "on (newer stable releases are installed over this binary; restart a daemon to run them)",
+            format!(
+                "on (newer {} are installed over this binary; restart a daemon to run them)",
+                crate::auto_update::Setting::of(config).releases()
+            ),
         ),
     }
 }

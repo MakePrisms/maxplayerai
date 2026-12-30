@@ -64,11 +64,28 @@ impl World {
         fs::write(self.path("latest.json"), reply).unwrap();
     }
 
+    /// What the list of releases answers.
+    fn releases(&self, tags: &[&str]) {
+        let list: Vec<_> = tags
+            .iter()
+            .map(|tag| serde_json::json!({ "tag_name": tag }))
+            .collect();
+        fs::write(
+            self.path("latest.json"),
+            serde_json::to_string(&list).unwrap(),
+        )
+        .unwrap();
+    }
+
     /// Publish a release whose `maxplayer` reports `line`, listed in SHA256SUMS with `digest` (the
     /// real one when `None`).
     fn publish(&self, line: &str, digest: Option<&str>) {
+        self.publish_version(NEW, line, digest);
+    }
+
+    fn publish_version(&self, version: &str, line: &str, digest: Option<&str>) {
         let script = format!("#!/bin/sh\n[ \"$1\" = --version ] && echo '{line}'\n");
-        let stem = format!("maxplayer-{NEW}-{}", platform());
+        let stem = format!("maxplayer-{version}-{}", platform());
         let gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         let mut builder = tar::Builder::new(gz);
         let mut header = tar::Header::new_gnu();
@@ -92,6 +109,11 @@ impl World {
     /// A good release whose SHA256SUMS is a pipe: whoever installs it waits there.
     fn publish_paused(&self) -> Paused {
         self.publish_good();
+        self.pause()
+    }
+
+    /// Turns the SHA256SUMS of the published release into a pipe.
+    fn pause(&self) -> Paused {
         let sums = self.path("release/SHA256SUMS");
         let text = fs::read(&sums).unwrap();
         fs::remove_file(&sums).unwrap();
@@ -647,6 +669,92 @@ fn a_daemon_installs_a_release_only_while_it_is_turned_on() {
     w.latest("v999.0.1");
     std::thread::sleep(Duration::from_secs(3));
     assert_eq!(daemon.log(), before, "checked while off");
+}
+
+const RC: &str = "999.0.0-rc2";
+
+fn publish_rc(w: &World) {
+    w.publish_version(RC, &format!("maxplayer {RC} ({COMMIT})"), None);
+    w.releases(&["v999.0.0-rc1", &format!("v{RC}"), "v0.0.1"]);
+}
+
+/// `on --rc` installs a candidate and then the stable release of the same version; `on` and `off`
+/// take the candidates away again.
+#[test]
+fn release_candidates_are_installed_only_with_rc() {
+    let w = World::new();
+    publish_rc(&w);
+    let mut daemon = Daemon::home(&w, "").serve();
+    let config = || fs::read_to_string(daemon.home.path().join("config.toml")).unwrap();
+    let (code, out) = daemon.run(&["update", "auto", "on", "--rc"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("automatic updates: on, with release candidates")
+            && out.contains("Newer stable releases and release candidates are installed"),
+        "{out}"
+    );
+    assert!(config().contains("auto_update_rc = true"), "{}", config());
+    let (_, out) = daemon.run(&["doctor", "--offline"]);
+    assert!(
+        out.contains("on (newer stable releases and release candidates are"),
+        "{out}"
+    );
+    daemon.wait_for(&format!("installed maxplayer {RC} at "));
+
+    // The stand-in reports its version like a release, so the next check compares with the candidate.
+    w.publish_good();
+    w.releases(&[&format!("v{RC}"), &format!("v{NEW}")]);
+    daemon.wait_for(&format!("installed maxplayer {NEW} at "));
+    assert!(daemon.log().contains(&format!("(it was {RC})")));
+
+    let (_, out) = daemon.run(&["update", "auto", "on"]);
+    assert!(out.starts_with("automatic updates: on\n"), "{out}");
+    let path = daemon.home.path().join("config.toml");
+    let text = fs::read_to_string(&path).unwrap();
+    assert!(text.contains("auto_update = true") && !text.contains("auto_update_rc"));
+    daemon.run(&["update", "auto", "on", "--rc"]);
+    daemon.run(&["update", "auto", "off"]);
+    assert!(!fs::read_to_string(&path).unwrap().contains("auto_update"));
+}
+
+/// The background check of a home without a daemon follows the same setting.
+#[test]
+fn a_background_check_installs_a_release_candidate_only_with_rc() {
+    for (config, installed) in [
+        ("auto_update = true\nauto_update_rc = true", true),
+        ("auto_update = true", false),
+        ("auto_update_rc = true", false),
+    ] {
+        let w = World::new();
+        publish_rc(&w);
+        let agent = Daemon::home(&w, config);
+        agent.agent(&["team", "inbox"]).output().unwrap();
+        if config.starts_with("auto_update =") {
+            wait_until("the check finishes", || {
+                agent.state().is_some_and(|s| s["checked_at"].is_u64())
+            });
+        } else {
+            assert_eq!(agent.state(), None, "a check started while off");
+        }
+        let (_, version, _) = w.run(&w.exe, &["--version"]);
+        assert_eq!(version.contains(RC), installed, "{config}: {version}");
+    }
+}
+
+/// Going back to stable releases counts for a candidate that is being downloaded.
+#[test]
+fn a_release_candidate_is_not_installed_when_rc_was_turned_off_during_the_download() {
+    let w = World::new();
+    publish_rc(&w);
+    let download = w.pause();
+    let mut daemon = Daemon::home(&w, "auto_update = true\nauto_update_rc = true").serve();
+    let (mut pipe, text) = download.reached();
+    let (code, out) = daemon.run(&["update", "auto", "on"]);
+    assert_eq!(code, 0, "{out}");
+    std::io::Write::write_all(&mut pipe, &text).unwrap();
+    drop(pipe);
+    daemon.wait_for("not installed: release candidates were turned off");
+    w.assert_untouched();
 }
 
 /// Each is refused by the updater itself, without a doctor in front of it.

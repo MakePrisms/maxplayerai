@@ -1,6 +1,7 @@
-//! Opt-in automatic updates (`auto_update` in config.toml, issue #383): a newer stable release is
-//! installed over this binary, with the code behind `maxplayer update`. Like that command it
-//! restarts nothing: a daemon keeps the version it was started with until the user restarts it.
+//! Opt-in automatic updates (`auto_update` in config.toml, issue #383): a newer stable release, or
+//! with `auto_update_rc` also a newer release candidate, is installed over this binary, with the code
+//! behind `maxplayer update`. Like that command it restarts nothing: a daemon keeps the version it was
+//! started with until the user restarts it.
 //!
 //! Two things check for a release:
 //! - a thread in each daemon: the buyer, the seller and `team watch` ([`start`]);
@@ -21,7 +22,7 @@ use maxplayer_core::opline;
 
 use crate::mint_cli::{
     Latest, Source, VERSION, fingerprint, installed_exe, is_newer, is_prerelease, latest_release,
-    mint_is_older_than, probe_version,
+    latest_release_or_rc, mint_is_older_than, probe_version,
 };
 
 const SUCCESS: i32 = 0;
@@ -48,6 +49,34 @@ const FROM_ENV: &str = "MAXPLAYER_AUTO_UPDATE_FROM";
 const STATE_FILE: &str = "auto-update.json";
 /// Held during a check, so a home's buyer and seller do not both download the same release.
 const LOCK_FILE: &str = "auto-update.lock";
+
+/// What `maxplayer update auto` sets and shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Setting {
+    Off,
+    /// Stable releases only.
+    Stable,
+    /// Stable releases and release candidates.
+    WithRc,
+}
+
+impl Setting {
+    pub(crate) fn of(config: &MaxplayerConfig) -> Self {
+        match (config.auto_update, config.auto_update_rc) {
+            (false, _) => Self::Off,
+            (true, false) => Self::Stable,
+            (true, true) => Self::WithRc,
+        }
+    }
+
+    /// The releases it installs.
+    pub(crate) fn releases(self) -> &'static str {
+        match self {
+            Self::WithRc => "stable releases and release candidates",
+            Self::Off | Self::Stable => "stable releases",
+        }
+    }
+}
 
 /// Why this configuration cannot be updated automatically: the `maxplayer` in an image the user
 /// chose stays as it is, and a newer one on the host may not work with it. The updater refuses it too,
@@ -124,7 +153,7 @@ fn run(mut home: MaxplayerHome, target: &Path) {
                 None => {
                     last_check = Some(Instant::now());
                     let _lock = lock(&home.root);
-                    let message = check(target, &daemon_note(), &|| still_wanted(&home));
+                    let message = check(&home, target, &daemon_note());
                     record(&home.root, &message);
                     message
                 }
@@ -137,12 +166,16 @@ fn run(mut home: MaxplayerHome, target: &Path) {
     }
 }
 
-/// The setting again, after a download or a wait for the lock: the user may have changed it.
-fn still_wanted(home: &MaxplayerHome) -> Result<(), String> {
+/// The setting again, after a download or a wait for the lock: the user may have changed it. `rc`:
+/// what would be installed is a release candidate.
+fn still_wanted(home: &MaxplayerHome, rc: bool) -> Result<(), String> {
     let mut home = home.clone();
     home::reload_config(&mut home).map_err(|error| format!("not installed: {error}"))?;
     if !home.config.auto_update {
         return Err("not installed: automatic updates were turned off".to_owned());
+    }
+    if rc && !home.config.auto_update_rc {
+        return Err("not installed: release candidates were turned off".to_owned());
     }
     match conflict(&home.config) {
         Some(why) => Err(format!("not installed: {why}; {CONFLICT_FIX}")),
@@ -165,15 +198,22 @@ fn lock(root: &Path) -> Option<std::fs::File> {
     Some(file)
 }
 
-/// One check: install the latest stable release at `target` if the file there is older. Returns what
-/// happened, for the log and `maxplayer update auto`; `restart` says there who runs it when.
-fn check(target: &Path, restart: &str, still_wanted: &dyn Fn() -> Result<(), String>) -> String {
+/// One check: install the latest release that `home`'s setting allows at `target` if the file there is
+/// older. Returns what happened, for the log and `maxplayer update auto`; `restart` says there who runs
+/// it when.
+fn check(home: &MaxplayerHome, target: &Path, restart: &str) -> String {
     let before = fingerprint(target);
-    let latest = latest_release(false);
+    let with_rc = home.config.auto_update_rc;
+    let latest = if with_rc {
+        latest_release_or_rc()
+    } else {
+        latest_release(false)
+    };
     let Latest::Found(version) = &latest else {
         return format!("latest release: {}; nothing was changed", latest.describe());
     };
-    if is_prerelease(version) {
+    let is_rc = is_prerelease(version);
+    if is_rc && !with_rc {
         return format!("maxplayer {version} is a pre-release; nothing was changed");
     }
     // What is installed, not what runs: after an update this daemon is still the old version.
@@ -201,7 +241,7 @@ fn check(target: &Path, restart: &str, still_wanted: &dyn Fn() -> Result<(), Str
         version,
         &installed,
         from,
-        still_wanted,
+        &|| still_wanted(home, is_rc),
         &mut std::io::sink(),
     ) {
         Ok((_, warnings)) => {
@@ -282,12 +322,14 @@ pub(crate) fn background_check() -> i32 {
 
 fn try_background_check() -> Option<()> {
     let target = installed_exe().ok()?;
-    let home = home::bootstrap(home::default_home_dir().ok()?).ok()?;
-    let _lock = lock(&home.root);
+    let root = home::default_home_dir().ok()?;
+    let _lock = lock(&root);
     // A daemon finished a check while this process waited for the lock.
-    State::load(&home.root).started_at?;
-    let message = match still_wanted(&home) {
-        Ok(()) => check(&target, COMMAND_NOTE, &|| still_wanted(&home)),
+    State::load(&root).started_at?;
+    // Read after that wait: the user may have changed the setting.
+    let home = home::bootstrap(&root).ok()?;
+    let message = match still_wanted(&home, false) {
+        Ok(()) => check(&home, &target, COMMAND_NOTE),
         Err(why) => why,
     };
     record(&home.root, &message);
@@ -363,9 +405,9 @@ fn record(root: &Path, result: &str) {
     }
 }
 
-/// `maxplayer update auto [on|off] [--home <dir>]`: `Some` sets, `None` prints.
+/// `maxplayer update auto [on [--rc]|off] [--home <dir>]`: `Some` sets, `None` prints.
 pub(crate) fn command(
-    set: Option<bool>,
+    set: Option<Setting>,
     explicit_home: Option<PathBuf>,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -380,7 +422,7 @@ pub(crate) fn command(
 }
 
 fn command_inner(
-    set: Option<bool>,
+    set: Option<Setting>,
     explicit_home: Option<PathBuf>,
     out: &mut dyn Write,
 ) -> Result<(), String> {
@@ -395,21 +437,31 @@ fn command_inner(
         ));
     }
     let mut home = home::bootstrap(&root).map_err(|e| e.to_string())?;
-    if set == Some(true)
+    if set.is_some_and(|wanted| wanted != Setting::Off)
         && let Some((why, _)) = unusable(&home.config)
     {
         return Err(format!("automatic updates were not turned on: {why}."));
     }
-    if let Some(on) = set {
-        home::save_config(&mut home, |config| config.auto_update = on)
-            .map_err(|e| e.to_string())?;
+    if let Some(wanted) = set {
+        home::save_config(&mut home, |config| {
+            config.auto_update = wanted != Setting::Off;
+            config.auto_update_rc = wanted == Setting::WithRc;
+        })
+        .map_err(|e| e.to_string())?;
     }
-    let on = home.config.auto_update;
-    let _ = writeln!(out, "automatic updates: {}", if on { "on" } else { "off" });
-    if set.is_some_and(|wanted| wanted != on) {
+    let setting = Setting::of(&home.config);
+    let on = setting != Setting::Off;
+    let shown = match setting {
+        Setting::Off => "off",
+        Setting::Stable => "on",
+        Setting::WithRc => "on, with release candidates",
+    };
+    let _ = writeln!(out, "automatic updates: {shown}");
+    if set.is_some_and(|wanted| wanted != setting) {
         let _ = writeln!(
             out,
-            "MAXPLAYER_AUTO_UPDATE is set in this environment and wins over config.toml."
+            "MAXPLAYER_AUTO_UPDATE or MAXPLAYER_AUTO_UPDATE_RC is set in this environment and wins \
+             over config.toml."
         );
     }
     if on {
@@ -419,13 +471,14 @@ fn command_inner(
         if set.is_some() {
             let _ = writeln!(
                 out,
-                "Newer stable releases are installed over this one: a global npm install through npm, \
+                "Newer {} are installed over this one: a global npm install through npm, \
                  any other checked against the release's SHA256SUMS (releases are not signed yet). A \
                  running buyer daemon, seller \
                  daemon or `maxplayer team watch` checks every 6 hours. Without one, `maxplayer team \
                  inbox` and `team send` start the check in the background. Nothing is restarted: a \
                  daemon runs the new version after its next restart. Restart a daemon that an older \
-                 maxplayer started, so that it reads this setting."
+                 maxplayer started, so that it reads this setting.",
+                setting.releases()
             );
         }
     }
@@ -441,11 +494,15 @@ fn command_inner(
             );
         }
         if on && let Some(at) = state.started_at {
+            // `maxplayer update` installs stable releases only.
+            let now = match setting {
+                Setting::WithRc => "",
+                _ => "; `maxplayer update` installs the release now",
+            };
             let _ = writeln!(
                 out,
                 "A background check started {} min ago has not finished. If something stopped it, a \
-                 later `maxplayer team inbox` or `team send` starts it again; `maxplayer update` \
-                 installs the release now.",
+                 later `maxplayer team inbox` or `team send` starts it again{now}.",
                 minutes(at)
             );
         }

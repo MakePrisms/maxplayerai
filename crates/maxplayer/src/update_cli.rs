@@ -18,6 +18,7 @@ use std::path::{Path, PathBuf};
 
 use maxplayer_core::home;
 
+use crate::auto_update::Setting;
 use crate::mint_cli::{
     CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, Product, RELEASE_DOWNLOAD_BASE, Source,
     VERSION, fetch_verify_commit, fingerprint, installed_exe, latest_release, mint_is_older_than,
@@ -37,7 +38,7 @@ fn write_usage(out: &mut dyn Write) {
         out,
         "Usage:\n\
          \x20 maxplayer update [--from <url>]\n\
-         \x20 maxplayer update auto [on|off] [--home <dir>]\n\
+         \x20 maxplayer update auto [on [--rc]|off] [--home <dir>]\n\
          \n\
          Replaces this maxplayer binary with the latest stable release for this platform. The\n\
          download is checked against the release's SHA256SUMS and must report the release's version\n\
@@ -55,7 +56,8 @@ fn write_usage(out: &mut dyn Write) {
          config.toml, off by default). A running buyer daemon, seller daemon or `team watch` checks\n\
          every 6 hours. Without one, `team inbox` and `team send` start the check in the background\n\
          and do not wait for it. You still restart a daemon yourself. Without on or off: the setting\n\
-         and the last check.\n\
+         and the last check. `on --rc` installs release candidates too (`auto_update_rc`); `on`\n\
+         goes back to stable releases only.\n\
          \n\
          --from: download from this release directory instead of\n\
          \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://). Not for an npm install.\n\
@@ -102,19 +104,26 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     }
 }
 
-/// `[on|off] [--home <dir>]`: `Some(true|false)` sets, `None` prints.
-fn parse_auto(args: &[String]) -> Result<(Option<bool>, Option<PathBuf>), String> {
-    let (mut set, mut home) = (None, None);
+/// `[on [--rc]|off] [--home <dir>]`: `Some` sets, `None` prints.
+fn parse_auto(args: &[String]) -> Result<(Option<Setting>, Option<PathBuf>), String> {
+    let (mut set, mut rc, mut home) = (None, false, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "on" if set.is_none() => set = Some(true),
-            "off" if set.is_none() => set = Some(false),
+            "on" if set.is_none() => set = Some(Setting::Stable),
+            "off" if set.is_none() => set = Some(Setting::Off),
+            "--rc" if !rc => rc = true,
             "--home" if home.is_none() => {
                 home = Some(PathBuf::from(args.next().ok_or("--home requires a value")?));
             }
             other => return Err(format!("update auto takes on or off (once), not {other}")),
         }
+    }
+    if rc {
+        if set != Some(Setting::Stable) {
+            return Err("--rc goes with on: maxplayer update auto on --rc".to_owned());
+        }
+        set = Some(Setting::WithRc);
     }
     Ok((set, home))
 }
@@ -374,6 +383,22 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("maxplayer doctor"), "{note}");
+    }
+
+    #[test]
+    fn rc_is_only_taken_with_on() {
+        let parse = |args: &str| {
+            let args: Vec<String> = args.split_whitespace().map(str::to_owned).collect();
+            parse_auto(&args).map(|(set, _)| set)
+        };
+        assert_eq!(parse(""), Ok(None));
+        assert_eq!(parse("on"), Ok(Some(Setting::Stable)));
+        assert_eq!(parse("off"), Ok(Some(Setting::Off)));
+        assert_eq!(parse("on --rc"), Ok(Some(Setting::WithRc)));
+        assert_eq!(parse("--rc --home /x on"), Ok(Some(Setting::WithRc)));
+        for refused in ["--rc", "off --rc", "on --rc --rc", "on off", "rc"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
     }
 
     #[test]

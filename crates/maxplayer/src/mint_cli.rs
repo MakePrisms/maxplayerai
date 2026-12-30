@@ -304,8 +304,8 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 pub(crate) use wallet::{
     CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, Product, Relation, Source, VERSION,
     VersionNotice, fetch_verify_commit, fingerprint, installed_exe, is_newer, is_prerelease,
-    latest_release, maxplayer_update_notice, mint_is_older_than, probe_version, release_platform,
-    remove_stale_stages, shell_quote, stamp_after, version_notice,
+    latest_release, latest_release_or_rc, maxplayer_update_notice, mint_is_older_than,
+    probe_version, release_platform, remove_stale_stages, shell_quote, stamp_after, version_notice,
 };
 
 #[cfg(feature = "wallet")]
@@ -969,6 +969,10 @@ mod wallet {
     /// GitHub's latest non-pre-release release of this repo: the same answer `install.sh` uses.
     pub(super) const RELEASES_LATEST_URL: &str =
         "https://api.github.com/repos/MakePrisms/maxplayerai/releases/latest";
+    /// The newest releases of this repo, release candidates included. Ten, because every one carries
+    /// its notes and the reply is cut off at [`MAX_LATEST_BYTES`].
+    const RELEASES_URL: &str =
+        "https://api.github.com/repos/MakePrisms/maxplayerai/releases?per_page=10";
     /// Points the latest-release check elsewhere (`https://`, or `file://` to a JSON file in tests).
     pub(super) const RELEASES_LATEST_ENV: &str = "MAXPLAYER_RELEASES_LATEST_URL";
     /// The check never holds `maxplayer mint` or `doctor` up for longer than this.
@@ -1033,28 +1037,28 @@ mod wallet {
         if offline {
             return Latest::NotChecked("--offline".to_owned());
         }
+        ask_latest(RELEASES_LATEST_URL)
+    }
+
+    /// The newest release, stable or a release candidate: a stable release is newer than its own
+    /// candidates.
+    pub(crate) fn latest_release_or_rc() -> Latest {
+        ask_latest(RELEASES_URL)
+    }
+
+    fn ask_latest(default_url: &str) -> Latest {
         let url = match std::env::var(RELEASES_LATEST_ENV) {
             Ok(url) if !url.trim().is_empty() => url,
-            _ => match default_latest_url() {
-                Some(url) => url.to_owned(),
-                None => return Latest::NotChecked("no release source in unit tests".to_owned()),
-            },
+            // Unit-test builds never reach GitHub: without the variable there is no source at all.
+            _ if cfg!(test) => {
+                return Latest::NotChecked("no release source in unit tests".to_owned());
+            }
+            _ => default_url.to_owned(),
         };
         match fetch_latest(&url) {
             Ok(version) => Latest::Found(version),
             Err(why) => Latest::Failed(why),
         }
-    }
-
-    #[cfg(not(test))]
-    fn default_latest_url() -> Option<&'static str> {
-        Some(RELEASES_LATEST_URL)
-    }
-
-    /// Unit-test builds never reach GitHub: without the variable there is no source at all.
-    #[cfg(test)]
-    fn default_latest_url() -> Option<&'static str> {
-        None
     }
 
     /// The version in a `releases/latest` reply at `url`, waited for at most [`LATEST_TIMEOUT`]
@@ -1118,10 +1122,15 @@ mod wallet {
         parse_latest(&body)
     }
 
-    /// `tag_name` (`v` dropped) of a GitHub release reply, if it is a version.
+    /// `tag_name` (`v` dropped) of a GitHub release reply, if it is a version. Of a list of releases,
+    /// the newest one ([`newest_of`]).
     pub(super) fn parse_latest(body: &[u8]) -> Result<String, String> {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| "the reply is not JSON".to_owned())?;
+        if let Some(releases) = value.as_array() {
+            return newest_of(releases)
+                .ok_or_else(|| "the reply lists no maxplayer release".to_owned());
+        }
         let tag = value
             .get("tag_name")
             .and_then(|t| t.as_str())
@@ -1129,6 +1138,26 @@ mod wallet {
         let version = tag.strip_prefix('v').unwrap_or(tag);
         parse_version(version).ok_or_else(|| format!("tag {tag:?} is not a version"))?;
         Ok(version.to_owned())
+    }
+
+    /// The highest version in a list of releases: by version, because a list is in order of date.
+    /// Only `vX.Y.Z` and `vX.Y.Z-rcN` (or `-rc.N`, as older tags have it) count, so another tag or a
+    /// test pre-release is never installed.
+    fn newest_of(releases: &[serde_json::Value]) -> Option<String> {
+        let version = |release: &serde_json::Value| {
+            let version = release.get("tag_name")?.as_str()?.strip_prefix('v')?;
+            let parsed = parse_version(version)?;
+            // `parse_version` reads `rcN` as `rc.N`.
+            let candidate = parsed.pre.as_str().strip_prefix("rc.");
+            let listed = parsed.pre.is_empty()
+                || candidate.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            (listed && parsed.build.is_empty()).then(|| (parsed, version.to_owned()))
+        };
+        releases
+            .iter()
+            .filter_map(version)
+            .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+            .map(|(_, version)| version)
     }
 
     /// Reinstalling `maxplayer` by hand, for an install `maxplayer update` does not change.
@@ -3118,6 +3147,35 @@ mod tests {
             RELEASES_LATEST_URL,
             "https://api.github.com/repos/MakePrisms/maxplayerai/releases/latest"
         );
+    }
+
+    #[test]
+    fn the_newest_of_a_release_list_is_a_stable_release_or_a_release_candidate() {
+        let newest = |tags: &[&str]| {
+            let list: Vec<_> = tags
+                .iter()
+                .map(|tag| serde_json::json!({ "tag_name": tag }))
+                .collect();
+            parse_latest(serde_json::to_string(&list).unwrap().as_bytes())
+        };
+        let ok = |tags: &[&str]| newest(tags).unwrap();
+        // By version, not by position; rc10 is after rc9.
+        assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc10", "v0.8.6"]), "0.8.7-rc10");
+        assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc.10"]), "0.8.7-rc.10");
+        // The stable release follows its candidates, and the next candidate follows it.
+        assert_eq!(ok(&["v0.8.7-rc12", "v0.8.7"]), "0.8.7");
+        assert_eq!(ok(&["v0.8.7", "v0.8.8-rc1", "v0.8.7-rc12"]), "0.8.8-rc1");
+        // Neither a stable release nor a release candidate.
+        let others = [
+            "relay-v18",
+            "v0.9.0-test1",
+            "v0.9.0-rc",
+            "v0.9.0-rc1.2",
+            "v0.9.0+x",
+            "9.9.9",
+        ];
+        assert_eq!(ok(&[&others[..], &["v0.8.6"]].concat()), "0.8.6");
+        assert!(newest(&others).is_err() && newest(&[]).is_err());
     }
 
     #[test]
