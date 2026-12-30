@@ -35,7 +35,7 @@ mod session_reply;
 mod seller_failure;
 /// `get_job.settlement`: whether the daemon settles a delivery on its own, and where it stands.
 mod settlement;
-#[cfg(feature = "wallet")]
+/// The REJECT a buyer publishes when its review refuses a delivery for good (#961).
 mod review_reject;
 /// The swarm engine (docs/specs/swarm.md §7, §8): inert unless `[swarm] enabled = true`.
 mod swarm;

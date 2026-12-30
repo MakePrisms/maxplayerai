@@ -10,8 +10,10 @@
 //! - the other permanent input codes: they can be the buyer's or the reviewer's own fault;
 //! - an availability error or a throttle: a later review can still pass;
 //! - an inline answer: a REJECT names a commit, and an inline answer has none;
-//! - a private session job: the relay closes the session's repo on a REJECT, and a later `collect`
-//!   that passes would find a session it cannot continue.
+//! - a private review request over the message size limit: that measures the request (the task and
+//!   the job's signed events), not the delivered files, so it is no fault of the delivery;
+//! - a private job whose claim supports sessions: the relay closes the session's repo on a REJECT,
+//!   and a later `collect` that passes would find a session it cannot continue.
 //!
 //! It moves no money and no job state. The reservation is released by the usual rules, and an
 //! explicit `collect` still works: a later ACCEPT means the buyer changed its mind.
@@ -60,8 +62,19 @@ enum Outcome {
     Sent,
     /// The hold changed while this read the relay, so there is nothing to report.
     HoldChanged,
-    /// A private session job: see the module docs.
+    /// A private job that supports sessions: see the module docs.
     PrivateSession,
+}
+
+/// True when the relay would close a session's repo on a REJECT for this job. It decides that from
+/// the awarded CLAIM's `session` tag. The RESULT cannot tell: a session's first `done` result is
+/// byte-identical to a one-shot one. A public v2 job carries this evidence too, but its repo is not
+/// a private job repo, so a REJECT closes nothing.
+fn closes_a_session(evidence: &crate::private_content::evidence::PrivateEvidence) -> bool {
+    !crate::private_content::public_v2::is_public(&evidence.offer)
+        && crate::session::claim_supports_sessions(
+            &crate::job_lifecycle::event_to_draft(&evidence.claim).tags,
+        )
 }
 
 /// Present once the relay accepted the REJECT for this result, so a restart does not repeat it.
@@ -134,7 +147,11 @@ async fn send(
                 && r.commit_oid.as_deref() == Some(commit)
         })
         .ok_or("the refused result is not on the relay")?;
-    if result.private_evidence.is_some() && result.session != Default::default() {
+    if result
+        .private_evidence
+        .as_ref()
+        .is_some_and(closes_a_session)
+    {
         return Ok(Outcome::PrivateSession);
     }
     let mut draft =
@@ -155,6 +172,13 @@ async fn send(
         .map_err(|e| e.to_string())?
         .sign_with_keys(&keys)
         .map_err(|e| e.to_string())?;
+
+    // Wait for the write session here, not under the lock below, which `collect` and every other
+    // settle need: at boot the first write queues behind the relay sign-in. The publish keeps the
+    // relay actor's own bound, because giving up earlier would abandon a write that can still land.
+    if !context.relay.probe().await.map_err(|e| e.to_string())? {
+        return Err("the relay does not answer".into());
+    }
 
     // Serialize with `collect`: one that ran meanwhile may have passed the review and paid.
     let _guard = context.money_lock.lock().await;
@@ -228,6 +252,29 @@ mod tests {
         for state in ["policy_refused", "error", "pending"] {
             assert_eq!(reason(&status(state, &quoted)), None, "{state}");
         }
+    }
+
+    /// Only a private job whose CLAIM supports sessions is skipped. The result is left untouched
+    /// here: on turn 1 it looks the same with and without a session.
+    #[test]
+    fn only_a_private_session_claim_closes_a_session() {
+        use crate::private_content::{evidence, public_v2};
+        use nostr_sdk::prelude::{EventBuilder, Keys, Tag};
+        let with_session = |mut e: evidence::PrivateEvidence| {
+            let mut tags = e.claim.tags.to_vec();
+            tags.push(Tag::parse(["session", "1"]).unwrap());
+            e.claim = EventBuilder::new(e.claim.kind, "")
+                .tags(tags)
+                .sign_with_keys(&Keys::generate())
+                .unwrap();
+            e
+        };
+        let private = evidence::inline_fixture().0;
+        assert!(!closes_a_session(&private), "one-shot private");
+        assert!(closes_a_session(&with_session(private)), "private session");
+        let public = public_v2::tests::git_fixture("text/plain", "text/plain").0;
+        assert!(!closes_a_session(&public), "one-shot public");
+        assert!(!closes_a_session(&with_session(public)), "public session");
     }
 
     #[test]

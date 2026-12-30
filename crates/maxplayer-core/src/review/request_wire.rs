@@ -307,6 +307,11 @@ mod tests {
         assert!(error.contains("private message is"), "{error}");
         assert!(error.contains("limit 40960 bytes"), "{error}");
         assert!(super::super::permanent_error(&error));
+        // The request is too large, not the delivery: no code, so the buyer sends no REJECT.
+        #[cfg(feature = "wallet")]
+        {
+            assert_eq!(super::super::permanent_error_code(&error), None);
+        }
         assert!(!error.contains("xxxx"));
     }
     #[test]
