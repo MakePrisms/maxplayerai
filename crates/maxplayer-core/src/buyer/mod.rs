@@ -45,6 +45,7 @@ mod delivery_rpc;
 mod job_list;
 /// `get_seller`: what one seller announces about itself now.
 mod seller_lookup;
+pub use seller_lookup::LOOKUP_SECS as SELLER_LOOKUP_SECS;
 
 /// #574 platform-contract test that the client drops signature-invalid events at relay ingest.
 #[cfg(test)]
