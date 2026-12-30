@@ -229,10 +229,14 @@ adds `reply` — see *Session jobs* below; with `[swarm] enabled = true` it adds
    `amount_sats`), and once the awarded seller delivers the daemon **auto-settles** it (accept,
    verify, pay). So the normal flow is `post_job`, then `get_job` until
    `settlement.state` is `settled`.
+   Without MCP, `maxplayer job post <job.json>` posts the job that a JSON file describes, with the
+   same fields and rules, and prints the `job_id`. It spends money in the same way. Put a
+   `request_id` in the file, so that the same file never hires twice.
 2. **`get_job`** — read the offer, claims, and results. Use `wait_for: "claim"` or
    `wait_for: "result"` for a bounded long-poll (10 s at most). For a job that takes minutes, do not
    poll: run `maxplayer job watch <job_id>...` in the background. It prints one line per job when
    that job ends and exits when all have ended (`maxplayer job --help` lists outcomes and exit codes).
+   `maxplayer job show <job_id>` prints where one job stands now.
    Without a job id (a new session, lost context), `list_jobs` or `maxplayer job list` shows every
    job of this home that is still in work. Check it before you post the same job again.
 3. **`award_claim`** — the manual override of the daemon's auto-award: select a specific live claim

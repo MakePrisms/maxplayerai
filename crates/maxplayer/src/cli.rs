@@ -452,7 +452,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "wallet")]
     let _ = writeln!(
         out,
-        "  maxplayer job list [--json]   # buyer: every job of this home that is still in work\n  maxplayer job watch <job_id>... [--timeout-secs <n>] [--json]   # buyer: wait until every job has ended, print the outcomes, exit (`maxplayer job --help`)\n  maxplayer job seller <npub|hex> [--json]   # buyer: one seller's price, free seats and whether it can take a job now"
+        "  maxplayer job post <job.json> [--json]   # buyer: post the job a JSON file describes (spends money) and print its job id\n  maxplayer job show <job_id> [--json]   # buyer: where one job stands\n  maxplayer job list [--json]   # buyer: every job of this home that is still in work\n  maxplayer job watch <job_id>... [--timeout-secs <n>] [--json]   # buyer: wait until every job has ended, print the outcomes, exit (`maxplayer job --help`)\n  maxplayer job seller <npub|hex> [--json]   # buyer: one seller's price, free seats and whether it can take a job now"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -919,6 +919,10 @@ mod tests {
         cases.push(("sandbox-probe --help", "maxplayer sandbox-probe"));
         #[cfg(feature = "wallet")]
         cases.push(("job --help", "maxplayer job watch"));
+        #[cfg(feature = "wallet")]
+        cases.push(("job post --help", "maxplayer job post"));
+        #[cfg(feature = "wallet")]
+        cases.push(("job show --help", "maxplayer job show"));
         #[cfg(feature = "wallet")]
         cases.push(("job list --help", "maxplayer job list"));
         #[cfg(feature = "wallet")]
