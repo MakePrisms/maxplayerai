@@ -8,7 +8,8 @@
 //!   keeps pointing at it.
 //! - Only a NEWER stable release is installed. GitHub's `releases/latest` never names a pre-release,
 //!   and an rc build ahead of it is left alone.
-//! - An install another tool owns is not touched: npm and nix get the command to run instead.
+//! - A global npm install is updated through npm ([`crate::npm_install`]). An install another tool or
+//!   a project owns is not touched: it gets the command to run instead.
 //! - `maxplayer update auto on` makes this automatic ([`crate::auto_update`]).
 //! - Nothing is restarted. A running daemon keeps the old file's inode until the user restarts it.
 
@@ -18,11 +19,11 @@ use std::path::{Path, PathBuf};
 use maxplayer_core::home;
 
 use crate::mint_cli::{
-    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product,
-    RELEASE_DOWNLOAD_BASE, Source, VERSION, fetch_verify_commit, fingerprint, installed_exe,
-    latest_release, mint_is_older_than, release_platform, remove_stale_stages, shell_quote,
-    stamp_after,
+    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, Product, RELEASE_DOWNLOAD_BASE, Source,
+    VERSION, fetch_verify_commit, fingerprint, installed_exe, latest_release, mint_is_older_than,
+    release_platform, remove_stale_stages, shell_quote, stamp_after,
 };
+use crate::npm_install::{self, NpmInstall};
 
 const SUCCESS: i32 = 0;
 const USAGE_ERROR: i32 = 1;
@@ -46,7 +47,9 @@ fn write_usage(out: &mut dyn Write) {
          It restarts nothing: a running buyer daemon, seller daemon or `team watch` keeps the old\n\
          version until you restart it, and `maxplayer doctor` names each one that still does.\n\
          \n\
-         An npm or nix install is not changed; the command to update it is printed instead.\n\
+         A global npm install (`npm install -g maxplayer`) is updated by npm, to the same version.\n\
+         An npm install in a project, npx, pnpm, yarn, bun, Volta and nix are not changed: the way to\n\
+         update them is printed instead.\n\
          \n\
          auto: with `on`, newer stable releases are installed the same way (`auto_update` in\n\
          config.toml, off by default). A running buyer daemon, seller daemon or `team watch` checks\n\
@@ -55,7 +58,7 @@ fn write_usage(out: &mut dyn Write) {
          and the last check.\n\
          \n\
          --from: download from this release directory instead of\n\
-         \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://).\n\
+         \x20       {RELEASE_DOWNLOAD_BASE}/v<latest> (https:// or file://). Not for an npm install.\n\
          Exit codes: 0 updated or nothing to update, 1 usage error, 2 not updated (the message says\n\
          why; the installed binary is unchanged)."
     );
@@ -120,6 +123,13 @@ fn update(from: Option<Source>, out: &mut dyn Write, err: &mut dyn Write) -> Res
     let target = installed_exe()
         .map_err(|e| format!("could not find the file this maxplayer runs from: {e}"))?;
     let before = fingerprint(&target);
+    if from.is_some() && npm_install::find(&target).is_some() {
+        return Err(
+            "--from is not for an npm install: npm takes the release from its registry. \
+                    Nothing was changed."
+                .to_owned(),
+        );
+    }
 
     let latest = latest_release(false);
     let version = match &latest {
@@ -188,42 +198,11 @@ pub(crate) fn install_release(
     still_wanted: &dyn Fn() -> Result<(), String>,
     out: &mut dyn Write,
 ) -> Result<(String, Vec<String>), String> {
-    if let Some(how) = owned_by_another_tool(target) {
+    if let Some(how) = not_updatable(target) {
         return Err(format!(
             "maxplayer {version} is available (you have {installed}), but {how}. Nothing was changed."
         ));
     }
-    let platform = release_platform().ok_or_else(|| {
-        format!(
-            "no {BIN} release for {}-{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        )
-    })?;
-    let bin_dir = target
-        .parent()
-        .ok_or_else(|| format!("{} has no directory", target.display()))?;
-    // Before the download, not after it: the new file is staged next to the old one.
-    if !writable(bin_dir) {
-        return Err(format!(
-            "this user cannot write to {}, where maxplayer {installed} is installed; run `{} update` \
-             as the user who installed it. Nothing was changed.",
-            bin_dir.display(),
-            shell_quote(target)
-        ));
-    }
-
-    remove_stale_stages(bin_dir, BIN);
-    let source = match from {
-        Some(source) => source,
-        None => Source::parse(&format!("{RELEASE_DOWNLOAD_BASE}/v{version}"))?,
-    };
-    let product = Product {
-        bin: BIN,
-        version,
-        is_release: is_release_line,
-        expected: format!("`{BIN} {version} (<commit>)` release line"),
-    };
     let unchanged = || {
         still_wanted()?;
         if fingerprint(target) == before {
@@ -235,6 +214,32 @@ pub(crate) fn install_release(
                 target.display()
             ))
         }
+    };
+    if let Some(NpmInstall::Global(npm)) = npm_install::find(target) {
+        let _ = writeln!(out, "Installing {BIN} {version} with npm.");
+        npm.install(version, &unchanged)?;
+        return Ok((format!("{BIN} {version}"), Vec::new()));
+    }
+    let platform = release_platform().ok_or_else(|| {
+        format!(
+            "no {BIN} release for {}-{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        )
+    })?;
+    let bin_dir = target
+        .parent()
+        .ok_or_else(|| format!("{} has no directory", target.display()))?;
+    remove_stale_stages(bin_dir, BIN);
+    let source = match from {
+        Some(source) => source,
+        None => Source::parse(&format!("{RELEASE_DOWNLOAD_BASE}/v{version}"))?,
+    };
+    let product = Product {
+        bin: BIN,
+        version,
+        is_release: is_release_line,
+        expected: format!("`{BIN} {version} (<commit>)` release line"),
     };
     fetch_verify_commit(
         &product, &source, platform, bin_dir, target, true, &unchanged, out,
@@ -251,16 +256,36 @@ fn is_release_line(line: &str, version: &str) -> bool {
     stamp_after(line, &format!("{BIN} {version} ")) == Some("")
 }
 
-/// How to update an install whose files belong to another tool: replacing them behind its back
-/// would leave it describing a version that is no longer there (npm), or is not possible (nix).
+/// How to update an install whose files belong to another tool or to a project: replacing them
+/// behind its back would leave it describing a version that is no longer there.
 pub(crate) fn owned_by_another_tool(target: &Path) -> Option<String> {
-    match crate::report::payload::install_kind(target, false) {
-        "npm" => Some(format!("npm installed it: run `{NPM_UPDATE}`")),
-        "nix" => Some(format!(
+    if target.starts_with("/nix/store") {
+        return Some(format!(
             "nix installed it: update it there, or install the release with `{INSTALL_SH_UPDATE}`"
-        )),
-        _ => None,
+        ));
     }
+    match npm_install::find(target)? {
+        NpmInstall::Global(_) => None,
+        NpmInstall::Other(how) => Some(how),
+    }
+}
+
+/// Why this user's maxplayer cannot replace the install at `target`, and what to do instead.
+pub(crate) fn not_updatable(target: &Path) -> Option<String> {
+    if let Some(how) = owned_by_another_tool(target) {
+        return Some(how);
+    }
+    let dirs = match npm_install::find(target) {
+        Some(NpmInstall::Global(npm)) => npm.dirs(),
+        // The new file is staged next to the old one.
+        _ => target.parent().map(Path::to_owned).into_iter().collect(),
+    };
+    let dir = dirs.into_iter().find(|dir| !writable(dir))?;
+    Some(format!(
+        "this user cannot write to {}: run `{} update` as the user who installed it",
+        dir.display(),
+        shell_quote(target)
+    ))
 }
 
 fn writable(dir: &Path) -> bool {
@@ -320,12 +345,18 @@ mod tests {
     }
 
     #[test]
-    fn npm_and_nix_installs_are_left_to_their_tool() {
+    fn an_install_is_left_to_the_tool_or_project_that_owns_it() {
         let how = |path: &str| owned_by_another_tool(Path::new(path));
-        let npm = how(
-            "/usr/lib/node_modules/maxplayer/node_modules/@maxplayer/cli-linux-x64/bin/maxplayer",
+        let payload = "node_modules/@maxplayerai/linux-x64/bin/maxplayer";
+        assert_eq!(
+            how(&format!("/usr/lib/node_modules/maxplayer/{payload}")),
+            None
         );
-        assert!(npm.unwrap().contains(NPM_UPDATE));
+        assert!(
+            how(&format!("/home/a/app/{payload}"))
+                .unwrap()
+                .contains("the project in /home/a/app")
+        );
         assert!(
             how("/nix/store/abc-maxplayer/bin/maxplayer")
                 .unwrap()

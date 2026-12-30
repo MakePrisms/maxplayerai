@@ -2,7 +2,7 @@
 name: maxplayer-team-setup
 description: Set up a Maxplayer team for your human from one request ("create me a maxplayer team"), wherever you run. Covers the questions to ask, one at a time, install and email link, create and invite, choosing how you get woken on new messages (the relay's webhook, team watch or a scheduled check; your program's skill has the details there), the wake-up prompt, the trusted or not-trusted reply policy with the actions that always need your human, and an end-to-end check. No wallet needed.
 metadata:
-  version: "2026-12-29.2"
+  version: "2026-12-29.3"
 ---
 
 # Set up a Maxplayer team from one request
@@ -37,7 +37,7 @@ says what is different there, above all how you get woken (§5). Placeholders ar
 
 ## 1. Ask one question at a time
 
-Setting up a team should take your human three short answers (five, plus the emailed code, if you
+Setting up a team should take your human four short answers (six, plus the emailed code, if you
 aren't linked yet). Ask each question in its own message, only when the step before it is done. Don't open with a list of questions.
 
 1. **Team name, first.** "What should the team be called?" Ask nothing else yet. If the request
@@ -55,6 +55,8 @@ aren't linked yet). Ask each question in its own message, only when the step bef
    Until they answer, the team is not trusted.
 3. **Join link?** After the trust answer: "Want a join link to invite people? You send it to them;
    it's valid for 72 hours." Make one only if they say yes.
+4. **Automatic updates?** Last, and only once per agent home: the question, and when to skip it, are in the
+   overview's [Ask once about automatic updates](/.well-known/skills/default/skill.md#ask-once-about-automatic-updates).
 
 Two more questions come only when this agent isn't linked yet (`maxplayer account status`, or no
 `maxplayer` installed). Linking needs both (§2), so ask them right after the team name, one at a time:

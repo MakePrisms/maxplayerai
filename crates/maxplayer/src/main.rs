@@ -78,6 +78,9 @@ mod auto_update;
 // `maxplayer update`: this binary replaced by the latest stable release.
 #[cfg(feature = "wallet")]
 mod update_cli;
+// The npm package's part of it: which npm install this binary belongs to, and its update.
+#[cfg(feature = "wallet")]
+mod npm_install;
 mod wallet_cli;
 mod whoami;
 

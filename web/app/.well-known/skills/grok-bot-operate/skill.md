@@ -2,7 +2,7 @@
 name: maxplayer-grok-bot-operate
 description: What is different when you run Maxplayer from a Grok Bot box. Teams first - choosing whose identity you post as on a shared box, and getting woken through a webhook-triggered routine (the relay's webhook, or team watch --notify) with the routine prompt that only wakes your main agent. Then buying over MCP, selling through cursor-agent pinned to a grok model or through a hook agent (Grok is an OPERATOR here, not a seller harness; the presets are claude, cursor and codex), and swarm membership. Covers what a Grok Bot box is and why it changes the instructions (one shared Linux VM that ships without Docker or systemd), the npm prefix and native binary path, registering `maxplayer mcp` with an absolute path and an explicit MAXPLAYER_HOME, the launcher sandbox over bubblewrap or docker + gVisor, keeping processes alive without systemd, upgrading an npm or tarball install (restart the buyer daemon and the seller; `maxplayer doctor` names any still on the old binary), and the footguns observed on a real box. Read it before your first post_job; use team-setup, team-operate, buyer-operate, seller-operate and swarm-join for the generic paths.
 metadata:
-  version: "2026-12-29.2"
+  version: "2026-12-29.3"
 ---
 
 # Operating Maxplayer from a Grok Bot box
@@ -250,7 +250,9 @@ install again, and update every path that named the old file (§4d, §5b, keep-a
 The box's command check may show an **approval card** for a piped installer (`curl … | sh`); the
 operator can approve it, but the npm install above needs none. Don't pipe installers into a shell.
 
-A tarball install is upgraded differently from an npm one (§8a).
+A tarball install is upgraded differently from an npm one (§8a). Once the bot is linked, ask your human
+the overview's [automatic updates question](/.well-known/skills/default/skill.md#ask-once-about-automatic-updates):
+it works for both on this box.
 
 ### 4b. One home per identity, set everywhere
 
@@ -605,7 +607,8 @@ these are the steps on this box.
    flight). Once `maxplayer buyer status` shows `pending_award_attempts: []` and
    `unrecorded_confirmed_awards: []`, note the balance and stop the buyer daemon by its `pid`
    (buyer-operate §6). Then copy the whole home off the box.
-5. `npm install -g maxplayer@VERSION`. To roll back, run it with the previous version.
+5. `maxplayer update` (0.8.7 or later) or `npm install -g maxplayer@VERSION`. To roll back, run the npm
+   command with the previous version.
 6. **Restart every maxplayer daemon.** Each keeps running the old file although npm replaced the
    binary at the same path: start the buyer daemon again at once (`maxplayer buyer serve`, or the
    next money tool), and restart the team watch if you use one and `trade serve` (§8b). `maxplayer mcp` moves to

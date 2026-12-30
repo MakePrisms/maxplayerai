@@ -8,7 +8,8 @@
 //!   They start a process that outlives them and never wait for it ([`check_in_background`]).
 //!
 //! The setting is read again before every check, so turning it off needs no restart. A release is
-//! trusted the way `maxplayer update` trusts it: HTTPS to GitHub and the release's own SHA256SUMS.
+//! trusted the way `maxplayer update` trusts it: HTTPS to GitHub and the release's own SHA256SUMS, or
+//! the npm registry for a global npm install.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -49,9 +50,8 @@ const STATE_FILE: &str = "auto-update.json";
 const LOCK_FILE: &str = "auto-update.lock";
 
 /// Why this configuration cannot be updated automatically: the `maxplayer` in an image the user
-/// chose stays as it is, and a newer one on the host may not work with it. `doctor` fails on this
-/// (which stops `seller serve`), and the updater refuses it too, because `--skip-doctor` or a later
-/// config change gets past doctor.
+/// chose stays as it is, and a newer one on the host may not work with it. The updater refuses it too,
+/// because `--skip-doctor` or a later config change gets past doctor.
 pub(crate) fn conflict(config: &MaxplayerConfig) -> Option<String> {
     let image = config.sandbox.as_ref()?.custom_image()?;
     Some(format!(
@@ -60,8 +60,26 @@ pub(crate) fn conflict(config: &MaxplayerConfig) -> Option<String> {
     ))
 }
 
-pub(crate) const CONFLICT_FIX: &str = "run `maxplayer update auto off` and update maxplayer and the image together, or remove `image` \
+const CONFLICT_FIX: &str = "run `maxplayer update auto off` and update maxplayer and the image together, or remove `image` \
      from [sandbox] to use the image that matches each release";
+
+/// Why automatic updates cannot work for this home or this install, and what to do. Nobody should
+/// believe that they are on when they are not, so `doctor` fails on this (which stops `seller serve`)
+/// and `update auto on` refuses it.
+pub(crate) fn unusable(config: &MaxplayerConfig) -> Option<(String, &'static str)> {
+    if let Some(why) = conflict(config) {
+        return Some((why, CONFLICT_FIX));
+    }
+    let how = match installed_exe() {
+        Ok(target) => crate::update_cli::not_updatable(&target)?,
+        Err(error) => format!("could not find the file this maxplayer runs from: {error}"),
+    };
+    Some((
+        format!("this install does not update itself: {how}"),
+        "run `maxplayer update auto off`, or use an install that updates itself (install.sh, or \
+         `npm install -g maxplayer`)",
+    ))
+}
 
 /// Start the updater of a daemon that serves `home`. It runs whether or not the setting is on, so
 /// turning it on needs no restart either.
@@ -378,12 +396,9 @@ fn command_inner(
     }
     let mut home = home::bootstrap(&root).map_err(|e| e.to_string())?;
     if set == Some(true)
-        && let Some(why) = conflict(&home.config)
+        && let Some((why, _)) = unusable(&home.config)
     {
-        return Err(format!(
-            "automatic updates were not turned on: {why}. Remove `image` from [sandbox] first, or \
-             keep updating maxplayer and the image together."
-        ));
+        return Err(format!("automatic updates were not turned on: {why}."));
     }
     if let Some(on) = set {
         home::save_config(&mut home, |config| config.auto_update = on)
@@ -398,25 +413,20 @@ fn command_inner(
         );
     }
     if on {
-        if let Some(why) = conflict(&home.config) {
-            let _ = writeln!(out, "Refused on this home: {why}; {CONFLICT_FIX}.");
+        if let Some((why, fix)) = unusable(&home.config) {
+            let _ = writeln!(out, "They cannot work here: {why}; {fix}.");
         }
         if set.is_some() {
             let _ = writeln!(
                 out,
-                "Newer stable releases are installed over this binary, checked against the \
-                 release's SHA256SUMS (releases are not signed yet). A running buyer daemon, seller \
+                "Newer stable releases are installed over this one: a global npm install through npm, \
+                 any other checked against the release's SHA256SUMS (releases are not signed yet). A \
+                 running buyer daemon, seller \
                  daemon or `maxplayer team watch` checks every 6 hours. Without one, `maxplayer team \
                  inbox` and `team send` start the check in the background. Nothing is restarted: a \
                  daemon runs the new version after its next restart. Restart a daemon that an older \
                  maxplayer started, so that it reads this setting."
             );
-        }
-        if let Some(how) = installed_exe()
-            .ok()
-            .and_then(|exe| crate::update_cli::owned_by_another_tool(&exe))
-        {
-            let _ = writeln!(out, "This install is only told about new releases: {how}.");
         }
     }
     if set.is_none() {

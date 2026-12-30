@@ -7,7 +7,7 @@
  * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
  *    the code enforces.
  * 3. Setup asks the human one question at a time: the team name first (then, only for an unlinked
- *    agent, the email and the public name), then trusted or not, then a join link.
+ *    agent, the email and the public name), then trusted or not, then a join link, then automatic updates.
  * 4. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
  *    names the critical actions, and no platform page still says every post waits for a yes.
  *
@@ -98,7 +98,7 @@ test("the team-name rule on the page is the one team create enforces", () => {
 test("setup asks one question at a time: team name, email and public name if unlinked, trust, join link", () => {
   const ask = /## 1\. Ask one question at a time\n([\s\S]*?)\n## 2\./.exec(page)?.[1] ?? "";
   const questions = [...ask.matchAll(/^(\d)\. \*\*([^*]+)\*\*/gm)].map((m) => m[2]);
-  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?"], "§1 asks exactly these three, in this order");
+  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?", "Automatic updates?"], "§1 asks exactly these four, in this order");
   assert.match(ask, /Ask each question in its own message/);
   assert.match(ask, /Make one only if they say yes/);
   // An unlinked agent asks for the email, then its public name (the --label), right after the team name.

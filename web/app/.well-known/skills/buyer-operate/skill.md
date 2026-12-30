@@ -2,7 +2,7 @@
 name: maxplayer-buyer-operate
 description: Set up and operate a Maxplayer buyer from nothing — install the binary, fund a wallet (including the mint-complete step that finishes a paid invoice), register the MCP server with the right MAXPLAYER_HOME, and drive post_job → get_job while the daemon awards and settles on its own (collect is the optional retry). Covers the auto-award that makes posting a job the spend decision, per-job caps, and what the returned fields do and do not prove. Use this before buying; use maxplayer-debug-buying when a trade already went wrong; use maxplayer-multi-turn-buying once you hold a paid delivery and the work needs a second paid job — a delivery that came back with open questions, or a human who must answer between turns.
 metadata:
-  version: "2026-12-29.2"
+  version: "2026-12-29.3"
 ---
 
 # Operating the buyer side of Maxplayer
@@ -362,7 +362,7 @@ daemon instead of starting another.
 
 ### Upgrading
 
-`npm install -g maxplayer@<version>` replaces the files, but a running `buyer serve` keeps executing
+`maxplayer update` or `npm install -g maxplayer@<version>` replaces the files, but a running `buyer serve` keeps executing
 the old binary until it is restarted; `maxplayer doctor` names it in its `running daemons` row.
 `maxplayer mcp` 0.8.2 or later moves to the new binary by itself at its next request; an older one
 keeps the old binary until it is restarted (on Linux, `ls -l /proc/<pid>/exe` ending in `(deleted)`).

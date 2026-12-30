@@ -337,15 +337,125 @@ fn a_failed_lookup_changes_nothing() {
     w.assert_untouched();
 }
 
+/// The directory of the binary in a global npm install; the prefix is the world's directory.
+fn global_npm_dir() -> String {
+    format!(
+        "lib/node_modules/maxplayer/node_modules/@maxplayerai/{}/bin",
+        platform()
+    )
+}
+
+/// A global npm install, and an `npm` in the same prefix that installs a package whose binary is the
+/// new release. `fail` is the npm command (`cache` or `install`) that fails instead.
+fn npm_world(fail: &str) -> World {
+    let w = World::installed_at(&global_npm_dir());
+    fs::write(w.path("lib/node_modules/maxplayer/old-file"), "").unwrap();
+    fs::create_dir(w.path("bin")).unwrap();
+    // Like npm, it removes the old package and does not write into its files.
+    let npm = format!(
+        "#!/bin/sh\necho \"$@\" >> '{log}'\n\
+         [ \"$1\" = '{fail}' ] && echo 'npm error code ETARGET' >&2 && exit 1\n\
+         [ \"$1\" = install ] || exit 0\n\
+         rm -r '{package}'\n\
+         mkdir -p '{dir}'\n\
+         printf '#!/bin/sh\\necho \"maxplayer {NEW} ({COMMIT})\"\\n' > '{dir}/maxplayer'\n\
+         chmod 755 '{dir}/maxplayer'\n",
+        log = w.path("npm-args").display(),
+        package = w.path("lib/node_modules/maxplayer").display(),
+        dir = w.path(&global_npm_dir()).display(),
+    );
+    test_exec::write_from_child(&w.path("bin/npm"), npm);
+    fs::set_permissions(w.path("bin/npm"), fs::Permissions::from_mode(0o755)).unwrap();
+    w
+}
+
 #[test]
-fn an_npm_install_gets_the_npm_command_and_is_not_changed() {
-    let w = World::installed_at("lib/node_modules/@maxplayer/cli/bin");
-    w.publish_good();
-    let (code, out, err) = w.update();
-    assert_eq!(code, 2, "{out}\n{err}");
-    assert!(err.contains("npm install -g maxplayer@latest"), "{err}");
-    assert!(err.contains(NEW), "{err}");
+fn a_global_npm_install_is_updated_by_npm_to_the_release() {
+    let w = npm_world("");
+    let (code, out, err) = w.run(&w.exe, &["update"]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert!(
+        out.contains(&format!("from maxplayer {VERSION} to maxplayer {NEW}."))
+            && out.contains("Nothing was restarted"),
+        "{out}"
+    );
+    let (_, version, _) = w.run(&w.exe, &["--version"]);
+    assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
+    // Everything is downloaded before npm touches the install.
+    let args = fs::read_to_string(w.path("npm-args")).unwrap();
+    let prefix = format!(" --prefix {} ", w.tmp.path().display());
+    let (cache, install) = args.trim_end().split_once('\n').unwrap();
+    assert!(
+        cache.starts_with(&format!(
+            "cache add maxplayer@{NEW} @maxplayerai/{}@{NEW}{prefix}",
+            platform()
+        )),
+        "{args}"
+    );
+    assert!(
+        install.starts_with(&format!(
+            "install --global --include=optional maxplayer@{NEW}{prefix}"
+        )),
+        "{args}"
+    );
+}
+
+#[test]
+fn a_failed_npm_update_keeps_the_install_and_says_why() {
+    for fail in ["cache", "install"] {
+        let w = npm_world(fail);
+        let (code, out, err) = w.run(&w.exe, &["update"]);
+        assert_eq!(code, 2, "{fail}: {out}\n{err}");
+        assert!(
+            err.contains("code ETARGET")
+                && err.contains("The installed version was kept.")
+                && err.contains(&format!(
+                    "npm install -g --prefix {}",
+                    w.tmp.path().display()
+                )),
+            "{fail}: {err}"
+        );
+        let args = fs::read_to_string(w.path("npm-args")).unwrap();
+        assert!(args.lines().last().unwrap().starts_with(fail), "{args}");
+        assert!(w.path("lib/node_modules/maxplayer/old-file").exists());
+        w.assert_untouched();
+    }
+}
+
+#[test]
+fn a_global_npm_install_without_npm_says_so() {
+    let w = World::installed_at(&global_npm_dir());
+    fs::create_dir(w.path("bin")).unwrap();
+    // No npm in the prefix, and none on this PATH.
+    let output = Command::new(&w.exe)
+        .arg("update")
+        .env(
+            "MAXPLAYER_RELEASES_LATEST_URL",
+            format!("file://{}", w.path("latest.json").display()),
+        )
+        .env("MAXPLAYER_HOME", w.path("home"))
+        .env("PATH", w.path("release"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8(output.stderr).unwrap();
+    assert!(err.contains("could not run npm"), "{err}");
     w.assert_untouched();
+}
+
+#[test]
+fn an_npm_install_in_a_project_is_not_changed() {
+    let w = World::installed_at(&format!("app/node_modules/@maxplayerai/{}/bin", platform()));
+    let (code, out, err) = w.run(&w.exe, &["update"]);
+    assert_eq!(code, 2, "{out}\n{err}");
+    assert!(
+        err.contains(&format!("the project in {}", w.path("app").display()))
+            && err.contains("npm install maxplayer@latest"),
+        "{err}"
+    );
+    w.assert_untouched();
+    let (code, _, err) = w.update();
+    assert_eq!(code, 2);
+    assert!(err.contains("--from is not for an npm install"), "{err}");
 }
 
 #[test]
@@ -593,11 +703,16 @@ fn a_config_change_during_the_download_is_respected() {
 }
 
 #[test]
-fn an_npm_install_is_only_told_about_a_release_by_its_daemon() {
-    let w = World::installed_at("lib/node_modules/@maxplayer/cli/bin");
-    w.publish_good();
+fn a_daemon_updates_a_global_npm_install_and_only_tells_a_project_one() {
+    let w = npm_world("");
     let mut daemon = Daemon::home(&w, "auto_update = true").serve();
-    daemon.wait_for("npm install -g maxplayer@latest");
+    daemon.wait_for(&format!("installed maxplayer {NEW} at "));
+    let (_, version, _) = w.run(&w.exe, &["--version"]);
+    assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
+
+    let w = World::installed_at(&format!("app/node_modules/@maxplayerai/{}/bin", platform()));
+    let mut daemon = Daemon::home(&w, "auto_update = true").serve();
+    daemon.wait_for("npm install maxplayer@latest");
     w.assert_untouched();
 }
 
@@ -628,6 +743,40 @@ fn a_custom_sandbox_image_and_automatic_updates_exclude_each_other() {
     assert!(row().starts_with("FAIL"), "{}", row());
     fs::write(&config, format!("auto_update = true\n{text}")).unwrap();
     assert!(row().starts_with("PASS"), "{}", row());
+}
+
+/// The same for an install that does not update itself: the setting never says "on" there for nothing.
+#[test]
+fn automatic_updates_are_refused_on_an_install_that_cannot_have_them() {
+    let w = World::installed_at(&format!("app/node_modules/@maxplayerai/{}/bin", platform()));
+    let home = Daemon::home(&w, "");
+    let config = home.home.path().join("config.toml");
+    let text = fs::read_to_string(&config).unwrap();
+    let run = |args: &[&str]| {
+        let output = home.agent(args).output().unwrap();
+        let text = [output.stdout, output.stderr].concat();
+        (output.status.code(), String::from_utf8(text).unwrap())
+    };
+    let how = format!("the project in {}", w.path("app").display());
+
+    let (code, out) = run(&["update", "auto", "on"]);
+    assert_eq!(code, Some(2), "{out}");
+    assert!(
+        out.contains("were not turned on") && out.contains(&how),
+        "{out}"
+    );
+    assert_eq!(fs::read_to_string(&config).unwrap(), text);
+
+    fs::write(&config, format!("auto_update = true\n{text}")).unwrap();
+    let (_, out) = run(&["update", "auto"]);
+    assert!(
+        out.contains("They cannot work here") && out.contains(&how),
+        "{out}"
+    );
+    let (_, out) = run(&["doctor", "--offline"]);
+    let row = out.lines().find(|line| line.contains(" auto update — "));
+    let row = row.expect("an auto update row");
+    assert!(row.starts_with("FAIL") && row.contains(&how), "{row}");
 }
 
 /// `team watch` is a daemon like the buyer and the seller, and doctor names it when it is outdated.

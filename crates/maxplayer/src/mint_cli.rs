@@ -302,10 +302,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 #[cfg(feature = "wallet")]
 pub(crate) use wallet::{
-    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, NPM_UPDATE, Product, Relation, Source,
-    VERSION, VersionNotice, fetch_verify_commit, fingerprint, installed_exe, is_newer,
-    is_prerelease, latest_release, maxplayer_update_notice, mint_is_older_than, probe_version,
-    release_platform, remove_stale_stages, shell_quote, stamp_after, version_notice,
+    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, Product, Relation, Source, VERSION,
+    VersionNotice, fetch_verify_commit, fingerprint, installed_exe, is_newer, is_prerelease,
+    latest_release, maxplayer_update_notice, mint_is_older_than, probe_version, release_platform,
+    remove_stale_stages, shell_quote, stamp_after, version_notice,
 };
 
 #[cfg(feature = "wallet")]
@@ -1133,25 +1133,21 @@ mod wallet {
 
     /// Reinstalling `maxplayer` by hand, for an install `maxplayer update` does not change.
     pub(crate) const INSTALL_SH_UPDATE: &str = "curl -fsSL https://github.com/MakePrisms/maxplayerai/releases/latest/download/install.sh | sh";
-    pub(crate) const NPM_UPDATE: &str = "npm install -g maxplayer@latest";
 
     /// The file this process runs from, symlinks resolved: where it really is says who installed it.
     pub(crate) fn installed_exe() -> io::Result<PathBuf> {
         std::env::current_exe().and_then(fs::canonicalize)
     }
 
-    /// What to update `maxplayer` itself with. npm and nix own their files, and `maxplayer update`
-    /// refuses to change those installs, so it is named only where it works.
+    /// How to update `maxplayer` itself. `maxplayer update` refuses to change an install that another
+    /// tool or a project owns, so it is named only where it works.
     fn maxplayer_update_hint() -> String {
         update_hint_for(&installed_exe().unwrap_or_default())
     }
 
     pub(super) fn update_hint_for(exe: &Path) -> String {
-        match crate::report::payload::install_kind(exe, false) {
-            "npm" => format!("`{NPM_UPDATE}`"),
-            "nix" => "nix".to_owned(),
-            _ => "`maxplayer update`".to_owned(),
-        }
+        crate::update_cli::owned_by_another_tool(exe)
+            .unwrap_or_else(|| "update it with `maxplayer update`".to_owned())
     }
 
     /// (b) A newer `maxplayer` is released: a general notice about maxplayer itself. It is the
@@ -1160,7 +1156,7 @@ mod wallet {
     pub(crate) fn maxplayer_update_notice(latest: &Latest) -> Option<String> {
         latest.newer().map(|newer| {
             format!(
-                "maxplayer {newer} is available (you have {VERSION}); update it with {}",
+                "maxplayer {newer} is available (you have {VERSION}); {}",
                 maxplayer_update_hint()
             )
         })
@@ -3202,12 +3198,15 @@ mod tests {
         );
         // Only what works for this install is named.
         let hint = |exe: &str| wallet::update_hint_for(Path::new(exe));
-        assert_eq!(hint("/home/a/.local/bin/maxplayer"), "`maxplayer update`");
-        assert_eq!(hint("/nix/store/abc-maxplayer/bin/maxplayer"), "nix");
-        assert_eq!(
-            hint("/usr/lib/node_modules/@maxplayer/cli-linux-x64/bin/maxplayer"),
-            "`npm install -g maxplayer@latest`"
-        );
+        let payload = "node_modules/@maxplayerai/linux-x64/bin/maxplayer";
+        for exe in [
+            "/home/a/.local/bin/maxplayer".to_owned(),
+            format!("/usr/lib/node_modules/maxplayer/{payload}"),
+        ] {
+            assert_eq!(hint(&exe), "update it with `maxplayer update`");
+        }
+        assert!(hint("/nix/store/abc-maxplayer/bin/maxplayer").starts_with("nix installed it"));
+        assert!(hint(&format!("/home/a/app/{payload}")).contains("project in /home/a/app"));
         // The `latest:` wording: a pre-release ahead of the latest stable says so, never "is newer"
         // (rc-testing: `maxplayer 0.7.3 (this maxplayer, 0.8.0-rc1, is newer)` read like an update).
         let stable = Latest::Found("0.7.3".into());
