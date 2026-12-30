@@ -33,6 +33,12 @@ const HOLD_SECS: u64 = 130;
 /// How long a job may stay unreadable before the watch gives up. Exiting wakes the caller; a watch
 /// that can read nothing and stays silent would not.
 const UNREADABLE_SECS: u64 = 600;
+/// Both limits above also need this many reads in a row: with several jobs and slow reads, two reads
+/// of one job can be further apart than the limit itself.
+const MIN_READS: u32 = 3;
+/// How long after the deadline an award that is signed but not confirmed may stay open before it is
+/// reported. The daemon keeps looking for it on the relay for days, and the caller has to hear of it.
+const UNCONFIRMED_AWARD_SECS: u64 = 900;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Opts {
@@ -54,6 +60,8 @@ enum Outcome {
     Released,
     /// No seller was awarded and the daemon no longer tries.
     NotAwarded,
+    /// The funds are still held for an award that the daemon could not confirm on the relay.
+    AwardUnconfirmed,
     /// Awarded without a reservation, and nothing arrived by the deadline.
     NotDelivered,
     /// The relay refused the offer.
@@ -70,6 +78,7 @@ impl Outcome {
             Self::CollectRequired => "collect_required",
             Self::Released => "released",
             Self::NotAwarded => "not_awarded",
+            Self::AwardUnconfirmed => "award_unconfirmed",
             Self::NotDelivered => "not_delivered",
             Self::PublishRefused => "publish_refused",
             Self::NotFound => "not_found",
@@ -86,6 +95,9 @@ impl Outcome {
             }
             Self::Released => "ended without a payable delivery; nothing was paid",
             Self::NotAwarded => "no seller was awarded; nothing was paid",
+            Self::AwardUnconfirmed => {
+                "the deadline passed and the daemon could not confirm the award on the relay; the funds stay held while it keeps looking"
+            }
             Self::NotDelivered => "the seller did not deliver in time",
             Self::PublishRefused => "the relay refused the offer; post the job again",
             Self::NotFound => "the relay has no job with this id",
@@ -108,9 +120,11 @@ enum Verdict {
 fn classify(view: &Value, now: u64) -> Verdict {
     let settlement = &view["settlement"];
     let turn = settlement["turn"].as_u64().unwrap_or(1);
-    let past_deadline = view["offer"]["deadline_unix"]
-        .as_u64()
-        .is_some_and(|at| at > 0 && now > at);
+    let past_deadline_by = |secs: u64| {
+        view["offer"]["deadline_unix"]
+            .as_u64()
+            .is_some_and(|at| at > 0 && now > at.saturating_add(secs))
+    };
     match settlement["state"].as_str().unwrap_or_default() {
         "settled" => Verdict::Ended(Outcome::Settled),
         "collect_required" => Verdict::Ended(Outcome::CollectRequired),
@@ -125,7 +139,7 @@ fn classify(view: &Value, now: u64) -> Verdict {
         }
         // The daemon releases a reserved job that missed its deadline, which ends the wait. Without
         // a reservation there is nothing to release, so the deadline has to end it here.
-        "awaiting_delivery" if settlement["mode"] == "manual" && past_deadline => {
+        "awaiting_delivery" if settlement["mode"] == "manual" && past_deadline_by(0) => {
             Verdict::Held(Outcome::NotDelivered)
         }
         "none" => {
@@ -135,7 +149,14 @@ fn classify(view: &Value, now: u64) -> Verdict {
                 Verdict::Ended(Outcome::Released)
             } else if view["reservation_state"] == "released" {
                 Verdict::Held(Outcome::Released)
-            } else if view["auto_award_state"] == "parked" || past_deadline {
+            } else if view["reservation_state"] == "reserved" {
+                // An award is under way: signed, its funds held, not yet confirmed as public.
+                if past_deadline_by(UNCONFIRMED_AWARD_SECS) {
+                    Verdict::Held(Outcome::AwardUnconfirmed)
+                } else {
+                    Verdict::Waiting
+                }
+            } else if view["auto_award_state"] == "parked" || past_deadline_by(0) {
                 Verdict::Held(Outcome::NotAwarded)
             } else if view["offer"].is_null() && view["read_confirmed"] == true {
                 Verdict::Held(Outcome::NotFound)
@@ -147,13 +168,38 @@ fn classify(view: &Value, now: u64) -> Verdict {
     }
 }
 
+/// An unbroken run of equal reads of one job.
+#[derive(Clone, Copy)]
+struct Run {
+    since: u64,
+    reads: u32,
+}
+
+impl Run {
+    /// The run with one more read at `now`; `None` starts a new one.
+    fn extend(run: Option<Self>, now: u64) -> Self {
+        let run = run.unwrap_or(Self {
+            since: now,
+            reads: 0,
+        });
+        Self {
+            reads: run.reads.saturating_add(1),
+            ..run
+        }
+    }
+
+    fn lasted(self, now: u64, secs: u64) -> bool {
+        self.reads >= MIN_READS && now.saturating_sub(self.since) >= secs
+    }
+}
+
 /// One job being watched.
 struct Watched {
     job_id: String,
-    /// The held outcome and when it was first seen.
-    held: Option<(Outcome, u64)>,
-    /// When the current run of failed reads began.
-    unreadable_since: Option<u64>,
+    /// The held outcome and the reads that agreed on it.
+    held: Option<(Outcome, Run)>,
+    /// The current run of failed reads.
+    unreadable: Option<Run>,
     /// The last state read, for the timeout line.
     last_state: Option<String>,
     done: bool,
@@ -161,7 +207,8 @@ struct Watched {
 
 /// The watch loop's contact with the world, so tests drive it without a daemon or a real clock.
 trait World {
-    fn read(&mut self, job_id: &str) -> Result<Value, String>;
+    /// One `get_job` view; an error when none came within `limit`.
+    fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String>;
     /// Seconds since the Unix epoch.
     fn now(&mut self) -> u64;
     fn sleep(&mut self, pause: Duration);
@@ -174,7 +221,7 @@ fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn 
             jobs.push(Watched {
                 job_id: job_id.clone(),
                 held: None,
-                unreadable_since: None,
+                unreadable: None,
                 last_state: None,
                 done: false,
             });
@@ -183,42 +230,55 @@ fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn 
     let timeout_at = opts
         .timeout_secs
         .map(|secs| world.now().saturating_add(secs));
+    // The time left before the timeout; without a timeout, always more than any limit used here.
+    let left = |world: &mut dyn World| {
+        timeout_at.map_or(Duration::MAX, |at| {
+            Duration::from_secs(at.saturating_sub(world.now()))
+        })
+    };
     let mut code = SUCCESS;
     loop {
         for job in jobs.iter_mut().filter(|job| !job.done) {
-            // A null `settlement` means the daemon could not read its ledger: nothing was learned.
-            let read = world.read(&job.job_id).and_then(|view| {
-                if view["settlement"].is_object() {
+            let limit = READ_TIMEOUT.min(left(world));
+            if limit.is_zero() {
+                break;
+            }
+            // A null `settlement` or an unread award row means the daemon could not read its own
+            // ledger: the view would show "no award" for a job that has one.
+            let read = world.read(&job.job_id, limit).and_then(|view| {
+                if view["settlement"].is_object() && view["award_read_confirmed"] != false {
                     Ok(view)
                 } else {
-                    Err("the buyer daemon could not read its reservation ledger".to_owned())
+                    Err("the buyer daemon could not read its own ledger".to_owned())
                 }
             });
             let now = world.now();
             let view = match read {
                 Ok(view) => view,
                 Err(error) => {
-                    let since = *job.unreadable_since.get_or_insert_with(|| {
+                    if job.unreadable.is_none() {
                         let _ = writeln!(
                             err,
                             "{}: could not read the job, will try again: {error}",
                             job.job_id
                         );
-                        now
-                    });
-                    if now.saturating_sub(since) >= UNREADABLE_SECS {
+                    }
+                    let run = Run::extend(job.unreadable, now);
+                    job.unreadable = Some(run);
+                    if run.lasted(now, UNREADABLE_SECS) {
                         let _ = writeln!(
                             err,
-                            "{}: could not read the job for {UNREADABLE_SECS}s, so its state is unknown; this does \
+                            "{}: could not read the job for {}s, so its state is unknown; this does \
                              not mean it failed: {error}",
-                            job.job_id
+                            job.job_id,
+                            now.saturating_sub(run.since)
                         );
                         return RUNTIME_ERROR;
                     }
                     continue;
                 }
             };
-            job.unreadable_since = None;
+            job.unreadable = None;
             job.last_state = view["settlement"]["state"].as_str().map(str::to_owned);
             let outcome = match classify(&view, now) {
                 Verdict::Waiting => {
@@ -227,12 +287,10 @@ fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn 
                 }
                 Verdict::Ended(outcome) => outcome,
                 Verdict::Held(outcome) => {
-                    let since = match job.held {
-                        Some((held, since)) if held == outcome => since,
-                        _ => now,
-                    };
-                    job.held = Some((outcome, since));
-                    if now.saturating_sub(since) < HOLD_SECS {
+                    let same = job.held.filter(|(held, _)| *held == outcome);
+                    let run = Run::extend(same.map(|(_, run)| run), now);
+                    job.held = Some((outcome, run));
+                    if !run.lasted(now, HOLD_SECS) {
                         continue;
                     }
                     outcome
@@ -252,26 +310,21 @@ fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn 
         if jobs.iter().all(|job| job.done) {
             return code;
         }
-        let mut pause = POLL_INTERVAL;
-        if let Some(at) = timeout_at {
-            let left = at.saturating_sub(world.now());
-            if left == 0 {
-                for job in jobs.iter().filter(|job| !job.done) {
-                    let state = job.last_state.as_deref().unwrap_or("unknown");
-                    let line = if opts.json {
-                        json!({"job_id": job.job_id, "outcome": "timeout", "state": state})
-                            .to_string()
-                    } else {
-                        format!(
-                            "{} timeout: still in work (state: {state}); the job goes on",
-                            job.job_id
-                        )
-                    };
-                    let _ = writeln!(out, "{line}");
-                }
-                return TIMED_OUT;
+        let pause = POLL_INTERVAL.min(left(world));
+        if pause.is_zero() {
+            for job in jobs.iter().filter(|job| !job.done) {
+                let state = job.last_state.as_deref().unwrap_or("unknown");
+                let line = if opts.json {
+                    json!({"job_id": job.job_id, "outcome": "timeout", "state": state}).to_string()
+                } else {
+                    format!(
+                        "{} timeout: still in work (state: {state}); the job goes on",
+                        job.job_id
+                    )
+                };
+                let _ = writeln!(out, "{line}");
             }
-            pause = pause.min(Duration::from_secs(left));
+            return TIMED_OUT;
         }
         world.sleep(pause);
     }
@@ -387,8 +440,8 @@ fn usage(to: &mut dyn Write) {
          \x20 --timeout-secs <n>  stop waiting after n seconds (default: no limit); the jobs go on\n\
          \x20 --json              print one JSON object per job: job_id, outcome, settlement\n\
          \n\
-         Outcomes: settled, failed, collect_required, released, not_awarded, not_delivered,\n\
-         publish_refused, not_found (and timeout, with --timeout-secs)\n\
+         Outcomes: settled, failed, collect_required, released, not_awarded, award_unconfirmed,\n\
+         not_delivered, publish_refused, not_found (and timeout, with --timeout-secs)\n\
          Exit codes: 0 every job settled, 1 usage error, 2 a job could not be read,\n\
          3 every job ended but at least one did not settle, 4 the timeout ran out"
     );
@@ -399,13 +452,13 @@ struct Daemon {
 }
 
 impl World for Daemon {
-    fn read(&mut self, job_id: &str) -> Result<Value, String> {
+    fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String> {
         // Connect-or-spawn on every read: a daemon that was upgraded or restarted meanwhile is found.
         crate::daemon::ensure_then_call_within(
             &self.home,
             "get_job",
             json!({ "job_id": job_id }),
-            READ_TIMEOUT,
+            limit,
         )
     }
 
@@ -488,6 +541,8 @@ mod tests {
         now: u64,
         reads: HashMap<String, Vec<Result<Value, String>>>,
         calls: usize,
+        /// Seconds each read takes; a read that needs more than its limit fails at the limit.
+        read_secs: u64,
     }
 
     impl Script {
@@ -496,14 +551,20 @@ mod tests {
                 now: 1_000,
                 reads: jobs.into_iter().collect(),
                 calls: 0,
+                read_secs: 0,
             }
         }
     }
 
     impl World for Script {
-        fn read(&mut self, job_id: &str) -> Result<Value, String> {
+        fn read(&mut self, job_id: &str, limit: Duration) -> Result<Value, String> {
             self.calls += 1;
             assert!(self.calls < 5_000, "the watch never ends");
+            assert!(!limit.is_zero(), "a socket refuses a zero time limit");
+            self.now += self.read_secs.min(limit.as_secs());
+            if self.read_secs > limit.as_secs() {
+                return Err("no answer in time".to_owned());
+            }
             let reads = self.reads.get_mut(job_id).unwrap();
             if reads.len() > 1 {
                 reads.remove(0)
@@ -657,6 +718,51 @@ mod tests {
     }
 
     #[test]
+    fn job_watch_slow_reads_of_many_jobs_do_not_cut_a_hold_short() {
+        let ids: Vec<String> = ('a'..='f').map(id).collect();
+        let args: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // 50 s per read: two reads of one job are 315 s apart, more than the hold.
+        let failed = with(view("failed"), "awarded_delivery_pending", json!(true));
+        let mut jobs: Vec<_> = ids
+            .iter()
+            .map(|id| (id.clone(), vec![Ok(view("settled"))]))
+            .collect();
+        for (_, reads) in &mut jobs[1..] {
+            reads.insert(0, Ok(view("settling")));
+            reads.insert(0, Ok(view("settling")));
+        }
+        jobs[0].1 = vec![Ok(failed.clone()), Ok(failed), Ok(view("settled"))];
+        let mut world = Script::new(jobs);
+        world.read_secs = 50;
+        assert_eq!(drive(&mut world, &args).0, SUCCESS);
+    }
+
+    #[test]
+    fn job_watch_timeout_also_bounds_the_reads() {
+        let (a, b) = (id('a'), id('b'));
+        let mut world = Script::new(vec![
+            (a.clone(), vec![Ok(view("settled"))]),
+            (b.clone(), vec![Ok(view("settled"))]),
+        ]);
+        world.read_secs = 1_000; // a stuck daemon
+        let (code, out, _) = drive(&mut world, &[&a, &b, "--timeout-secs", "10"]);
+        assert_eq!((code, world.now), (TIMED_OUT, 1_010));
+        assert_eq!(out.lines().count(), 2, "both jobs are named: {out}");
+    }
+
+    #[test]
+    fn job_watch_does_not_take_an_unread_award_for_no_award() {
+        let a = id('a');
+        let mut blind = with(view("none"), "award_read_confirmed", json!(false));
+        blind["offer"]["deadline_unix"] = json!(1); // long past
+        blind["reservation_state"] = json!("none");
+        let mut reads = vec![Ok(blind); 15];
+        reads.push(Ok(view("settled")));
+        let mut world = Script::new(vec![(a.clone(), reads)]);
+        assert_eq!(drive(&mut world, &[&a]).0, SUCCESS);
+    }
+
+    #[test]
     fn job_watch_knows_every_way_a_job_ends() {
         let none = || with(view("none"), "reservation_state", json!("none"));
         let open = || with(none(), "auto_award_state", json!("pending"));
@@ -687,6 +793,19 @@ mod tests {
                 with(none(), "auto_award_state", json!("parked")),
                 1_000,
                 Verdict::Held(Outcome::NotAwarded),
+            ),
+            ("award under way", view("none"), late, Verdict::Waiting),
+            (
+                "award under way, parked",
+                with(view("none"), "auto_award_state", json!("parked")),
+                1_000,
+                Verdict::Waiting,
+            ),
+            (
+                "award never confirmed",
+                view("none"),
+                late + UNCONFIRMED_AWARD_SECS,
+                Verdict::Held(Outcome::AwardUnconfirmed),
             ),
             (
                 "released",
