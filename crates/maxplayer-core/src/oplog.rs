@@ -239,8 +239,20 @@ pub const DISK_LOG_MAX_BYTES: u64 = 1024 * 1024;
 static DISK_ON: AtomicBool = AtomicBool::new(false);
 static DISK: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-/// Also append every line this process prints to the file at `path` (see the module docs).
+/// Also append every line this process prints to the file at `path` (see the module docs). Does
+/// nothing when something other than a plain file is there (a link, a directory); a file left with a
+/// wider mode becomes private again.
 pub fn start_disk_log(path: PathBuf) {
+    if let Ok(found) = std::fs::symlink_metadata(&path) {
+        if !found.is_file() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
     *DISK.lock().unwrap_or_else(|p| p.into_inner()) = Some(path);
     DISK_ON.store(true, Ordering::Relaxed);
 }
@@ -289,8 +301,18 @@ fn append_line(path: &Path, line: &str, max_bytes: u64) -> std::io::Result<()> {
     };
     let mut file = open()?;
     let len = file.metadata()?.len();
-    if len > 0 && len + text.len() as u64 > max_bytes {
-        std::fs::rename(path, rotated(path))?;
+    let full = |len: u64| len > 0 && len + text.len() as u64 > max_bytes;
+    // Only the process that holds the lock on the full file moves it, and only while that file is
+    // still the one at `path`: a second mover would put the fresh file over the older half. Nobody
+    // waits; the process that loses writes to whatever is at `path` now.
+    if full(len) {
+        if file.try_lock().is_ok()
+            && std::fs::metadata(path).is_ok_and(|now| full(now.len()))
+            && std::fs::rename(path, rotated(path)).is_err()
+        {
+            // It cannot be moved: start over in place, so the log keeps its limit.
+            file.set_len(0)?;
+        }
         file = open()?;
     }
     file.write_all(text.as_bytes())
@@ -392,6 +414,44 @@ mod tests {
         assert!(output.status.success() && stdout.contains("continued after logging"), "{stdout}");
     }
 
+    /// Writers that reach the limit together move the file once, so no line is lost. A lock belongs
+    /// to an open file, so threads stand in for two daemons.
+    #[test]
+    fn writers_that_fill_the_disk_log_together_lose_no_line() {
+        let dir = tempfile::tempdir().unwrap();
+        for round in 0..20 {
+            let path = dir.path().join(format!("{round}.log"));
+            // 800 lines of 8 bytes: one move at 4000 bytes, and not enough for a second one.
+            std::thread::scope(|scope| {
+                for writer in 0..8 {
+                    let path = &path;
+                    scope.spawn(move || {
+                        for i in 0..100 {
+                            append_line(path, &format!("w{writer} {i:04}"), 4000).unwrap();
+                        }
+                    });
+                }
+            });
+            let mut lines = read_disk_log(&path);
+            lines.sort();
+            lines.dedup();
+            assert_eq!(lines.len(), 800, "round {round}");
+        }
+    }
+
+    /// A full file that cannot be moved starts over, so the log never passes its limit.
+    #[test]
+    fn a_disk_log_that_cannot_be_moved_keeps_its_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUYER_LOG_FILE);
+        std::fs::create_dir(rotated(&path)).unwrap();
+        for i in 0..100 {
+            append_line(&path, &format!("line {i}"), 100).unwrap();
+        }
+        assert!(std::fs::metadata(&path).unwrap().len() <= 100);
+        assert_eq!(read_disk_log(&path).last().unwrap(), "line 99");
+    }
+
     /// The disk log keeps whole lines in order across one rotation, never more than two files, and
     /// only its owner can read it. A path it cannot write is ignored.
     #[test]
@@ -436,17 +496,26 @@ mod tests {
             note_panic_on_disk(format_args!("panicked"));
             return;
         }
-        let path = std::env::temp_dir().join(format!("oplog-on-{}.log", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "printed_lines_reach_the_disk_log_once_it_is_on",
-                "--nocapture",
-            ])
-            .env(CHILD, &path)
-            .output()
-            .unwrap();
-        assert!(child.status.success());
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(BUYER_LOG_FILE);
+        std::fs::write(&path, "").unwrap();
+        let run = |path: &Path| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "printed_lines_reach_the_disk_log_once_it_is_on",
+                    "--nocapture",
+                ])
+                .env(CHILD, path)
+                .output()
+                .unwrap();
+            assert!(child.status.success());
+            String::from_utf8_lossy(&child.stderr).into_owned()
+        };
+        let stderr = run(&path);
+        assert!(
+            stderr.contains("printed 1") && !stderr.contains("disk only"),
+            "{stderr}"
+        );
         let lines = read_disk_log(&path);
         let messages: Vec<_> = lines
             .iter()
@@ -454,12 +523,18 @@ mod tests {
             .map(|(_, m)| m)
             .collect();
         assert_eq!(messages, ["printed 1", "disk only", "panicked"]);
-        let stderr = String::from_utf8_lossy(&child.stderr).into_owned();
-        assert!(
-            stderr.contains("printed 1") && !stderr.contains("disk only"),
-            "{stderr}"
-        );
-        let _ = std::fs::remove_file(&path);
+        // The file was there with the default mode; a link in its place is not followed.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            let (target, link) = (dir.path().join("other"), dir.path().join("link"));
+            std::fs::write(&target, "").unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            run(&link);
+            assert!(std::fs::read(&target).unwrap().is_empty());
+        }
     }
 
     #[test]

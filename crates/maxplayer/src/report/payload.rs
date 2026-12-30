@@ -246,7 +246,8 @@ fn select_daemon_log(lines: &[String], error_times: &[u64], job_id: Option<&str>
         }
         let line = &lines[index];
         let same = seen.entry(message_shape(line)).or_default();
-        let len = line.len().min(LOG_LINE_MAX_CHARS);
+        // As sent: cut to characters, counted in bytes.
+        let len = cut(line, LOG_LINE_MAX_CHARS).len();
         if (rank >= specific && *same >= SAME_MESSAGE) || bytes + len > DAEMON_LOG_BYTES {
             continue;
         }
@@ -1368,6 +1369,17 @@ pub(crate) mod tests {
             total <= DAEMON_LOG_BYTES && total > DAEMON_LOG_BYTES - 500,
             "{total}"
         );
+        // Counted in bytes as sent, so wide characters do not pass the limit.
+        let wide: Vec<String> = long
+            .iter()
+            .map(|l| format!("{l}{}", "é".repeat(400)))
+            .collect();
+        let picked = select_daemon_log(&wide, &[], None);
+        let total: usize = picked
+            .iter()
+            .map(|l| cut(l, LOG_LINE_MAX_CHARS).len())
+            .sum();
+        assert!(total <= DAEMON_LOG_BYTES, "{total}");
         assert!(select_daemon_log(&[], &[1], Some(&job)).is_empty());
     }
 
