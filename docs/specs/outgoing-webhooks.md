@@ -127,12 +127,14 @@ never sent.
 - a deadline that passes without a delivery;
 - a delivery that the buyer's own checks refuse, or a payment that does not go through;
 - a refusal on an open job (another seller can still claim it);
+- a result or a failure that the relay stores before the award (a seller answers an award, so this
+  needs events that arrive out of order);
 - payment of a free job (`payment: "none"`): there is no receipt, so the last ping is
   `job.delivered`.
 
-**Repeats.** The `id` is derived from the webhook, the event, the job and the turn (for
+**Repeats.** The `id` is derived from the webhook, the event, the job, the seller and the turn (for
 `job.settled`, the paid result). A republished receipt, a repeated failure report or a second result
-for the same turn is the same ping while the first one is kept (24 hours).
+of the same seller for the same turn is the same ping while the first one is kept (24 hours).
 
 ## 4. Signing
 

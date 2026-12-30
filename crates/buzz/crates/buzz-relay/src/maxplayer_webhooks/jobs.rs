@@ -11,8 +11,8 @@
 //! names can report a failure. A stranger therefore wakes nobody.
 //!
 //! A ping carries ids only. `reason_code` comes from a fixed list, never the seller's own
-//! text. One ping is queued per webhook, event and turn: its `id` is derived from those, so
-//! a republished receipt or a repeated report is the same ping.
+//! text. One ping is queued per webhook, event, seller and turn: its `id` is derived from
+//! those, so a republished receipt or a repeated report is the same ping.
 
 use std::sync::Arc;
 
@@ -54,6 +54,10 @@ const OTHER_CODES: [&str; 6] = [
     "session_expired",
     "turn_too_large",
 ];
+
+/// How many of the buyer's newest awards that mention a job are read to find the job's own.
+/// The buyer signs them all, so only a buyer can fill this, and only for itself.
+const AWARDS_READ: i64 = 20;
 
 /// What one stored event says about a job, before anything is checked against the job.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -196,7 +200,14 @@ fn is_news(
 }
 
 /// The ping's `id`, the same for every event that reports the same thing to one webhook.
-fn ping_id(tenant: &TenantContext, pubkey: &[u8], name: &str, signal: &Signal) -> String {
+/// The seller is part of it: after a second award the new seller's delivery is other news.
+fn ping_id(
+    tenant: &TenantContext,
+    pubkey: &[u8],
+    name: &str,
+    seller_hex: &str,
+    signal: &Signal,
+) -> String {
     let part = if signal.event == EVENT_JOB_SETTLED {
         signal.result.as_deref()
     } else {
@@ -207,7 +218,13 @@ fn ping_id(tenant: &TenantContext, pubkey: &[u8], name: &str, signal: &Signal) -
     hash.update(tenant.community().as_uuid().as_bytes());
     hash.update(pubkey);
     // The name cannot hold a NUL (`api::webhook_name`); the other parts have fixed forms.
-    for field in [name, signal.event, &signal.job, part.unwrap_or_default()] {
+    for field in [
+        name,
+        signal.event,
+        &signal.job,
+        seller_hex,
+        part.unwrap_or_default(),
+    ] {
         hash.update(field.as_bytes());
         hash.update(b"\0");
     }
@@ -259,6 +276,30 @@ pub(super) fn on_job_event(
     });
 }
 
+/// The seller of the buyer's newest award of this job. An `e` tag alone does not make an
+/// award one of this job's: the job must be its `root`.
+async fn awarded_seller(
+    state: &AppState,
+    tenant: &TenantContext,
+    buyer: &nostr::PublicKey,
+    job: &str,
+) -> anyhow::Result<Option<String>> {
+    let mut query = EventQuery::for_community(tenant.community());
+    query.kinds = Some(vec![KIND_AWARD as i32]);
+    query.pubkey = Some(buyer.to_bytes().to_vec());
+    query.e_tags = Some(vec![job.to_owned()]);
+    query.limit = Some(AWARDS_READ);
+    let awards = state
+        .db
+        .query_events(&query)
+        .await
+        .map_err(|e| anyhow::anyhow!("award read: {e}"))?;
+    Ok(awards
+        .iter()
+        .find(|award| marked_e(&award.event, "root").as_deref() == Some(job))
+        .and_then(|award| seller_of(&award.event, &buyer.to_hex())))
+}
+
 /// The newest stored event of `kind` by `author` (any author if `None`) that `narrow` selects.
 async fn newest(
     state: &AppState,
@@ -296,6 +337,11 @@ async fn fan_out(
         return Ok(());
     };
     let buyer = offer.pubkey;
+    // Only the buyer settles a job, and only somebody else delivers or fails it.
+    let settled = signal.event == EVENT_JOB_SETTLED;
+    if settled != (source.pubkey == buyer) {
+        return Ok(());
+    }
     let recipients = state
         .db
         .maxplayer_webhook_recipients(
@@ -313,11 +359,11 @@ async fn fan_out(
 
     let buyer_hex = buyer.to_hex();
     let author = source.pubkey.to_hex();
-    let awarded = newest(state, tenant, KIND_AWARD, Some(&buyer), |q| {
-        q.e_tags = Some(vec![signal.job.clone()]);
-    })
-    .await?
-    .and_then(|award| seller_of(&award, &buyer_hex));
+    let awarded = if settled {
+        None // the author is the whole proof
+    } else {
+        awarded_seller(state, tenant, &buyer, &signal.job).await?
+    };
     let named = seller_of(&offer, &buyer_hex);
     if !is_news(
         signal,
@@ -339,7 +385,7 @@ async fn fan_out(
             return Ok(());
         }
     }
-    let seller = if signal.event == EVENT_JOB_SETTLED {
+    let seller = if settled {
         match seller_of(source, &buyer_hex) {
             Some(seller) => seller,
             None => return Ok(()),
@@ -353,7 +399,7 @@ async fn fan_out(
     let deliveries: Vec<NewDelivery> = recipients
         .into_iter()
         .map(|r| {
-            let id = ping_id(tenant, &r.pubkey, &r.name, signal);
+            let id = ping_id(tenant, &r.pubkey, &r.name, &seller, signal);
             let mut payload = job_payload(&id, created_at, &seller, signal);
             tag_webhook(&mut payload, &r.name);
             NewDelivery {
@@ -501,15 +547,15 @@ mod tests {
     }
 
     #[test]
-    fn one_ping_id_per_webhook_event_and_turn() {
+    fn one_ping_id_per_webhook_event_seller_and_turn() {
         let community = buzz_core::CommunityId::from_uuid(uuid::Uuid::new_v4());
         let tenant = TenantContext::resolved(community, "ids.test");
         let root: &[&str] = &["e", JOB, "", "root"];
         let first = read_signal(KIND_RESULT, &event(KIND_RESULT, &[root])).unwrap();
         let again = read_signal(KIND_RESULT, &event(KIND_RESULT, &[root])).unwrap();
         assert_ne!(first.result, again.result);
-        let id = ping_id(&tenant, &[1; 32], "default", &first);
-        assert_eq!(id, ping_id(&tenant, &[1; 32], "default", &again));
+        let id = ping_id(&tenant, &[1; 32], "default", "seller", &first);
+        assert_eq!(id, ping_id(&tenant, &[1; 32], "default", "seller", &again));
         // The outbox accepts only this shape (migration 100029).
         assert_eq!(id.len(), 30);
         assert!(id[4..]
@@ -518,19 +564,21 @@ mod tests {
 
         let mut ids = vec![
             id,
-            ping_id(&tenant, &[2; 32], "default", &first),
-            ping_id(&tenant, &[1; 32], "other", &first),
+            ping_id(&tenant, &[2; 32], "default", "seller", &first),
+            ping_id(&tenant, &[1; 32], "other", "seller", &first),
+            ping_id(&tenant, &[1; 32], "default", "newer", &first),
             ping_id(
                 &tenant,
                 &[1; 32],
                 "default",
+                "seller",
                 &feedback("error", "no_sentinel", None),
             ),
         ];
         let reply: &[&str] = &["e", OTHER, "", "reply"];
         for kind in [KIND_RESULT, KIND_RECEIPT] {
             let signal = read_signal(kind, &event(kind, &[root, reply])).unwrap();
-            ids.push(ping_id(&tenant, &[1; 32], "default", &signal));
+            ids.push(ping_id(&tenant, &[1; 32], "default", "seller", &signal));
         }
         let count = ids.len();
         ids.sort();

@@ -245,6 +245,68 @@ async fn only_a_failure_that_ends_the_job_wakes_the_buyer() {
     assert_eq!(pings[1]["reason_code"], "execution_failed");
 }
 
+/// Awards are ordered by their signed second.
+async fn next_second() {
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_award_of_another_job_that_mentions_this_one_awards_nobody() {
+    let w = World::new("webhook-job-mention", &JOB_EVENTS).await;
+    let job = w.offer(None).await;
+    let other = w.offer(None).await;
+    let buyer = w.buyer.public_key().to_hex();
+    let mention = async |seller: &Keys| {
+        let seller = seller.public_key().to_hex();
+        let tags: [&[&str]; 4] = [
+            &["e", &other, "", "root"],
+            &["e", &job, "", "reply"],
+            &["p", &buyer],
+            &["p", &seller],
+        ];
+        w.publish(&w.buyer, 3405, &tags).await;
+    };
+    mention(&w.stranger).await;
+    w.result(&w.stranger, &job, None).await;
+    w.pings(0).await;
+
+    // It does not hide the job's own award either, even when it is newer.
+    w.award(&job, &w.seller).await;
+    next_second().await;
+    mention(&w.stranger).await;
+    w.result(&w.stranger, &job, None).await;
+    w.result(&w.seller, &job, None).await;
+    let pings = w.pings(1).await;
+    assert_eq!(
+        pings[0]["seller"]["pubkey"],
+        w.seller.public_key().to_hex().as_str()
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_second_award_gives_the_new_sellers_delivery_its_own_ping() {
+    let w = World::new("webhook-job-reaward", &JOB_EVENTS).await;
+    let job = w.offer(None).await;
+    w.award(&job, &w.seller).await;
+    w.result(&w.seller, &job, None).await;
+    w.pings(1).await;
+
+    next_second().await;
+    let second = Keys::generate();
+    w.award(&job, &second).await;
+    // The first seller is out.
+    w.result(&w.seller, &job, None).await;
+    let result = w.result(&second, &job, None).await;
+    let pings = w.pings(2).await;
+    assert_eq!(pings[1]["result_id"], result.as_str());
+    assert_eq!(
+        pings[1]["seller"]["pubkey"],
+        second.public_key().to_hex().as_str()
+    );
+}
+
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn a_webhook_without_job_events_hears_nothing() {
