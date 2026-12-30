@@ -23,6 +23,46 @@ pub struct RunOutcome {
     /// Usage the driver surfaced for this run (seller-claimed). `None` when the harness exposed
     /// nothing — carried optionally so absent-stays-absent survives the seam.
     pub usage: Option<UsageMetadata>,
+    /// What became of the second prompt, when [`AfterTurn`] asked for one.
+    pub follow_up: FollowUpEnd,
+}
+
+/// One more prompt in the session that just finished a turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FollowUp {
+    pub prompt: PromptTurn,
+    /// How long the agent may take to answer it.
+    pub time_limit: std::time::Duration,
+}
+
+/// How the [`FollowUp`] ended. It never changes the first turn's `terminal`: that turn completed,
+/// and only the caller knows whether what it left behind still stands.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum FollowUpEnd {
+    #[default]
+    NotAsked,
+    Completed,
+    Failed {
+        timed_out: bool,
+        detail: String,
+    },
+}
+
+/// Looks at a turn that ended as `Completed`, while the agent is still running and still holds the
+/// conversation, and may ask for one more prompt. Called at most once per run: there is no second
+/// follow-up, so an agent that ignores the first one cannot loop.
+#[allow(async_fn_in_trait)]
+pub trait AfterTurn {
+    async fn follow_up(&mut self) -> Option<FollowUp>;
+}
+
+/// The run ends with its first turn.
+pub struct NoFollowUp;
+
+impl AfterTurn for NoFollowUp {
+    async fn follow_up(&mut self) -> Option<FollowUp> {
+        None
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,7 +149,19 @@ pub async fn run_job<D: Driver>(
     params: RunParams,
     sink: &mut dyn FnMut(RunEvent<'_>),
 ) -> Result<RunOutcome, EngineError> {
-    let outcome = run_turn(driver, log, job_id, params, sink).await;
+    run_job_then(driver, log, job_id, params, &mut NoFollowUp, sink).await
+}
+
+/// [`run_job`], with one more prompt in the same session if `after` asks for it.
+pub async fn run_job_then<D: Driver, A: AfterTurn>(
+    driver: &mut D,
+    log: &mut EventLog,
+    job_id: &JobId,
+    params: RunParams,
+    after: &mut A,
+    sink: &mut dyn FnMut(RunEvent<'_>),
+) -> Result<RunOutcome, EngineError> {
+    let outcome = run_turn(driver, log, job_id, params, after, sink).await;
     let shutdown = driver.shutdown().await;
     match outcome {
         Ok(run) => {
@@ -175,7 +227,22 @@ pub async fn run_session_job<D: Driver>(
     release: Box<PromptRelease<'_>>,
     sink: &mut dyn FnMut(RunEvent<'_>),
 ) -> Result<SessionTurnEnd, EngineError> {
-    let outcome = run_session_turn(driver, log, job_id, params, release, sink).await;
+    let after = &mut NoFollowUp;
+    run_session_job_then(driver, log, job_id, params, release, after, sink).await
+}
+
+/// [`run_session_job`], with one more prompt in the same session if `after` asks for it. A turn the
+/// wrap-up cancelled is out of time and is never asked.
+pub async fn run_session_job_then<D: Driver, A: AfterTurn>(
+    driver: &mut D,
+    log: &mut EventLog,
+    job_id: &JobId,
+    params: SessionTurnParams,
+    release: Box<PromptRelease<'_>>,
+    after: &mut A,
+    sink: &mut dyn FnMut(RunEvent<'_>),
+) -> Result<SessionTurnEnd, EngineError> {
+    let outcome = run_session_turn(driver, log, job_id, params, release, after, sink).await;
     let shutdown = driver.shutdown().await;
     match outcome {
         Ok(run) => {
@@ -186,12 +253,13 @@ pub async fn run_session_job<D: Driver>(
     }
 }
 
-async fn run_session_turn<D: Driver>(
+async fn run_session_turn<D: Driver, A: AfterTurn>(
     driver: &mut D,
     log: &mut EventLog,
     job_id: &JobId,
     params: SessionTurnParams,
     release: Box<PromptRelease<'_>>,
+    after: &mut A,
     sink: &mut dyn FnMut(RunEvent<'_>),
 ) -> Result<SessionTurnEnd, EngineError> {
     let readiness = driver.ready().await?;
@@ -299,24 +367,7 @@ async fn run_session_turn<D: Driver>(
         let Some(update) = stream.next().await else {
             break;
         };
-        sink(RunEvent::Update(&update));
-        if let Some(text) = update_text(&update)
-            && !text.trim().is_empty()
-        {
-            log.append(Event::AgentMessage {
-                job_id: job_id.clone(),
-                text,
-            })?;
-        }
-        if let SessionUpdate::PermissionRequest(request) = update.clone() {
-            let outcome = driver.on_permission(request.clone()).await;
-            sink(RunEvent::PermissionDecided {
-                request: &request,
-                outcome: &outcome,
-            });
-        }
-        if let SessionUpdate::TurnEnded(reason) = update {
-            let status = terminal_status(reason);
+        if let Some(status) = relay_update(driver, log, job_id, update, sink).await? {
             append_execution(log, job_id, status.clone())?;
             terminal = Some(status);
             break;
@@ -328,13 +379,23 @@ async fn run_session_turn<D: Driver>(
         return Err(EngineError::MissingTerminal);
     };
     let cancelled_for_wrap_up = fired.load(std::sync::atomic::Ordering::SeqCst);
-    let artifacts = driver.artifacts(&session_id).await?;
     let usage = driver.usage();
+    let follow_up = if terminal == JobExecutionStatus::Completed && !cancelled_for_wrap_up {
+        ask_follow_up(driver, log, job_id, &session_id, after, sink).await?
+    } else {
+        FollowUpEnd::NotAsked
+    };
+    let artifacts = driver.artifacts(&session_id).await?;
+    let usage = match follow_up {
+        FollowUpEnd::NotAsked => usage,
+        _ => combined_usage(usage, driver.usage()),
+    };
     Ok(SessionTurnEnd::Ran(Box::new(SessionTurnOutcome {
         run: RunOutcome {
             terminal,
             artifacts,
             usage,
+            follow_up,
         },
         session_id,
         context_reset,
@@ -343,11 +404,12 @@ async fn run_session_turn<D: Driver>(
 }
 
 /// The fallible body of [`run_job`]: readiness through usage capture, shutdown excluded.
-async fn run_turn<D: Driver>(
+async fn run_turn<D: Driver, A: AfterTurn>(
     driver: &mut D,
     log: &mut EventLog,
     job_id: &JobId,
     params: RunParams,
+    after: &mut A,
     sink: &mut dyn FnMut(RunEvent<'_>),
 ) -> Result<RunOutcome, EngineError> {
     let readiness = driver.ready().await?;
@@ -369,24 +431,7 @@ async fn run_turn<D: Driver>(
 
     let mut terminal = None;
     while let Some(update) = stream.next().await {
-        sink(RunEvent::Update(&update));
-        if let Some(text) = update_text(&update)
-            && !text.trim().is_empty()
-        {
-            log.append(Event::AgentMessage {
-                job_id: job_id.clone(),
-                text,
-            })?;
-        }
-        if let SessionUpdate::PermissionRequest(request) = update.clone() {
-            let outcome = driver.on_permission(request.clone()).await;
-            sink(RunEvent::PermissionDecided {
-                request: &request,
-                outcome: &outcome,
-            });
-        }
-        if let SessionUpdate::TurnEnded(reason) = update {
-            let status = terminal_status(reason);
+        if let Some(status) = relay_update(driver, log, job_id, update, sink).await? {
             append_execution(log, job_id, status.clone())?;
             terminal = Some(status);
             break;
@@ -398,6 +443,13 @@ async fn run_turn<D: Driver>(
         return Err(EngineError::MissingTerminal);
     };
 
+    let usage = driver.usage();
+    let follow_up = if terminal == JobExecutionStatus::Completed {
+        ask_follow_up(driver, log, job_id, &session_id, after, sink).await?
+    } else {
+        FollowUpEnd::NotAsked
+    };
+
     let artifacts = driver.artifacts(&session_id).await?;
     for artifact in &artifacts {
         log.append(Event::ArtifactProduced {
@@ -405,11 +457,114 @@ async fn run_turn<D: Driver>(
         })?;
     }
     // Lift whatever usage the driver captured (absent-stays-absent → None).
-    let usage = driver.usage();
+    let usage = match follow_up {
+        FollowUpEnd::NotAsked => usage,
+        _ => combined_usage(usage, driver.usage()),
+    };
     Ok(RunOutcome {
         terminal,
         artifacts,
         usage,
+        follow_up,
+    })
+}
+
+/// Pass one update on to the sink and the log, answering a permission request. Returns the status
+/// the turn ended with when this update ended it.
+async fn relay_update<D: Driver>(
+    driver: &mut D,
+    log: &mut EventLog,
+    job_id: &JobId,
+    update: SessionUpdate,
+    sink: &mut dyn FnMut(RunEvent<'_>),
+) -> Result<Option<JobExecutionStatus>, EngineError> {
+    sink(RunEvent::Update(&update));
+    if let Some(text) = update_text(&update)
+        && !text.trim().is_empty()
+    {
+        log.append(Event::AgentMessage {
+            job_id: job_id.clone(),
+            text,
+        })?;
+    }
+    if let SessionUpdate::PermissionRequest(request) = update.clone() {
+        let outcome = driver.on_permission(request.clone()).await;
+        sink(RunEvent::PermissionDecided {
+            request: &request,
+            outcome: &outcome,
+        });
+    }
+    Ok(match update {
+        SessionUpdate::TurnEnded(reason) => Some(terminal_status(reason)),
+        _ => None,
+    })
+}
+
+/// Ask `after` once, and run the prompt it returns. The job's execution status is not touched: the
+/// log already says the turn completed, and a follow-up is part of the same run.
+async fn ask_follow_up<D: Driver, A: AfterTurn>(
+    driver: &mut D,
+    log: &mut EventLog,
+    job_id: &JobId,
+    session_id: &crate::driver::SessionId,
+    after: &mut A,
+    sink: &mut dyn FnMut(RunEvent<'_>),
+) -> Result<FollowUpEnd, EngineError> {
+    let Some(FollowUp { prompt, time_limit }) = after.follow_up().await else {
+        return Ok(FollowUpEnd::NotAsked);
+    };
+    driver.set_response_timeout(time_limit);
+    let mut stream = match driver.prompt(session_id, prompt).await {
+        Ok(stream) => stream,
+        Err(error) => {
+            return Ok(FollowUpEnd::Failed {
+                timed_out: matches!(error, DriverError::ResponseTimeout { .. }),
+                detail: error.to_string(),
+            });
+        }
+    };
+    while let Some(update) = stream.next().await {
+        match relay_update(driver, log, job_id, update, sink).await? {
+            Some(JobExecutionStatus::Completed) => return Ok(FollowUpEnd::Completed),
+            Some(status) => {
+                return Ok(FollowUpEnd::Failed {
+                    timed_out: false,
+                    detail: format!("the turn ended as {status:?}"),
+                });
+            }
+            None => {}
+        }
+    }
+    Ok(FollowUpEnd::Failed {
+        timed_out: false,
+        detail: "the update stream ended without turn_ended".into(),
+    })
+}
+
+/// Usage of a run that may have had two turns. The Claude and Codex adapters count from zero at each
+/// prompt (`accumulatedUsage`, `PromptTokenUsage`), so the turns are added. A count only one turn
+/// reported is kept as it is: a lower bound, like any usage a harness reports in part. Two costs are
+/// free-form strings and cannot be added, so the total is unknown.
+fn combined_usage(
+    first: Option<UsageMetadata>,
+    second: Option<UsageMetadata>,
+) -> Option<UsageMetadata> {
+    let (first, second) = match (first, second) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    let add = |a: Option<u64>, b: Option<u64>| match (a, b) {
+        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+        (a, b) => a.or(b),
+    };
+    Some(UsageMetadata {
+        model: second.model.or(first.model),
+        input_tokens: add(first.input_tokens, second.input_tokens),
+        output_tokens: add(first.output_tokens, second.output_tokens),
+        reasoning_tokens: add(first.reasoning_tokens, second.reasoning_tokens),
+        cache_read_tokens: add(first.cache_read_tokens, second.cache_read_tokens),
+        cache_write_tokens: add(first.cache_write_tokens, second.cache_write_tokens),
+        cost: first.cost.xor(second.cost),
     })
 }
 
@@ -686,6 +841,7 @@ mod tests {
                     bytes: None,
                 }],
                 usage: None,
+                follow_up: super::FollowUpEnd::NotAsked,
             }
         );
         assert_eq!(driver.shutdown_calls(), 1);
@@ -1763,4 +1919,34 @@ mod tests {
     unsafe fn noop_wake(_: *const ()) {}
 
     unsafe fn noop_drop(_: *const ()) {}
+
+    #[test]
+    fn usage_of_two_turns_is_their_sum_and_an_unknown_count_stays_unknown() {
+        let usage = |input, output, cost: Option<&str>| UsageMetadata {
+            input_tokens: input,
+            output_tokens: output,
+            cost: cost.map(|amount| crate::driver::UsageCost {
+                amount: amount.into(),
+                basis: "usd".into(),
+            }),
+            ..Default::default()
+        };
+        let first = usage(Some(100), Some(10), Some("0.5"));
+        let both = super::combined_usage(
+            Some(first.clone()),
+            Some(usage(Some(20), None, Some("0.1"))),
+        )
+        .expect("usage");
+        assert_eq!(both, usage(Some(120), Some(10), None));
+        assert_eq!(both.reasoning_tokens, None);
+        assert_eq!(
+            super::combined_usage(Some(first.clone()), None),
+            Some(first.clone())
+        );
+        assert_eq!(
+            super::combined_usage(None, Some(first.clone())),
+            Some(first)
+        );
+        assert_eq!(super::combined_usage(None, None), None);
+    }
 }

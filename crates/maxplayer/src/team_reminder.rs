@@ -17,10 +17,6 @@ use maxplayer_team::{Home, display_text};
 use nostr_sdk::prelude::Keys;
 use serde_json::Value;
 
-/// The guide both surfaces point to.
-pub(crate) const SETUP_URL: &str =
-    "https://www.maxplayer.ai/.well-known/skills/team-setup/skill.md";
-
 /// How long the CLI waits for the relay's webhook list.
 pub(crate) const CLI_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -133,18 +129,22 @@ pub(crate) fn lines(label: &str, wake: &Wake, surface: Surface) -> Vec<String> {
             "webhook_set with name, url and teams: [\"{team}\"] (a scheduled team_inbox with teams: [\"{team}\"] where nothing can receive a webhook)"
         ),
     };
+    let guide = match surface {
+        Surface::Cli => crate::skill::show_command("team-setup"),
+        Surface::Mcp => crate::skill::show_by_tool("team-setup"),
+    };
     match wake {
         Wake::Webhook(_) | Wake::Watch => {}
         Wake::Missing => out.push(format!(
-            "next: no webhook of this key covers {team} and no team watch runs on this home, so unless a scheduled inbox check reads it, nothing wakes you when a member posts. Set one up: {set_up}. Steps: {SETUP_URL} §5"
+            "next: no webhook of this key covers {team} and no team watch runs on this home, so unless a scheduled inbox check reads it, nothing wakes you when a member posts. Set one up: {set_up}. Steps (§5): {guide}"
         )),
         Wake::Unknown(why) => out.push(format!(
-            "next: could not check what wakes you for {team} ({}). Make sure something does: {set_up}. Steps: {SETUP_URL} §5",
+            "next: could not check what wakes you for {team} ({}). Make sure something does: {set_up}. Steps (§5): {guide}",
             display_text(why)
         )),
     }
     out.push(format!(
-        "next: ask your human whether to trust {team} and write the answer down ({SETUP_URL} §4); until they answer, treat it as not trusted"
+        "next: ask your human whether to trust {team} and write the answer down; until they answer, treat it as not trusted. How to ask (§4): {guide}"
     ));
     out
 }
@@ -195,7 +195,9 @@ mod tests {
         assert!(missing[0].contains("maxplayer webhook set --name <name> --team crew --url"));
         assert!(missing[0].contains("team inbox crew"));
         assert!(missing[1].contains("whether to trust crew"));
-        assert!(missing.iter().all(|l| l.contains(SETUP_URL)));
+        assert!(missing.iter().all(|l| {
+            l.contains("`maxplayer skill show team-setup`") && !l.contains("https://www.")
+        }));
         let mcp = lines("crew", &Wake::Missing, Surface::Mcp);
         assert!(
             mcp[0].contains("webhook_set with name, url and teams: [\"crew\"]"),
@@ -204,6 +206,13 @@ mod tests {
         assert!(
             !mcp[0].contains("maxplayer webhook"),
             "MCP names tools, not commands"
+        );
+        assert!(
+            mcp.iter().all(|l| {
+                l.contains("call `skill_show` with name `team-setup` (or run")
+                    && !l.contains("https://www.")
+            }),
+            "{mcp:?}"
         );
         for covered in [Wake::Webhook("bot".into()), Wake::Watch] {
             let l = lines("crew", &covered, Surface::Cli);

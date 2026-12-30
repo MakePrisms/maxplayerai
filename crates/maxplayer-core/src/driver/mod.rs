@@ -165,6 +165,12 @@ pub trait Driver {
         session_id: &SessionId,
         turn: PromptTurn,
     ) -> Result<UpdateStream, DriverError>;
+    /// Bound how long the NEXT [`Self::prompt`] may wait for its answer. A second prompt in the same
+    /// session ([`crate::engine::AfterTurn`]) has only what is left of the job, not the whole window
+    /// the driver was launched with. Default: nothing to bound.
+    fn set_response_timeout(&mut self, timeout: std::time::Duration) {
+        let _ = timeout;
+    }
     async fn on_permission(&mut self, req: PermissionRequest) -> PermissionOutcome;
     async fn artifacts(&self, session_id: &SessionId) -> Result<Vec<Artifact>, DriverError>;
     async fn cancel(&mut self, session_id: &SessionId) -> Result<(), DriverError>;

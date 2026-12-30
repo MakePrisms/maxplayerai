@@ -1181,17 +1181,12 @@ pub fn runtime_args_disable_overlay(args: &[String]) -> bool {
     value.map(str::trim) == Some("none")
 }
 
-/// The heading of the seller troubleshooting guide's section on a closed gate. The GitHub anchor in
-/// [`RUNSC_GUIDE_GITHUB_URL`] is this heading's slug; a test pins both against the guide file.
+/// The heading of the seller troubleshooting guide's section on a closed gate. A test pins it against
+/// the guide file.
 pub const RUNSC_GUIDE_HEADING: &str = "Symptom: sessions DISABLED on a runsc seat";
 
-/// The guide as the site serves it (raw markdown, for agents). Printed by name, not by anchor: a raw
-/// page cannot jump to a section.
-pub const RUNSC_GUIDE_URL: &str =
-    "https://www.maxplayer.ai/.well-known/skills/debug-selling/skill.md";
-
-/// The same guide rendered on GitHub (for people), on `main`, anchored at the section.
-pub const RUNSC_GUIDE_GITHUB_URL: &str = "https://github.com/MakePrisms/maxplayerai/blob/main/web/app/.well-known/skills/debug-selling/skill.md#symptom-sessions-disabled-on-a-runsc-seat";
+/// The command that prints that guide, as this version has it.
+pub const RUNSC_GUIDE_COMMAND: &str = "maxplayer skill show debug-selling";
 
 /// One shell word: left bare when it holds only flag-safe characters, single-quoted otherwise (a `'`
 /// inside becomes `'\''`). Never starts a comment or an expansion: `#`, `$`, backtick, quotes and
@@ -1249,8 +1244,7 @@ pub fn runsc_daemon_json_fix(path: Option<&str>, args: &[String]) -> String {
          {{\"path\": {}, \"runtimeArgs\": [{json_args}]}}. Then restart docker (this stops running \
          containers). The running seller re-checks on its next heartbeat (every 5 minutes by \
          default); if the seller heartbeat is turned off, restart the seller. Confirm with maxplayer \
-         doctor. Guide, section \"{RUNSC_GUIDE_HEADING}\": {RUNSC_GUIDE_GITHUB_URL} (raw: \
-         {RUNSC_GUIDE_URL})",
+         doctor. Guide: {RUNSC_GUIDE_COMMAND} (section \"{RUNSC_GUIDE_HEADING}\")",
         quote(RUNSC_RUNTIME),
         quote(known_path.unwrap_or("<runsc path>")),
     )

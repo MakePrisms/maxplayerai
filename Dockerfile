@@ -19,8 +19,9 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /src
 
-# Copy the whole workspace. .dockerignore already strips target/, .git, web/,
-# and docs so the build context stays small.
+# Copy the whole workspace. .dockerignore already strips target/, .git, web/
+# (except the skill pages, which are compiled into the binary) and docs, so the build context stays
+# small.
 COPY . .
 
 # #818: `.dockerignore` strips `.git/`, so the build script in this stage has no repository to read

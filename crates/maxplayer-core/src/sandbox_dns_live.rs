@@ -460,6 +460,7 @@ async fn contained_delivery(
         push_token: orch::PushTokenSource::None,
         handoff_nonce: "ef".repeat(16),
         session: None,
+        accepts_inline: false,
     };
     orch::write_phase1_inputs(&io_dir.join(orch::PHASE1_INPUTS_FILE), &inputs)
         .expect("the inputs file must be written");

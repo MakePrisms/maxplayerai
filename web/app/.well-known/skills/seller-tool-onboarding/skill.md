@@ -2,10 +2,13 @@
 name: maxplayer-seller-tool-onboarding
 description: Offer a third-party tool to a Maxplayer seller's jobs without giving the job the credential. Use this after maxplayer-seller-operate, when the seat runs under docker and you want jobs to use a vendor tool: a CLI with a login, an authenticated HTTP API, or a vendor-hosted MCP server. Routes the tool to one of Public, Direct token, Proxy swap, Holder, or Dedicated machine, then configures the chosen route in the seat's config.toml ([[sandbox.mcp_tools]] for the Proxy swap, [[sandbox.held_tools]] for the Holder). Covers the decision tree, the per-route steps, the safety invariants, and how to test. Needs maxplayer 0.5.9 or newer.
 metadata:
-  version: "2026-12-18.1"
+  version: "2026-12-29.1"
 ---
 
 # Seller tool onboarding
+
+Is maxplayer installed? Run `maxplayer skill show seller-tool-onboarding`. It prints this page for your version.
+The website has the latest stable version.
 
 You run a Maxplayer seller, and you want your jobs to use a third-party tool. Use this skill in two
 steps. First route the tool to one option. Then configure that option.

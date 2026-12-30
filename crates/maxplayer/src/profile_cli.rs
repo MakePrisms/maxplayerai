@@ -1,4 +1,4 @@
-//! `maxplayer profile set` — set the optional buyer/seller kind-0 identity (name/about) and
+//! `maxplayer profile set` — set the optional buyer/seller kind-0 identity (name/about/picture) and
 //! publish it to the configured relay. Never required; absent profile leaves the identity as hex.
 //! Never echoes the secret key.
 
@@ -14,6 +14,7 @@ const RUNTIME_ERROR: i32 = 2;
 struct Opts {
     name: Option<String>,
     about: Option<String>,
+    picture: Option<PathBuf>,
     home: Option<PathBuf>,
     dry_run: bool,
 }
@@ -21,6 +22,7 @@ struct Opts {
 fn parse(args: &[String]) -> Result<Opts, String> {
     let mut name = None;
     let mut about = None;
+    let mut picture = None;
     let mut home = None;
     let mut dry_run = false;
     let mut idx = 0;
@@ -34,6 +36,10 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                 idx += 1;
                 about = Some(args.get(idx).ok_or("--about requires a value")?.clone());
             }
+            "--picture" => {
+                idx += 1;
+                picture = Some(PathBuf::from(args.get(idx).ok_or("--picture requires a file")?));
+            }
             "--home" => {
                 idx += 1;
                 home = Some(PathBuf::from(args.get(idx).ok_or("--home requires a value")?));
@@ -43,17 +49,18 @@ fn parse(args: &[String]) -> Result<Opts, String> {
         }
         idx += 1;
     }
-    Ok(Opts { name, about, home, dry_run })
+    Ok(Opts { name, about, picture, home, dry_run })
 }
 
 fn usage(err: &mut dyn Write) {
     let _ = writeln!(
         err,
         "Usage:\n\
-         \x20 maxplayer profile set [--name <name>] [--about <about>] [--home <path>] [--dry-run]\n\
+         \x20 maxplayer profile set [--name <name>] [--about <about>] [--picture <image file>] [--home <path>] [--dry-run]\n\
          \n\
          Publishes/replaces the kind-0 metadata event on the configured relay. Called with no\n\
-         name/about = re-publish from existing config. --dry-run prints the resolved home and\n\
+         name/about = re-publish from existing config. --picture puts a small square copy of a PNG,\n\
+         JPEG, GIF or WebP file in the profile. --dry-run prints the resolved home and\n\
          public key without publishing. Never echoes the secret key.\n\
          Exit codes: 0 success, 1 usage error, 2 runtime error"
     );
@@ -101,6 +108,20 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
             USAGE_ERROR
         }
     }
+}
+
+#[cfg(feature = "wallet")]
+fn read_picture(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    const MAX: u64 = 20 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(MAX + 1).read_to_end(&mut bytes))
+        .map_err(|error| format!("read {}: {error}", path.display()))?;
+    if bytes.len() as u64 > MAX {
+        return Err(format!("{} is larger than 20 MB", path.display()));
+    }
+    Ok(bytes)
 }
 
 #[cfg(feature = "wallet")]
@@ -156,6 +177,13 @@ fn cmd_set(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         );
         return SUCCESS;
     }
+    let picture = match opts.picture.map(|path| read_picture(&path)).transpose() {
+        Ok(picture) => picture,
+        Err(message) => {
+            let _ = writeln!(err, "{message}");
+            return RUNTIME_ERROR;
+        }
+    };
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -171,6 +199,7 @@ fn cmd_set(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         SetProfileRequest {
             name: opts.name,
             about: opts.about,
+            picture,
         },
     )) {
         Ok(outcome) => outcome,

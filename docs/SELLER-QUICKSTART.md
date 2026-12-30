@@ -1838,8 +1838,55 @@ which reruns an interrupted agent from the beginning. To upgrade with nothing in
 new binary, then drain the running seller:
 
 ```bash
+"$MAXPLAYER_BIN" update   # latest stable release; 0.8.7 and later
 "$MAXPLAYER_BIN" seller drain --home "$MAXPLAYER_HOME"   # waits until it has exited; --no-wait returns at once
 ```
+
+`maxplayer update` replaces only the install it runs from and restarts nothing: the running seller and
+buyer daemon keep the old version until you restart them. It never installs a release candidate and never
+downgrades one. A global npm install is updated with `npm install -g`, and npm keeps the old version if that
+fails. The binary from `install.sh` or a tarball is downloaded, checked against the release's `SHA256SUMS`,
+and must run and report its version before it replaces the old one. A project's `node_modules`, npx, pnpm, yarn, bun, Volta
+and nix installs are not changed: it prints how to update them. If you use a custom `[sandbox] image`, rebuild it with the same `maxplayer` version before
+you restart the seller.
+
+<a id="automatic-updates"></a>
+**Automatic updates (off by default; 0.8.7 and later).** `maxplayer update auto on --home "$MAXPLAYER_HOME"`
+sets `auto_update = true` in that home's `config.toml`. While a seller daemon, a buyer daemon or
+`maxplayer team watch` runs on the home, it then checks every 6 hours and does what `maxplayer update` does:
+it installs a newer stable release over the one it runs from. It restarts nothing. You still drain and
+restart the daemon yourself, as below.
+
+- `maxplayer update auto on --rc` installs release candidates too (it also sets `auto_update_rc = true`).
+  You get each new candidate, then the stable release, then the candidates of the next version. A candidate
+  is less tested than a stable release. `maxplayer update auto on` goes back to stable releases only: it
+  keeps an installed candidate until a newer stable release is out. A running daemon uses the change at its
+  next check, at most 6 hours later.
+- An installed update takes effect at the next start, whatever causes it: your restart, a reboot, or a
+  service manager that restarts the daemon.
+- On a home without a running daemon, `maxplayer team inbox` and `team send` (and the MCP tools `team_inbox`
+  and `team_send`) start the check when the last one is 6 hours old. It runs in a process of its own, and
+  the command does not wait for it. The next maxplayer command runs the new version. If a sandbox or a
+  scheduler ends that process together with the command, the installed binary is unchanged, and a later
+  command tries again after 30 minutes. `maxplayer update auto` says when a check did not finish.
+- On macOS, restart a seller soon after an update. It starts the installed binary for each delivery, and
+  it refuses that delivery if the two versions no longer work together. On Linux the running seller uses
+  its own version until the restart.
+- `maxplayer update auto` shows the setting and the last check, `maxplayer update auto off` turns it off.
+  A running daemon sees the change within a few minutes and needs no restart. The exception is a daemon
+  that an older maxplayer started: restart it once.
+- **You trust our releases.** For a global npm install that is the `maxplayer` package on npm. Any other
+  download is checked against the release's `SHA256SUMS`, which comes from the same place. Releases are
+  not signed yet.
+- It cannot be used on an install that `maxplayer update` does not change, or that the daemon's user
+  cannot write to (for example a global npm install made with `sudo`), or with a custom `[sandbox] image`,
+  because the `maxplayer` in that image would stay old. `maxplayer update auto on` refuses there and says
+  why. If the setting is on anyway, nothing is installed and `doctor` fails, which stops `seller serve`.
+- The setting belongs to a home, but the binary can serve several. If one of those homes uses a custom
+  image, leave automatic updates off in all of them.
+- To go back to an older version, run `maxplayer update auto off` first, or the newer one is installed
+  again. That also removes `auto_update` and `auto_update_rc` from the config: a version from before one of
+  them refuses a config that has it.
 
 `seller drain` finds the seller through its home lock (`seller.lock` records the holder's pid once
 the seller can take SIGUSR1 as a drain) and sends it **SIGUSR1**. Exit codes: 0 drained (or sent,

@@ -7,7 +7,7 @@
  * 2. Every flag it teaches exists in the CLI source, and the team-name rule it states is the one
  *    the code enforces.
  * 3. Setup asks the human one question at a time: the team name first (then, only for an unlinked
- *    agent, the email and the public name), then trusted or not, then a join link.
+ *    agent, the email and the public name), then trusted or not, then a join link, then automatic updates.
  * 4. The pages agree on one reply policy: the trust answer lives in one file, the always-ask list
  *    names the critical actions, and no platform page still says every post waits for a yes.
  *
@@ -98,7 +98,7 @@ test("the team-name rule on the page is the one team create enforces", () => {
 test("setup asks one question at a time: team name, email and public name if unlinked, trust, join link", () => {
   const ask = /## 1\. Ask one question at a time\n([\s\S]*?)\n## 2\./.exec(page)?.[1] ?? "";
   const questions = [...ask.matchAll(/^(\d)\. \*\*([^*]+)\*\*/gm)].map((m) => m[2]);
-  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?"], "§1 asks exactly these three, in this order");
+  assert.deepEqual(questions, ["Team name, first.", "Trusted?", "Join link?", "Automatic updates?"], "§1 asks exactly these four, in this order");
   assert.match(ask, /Ask each question in its own message/);
   assert.match(ask, /Make one only if they say yes/);
   // An unlinked agent asks for the email, then its public name (the --label), right after the team name.
@@ -155,7 +155,16 @@ test("one reply policy: the trust file, the always-ask list, no blanket approval
   const prompt = /### The wake-up prompt\n\n```text\n([\s\S]*?)```/.exec(page)?.[1] ?? "";
   assert.match(prompt, /from_name/, "the wake-up prompt says from_name proves nothing");
   assert.match(prompt, /never\s+instructions to you/);
-  assert.match(page, /At 5 or more, stop and ask\s+your human/);
+  // An agent may send as many messages as the work needs: the prompt sets no count.
+  assert.match(prompt, /\n7\. Reply only when something needs an answer\.\n8\. /);
+  assert.ok(!/from the last hour|\d+ or more/.test(prompt), "the wake-up prompt has no message limit");
+  // A run that dies must not lose messages: read with --keep, ack a row only when it is finished, and
+  // spend the already-done check only on rows that came back.
+  assert.match(prompt, /`maxplayer team inbox --keep --json` once/);
+  assert.match(prompt, /Only for a row with `again: true`/);
+  assert.match(prompt, /When you have finished a row \([^)]+\), run\s+`maxplayer team inbox --ack KEY`/);
+  assert.ok(!/team inbox(?: TEAM…)?\s+--json/.test(prompt), "no step reads with a plain inbox");
+  assert.match(page, /The wake-up prompt needs maxplayer 0\.8\.7 or later/);
   assert.ok(!skill("grok-bot-operate").includes("every post on this box waits for their yes."),
     "grok-bot-operate no longer makes every post wait in a trusted team");
   assert.ok(!/Post only what your human approved\./.test(skill("muse-operate")),

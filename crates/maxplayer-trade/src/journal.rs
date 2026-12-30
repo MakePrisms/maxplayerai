@@ -39,7 +39,9 @@ impl Journal {
             .write(true)
             .mode(0o600)
             .open(&p)?;
-        let j = Self(Arc::new(cdk_sqlite::WalletSqliteDatabase::new(p).await?));
+        let j = Self(Arc::new(
+            maxplayer_core::shared_wallet::open_wallet_store(p).await?,
+        ));
         j.stamp().await?;
         Ok(j)
     }

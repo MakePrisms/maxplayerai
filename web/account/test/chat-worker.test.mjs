@@ -57,11 +57,70 @@ test("only the pending client gets proof; generic copy, warm/cold navigation and
   windows = [];
   await click(first.data);
   assert.deepEqual(opened, [origin + "/chat#" + team]);
+  const rich = { ...message, preview: { team: "Engineering", sender: "Sam", text: "Ship today?" } };
+  await push(rich);
+  assert.equal(shown.at(-1).body, first.body);
+  await pushState(indexedDB, s => { s.active.previewSetting = { revision: 1, enabled: true }; });
+  for (const [reason, suffix] of [["mention", " · Mention"], ["reply", " · Reply"], ["message", ""]]) {
+    await push({ ...rich, reason });
+    const item = shown.at(-1);
+    assert.equal(item.title, "Engineering" + suffix);
+    assert.equal(item.body, "Sam: Ship today?");
+    assert.equal(item.tag, first.tag);
+    assert.deepEqual(item.data, first.data);
+    assert.equal(item.actions, undefined);
+  }
+  await push({ ...rich, preview: { ...rich.preview, text: "test\u202e" } });
+  assert.equal(shown.at(-1).body, first.body);
+  await pushState(indexedDB, s => { s.active.previewSetting = { revision: 2, enabled: false }; });
+  await push(rich);
+  assert.equal(shown.at(-1).body, first.body);
   await new KeyStore(indexedDB).clear();
-  await push(message);
+  await push(rich);
   assert.equal(shown.at(-1).body, "Open Maxplayer");
-  assert.ok(shown.every(n => n.title === "Maxplayer"));
+  assert.equal(shown.at(-1).title, "Maxplayer");
   assert.equal(shown.at(-1).data, undefined);
   await click(first.data);
   assert.equal(opened.at(-1), origin + "/chat");
+});
+
+test("share target redirects locally and releases images once to chat only", async () => {
+  const { readFileSync } = await import("node:fs");
+  const target = JSON.parse(readFileSync("public/manifest.webmanifest", "utf8")).share_target;
+  assert.equal(target.method, "POST");
+  assert.equal(target.enctype, "multipart/form-data");
+  assert.deepEqual(target.params.files[0].accept, ["image/*"]);
+  const origin = "https://app.maxplayer.ai", handlers = {};
+  const { outputFiles } = await build({
+    entryPoints: ["scripts/chat-worker.js"], bundle: true, write: false,
+    define: { __CHAT_SHELL__: '{"version":"a","files":{}}' },
+  });
+  runInNewContext(outputFiles[0].text, {
+    URL, File, Response, crypto, setTimeout, clearTimeout, TextEncoder,
+    self: { location: { origin }, addEventListener: (key, cb) => { handlers[key] = cb; } },
+  });
+  async function share(type) {
+    const body = new FormData();
+    body.append(target.params.files[0].name, new File(["photo"], "private.png", { type }));
+    const request = new Request(origin + target.action, { method: target.method, body });
+    let response, lifetime;
+    handlers.fetch({ request, respondWith: p => { response = p; }, waitUntil: p => { lifetime = p; } });
+    const reply = await response;
+    assert.equal(reply.status, 303);
+    const location = reply.headers.get("Location");
+    assert.ok(location.startsWith(origin + "/chat#share="));
+    return { id: location.split("=")[1], lifetime };
+  }
+  const { id, lifetime } = await share("image/png");
+  assert.match(id, /^[a-f0-9-]{36}$/);
+  const take = url => {
+    let files;
+    handlers.message({ data: { type: "take-share", id }, source: { url }, ports: [{ postMessage: f => { files = f; } }] });
+    return files;
+  };
+  assert.equal(take(origin + "/"), undefined);
+  assert.equal(await take(origin + "/chat")[0].text(), "photo");
+  await lifetime;
+  assert.equal(take(origin + "/chat").length, 0);
+  assert.equal((await share("application/pdf")).id, "failed");
 });

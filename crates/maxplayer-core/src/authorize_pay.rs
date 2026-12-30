@@ -400,11 +400,11 @@ pub async fn authorize_pay_async(
             (None, DeliveryKind::Inline)
         }
         None => {
-            let commit_oid = CommitOid::parse(request.commit_oid)?;
+            let commit_oid = CommitOid::parse(request.commit_oid.clone())?;
             // The buyer tip-match gate above stays a raw compare of `delivery_integrity_hash ==
             // commit_oid` — routing it through the parsed oid would lowercase it and reorder the
             // parse-vs-gate refusals, i.e. change behavior on the refuse path.
-            let delivery = GitDelivery::new(request.repo, request.branch, commit_oid)?;
+            let delivery = GitDelivery::new(request.repo.clone(), request.branch.clone(), commit_oid)?;
             let kind = delivery.delivery_kind();
             (Some(delivery), kind)
         }
@@ -579,6 +579,12 @@ pub async fn authorize_pay_async(
             }
         }
     }
+
+    // Both turn types reach this point after the store fetch and before any
+    // wallet, budget or payment journal mutation. Do not move this to collect:
+    // the store may not have the delivery until verify_pay_path_delivery.
+    crate::review::protected::prepay(home, &request).await
+        .map_err(AuthorizePayError::Input)?;
 
     let amount = request.amount_sats;
     // Cross-mint hop planning. Pre-budget and pre-spend: raising quotes moves no money, so a hop
@@ -2360,6 +2366,39 @@ mod tests {
         let keys = Keys::parse(&secret).expect("keys");
         keys.sign_schnorr(&Message::from_digest(preimage.digest_bytes()))
             .to_string()
+    }
+
+    #[test]
+    fn protected_missing_proof_stops_payment_before_journal_for_each_turn() {
+        for turn in [None, Some("cc".repeat(32))] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut home = home::bootstrap(dir.path()).unwrap();
+            home.config.review.require_delivery_malware = true;
+            let job = "ab".repeat(32);
+            let result = "dd".repeat(32);
+            let hash = "ee".repeat(32);
+            let answer = "ordinary answer";
+            let oid = crate::receipt::result_content_hash_hex(answer);
+            let mut receipt = prepay_preimage(&home, &job, &result, &hash, &oid, 2);
+            receipt.delivery_kind = "inline".into();
+            let bind: crate::job_lifecycle::AcceptedBind = serde_json::from_value(serde_json::json!({
+                "job_id":job, "followup_id":turn, "result_id":result, "claim_id":"fa".repeat(32),
+                "seller_pubkey":home::public_key_hex(&home).unwrap(), "job_hash":hash,
+                "repo":"", "branch":"", "commit_oid":oid, "delivery_kind":"inline",
+                "inline_answer":answer, "amount_sats":2, "accept_event_id":"bb".repeat(32),
+                "accepted_at":1, "seller_signature":seller_cosig(&home,&receipt)
+            })).unwrap();
+            crate::review::enrollment::enroll(&home, &job, false).unwrap();
+            let key = turn.as_ref().unwrap_or(&job);
+            std::fs::write(home.root.join("jobs").join(format!("{key}.json")), serde_json::to_vec(&bind).unwrap()).unwrap();
+            let req = crate::job_lifecycle::authorize_request_from_bind(&bind, 2, oid).unwrap();
+            let mut gate = BudgetGate::from_home(&home).unwrap();
+            let err = authorize_pay_blocking(&home, &mut gate, req).unwrap_err();
+            assert!(err.to_string().contains("malware incomplete"), "{err}");
+            assert_eq!(gate.spent(), 0);
+            assert_eq!(BudgetGate::from_home(&home).unwrap().spent(), 0);
+            assert!(!home.root.join("payment-journal").exists());
+        }
     }
 
     // THE LOAD-BEARING TOOTH: a forged/mismatched seller signature — a REAL schnorr sig by an

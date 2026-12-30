@@ -330,6 +330,10 @@ jobs:
           workspaces: crates/maxplayer-mint -> target
       - name: Install protoc
         run: sudo apt-get update && sudo apt-get install -y protobuf-compiler
+      # `cargo test` also turns on the dev-dependencies' features, so it can pass while the build that
+      # release.yml runs does not compile. This checks the crate with its own features only.
+      - name: Check maxplayer-mint as the release builds it
+        run: cargo check --manifest-path crates/maxplayer-mint/Cargo.toml --locked
       - name: Test maxplayer-mint
         run: cargo test --manifest-path crates/maxplayer-mint/Cargo.toml --locked
       # The mint ships from the same tag as `maxplayer`, at the same version (release.yml build-mint).
@@ -381,6 +385,9 @@ jobs:
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-maintenance'
       # The maxplayer-deploy command (nix/deploy.nix), against stand-ins (nix/tests/deploy.sh).
       - run: nix build --print-build-logs --no-link '.#checks.x86_64-linux.relay-deploy'
+      # Here because this job already has nix; it only evaluates the host configuration.
+      - name: CI and the relay host use the same Postgres major version
+        run: ./scripts/check-postgres-major.sh
 
   # The email registration service (crates/maxplayer-registration; spec: email signup v2.12). Its
   # OWN cargo workspace with its own Cargo.lock, like the mint sidecar, so axum/sqlx
@@ -392,23 +399,65 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    services:
-      postgres:
-        # Use the Docker Official Image on ECR Public to avoid Docker Hub token throttling.
-        image: public.ecr.aws/docker/library/postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
+      packages: read
     env:
       MAXPLAYER_REGISTRATION_TEST_DATABASE_URL: postgresql://postgres:postgres@localhost:5432/postgres
+      # Our copy of the Docker Official Image. mirror-ci-images.yml reads this tag and publishes it,
+      # so this is the only place to change the version. Public registries meter anonymous pulls per
+      # IP address, which GitHub-hosted runners share.
+      POSTGRES_IMAGE: ghcr.io/makeprisms/ci-postgres:17.12
     steps:
       - uses: actions/checkout@v4
+      # A step, not a `services:` container: those are pulled before any step runs, so a missing copy
+      # could neither be waited for nor explained.
+      - name: Pull Postgres
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_ACTOR: ${{ github.actor }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GH_ACTOR" --password-stdin
+          # A new version is published by a workflow that starts with the same push: wait 10 minutes.
+          errors=0
+          for attempt in $(seq 40); do
+            if output="$(docker pull "$POSTGRES_IMAGE" 2>&1)"; then
+              echo "$output"
+              exit 0
+            fi
+            echo "$output"
+            if ! grep -qiE 'manifest unknown|not found' <<< "$output"; then
+              errors=$((errors + 1))
+              if [ "$errors" -ge 3 ]; then
+                echo "::error title=Could not pull Postgres::Pulling $POSTGRES_IMAGE failed for a reason other than a missing version; see the output above."
+                exit 1
+              fi
+            fi
+            sleep 15
+          done
+          cat <<EOF
+          $POSTGRES_IMAGE does not exist. To publish it:
+            1. Check that this version exists: https://hub.docker.com/_/postgres/tags
+            2. Open the "Mirror CI images" run for your branch and fix its error, if it has one:
+               https://github.com/MakePrisms/maxplayerai/actions/workflows/mirror-ci-images.yml
+            3. Start it again:
+               gh workflow run mirror-ci-images.yml -R MakePrisms/maxplayerai --ref $BRANCH
+            4. When it passes, rerun this job.
+          The workflow does not run for forks: a maintainer must push the branch to MakePrisms/maxplayerai.
+          EOF
+          echo "::error title=Postgres copy is missing::$POSTGRES_IMAGE does not exist. Run: gh workflow run mirror-ci-images.yml -R MakePrisms/maxplayerai --ref $BRANCH  When it passes, rerun this job. Full steps are in this job's log."
+          exit 1
+      - name: Start Postgres
+        run: |
+          set -euo pipefail
+          docker run --detach --name postgres --env POSTGRES_PASSWORD=postgres --publish 5432:5432 "$POSTGRES_IMAGE"
+          # Over TCP: the image's first-start setup server listens on the socket only.
+          for attempt in $(seq 60); do
+            if docker exec postgres pg_isready --host 127.0.0.1 --username postgres; then exit 0; fi
+            sleep 1
+          done
+          docker logs postgres
+          exit 1
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy

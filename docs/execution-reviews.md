@@ -59,6 +59,127 @@ Without a configured key, default-enabled reviews stop new claims/acceptances wi
 an explicit error. Distribute keys and deploy the reviewer before enabling clients.
 Changing configuration still requires restarting the client/daemon.
 
+### Delivery malware scanning (experimental, off by default)
+
+This draft is for isolated testing, **not production enrollment**. Both switches
+default to false; upgrading or adding a socket does not opt anyone in.
+
+- Buyer `config.toml`, under `[review]`: `require_delivery_malware = false`.
+  Setting it to true shares delivery evidence and access to the files with the
+  trusted reviewer even when `buyer_delivery` is off or the seller is on a skip
+  list. Those skips still suppress TypeSafe. Unsupported archives can hold
+  settlement. Review this disclosure before opting in.
+- Reviewer JSON, alongside the existing fields:
+  `"delivery_malware": {"enabled": false, "socket": "/run/clamav/clamd.sock", "generation_file": "/run/clamav/loaded.json"}`.
+  Ordinary execution-safety, seller and team requests do not enter the scanner.
+  A protected request to a disabled reviewer is blocked, never silently downgraded.
+
+**Order matters.** Test the reviewer first. Restart the relevant process after
+each config change. To roll back, set the buyer flag to false and restart the
+buyer daemon. New jobs then use the ordinary path. Existing protected jobs and
+their session turns retain their original policy, relay and reviewer. Keep the
+reviewer available until those jobs drain. For an emergency stop, disable the
+reviewer flag and restart it as well; protected jobs without valid proof will
+hold. Never delete policy records, use an older buyer binary, or move a protected
+job to another buyer home to get around a hold. Back up the entire home together.
+Previously accepted obligations remain payable.
+
+Use an isolated local clamd, an owner-controlled socket and updater, no public
+uploads, `StreamMaxLength` and `MaxFileSize` at least 32 MiB, and alerts on limits
+and encryption. The operator must atomically publish the loaded generation after
+verification, with engine version string, numeric definition version and Unix
+timestamps, e.g. `{"engine":"1.5.5","definitions":12345,"database_at":1700000000,"checked_at":1700000100}`
+(example timestamps are deliberately expired). The worker compares the record to
+the live VERSION reply before and after a scan. On NixOS, the optional service below manages this record instead.
+
+#### Isolated staging only
+
+Leave the production host unchanged. On a disposable relay using the same
+flake, set `services.maxplayer.reviewer.deliveryMalware = true;`. This
+configures the reviewer socket, not buyer enrollment. Check
+`mp-av-update.service`, `mp-av-update.timer`, `mp-av.service` and
+`maxplayer-reviewer.service` with systemctl. Do not enable buyers until
+`/run/mp-av/loaded.json` agrees with the local VERSION response. Check
+that the updater can reach the signature mirrors but the worker has only
+Unix sockets, no reviewer credentials, and a private bounded scratch mount.
+Use a supported, patched engine. Run `python3 -B nix/tests/reviewer-scanner.py`
+for the local supervisor tests.
+
+FreshClam checks hourly. A successful check stamps the daily database
+version and build time. A check with unchanged definitions refreshes the timestamp without a restart.
+A new database restarts the isolated worker after the active stream. Expect a cold start; monitor memory and queue time. Stale
+or mismatched definitions must hold protected work. A disconnected reviewer
+forces the supervisor to reap its scanner before taking a new stream.
+The reviewer and relay do not depend on the daemon starting successfully.
+
+The buyer retries signed queue-full or unavailable replies at most twice,
+keeping each signed request and response encrypted under the result ID.
+A client timeout does not advance the attempt. An unacknowledged send reuses
+the same inner request. An acknowledged one is lookup-only. Inspect
+`get_job.delivery_scans[result_id]` for status, prompt outcome, verdict ID,
+coverage counts and next action when available. A clean scan alone is not
+permission to open a delivery. Reads and extraction check the accepted
+manifest against stored bytes; this check does not create a new payment.
+
+#### Independent confirmation (optional)
+
+An opted-in buyer also pins the policy before the first award or acceptance
+of its own v2 job imported from another installation. Local jobs posted with
+scanning off keep their original choice. Keep the explicit
+`require_delivery_malware` key in the file even on rollback. Older clients
+that reject unknown keys cannot load this file. Never restore an older
+configuration alone or run two different buyer versions against one home.
+No local protocol can protect an independent copy of the buyer's keys.
+
+By default **unscanned stays held**. To permit a human decision, before
+posting set `[review] unscanned_operator_ed25519` to the 64 lowercase hex
+characters of a separate Ed25519 **public** key. Keep the private key on
+an offline device inaccessible to the agent, reviewer and buyer daemon.
+Keep the buyer policy and state inaccessible to agents except through the
+buyer RPCs. Never give an agent access to a signing command.
+
+1. Check `get_job.delivery_scans`. An ordinary collect returns
+   `delivery_scan` on success, or a scan summary with its refusal. After
+   verifying an unscanned delivery the buyer creates
+   `delivery-scans/approvals/<verdict>.txt` under its home. No filename or
+   file content is in this challenge. No signature is needed to leave it held.
+2. Independently check the challenge against trusted buyer records: buyer,
+   job, turn key (offer ID on turn one, follow-up ID otherwise), result,
+   amount, request, profile, verdict, manifest, coverage and expiry.
+   Accepting can pay the seller and release **all** files. If you agree,
+   sign those exact bytes offline, without editing the file or its final
+   newline. Example with OpenSSL 3:
+   `openssl pkeyutl -sign -rawin -inkey operator.pem -in <verdict>.txt -out <verdict>.sig`.
+   Transfer only the 64-byte signature back beside the challenge.
+3. Run `maxplayer collect <job> --turn <n> --accept-unscanned-verdict <verdict>`
+   or use MCP collect with the same explicit turn and `accept_unscanned_verdict`.
+   A prompt hold still requires a separate turn-one decision
+   (`--accept-review-verdict`); later turns with prompt holds cannot proceed.
+   A stale proof, detection or incomplete review cannot be approved.
+4. The first durable acceptance saves the signed decision. After a crash,
+   retry ordinary collection, not the approval. A released delivery remains
+   **unscanned**. Never automatically open or execute it.
+
+#### Offline service smoke test
+
+With current verified definitions in an isolated directory, run from the checkout:
+
+```sh
+export AV_DB=/absolute/path/to/verified/definitions
+vm=$(nix build --impure --no-link --print-out-paths --expr '
+  let nixpkgs=(builtins.getFlake (toString ./.)).inputs.nixpkgs;
+  in import ./nix/tests/reviewer-scanner-vm.nix {
+    inherit nixpkgs; database=builtins.toPath (builtins.getEnv "AV_DB");
+  }')
+(cd "$(mktemp -d)" && "$vm/bin/run-scan-smoke-vm")
+```
+
+Look for `MP-AV-VM-PASS` with the engine version. The VM replaces the
+network download with a local copy. It does not test the mirror, a live
+relay or the paid wallet. Before any pilot validate real update access,
+cold starts, recovery, paid/free public/private settlement and queue-inclusive
+latency. See the [design](specs/delivery-malware-scanning.md).
+
 The default reviewer and `privacy.service_pubkey` are one service identity.
 The worker must hold that service's private key; matching public defaults do not
 provision it or prove a live private review. Self-hosted deployments must set both

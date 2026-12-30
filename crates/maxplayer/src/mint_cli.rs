@@ -40,7 +40,7 @@
 //!    unspendable over a notice the user can act on after the mint is up.
 //!
 //! The newer-release check asks GitHub's `releases/latest` (what `install.sh` uses), with a short
-//! timeout, only when `maxplayer mint` or `doctor` runs (never in the background), and caches nothing:
+//! timeout, only when `maxplayer mint`, `doctor` or `update` runs (never in the background), and caches nothing:
 //! `maxplayer mint` still creates no file. `MAXPLAYER_RELEASES_LATEST_URL` points it elsewhere (tests
 //! use a `file://` JSON); unit-test builds never reach GitHub.
 //!
@@ -302,7 +302,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
 
 #[cfg(feature = "wallet")]
 pub(crate) use wallet::{
-    Latest, Relation, VersionNotice, latest_release, maxplayer_update_notice, version_notice,
+    CommitError, Fingerprint, INSTALL_SH_UPDATE, Latest, Product, Relation, Source, VERSION,
+    VersionNotice, fetch_verify_commit, fingerprint, installed_exe, is_newer, is_prerelease,
+    latest_release, latest_release_or_rc, maxplayer_update_notice, mint_is_older_than,
+    probe_version, release_platform, remove_stale_stages, shell_quote, stamp_after, version_notice,
 };
 
 #[cfg(feature = "wallet")]
@@ -321,7 +324,7 @@ mod wallet {
     use sha2::{Digest, Sha256};
 
     /// The version this `maxplayer` is; the mint it installs must report the same.
-    pub(super) const VERSION: &str = env!("CARGO_PKG_VERSION");
+    pub(crate) const VERSION: &str = env!("CARGO_PKG_VERSION");
     /// Upper bound on the downloaded archive (the mint is ~20 MB) and on `SHA256SUMS`.
     const MAX_ARCHIVE_BYTES: u64 = 512 << 20;
     const MAX_SUMS_BYTES: u64 = 1 << 20;
@@ -329,16 +332,45 @@ mod wallet {
     const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
     /// The registration status check `maxplayer mint` makes (never blocks the info for long).
     const STATUS_TIMEOUT: Duration = Duration::from_secs(10);
-    /// Staging files in the bin dir: `.maxplayer-mint.install.<pid>.<suffix>`.
-    pub(super) const STAGE_PREFIX: &str = ".maxplayer-mint.install.";
     /// A staging file this old is left over from an interrupted install even if its pid was reused.
     const STALE_STAGE_AGE: Duration = Duration::from_secs(3600);
 
     // ── shared pieces ────────────────────────────────────────────────────────────────────────
 
+    /// One executable of one release: what [`fetch_verify_commit`] downloads and what the unpacked
+    /// file must say about itself. `maxplayer mint install|upgrade` and `maxplayer update` differ
+    /// only in this.
+    pub(crate) struct Product<'a> {
+        /// The executable, and the stem of its release asset.
+        pub(crate) bin: &'static str,
+        pub(crate) version: &'a str,
+        /// Whether a `--version` line is the release build of `version`.
+        pub(crate) is_release: fn(line: &str, version: &str) -> bool,
+        /// What the refusal of any other line says was expected.
+        pub(crate) expected: String,
+    }
+
+    /// The released `maxplayer-mint` at this maxplayer's version (the mint is version-locked to it).
+    fn mint_product() -> Product<'static> {
+        Product {
+            bin: MINT_BIN,
+            version: VERSION,
+            is_release: is_release_line,
+            expected: format!(
+                "`{MINT_BIN} {VERSION} (<commit> {RELEASE_MARKER})` release line; the mint must \
+                 match this maxplayer ({VERSION})"
+            ),
+        }
+    }
+
+    /// Staging files in the bin dir: `.<bin>.install.<pid>.<suffix>`.
+    pub(super) fn stage_prefix(bin: &str) -> String {
+        format!(".{bin}.install.")
+    }
+
     /// The release platform name for this build (`install.sh`'s `detect_platform`, at compile
     /// time: the mint is installed for the platform this `maxplayer` was built for).
-    pub(super) fn release_platform() -> Option<&'static str> {
+    pub(crate) fn release_platform() -> Option<&'static str> {
         platform_for(std::env::consts::OS, std::env::consts::ARCH)
     }
 
@@ -352,14 +384,14 @@ mod wallet {
         }
     }
 
-    /// `maxplayer-mint-<version>-<platform>.tar.gz`, as `scripts/package-release-asset.sh` names it.
-    pub(super) fn asset_name(version: &str, platform: &str) -> String {
-        format!("{MINT_BIN}-{version}-{platform}.tar.gz")
+    /// `<bin>-<version>-<platform>.tar.gz`, as `scripts/package-release-asset.sh` names it.
+    pub(super) fn asset_name(bin: &str, version: &str, platform: &str) -> String {
+        format!("{bin}-{version}-{platform}.tar.gz")
     }
 
-    /// The archive member holding the executable: `<asset stem>/maxplayer-mint`.
-    pub(super) fn archive_member(version: &str, platform: &str) -> String {
-        format!("{MINT_BIN}-{version}-{platform}/{MINT_BIN}")
+    /// The archive member holding the executable: `<asset stem>/<bin>`.
+    pub(super) fn archive_member(bin: &str, version: &str, platform: &str) -> String {
+        format!("{bin}-{version}-{platform}/{bin}")
     }
 
     /// The word the release build (`release.yml` build-mint, `MINT_SIDECAR_BUILD`) puts after the
@@ -372,21 +404,21 @@ mod wallet {
     /// in build-mint); keep the two in step. Anything else — no stamp, a bare commit (a clean source
     /// build), `-dirty`, `unknown`, other text — is a source build.
     pub(super) fn is_release_line(line: &str, version: &str) -> bool {
-        let Some(stamp) = line.strip_prefix(&format!("{MINT_BIN} {version} ")) else {
-            return false;
-        };
-        let Some(inner) = stamp.strip_prefix('(').and_then(|s| s.strip_suffix(')')) else {
-            return false;
-        };
-        let bytes = inner.as_bytes();
-        if bytes.len() < 40
-            || !bytes[..40]
+        stamp_after(line, &format!("{MINT_BIN} {version} ")).and_then(|rest| rest.strip_prefix(' '))
+            == Some(RELEASE_MARKER)
+    }
+
+    /// What follows the commit in `<prefix>(<40-hex commit><rest>)`; `None` when `line` is not that.
+    pub(crate) fn stamp_after<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
+        let inner = line
+            .strip_prefix(prefix)?
+            .strip_prefix('(')?
+            .strip_suffix(')')?;
+        let is_commit = inner.len() >= 40
+            && inner.as_bytes()[..40]
                 .iter()
-                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-        {
-            return false;
-        }
-        inner[40..].strip_prefix(' ') == Some(RELEASE_MARKER)
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        is_commit.then(|| &inner[40..])
     }
 
     /// The version field of a `maxplayer-mint <version> ...` line.
@@ -473,7 +505,7 @@ mod wallet {
 
     /// Where the release is fetched from.
     #[derive(Debug, PartialEq, Eq)]
-    pub(super) enum Source {
+    pub(crate) enum Source {
         Https(String),
         File(PathBuf),
     }
@@ -482,7 +514,7 @@ mod wallet {
         /// `https://` or `file://` naming a directory, nothing else: `http://` gets
         /// [`HTTP_REFUSED`]; credentials, a query or a fragment are refused (they would be glued
         /// in front of the asset name and printed).
-        pub(super) fn parse(base: &str) -> Result<Self, String> {
+        pub(crate) fn parse(base: &str) -> Result<Self, String> {
             let trimmed = base.trim();
             let url = reqwest::Url::parse(trimmed)
                 .map_err(|_| format!("--from {base:?} is not a URL"))?;
@@ -666,7 +698,7 @@ mod wallet {
     }
 
     /// `path` as one shell word: unchanged when it is plain, else single-quoted.
-    pub(super) fn shell_quote(path: &Path) -> String {
+    pub(crate) fn shell_quote(path: &Path) -> String {
         let text = path.display().to_string();
         if !text.is_empty()
             && text
@@ -709,7 +741,7 @@ mod wallet {
     /// The first stdout line of `<bin> --version`, bounded by [`VERSION_PROBE_TIMEOUT`]. Only the
     /// first line is read, so a background process the binary left holding its stdout cannot hold
     /// this up.
-    fn probe_version(bin: &Path) -> Result<String, String> {
+    pub(crate) fn probe_version(bin: &Path) -> Result<String, String> {
         let mut child = spawn(
             command(bin)
                 .arg("--version")
@@ -937,6 +969,10 @@ mod wallet {
     /// GitHub's latest non-pre-release release of this repo: the same answer `install.sh` uses.
     pub(super) const RELEASES_LATEST_URL: &str =
         "https://api.github.com/repos/MakePrisms/maxplayerai/releases/latest";
+    /// The newest releases of this repo, release candidates included. Ten, because every one carries
+    /// its notes and the reply is cut off at [`MAX_LATEST_BYTES`].
+    const RELEASES_URL: &str =
+        "https://api.github.com/repos/MakePrisms/maxplayerai/releases?per_page=10";
     /// Points the latest-release check elsewhere (`https://`, or `file://` to a JSON file in tests).
     pub(super) const RELEASES_LATEST_ENV: &str = "MAXPLAYER_RELEASES_LATEST_URL";
     /// The check never holds `maxplayer mint` or `doctor` up for longer than this.
@@ -984,7 +1020,12 @@ mod wallet {
         }
     }
 
-    pub(super) fn is_newer(candidate: &str, this: &str) -> bool {
+    /// Whether `version` is a pre-release (a release candidate).
+    pub(crate) fn is_prerelease(version: &str) -> bool {
+        parse_version(version).is_some_and(|v| !v.pre.is_empty())
+    }
+
+    pub(crate) fn is_newer(candidate: &str, this: &str) -> bool {
         match (parse_version(candidate), parse_version(this)) {
             (Some(a), Some(b)) => a.cmp_precedence(&b) == std::cmp::Ordering::Greater,
             _ => false,
@@ -996,28 +1037,28 @@ mod wallet {
         if offline {
             return Latest::NotChecked("--offline".to_owned());
         }
+        ask_latest(RELEASES_LATEST_URL)
+    }
+
+    /// The newest release, stable or a release candidate: a stable release is newer than its own
+    /// candidates.
+    pub(crate) fn latest_release_or_rc() -> Latest {
+        ask_latest(RELEASES_URL)
+    }
+
+    fn ask_latest(default_url: &str) -> Latest {
         let url = match std::env::var(RELEASES_LATEST_ENV) {
             Ok(url) if !url.trim().is_empty() => url,
-            _ => match default_latest_url() {
-                Some(url) => url.to_owned(),
-                None => return Latest::NotChecked("no release source in unit tests".to_owned()),
-            },
+            // Unit-test builds never reach GitHub: without the variable there is no source at all.
+            _ if cfg!(test) => {
+                return Latest::NotChecked("no release source in unit tests".to_owned());
+            }
+            _ => default_url.to_owned(),
         };
         match fetch_latest(&url) {
             Ok(version) => Latest::Found(version),
             Err(why) => Latest::Failed(why),
         }
-    }
-
-    #[cfg(not(test))]
-    fn default_latest_url() -> Option<&'static str> {
-        Some(RELEASES_LATEST_URL)
-    }
-
-    /// Unit-test builds never reach GitHub: without the variable there is no source at all.
-    #[cfg(test)]
-    fn default_latest_url() -> Option<&'static str> {
-        None
     }
 
     /// The version in a `releases/latest` reply at `url`, waited for at most [`LATEST_TIMEOUT`]
@@ -1081,10 +1122,15 @@ mod wallet {
         parse_latest(&body)
     }
 
-    /// `tag_name` (`v` dropped) of a GitHub release reply, if it is a version.
+    /// `tag_name` (`v` dropped) of a GitHub release reply, if it is a version. Of a list of releases,
+    /// the newest one ([`newest_of`]).
     pub(super) fn parse_latest(body: &[u8]) -> Result<String, String> {
         let value: serde_json::Value =
             serde_json::from_slice(body).map_err(|_| "the reply is not JSON".to_owned())?;
+        if let Some(releases) = value.as_array() {
+            return newest_of(releases)
+                .ok_or_else(|| "the reply lists no maxplayer release".to_owned());
+        }
         let tag = value
             .get("tag_name")
             .and_then(|t| t.as_str())
@@ -1094,19 +1140,43 @@ mod wallet {
         Ok(version.to_owned())
     }
 
-    /// The two ways `maxplayer` is installed, as update commands (both resolve GitHub's latest
-    /// release).
-    const INSTALL_SH_UPDATE: &str = "curl -fsSL https://github.com/MakePrisms/maxplayerai/releases/latest/download/install.sh | sh";
-    const NPM_UPDATE: &str = "npm install -g maxplayer@latest";
+    /// The highest version in a list of releases: by version, because a list is in order of date.
+    /// Only `vX.Y.Z` and `vX.Y.Z-rcN` (or `-rc.N`, as older tags have it) count, so another tag or a
+    /// test pre-release is never installed.
+    fn newest_of(releases: &[serde_json::Value]) -> Option<String> {
+        let version = |release: &serde_json::Value| {
+            let version = release.get("tag_name")?.as_str()?.strip_prefix('v')?;
+            let parsed = parse_version(version)?;
+            // `parse_version` reads `rcN` as `rc.N`.
+            let candidate = parsed.pre.as_str().strip_prefix("rc.");
+            let listed = parsed.pre.is_empty()
+                || candidate.is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit()));
+            (listed && parsed.build.is_empty()).then(|| (parsed, version.to_owned()))
+        };
+        releases
+            .iter()
+            .filter_map(version)
+            .max_by(|(a, _), (b, _)| a.cmp_precedence(b))
+            .map(|(_, version)| version)
+    }
 
-    /// How to update `maxplayer` itself: npm when this binary runs from an npm install, else the
-    /// install script.
-    fn maxplayer_update_hint() -> &'static str {
-        let npm = std::env::current_exe().is_ok_and(|exe| {
-            exe.components()
-                .any(|c| c.as_os_str() == std::ffi::OsStr::new("node_modules"))
-        });
-        if npm { NPM_UPDATE } else { INSTALL_SH_UPDATE }
+    /// Reinstalling `maxplayer` by hand, for an install `maxplayer update` does not change.
+    pub(crate) const INSTALL_SH_UPDATE: &str = "curl -fsSL https://github.com/MakePrisms/maxplayerai/releases/latest/download/install.sh | sh";
+
+    /// The file this process runs from, symlinks resolved: where it really is says who installed it.
+    pub(crate) fn installed_exe() -> io::Result<PathBuf> {
+        std::env::current_exe().and_then(fs::canonicalize)
+    }
+
+    /// How to update `maxplayer` itself. `maxplayer update` refuses to change an install that another
+    /// tool or a project owns, so it is named only where it works.
+    fn maxplayer_update_hint() -> String {
+        update_hint_for(&installed_exe().unwrap_or_default())
+    }
+
+    pub(super) fn update_hint_for(exe: &Path) -> String {
+        crate::update_cli::owned_by_another_tool(exe)
+            .unwrap_or_else(|| "update it with `maxplayer update`".to_owned())
     }
 
     /// (b) A newer `maxplayer` is released: a general notice about maxplayer itself. It is the
@@ -1115,8 +1185,8 @@ mod wallet {
     pub(crate) fn maxplayer_update_notice(latest: &Latest) -> Option<String> {
         latest.newer().map(|newer| {
             format!(
-                "maxplayer {newer} is available (you have {VERSION}); update it the way you \
-                 installed it: `{INSTALL_SH_UPDATE}` (install.sh) or `{NPM_UPDATE}` (npm)"
+                "maxplayer {newer} is available (you have {VERSION}); {}",
+                maxplayer_update_hint()
             )
         })
     }
@@ -1140,8 +1210,8 @@ mod wallet {
                  upgrade{bin}{flags}`"
             )),
             Relation::Newer(newer) => Some(format!(
-                "{MINT_BIN} {newer} is newer than this maxplayer ({VERSION}): update maxplayer the \
-                 way you installed it (e.g. `{}`); the mint is version-locked to it",
+                "{MINT_BIN} {newer} is newer than this maxplayer ({VERSION}): update maxplayer \
+                 (with {}); the mint is version-locked to it",
                 maxplayer_update_hint()
             )),
             _ => None,
@@ -1174,6 +1244,14 @@ mod wallet {
             line,
             relation,
         })
+    }
+
+    /// Whether the installed mint is a release older than `version`, the one case `maxplayer mint
+    /// upgrade` of that version replaces.
+    pub(crate) fn mint_is_older_than(version: &str) -> bool {
+        locate_binary(&Opts::default())
+            .and_then(|path| probe_version(&path).ok())
+            .is_some_and(|line| matches!(classify(&line, version), Relation::Older(_)))
     }
 
     /// What to tell the user when a `maxplayer-mint serve` serves `mint_dir` while its binary was
@@ -1437,7 +1515,7 @@ mod wallet {
             }
             // Never advise force-installing an older mint over a home a newer one served.
             Some(Relation::Newer(_)) => format!(
-                "update maxplayer to match it, e.g. `{}`",
+                "update maxplayer to match it, with {}",
                 maxplayer_update_hint()
             ),
             _ => format!("run `maxplayer mint install --force --bin-dir {dir}{flags}`"),
@@ -1633,7 +1711,7 @@ mod wallet {
         }
 
         // Staging files an interrupted install left behind (Ctrl-C, a kill, a crash).
-        remove_stale_stages(&bin_dir);
+        remove_stale_stages(&bin_dir, MINT_BIN);
 
         // An existing binary is replaced only with --force, and then it is not run at all. Without
         // --force, one that already reports this version is left alone and counts as installed.
@@ -1690,6 +1768,7 @@ mod wallet {
 
         if !already {
             let (line, warnings) = fetch_verify_commit(
+                &mint_product(),
                 source,
                 platform,
                 &bin_dir,
@@ -1803,7 +1882,7 @@ mod wallet {
     }
 
     /// Why [`fetch_verify_commit`] installed nothing.
-    pub(super) enum CommitError {
+    pub(crate) enum CommitError {
         /// The target appeared meanwhile and `replace` was off.
         Exists,
         Other(String),
@@ -1815,13 +1894,15 @@ mod wallet {
         }
     }
 
-    /// The install pipeline shared by `install` and `upgrade`: download the release asset for THIS
-    /// version and the release's SHA256SUMS from `source`, check the digest, read the executable out
-    /// of the archive, stage it in `bin_dir`, prove it reports exactly this version's release line,
-    /// then put it at `target` in one step (`replace`: a rename over the old entry). Returns the
+    /// The install pipeline shared by `mint install`, `mint upgrade` and `maxplayer update`:
+    /// download `product`'s release asset and the release's SHA256SUMS from `source`, check the
+    /// digest, read the executable out of the archive, stage it in `bin_dir`, prove it reports
+    /// exactly that version's release line, then put it at `target` in one step (`replace`: a rename over the old entry). Returns the
     /// installed version line and non-fatal warnings. On any error nothing was installed, and the
     /// old `target` (if any) is untouched.
-    pub(super) fn fetch_verify_commit(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fetch_verify_commit(
+        product: &Product<'_>,
         source: &Source,
         platform: &str,
         bin_dir: &Path,
@@ -1830,10 +1911,11 @@ mod wallet {
         precommit: &dyn Fn() -> Result<(), String>,
         out: &mut dyn Write,
     ) -> Result<(String, Vec<String>), CommitError> {
-        let asset = asset_name(VERSION, platform);
+        let Product { bin, version, .. } = *product;
+        let asset = asset_name(bin, version, platform);
         let _ = writeln!(
             out,
-            "Downloading {MINT_BIN} {VERSION} for {platform} from {}",
+            "Downloading {bin} {version} for {platform} from {}",
             source.describe(&asset)
         );
         let archive = source.fetch(&asset, MAX_ARCHIVE_BYTES)?;
@@ -1852,7 +1934,7 @@ mod wallet {
             .into());
         }
         let _ = writeln!(out, "Verified sha256 {actual} ({asset})");
-        let binary = extract_member(&archive, &archive_member(VERSION, platform))?;
+        let binary = extract_member(&archive, &archive_member(bin, version, platform))?;
         if binary.len() as u64 > MAX_ARCHIVE_BYTES {
             return Err("the unpacked binary is implausibly large; refusing it"
                 .to_owned()
@@ -1862,19 +1944,17 @@ mod wallet {
         // Directories made here are removed again if the install is refused (dropped without
         // `keep`), after the staging file (declared later, dropped first).
         let created = CreatedDirs::create(bin_dir)?;
-        let staged = Staged::write(bin_dir, &binary)
+        let staged = Staged::write(bin_dir, bin, &binary)
             .map_err(|e| format!("could not write into {}: {e}", bin_dir.display()))?;
         // Prove it before it is installed: a binary for the wrong platform or version leaves
         // nothing behind (the staging file is removed when `staged` drops).
         let line = probe_version(&staged.path).map_err(|e| {
-            format!("the downloaded {MINT_BIN} did not run here ({e}) — nothing was installed")
+            format!("the downloaded {bin} did not run here ({e}) — nothing was installed")
         })?;
-        if !is_release_line(&line, VERSION) {
+        if !(product.is_release)(&line, version) {
             return Err(format!(
-                "the downloaded binary reports {line:?}, not a `{MINT_BIN} {VERSION} \
-                 (<commit> {RELEASE_MARKER})` release line; the mint must match this maxplayer \
-                 ({VERSION}) — \
-                 nothing was installed"
+                "the downloaded binary reports {line:?}, not a {} — nothing was installed",
+                product.expected
             )
             .into());
         }
@@ -1898,13 +1978,13 @@ mod wallet {
     /// What a directory entry is, to tell whether it changed: the entry itself (inode, size,
     /// mtime, link text) and, through a symlink, the file it reaches.
     #[derive(Debug, PartialEq, Eq)]
-    pub(super) struct Fingerprint {
+    pub(crate) struct Fingerprint {
         entry: (u64, u64, u64, i64, i64),
         link: Option<PathBuf>,
         reached: Option<(u64, u64, u64, i64, i64)>,
     }
 
-    pub(super) fn fingerprint(path: &Path) -> Option<Fingerprint> {
+    pub(crate) fn fingerprint(path: &Path) -> Option<Fingerprint> {
         let id = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
         let entry = fs::symlink_metadata(path).ok()?;
         Some(Fingerprint {
@@ -2028,8 +2108,9 @@ mod wallet {
                 );
                 let _ = writeln!(
                     out,
-                    "For a newer mint, first update maxplayer the way you installed it, then run \
-                     `maxplayer mint upgrade{bin_flag}{flags}` again."
+                    "For a newer mint, first update maxplayer (with {}), then run `maxplayer mint \
+                     upgrade{bin_flag}{flags}` again.",
+                    maxplayer_update_hint()
                 );
                 return Ok(());
             }
@@ -2062,7 +2143,7 @@ mod wallet {
             .is_symlink()
             .then(|| fs::read_link(&target).unwrap_or_default());
 
-        remove_stale_stages(&bin_dir);
+        remove_stale_stages(&bin_dir, MINT_BIN);
         // `replace`: a rename over the old entry, so a running `maxplayer-mint serve` keeps its old
         // inode and never sees a partial file.
         let unchanged = || {
@@ -2077,7 +2158,7 @@ mod wallet {
             }
         };
         let (line, warnings) =
-            fetch_verify_commit(source, platform, &bin_dir, &target, true, &unchanged, out)
+            fetch_verify_commit(&mint_product(), source, platform, &bin_dir, &target, true, &unchanged, out)
                 .map_err(|e| match e {
                     CommitError::Exists => format!("could not replace {}", target.display()),
                     CommitError::Other(message) => message,
@@ -2319,15 +2400,16 @@ mod wallet {
         Ok(())
     }
 
-    /// Remove `.maxplayer-mint.install.<pid>.*` regular files in `dir` whose process is gone or
+    /// Remove `.<bin>.install.<pid>.*` regular files in `dir` whose process is gone or
     /// that are older than [`STALE_STAGE_AGE`]. Best effort: a live install's stage is kept.
-    pub(super) fn remove_stale_stages(dir: &Path) {
+    pub(crate) fn remove_stale_stages(dir: &Path, bin: &str) {
+        let prefix = stage_prefix(bin);
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
         for entry in entries.flatten() {
             let name = entry.file_name();
-            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(STAGE_PREFIX)) else {
+            let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(prefix.as_str())) else {
                 continue;
             };
             let path = entry.path();
@@ -2413,14 +2495,15 @@ mod wallet {
     }
 
     impl Staged {
-        pub(super) fn write(dir: &Path, bytes: &[u8]) -> io::Result<Self> {
+        pub(super) fn write(dir: &Path, bin: &str, bytes: &[u8]) -> io::Result<Self> {
             let nanos = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.subsec_nanos())
                 .unwrap_or(0);
             for attempt in 0..32u32 {
                 let path = dir.join(format!(
-                    "{STAGE_PREFIX}{}.{nanos:x}{attempt}",
+                    "{}{}.{nanos:x}{attempt}",
+                    stage_prefix(bin),
                     std::process::id()
                 ));
                 let mut file = match fs::OpenOptions::new()
@@ -2657,11 +2740,11 @@ mod tests {
         assert_eq!(platform_for("macos", "x86_64"), Some("darwin-x64"));
         assert_eq!(platform_for("windows", "x86_64"), None);
         assert_eq!(
-            asset_name("0.7.3", "linux-x64"),
+            asset_name(MINT_BIN, "0.7.3", "linux-x64"),
             "maxplayer-mint-0.7.3-linux-x64.tar.gz"
         );
         assert_eq!(
-            archive_member("0.7.3", "linux-x64"),
+            archive_member(MINT_BIN, "0.7.3", "linux-x64"),
             "maxplayer-mint-0.7.3-linux-x64/maxplayer-mint"
         );
     }
@@ -2919,7 +3002,7 @@ mod tests {
     #[test]
     fn a_dropped_stage_leaves_nothing_and_commit_never_clobbers() {
         let dir = tempfile::tempdir().unwrap();
-        let staged = Staged::write(dir.path(), b"new").unwrap();
+        let staged = Staged::write(dir.path(), MINT_BIN, b"new").unwrap();
         let mode = std::fs::metadata(&staged.path)
             .unwrap()
             .permissions()
@@ -2931,7 +3014,7 @@ mod tests {
 
         let target = dir.path().join(MINT_BIN);
         std::fs::write(&target, b"old").unwrap();
-        let staged = Staged::write(dir.path(), b"new").unwrap();
+        let staged = Staged::write(dir.path(), MINT_BIN, b"new").unwrap();
         let err = staged.commit(&target, false).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(&target).unwrap(), b"old");
@@ -2941,7 +3024,7 @@ mod tests {
             "stage removed"
         );
 
-        let staged = Staged::write(dir.path(), b"new").unwrap();
+        let staged = Staged::write(dir.path(), MINT_BIN, b"new").unwrap();
         assert!(staged.commit(&target, true).unwrap().is_empty());
         assert_eq!(std::fs::read(&target).unwrap(), b"new");
         let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
@@ -3067,6 +3150,35 @@ mod tests {
     }
 
     #[test]
+    fn the_newest_of_a_release_list_is_a_stable_release_or_a_release_candidate() {
+        let newest = |tags: &[&str]| {
+            let list: Vec<_> = tags
+                .iter()
+                .map(|tag| serde_json::json!({ "tag_name": tag }))
+                .collect();
+            parse_latest(serde_json::to_string(&list).unwrap().as_bytes())
+        };
+        let ok = |tags: &[&str]| newest(tags).unwrap();
+        // By version, not by position; rc10 is after rc9.
+        assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc10", "v0.8.6"]), "0.8.7-rc10");
+        assert_eq!(ok(&["v0.8.7-rc9", "v0.8.7-rc.10"]), "0.8.7-rc.10");
+        // The stable release follows its candidates, and the next candidate follows it.
+        assert_eq!(ok(&["v0.8.7-rc12", "v0.8.7"]), "0.8.7");
+        assert_eq!(ok(&["v0.8.7", "v0.8.8-rc1", "v0.8.7-rc12"]), "0.8.8-rc1");
+        // Neither a stable release nor a release candidate.
+        let others = [
+            "relay-v18",
+            "v0.9.0-test1",
+            "v0.9.0-rc",
+            "v0.9.0-rc1.2",
+            "v0.9.0+x",
+            "9.9.9",
+        ];
+        assert_eq!(ok(&[&others[..], &["v0.8.6"]].concat()), "0.8.6");
+        assert!(newest(&others).is_err() && newest(&[]).is_err());
+    }
+
+    #[test]
     fn the_latest_check_is_bounded_and_never_echoes_the_url() {
         // Review 4: a source that never answers (a FIFO nobody writes) is cut off by the bound.
         let dir = tempfile::tempdir().unwrap();
@@ -3136,13 +3248,23 @@ mod tests {
 
         // (b) a newer maxplayer: general, the same whatever the mint, and never about the mint.
         let line = maxplayer_update_notice(&Latest::Found("999.0.0".into())).unwrap();
-        assert!(
-            line.starts_with(&format!("maxplayer 999.0.0 is available (you have {this}); update it the way you installed it")),
-            "{line}"
+        assert_eq!(
+            line,
+            format!(
+                "maxplayer 999.0.0 is available (you have {this}); update it with `maxplayer update`"
+            )
         );
-        assert!(line.contains("install.sh | sh"), "{line}");
-        assert!(line.contains("npm install -g maxplayer@latest"), "{line}");
-        assert!(!line.to_lowercase().contains("mint"), "{line}");
+        // Only what works for this install is named.
+        let hint = |exe: &str| wallet::update_hint_for(Path::new(exe));
+        let payload = "node_modules/@maxplayerai/linux-x64/bin/maxplayer";
+        for exe in [
+            "/home/a/.local/bin/maxplayer".to_owned(),
+            format!("/usr/lib/node_modules/maxplayer/{payload}"),
+        ] {
+            assert_eq!(hint(&exe), "update it with `maxplayer update`");
+        }
+        assert!(hint("/nix/store/abc-maxplayer/bin/maxplayer").starts_with("nix installed it"));
+        assert!(hint(&format!("/home/a/app/{payload}")).contains("project in /home/a/app"));
         // The `latest:` wording: a pre-release ahead of the latest stable says so, never "is newer"
         // (rc-testing: `maxplayer 0.7.3 (this maxplayer, 0.8.0-rc1, is newer)` read like an update).
         let stable = Latest::Found("0.7.3".into());
@@ -3247,17 +3369,24 @@ mod tests {
     fn stale_stages_of_dead_processes_are_removed_live_ones_kept() {
         let dir = tempfile::tempdir().unwrap();
         // pid 0 is never a process we can own; i32::MAX is never allocated.
-        let dead = dir.path().join(format!("{STAGE_PREFIX}{}.0", i32::MAX));
+        let prefix = stage_prefix(MINT_BIN);
+        assert_eq!(prefix, ".maxplayer-mint.install.");
+        let dead = dir.path().join(format!("{prefix}{}.0", i32::MAX));
         let live = dir
             .path()
-            .join(format!("{STAGE_PREFIX}{}.0", std::process::id()));
+            .join(format!("{prefix}{}.0", std::process::id()));
         let other = dir.path().join(".maxplayer-mint.other");
-        for path in [&dead, &live, &other] {
+        // Another product's stage is not this one's to clean.
+        let main = dir.path().join(format!(".maxplayer.install.{}.0", i32::MAX));
+        for path in [&dead, &live, &other, &main] {
             std::fs::write(path, b"x").unwrap();
         }
-        remove_stale_stages(dir.path());
+        remove_stale_stages(dir.path(), MINT_BIN);
         assert!(!dead.exists());
         assert!(live.exists());
         assert!(other.exists());
+        assert!(main.exists());
+        remove_stale_stages(dir.path(), "maxplayer");
+        assert!(!main.exists());
     }
 }

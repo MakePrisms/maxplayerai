@@ -426,7 +426,13 @@ pub(crate) fn nostr_nut_refusal(e: &cdk::Error) -> bool {
             | cdk::Error::UnknownErrorResponse(_)
             | cdk::Error::InvalidMintResponse(_)
             | cdk::Error::Custom(_)
-    ) && e.is_definitive_failure()
+    ) && (e.is_definitive_failure()
+        // cdk 0.18 calls these two ambiguous. Both are still the mint's own NUT error, so they are
+        // typed like the HTTPS ones; `MintRefusal::DEFINITIVE` then decides what each one means.
+        || matches!(
+            e,
+            cdk::Error::TokenAlreadySpent | cdk::Error::BlindedMessageAlreadySigned
+        ))
 }
 
 /// POST-equivalent mint request (`checkstate`, `restore`, `swap`, and HTTP-only quote paths).
@@ -566,7 +572,7 @@ pub fn check_swap_fits(mint: &str, request: &SwapRequest) -> Result<()> {
 /// `outputs` blinded outputs) fit a `nostr://` request? The refund (empty preimage) is smaller.
 ///
 /// DLEQ is not counted because it is never sent: the claim/refund is built with cdk
-/// `SwapRequest::new`, which strips every input's DLEQ (`without_dleqs`, cashu 0.17.2 NUT-03),
+/// `SwapRequest::new`, which strips every input's DLEQ (`without_dleqs`, cashu 0.18.8 NUT-03),
 /// exactly as here. `nostr_claim_bound_covers_real_signed_claim_with_dleq` pins that against a
 /// really signed claim of DLEQ-carrying proofs at the admission boundary.
 pub fn check_claim_fits(mint: &str, locked: &Proofs, outputs: usize) -> Result<()> {
@@ -627,7 +633,7 @@ mod tests {
         let lock = |n: usize| -> Proofs {
             (0..n)
                 .map(|_| {
-                    let secret: cashu::nuts::nut10::Secret = c.clone().into();
+                    let secret = cashu::nuts::nut10::Secret::try_from(c.clone()).unwrap();
                     cashu::nuts::Proof::new(
                         (1u64 << 40).into(),
                         keyset,
@@ -684,7 +690,7 @@ mod tests {
         let lock = |n: usize| -> Proofs {
             (0..n)
                 .map(|_| {
-                    let secret: cashu::nuts::nut10::Secret = c.clone().into();
+                    let secret = cashu::nuts::nut10::Secret::try_from(c.clone()).unwrap();
                     let mut p = cashu::nuts::Proof::new(
                         1u64.into(),
                         keyset,
@@ -808,8 +814,7 @@ mod tests {
                 !definitive || crate::mint::MintRefusal::DEFINITIVE.contains(&u64::from(code)),
                 "SAFETY: nostr NUT {code} is definitive only if allowlisted"
             );
-            // 11003 is the one code core counts as definitive (`nostr_nut_refusal` types it)
-            // but the allowlist does not: it is evidence the swap landed, never `refused`.
+            // 11003 is typed by core (`nostr_nut_refusal`) but not allowlisted: it is evidence the swap landed, never `refused`.
             if [11002, 11003, 11004, 50_000, 65_000].contains(&code) {
                 assert!(!definitive, "SAFETY: nostr NUT {code} stays ambiguous");
             }

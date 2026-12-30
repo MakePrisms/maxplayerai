@@ -159,6 +159,7 @@ async fn issue_1228_profile_set_names_the_refused_sign_in() {
         maxplayer_core::profile::SetProfileRequest {
             name: Some("unlinked".into()),
             about: None,
+            picture: None,
         },
     )
     .await

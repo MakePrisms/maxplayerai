@@ -11,6 +11,111 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc13
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client change since rc12: automatic updates with release candidates (#1772). The mint has no code
+  change.
+- From this version on, every RC reaches the homes that have `auto_update_rc` on within about 6 hours of
+  its GitHub release. They run it after their next restart.
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc12
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client change since rc11: updates of a global npm install through npm (#1770). The mint has no code
+  change.
+- Also on main since rc11, but not in the binary: the notification setup guide in team chat (#1745).
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc11
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17. The CDK wallet and mint databases get new migrations; 0.8.6 still
+  opens them (checked with 0.18.8).
+- Client changes since rc10: CDK 0.17.2 to 0.18.9 (#1737), the mint's release build with a CI
+  check for it (#1768), and automatic updates for homes that only use teams (#1767).
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc10
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc9: `maxplayer skill show` (#1763) and the MCP tool `skill_show` (#1764).
+  Design: `docs/specs/versioned-docs.md`.
+- To test by hand before stable: give a new agent a task that needs the docs, once with a shell and
+  once with MCP only, and see if it reads the docs from maxplayer or from the website (spec tests 16
+  and 20).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
+## v0.8.7-rc9
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc8: Buzz connector removed (#1759), `maxplayer update` (#1753), automatic
+  updates (#1757). `maxplayer update` only installs stable releases, so an update from a real
+  GitHub release to 0.8.7 can be tested only after stable 0.8.7 is out.
+- The website part of #1759 went live with the merge. Its two Vercel variables are deleted.
+- Relay: no deploy needed for this release. #1754 is a CI check only.
+- For the stable notes: leave the Buzz connector out of the highlights. No stable release had it.
+
+## v0.8.7-rc8
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client changes since rc7: team inbox `--keep` and `--ack` (#1743), seller push after an upgrade
+  (#1744), buyer log writes (#1630). #1744 was not tested with a live seller upgraded during a job.
+- Relay: `relay-v38` on the same commit carries message previews in chat notifications (#1750). It
+  adds migration 100037 (one new column on `web_push_devices`, default off). Rehearse it as
+  `docs/DEPLOYMENT.md` describes, then run `maxplayer-deploy relay-v38 --migrations-rehearsed`.
+  The client upgrade does not need this deploy.
+- The skill pages can tell agents to use `--keep` only after a release has it.
+
+## v0.8.7-rc7
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Seller retry for oversized inline answers (#1736). Scoped Buzz profile search (#1735)
+  takes effect with the relay deploy, not the client upgrade.
+- Relay and reviewer: #1695 adds opt-in scanning. The stock relay configuration still has
+  scanning **off**. Deploy reviewer support first, then enable and validate
+  `services.maxplayer.reviewer.deliveryMalware` on the pilot host. Verify fresh signatures,
+  the clean and detection controls, and settlement before inviting pilot buyers.
+  See [operator instructions](docs/execution-reviews.md#delivery-malware-scanning-experimental-off-by-default).
+  Keep the reviewer available for pinned jobs after buyer enrollment stops.
+
+## v0.8.7-rc6
+
+- GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC version. Keep npm `latest` and website pins at v0.8.6.
+- Product changes since rc5: the Buzz connector (#1730) and the profile picture (#1731). Store
+  schemas unchanged: buyer 12, seller 17. Not tested in a live Buzz community before the tag.
+- Relay: no deploy needed for this release. #1727 (one-command relay deploy) is on main and already
+  in relay-v36.
+
 ## v0.8.7-rc5
 
 - GitHub prerelease and npm `rc` on the wrapper and four platform packages. Mint archives and

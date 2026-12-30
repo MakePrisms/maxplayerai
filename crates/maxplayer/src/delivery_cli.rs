@@ -165,6 +165,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     };
     match crate::daemon::ensure_then_call(&home, method, params) {
         Ok(body) => {
+            if let Some(warning)=body["warning"].as_str(){let _=writeln!(err,"{warning}");}
             // `show <path>` prints the text itself; everything else prints the JSON body.
             match body.get("content").and_then(|c| c.as_str()) {
                 Some(content) => {

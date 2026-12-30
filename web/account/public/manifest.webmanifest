@@ -7,6 +7,12 @@
   "display": "standalone",
   "background_color": "#1a1a1a",
   "theme_color": "#1a1a1a",
+  "share_target": {
+    "action": "/chat/share",
+    "method": "POST",
+    "enctype": "multipart/form-data",
+    "params": { "files": [{ "name": "images", "accept": ["image/*"] }] }
+  },
   "icons": [
     {
       "src": "/app-192.png",

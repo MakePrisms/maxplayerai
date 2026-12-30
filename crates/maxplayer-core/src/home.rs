@@ -50,6 +50,8 @@
 //! | `trade.serve` | `MAXPLAYER_TRADE__SERVE` |
 //! | `trade.relays` (list) | `MAXPLAYER_TRADE__RELAYS=wss://a,wss://b` |
 //! | `trade.mint_relays` (list) | `MAXPLAYER_TRADE__MINT_RELAYS=wss://a` |
+//! | `auto_update` | `MAXPLAYER_AUTO_UPDATE=true\|false` |
+//! | `auto_update_rc` | `MAXPLAYER_AUTO_UPDATE_RC=true\|false` |
 //! | `reports.auto` | `MAXPLAYER_REPORTS__AUTO=ask\|always\|never` |
 //! | `reports.send_on_error` | `MAXPLAYER_REPORTS__SEND_ON_ERROR=true\|false` |
 //!
@@ -1097,6 +1099,18 @@ pub struct CredentialLeg {
     pub upstream: String,
 }
 
+impl SandboxConfig {
+    /// The image the operator chose for docker jobs, `None` when the binary supplies its own
+    /// version-pinned one (or no container is used). The `maxplayer` inside a chosen image is not
+    /// updated with the host's.
+    pub fn custom_image(&self) -> Option<&str> {
+        match self.mode {
+            SandboxMode::Docker => self.image.as_deref(),
+            SandboxMode::Launcher => None,
+        }
+    }
+}
+
 /// Which executor the `[sandbox]` section selects.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -2065,6 +2079,16 @@ pub struct MaxplayerConfig {
     /// co-signatures) is unchanged — the per-job cap is the standing spend bound on the real path.
     #[serde(default = "default_allow_real_mints")]
     pub allow_real_mints: bool,
+    /// Opt-in: a running buyer or seller daemon installs newer stable releases over its own binary
+    /// (`maxplayer update auto on|off`). It never restarts anything. Default `false`; never written
+    /// while off. Refused together with a custom sandbox image ([`SandboxConfig::custom_image`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update: bool,
+    /// With `auto_update`: release candidates are installed too, not only stable releases
+    /// (`maxplayer update auto on --rc`). Without `auto_update` it does nothing. Default `false`;
+    /// never written while off.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_update_rc: bool,
     /// Optional `[profile] name / about`. Skipped when absent so fresh homes stay unnamed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<ProfileConfig>,
@@ -2306,6 +2330,8 @@ impl Default for MaxplayerConfig {
             per_job_budget_sats: DEFAULT_PER_JOB_BUDGET_SATS,
             extra_mints: Vec::new(),
             allow_real_mints: true,
+            auto_update: false,
+            auto_update_rc: false,
             profile: None,
             seller: None,
             buzz: None,
@@ -2650,6 +2676,10 @@ const RESERVED_ENV_VARS: &[&str] = &[
     "MAXPLAYER_EVALS_SNAPSHOT_DIR",
     // `maxplayer mint` / `doctor`: where the latest-release check asks (tests point it at a file).
     "MAXPLAYER_RELEASES_LATEST_URL",
+    // The daemons' automatic update (`auto_update`): how often it checks and the release directory
+    // it downloads from (tests; the latter is `maxplayer update --from` for a daemon).
+    "MAXPLAYER_AUTO_UPDATE_POLL_SECS",
+    "MAXPLAYER_AUTO_UPDATE_FROM",
     // `maxplayer team watch --notify`: the team id it passes to the notify command. The team
     // relay is the home's `relay_url` (MAXPLAYER_RELAY_URL), so it has no variable of its own.
     "MAXPLAYER_TEAM",
@@ -2658,8 +2688,8 @@ const RESERVED_ENV_VARS: &[&str] = &[
     // `maxplayer account link`: where the website's legal versions manifest is read (tests point it
     // at a fake; empty = this build's terms and privacy versions only).
     "MAXPLAYER_LEGAL_VERSIONS_URL",
-    // `maxplayer skill check`, `account status`, `doctor`: where the published skill index is read
-    // to compare recorded skill versions (tests point it at a fake; empty = no check).
+    // No effect since the skill pages are compiled in. Still accepted: refusing it would fail every
+    // command for whoever has it set.
     "MAXPLAYER_SKILL_INDEX_URL",
     // `maxplayer webhook --secret-env MAXPLAYER_WEBHOOK_SECRET`: a webhook secret, not config.
     "MAXPLAYER_WEBHOOK_SECRET",
@@ -4576,6 +4606,67 @@ mod tests {
         assert_eq!(config.trade.mint_relays, vec!["wss://m.example"]);
         assert!(!parse_config_toml("[trade]\nserve = false\n").unwrap().trade.serve);
         assert!(parse_config_toml("[trade]\nbogus = 1\n").is_err());
+    }
+
+    /// `auto_update`: off when absent and never written while off (an older maxplayer refuses a
+    /// config with a field it does not know); on survives a write, a reload and the environment.
+    #[test]
+    fn auto_update_is_off_by_default_and_round_trips() {
+        let config = MaxplayerConfig::default();
+        assert!(!config.auto_update);
+        assert!(
+            !documented_config_toml(&config)
+                .unwrap()
+                .contains("auto_update")
+        );
+        assert!(!parse_config_toml("").unwrap().auto_update);
+
+        let on = MaxplayerConfig {
+            auto_update: true,
+            ..MaxplayerConfig::default()
+        };
+        let written = toml::to_string_pretty(&on).unwrap();
+        assert!(written.contains("\nauto_update = true\n"), "{written}");
+        assert_eq!(parse_config_toml(&written).unwrap(), on);
+
+        let from_env = |value| {
+            apply_env_layer(
+                &MaxplayerConfig::default(),
+                env(&[("MAXPLAYER_AUTO_UPDATE", value)]),
+            )
+        };
+        assert!(from_env("true").unwrap().auto_update);
+        assert!(!from_env("false").unwrap().auto_update);
+        assert!(from_env("sometimes").is_err());
+        assert!(!from_env("true").unwrap().auto_update_rc);
+
+        let rc = MaxplayerConfig {
+            auto_update_rc: true,
+            ..on
+        };
+        let written = toml::to_string_pretty(&rc).unwrap();
+        assert!(written.contains("\nauto_update_rc = true\n"), "{written}");
+        assert_eq!(parse_config_toml(&written).unwrap(), rc);
+        let rc_env = env(&[("MAXPLAYER_AUTO_UPDATE_RC", "true")]);
+        let config = apply_env_layer(&MaxplayerConfig::default(), rc_env).unwrap();
+        assert!(config.auto_update_rc && !config.auto_update);
+    }
+
+    #[test]
+    fn only_a_docker_image_the_operator_chose_is_a_custom_image() {
+        let image = |text: &str| {
+            let config = parse_config_toml(text).unwrap();
+            config.sandbox.unwrap().custom_image().map(str::to_owned)
+        };
+        assert_eq!(
+            image("[sandbox]\nmode = \"docker\"\nimage = \"x:1\"\n").as_deref(),
+            Some("x:1")
+        );
+        assert_eq!(image("[sandbox]\nmode = \"docker\"\n"), None);
+        assert_eq!(
+            image("[sandbox]\nmode = \"launcher\"\nimage = \"x:1\"\n"),
+            None
+        );
     }
 
     /// `[reports] auto` (docs/specs/maxplayer-report.md §5): `ask` when absent, never written while

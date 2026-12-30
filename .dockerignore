@@ -8,7 +8,7 @@ target/
 .git/
 .gitignore
 
-# The web frontend is not part of the seller/buyer binary
+# The web frontend is not part of the binary, except the skill pages: see the last rule
 web/
 
 # Docs, editor, and CI cruft
@@ -22,3 +22,6 @@ docs/
 key
 .maxplayer/
 data/
+
+# `maxplayer skill show` compiles these pages in. Keep this rule last: the last match wins.
+!web/app/.well-known

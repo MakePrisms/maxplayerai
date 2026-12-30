@@ -920,3 +920,53 @@ async fn team_repo_follows_private_channel_membership() {
     assert_eq!(request(&app, &h.host, "GET", &advert("git-upload-pack"), Some(&auth), vec![]).await.status(), StatusCode::FORBIDDEN);
     h.object_server.abort();
 }
+
+/// `POST /profiles/search` through the full router: every profile by default; with
+/// `MAXPLAYER_SCOPED_PROFILE_SEARCH`, only recent sellers and private-channel peers.
+#[tokio::test]
+#[ignore = "requires disposable PRIVATE_JOB_TEST_DATABASE_URL and PRIVATE_JOB_TEST_REDIS_URL"]
+async fn profile_search_follows_the_scope_setting() {
+    use buzz_core::channel::{ChannelType, ChannelVisibility, MemberRole};
+    let (reader, seller, teammate, stranger) =
+        (Keys::generate(), Keys::generate(), Keys::generate(), Keys::generate());
+    let h = harness(&Keys::generate(), None).await;
+    let db = &h.state.db;
+    for (keys, name) in [(&seller, "Astro"), (&teammate, "Asa"), (&stranger, "Rocio assistant")] {
+        let profile = EventBuilder::new(Kind::from(0), format!(r#"{{"name":"{name}"}}"#))
+            .sign_with_keys(keys)
+            .unwrap();
+        db.insert_event(h.tenant, &profile, None).await.unwrap();
+    }
+    let heartbeat = EventBuilder::new(Kind::from(30340), "")
+        .tags([Tag::parse(["d", "maxplayer-seller"]).unwrap()])
+        .sign_with_keys(&seller)
+        .unwrap();
+    db.insert_event(h.tenant, &heartbeat, None).await.unwrap();
+    let reader_bytes = reader.public_key().to_bytes();
+    let channel = db
+        .create_channel(h.tenant, "crew", ChannelType::Stream, ChannelVisibility::Private, None, &reader_bytes, None)
+        .await
+        .unwrap();
+    db.add_member(h.tenant, channel.id, &teammate.public_key().to_bytes(), MemberRole::Member, Some(&reader_bytes))
+        .await
+        .unwrap();
+
+    let everyone = [&seller, &teammate, &stranger].map(|keys| keys.public_key().to_hex());
+    for (scoped, expected) in [(false, &everyone[..]), (true, &everyone[..2])] {
+        let mut state = (*h.state).clone();
+        Arc::make_mut(&mut state.config).maxplayer_scoped_profile_search = scoped;
+        let app = crate::router::build_router(Arc::new(state));
+        let path = "/profiles/search";
+        let body = br#"{"query":"as","limit":50}"#.to_vec();
+        let auth = token(&reader, &format!("https://{}{path}", h.host), "POST", Some(&body));
+        let response = request(&app, &h.host, "POST", path, Some(&auth), body).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events: Vec<Event> = serde_json::from_slice(&bytes).unwrap();
+        let mut found: Vec<_> = events.iter().map(|event| event.pubkey.to_hex()).collect();
+        let mut expected = expected.to_vec();
+        found.sort();
+        expected.sort();
+        assert_eq!(found, expected, "scoped: {scoped}");
+    }
+}

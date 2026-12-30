@@ -1631,6 +1631,9 @@ impl SwarmIo for DaemonIo {
             && (free || reservation == Some(ReservationState::Spent))
         {
             let bind = job_lifecycle::load_accepted_bind(&c.home, job_id).map_err(es)?;
+            if let Some(accepted) = &bind {
+                crate::review::protected::release_async(&c.home, accepted).await?;
+            }
             let keys = buyer_keys(&c.home)?;
             let view = job_lifecycle::fetch_job_view_async(
                 &c.home,
@@ -1649,7 +1652,14 @@ impl SwarmIo for DaemonIo {
                 awarded_at,
                 session,
                 progress: Progress::Settled {
-                    answer: bind.and_then(|b| b.inline_answer),
+                    answer: bind.and_then(|b| {
+                        // A swarm result feeds an agent directly; do not auto-open a gap.
+                        if b.unscanned_signature.is_some() {
+                            Some(crate::review::confirmation::WARNING.into())
+                        } else {
+                            b.inline_answer
+                        }
+                    }),
                     context_reset: false,
                 },
             });
@@ -1721,6 +1731,9 @@ impl SwarmIo for DaemonIo {
         let progress = match row.state.as_str() {
             "collected" => {
                 let bind = job_lifecycle::load_accepted_bind(&c.home, followup_id).map_err(es)?;
+                if let Some(accepted) = &bind {
+                    crate::review::protected::release_async(&c.home, accepted).await?;
+                }
                 let keys = buyer_keys(&c.home)?;
                 let view = job_lifecycle::fetch_job_view_async(
                     &c.home,
@@ -1735,7 +1748,14 @@ impl SwarmIo for DaemonIo {
                     r.session.reply.as_deref() == Some(followup_id) && r.session.context_reset
                 });
                 Progress::Settled {
-                    answer: bind.and_then(|b| b.inline_answer),
+                    answer: bind.and_then(|b| {
+                        // A swarm result feeds an agent directly; do not auto-open a gap.
+                        if b.unscanned_signature.is_some() {
+                            Some(crate::review::confirmation::WARNING.into())
+                        } else {
+                            b.inline_answer
+                        }
+                    }),
                     context_reset,
                 }
             }

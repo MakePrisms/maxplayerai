@@ -157,10 +157,10 @@ async fn invalid_tokens_refused_before_journal() {
     for p in &mut bad_dleq {
         p.dleq.as_mut().unwrap().e = SecretKey::generate();
     }
-    let locked: cashu::secret::Secret = cashu::nuts::nut10::Secret::from(
-        cashu::nuts::SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None),
-    )
-    .try_into()
+    let locked = cashu::secret::Secret::try_from(cashu::nuts::SpendingConditions::new_p2pk(
+        SecretKey::generate().public_key(),
+        None,
+    ))
     .unwrap();
     let multi = Token::TokenV3(TokenV3 {
         token: vec![
@@ -596,7 +596,7 @@ async fn transient_50000_for_a_landed_swap_is_credited_on_recover() {
     assert_eq!(m.faults.swaps.load(SeqCst), 1, "SAFETY: one swap");
 }
 
-/// Round 3 (Bob's decision (a), limited retry): against cdk 0.17.2 no allowlisted code
+/// Round 3 (Bob's decision (a), limited retry): against cdk 0.18.8 no allowlisted code
 /// can succeed on an identical replay, so the retryable set is EMPTY and every refusal
 /// is final. Here an output-side code (12002 KeysetInactive, the reviewer's rotated
 /// keyset case) is journaled; a repeat `receive` (even after the fault clears) never

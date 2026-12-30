@@ -68,6 +68,7 @@ pub fn read(
     offset: usize,
     max_bytes: Option<usize>,
 ) -> Result<Value, String> {
+    crate::review::protected::release(home, bind)?;
     let max = max_bytes
         .unwrap_or(READ_DEFAULT_BYTES)
         .clamp(1, READ_MAX_BYTES);
@@ -227,6 +228,7 @@ pub fn extract(
     bind: &AcceptedBind,
     to: Option<&Path>,
 ) -> Result<(PathBuf, Vec<String>), String> {
+    crate::review::protected::release(home, bind)?;
     if collect::bind_is_inline(bind) {
         return Err(
             "this is an inline answer; it is already written as answer.txt (get_job \

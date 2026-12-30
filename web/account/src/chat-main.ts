@@ -9,7 +9,7 @@ import { WEB_CHAT_PUSH } from "./config.ts";
 import { ChatPage } from "./chat.ts";
 import { INVITE_PUBKEY_OVERRIDE, RELAY_URL } from "./config.ts";
 import { browserMedia } from "./media-browser.ts";
-import { installButton, registerChatWorker } from "./pwa.ts";
+import { installControls, registerChatWorker } from "./pwa.ts";
 import { wireMenu } from "./menu.ts";
 
 wireMenu();
@@ -23,7 +23,7 @@ if (root) {
     doc: document,
     standalone,
     push: WEB_CHAT_PUSH ? ctx => new ChatPush(ctx) : undefined,
-    install: standalone ? undefined : installButton(window),
+    install: standalone ? undefined : installControls(window),
     root,
     location,
     history,
@@ -43,5 +43,23 @@ if (root) {
     media: browserMedia(window),
   });
   window.addEventListener("hashchange", () => page.openHash());
+  // Claim before sign-in or team discovery can replace the fragment.
+  if (location.hash.startsWith("#share=")) {
+    const id = location.hash.slice(7);
+    history.replaceState(null, "", location.pathname);
+    const worker = navigator.serviceWorker?.controller;
+    if (!worker || id === "failed") page.offerShare([]);
+    else {
+      const { port1, port2 } = new MessageChannel();
+      const finish = (files: File[]) => {
+        clearTimeout(timer);
+        port1.close();
+        page.offerShare(files);
+      };
+      const timer = setTimeout(() => finish([]), 10000);
+      port1.onmessage = event => finish(event.data);
+      worker.postMessage({ type: "take-share", id }, [port2]);
+    }
+  }
   void page.start();
 }

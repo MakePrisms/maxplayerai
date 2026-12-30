@@ -1169,7 +1169,7 @@ fn status_says_when_a_newer_maxplayer_is_released() {
         .unwrap_or_else(|| panic!("no update line: {out}"));
     assert!(
         update.contains(&format!(
-            "maxplayer 999.0.0 is available (you have {VERSION}); update it the way you installed it"
+            "maxplayer 999.0.0 is available (you have {VERSION}); update it with `maxplayer update`"
         )),
         "{out}"
     );
@@ -1234,11 +1234,7 @@ fn the_maxplayer_update_notice_shows_with_no_mint_installed_and_never_names_the_
         )),
         "{update}"
     );
-    assert!(update.contains("install.sh | sh"), "{update}");
-    assert!(
-        update.contains("npm install -g maxplayer@latest"),
-        "{update}"
-    );
+    assert!(update.contains("`maxplayer update`"), "{update}");
     assert!(!update.to_lowercase().contains("mint"), "{update}");
     assert!(!out.contains("upgrade:"), "{out}");
     let (_, out, _) = info(&["--json"]);
@@ -1544,12 +1540,8 @@ fn doctor_shows_the_maxplayer_update_with_no_mint_installed_on_its_own_row() {
     assert!(update.starts_with("WARN "), "{update}");
     assert!(
         update.contains(&format!(
-            "maxplayer 999.0.0 is available (you have {VERSION}); update it the way you installed it"
+            "maxplayer 999.0.0 is available (you have {VERSION}); update it with `maxplayer update`"
         )),
-        "{update}"
-    );
-    assert!(
-        update.contains("install.sh | sh") && update.contains("npm install -g maxplayer@latest"),
         "{update}"
     );
     assert!(!update.to_lowercase().contains("mint"), "{update}");

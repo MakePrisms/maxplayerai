@@ -751,7 +751,9 @@ answer — or a session's other inline shapes above — longer than the seller's
 be cut and delivered, and the seller MUST refuse it with `delivery_failed`: the agent ran and
 answered. (The reference seller tells the agent the answer limit, 4076 bytes after the marker and
 any decoration are stripped; a containerized seat also caps the agent's whole raw message at 4096
-bytes, so a heavily decorated answer near the limit can be refused there.)
+bytes, so a heavily decorated answer near the limit can be refused there. When an answer is too
+long, no files were written and there is time before the deadline, it tells the same agent the size
+and asks once for a shorter answer or a file, before it refuses.)
 
 The execution metadata block is what the seller reports about its own run. Nothing verifies it. A
 reader MUST NOT treat it as proof that a given harness or model ran.

@@ -20,13 +20,48 @@ self.addEventListener("activate", event => {
   )));
 });
 
+// A share is not a cache entry. Keep it in memory only until the redirected
+// chat claims its random fragment, or until the launch times out.
+const shares = new Map();
+async function receiveShare(request, done) {
+  const redirect = id => Response.redirect(new URL("/chat#share=" + id, self.location.origin), 303);
+  try {
+    const data = await request.formData();
+    const files = data.getAll("images");
+    if (files.length && files.length <= 4 && shares.size < 4 &&
+        files.every(f => f instanceof File && f.type.startsWith("image/") && f.size <= 50 * 1024 * 1024)) {
+      const id = crypto.randomUUID();
+      const release = () => {
+        clearTimeout(timer);
+        shares.delete(id);
+        done();
+      };
+      const timer = setTimeout(release, 60000);
+      shares.set(id, { files, release });
+      return redirect(id);
+    }
+  } catch { /* A malformed share must not fall through to the network. */ }
+  done();
+  return redirect("failed");
+}
+
 self.addEventListener("message", event => {
   if (event.data === "activate") event.waitUntil(self.skipWaiting());
   if (event.data === "chat-push-client") event.ports[0]?.postMessage(event.source?.id);
+  if (event.data?.type !== "take-share" || !event.ports[0] || !event.source || !chatClient(event.source)) return;
+  const share = shares.get(event.data.id);
+  event.ports[0].postMessage(share?.files ?? []);
+  share?.release();
 });
 
 self.addEventListener("fetch", event => {
   const request = event.request;
+  if (request.method === "POST" && request.url === self.location.origin + "/chat/share") {
+    let done;
+    event.waitUntil(new Promise(resolve => { done = resolve; }));
+    event.respondWith(receiveShare(request, done));
+    return;
+  }
   if (request.method !== "GET" || !urls.has(request.url) ||
       request.headers.has("authorization") || request.headers.has("range")) return;
   // Serve the HTML and its stamped assets together until the next version activates.
@@ -48,6 +83,18 @@ function chatClient(client) {
 }
 
 const title = "Maxplayer";
+
+function previewCopy(preview, reason) {
+  const safe = (value, max) => typeof value === "string" && value.length <= max &&
+    !/[\p{Cc}\p{Zl}\p{Zp}\u061c\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]/u.test(value);
+  if (!safe(preview?.team, 97) || !preview.team.trim() ||
+      !safe(preview.sender, 65) || !preview.sender.trim() || !safe(preview.text, 241)) return;
+  const context = reason === "mention" ? " · Mention" : reason === "reply" ? " · Reply" : "";
+  return {
+    title: preview.team + context,
+    body: preview.sender + ": " + (preview.text.trim() || messages.get(reason)),
+  };
+}
 
 function neutral() {
   return self.registration.showNotification(title, { body: "Open Maxplayer", tag: "chat", renotify: false });
@@ -107,8 +154,9 @@ async function display(data) {
   if (!messages.has(reason) || !uuid(team) || !hex(event)) return neutral();
   const hash = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(generation + ":" + team));
   const tag = Array.from(new Uint8Array(hash), x => x.toString(16).padStart(2, "0")).join("");
-  return self.registration.showNotification(title, {
-    body: messages.get(reason), tag, renotify: false, data: { generation, team, event },
+  const preview = state.active.previewSetting?.enabled === true && previewCopy(data.preview, reason);
+  return self.registration.showNotification(preview?.title ?? title, {
+    body: preview?.body ?? messages.get(reason), tag, renotify: false, data: { generation, team, event },
   });
 }
 

@@ -3,6 +3,7 @@ mod support;
 use cashu::nuts::{CurrencyUnit, Proof, SecretKey, State, Token};
 use cdk::{cdk_database::WalletDatabase, mint_url::MintUrl};
 use cdk_common::wallet::ProofInfo;
+use maxplayer_core::cdk_keysets::WalletKeysets;
 use maxplayer_trade::{
     journal::Journal,
     money, receive,
@@ -179,7 +180,7 @@ async fn reclaim_after_partial_redemption_returns_only_the_rest() {
             &wallet::wallet(a.path(), &m.url)
                 .await
                 .unwrap()
-                .get_mint_keysets(cdk::wallet::KeysetFilter::All)
+                .get_mint_keysets(cdk::wallet::types::KeysetFilter::All)
                 .await
                 .unwrap(),
         )
@@ -259,10 +260,10 @@ async fn refusals_have_no_side_effects() {
     db.reserve_proofs(vec![biggest.y], &uuid::Uuid::new_v4())
         .await
         .unwrap();
-    let locked: cashu::secret::Secret = cashu::nuts::nut10::Secret::from(
-        cashu::nuts::SpendingConditions::new_p2pk(SecretKey::generate().public_key(), None),
-    )
-    .try_into()
+    let locked = cashu::secret::Secret::try_from(cashu::nuts::SpendingConditions::new_p2pk(
+        SecretKey::generate().public_key(),
+        None,
+    ))
     .unwrap();
     let fake = Proof::new(
         1024.into(),

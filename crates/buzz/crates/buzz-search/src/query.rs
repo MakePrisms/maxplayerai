@@ -465,6 +465,48 @@ fn tier_name(column: &str) -> String {
 /// Largest page size [`search_profile_names`] accepts.
 pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 
+/// MAXPLAYER: the seller heartbeat kind (`KIND_MOBEE_SELLER_HEARTBEAT` in
+/// buzz-relay).
+const KIND_SELLER_HEARTBEAT: i32 = 30340;
+/// MAXPLAYER: a seller stays in scoped name search this long after its last
+/// heartbeat.
+const SELLER_SEARCH_DAYS: i32 = 7;
+
+/// MAXPLAYER: keeps only the people `reader` may find by name: `reader`,
+/// sellers with a heartbeat in the last [`SELLER_SEARCH_DAYS`], and people who
+/// share a private channel (DMs included) with `reader`. Open channels do not
+/// count, because anyone can join them.
+fn push_reader_scope(
+    qb: &mut QueryBuilder<sqlx::Postgres>,
+    community: CommunityId,
+    reader: [u8; 32],
+) {
+    qb.push(" WHERE (best.person = ");
+    qb.push_bind(reader.to_vec());
+    qb.push(" OR EXISTS (SELECT 1 FROM events hb WHERE hb.community_id = ");
+    qb.push_bind(*community.as_uuid());
+    qb.push(" AND hb.pubkey = best.person AND hb.kind = ");
+    qb.push_bind(KIND_SELLER_HEARTBEAT);
+    qb.push(" AND hb.created_at > now() - make_interval(days => ");
+    qb.push_bind(SELLER_SEARCH_DAYS);
+    qb.push(
+        ") AND hb.channel_id IS NULL AND hb.deleted_at IS NULL) \
+         OR EXISTS (SELECT 1 FROM channel_members mine \
+         JOIN channels ch ON ch.community_id = mine.community_id AND ch.id = mine.channel_id \
+         JOIN channel_members theirs ON theirs.community_id = mine.community_id \
+         AND theirs.channel_id = mine.channel_id \
+         WHERE mine.community_id = ",
+    );
+    qb.push_bind(*community.as_uuid());
+    qb.push(" AND mine.pubkey = ");
+    qb.push_bind(reader.to_vec());
+    qb.push(
+        " AND mine.removed_at IS NULL AND ch.visibility = 'private' \
+         AND ch.deleted_at IS NULL AND theirs.pubkey = best.person \
+         AND theirs.removed_at IS NULL))",
+    );
+}
+
 /// Find people whose current kind:0 `name` or `display_name` matches `q`,
 /// or, with `verified_by`, whose current verified profile does.
 ///
@@ -488,12 +530,16 @@ pub const PROFILE_NAMES_PER_PAGE_MAX: u32 = 100;
 /// Each person yields their current kind:0, when they have one, then, with
 /// `verified_by`, their current verified profile, when they have one,
 /// whichever of the two matched.
+///
+/// MAXPLAYER: with `reader`, only people `reader` may find are counted and
+/// returned; see [`push_reader_scope`].
 #[datastore_span(name = "search_profile_names", system = "postgresql")]
 pub async fn search_profile_names(
     pool: &PgPool,
     community: CommunityId,
     q: &str,
     verified_by: Option<[u8; 32]>,
+    reader: Option<[u8; 32]>,
     page: u32,
     per_page: u32,
 ) -> Result<SearchResult, SearchError> {
@@ -566,9 +612,12 @@ pub async fn search_profile_names(
         // Each person ranks by their single best match, not by mixing sources.
         "), people AS (SELECT * FROM (SELECT DISTINCT ON (person) person, tier, \
          rank, created_at FROM matches \
-         ORDER BY person, tier, rank DESC, created_at DESC) AS best \
-         ORDER BY tier, rank DESC, created_at DESC, person LIMIT ",
+         ORDER BY person, tier, rank DESC, created_at DESC) AS best",
     );
+    if let Some(reader) = reader {
+        push_reader_scope(&mut qb, community, reader);
+    }
+    qb.push(" ORDER BY tier, rank DESC, created_at DESC, person LIMIT ");
     qb.push_bind(per_page as i64);
     qb.push(" OFFSET ");
     qb.push_bind(offset);

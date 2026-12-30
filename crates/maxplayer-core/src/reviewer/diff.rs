@@ -111,40 +111,7 @@ pub(super) fn plan_with_inputs(
     deadline: std::time::Instant,
 ) -> Result<Plan, String> {
     let repo = git2::Repository::open_bare(path).map_err(|_| "input_unavailable")?;
-    crate::private_content::repositories::check_object_quotas(&repo)
-        .map_err(|_| "input_too_large")?;
-    let oid = git2::Oid::from_str(commit).map_err(|_| "invalid_subject")?;
-    verify_object(&repo, oid, git2::ObjectType::Commit)?;
-    let tip = repo.find_commit(oid).map_err(|_| "input_unavailable")?;
-    let tree = tip.tree().map_err(|_| "input_unavailable")?;
-    verify_object(&repo, tree.id(), git2::ObjectType::Tree)?;
-    let baseline = match base {
-        Some(base) => {
-            let id = git2::Oid::from_str(base).map_err(|_| "invalid_subject")?;
-            verify_object(&repo, id, git2::ObjectType::Commit)?;
-            if oid != id
-                && !repo
-                    .graph_descendant_of(oid, id)
-                    .map_err(|_| "input_unavailable")?
-            {
-                return Err("input_integrity".into());
-            }
-            let tree = repo
-                .find_commit(id)
-                .and_then(|c| c.tree())
-                .map_err(|_| "input_unavailable")?;
-            verify_object(&repo, tree.id(), git2::ObjectType::Tree)?;
-            Some(tree)
-        }
-        None => None, // New artifact job: compare with the empty tree, never a seller-chosen parent.
-    };
-    let mut options = git2::DiffOptions::new();
-    // Do not let repository attributes suppress text from the security review.
-    // Inspect both sides before asking libgit2 for a text patch.
-    options.context_lines(3).force_text(true);
-    let diff = repo
-        .diff_tree_to_tree(baseline.as_ref(), Some(&tree), Some(&mut options))
-        .map_err(|_| "input_unavailable")?;
+    let diff = verified_diff(&repo, commit, base)?;
     let skip = unchanged_inputs(&repo, &diff, inputs, deadline)?;
     let mut context =
         json!({"task":task,"subject":subject,"base_commit":base,"delivered_commit":commit});
@@ -177,13 +144,55 @@ pub(super) fn plan_with_inputs(
     Ok(plan)
 }
 
+pub(super) fn verified_diff<'a>(
+    repo: &'a git2::Repository,
+    commit: &str,
+    base: Option<&str>,
+) -> Result<git2::Diff<'a>, String> {
+    crate::private_content::repositories::check_object_quotas(repo)
+        .map_err(|_| "input_too_large")?;
+    let oid = git2::Oid::from_str(commit).map_err(|_| "invalid_subject")?;
+    verify_object(repo, oid, git2::ObjectType::Commit)?;
+    let tip = repo.find_commit(oid).map_err(|_| "input_unavailable")?;
+    let tree = tip.tree().map_err(|_| "input_unavailable")?;
+    verify_object(repo, tree.id(), git2::ObjectType::Tree)?;
+    let baseline = match base {
+        Some(base) => {
+            let id = git2::Oid::from_str(base).map_err(|_| "invalid_subject")?;
+            verify_object(repo, id, git2::ObjectType::Commit)?;
+            if oid != id
+                && !repo
+                    .graph_descendant_of(oid, id)
+                    .map_err(|_| "input_unavailable")?
+            {
+                return Err("input_integrity".into());
+            }
+            let tree = repo
+                .find_commit(id)
+                .and_then(|c| c.tree())
+                .map_err(|_| "input_unavailable")?;
+            verify_object(repo, tree.id(), git2::ObjectType::Tree)?;
+            Some(tree)
+        }
+        None => None, // New artifact job: compare with the empty tree, never a seller-chosen parent.
+    };
+    let mut options = git2::DiffOptions::new();
+    // Do not let repository attributes suppress text from the security review.
+    // Inspect both sides before asking libgit2 for a text patch.
+    options.context_lines(3).force_text(true);
+    let diff = repo
+        .diff_tree_to_tree(baseline.as_ref(), Some(&tree), Some(&mut options))
+        .map_err(|_| "input_unavailable")?;
+    Ok(diff)
+}
+
 /// Indices of the deltas in `diff` that ADD a buyer input exactly as the buyer supplied it: the
 /// path is a manifest path, the mode is a plain file (`0o100644`, what every input is snapshotted
 /// as), and the blob's size and SHA-256 equal the manifest's. The manifest is authenticated buyer
 /// content, so a seller cannot widen this set: hiding a file needs its exact bytes at its exact
 /// path, which is the buyer's own input. A modified or deleted input, an input moved to another
 /// path or made executable, and every other file stay in the diff.
-fn unchanged_inputs(
+pub(super) fn unchanged_inputs(
     repo: &git2::Repository,
     diff: &git2::Diff<'_>,
     inputs: &[crate::private_content::Attachment],
@@ -239,6 +248,9 @@ struct GitAssets {
 impl GitAssets {
     fn add(&mut self, file: &git2::DiffFile<'_>, bytes: &[u8], side: &str, requests: &Requests) -> Result<Value, String> {
         let path = file.path().and_then(Path::to_str).ok_or("unsupported_input")?;
+        self.add_bytes(path,file.mode()==git2::FileMode::BlobExecutable,file.id(),bytes,side,requests)
+    }
+    fn add_bytes(&mut self, path:&str, executable:bool, oid:git2::Oid, bytes:&[u8], side:&str, requests:&Requests)->Result<Value,String>{
         let side = if side == "old" { FileSide::Old } else { FileSide::New };
         let failure = |code: String, reason| match code.as_str() {
             "unsupported_input" => FileIssue::snapshot(path, side, reason),
@@ -246,8 +258,7 @@ impl GitAssets {
             "input_too_large" => FileIssue::snapshot(path, side, FileReason::ReviewLimit),
             _ => code, // Never turn infrastructure failures into permanent input errors.
         };
-        let mut info = json!({"oid":file.id().to_string()});
-        let executable = file.mode() == git2::FileMode::BlobExecutable;
+        let mut info = json!({"oid":oid.to_string()});
         let paths = if let Some(mime) = assets::git_mime(bytes) {
             let context = json!({"git":requests.context, "path":path, "side":side, "mime":mime});
             let media = assets::Media::git(bytes, &mime, context, requests.deadline)
@@ -486,6 +497,18 @@ pub(super) fn relay_plan(
     keys: &Keys,
     deadline: std::time::Instant,
 ) -> Result<Plan, String> {
+    let scratch=fetch_delivery(relay,url,branch,commit,keys,deadline)?;
+    plan_with_inputs(&scratch.0, commit, base, inputs, task, subject, model, deadline)
+}
+
+pub(super) fn fetch_delivery(
+    relay: &str,
+    url: &str,
+    branch: &str,
+    commit: &str,
+    keys: &Keys,
+    deadline: std::time::Instant,
+) -> Result<ReviewScratch, String> {
     validate_git_destination(relay, url)?;
     let source = review_source_ref(branch)?;
     let scratch = ReviewScratch::new()?;
@@ -502,9 +525,60 @@ pub(super) fn relay_plan(
     )
     .map_err(|_| "input_unavailable")?;
     verify_fetched_tip(&repo, commit)?;
-    plan_with_inputs(&scratch.0, commit, base, inputs, task, subject, model, deadline)
+    Ok(scratch)
 }
 
+// Never re-read a mutable repository after scanning. Only the retained,
+// scanned new-side payloads can enter format decoding or provider input.
+pub(super) fn scanned_plan<'a>(
+    files: impl Iterator<Item = (&'a str, i32, &'a [u8])>,
+    task: &str,
+    subject: &Subject,
+    model: &str,
+    deadline: std::time::Instant,
+) -> Result<Plan, String> {
+    let mut requests = Requests {
+        context: json!({"task":task,"subject":subject,"scope":"complete scanned new-side files only"}),
+        changes: vec![],
+        file: private_spool()?,
+        ranges: vec![],
+        offset: 0,
+        model: model.into(),
+        deadline,
+    };
+    if requests.state(&[])?.len() > 24 * 1024 {
+        return Err("input_too_large".into());
+    }
+    let mut assets = GitAssets::default();
+    for (path, mode, bytes) in files {
+        if std::time::Instant::now() >= deadline {
+            return Err("input_unavailable".into());
+        }
+        let mut entry = json!({"new_path":path,"new_mode":mode});
+        if subject.commit.is_some()
+            && (assets::git_mime(bytes).is_some()
+                || fonts::recognized(bytes)
+                || bytes.contains(&0)
+                || std::str::from_utf8(bytes).is_err())
+        {
+            let oid = git2::Oid::hash_object(git2::ObjectType::Blob, bytes)
+                .map_err(|_| "input_integrity")?;
+            entry["new"] =
+                assets.add_bytes(path, mode == 0o100755, oid, bytes, "new", &requests)?;
+        } else {
+            entry["patch"] = json!(std::str::from_utf8(bytes).map_err(|_| "unsupported_input")?);
+        }
+        requests.add(entry)?;
+    }
+    requests.flush_rest()?;
+    let mut plan = Plan::prepared(requests.file, requests.ranges, model, deadline)?;
+    if subject.commit.is_some() {
+        plan.coverage = Some(assets.coverage);
+    }
+    plan.media = assets.media;
+    plan.unscreened_paths = assets.paths;
+    Ok(plan)
+}
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -118,6 +118,14 @@ fn dispatch(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> i32 {
         // `maxplayer-mint` at this version and sets up <home>/mint/, `mint upgrade` replaces an
         // older released one, `mint uninstall` removes the binary (never <home>/mint/).
         Some("mint") => crate::mint_cli::run(&args[2..], out, err),
+        // Replace this binary with the latest stable release; running daemons keep the old one.
+        #[cfg(feature = "wallet")]
+        Some("update") => crate::update_cli::run(&args[2..], out, err),
+        // INTERNAL: the automatic update a command started in the background. Never a user surface.
+        #[cfg(feature = "wallet")]
+        Some(crate::auto_update::BACKGROUND_ARG) if args.len() == 2 => {
+            crate::auto_update::background_check()
+        }
         // Swarms on the home's relay (docs/specs/swarm.md §6): list, join, create, decide, ….
         Some("swarm") => crate::swarm_cli::run(&args[2..], out, err),
         // Teams on the home's relay (docs/specs/maxplayer-team.md): chat, follows and a shared repo.
@@ -432,7 +440,12 @@ fn usage(err: &mut dyn Write) -> i32 {
 fn write_usage(out: &mut dyn Write) {
     let _ = write!(
         out,
-        "Usage:\n  maxplayer [--help | --version]\n  maxplayer version\n  maxplayer skill    # print where the agent documentation lives (orientation URL + skill index); no wallet, key or network\n  maxplayer skill <applied|check> ...   # record the skill versions you copied into your instructions; check for newer ones\n  maxplayer mcp\n  maxplayer buyer serve   # persistent per-home daemon (exclusive lock, unix-socket RPC); `maxplayer buyer status` = thin client\n  maxplayer doctor   # seller environment self-check (git, credential helper, relay, mint, agent)\n  maxplayer wallet <setup|balance|pending|mint|mint-complete|send|receive|melt|invoice|mints|reconcile> ...\n  maxplayer profile set [--name <name>] [--about <about>]   # publish kind-0 identity\n  maxplayer whoami [--home <dir>]   # print this seat's public identity (hex pubkey, npub, resolved home)\n  maxplayer account <link|status|marketing on|off>   # link this agent's key to your email (required to write to the relay)\n  maxplayer report \"<what went wrong>\" [--job <id>] [--last-error | --error <id>] [--yes] | report errors   # send a bug report to the maxplayer team (shown whole, sent only after the user's yes)\n  maxplayer mint [install|upgrade|uninstall|init|name|serve|issue|restore|version]   # this home's credit mint: show it, install/upgrade the released maxplayer-mint at this version, uninstall the binary, or run a maxplayer-mint command for this home\n  maxplayer swarm <list|show|join|leave|create|job|decide|members> ...   # swarms: groups of sellers a buyer gives goals to\n"
+        "Usage:\n  maxplayer [--help | --version]\n  maxplayer version\n  maxplayer skill    # print where the agent documentation lives (orientation URL + skill index); no wallet, key or network\n  maxplayer skill <applied|check> ...   # record the skill versions you copied into your instructions; check for newer ones\n  maxplayer mcp\n  maxplayer buyer serve   # persistent per-home daemon (exclusive lock, unix-socket RPC); `maxplayer buyer status` = thin client\n  maxplayer doctor   # seller environment self-check (git, credential helper, relay, mint, agent)\n  maxplayer wallet <setup|balance|pending|mint|mint-complete|send|receive|melt|invoice|mints|reconcile> ...\n  maxplayer profile set [--name <name>] [--about <about>] [--picture <image file>]   # publish kind-0 identity\n  maxplayer whoami [--home <dir>]   # print this seat's public identity (hex pubkey, npub, resolved home)\n  maxplayer account <link|status|marketing on|off>   # link this agent's key to your email (required to write to the relay)\n  maxplayer report \"<what went wrong>\" [--job <id>] [--last-error | --error <id>] [--yes] | report errors   # send a bug report to the maxplayer team (shown whole, sent only after the user's yes)\n  maxplayer mint [install|upgrade|uninstall|init|name|serve|issue|restore|version]   # this home's credit mint: show it, install/upgrade the released maxplayer-mint at this version, uninstall the binary, or run a maxplayer-mint command for this home\n  maxplayer swarm <list|show|join|leave|create|job|decide|members> ...   # swarms: groups of sellers a buyer gives goals to\n"
+    );
+    #[cfg(feature = "wallet")]
+    let _ = writeln!(
+        out,
+        "  maxplayer update   # replace this binary with the latest stable release (checked against its SHA256SUMS); restart running daemons yourself; `update auto on` lets a running daemon do it (`maxplayer update --help`)"
     );
     #[cfg(feature = "wallet")]
     let _ = writeln!(
@@ -460,7 +473,7 @@ fn write_usage(out: &mut dyn Write) {
     #[cfg(feature = "acp")]
     let _ = write!(
         out,
-        "  maxplayer seller buzz --help   # let people in a Buzz community work with this seller in chat\n  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
+        "  maxplayer seller serve --agent <claude|cursor|codex> --rate-sats <n> [--git-remote <url>] [--claim-open-pool] [--accept-open-targeted]\n  maxplayer seller serve   # zero-prompt relaunch from config.toml\n  maxplayer sandbox-reap --seat <64-hex> [--dry-run]   # remove a RETIRED seat's leftover containment holders\n"
     );
     let _ = writeln!(
         out,
@@ -791,7 +804,7 @@ mod tests {
     }
 
     // The docs pointer on the paths that had none. Measured on the base commit: the whole binary
-    // carried exactly one route to https://www.maxplayer.ai/skill.md, the MCP handshake text — so
+    // carried exactly one route to the docs, the MCP handshake text — so
     // a seller-only operator, or an agent driving the CLI directly, was never told where the
     // guides are. Every assertion is against the ONE shared constant, never a hand-copied URL: a
     // copy in the test would let the constant change while the test keeps passing against the old
@@ -799,12 +812,13 @@ mod tests {
     // the top-level help is where an agent looks first.
     #[test]
     fn help_and_skill_carry_the_docs_pointer() {
-        let url = crate::skill::SKILL_URL;
+        let pointer = crate::skill::docs_pointer_line();
+        let pointer = pointer.as_str();
 
         let (code, out, _) = run_captured(["maxplayer", "--help"]);
         assert_eq!(code, 0);
         assert!(
-            out.contains(url),
+            out.contains(pointer),
             "`maxplayer --help` must point at the docs:\n{out}"
         );
         assert!(
@@ -827,19 +841,15 @@ mod tests {
         let (code, _, err) = run_captured(["maxplayer", "unknown"]);
         assert_eq!(code, 1);
         assert!(
-            err.contains(url),
+            err.contains(pointer),
             "usage on stderr must carry the pointer too:\n{err}"
         );
 
         let (code, out, err) = run_captured(["maxplayer", "skill"]);
         assert_eq!(code, 0, "stderr={err}");
         assert!(
-            out.contains(url),
-            "`maxplayer skill` must print the orientation URL:\n{out}"
-        );
-        assert!(
-            out.contains(crate::skill::SKILL_INDEX_URL),
-            "`maxplayer skill` must print the skill index URL:\n{out}"
+            out.contains("maxplayer skill show overview"),
+            "`maxplayer skill` must name the orientation page:\n{out}"
         );
         assert!(
             err.is_empty(),

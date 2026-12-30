@@ -113,15 +113,26 @@ impl SearchService {
     }
 
     /// Find people by profile name, and by verified profile names signed by
-    /// `verified_by`; see [`search_profile_names`].
+    /// `verified_by`, limited to people `reader` may find when it is set; see
+    /// [`search_profile_names`].
     pub async fn search_profile_names(
         &self,
         community: CommunityId,
         q: &str,
         verified_by: Option<[u8; 32]>,
+        reader: Option<[u8; 32]>,
         page: u32,
         per_page: u32,
     ) -> Result<SearchResult, SearchError> {
-        query::search_profile_names(&self.pool, community, q, verified_by, page, per_page).await
+        query::search_profile_names(
+            &self.pool,
+            community,
+            q,
+            verified_by,
+            reader,
+            page,
+            per_page,
+        )
+        .await
     }
 }

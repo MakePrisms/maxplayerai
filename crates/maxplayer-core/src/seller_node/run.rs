@@ -1061,6 +1061,9 @@ struct QuietTally {
     wraps_payment_repeat: std::sync::atomic::AtomicU64,
     /// A repeat skip of an offer already settled or taken by another seller (first sight prints).
     terminal_offers: std::sync::atomic::AtomicU64,
+    /// Private content the bounded unbound inbox refused (sender quota full, or a conflicting
+    /// id). Routine admission, not a fault: one line per wrap filled the journal (#1660).
+    content_not_staged: std::sync::atomic::AtomicU64,
 }
 
 impl QuietTally {
@@ -1086,6 +1089,7 @@ impl QuietTally {
             ("repeat payments for unrecorded jobs", take(&self.wraps_unknown_job)),
             ("repeat unreadable payments", take(&self.wraps_payment_repeat)),
             ("settled or taken offers skipped again", take(&self.terminal_offers)),
+            ("private content refused by the bounded inbox", take(&self.content_not_staged)),
         ]
         .into_iter()
         .filter(|(_, count)| *count > 0)
@@ -6097,8 +6101,6 @@ fn relay_maintenance_line(planned: &crate::relay_maintenance::PlannedMaintenance
 
 /// A booted seller node with its live relay surface.
 pub struct SellerNodeRunner {
-    #[cfg(all(feature = "acp", unix))]
-    chat_invites: chat_run::Invites,
     node: SellerNode,
     client: Client,
     publisher: RelayPublisher,
@@ -6733,8 +6735,6 @@ impl SellerNodeRunner {
         log_runsc_gate(&runsc_gate);
 
         Ok(Self {
-            #[cfg(all(feature = "acp", unix))]
-            chat_invites: chat_run::Invites::new(),
             node,
             client,
             publisher,
@@ -7634,12 +7634,8 @@ impl SellerNodeRunner {
     /// `accepting=y` standing exactly as before. Consumer-side recency filtering stays the only
     /// cover for those. Belt AND braces, never a replacement.
     async fn run_loop(self: Arc<Self>) -> Result<(), NodeError> {
-        #[cfg(all(feature = "acp", unix))]
-        let chat = chat_run::start(&self);
         let mut in_flight: Option<LaneFuture> = None;
         let served = Arc::clone(&self).serve(&mut in_flight).await;
-        #[cfg(all(feature = "acp", unix))]
-        chat.abort();
         // Addendum 3 RULING 2: serving has ended — no remittance attempt may start from here on
         // (the flag is checked by both node paths), the seat retracts, and then the attempt already
         // in flight (if any) is drained with a bounded wait. `run` returning means nothing of this
@@ -9796,15 +9792,6 @@ impl SellerNodeRunner {
         // `slots` / `free_slots`: the claim gate's own numbers.
         .with_slots(seats)
         .to_event_draft();
-        // Tells the website to show Add to Buzz on this seller's profile.
-        #[cfg(all(feature = "acp", unix))]
-        let draft = {
-            let mut draft = draft;
-            if roster.serving && !self.drain.is_requested() && self.chat_invites.accepted() {
-                draft.tags.push(gateway::TagSpec::new(["buzz", "invite-v1"]));
-            }
-            draft
-        };
         self.announced_serving_generation
             .store(generation, std::sync::atomic::Ordering::SeqCst);
         self.publish_seat_announcement(draft, "heartbeat").await
@@ -12819,6 +12806,21 @@ impl SellerNodeRunner {
             let attachments = crate::seller_exec::JobAttachments::merge(
                 tool_endpoints.iter().map(crate::held_tool::JobToolEndpoint::attachments),
             );
+            // The agent is asked once to shorten an inline answer that is too long, under the same
+            // conditions the inline arm below delivers one.
+            let answer_check = (private_execution
+                .as_ref()
+                .map(|p| !p.contribution)
+                .unwrap_or(base_oid.is_none())
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE))
+            .then(|| crate::seller_exec::InlineAnswerCheck {
+                rule: crate::seller_exec::InlineAnswerRule::Answer,
+                base_oid: base_oid.clone(),
+                message_cut_at: None,
+            });
             let run_started = std::time::Instant::now();
             let run_result = run_agent_with_retry(
                 deadline,
@@ -12838,6 +12840,7 @@ impl SellerNodeRunner {
                         },
                         None,
                         attachments.clone(),
+                        answer_check.clone(),
                     )
                 },
             )
@@ -13101,7 +13104,7 @@ impl SellerNodeRunner {
                         // has confirmed that it exited. See
                         // [`seller_git::neutralize_then_push_in_child_off_runtime`].
                         //
-                        // `current_exe`, never a PATH lookup: the seller node runs inside the
+                        // The running binary, never a PATH lookup: the seller node runs inside the
                         // shipped `maxplayer` binary, which dispatches the child subcommand. If that
                         // cannot be resolved there is no killable local phase to be had, so this
                         // delivery FAILS rather than quietly falling back to a push that cannot be
@@ -13490,6 +13493,11 @@ impl SellerNodeRunner {
             push_token,
             handoff_nonce: nonce.clone(),
             session: session_inputs,
+            accepts_inline: base_is_none
+                && offer
+                    .accepts_delivery
+                    .iter()
+                    .any(|mode| mode == gateway::DELIVERY_MODE_INLINE),
         };
         orch::write_phase1_inputs(&io_dir.join(orch::PHASE1_INPUTS_FILE), &inputs)
             .map_err(|error| Fail::Setup(error.to_string()))?;
@@ -14376,6 +14384,10 @@ impl SellerNodeRunner {
                 match received {
                     Ok(Some(offer)) => self.on_offer(&offer).await,
                     Ok(None) => {},
+                    Err(e) if crate::private_content::store::is_admission_refusal(&e) => {
+                        QuietTally::bump(&self.quiet.content_not_staged);
+                        opline_verbose!("seller private content not staged: {e}");
+                    }
                     Err(e) => opline!("seller private content not staged: {e}"),
                 }
                 return;
@@ -14391,8 +14403,6 @@ impl SellerNodeRunner {
         let received = match self.node.signer().unwrap_payment_wrap(event.clone()).await {
             Ok(Ok(Some(received))) => received,
             Ok(Ok(None)) => {
-                #[cfg(all(feature = "acp", unix))]
-                self.chat_invites.offer(&event);
                 // Private content, chat or anything else addressed to this key: not money.
                 QuietTally::bump(&self.quiet.wraps_not_payment);
                 opline_verbose!("seller node wrap event={event_id}: not a decodable own-payment wrap (skipped)");
@@ -15234,9 +15244,6 @@ impl SellerNodeRunner {
 mod session_run;
 #[path = "hook_run.rs"]
 mod hook_run;
-#[cfg(all(feature = "acp", unix))]
-#[path = "chat_run.rs"]
-mod chat_run;
 
 /// The relay event kinds the lane has a handler for; anything else is never queued.
 fn handled_event_kind(kind: Kind) -> bool {
@@ -26313,6 +26320,7 @@ esac"#,
             &tally.wraps_unknown_job,
             &tally.wraps_payment_repeat,
             &tally.terminal_offers,
+            &tally.content_not_staged,
         ]
         .into_iter()
         .enumerate()
@@ -26333,6 +26341,7 @@ esac"#,
             "repeat payments for unrecorded jobs: 8",
             "repeat unreadable payments: 9",
             "settled or taken offers skipped again: 10",
+            "private content refused by the bounded inbox: 11",
         ] {
             assert!(summary.contains(expected), "missing {expected:?} in {summary}");
         }
@@ -28813,34 +28822,6 @@ esac"#,
         home.config.seller_heartbeat.interval_secs = 3600;
         let runner = SellerNodeRunner::boot(home).await.expect("boot runner");
         (runner, root)
-    }
-
-    /// Chat and marketplace jobs share one set of slots, and a drain waits for either.
-    #[cfg(all(feature = "acp", unix))]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn chat_work_takes_an_ordinary_slot_and_holds_a_drain() {
-        use crate::buzz::service::{Desk as _, Failure};
-        let fixture = PGateRelay::start(Duration::from_millis(0)).await;
-        let (runner, root) = drain_runner("chat-slot", &fixture).await;
-        let runner = Arc::new(runner);
-        let chat = chat_run::Chat::new(&runner);
-        assert_eq!(runner.slots.try_reserve("native"), Reserve::Reserved);
-        assert!(chat.slot().is_none(), "a job holds the only slot");
-        runner.slots.release("native");
-        let slot = chat.slot().expect("free again");
-        assert_eq!(runner.slots.try_reserve("native"), Reserve::Full);
-        assert!(!chat.draining());
-        assert!(runner.drain_handle().request("test"));
-        assert!(chat.draining());
-        assert_eq!(runner.drain_remaining(false, 0).executions, 1);
-        drop(slot);
-        assert_eq!(runner.drain_remaining(false, 0).executions, 0);
-        assert_eq!(runner.slots.available(), 1);
-        // This home has no container sandbox, so chat work is refused before anything starts.
-        assert_eq!(chat.run("buzz-test", "hi").await, Err(Failure::NoAgent));
-        assert!(!root.join("seller-jobs").join("buzz-test").exists());
-        drop((chat, runner));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// #1299 advisor r1 — the drain's exit condition counts the work lane (an award mid-handler) and

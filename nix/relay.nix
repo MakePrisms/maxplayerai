@@ -66,6 +66,7 @@ let
     BUZZ_OPEN_READ = lib.boolToString cfg.openRead;
     BUZZ_SCOPED_TOKEN_MAX_LIFETIME_SECS = toString cfg.scopedTokenMaxLifetimeSecs;
     MAXPLAYER_TEAM_REPOS = lib.boolToString cfg.teamRepos;
+    MAXPLAYER_SCOPED_PROFILE_SEARCH = lib.boolToString cfg.scopedProfileSearch;
     MAXPLAYER_WEBHOOKS = lib.boolToString cfg.webhooks;
 
     BUZZ_PARTITION_MANAGER_ADVANCE_ENABLED = lib.boolToString cfg.partitionManagerAdvance;
@@ -279,6 +280,16 @@ in
       type = lib.types.nullOr (lib.types.strMatching "https://[^/@?#[:space:]]+/v1/deliveries(/apns)?");
       default = null;
       description = "Exact HTTPS delivery URL for NIP-PL mobile push. Leave null to keep relay push disabled.";
+    };
+
+    scopedProfileSearch = lib.mkOption {
+      type = lib.types.bool;
+      default = false;
+      description = ''
+        Limit `POST /profiles/search` (the Buzz apps' @ and Add members lists) to sellers with a
+        heartbeat in the last 7 days and people who share a private channel or DM with the caller.
+        Off searches every profile on the relay. Wires MAXPLAYER_SCOPED_PROFILE_SEARCH.
+      '';
     };
 
     webhooks = lib.mkOption {

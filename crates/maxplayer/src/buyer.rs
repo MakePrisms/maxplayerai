@@ -162,6 +162,7 @@ async fn run_hosting_trade(
     let (tx, rx) = tokio::sync::oneshot::channel();
     let for_trade = home.clone();
     let daemon = maxplayer_core::buyer::run_with_ready(home, move || {
+        crate::auto_update::start(&for_trade);
         if let Some(hosted) = crate::trade_host::start(&for_trade, "buyer daemon") {
             let _ = tx.send(hosted);
         }

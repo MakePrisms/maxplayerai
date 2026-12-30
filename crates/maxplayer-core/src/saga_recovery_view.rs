@@ -1,6 +1,6 @@
 //! The wallet database as cdk's own saga recovery sees it: every saga except the ones maxplayer keeps.
 //!
-//! cdk 0.17.2's `Wallet::recover_incomplete_sagas` is all-or-nothing over `get_incomplete_sagas`.
+//! cdk's `Wallet::recover_incomplete_sagas` is all-or-nothing over `get_incomplete_sagas`.
 //! Two of its resume branches act without asking the mint, or destroy the only record a crashed
 //! send or melt left (PR #1263 review r3 H1, r4 H1/M3): a swap that stores blinded messages and
 //! reserves nothing (a send's or melt's `swap_no_reserve`) is deleted on an empty `/restore` or has
@@ -175,6 +175,15 @@ impl WalletDatabase<Error> for HidingStore {
     }
     async fn increment_keyset_counter(&self, keyset_id: &Id, count: u32) -> Result<u32, Error> {
         self.inner.increment_keyset_counter(keyset_id, count).await
+    }
+    async fn increment_derivation_counter(
+        &self,
+        namespace: &str,
+        count: u32,
+    ) -> Result<u32, Error> {
+        self.inner
+            .increment_derivation_counter(namespace, count)
+            .await
     }
     async fn add_mint(&self, mint_url: MintUrl, mint_info: Option<MintInfo>) -> Result<(), Error> {
         self.inner.add_mint(mint_url, mint_info).await

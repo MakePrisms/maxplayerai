@@ -100,6 +100,9 @@ pub(super) fn details(home: &MaxplayerHome, key: &str) -> Option<Value> {
         value["file_count"] = json!(files.len());
         value["files"] = json!(files);
     }
+    if bind.unscanned_signature.is_some() {
+        value["warning"] = json!(crate::review::confirmation::WARNING);
+    }
     Some(value)
 }
 
@@ -180,6 +183,7 @@ mod tests {
         inline: bool,
     ) -> job_lifecycle::AcceptedBind {
         job_lifecycle::AcceptedBind {
+            unscanned_signature: None,
             followup_id: followup.map(str::to_owned),
             private_evidence: None,
             delivery_kind: inline.then(|| "inline".to_owned()),

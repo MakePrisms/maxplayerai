@@ -302,13 +302,13 @@ async fn partial_reserve_failure_releases_exactly_its_own_rows() {
 }
 
 /// 4(a): the buyer's saga recovery never releases trade's reservations. cdk's own saga recovery
-/// is owner-scoped (it releases only `get_reserved_proofs(saga.id)`), but a NUT-13
-/// `Wallet::restore` re-derives every seed proof and upserts it with NO owner. Shown here on the
-/// raw call (why core never calls it), then on core's retire pass.
+/// is owner-scoped (it releases only `get_reserved_proofs(saga.id)`), and since 0.18 a NUT-13
+/// `Wallet::restore` skips the proofs the wallet already stores (0.17 cleared their owner). Pinned
+/// here on the raw call, which core still never makes, then on core's retire pass.
 #[tokio::test]
 async fn buyer_restore_and_saga_retire_leave_trade_reservations_alone() {
     let m = MintFixture::start(0).await;
-    // The hazard, on cdk itself: a plain restore releases a trade-reserved seed proof.
+    // On cdk itself: a plain restore keeps a trade-reserved seed proof reserved.
     let raw = maxplayer_home();
     fund(raw.path(), &m.url, 7).await;
     let op = uuid::Uuid::new_v4();
@@ -323,12 +323,9 @@ async fn buyer_restore_and_saga_retire_leave_trade_reservations_alone() {
         .restore()
         .await
         .unwrap();
-    assert!(
-        rows(raw.path(), &m.url, vec![State::Reserved])
-            .await
-            .is_empty(),
-        "cdk 0.17.2 Wallet::restore clears foreign reservations (why core wraps it)"
-    );
+    let kept = rows(raw.path(), &m.url, vec![State::Reserved]).await;
+    assert_eq!(kept.len(), ys.len(), "cdk restore keeps a reservation");
+    assert!(kept.iter().all(|p| p.used_by_operation == Some(op)));
 
     let h = maxplayer_home();
     let home = h.path();
@@ -704,7 +701,7 @@ async fn legacy_home_allow_refuse_matrix() {
 }
 
 /// 4(b): two writers on their own database connections write the one wallet database at once
-/// (cdk-sqlite 0.17.2 opens it with WAL, `busy_timeout = 10000` and `BEGIN IMMEDIATE`). Trade's
+/// (cdk-sqlite 0.18.8 opens it with WAL, `busy_timeout = 10000` and `BEGIN IMMEDIATE`). Trade's
 /// send (the drain/reclaim path; `trade send` on a maxplayer home moved to `maxplayer wallet`) runs
 /// four times while core sends select and confirm in a loop. Every attempt either completes or
 /// refuses retryably (lock busy / inputs changed) — never `database is locked` — every send

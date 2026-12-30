@@ -105,9 +105,15 @@ async fn search_inner(
     let verified_by = crate::verified_profiles::discovery(&state, &tenant)
         .await
         .map(|_| state.relay_keypair.public_key().to_bytes());
+    // MAXPLAYER: sellers and marketplace accounts share this directory, so the
+    // relay can limit results to people this reader may find.
+    let reader = state
+        .config
+        .maxplayer_scoped_profile_search
+        .then(|| pubkey.to_bytes());
     let hits = state
         .search
-        .search_profile_names(tenant.community(), &query, verified_by, page, limit)
+        .search_profile_names(tenant.community(), &query, verified_by, reader, page, limit)
         .await
         .map_err(|e| search_read_error("profile search error", &e).into_response())?
         .hits;

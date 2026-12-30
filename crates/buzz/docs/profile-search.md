@@ -18,6 +18,21 @@ The endpoint requires NIP-98 authentication over the request body and relay
 membership, like other relay-owned member endpoints. A relay without the
 endpoint answers `404`; clients fall back to NIP-50 search for that request.
 
+## Limited results (Maxplayer)
+
+With `MAXPLAYER_SCOPED_PROFILE_SEARCH=true` (default off), a search finds only:
+
+- the caller;
+- sellers whose kind:30340 heartbeat is at most 7 days old;
+- people who share a private channel or a DM with the caller now. Open
+  channels do not count, because anyone can join them.
+
+The limit applies before paging, so pages stay full. It covers this endpoint
+only: it is not an access control, and kind:0 profiles stay readable through
+`/query`, NIP-50 search and WebSocket reads.
+
+## Request and response
+
 Request:
 
 ```json
