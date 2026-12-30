@@ -4,25 +4,19 @@
 //! (`<prefix>/lib/node_modules/maxplayer`) is updated. A copy in a project's `node_modules` belongs to
 //! that project's package.json, and npx, pnpm, yarn, bun and Volta keep their own records.
 //!
-//! npm installs the new release into a staging prefix next to the installed package. The new binary
-//! must report the release's version there; then the package directory is swapped by rename. So an npm
-//! that fails or is stopped halfway leaves the installed package as it was, which `npm install -g`
-//! over it does not promise: npm moves the old package away before it unpacks the new one.
+//! npm does the update: `npm install -g`. The package's postinstall script fails when the binary for
+//! this machine is missing or is another version, and npm then puts the installed version back. The
+//! download goes to npm's cache first, because npm moves the installed package away before it fetches
+//! the new one: without that, there is no `maxplayer` for as long as the download takes, and an npm
+//! that is killed in that time leaves none.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant, UNIX_EPOCH};
 
-use crate::mint_cli::{probe_version, shell_quote};
+use crate::mint_cli::shell_quote;
 
-/// npm retries on its own; this only ends one that never finishes.
-const NPM_TIMEOUT: Duration = Duration::from_secs(15 * 60);
-/// Older than any npm that can still be running.
-const STALE_STAGE_AGE: Duration = Duration::from_secs(60 * 60);
-const STAGE_PREFIX: &str = ".maxplayer-update-";
 /// `node_modules/@maxplayerai/<platform>/bin/maxplayer` in the package.
 const PAYLOAD_DEPTH: usize = 5;
 
@@ -38,8 +32,8 @@ pub(crate) struct Global {
     prefix: PathBuf,
     /// `<prefix>/lib/node_modules/maxplayer`.
     package: PathBuf,
-    /// The binary's path inside `package`.
-    payload: PathBuf,
+    /// The package that holds the binary: `@maxplayerai/<platform>`.
+    platform: String,
 }
 
 /// The npm install the binary at `target` (symlinks resolved) belongs to, `None` when it is not in a
@@ -81,185 +75,85 @@ pub(crate) fn find(target: &Path) -> Option<NpmInstall> {
 
 fn global(target: &Path) -> Option<Global> {
     let package = target.ancestors().nth(PAYLOAD_DEPTH)?;
-    let payload = target.strip_prefix(package).ok()?;
+    let platform = target
+        .strip_prefix(package.join("node_modules"))
+        .ok()?
+        .ancestors()
+        .nth(2)?
+        .to_str()?;
     let prefix = package.ancestors().nth(3)?;
     (package.ends_with("lib/node_modules/maxplayer")
-        && payload.starts_with("node_modules/@maxplayerai")
+        && platform.starts_with("@maxplayerai/")
         // A project in a directory named `lib`.
         && !prefix.join("lib/package.json").exists())
     .then(|| Global {
         prefix: prefix.to_owned(),
         package: package.to_owned(),
-        payload: payload.to_owned(),
+        platform: platform.to_owned(),
     })
 }
 
 impl Global {
-    /// The directories the swap writes to.
-    pub(crate) fn dirs(&self) -> [&Path; 2] {
-        [self.modules(), &self.package]
+    /// The directories npm writes to.
+    pub(crate) fn dirs(&self) -> Vec<PathBuf> {
+        vec![
+            self.prefix.join("lib/node_modules"),
+            self.package.clone(),
+            self.prefix.join("bin"),
+        ]
     }
 
-    fn modules(&self) -> &Path {
-        self.package.parent().unwrap_or(&self.prefix)
-    }
-
-    /// The same update by hand.
-    fn command(&self, version: &str) -> String {
-        format!(
-            "npm install -g --prefix {} maxplayer@{version}",
-            shell_quote(&self.prefix)
-        )
-    }
-
-    /// Replace the package with release `version`. `is_release` judges the new binary's version line,
-    /// which is returned; `still_wanted` is asked right before the swap.
+    /// Install release `version` over the package. `still_wanted` is asked after the download, right
+    /// before npm replaces anything.
     pub(crate) fn install(
         &self,
         version: &str,
-        is_release: impl Fn(&str) -> bool,
         still_wanted: &dyn Fn() -> Result<(), String>,
-    ) -> Result<String, String> {
-        self.remove_stale_stages();
-        // The time too: in a container, the process after a restart often has the same pid.
-        let now = UNIX_EPOCH.elapsed().unwrap_or_default().as_millis();
-        let stage = Stage(
-            self.modules()
-                .join(format!("{STAGE_PREFIX}{}-{now}", std::process::id())),
-        );
-        fs::create_dir(&stage.0)
-            .map_err(|e| format!("could not create {}: {e}", stage.0.display()))?;
-        let by_hand = |why: String| {
-            format!(
-                "{why}. Nothing was changed. By hand: `{}`",
-                self.command(version)
-            )
+    ) -> Result<(), String> {
+        let package = format!("maxplayer@{version}");
+        let npm = |args: &[&str]| {
+            self.npm(args).map_err(|why| {
+                format!(
+                    "npm could not install {package}: {why}. The installed version was kept. By hand: \
+                     `npm install -g --prefix {} {package}`",
+                    shell_quote(&self.prefix)
+                )
+            })
         };
-        self.npm_install(&stage.0, version).map_err(by_hand)?;
-
-        let new = stage.0.join("lib/node_modules/maxplayer");
-        let line = probe_version(&new.join(&self.payload)).map_err(by_hand)?;
-        if !is_release(&line) {
-            return Err(by_hand(format!(
-                "the maxplayer@{version} that npm installed reports {line:?}, not that release"
-            )));
-        }
-        // The swap does not touch `<prefix>/bin`, where npm linked the commands of the old package.
-        if commands(&new) != commands(&self.package) {
-            return Err(by_hand(format!(
-                "maxplayer@{version} installs other commands than this version"
-            )));
-        }
-        // One swap at a time, also between homes that share this install: the second one then sees in
+        let binary = format!("{}@{version}", self.platform);
+        npm(&["cache", "add", &package, &binary])?;
+        // One npm at a time, also between homes that share this install: the second one then sees in
         // `still_wanted` that the binary changed.
-        let modules = fs::File::open(self.modules());
+        let modules = fs::File::open(self.prefix.join("lib/node_modules"));
         let _lock = modules.and_then(|dir| dir.lock().map(|()| dir));
         still_wanted()?;
-        swap(&self.package, &new, &stage.0.join("old"))
-            .map_err(|e| format!("could not replace {}: {e}", self.package.display()))?;
-        Ok(line)
+        // The binary is an optional dependency, which a user's config can leave out.
+        npm(&["install", "--global", "--include=optional", &package])
     }
 
-    fn npm_install(&self, stage: &Path, version: &str) -> Result<(), String> {
-        let log = stage.join("npm.log");
-        let stderr = fs::File::create(&log).map_err(|e| format!("{}: {e}", log.display()))?;
+    fn npm(&self, args: &[&str]) -> Result<(), String> {
         // Node itself is often installed in the same prefix, and a service's PATH may not have it.
         let mut path = OsString::from(self.prefix.join("bin"));
         if let Some(rest) = std::env::var_os("PATH") {
             path.push(":");
             path.push(rest);
         }
-        let mut npm = Command::new("npm")
-            .args(["install", "--global", "--prefix"])
-            .arg(stage)
-            // The binary is an optional dependency, which a user's config can leave out.
-            .args(["--include=optional", "--no-audit", "--no-fund"])
+        let output = Command::new("npm")
+            .args(args)
+            .arg("--prefix")
+            .arg(&self.prefix)
+            .args(["--no-audit", "--no-fund"])
             .args(["--no-update-notifier", "--loglevel=error"])
-            .arg(format!("maxplayer@{version}"))
             .env("PATH", path)
             .current_dir(&self.prefix)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(stderr)
-            .spawn()
+            .output()
             .map_err(|e| format!("could not run npm: {e}"))?;
-        let deadline = Instant::now() + NPM_TIMEOUT;
-        let status = loop {
-            match npm.try_wait() {
-                Ok(Some(status)) => break status,
-                Ok(None) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                other => {
-                    let _ = npm.kill();
-                    let _ = npm.wait();
-                    return Err(match other {
-                        Err(e) => format!("waiting for npm: {e}"),
-                        Ok(_) => "npm did not finish".to_owned(),
-                    });
-                }
-            }
-        };
-        if status.success() {
+        if output.status.success() {
             return Ok(());
         }
-        let log = fs::read_to_string(&log).unwrap_or_default();
-        Err(format!(
-            "npm could not install maxplayer@{version} ({status}): {}",
-            npm_error(&log)
-        ))
+        Err(npm_error(&String::from_utf8_lossy(&output.stderr)))
     }
-
-    /// Stages of an update that was killed. Best effort.
-    fn remove_stale_stages(&self) {
-        for entry in fs::read_dir(self.modules()).into_iter().flatten().flatten() {
-            let ours = entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(STAGE_PREFIX);
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|at| at.elapsed().ok())
-                .is_some_and(|age| age > STALE_STAGE_AGE);
-            if ours && old {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
-    }
-}
-
-struct Stage(PathBuf);
-
-impl Drop for Stage {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Put `new` where `package` is; `old` is a free name on the same filesystem. When it fails, the
-/// package that was there is back in place.
-fn swap(package: &Path, new: &Path, old: &Path) -> io::Result<()> {
-    match fs::rename(package, old) {
-        Ok(()) => fs::rename(new, package).inspect_err(|_| {
-            let _ = fs::rename(old, package);
-        }),
-        // In a container, a directory that comes from the image cannot be renamed (overlayfs), but it
-        // can be removed. The new one is complete and verified by now.
-        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => {
-            fs::remove_dir_all(package)?;
-            fs::rename(new, package)
-        }
-        Err(e) => Err(e),
-    }
-}
-
-/// `bin` in the package's package.json.
-fn commands(package: &Path) -> Option<serde_json::Value> {
-    let json = fs::read(package.join("package.json")).ok()?;
-    let mut json: serde_json::Value = serde_json::from_slice(&json).ok()?;
-    json.get_mut("bin").map(serde_json::Value::take)
 }
 
 /// The lines of npm's error output that say what is wrong, on one line.
@@ -291,7 +185,7 @@ mod tests {
                 Some(NpmInstall::Global(Global {
                     prefix: prefix.into(),
                     package: package.into(),
-                    payload: payload.into(),
+                    platform: "@maxplayerai/linux-x64".into(),
                 }))
             );
         }
@@ -321,37 +215,6 @@ mod tests {
             assert!(text.contains(how), "{path}: {text}");
         }
         assert_eq!(find(Path::new("/home/a/.local/bin/maxplayer")), None);
-    }
-
-    #[test]
-    fn a_failed_swap_puts_the_old_package_back() {
-        let tmp = tempfile::tempdir().unwrap();
-        let at = |name: &str| tmp.path().join(name);
-        fs::create_dir(at("package")).unwrap();
-        fs::write(at("package/old-file"), "").unwrap();
-        assert!(swap(&at("package"), &at("absent"), &at("old")).is_err());
-        assert!(at("package/old-file").exists());
-    }
-
-    /// An overlayfs refuses the first rename in the same way as another filesystem does.
-    #[test]
-    fn a_package_that_cannot_be_renamed_away_is_still_replaced() {
-        use std::os::unix::fs::MetadataExt;
-        let tmp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let Ok(other) = tempfile::tempdir_in("/dev/shm") else {
-            return;
-        };
-        let dev = |dir: &tempfile::TempDir| fs::metadata(dir.path()).unwrap().dev();
-        if dev(&tmp) == dev(&other) {
-            return;
-        }
-        let at = |name: &str| tmp.path().join(name);
-        fs::create_dir(at("package")).unwrap();
-        fs::write(at("package/old-file"), "").unwrap();
-        fs::create_dir(at("new")).unwrap();
-        fs::write(at("new/new-file"), "").unwrap();
-        swap(&at("package"), &at("new"), &other.path().join("old")).unwrap();
-        assert!(at("package/new-file").exists() && !at("package/old-file").exists());
     }
 
     #[test]

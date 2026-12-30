@@ -345,107 +345,87 @@ fn global_npm_dir() -> String {
     )
 }
 
-/// A global npm install, and an `npm` in the same prefix that installs a package whose binary
-/// reports `line`. With a `bin` in `package`, that is what the new package.json holds. The npm runs
-/// `then` last.
-fn npm_world(line: &str, package: &str, then: &str) -> World {
+/// A global npm install, and an `npm` in the same prefix that installs a package whose binary is the
+/// new release. `fail` is the npm command (`cache` or `install`) that fails instead.
+fn npm_world(fail: &str) -> World {
     let w = World::installed_at(&global_npm_dir());
-    let installed = w.path("lib/node_modules/maxplayer");
-    fs::write(
-        installed.join("package.json"),
-        r#"{"bin":{"maxplayer":"x"}}"#,
-    )
-    .unwrap();
-    fs::write(installed.join("old-file"), "").unwrap();
+    fs::write(w.path("lib/node_modules/maxplayer/old-file"), "").unwrap();
     fs::create_dir(w.path("bin")).unwrap();
+    // Like npm, it removes the old package and does not write into its files.
     let npm = format!(
-        "#!/bin/sh\necho \"$@\" > '{log}'\n\
-         new=\"$4/lib/node_modules/maxplayer\"\n\
-         mkdir -p \"$4/{dir}\"\n\
-         echo '{package}' > \"$new/package.json\"\n\
-         printf '#!/bin/sh\\necho \"{line}\"\\n' > \"$4/{dir}/maxplayer\"\n\
-         chmod 755 \"$4/{dir}/maxplayer\"\n{then}\n",
+        "#!/bin/sh\necho \"$@\" >> '{log}'\n\
+         [ \"$1\" = '{fail}' ] && echo 'npm error code ETARGET' >&2 && exit 1\n\
+         [ \"$1\" = install ] || exit 0\n\
+         rm -r '{package}'\n\
+         mkdir -p '{dir}'\n\
+         printf '#!/bin/sh\\necho \"maxplayer {NEW} ({COMMIT})\"\\n' > '{dir}/maxplayer'\n\
+         chmod 755 '{dir}/maxplayer'\n",
         log = w.path("npm-args").display(),
-        dir = global_npm_dir(),
+        package = w.path("lib/node_modules/maxplayer").display(),
+        dir = w.path(&global_npm_dir()).display(),
     );
     test_exec::write_from_child(&w.path("bin/npm"), npm);
     fs::set_permissions(w.path("bin/npm"), fs::Permissions::from_mode(0o755)).unwrap();
     w
 }
 
-const PACKAGE: &str = r#"{"bin":{"maxplayer":"x"}}"#;
-
-fn assert_no_npm_leftovers(w: &World) {
-    let names: Vec<_> = fs::read_dir(w.path("lib/node_modules"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name())
-        .collect();
-    assert_eq!(names, ["maxplayer"]);
-}
-
 #[test]
 fn a_global_npm_install_is_updated_by_npm_to_the_release() {
-    let w = npm_world(&format!("maxplayer {NEW} ({COMMIT})"), PACKAGE, "");
+    let w = npm_world("");
     let (code, out, err) = w.run(&w.exe, &["update"]);
     assert_eq!(code, 0, "{out}\n{err}");
     assert!(
-        out.contains(&format!(
-            "from maxplayer {VERSION} to maxplayer {NEW} ({COMMIT})."
-        )) && out.contains("Nothing was restarted"),
+        out.contains(&format!("from maxplayer {VERSION} to maxplayer {NEW}."))
+            && out.contains("Nothing was restarted"),
         "{out}"
     );
     let (_, version, _) = w.run(&w.exe, &["--version"]);
     assert_eq!(version.trim(), format!("maxplayer {NEW} ({COMMIT})"));
-    assert!(!w.path("lib/node_modules/maxplayer/old-file").exists());
-    assert_no_npm_leftovers(&w);
+    // Everything is downloaded before npm touches the install.
     let args = fs::read_to_string(w.path("npm-args")).unwrap();
+    let prefix = format!(" --prefix {} ", w.tmp.path().display());
+    let (cache, install) = args.trim_end().split_once('\n').unwrap();
     assert!(
-        args.starts_with("install --global --prefix ")
-            && args.contains(" --include=optional ")
-            && args.trim_end().ends_with(&format!(" maxplayer@{NEW}")),
+        cache.starts_with(&format!(
+            "cache add maxplayer@{NEW} @maxplayerai/{}@{NEW}{prefix}",
+            platform()
+        )),
+        "{args}"
+    );
+    assert!(
+        install.starts_with(&format!(
+            "install --global --include=optional maxplayer@{NEW}{prefix}"
+        )),
         "{args}"
     );
 }
 
-/// npm failing, installing something else, or installing nothing usable: the old package stays.
 #[test]
-fn a_failed_npm_update_changes_nothing() {
-    let good = format!("maxplayer {NEW} ({COMMIT})");
-    let other = format!("maxplayer {VERSION} ({COMMIT})");
-    let more = r#"{"bin":{"maxplayer":"x","maxplayer-extra":"y"}}"#;
-    let missing = format!("rm \"$4/{}/maxplayer\"", global_npm_dir());
-    for (line, package, then, why) in [
-        (
-            &good,
-            PACKAGE,
-            "echo 'npm error code ETARGET' >&2; exit 1",
-            "code ETARGET",
-        ),
-        (&other, PACKAGE, "", "not that release"),
-        (&good, more, "", "installs other commands"),
-        (&good, PACKAGE, missing.as_str(), "could not run"),
-    ] {
-        let w = npm_world(line, package, then);
+fn a_failed_npm_update_keeps_the_install_and_says_why() {
+    for fail in ["cache", "install"] {
+        let w = npm_world(fail);
         let (code, out, err) = w.run(&w.exe, &["update"]);
-        assert_eq!(code, 2, "{why}: {out}\n{err}");
+        assert_eq!(code, 2, "{fail}: {out}\n{err}");
         assert!(
-            err.contains(why)
-                && err.contains("Nothing was changed.")
+            err.contains("code ETARGET")
+                && err.contains("The installed version was kept.")
                 && err.contains(&format!(
                     "npm install -g --prefix {}",
                     w.tmp.path().display()
                 )),
-            "{why}: {err}"
+            "{fail}: {err}"
         );
+        let args = fs::read_to_string(w.path("npm-args")).unwrap();
+        assert!(args.lines().last().unwrap().starts_with(fail), "{args}");
         assert!(w.path("lib/node_modules/maxplayer/old-file").exists());
         w.assert_untouched();
-        assert_no_npm_leftovers(&w);
     }
 }
 
 #[test]
 fn a_global_npm_install_without_npm_says_so() {
     let w = World::installed_at(&global_npm_dir());
+    fs::create_dir(w.path("bin")).unwrap();
     // No npm in the prefix, and none on this PATH.
     let output = Command::new(&w.exe)
         .arg("update")
@@ -460,7 +440,6 @@ fn a_global_npm_install_without_npm_says_so() {
     let err = String::from_utf8(output.stderr).unwrap();
     assert!(err.contains("could not run npm"), "{err}");
     w.assert_untouched();
-    assert_no_npm_leftovers(&w);
 }
 
 #[test]
@@ -725,7 +704,7 @@ fn a_config_change_during_the_download_is_respected() {
 
 #[test]
 fn a_daemon_updates_a_global_npm_install_and_only_tells_a_project_one() {
-    let w = npm_world(&format!("maxplayer {NEW} ({COMMIT})"), PACKAGE, "");
+    let w = npm_world("");
     let mut daemon = Daemon::home(&w, "auto_update = true").serve();
     daemon.wait_for(&format!("installed maxplayer {NEW} at "));
     let (_, version, _) = w.run(&w.exe, &["--version"]);

@@ -1844,9 +1844,9 @@ new binary, then drain the running seller:
 
 `maxplayer update` replaces only the install it runs from and restarts nothing: the running seller and
 buyer daemon keep the old version until you restart them. It never installs a release candidate and never
-downgrades one. A global npm install is updated by npm; the binary from `install.sh` or a tarball is
-downloaded and checked against the release's `SHA256SUMS`. In both cases the new binary must run and
-report its version before it replaces the old one. A project's `node_modules`, npx, pnpm, yarn, bun, Volta
+downgrades one. A global npm install is updated with `npm install -g`, and npm keeps the old version if that
+fails. The binary from `install.sh` or a tarball is downloaded, checked against the release's `SHA256SUMS`,
+and must run and report its version before it replaces the old one. A project's `node_modules`, npx, pnpm, yarn, bun, Volta
 and nix installs are not changed: it prints how to update them. If you use a custom `[sandbox] image`, rebuild it with the same `maxplayer` version before
 you restart the seller.
 

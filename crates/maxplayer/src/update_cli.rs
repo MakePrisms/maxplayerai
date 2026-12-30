@@ -217,8 +217,8 @@ pub(crate) fn install_release(
     };
     if let Some(NpmInstall::Global(npm)) = npm_install::find(target) {
         let _ = writeln!(out, "Installing {BIN} {version} with npm.");
-        let line = npm.install(version, |line| is_release_line(line, version), &unchanged)?;
-        return Ok((line, Vec::new()));
+        npm.install(version, &unchanged)?;
+        return Ok((format!("{BIN} {version}"), Vec::new()));
     }
     let platform = release_platform().ok_or_else(|| {
         format!(
@@ -275,14 +275,10 @@ pub(crate) fn not_updatable(target: &Path) -> Option<String> {
     if let Some(how) = owned_by_another_tool(target) {
         return Some(how);
     }
-    // The new file, or npm package, is staged next to the old one.
-    let npm = match npm_install::find(target) {
-        Some(NpmInstall::Global(npm)) => Some(npm),
-        _ => None,
-    };
-    let dirs = match &npm {
-        Some(npm) => npm.dirs().to_vec(),
-        None => target.parent().into_iter().collect(),
+    let dirs = match npm_install::find(target) {
+        Some(NpmInstall::Global(npm)) => npm.dirs(),
+        // The new file is staged next to the old one.
+        _ => target.parent().map(Path::to_owned).into_iter().collect(),
     };
     let dir = dirs.into_iter().find(|dir| !writable(dir))?;
     Some(format!(

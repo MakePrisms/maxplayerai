@@ -70,7 +70,10 @@ pub(crate) fn unusable(config: &MaxplayerConfig) -> Option<(String, &'static str
     if let Some(why) = conflict(config) {
         return Some((why, CONFLICT_FIX));
     }
-    let how = crate::update_cli::not_updatable(&installed_exe().ok()?)?;
+    let how = match installed_exe() {
+        Ok(target) => crate::update_cli::not_updatable(&target)?,
+        Err(error) => format!("could not find the file this maxplayer runs from: {error}"),
+    };
     Some((
         format!("this install does not update itself: {how}"),
         "run `maxplayer update auto off`, or use an install that updates itself (install.sh, or \
