@@ -1113,6 +1113,11 @@ An indeterminate outcome MUST retry. It MUST NOT end the trade, and it MUST NOT 
 | `verify_attestation_missing` | The base declared checks and the delivery carries no attestation. |
 | `verify_attestation_mismatch` | The attestation is malformed, or it does not match the delivery. |
 | `checks_failed` | A declared check failed. |
+| `review_unsupported_input` | The buyer's delivery review cannot read a file in the delivery. |
+| `review_input_too_large` | The delivery is over the size limit of the buyer's delivery review. |
+
+The two `review_*` codes report that the buyer's own review cannot process the delivery. They are not
+a safety verdict.
 
 Only a deterministic failure produces a `REJECT`. Transport failures, timeouts, signals, resource
 events, provisioning failures, posture mismatches, and I/O failures all retry instead.

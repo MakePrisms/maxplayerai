@@ -35,6 +35,8 @@ mod session_reply;
 mod seller_failure;
 /// `get_job.settlement`: whether the daemon settles a delivery on its own, and where it stands.
 mod settlement;
+#[cfg(feature = "wallet")]
+mod review_reject;
 /// The swarm engine (docs/specs/swarm.md §7, §8): inert unless `[swarm] enabled = true`.
 mod swarm;
 /// What a settled `get_job.settlement` reads back (commit, files, pay), so collect is not a read.
@@ -200,6 +202,8 @@ struct BuyerContext {
     /// ([`settlement::ThrottleRetries`]). In memory: a restart starts the count again, which is
     /// still bounded by the backoff and the per-minute budget.
     throttle_retries: std::sync::Mutex<settlement::ThrottleRetries>,
+    /// REJECTs for refused deliveries that did not reach the relay yet ([`review_reject`]).
+    reject_retries: std::sync::Mutex<review_reject::RejectRetries>,
     /// Unix time the delivery watcher last started or finished a settle pass (set at startup too).
     /// `get_job` leaves a throttle to the watcher only while this is recent
     /// ([`settlement::WATCHER_STALL_SECS`]): a watcher that wedged or died must not withhold a
@@ -307,6 +311,7 @@ async fn bootstrap(home: MaxplayerHome) -> Result<(HomeLock, Arc<BuyerContext>, 
         last_reconcile: Mutex::new(None),
         settle_failures: std::sync::Mutex::new(BTreeMap::new()),
         throttle_retries: std::sync::Mutex::new(settlement::ThrottleRetries::default()),
+        reject_retries: std::sync::Mutex::new(review_reject::RejectRetries::default()),
         watcher_pass_unix: std::sync::atomic::AtomicI64::new(now_unix()),
     });
     Ok((lock, context, socket_path))
@@ -3404,6 +3409,10 @@ async fn settle_awarded_pass(context: &Arc<BuyerContext>, wake: Option<&nostr_sd
                 // Only look here; the try is taken under the money lock, once the hold is known
                 // to be unchanged, so a skipped pass costs no try and no budget.
                 if !replacement && !settlement::throttle_retry_due(context, &status) {
+                    // A review that refused the delivery for good: say so on the relay, once.
+                    if wake.is_none() {
+                        review_reject::report(context, &status).await;
+                    }
                     continue;
                 }
                 Some((settlement::HoldSeen::of(&status), (!replacement).then_some(status)))

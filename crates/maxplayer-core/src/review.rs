@@ -464,7 +464,7 @@ fn permanent_code(code: &str) -> bool {
             | "unauthorized_request"
     )
 }
-fn reviewer_error(code: &str) -> String {
+pub(crate) fn reviewer_error(code: &str) -> String {
     if permanent_code(code) {
         let hint = if code == "unsupported_input" {
             "; use regular UTF-8 files, remove symlinks and submodules, and check reviewer support for binary changes"
@@ -504,6 +504,16 @@ fn annotate_request_refusal(error: &str, refusal: Option<String>) -> String {
     } else {
         error.to_owned()
     }
+}
+
+/// The reviewer code inside a permanent input error, as `reviewer_error` and the file-issue text
+/// build it (`review: permanent input error (<code>)...`).
+#[cfg(feature = "wallet")]
+pub(crate) fn permanent_error_code(error: &str) -> Option<&str> {
+    let (code, _) = error
+        .strip_prefix("review: permanent input error (")?
+        .split_once(')')?;
+    permanent_code(code).then_some(code)
 }
 
 pub(crate) fn permanent_error(error: &str) -> bool {
