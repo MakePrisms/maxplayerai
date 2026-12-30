@@ -152,7 +152,11 @@ impl Global {
         if output.status.success() {
             return Ok(());
         }
-        Err(npm_error(&String::from_utf8_lossy(&output.stderr)))
+        Err(format!(
+            "{} ({})",
+            npm_error(&String::from_utf8_lossy(&output.stderr)),
+            output.status
+        ))
     }
 }
 
