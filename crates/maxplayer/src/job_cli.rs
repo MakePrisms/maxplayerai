@@ -243,6 +243,14 @@ trait World {
     fn sleep(&mut self, pause: Duration);
 }
 
+const LEDGER_UNREAD: &str = "the buyer daemon could not read its own ledger";
+
+/// Whether the daemon read its own ledger for this view. A null `settlement` or an unread award
+/// row means it did not: the view would show "no award" for a job that has one.
+fn ledger_read(view: &Value) -> bool {
+    view["settlement"].is_object() && view["award_read_confirmed"] != false
+}
+
 fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let mut jobs: Vec<Watched> = Vec::new();
     for job_id in &opts.job_ids {
@@ -272,13 +280,11 @@ fn watch(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn 
             if limit.is_zero() {
                 break;
             }
-            // A null `settlement` or an unread award row means the daemon could not read its own
-            // ledger: the view would show "no award" for a job that has one.
             let read = world.read(&job.job_id, limit).and_then(|view| {
-                if view["settlement"].is_object() && view["award_read_confirmed"] != false {
+                if ledger_read(&view) {
                     Ok(view)
                 } else {
-                    Err("the buyer daemon could not read its own ledger".to_owned())
+                    Err(LEDGER_UNREAD.to_owned())
                 }
             });
             let now = world.now();
@@ -385,8 +391,14 @@ fn ended_line(job_id: &str, outcome: Outcome, view: &Value, as_json: bool) -> St
         if let Some(path) = settlement["results_path"].as_str() {
             line.push_str(&format!("; files in {path}"));
         } else if settlement["delivery"] == "store" {
+            // Without the flag the command shows the first turn.
+            let flag = if turn >= 2 {
+                format!(" --turn {turn}")
+            } else {
+                String::new()
+            };
             line.push_str(&format!(
-                "; read it with `maxplayer delivery show {job_id}`"
+                "; read it with `maxplayer delivery show {job_id}{flag}`"
             ));
         }
         return line;
@@ -567,6 +579,14 @@ fn post(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn W
     }
 }
 
+fn refused_line(job_id: &str, reason: &str) -> String {
+    format!(
+        "{job_id}: the relay refused the offer, so no seller sees it: {}\n\
+         To try again, give the job a new request_id.",
+        clean_seller_reason(reason).unwrap_or_default()
+    )
+}
+
 /// Prints the job id alone on stdout, so a script can hand it to `job watch`.
 fn posted(view: &Value, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
     let job_id = view["job_id"].as_str().unwrap_or_default();
@@ -574,12 +594,7 @@ fn posted(view: &Value, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -
         let _ = writeln!(out, "{view}");
     }
     if let Some(reason) = view["publish_refused"].as_str() {
-        let _ = writeln!(
-            err,
-            "{job_id}: the relay refused the offer, so no seller sees it: {}\n\
-             To try again, give the job a new request_id.",
-            clean_seller_reason(reason).unwrap_or_default()
-        );
+        let _ = writeln!(err, "{}", refused_line(job_id, reason));
         return RUNTIME_ERROR;
     }
     if !opts.json {
@@ -635,18 +650,19 @@ fn show(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn W
             return RUNTIME_ERROR;
         }
     };
+    if id.starts_with("preparation:") {
+        return show_preparation(&view, opts, out, err);
+    }
     let now = world.now();
     let text = if opts.json {
         view.to_string()
-    } else if id.starts_with("preparation:") {
-        match view["job_id"].as_str() {
-            Some(job_id) => format!("posted as {job_id}"),
-            None => "still being prepared; there is no job id yet".to_owned(),
-        }
     } else {
         job_text(id, &view, now)
     };
     let _ = writeln!(out, "{text}");
+    if !ledger_read(&view) {
+        return RUNTIME_ERROR;
+    }
     if matches!(
         classify(&view, now),
         Verdict::Held(Outcome::NotFound) | Verdict::Ended(Outcome::NotFound)
@@ -655,6 +671,35 @@ fn show(world: &mut dyn World, opts: &Opts, out: &mut dyn Write, err: &mut dyn W
     } else {
         SUCCESS
     }
+}
+
+/// A post that `job post` did not wait for: still being prepared, posted, or refused by the relay.
+fn show_preparation(view: &Value, opts: &Opts, out: &mut dyn Write, err: &mut dyn Write) -> i32 {
+    if opts.json {
+        let _ = writeln!(out, "{view}");
+    }
+    let job_id = view["job_id"].as_str().filter(|id| is_job_id(id));
+    let line = match (job_id, view["publish_refused"].as_str()) {
+        (Some(job_id), Some(reason)) => {
+            let _ = writeln!(err, "{}", refused_line(job_id, reason));
+            return RUNTIME_ERROR;
+        }
+        (Some(job_id), None) => format!("posted as {job_id}"),
+        (None, _) if view["status"] == "preparing" => {
+            "still being prepared; there is no job id yet".to_owned()
+        }
+        (None, _) => {
+            let _ = writeln!(
+                err,
+                "the buyer daemon's answer names no job, so it is not known whether this is posted"
+            );
+            return RUNTIME_ERROR;
+        }
+    };
+    if !opts.json {
+        let _ = writeln!(out, "{line}");
+    }
+    SUCCESS
 }
 
 /// One job for a person. What the view does not state is left out.
@@ -693,7 +738,7 @@ fn job_text(job_id: &str, view: &Value, now: u64) -> String {
     );
     if let Some(seller) = text(&view["awarded"]["seller_pubkey"]) {
         add("awarded to", Some(seller));
-    } else {
+    } else if ledger_read(view) {
         add("offered to", text(&offer["seller_pubkey"]));
         add(
             "claims",
@@ -702,8 +747,8 @@ fn job_text(job_id: &str, view: &Value, now: u64) -> String {
                 .map(|claims| claims.len().to_string()),
         );
     }
-    let state = if !settlement.is_object() || view["award_read_confirmed"] == false {
-        "unknown: the buyer daemon could not read its own ledger".to_owned()
+    let state = if !ledger_read(view) {
+        format!("unknown: {LEDGER_UNREAD}")
     } else {
         // The same line that `watch` prints, without the job id in front.
         let ended = |outcome| {
@@ -960,7 +1005,8 @@ fn usage(to: &mut dyn Write) {
          check that offer first), 3 no answer, so it may be posted, 4 still being prepared after {}\n\
          \n\
          show: shows where one job stands now (--json: the whole view of the MCP tool get_job).\n\
-         Exit codes: 0 read, 1 usage error, 2 not readable, 3 the relay has no such job\n\
+         Exit codes: 0 read, 1 usage error, 2 not readable or the relay refused the offer,\n\
+         3 the relay has no such job\n\
          \n\
          list: shows every job of this home that is still in work, one per line, whichever session\n\
          posted it (--json: one JSON object per job). Exit codes: 0 read, 1 usage error, 2 not readable.\n\
@@ -1336,9 +1382,14 @@ mod tests {
             out.contains("state: settled: delivered and settled"),
             "{out}"
         );
-        let (code, out, _) = drive_show(&a, Ok(with(at_work, "settlement", Value::Null)), &[]);
-        assert_eq!(code, SUCCESS);
-        assert!(out.contains("state: unknown"), "{out}");
+        let mut second = view("settled");
+        second["settlement"]["turn"] = json!(2);
+        second["settlement"]["delivery"] = json!("store");
+        let (_, out, _) = drive_show(&a, Ok(second), &[]);
+        assert!(
+            out.contains(&format!("`maxplayer delivery show {a} --turn 2`")),
+            "{out}"
+        );
 
         let mut missing = with(view("none"), "offer", Value::Null);
         missing["reservation_state"] = json!("none");
@@ -1353,6 +1404,35 @@ mod tests {
         );
     }
 
+    /// An unread ledger is neither "no such job" nor "not awarded".
+    #[test]
+    fn job_show_does_not_guess_when_the_ledger_was_not_read() {
+        let a = id('a');
+        let mut unread = view("none");
+        unread["award_read_confirmed"] = json!(false);
+        unread["read_confirmed"] = json!(true);
+        unread["reservation_state"] = json!("none");
+        unread["auto_award_state"] = Value::Null;
+        unread["claims"] = json!([{}]);
+        unread["offer"] = json!({"task": "t", "seller_pubkey": id('c')});
+        let gone = with(unread.clone(), "offer", Value::Null);
+        let no_settlement = with(
+            with(unread.clone(), "settlement", Value::Null),
+            "award_read_confirmed",
+            Value::Null,
+        );
+        for view in [unread, gone, no_settlement] {
+            let (code, out, _) = drive_show(&a, Ok(view.clone()), &[]);
+            assert_eq!(code, RUNTIME_ERROR, "{out}");
+            assert!(out.contains("state: unknown"), "{out}");
+            assert!(
+                !out.contains("offered to") && !out.contains("claims"),
+                "{out}"
+            );
+            assert_eq!(drive_show(&a, Ok(view), &["--json"]).0, RUNTIME_ERROR);
+        }
+    }
+
     #[test]
     fn job_show_follows_a_preparation() {
         let handle = "preparation:1";
@@ -1362,6 +1442,21 @@ mod tests {
         let done = json!({"status": "posted", "job_id": id('b')});
         let (_, out, _) = drive_show(handle, Ok(done), &[]);
         assert_eq!(out, format!("posted as {}\n", id('b')));
+
+        let refused =
+            json!({"status": "posted", "job_id": id('b'), "publish_refused": "bad\ntime"});
+        for args in [&[][..], &["--json"]] {
+            let (code, out, err) = drive_show(handle, Ok(refused.clone()), args);
+            assert_eq!(code, RUNTIME_ERROR);
+            assert_eq!(out.is_empty(), args.is_empty(), "{out}");
+            assert!(err.contains("the relay refused the offer") && err.contains("bad time"));
+        }
+        // An answer that names no job, or not a job id, is not "still being prepared".
+        for odd in [json!({}), json!({"status": "posted", "job_id": "x\ny"})] {
+            let (code, out, err) = drive_show(handle, Ok(odd), &[]);
+            assert_eq!((code, out.as_str()), (RUNTIME_ERROR, ""));
+            assert!(err.contains("not known") && !err.contains("x\ny"), "{err}");
+        }
     }
 
     fn look_up(answer: Result<Value, String>, extra: &[&str]) -> (i32, String, String) {
