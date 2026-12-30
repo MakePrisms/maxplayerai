@@ -212,10 +212,10 @@ pub(super) fn hint(f: &Facts) -> Value {
                         "awaiting_delivery",
                         1,
                         None,
-                        None,
+                        Some(error),
                         format!(
                             "Awarded; waiting for the seller's delivery. The daemon's last check \
-                             for it could not read the job's history ({error}). That is not a job \
+                             for it could not read the job's history (see error). That is not a job \
                              failure: do not post the job again. The daemon checks again on each \
                              new relay event and at least every {retry}s, and settles the delivery \
                              on its own when it lands; collect is not needed."
@@ -829,8 +829,13 @@ fn relay_read_failed(error: &str) -> bool {
 /// read, so drop its record; otherwise `get_job` shows it until the job settles. Any other refusal
 /// stays: "nothing delivered" says nothing about it.
 pub(super) fn note_nothing_delivered(context: &BuyerContext, key: &str) {
-    if last_refusal(context, key).is_some_and(|error| relay_read_failed(&error)) {
-        note_refusal(context, key, None);
+    // One lock for the check and the removal: a refusal recorded in between must survive.
+    let mut failures = context
+        .settle_failures
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if failures.get(key).is_some_and(|error| relay_read_failed(error)) {
+        failures.remove(key);
     }
 }
 
@@ -1181,8 +1186,9 @@ mod tests {
             ..reserved_award()
         });
         assert_eq!(state(&waiting), ("auto", "awaiting_delivery", 1), "{waiting}");
-        assert!(waiting.get("error").is_none(), "{waiting}");
-        assert!(note(&waiting).contains(&error), "{waiting}");
+        // The error can quote the relay: it goes in its own field, never into the instructions.
+        assert_eq!(waiting["error"], json!(error), "{waiting}");
+        assert!(!note(&waiting).contains(&error), "{waiting}");
         assert!(note(&waiting).contains("not a job failure"), "{waiting}");
 
         // Once delivered, the same error did stop a settle.
