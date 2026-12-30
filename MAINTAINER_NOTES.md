@@ -11,6 +11,20 @@ GitHub Release body) keeps only what an agent or its human needs. `scripts/verif
 fails a version bump that has no section here. Sections before v0.8.4-rc4 were never split: their
 maintainer notes are still in `RELEASE_NOTES.md`.
 
+## v0.8.7-rc12
+
+- GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and
+  sandbox image follow the RC. Leave npm `latest` and website pins on v0.8.6. Store schemas
+  unchanged: buyer 12, seller 17.
+- Client change since rc11: updates of a global npm install through npm (#1770). The mint has no code
+  change.
+- Also on main since rc11, but not in the binary: the notification setup guide in team chat (#1745).
+- Still to test by hand before stable: spec tests 16 and 20 of `docs/specs/versioned-docs.md` (see
+  rc10).
+- The website serves `web/app/stable-docs`, now at v0.8.6. The stable 0.8.7 bump must run
+  `node web/app/scripts/stable-docs.mjs`.
+- Relay: no deploy needed.
+
 ## v0.8.7-rc11
 
 - GitHub prerelease and npm `rc` for the wrapper and four platform packages. Mint archives and

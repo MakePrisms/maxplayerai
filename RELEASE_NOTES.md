@@ -1,3 +1,33 @@
+## v0.8.7-rc12
+
+`maxplayer update` and automatic updates now also work for a global npm install. Install with
+`npm install -g maxplayer@0.8.7-rc12`.
+
+`maxplayer update` installs only newer stable releases. On this release candidate it changes nothing
+until stable 0.8.7 or later is out.
+
+### Upgrade notes
+
+- Drain a running seller with `maxplayer seller drain` before you upgrade. Restart the buyer, seller,
+  `team watch` and MCP processes you use afterward.
+- If automatic updates are on, run `maxplayer doctor` before you start the seller again. Doctor now
+  fails, and `maxplayer seller serve` does not start, when the setting is on but cannot work for your
+  install. Doctor gives the reason. `maxplayer update auto off` turns the setting off.
+- Coming from rc10 or older: follow the upgrade notes of
+  [v0.8.7-rc11](https://github.com/MakePrisms/maxplayerai/releases/tag/v0.8.7-rc11) too.
+
+### Changes
+
+- `maxplayer update` updates a global npm install (`npm install -g maxplayer`) through npm. Automatic
+  updates do the same. Before, they only printed a command. If the install fails, npm puts the old
+  version back (#1770).
+- For an install in a project's `node_modules`, or with npx, pnpm, yarn, bun, Volta or nix,
+  `maxplayer update` changes nothing and prints the right instruction for that install (#1770).
+- `maxplayer update auto on` refuses when automatic updates cannot work, for example when your user
+  cannot write to the install, and says why (#1770).
+- The setup pages tell an agent to ask its human once about automatic updates. They stay off without a
+  yes (#1770).
+
 ## v0.8.7-rc11
 
 The wallet, `maxplayer trade` and the mint now use version 0.18.9 of the Cashu Dev Kit (was 0.17.2).
